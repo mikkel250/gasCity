@@ -1,4 +1,37 @@
+# Secrets and local env
 .env
 .env.*
-/.gc/
+!.env.example
+
+# Gas City / Beads / Dolt runtime (host experiments or mistaken init outside volumes)
+.gc/
 /.beads/
+.dolt/
+
+# Cursor CLI credentials — never copy container login into the repo
+.config/cursor/
+
+# Go build and test artifacts (local pilot checks and gate helpers)
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+/catalog-check
+/pilot/catalog-check
+coverage.out
+*.coverprofile
+vendor/
+
+# Operator scratch copied off the container (belongs in volume or temp dirs)
+operator-backups/
+operator-install.json
+final-verification.json
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+*.swp
+*~

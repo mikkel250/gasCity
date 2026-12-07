@@ -1,0 +1,10 @@
+# Live rig: commit .beads/config.yaml after registration; ignore other Beads state
+.beads/*
+!.beads/config.yaml
+
+# Hooks and other Cursor paths managed inside the factory volume
+.cursor/
+
+# Local go test / build
+catalog-check
+*.test
