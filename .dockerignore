@@ -1,0 +1,15 @@
+**
+!infra/
+!infra/Dockerfile
+!infra/install-tools.sh
+!infra/start-city.sh
+!city/
+!city/city.toml
+!city/pack.toml
+!city/agents/
+!city/agents/cursor-smoke/
+!city/agents/cursor-smoke/agent.toml
+!pilot/
+!pilot/go.mod
+!pilot/main.go
+!pilot/main_test.go

@@ -1,0 +1,13 @@
+Guard rehearsal evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.Wws2ScR7
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.Wws2ScR7/pilot-run'
+Preparing worktree (new branch 'pilot/run-VJSefiCV/tests')
+HEAD is now at d7f58af Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-VJSefiCV/implementation')
+HEAD is now at d7f58af Record Gas City rig bootstrap metadata
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Guard rehearsal passed: layout=entrypoint mode=fresh cycle=restart; original workflow pass.
+gc bd: answering from the city store
+Guard rehearsal exit: 0; evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.Wws2ScR7

@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /opt/factory/pilot-workflow/check red

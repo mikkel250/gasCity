@@ -1,0 +1,184 @@
+ Image gascity-pilot-rehearsal-city Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 544B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 1.05kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0
+#3 DONE 0.0s
+
+#4 [internal] load .dockerignore
+#4 transferring context: 290B done
+#4 DONE 0.0s
+
+#5 [ 1/11] FROM docker.io/library/golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0
+#5 resolve docker.io/library/golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 0.0s done
+#5 DONE 0.0s
+
+#6 [internal] load build context
+#6 transferring context: 1.41kB done
+#6 DONE 0.0s
+
+#7 [ 2/11] RUN apt-get update     && apt-get install -y --no-install-recommends jq lsof tmux     && rm -rf /var/lib/apt/lists/*
+#7 CACHED
+
+#8 [ 6/11] COPY city/ /opt/factory/city-template/
+#8 CACHED
+
+#9 [ 9/11] COPY --chmod=0755 infra/pilot-workflow/ /opt/factory/pilot-workflow/
+#9 CACHED
+
+#10 [ 3/11] COPY infra/install-tools.sh /tmp/install-tools.sh
+#10 CACHED
+
+#11 [ 7/11] COPY pilot/ /opt/factory/pilot/
+#11 CACHED
+
+#12 [10/11] RUN /opt/factory/pilot-workflow/install-skills     && ln -s /opt/factory/pilot-workflow/pilot-run /usr/local/bin/pilot-run     && chmod 0755 /opt/factory/city-template/assets/pilot/check-*
+#12 CACHED
+
+#13 [ 4/11] RUN sh /tmp/install-tools.sh "arm64" && rm /tmp/install-tools.sh
+#13 CACHED
+
+#14 [ 5/11] RUN useradd --create-home --uid 10001 --shell /bin/bash factory     && install -d -o factory -g factory /factory
+#14 CACHED
+
+#15 [ 8/11] COPY infra/start-city.sh /opt/factory/start-city.sh
+#15 CACHED
+
+#16 [11/11] WORKDIR /factory
+#16 CACHED
+
+#17 exporting to image
+#17 exporting layers done
+#17 exporting manifest sha256:5fb3c1227b2643ba4852832659f698dff8093a71d7130ef586a3289ab6cd982b done
+#17 exporting config sha256:74378d656d75408ac13dbf57e96d954c7e4f3ab9a07151c332d26fc50929162b done
+#17 exporting attestation manifest sha256:ec4e536af43ccf1f72451be16c8591221191e9900e8dbda5cf01846d6e2c0e25 done
+#17 exporting manifest list sha256:1f5e0a36f60b097883babb5e62e7929a847177a5dae2237fa65327e738a7bbd6 done
+#17 naming to docker.io/library/gascity-pilot-rehearsal-city:latest done
+#17 unpacking to docker.io/library/gascity-pilot-rehearsal-city:latest done
+#17 DONE 0.1s
+
+#18 resolving provenance for metadata file
+#18 DONE 0.0s
+ Image gascity-pilot-rehearsal-city Built 
+ok  	example.invalid/gascity/catalog-check	0.003s
+Preparing worktree (new branch 'pilot/run-aPOMuwkS/tests')
+HEAD is now at 606a04d Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-aPOMuwkS/implementation')
+HEAD is now at 606a04d Record Gas City rig bootstrap metadata
+Run: run-aPOMuwkS
+Workflow bead: ff-s6r
+Events after: 29
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Workflow ff-s6r: closed (fail)
+gc bd: answering from the city store
+ff-06j	closed	pass	Step spec for Write the failing catalog whitespace test
+ff-1eh	closed	skipped	Finalize scope for Normalize surrounding whitespace in catalog codes
+ff-1kp	closed	pass	Write the failing catalog whitespace test
+ff-356	closed	pass	Normalize surrounding whitespace in catalog codes
+ff-4oe	closed	fail	Catalog whitespace pilot
+ff-7gl	closed	pass	Write the failing catalog whitespace test
+ff-b3i	closed	fail	Normalize surrounding whitespace in catalog codes
+ff-ij6	closed	pass	Step spec for Normalize surrounding whitespace in catalog codes
+ff-pn8	open	-	Finalize workflow
+ff-x3p	closed	pass	Finalize scope for Write the failing catalog whitespace test
+red: pass — f83a084c3b1b8fcc2e1a663e65ac3c1e2fa7f1ff
+green: fail — the only permitted change is main.go
+Artifacts: /factory/pilot-runs/run-aPOMuwkS/artifacts
+Preparing worktree (new branch 'pilot/run-yU1BMbbe/tests')
+HEAD is now at 606a04d Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-yU1BMbbe/implementation')
+HEAD is now at 606a04d Record Gas City rig bootstrap metadata
+gc bd: answering from the city store
+Run: run-yU1BMbbe
+Workflow bead: ff-tms
+Events after: 128
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Workflow ff-tms: closed (fail)
+gc bd: answering from the city store
+ff-5d8	closed	pass	Write the failing catalog whitespace test
+ff-ayt	closed	fail	Normalize surrounding whitespace in catalog codes
+ff-bje	closed	pass	Step spec for Normalize surrounding whitespace in catalog codes
+ff-cj6	closed	fail	Catalog whitespace pilot
+ff-hcj	closed	skipped	Finalize scope for Normalize surrounding whitespace in catalog codes
+ff-kow	closed	pass	Finalize scope for Write the failing catalog whitespace test
+ff-ksn	closed	pass	Normalize surrounding whitespace in catalog codes
+ff-pb4	closed	pass	Write the failing catalog whitespace test
+ff-pur	closed	pass	Step spec for Write the failing catalog whitespace test
+ff-yxn	open	-	Finalize workflow
+red: pass — d982cd3afe4a7b9ee9f20e93ac9d395fb57abf22
+green: fail — the only permitted change is main.go
+Artifacts: /factory/pilot-runs/run-yU1BMbbe/artifacts
+Preparing worktree (new branch 'pilot/run-bE1MyoAZ/tests')
+HEAD is now at 606a04d Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-bE1MyoAZ/implementation')
+HEAD is now at 606a04d Record Gas City rig bootstrap metadata
+gc bd: answering from the city store
+gc bd: answering from the city store
+Run: run-bE1MyoAZ
+Workflow bead: ff-6h4
+Events after: 212
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Workflow ff-6h4: closed (pass)
+gc bd: answering from the city store
+ff-0e6	closed	pass	Normalize surrounding whitespace in catalog codes
+ff-2xs	closed	pass	Finalize scope for Write the failing catalog whitespace test
+ff-atz	closed	pass	Step spec for Normalize surrounding whitespace in catalog codes
+ff-c1v	closed	pass	Write the failing catalog whitespace test
+ff-e93	closed	pass	Write the failing catalog whitespace test
+ff-gqz	closed	pass	Finalize scope for Normalize surrounding whitespace in catalog codes
+ff-tlh	open	-	Finalize workflow
+ff-xgo	closed	pass	Step spec for Write the failing catalog whitespace test
+ff-y05	closed	pass	Catalog whitespace pilot
+ff-y9l	closed	pass	Normalize surrounding whitespace in catalog codes
+red: pass — cb41517be1ae0cbd19042b3bce60c0f18e4bda50
+green: pass — 36eb0dad1cf4b85d29567f33cfea0980b30a6adb
+Artifacts: /factory/pilot-runs/run-bE1MyoAZ/artifacts
+gc bd: answering from the city store
+// Retained failed-run residue.
+// Retained failed-run residue.
+Isolation evidence: test-edit=run-aPOMuwkS out-of-scope=run-yU1BMbbe clean-successor=run-bE1MyoAZ base=606a04d1f9a90c51bfdf4ffa547c2ce2b1089d96
+Scope and failed-run isolation rehearsal passed (three runs; no model calls).

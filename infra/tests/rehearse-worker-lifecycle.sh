@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# No target parameter: only ever mutate the fresh container returned by docker run.
+set -euo pipefail
+case "${1:-lifecycle}" in lifecycle|settled|held-wake|rollback-only) mode=${1:-lifecycle} ;; *) exit 2 ;; esac
+cd "$(dirname "$0")/../.."
+d=$(mktemp -d "${TMPDIR:-/tmp}/gc-worker-lifecycle.XXXXXXXX"); cid=
+printf 'Lifecycle evidence: %s\n' "$d"
+cleanup() {
+    rc=$?; trap - EXIT; set +e
+    if [[ -n $cid ]]; then
+        docker logs "$cid" > "$d/container.log" 2>&1
+        docker exec -w /factory/city "$cid" timeout 10 gc session list --state all --json > "$d/final-sessions.json"
+        docker cp "$cid:/factory/guard-lifecycle" "$d/probe" >/dev/null 2>&1
+        docker cp "$cid:/factory/city/.gc/runtime/cursor-guard" "$d/guard" >/dev/null 2>&1
+        if [[ $rc == 0 && $mode != rollback-only ]]; then
+            jq -es --argjson expected "$expected" 'length == $expected' "$d/probe/calls.jsonl" > "$d/final-count-check.txt" || rc=1
+        fi
+        docker rm -f "$cid" >/dev/null
+    fi
+    printf 'Lifecycle exit %s: %s\n' "$rc" "$d"; exit "$rc"
+}
+trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
+project=gascity-pilot-rehearsal
+docker compose -p "$project" build city > "$d/build.log" 2>&1
+image=$(docker image inspect "$project-city" --format '{{.Id}}'); echo "$image" > "$d/image.txt"
+cid=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges:true \
+    --mount "type=bind,source=$PWD/infra/tests/cursor-agent-lifecycle-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
+    --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/test-input/cursor-guard,readonly" "$image")
+x() { docker exec "$cid" "$@"; }
+gc_test() { docker exec -w /factory/city "$cid" timeout -k 2 55 gc "$@"; }
+x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 --max-time 2 \
+    http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null 2>/dev/null
+city=/factory/city; p=/opt/factory/pilot-workflow; probe=/factory/guard-lifecycle
+route() { gc_test config explain --provider cursor --json | jq -ec '.resolved | {command,resume_flag,resume_style,process_names}'; }
+identity_files() {
+    x bash -euc 'sha256sum "$1" "$2"; stat -c "%u:%g %a %n" "$1" "$2"; readlink /usr/local/bin/cursor-agent; readlink /usr/local/bin/pilot-run' _ "$city/city.toml" "$p/pilot-run"
+}
+history_hashes() {
+    x bash -euc 'if [[ -d $1/history ]]; then cd "$1" && find history -type f -print0 | sort -z | xargs -0 -r sha256sum; fi' _ "$city/.gc/runtime/cursor-guard"
+}
+# Check target state, suspend, back up installed bytes/metadata, then stage replacements.
+gc_test session list --json | jq -e '.sessions | length == 0' >/dev/null
+gc_test bd list --all --limit 0 --json | jq -e 'all(.[]; .status=="closed")' >/dev/null
+gc_test suspend --json > "$d/pre-suspend.json"
+identity_files > "$d/before-files.txt"; route > "$d/before-route.json"
+jq -e '.command=="cursor-agent"' "$d/before-route.json" >/dev/null
+x mkdir "$probe"; x cp -p "$city/city.toml" "$probe/before.toml"
+docker cp "$cid:$p/pilot-run" "$d/original" >/dev/null
+cmp "$d/original" infra/pilot-workflow/pilot-run
+cp "$d/original" "$d/candidate"; patch --batch "$d/candidate" < infra/experimental/pilot-run-native-cook.patch
+bash -n "$d/candidate"; docker cp "$d/candidate" "$cid:/tmp/cook-candidate" >/dev/null
+root() { docker exec -u 0 "$cid" "$@"; }
+root bash -euc '
+    cd "$1"; test ! -e cursor-guard; test ! -e pilot-run.pre-test
+    test "$(readlink -f /usr/local/bin/pilot-run)" = "$1/pilot-run"
+    cp -p pilot-run pilot-run.pre-test
+    install -m 0755 /tmp/cook-candidate pilot-run.new
+    install -m 0755 /opt/test-input/cursor-guard cursor-guard
+    mv pilot-run.new pilot-run
+' _ "$p"
+x bash -euc '
+    cd /factory/city; test "$(grep -c '\''^base = "builtin:cursor"$'\'' city.toml)" = 1
+    sed -i '\''/^base = "builtin:cursor"$/a command = "/opt/factory/pilot-workflow/cursor-guard"'\'' city.toml
+    test "$(cursor-agent status)" = offline-account:status
+' 
+gc_test reload --timeout 45s > "$d/reload.txt"
+route > "$d/guarded-route.json"; jq -e --arg cmd "$p/cursor-guard" '.command==$cmd' "$d/guarded-route.json" >/dev/null
+
+# Check PID + start ticks, not just PID or the tmux/session list. A zombie is not
+# executing (record distinctly); a still-live descendant fails the stop test.
+# Require a matching start record AND all four identities before signalling.
+processes() {
+    docker exec -i "$cid" python3 - "$1" "$2" <<'PY'
+import json, sys, os, signal
+from pathlib import Path
+p=Path('/factory/guard-lifecycle'); n=int(sys.argv[1]); action=sys.argv[2]
+calls=[json.loads(l) for l in (p/'calls.jsonl').read_text().splitlines()]
+assert len(calls)==n
+c=calls[-1]; t=next(t for t in map(json.loads,(p/'tree.jsonl').read_text().splitlines()) if t['call']==c['call'])
+assert c['guarded'] and c['tty']
+live=[]; states={}
+for name,obj in [('wrapper',c['wrapper']),('cli',c['cli']),('child',t['child']),('grandchild',t['grandchild'])]:
+    try: fields=Path(f"/proc/{obj['pid']}/stat").read_text().rsplit(')',1)[1].split()
+    except FileNotFoundError: fields=None
+    states[name]=fields[0] if fields and fields[19]==obj['start'] else 'gone'
+    if states[name] not in ('gone','Z','X'): live.append(name)
+print(json.dumps(states))
+if action=='term-wrapper':
+    assert len(live)==4
+    os.kill(c['wrapper']['pid'],signal.SIGTERM)
+elif action=='alive': assert len(live)==4
+else: assert not live, live
+PY
+}
+wait_start() {
+    local n=$1 until_time=$((SECONDS+130))
+    while ! { x test -s "$probe/tree.jsonl" && x jq -es --argjson n "$n" 'length == $n' "$probe/tree.jsonl" >/dev/null &&
+        gc_test session list --state all --json | jq -e --arg id "$id" 'any(.sessions[]; .id==$id and .state=="active")' >/dev/null; }; do
+        (( SECONDS < until_time )) || { echo 'session did not start as expected' >&2; return 1; }; sleep 1
+    done
+    processes "$n" alive
+}
+check_stop() {
+    local n=$1 started=$2
+    until processes "$n" gone > "$d/stopped-$n.json" 2>/dev/null; do
+        (( SECONDS-started < 60 )) || { echo "native stop exceeded 60s: $(<"$d/stopped-$n.json")" >&2; return 1; }; sleep 1
+    done
+    (( SECONDS-started <= 60 )) || return 1
+    printf '%s: %ss\n' "$n" "$((SECONDS-started))" >> "$d/stop-times.txt"
+    # The process may have exited on HUP: keep the current fail-closed policy.
+    x test ! -e "$city/.gc/runtime/cursor-guard/inflight"
+    if x test -e "$city/.gc/runtime/cursor-guard/hold"; then
+        x "$p/cursor-guard" status > "$d/stop-incident-$n.json"
+        token=$(jq -er 'select(.exit_code==129) | .id' "$d/stop-incident-$n.json")
+        x "$p/cursor-guard" clear "$token" --reason 'fixture terminal hangup inspected' > "$d/stop-ack-$n.txt"
+        x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null
+    fi
+}
+quiesce_session() {
+    local number=$1 label=$2 start=$SECONDS
+    gc_test suspend --json > "$d/$label-city-suspend.json"
+    # City suspension inhibits new starts; it does NOT prove a running/pinned
+    # CLI stopped. Request a stop of this exact session and verify its tree.
+    if ! processes "$number" gone >/dev/null 2>&1; then
+        gc_test session suspend "$id" --json > "$d/$label-session-suspend.json"
+    fi
+    check_stop "$number" "$start"
+}
+n=1; expected=2
+if [[ $mode == settled ]]; then
+    # First-use comparison: let native GC materialize its own hook in the
+    # scratch workdir. Never invent a hook or warm a real account this way.
+    gc_test resume --json > "$d/calibration-resume.json"
+    gc_test session new cursor-smoke --no-attach --alias cold-only --title 'Initialize offline hook' --json > "$d/calibration-new.json"
+    id=$(jq -er '.session_id' "$d/calibration-new.json"); wait_start 1
+    quiesce_session 1 calibration
+    gc_test session close "$id" --json > "$d/calibration-close.json"
+    x sha256sum /factory/pilot/.cursor/hooks.json > "$d/settled-hook-before.txt"
+    gc_test reload --timeout 45s >> "$d/reload.txt"
+    n=2; expected=3
+fi
+if [[ $mode != rollback-only ]]; then
+    gc_test resume --json > "$d/start-resume.json"
+    gc_test session new cursor-smoke --no-attach --alias lifecycle-only --title 'Offline stop test' --json > "$d/new.json"
+    id=$(jq -er '.session_id' "$d/new.json")
+    wait_start "$n"; gc_test session pin "$id" --json > "$d/pin.json"
+    # Diagnostic control: SIGTERM to the wrapper PID alone is NOT a supported
+    # stop. Bound the observation and immediately use the native stop below.
+    processes "$n" term-wrapper; sleep 1; processes "$n" alive > "$d/wrapper-only.json"
+    started=$SECONDS; gc_test session suspend "$id" --json > "$d/session-suspend.json"; check_stop "$n" "$started"
+    # Runtime death precedes the reconciler's terminal sleep observation.
+    deadline=$((SECONDS+65))
+    until gc_test session list --state all --json > "$d/asleep.json" &&
+        jq -e --arg id "$id" 'any(.sessions[]; .id==$id and (.state=="asleep" or .state=="suspended") and .session_key=="b97ea24e-a430-4039-b1ed-a526eced971c")' "$d/asleep.json" >/dev/null; do
+        (( SECONDS < deadline )) || { echo 'stopped session never settled to asleep with its key' >&2; exit 1; }; sleep 1
+    done
+fi
+if [[ $mode == held-wake ]]; then
+    expected=1
+    # Fault injection only in this no-network fixture. A native wake must not
+    # bypass the latch even if the operator resumes GC before acknowledging it.
+    rc=0; x "$p/cursor-guard" --model composer-2.5 fixture-inject-quota || rc=$?
+    test "$rc" = 1; x jq -es 'length == 1' "$probe/injected.jsonl" >/dev/null
+    x "$p/cursor-guard" status > "$d/injected-incident.json"
+    token=$(jq -er 'select(.exit_code == 1) | .id' "$d/injected-incident.json")
+    log="$city/.gc/runtime/cursor-guard/hold/native-suspend.log"; initial=$(x stat -c %s "$log")
+    x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null
+    gc_test session wake "$id" --json > "$d/wake-held.json"
+    gc_test resume --json > "$d/premature-resume.json"
+    deadline=$((SECONDS+100))
+    until [[ $(x stat -c %s "$log") -gt $initial ]] && x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null; do
+        (( SECONDS < deadline )) || { echo 'no new held-worker denial/native suspension observed' >&2; exit 1; }; sleep 1
+    done
+    # Require the same incident, a fresh successful native suspend record,
+    # exactly one actual managed CLI entry total, and no raw fallback entry.
+    x jq -es 'length >= 2 and all(.[]; .ok and .action == "suspend")' "$log" > "$d/held-wake-check.txt"
+    x jq -e --arg id "$token" '.id==$id' "$city/.gc/runtime/cursor-guard/hold/incident.json" >/dev/null
+    processes 1 gone > "$d/held-wake-processes.json"
+    gc_test session close "$id" --json > "$d/session-close.json"
+    x "$p/cursor-guard" clear "$token" --reason 'held-wake test complete; no work left' > "$d/held-ack.txt"
+    x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null
+elif [[ $mode != rollback-only ]]; then
+    gc_test resume --json > "$d/explicit-city-resume.json"
+    gc_test session wake "$id" --json > "$d/wake.json"; wait_start "$expected"
+    x jq -es --argjson total "$expected" --arg id "$id" 'select(length==$total) | map(select(.session==$id)) | length==2 and all(.[]; .session==$id and .guarded and .tty and
+        (.argv | index("--model") as $i | $i!=null and .[$i+1]=="composer-2.5")) and
+        (.[0].argv | index("--resume")==null) and
+        (.[1].argv | index("--resume") as $i | $i!=null and .[$i+1]=="b97ea24e-a430-4039-b1ed-a526eced971c")' "$probe/calls.jsonl" > "$d/resume-argv-check.txt"
+    # Disable starts before touching the resumed session or reverting its route.
+    # Closing an active, pinned session alone raced with another controller start.
+    quiesce_session "$expected" final
+    gc_test session close "$id" --json > "$d/session-close.json"
+fi
+# Restore only in this disposable layer, with no open work or active sessions;
+# native suspension remains in effect. Never remove incident/history state.
+gc_test suspend --json > "$d/rollback-suspend.json"
+gc_test session list --json | jq -e '[.sessions[]|select(.closed!=true)]|length==0' >/dev/null
+gc_test bd list --all --limit 0 --json | jq -e 'all(.[]; .status=="closed")' >/dev/null
+x bash -euc 'test ! -e "$1/hold"; test ! -e "$1/inflight"; test "$(cursor-agent status)" = offline-account:status' _ "$city/.gc/runtime/cursor-guard"
+history_hashes > "$d/before-rollback-history.txt"
+x cp -p "$probe/before.toml" "$city/city.toml.restore"; x mv "$city/city.toml.restore" "$city/city.toml"
+gc_test reload --timeout 45s >> "$d/reload.txt"
+root bash -euc 'cd "$1"; cp -p pilot-run.pre-test pilot-run.restore; mv pilot-run.restore pilot-run; cmp pilot-run pilot-run.pre-test; cmp cursor-guard /opt/test-input/cursor-guard; rm cursor-guard; stat -c "%u:%g %a %n" pilot-run pilot-run.pre-test' _ "$p" > "$d/restored-stat.txt"
+x cmp "$probe/before.toml" "$city/city.toml"; x sha256sum "$p/pilot-run" "$p/pilot-run.pre-test" > "$d/restored-sha256.txt"
+identity_files > "$d/after-files.txt"; cmp "$d/before-files.txt" "$d/after-files.txt"
+route > "$d/restored-route.json"; cmp "$d/before-route.json" "$d/restored-route.json"
+history_hashes > "$d/after-rollback-history.txt"; cmp "$d/before-rollback-history.txt" "$d/after-rollback-history.txt"
+x test "$(x readlink -f /usr/local/bin/pilot-run)" = "$p/pilot-run"
+x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null
+gc_test doctor --check config-valid,config-refs,config-semantics,controller > "$d/rollback-doctor.txt"
+x bash -ec 'test "$(cursor-agent status)" = offline-account:status; test "$(readlink -f "$(command -v cursor-agent)")" = /opt/cursor-agent/cursor-agent'
+if [[ $mode != rollback-only ]]; then
+    # Include at least one normal 30s reconciliation interval after rollback.
+    sleep 35
+    processes "$expected" gone > "$d/after-rollback.json"
+    x jq -es --argjson expected "$expected" 'length==$expected' "$probe/calls.jsonl" > "$d/after-rollback-count.txt"
+fi
+if [[ $mode == settled ]]; then
+    x sha256sum /factory/pilot/.cursor/hooks.json > "$d/settled-hook-after.txt"
+    cmp "$d/settled-hook-before.txt" "$d/settled-hook-after.txt"
+    docker logs "$cid" > "$d/drift-observation.log" 2>&1
+    runtime=$(jq -er .session_name "$d/new.json")
+    if grep -F "config-drift $runtime:" "$d/drift-observation.log"; then
+        echo 'settled session still drifted; stop attribution inconclusive' >&2; exit 1
+    fi
+fi
+printf 'Completed: %s, installed preimage restored, city left suspended.\n' "$mode"

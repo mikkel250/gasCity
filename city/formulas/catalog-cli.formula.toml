@@ -1,0 +1,53 @@
+formula = "catalog-cli"
+description = "Independent catalog CLI benchmark task, starting from the frozen baseline."
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[vars.run]
+required = true
+[vars.task]
+required = true
+[vars.brief]
+required = true
+[vars.assertion]
+required = true
+
+[[steps]]
+id = "pilot"
+title = "Catalog CLI: {{task}}"
+needs = ["write-test", "implement"]
+metadata = { "gc.kind" = "scope", "gc.scope_name" = "catalog-cli", "gc.scope_role" = "body" }
+
+[[steps]]
+id = "write-test"
+title = "Write the failing test for {{task}}"
+description = """
+Work in /factory/pilot-runs/{{run}}/tests. Task: {{brief}}
+Append the following test to main_test.go, preserving existing tests: {{assertion}}.
+Check the failure and commit only main_test.go. Report your commit on your bead.
+"""
+metadata = { "gc.run_target" = "pilot-test-author", "gc.work_dir" = "/factory/pilot-runs/{{run}}/tests", "gc.scope_ref" = "pilot", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+[steps.check]
+max_attempts = 1
+[steps.check.check]
+mode = "exec"
+path = "../assets/pilot/check-red"
+timeout = "2m"
+
+[[steps]]
+id = "implement"
+title = "Implement {{task}}"
+needs = ["write-test"]
+description = """
+Work in /factory/pilot-runs/{{run}}/implementation. Task: {{brief}}
+Change and commit only main.go on top of the transferred test commit. Run the
+full suite and report your commit. Do not edit the tests or implement other tasks.
+"""
+metadata = { "gc.run_target" = "pilot-implementer", "gc.work_dir" = "/factory/pilot-runs/{{run}}/implementation", "gc.scope_ref" = "pilot", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+[steps.check]
+max_attempts = 1
+[steps.check.check]
+mode = "exec"
+path = "../assets/pilot/check-green"
+timeout = "2m"

@@ -1,0 +1,10 @@
+Guard rehearsal evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.ZCZOVHOg
+Preparing worktree (new branch 'pilot/run-gy0G5aWP/tests')
+HEAD is now at 263568b Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-gy0G5aWP/implementation')
+HEAD is now at 263568b Record Gas City rig bootstrap metadata
+pilot-run: Cursor route held; inspect cursor-guard status before dispatch
+gc bd: answering from the city store
+gc bd: answering from the city store
+pilot-run: timed out waiting for workflow ff-1ph (run run-gy0G5aWP) after 180s
+Guard rehearsal exit: 2; evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.ZCZOVHOg

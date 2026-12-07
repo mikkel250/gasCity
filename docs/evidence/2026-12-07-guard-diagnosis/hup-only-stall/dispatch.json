@@ -1,0 +1,23 @@
+{
+  "schema_version": "1",
+  "ok": true,
+  "formula": "catalog-whitespace",
+  "mode": "cook",
+  "root_id": "ff-qu5",
+  "created": 11,
+  "id_mapping": {
+    "catalog-whitespace": "ff-qu5",
+    "catalog-whitespace.implement": "ff-bcl",
+    "catalog-whitespace.implement-scope-check": "ff-m6i",
+    "catalog-whitespace.implement.iteration.1": "ff-p5z",
+    "catalog-whitespace.implement.spec": "ff-pi8",
+    "catalog-whitespace.pilot": "ff-jph",
+    "catalog-whitespace.workflow-finalize": "ff-e8o",
+    "catalog-whitespace.write-test": "ff-85w",
+    "catalog-whitespace.write-test-scope-check": "ff-7nz",
+    "catalog-whitespace.write-test.iteration.1": "ff-7pp",
+    "catalog-whitespace.write-test.spec": "ff-tw9"
+  },
+  "workflow_id": "ff-qu5",
+  "events_after": 20
+}

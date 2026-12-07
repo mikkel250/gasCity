@@ -1,0 +1,30 @@
+--- pilot-run
++++ pilot-run
+@@ -112,6 +112,10 @@
+     exec 9>"$runs/launch.lock"
+     flock -n 9 || fail "launch already in progress"
+     [[ ! -e $dir/dispatch.json ]] || fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
++    # Do not enqueue a fresh pilot while the model route is active or held.
++    guard_state="$city/.gc/runtime/cursor-guard"
++    [[ ! -e $guard_state/hold && ! -e $guard_state/inflight ]] ||
++        fail "guard active or held; no pilot dispatched"
+     formula=$(jq -er .formula "$dir/manifest.json")
+     task=$(jq -er '.task // "whitespace"' "$dir/manifest.json")
+     case "$formula:$task" in
+@@ -140,7 +144,15 @@
+     events_after=$(printf '%s' "$events_after" | tr -d '[:space:]')
+     [[ $events_after =~ ^[0-9]+$ ]] || fail "events cursor before launch was not a seq: $events_after"
+     printf '%s\n' "$events_after" >"$dir/.events-after.tmp"
+-    if ! gc_city sling pilot-test-author "$formula" --formula --var "run=$id" "${task_vars[@]}" --json > "$dir/dispatch.json"; then
++    # Diagnostic only: instantiate the native v2 graph without slinging its
++    # workflow root to a model role. The formula routes its own leaves. Keep
++    # the write-ahead dispatch marker even on an ambiguous/partial cook.
++    : > "$dir/dispatch.json"
++    if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
++        ! jq -es --arg formula "$formula" 'select(length == 1) | .[0] |
++            select(.ok == true and .mode == "cook" and .formula == $formula and
++                (.root_id | type == "string" and length > 0) and .id_mapping[$formula] == .root_id) |
++            . + {workflow_id: .root_id}' "$dir/cook.json" > "$dir/dispatch.json"; then
+         rm -f -- "$dir/.events-after.tmp"
+         fail "launch did not confirm success; inspect the dispatch record before attempting another run"
+     fi

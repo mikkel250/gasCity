@@ -1,0 +1,9 @@
+{
+  "mode": "quota",
+  "run": "run-gXcDTkFz",
+  "calls": 2,
+  "synthetic": true,
+  "requested_model": "composer-2.5",
+  "served_model": null,
+  "observation": "automatic_retry_observed"
+}

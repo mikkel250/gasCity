@@ -1,0 +1,38 @@
+[
+  {
+    "id": "f8df056d-eb4c-5607-ab53-47a87c3bd342",
+    "issue_id": "ff-lkb",
+    "event_type": "updated",
+    "actor": "controller",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T10:57:24Z"
+  },
+  {
+    "id": "f16f4327-304b-535f-a4e1-74dac7c3cd77",
+    "issue_id": "ff-lkb",
+    "event_type": "closed",
+    "actor": "core.control-dispatcher",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T10:57:04Z"
+  },
+  {
+    "id": "e94226e1-16b2-5bb3-9c50-da25f57e328d",
+    "issue_id": "ff-lkb",
+    "event_type": "status_changed",
+    "actor": "Gas City Pilot",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T10:54:53Z"
+  },
+  {
+    "id": "ccb941b7-0e6f-5ff1-a4b5-0c8364de2fc5",
+    "issue_id": "ff-lkb",
+    "event_type": "created",
+    "actor": "Gas City Pilot",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T10:54:50Z"
+  }
+]

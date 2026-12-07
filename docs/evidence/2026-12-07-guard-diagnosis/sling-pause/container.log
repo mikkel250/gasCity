@@ -1,0 +1,277 @@
+Config successfully updated.
+Config successfully updated.
+Initialized empty Git repository in /factory/pilot/.git/
+[main (root-commit) 2aff2b2] Seed catalog-code pilot
+ 3 files changed, 59 insertions(+)
+ create mode 100644 go.mod
+ create mode 100644 main.go
+ create mode 100644 main_test.go
+Welcome to Gas City!
+Initialized city "first-factory" from city-template.
+Skipping provider readiness checks.
+Skipping supervisor startup.
+Next: cd /factory/city && gc start
+Adding rig 'pilot'...
+  Detected git repo at /factory/pilot
+  Prefix: plt
+  Default branch: main
+  Initialized beads database
+  Generated routes.jsonl for cross-rig routing
+Rig added.
+gc rig add: repairing blocked flags in 1 scope(s) after a bd version change (beads#7037)...
+gc rig add: recomputed is_blocked for rig/pilot under bd 1.3.2: 0 rows corrected
+gc rig add: blocked-flag repair finished for 1 of 1 scope(s) in 156ms
+[main 2b74d3d] Record Gas City rig bootstrap metadata
+ 2 files changed, 6 insertions(+)
+gc supervisor: log tee disabled (GC_SUPERVISOR_LOG_TEE=0); not writing /home/factory/.gc/supervisor.log
+gc supervisor: started: previous_exit=unknown
+Supervisor API listening on http://127.0.0.1:8372
+Dashboard:  http://127.0.0.1:8372/
+Supervisor started.
+2026/12/07 10:54:38 api: GET /v0/city/first-factory/status 404 276µs [memory] req_id=9844b60e9616d184
+2026/12/07 10:54:39 api: GET /health 200 260µs [memory] req_id=c2f07030a0f23e0a
+2026/12/07 10:54:39 api: GET /v0/cities 200 99µs [memory] req_id=2dfb725a54384873
+Registered city 'first-factory' (/factory/city)
+gc supervisor install: per-user systemd instance is not available (systemctl --user could not reach the user manager). Either enable lingering for this account ('sudo loginctl enable-linger factory'), log in via a PAM session that starts user-systemd, or run the supervisor detached (e.g. 'gc supervisor start' without service install).
+2026/12/07 10:54:39 api: GET /v0/city/first-factory/status 404 81µs [memory] req_id=9d7367d1f82467b3
+2026/12/07 10:54:40 api: GET /v0/city/first-factory/status 404 148µs [memory] req_id=6bcd9a9c800431f8
+gc supervisor: city 'first-factory': starting_bead_store took 1.47s
+gc supervisor: city 'first-factory': repairing blocked flags in 1 scope(s) after a bd version change (beads#7037)...
+2026/12/07 10:54:41 api: GET /v0/city/first-factory/status 404 101µs [memory] req_id=ca8afb5af8493d1d
+gc supervisor: city 'first-factory': recomputed is_blocked for city under bd 1.3.2: 0 rows corrected
+gc supervisor: city 'first-factory': blocked-flag repair finished for 1 of 1 scope(s) in 164ms
+2026/12/07 10:54:42 api: GET /v0/city/first-factory/status 404 177µs [memory] req_id=a4015f203d185213
+2026/12/07 10:54:43 caching-store: priming ...
+2026/12/07 10:54:43 beads cache: stagger=16261ms agent=
+2026/12/07 10:54:43 caching-store: priming ...
+2026/12/07 10:54:43 beads cache: stagger=16261ms agent=
+Launching city 'first-factory' (/factory/city)
+[8/8] Waiting for supervisor to start city
+adoption barrier: listing running sessions partially failed: tmux server unreachable: no tmux server running
+gc supervisor: adoption barrier: 0 session(s) failed bead creation
+gc supervisor: startup phase=adoption-barrier elapsed=1ms
+2026/12/07 10:54:43 api: GET /v0/cities 200 124µs [memory] req_id=29cd46475c106908
+  Adopting sessions...
+gc supervisor: startup phase=config-reload elapsed=10ms
+2026/12/07 10:54:43 api: GET /v0/cities 200 48µs [memory] req_id=449a57f93847ea18
+2026/12/07 10:54:43 api: GET /v0/city/first-factory/status 404 94µs [memory] req_id=449e6fcf33ebda21
+2026/12/07 10:54:44 api: GET /v0/cities 200 41µs [memory] req_id=f7b6ee11bc22b7ce
+2026/12/07 10:54:44 api: GET /v0/cities 200 42µs [memory] req_id=88b70a5bd14ed281
+2026/12/07 10:54:44 api: GET /v0/cities 200 36µs [memory] req_id=9e613528e01ece74
+2026/12/07 10:54:44 api: GET /v0/cities 200 41µs [memory] req_id=7cf090c763c6ca7d
+2026/12/07 10:54:44 api: GET /v0/cities 200 41µs [memory] req_id=9a8c2dbc19ab8cba
+2026/12/07 10:54:44 api: GET /v0/cities 200 62µs [memory] req_id=f99428318537a2d3
+2026/12/07 10:54:44 api: GET /v0/cities 200 39µs [memory] req_id=00124fdf45177bcf
+2026/12/07 10:54:44 api: GET /v0/cities 200 41µs [memory] req_id=58a425db91426fb8
+2026/12/07 10:54:44 api: GET /v0/cities 200 47µs [memory] req_id=b78a2f7577178913
+2026/12/07 10:54:44 api: GET /v0/city/first-factory/status 404 112µs [memory] req_id=535762d9f2ccea64
+2026/12/07 10:54:44 api: GET /v0/cities 200 106µs [memory] req_id=fe7fce71e227618a
+2026/12/07 10:54:45 api: GET /v0/cities 200 34µs [memory] req_id=47b679e44f9a5bbd
+2026/12/07 10:54:45 api: GET /v0/cities 200 31µs [memory] req_id=29de396c3f805671
+2026/12/07 10:54:45 api: GET /v0/cities 200 30µs [memory] req_id=f8bac0406a5dd4a6
+2026/12/07 10:54:45 api: GET /v0/cities 200 30µs [memory] req_id=c9c4b7451d04b3f8
+2026/12/07 10:54:45 api: GET /v0/cities 200 28µs [memory] req_id=921549d402e7b891
+2026/12/07 10:54:45 api: GET /v0/cities 200 44µs [memory] req_id=933c5ec85a95a779
+2026/12/07 10:54:45 api: GET /v0/cities 200 43µs [memory] req_id=eaffd841cc6ae04c
+2026/12/07 10:54:45 api: GET /v0/cities 200 35µs [memory] req_id=da90b71cfd51530d
+2026/12/07 10:54:45 api: GET /v0/cities 200 48µs [memory] req_id=e4fd8d627ed19368
+2026/12/07 10:54:45 api: GET /v0/city/first-factory/status 404 100µs [memory] req_id=e89090bd8dd736ee
+2026/12/07 10:54:46 api: GET /v0/cities 200 35µs [memory] req_id=abcfe3508263401b
+2026/12/07 10:54:46 api: GET /v0/cities 200 141µs [memory] req_id=ac55f97214cfe675
+2026/12/07 10:54:46 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 17 more order(s) this tick (due-ness not evaluated): mol-dog-doctor, mol-dog-phantom-db, beads-health, cascade-nudge-on-blocker-close, cross-rig-deps, gate-sweep, jsonl-export, notify-on-human-gate-creation, (+9 more)
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 17 more order(s) this tick (due-ness not evaluated): mol-dog-doctor, mol-dog-phantom-db, beads-health, cascade-nudge-on-blocker-close, cross-rig-deps, gate-sweep, jsonl-export, notify-on-human-gate-creation, (+9 more)
+gc supervisor: startup phase=startup-orders elapsed=2.324s
+2026/12/07 10:54:46 api: GET /v0/cities 200 33µs [memory] req_id=d0d8cd49956afbb4
+2026/12/07 10:54:46 api: GET /v0/cities 200 36µs [memory] req_id=9f98c23aa22d38d6
+2026/12/07 10:54:46 api: GET /v0/cities 200 32µs [memory] req_id=3d8d73662c5c2708
+2026/12/07 10:54:46 api: GET /v0/cities 200 36µs [memory] req_id=f7d331f318d25503
+gc supervisor: route recovery (backstop): pass reason=startup legs=2 reads=2 candidates=0 restored=0 quarantined=0 off_plane_routed=0 partial=false took=377ms
+gc supervisor: startup phase=startup-route-recovery elapsed=377ms
+session reconciler: listing runtime sessions partially failed for dead cleanup; checking 0 visible session(s): tmux server unreachable: no tmux server running
+session reconciler: listing runtime sessions partially failed for closed-bead reap; checking 0 visible session(s): tmux server unreachable: no tmux server running
+session reconciler: scanning process table for orphaned runtimes: tmux list running: tmux server unreachable: no tmux server running
+2026/12/07 10:54:46 api: GET /v0/cities 200 97µs [memory] req_id=ac653c01f8db1b67
+2026/12/07 10:54:46 api: GET /v0/cities 200 38µs [memory] req_id=49c55f18c9f0640a
+2026/12/07 10:54:46 api: GET /v0/cities 200 38µs [memory] req_id=76a46f7234b8bd25
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:54:46 api: GET /v0/cities 200 33µs [memory] req_id=7e444d919c51a547
+2026/12/07 10:54:46 api: GET /v0/city/first-factory/status 404 100µs [memory] req_id=bd547c8dd0e6bbf8
+2026/12/07 10:54:47 api: GET /v0/cities 200 42µs [memory] req_id=293b4d6865ae4d67
+2026/12/07 10:54:47 api: GET /v0/cities 200 51µs [memory] req_id=69c32227564a0724
+2026/12/07 10:54:47 api: GET /v0/cities 200 31µs [memory] req_id=28e2ad7194c0b7a2
+gc supervisor: startup phase=startup elapsed=677ms
+gc supervisor: startup phase=convergence-startup elapsed=0s
+City started.
+gc supervisor: startup ready elapsed=3.39s
+gc supervisor: pool death check skipped due to partial session listing: tmux server unreachable: no tmux server running
+2026/12/07 10:54:47 api: GET /v0/cities 200 31µs [memory] req_id=e6d46248e4ea56d4
+2026/12/07 10:54:48 tmux state cache: refresh failed in 1.814709ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:48 api: GET /v0/city/first-factory/status 200 841.315ms [memory] req_id=f8cadccaa8a44a33
+2026/12/07 10:54:49 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 15 more order(s) this tick (due-ness not evaluated): gate-sweep, jsonl-export, notify-on-human-gate-creation, nudge-mail-sweep, nudge-on-route, order-tracking-sweep, orphan-sweep, prune-branches, (+7 more)
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 15 more order(s) this tick (due-ness not evaluated): gate-sweep, jsonl-export, notify-on-human-gate-creation, nudge-mail-sweep, nudge-on-route, order-tracking-sweep, orphan-sweep, prune-branches, (+7 more)
+session reconciler: listing runtime sessions partially failed for dead cleanup; checking 0 visible session(s): tmux server unreachable: no tmux server running
+session reconciler: listing runtime sessions partially failed for closed-bead reap; checking 0 visible session(s): tmux server unreachable: no tmux server running
+session reconciler: scanning process table for orphaned runtimes: tmux list running: tmux server unreachable: no tmux server running
+assignedWorkBeads: 0 beads (rigStores=1)
+gc supervisor: provider does not support session events (session liveness stays on patrol polling)
+gc supervisor: pool death check skipped due to partial session listing: tmux server unreachable: no tmux server running
+2026/12/07 10:54:50 api: GET /v0/city/first-factory/events 200 335µs [memory] req_id=7d0ee5b8220c5985
+2026/12/07 10:54:51 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 15 more order(s) this tick (due-ness not evaluated): orphan-sweep, prune-branches, reaper, renudge-stale-human-gates, spawn-storm-detect, wisp-compact, dolt-health, dolt-remotes-patrol, (+7 more)
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 15 more order(s) this tick (due-ness not evaluated): orphan-sweep, prune-branches, reaper, renudge-stale-human-gates, spawn-storm-detect, wisp-compact, dolt-health, dolt-remotes-patrol, (+7 more)
+session reconciler: listing runtime sessions partially failed for dead cleanup; checking 0 visible session(s): tmux server unreachable: no tmux server running
+session reconciler: listing runtime sessions partially failed for closed-bead reap; checking 0 visible session(s): tmux server unreachable: no tmux server running
+session reconciler: scanning process table for orphaned runtimes: tmux list running: tmux server unreachable: no tmux server running
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:54:52 worktreeSpecForBead: work bead ff-9x0 has gc.work_dir="/factory/pilot-runs/run-PDelfGdA/tests" with no worktree ownership metadata; treating as unmanaged
+2026/12/07 10:54:52 tmux state cache: refresh failed in 1.377709ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:53 api: GET /api/health 200 74µs [memory] req_id=2b190f867aa03533
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-test-author = 1
+scaleCheck: pilot-test-author = 2
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:54:57 tmux state cache: refresh failed in 1.411791ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:57 tmux state cache: refresh failed in 877.458µs: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:57 tmux state cache: refresh failed in 924.334µs: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:57 tmux state cache: refresh failed in 846.583µs: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:57 tmux state cache: refresh failed in 1.271375ms: runtime unavailable: liveness observation failed: no tmux server running
+session reconciler: provider-health registry unavailable for ""; treating as green
+session reconciler: provider-health registry unavailable for "cursor"; treating as green
+session lifecycle: op=start wave=0 session=core__control-dispatcher-ff-wisp-frp template=core.control-dispatcher outcome=start_enqueued duration=0s
+session lifecycle: op=start wave=0 session=pilot-test-author-ff-wisp-4zw template=pilot-test-author outcome=start_enqueued duration=0s
+session lifecycle: op=start wave=0 candidates=2 duration=2.046s
+2026/12/07 10:54:59 tmux state cache: refresh failed in 1.302583ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:59 tmux state cache: refresh failed in 852.625µs: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:59 tmux state cache: refresh failed in 2.714041ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:59 tmux state cache: refresh failed in 3.379834ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:59 session: scanning for orphaned runtimes for ff-wisp-frp (failing closed): tmux list running: tmux server unreachable: no tmux server running
+2026/12/07 10:54:59 tmux state cache: refresh failed in 1.469792ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:59 tmux state cache: refresh failed in 1.116792ms: runtime unavailable: liveness observation failed: no tmux server running
+2026/12/07 10:54:59 session: scanning for orphaned runtimes for ff-wisp-4zw (failing closed): tmux list running: tmux server unreachable: no tmux server running
+Woke session 'core.control-dispatcher'
+session lifecycle: op=start wave=0 session=core__control-dispatcher-ff-wisp-frp template=core.control-dispatcher outcome=success duration=50ms phases=[start_call=50ms]
+2026/12/07 10:55:01 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 17 more order(s) this tick (due-ness not evaluated): spawn-storm-detect, wisp-compact, dolt-health, dolt-remotes-patrol, mol-dog-backup, mol-dog-compactor, mol-dog-doctor, mol-dog-phantom-db, (+9 more)
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 17 more order(s) this tick (due-ness not evaluated): spawn-storm-detect, wisp-compact, dolt-health, dolt-remotes-patrol, mol-dog-backup, mol-dog-compactor, mol-dog-doctor, mol-dog-phantom-db, (+9 more)
+poolDesired: core.control-dispatcher = 1
+Draining session 'core__control-dispatcher-ff-wisp-frp': orphaned
+poolDesired: core.control-dispatcher = 1
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:55:05 api: GET /v0/city/first-factory/events 200 3.484ms [memory] req_id=d04edf7dacadfa26
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-test-author = 1
+scaleCheck: pilot-test-author = 1
+scaleCheck: core.control-dispatcher = 1
+session reconciler: provider-health registry unavailable for ""; treating as green
+session lifecycle: op=start wave=0 session=core__control-dispatcher-ff-wisp-btr template=core.control-dispatcher outcome=start_enqueued duration=0s
+Woke session 'core.control-dispatcher'
+session lifecycle: op=start wave=0 session=core__control-dispatcher-ff-wisp-btr template=core.control-dispatcher outcome=success duration=31ms phases=[start_call=31ms]
+2026/12/07 10:55:10 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 7 more order(s) this tick (due-ness not evaluated): nudge-mail-sweep, nudge-on-route, order-tracking-sweep, orphan-sweep, prune-branches, reaper, renudge-stale-human-gates
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 7 more order(s) this tick (due-ness not evaluated): nudge-mail-sweep, nudge-on-route, order-tracking-sweep, orphan-sweep, prune-branches, reaper, renudge-stale-human-gates
+2026/12/07 10:55:10 api: GET /v0/city/first-factory/events 200 3.125ms [memory] req_id=27de1e29091a2bc8
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:55:10 api: GET /v0/city/first-factory/events 200 1.342ms [memory] req_id=e8b1ef11e2522b46
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-test-author = 1
+scaleCheck: pilot-test-author = 1
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:55:13 beads cache: reconciled rig=plt beads=0 adds=0 updates=0 removes=0 took=150ms cadence=default
+gc supervisor: completions sweep: reason=startup converged 1 root(s) (+0 already-converged skipped), emitted 0 completion fact(s), took 0s (stores=2)
+2026/12/07 10:55:20 api: GET /v0/city/first-factory/events 200 2.806ms [memory] req_id=dc0ed5d3549a2f5e
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-test-author = 1
+scaleCheck: core.control-dispatcher = 1
+scaleCheck: pilot-test-author = 1
+session reconciler: starting pilot-test-author-ff-wisp-4zw: resuming session: session died during startup: session "pilot-test-author-ff-wisp-4zw"; diagnostic written to /factory/city/.gc/sessions/pilot-test-author-ff-wisp-4zw/start-stderr.log; last pane output:\ngc bd: answering from the city store\nError: usage limit reached for this billing period.\ncursor-guard: CLI exit 1; route held at <redacted>/cursor-guard/hold (no retry or fallback).\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nPane is dead (status 1, Mon Dec  7 10:55:03 2026)
+session lifecycle: op=start wave=0 session=pilot-test-author-ff-wisp-4zw template=pilot-test-author outcome=provider_error duration=24.07s phases=[start_call=24.07s] err=resuming session: session died during startup: session "pilot-test-author-ff-wisp-4zw"; diagnostic written to /factory/city/.gc/sessions/pilot-test-author-ff-wisp-4zw/start-stderr.log; last pane output:\ngc bd: answering from the city store\nError: usage limit reached for this billing period.\ncursor-guard: CLI exit 1; route held at <redacted>/cursor-guard/hold (no retry or fallback).\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nPane is dead (status 1, Mon Dec  7 10:55:03 2026)
+2026/12/07 10:55:25 api: GET /v0/city/first-factory/events 200 1.875ms [memory] req_id=aa9e64e0759b8b00
+2026/12/07 10:55:26 api: GET /v0/city/first-factory/events 200 1.397ms [memory] req_id=8114d052af4464c3
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-test-author = 1
+scaleCheck: pilot-test-author = 1
+scaleCheck: core.control-dispatcher = 1
+session reconciler: provider-health registry unavailable for "cursor"; treating as green
+session lifecycle: op=start wave=0 session=pilot-test-author-ff-wisp-61h template=pilot-test-author outcome=start_enqueued duration=0s
+2026/12/07 10:55:37 api: GET /v0/city/first-factory/events 200 2.752ms [memory] req_id=30ff82598e758d2e
+2026/12/07 10:55:38 api: GET /v0/city/first-factory/events 200 4.555ms [memory] req_id=04295e60fcc66572
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:55:39 worktreeSpecForBead: work bead ff-0yp has gc.work_dir="/factory/pilot-runs/run-PDelfGdA/tests" with no worktree ownership metadata; treating as unmanaged
+poolDesired: core.control-dispatcher = 1
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:55:41 api: GET /v0/city/first-factory/events 200 3.258ms [memory] req_id=0621deaaba97d15d
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+scaleCheck: core.control-dispatcher = 1
+gc supervisor: detached handoff orphan sweep (backstop): pass reason=startup legs=2 reads=2 candidates=0 restored=0 unresolved=0 partial=false took=769ms
+2026/12/07 10:55:50 api: GET /v0/city/first-factory/events 200 1.931ms [memory] req_id=07121e743b4db813
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:55:52 worktreeSpecForBead: work bead ff-1oz has gc.work_dir="/factory/pilot-runs/run-PDelfGdA/implementation" with no worktree ownership metadata; treating as unmanaged
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-implementer = 1
+scaleCheck: pilot-implementer = 1
+scaleCheck: core.control-dispatcher = 1
+session reconciler: provider-health registry unavailable for "cursor"; treating as green
+session lifecycle: op=start wave=0 session=pilot-implementer-ff-wisp-68a template=pilot-implementer outcome=start_enqueued duration=0s
+2026/12/07 10:56:13 beads cache: reconciled rig=plt beads=0 adds=0 updates=0 removes=0 took=179ms cadence=default
+Woke session 'pilot-test-author-1'
+session lifecycle: op=start wave=0 session=pilot-test-author-ff-wisp-61h template=pilot-test-author outcome=success duration=45.581s phases=[start_call=45.581s]
+2026/12/07 10:56:18 api: GET /v0/city/first-factory/events 200 2.531ms [memory] req_id=5352a4e506a5a960
+2026/12/07 10:56:18 api: GET /v0/city/first-factory/events 200 5.93ms [memory] req_id=7fe7436c7718244a
+2026/12/07 10:56:18 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 14 more order(s) this tick (due-ness not evaluated): orphan-sweep, prune-branches, reaper, renudge-stale-human-gates, spawn-storm-detect, wisp-compact, dolt-health, dolt-remotes-patrol, (+6 more)
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 14 more order(s) this tick (due-ness not evaluated): orphan-sweep, prune-branches, reaper, renudge-stale-human-gates, spawn-storm-detect, wisp-compact, dolt-health, dolt-remotes-patrol, (+6 more)
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: pilot-implementer = 1
+poolDesired: core.control-dispatcher = 1
+scaleCheck: core.control-dispatcher = 1
+scaleCheck: pilot-implementer = 1
+Draining session 'pilot-test-author-ff-wisp-61h': orphaned
+2026/12/07 10:56:23 api: GET /v0/city/first-factory/events 200 3.129ms [memory] req_id=8256807e49a590c8
+2026/12/07 10:56:23 gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 1 more order(s) this tick (due-ness not evaluated): order-tracking-sweep
+gc: order dispatch: per-tick budget 4 spent; the rotation did not reach 1 more order(s) this tick (due-ness not evaluated): order-tracking-sweep
+2026/12/07 10:56:23 api: GET /v0/city/first-factory/events 200 5.315ms [memory] req_id=3f5a09ee25c79d8b
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-implementer = 1
+scaleCheck: pilot-implementer = 1
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:56:26 api: GET /v0/city/first-factory/events 200 5.126ms [memory] req_id=adfde689dbbb5d07
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-implementer = 1
+scaleCheck: pilot-implementer = 1
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:56:30 api: GET /v0/city/first-factory/events 200 2.814ms [memory] req_id=b93e0ab02d745524
+session reconciler: reaped process-table orphan pid=16522 session=ff-wisp-61h
+session reconciler: swept 1 process-table orphan runtime(s)
+2026/12/07 10:56:30 api: GET /v0/city/first-factory/events 200 5.466ms [memory] req_id=f254dab59db6fd09
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-implementer = 1
+scaleCheck: core.control-dispatcher = 1
+scaleCheck: pilot-implementer = 1
+session reconciler: starting pilot-implementer-ff-wisp-68a: resuming session: session died during startup: session "pilot-implementer-ff-wisp-68a"
+session lifecycle: op=start wave=0 session=pilot-implementer-ff-wisp-68a template=pilot-implementer outcome=provider_error duration=45.314s phases=[start_call=45.314s] err=resuming session: session died during startup: session "pilot-implementer-ff-wisp-68a"
+2026/12/07 10:56:43 api: GET /v0/city/first-factory/events 200 7.201ms [memory] req_id=5ee0a89840eac3cb
+2026/12/07 10:56:43 api: GET /v0/city/first-factory/events 200 2.658ms [memory] req_id=c6a618d88ff7a867
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+poolDesired: pilot-implementer = 1
+scaleCheck: core.control-dispatcher = 1
+scaleCheck: pilot-implementer = 1
+session reconciler: provider-health registry unavailable for "cursor"; treating as green
+session lifecycle: op=start wave=0 session=pilot-implementer-ff-wisp-7qc template=pilot-implementer outcome=start_enqueued duration=0s
+2026/12/07 10:56:50 api: GET /v0/city/first-factory/events 200 5.144ms [memory] req_id=95ea805ef0f34dfb
+2026/12/07 10:56:51 api: GET /v0/city/first-factory/events 200 2.831ms [memory] req_id=3eed731c7f5e1bee
+assignedWorkBeads: 0 beads (rigStores=1)
+poolDesired: core.control-dispatcher = 1
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:56:55 api: GET /v0/city/first-factory/events 200 5.51ms [memory] req_id=5281f791700dbb33
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:56:57 worktreeSpecForBead: work bead ff-7h3 has gc.work_dir="/factory/pilot-runs/run-PDelfGdA/implementation" with no worktree ownership metadata; treating as unmanaged
+poolDesired: core.control-dispatcher = 1
+scaleCheck: core.control-dispatcher = 1
+2026/12/07 10:57:14 beads cache: reconciled rig=plt beads=0 adds=0 updates=0 removes=0 took=169ms cadence=default
+2026/12/07 10:57:20 api: GET /v0/city/first-factory/events 200 4.936ms [memory] req_id=83832dc746f2ceb3
+assignedWorkBeads: 0 beads (rigStores=1)
+2026/12/07 10:57:22 api: GET /v0/city/first-factory/events/stream 200 2m16.801266s [memory] req_id=1252fdcb6b64c3c0
+Draining session 'core__control-dispatcher-ff-wisp-btr': orphaned

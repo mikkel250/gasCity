@@ -1,0 +1,26 @@
+name: gascity-factory
+
+services:
+  city:
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
+    init: true
+    stop_grace_period: 45s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - city-data:/factory
+      - city-home:/home/factory
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "-o", "/dev/null", "http://127.0.0.1:8372/v0/city/first-factory/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 45s
+
+volumes:
+  city-data:
+  city-home:

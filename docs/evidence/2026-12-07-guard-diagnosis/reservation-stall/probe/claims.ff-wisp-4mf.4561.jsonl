@@ -1,0 +1,2 @@
+{"schema_version":"1","ok":true,"command":"hook","action":"work","reason":"claimed","bead_id":"ff-42z","assignee":"ff-wisp-4mf","route":"pilot-test-author","root_bead_id":"ff-e2h"}
+{"schema_version":"1","ok":true,"command":"hook","action":"drain","reason":"no_work","drain_acknowledged":true}

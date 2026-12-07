@@ -1,0 +1,8 @@
+6826 start ff-wisp-euq
+6826 returned 1
+4471 start ff-wisp-tux
+4471 HUP
+4471 returned 0
+24239 start ff-wisp-39m
+24239 HUP
+24239 returned 0

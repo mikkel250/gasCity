@@ -1,0 +1,14 @@
+gc bd: answering from the city store
+Workflow ff-7ht: in_progress (pending)
+gc bd: answering from the city store
+ff-2am	open	-	Normalize surrounding whitespace in catalog codes
+ff-4x7	open	-	Finalize scope for Normalize surrounding whitespace in catalog codes
+ff-8s1	open	-	Step spec for Normalize surrounding whitespace in catalog codes
+ff-9ls	open	-	Write the failing catalog whitespace test
+ff-atr	open	-	Finalize scope for Write the failing catalog whitespace test
+ff-jx1	open	-	Catalog whitespace pilot
+ff-km0	open	-	Normalize surrounding whitespace in catalog codes
+ff-t6z	open	-	Finalize workflow
+ff-3j5	open	-	Write the failing catalog whitespace test
+ff-w5c	open	-	Step spec for Write the failing catalog whitespace test
+Artifacts: /factory/pilot-runs/run-gXcDTkFz/artifacts

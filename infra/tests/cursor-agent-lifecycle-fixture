@@ -1,0 +1,62 @@
+#!/usr/bin/python3
+"""Offline fake Cursor. Track a real long-lived CLI, child and grandchild in its tty.
+
+None terminates just because its parent exited. Do not put session/model output or
+raw environment in evidence. The installed GC, not this fixture, controls teardown.
+"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+probe = Path('/factory/guard-lifecycle')
+state = Path('/factory/city/.gc/runtime/cursor-guard')
+conversation = 'b97ea24e-a430-4039-b1ed-a526eced971c'  # synthetic provider hook ID
+
+
+def identity(pid):
+    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return dict(pid=pid, start=fields[19], pgid=int(fields[2]), sid=int(fields[3]))
+
+
+def emit(file, value):
+    with (probe / file).open('a') as out:
+        out.write(json.dumps(dict(value, at_unix=time.time())) + '\n')
+
+
+args = sys.argv[1:]
+if args in (['--version'], ['--help']):
+    print('offline-lifecycle-fixture')
+    sys.exit(0)
+if args in (['status'], ['login'], ['models']):
+    print('offline-account:' + args[0])
+    sys.exit(0)
+if args[:1] == ['fixture-child'] and len(args) == 2:
+    grandchild = subprocess.Popen(['/bin/sleep', 'infinity'])
+    emit('tree.jsonl', dict(call=args[1], child=identity(os.getpid()), grandchild=identity(grandchild.pid)))
+    sys.exit(grandchild.wait())
+
+call = str(os.getpid())
+start = (state / 'last-cli').read_text().splitlines()[0] if (state / 'last-cli').is_file() else ''
+parent = os.getppid()
+guarded = (state / 'inflight').is_dir() and start == f'start {parent}'
+if args == ['--model', 'composer-2.5', 'fixture-inject-quota'] and guarded and not os.environ.get('GC_SESSION_ID'):
+    emit('injected.jsonl', dict(guarded=True, mode='synthetic-operator-test', argv=args))
+    sys.exit(1)
+emit('calls.jsonl', dict(call=call, wrapper=identity(parent), cli=identity(os.getpid()), guarded=guarded,
+                        session=os.environ.get('GC_SESSION_ID'), argv=args, tty=all(os.isatty(i) for i in (0, 1, 2))))
+if not guarded or os.environ.get('GC_TEMPLATE') != 'cursor-smoke':
+    sys.exit('unrecognized or unguarded lifecycle invocation')
+subprocess.run(['gc', '--city', '/factory/city', 'prime', '--hook'], check=True,
+               input=json.dumps(dict(hook_event_name='sessionStart', conversation_id=conversation)).encode(),
+               stdout=subprocess.DEVNULL, timeout=15)
+subprocess.Popen([sys.executable, __file__, 'fixture-child', call])
+print('❯ ', flush=True)
+# Use real signal termination, not a made-up successful exit on tty teardown.
+for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, signal.SIG_DFL)
+while True:
+    time.sleep(60)

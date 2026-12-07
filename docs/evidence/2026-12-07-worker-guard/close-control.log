@@ -1,0 +1,9 @@
+Lifecycle evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gc-worker-lifecycle.NMvmbfWU
+gc bd: answering from the city store
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gc-worker-lifecycle.NMvmbfWU/candidate'
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+gc bd: answering from the city store
+Passed: lifecycle, installed preimage restored, city left suspended.
+Lifecycle exit 0: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gc-worker-lifecycle.NMvmbfWU

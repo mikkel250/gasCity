@@ -1,0 +1,29 @@
+[
+  {
+    "id": "44146397-775b-5662-ad7f-c92fd6bba0ef",
+    "issue_id": "ff-rx5",
+    "event_type": "updated",
+    "actor": "controller",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T11:52:38Z"
+  },
+  {
+    "id": "c0c3ab3a-48ab-5f45-80e8-16945443814e",
+    "issue_id": "ff-rx5",
+    "event_type": "closed",
+    "actor": "core.control-dispatcher",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T11:52:04Z"
+  },
+  {
+    "id": "d13359db-33ca-5f07-b104-6275d838c985",
+    "issue_id": "ff-rx5",
+    "event_type": "created",
+    "actor": "Gas City Pilot",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T11:49:29Z"
+  }
+]

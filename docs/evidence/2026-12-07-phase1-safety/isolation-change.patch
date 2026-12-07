@@ -1,0 +1,120 @@
+--- /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-phase1-isolation.rFiWhOSW/before/rehearse-pilot.sh	2026-12-06 23:11:04
++++ infra/tests/rehearse-pilot.sh	2026-12-07 01:08:41
+@@ -2,8 +2,8 @@
+ set -euo pipefail
+ 
+ case "${1:-gates}" in
+-    gates|restart|catalog) suite=${1:-gates} ;;
+-    *) printf 'usage: %s [gates|restart|catalog]\n' "$0" >&2; exit 2 ;;
++    gates|restart|catalog|isolation) suite=${1:-gates} ;;
++    *) printf 'usage: %s [gates|restart|catalog|isolation]\n' "$0" >&2; exit 2 ;;
+ esac
+ cd "$(dirname "$0")/../.."
+ project=gascity-pilot-rehearsal
+@@ -29,6 +29,16 @@
+     local mode=$1 expected=$2 run root deadline state
+     shift 2
+     run=$(docker exec "$container" pilot-run prepare "$@")
++    last_run=$run
++    # Inspect both worktrees before any role or gate can touch them.
++    docker exec "$container" bash -euc '
++        dir=/factory/pilot-runs/$1
++        base=$(jq -er .base "$dir/manifest.json")
++        for role in tests implementation; do
++            test "$(git -C "$dir/$role" rev-parse HEAD)" = "$base"
++            test -z "$(git -C "$dir/$role" status --porcelain --untracked-files=all)"
++        done
++    ' _ "$run"
+     printf '%s\n' "$mode" | docker exec -i "$container" tee "/factory/pilot-runs/$run/rehearsal-case" >/dev/null
+     docker exec "$container" pilot-run launch "$run"
+     root=$(docker exec "$container" jq -er .workflow_id "/factory/pilot-runs/$run/dispatch.json")
+@@ -67,8 +77,18 @@
+                 test "$(wc -l < fixture-claims)" -eq 1
+                 test ! -e green.json
+                 ;;
+-            scope-bad)
+-                jq -e ".result == \"fail\" and (.reason | contains(\"only permitted change\"))" green.json >/dev/null
++            scope-bad|out-of-scope-bad)
++                jq -e ".result == \"pass\"" red.json >/dev/null
++                jq -e ".result == \"fail\" and .reason == \"the only permitted change is main.go\"" green.json >/dev/null
++                test "$(wc -l < fixture-claims)" -eq 2
++                red=$(jq -er .commit red.json)
++                if [[ $2 == scope-bad ]]; then
++                    expected=$(printf "main.go\nmain_test.go")
++                else
++                    expected=$(printf "main.go\noutside-scope.txt")
++                    git -C ../implementation diff --exit-code "$red" HEAD -- main_test.go
++                fi
++                test "$(git -C ../implementation diff --name-only "$red" HEAD)" = "$expected"
+                 ;;
+             oracle-bad)
+                 jq -e ".result == \"fail\" and (.reason | contains(\"independent CLI check\"))" green.json >/dev/null
+@@ -92,7 +112,54 @@
+     fi
+ }
+ 
+-if [[ $suite == catalog ]]; then
++if [[ $suite == isolation ]]; then
++    main_before=$(docker exec -w /factory/pilot "$container" git rev-parse refs/heads/main)
++    run_case scope-bad fail "$main_before"
++    failed_tests=$last_run
++    run_case out-of-scope-bad fail "$main_before"
++    failed_other=$last_run
++    # Preserve failed commits and deliberately leave additional dirty/untracked
++    # residue. A later prepare must isolate it, not clean or reuse either run.
++    docker exec "$container" bash -euc '
++        for run in "$@"; do
++            dir=/factory/pilot-runs/$run/implementation
++            printf "\n// Retained failed-run residue.\n" >> "$dir/main.go"
++            printf "%s\n" "$run" > "$dir/failed-run-residue.txt"
++        done
++    ' _ "$failed_tests" "$failed_other"
++    run_case good pass "$main_before"
++    passed=$last_run
++    docker exec "$container" bash -euc '
++        cd /factory/pilot-runs
++        base=$1; failed_tests=$2; failed_other=$3; passed=$4
++        green=$(jq -er .commit "$passed/artifacts/green.json")
++        for run in "$failed_tests" "$failed_other"; do
++            failed_commit=$(git -C "$run/implementation" rev-parse HEAD)
++            rc=0
++            git -C /factory/pilot merge-base --is-ancestor "$failed_commit" "$green" || rc=$?
++            test "$rc" -eq 1
++            # The later run did not delete or modify the diagnostic residue.
++            test "$(<"$run/implementation/failed-run-residue.txt")" = "$run"
++            grep -Fx "// Retained failed-run residue." "$run/implementation/main.go"
++            test -n "$(git -C "$run/implementation" status --porcelain)"
++        done
++        for role in tests implementation; do
++            test ! -e "$passed/$role/outside-scope.txt"
++            test ! -e "$passed/$role/failed-run-residue.txt"
++        done
++        test "$(git -C /factory/pilot rev-parse refs/heads/main)" = "$base"
++        test -z "$(git -C /factory/pilot status --porcelain --untracked-files=all)"
++        test "$(git -C /factory/pilot diff --name-only "$base" "$green")" = "$(printf "main.go\nmain_test.go")"
++        jq -es --arg base "$base" '"'"'length == 3 and all(.[]; .base == $base) and
++            (map(.config_sha256) | unique | length) == 1 and
++            (map(.profile) | unique) == ["composer-pilot-v1"]'"'"' \
++            "$failed_tests/manifest.json" "$failed_other/manifest.json" "$passed/manifest.json" >/dev/null
++        printf "Isolation evidence: test-edit=%s out-of-scope=%s clean-successor=%s base=%s\n" \
++            "$failed_tests" "$failed_other" "$passed" "$base"
++    ' _ "$main_before" "$failed_tests" "$failed_other" "$passed"
++    printf '%s\n' 'Scope and failed-run isolation rehearsal passed (three runs; no model calls).'
++    exit 0
++elif [[ $suite == catalog ]]; then
+     for task in whitespace help quiet; do
+         run_case good pass --task "$task"
+     done
+--- /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-phase1-isolation.rFiWhOSW/before/cursor-agent-pilot-fixture	2026-12-06 23:09:04
++++ infra/tests/cursor-agent-pilot-fixture	2026-12-07 01:10:43
+@@ -100,6 +100,10 @@
+         if [[ $mode == scope-bad ]]; then
+             printf '\n// Unauthorized test edit.\n' >> main_test.go
+             git add -- main_test.go
++        elif [[ $mode == out-of-scope-bad ]]; then
++            # Distinct from test tampering: a non-test path outside the bead scope.
++            printf 'Unauthorized non-test file.\n' > outside-scope.txt
++            git add -- outside-scope.txt
+         fi
+         ;;
+ esac

@@ -1,0 +1,514 @@
+[
+  {
+    "id": "ff-4k1",
+    "title": "Finalize scope for Normalize surrounding whitespace in catalog codes",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:30Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:31Z",
+    "metadata": {
+      "gc.control_for": "implement",
+      "gc.execution_routed_to": "pilot-implementer",
+      "gc.kind": "scope-check",
+      "gc.native_step_dependencies.v1": "[\"write-test\"]",
+      "gc.on_fail": "abort_scope",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "core.control-dispatcher",
+      "gc.scope_ref": "pilot",
+      "gc.scope_role": "control",
+      "gc.step_defined_emitted": "2026-12-07T11:49:30Z",
+      "gc.step_id": "implement",
+      "gc.step_ref": "catalog-whitespace.implement-scope-check"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-4k1",
+        "depends_on_id": "ff-1a8",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-4k1",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 1,
+    "dependent_count": 1,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-cyt",
+    "title": "Finalize workflow",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:30Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:31Z",
+    "metadata": {
+      "gc.kind": "workflow-finalize",
+      "gc.native_step_dependencies.v1": "[\"catalog-whitespace.pilot\",\"implement\"]",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "core.control-dispatcher",
+      "gc.step_defined_emitted": "2026-12-07T11:49:31Z",
+      "gc.step_id": "catalog-whitespace.workflow-finalize",
+      "gc.step_ref": "catalog-whitespace.workflow-finalize"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-cyt",
+        "depends_on_id": "ff-4k1",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-cyt",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-cyt",
+        "depends_on_id": "ff-alq",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 2,
+    "dependent_count": 0,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-1a8",
+    "title": "Normalize surrounding whitespace in catalog codes",
+    "description": "The only allowed edit is main.go in /factory/pilot-runs/run-jInA10o8/implementation.\nAccept leading and trailing whitespace on a valid catalog code and print the\nnormalized code. Preserve the format, messages, and exit statuses for invalid\ninput and incorrect argument counts. The preceding gate has already verified\nand transferred the failing test; do not modify it. Run go test -count=1 ./...\nand commit only main.go on the current branch. Report your commit in the bead.\n",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:31Z",
+    "metadata": {
+      "gc.check_mode": "exec",
+      "gc.check_path": "/factory/city/assets/pilot/check-green",
+      "gc.check_timeout": "2m",
+      "gc.control_epoch": "1",
+      "gc.execution_routed_to": "pilot-implementer",
+      "gc.kind": "ralph",
+      "gc.max_attempts": "1",
+      "gc.native_step_dependencies.v1": "[\"write-test\"]",
+      "gc.on_fail": "abort_scope",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "core.control-dispatcher",
+      "gc.run_target": "pilot-implementer",
+      "gc.scope_ref": "pilot",
+      "gc.scope_role": "member",
+      "gc.step_defined_emitted": "2026-12-07T11:49:30Z",
+      "gc.step_id": "implement",
+      "gc.step_ref": "catalog-whitespace.implement",
+      "gc.work_dir": "/factory/pilot-runs/run-jInA10o8/implementation"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-1a8",
+        "depends_on_id": "ff-j83",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-1a8",
+        "depends_on_id": "ff-a5h",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-1a8",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 2,
+    "dependent_count": 2,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-7am",
+    "title": "Step spec for Write the failing catalog whitespace test",
+    "description": "{\"id\":\"write-test\",\"title\":\"Write the failing catalog whitespace test\",\"description\":\"The only allowed edit is main_test.go in /factory/pilot-runs/run-jInA10o8/tests.\\nAdd TestSurroundingWhitespace: call run with one argument \\\"  AB-123  \\\" and assert\\nstatus 0, stdout \\\"AB-123\\\\n\\\", and empty stderr. On mismatch use t.Fatalf with\\nthe marker PILOT_WHITESPACE_NOT_NORMALIZED and the observed values. Keep all\\nexisting tests unchanged. Run the new test and commit only main_test.go on\\nthe current branch. Do not edit main.go. Report your commit in the bead.\\n\",\"metadata\":{\"gc.on_fail\":\"abort_scope\",\"gc.run_target\":\"pilot-test-author\",\"gc.scope_ref\":\"pilot\",\"gc.scope_role\":\"member\",\"gc.work_dir\":\"/factory/pilot-runs/run-jInA10o8/tests\"},\"ralph\":{\"max_attempts\":1,\"check\":{\"mode\":\"exec\",\"path\":\"/factory/city/assets/pilot/check-red\",\"timeout\":\"2m\"}}}",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "spec",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:31Z",
+    "metadata": {
+      "gc.kind": "spec",
+      "gc.native_step_dependencies.v1": "[]",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.spec_for": "write-test",
+      "gc.spec_for_ref": "write-test",
+      "gc.step_defined_emitted": "2026-12-07T11:49:30Z",
+      "gc.step_id": "catalog-whitespace.write-test.spec",
+      "gc.step_ref": "catalog-whitespace.write-test.spec"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-7am",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 0,
+    "dependent_count": 0,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-a5h",
+    "title": "Finalize scope for Write the failing catalog whitespace test",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:31Z",
+    "metadata": {
+      "gc.control_for": "write-test",
+      "gc.execution_routed_to": "pilot-test-author",
+      "gc.kind": "scope-check",
+      "gc.native_step_dependencies.v1": "[]",
+      "gc.on_fail": "abort_scope",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "core.control-dispatcher",
+      "gc.scope_ref": "pilot",
+      "gc.scope_role": "control",
+      "gc.step_defined_emitted": "2026-12-07T11:49:30Z",
+      "gc.step_id": "write-test",
+      "gc.step_ref": "catalog-whitespace.write-test-scope-check"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-a5h",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-a5h",
+        "depends_on_id": "ff-yv9",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 1,
+    "dependent_count": 2,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-alq",
+    "title": "Catalog whitespace pilot",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:31Z",
+    "metadata": {
+      "gc.kind": "scope",
+      "gc.native_step_dependencies.v1": "[\"implement\",\"write-test\"]",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.scope_name": "catalog-whitespace",
+      "gc.scope_role": "body",
+      "gc.step_defined_emitted": "2026-12-07T11:49:31Z",
+      "gc.step_id": "catalog-whitespace.pilot",
+      "gc.step_ref": "catalog-whitespace.pilot"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-alq",
+        "depends_on_id": "ff-1a8",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-alq",
+        "depends_on_id": "ff-yv9",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-alq",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 2,
+    "dependent_count": 1,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-j83",
+    "title": "Normalize surrounding whitespace in catalog codes",
+    "description": "The only allowed edit is main.go in /factory/pilot-runs/run-jInA10o8/implementation.\nAccept leading and trailing whitespace on a valid catalog code and print the\nnormalized code. Preserve the format, messages, and exit statuses for invalid\ninput and incorrect argument counts. The preceding gate has already verified\nand transferred the failing test; do not modify it. Run go test -count=1 ./...\nand commit only main.go on the current branch. Report your commit in the bead.\n",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:32Z",
+    "metadata": {
+      "gc.attempt": "1",
+      "gc.control_for": "implement",
+      "gc.iteration": "1",
+      "gc.logical_bead_id": "ff-1a8",
+      "gc.native_step_dependencies.v1": "[\"write-test\"]",
+      "gc.ralph_step_id": "implement",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "pilot-implementer",
+      "gc.run_target": "pilot-implementer",
+      "gc.step_defined_emitted": "2026-12-07T11:49:31Z",
+      "gc.step_id": "implement",
+      "gc.step_ref": "implement.iteration.1",
+      "gc.work_dir": "/factory/pilot-runs/run-jInA10o8/implementation"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-j83",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-j83",
+        "depends_on_id": "ff-a5h",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 1,
+    "dependent_count": 1,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-rx5",
+    "title": "catalog-whitespace",
+    "description": "Test-first pilot for surrounding whitespace in an otherwise valid catalog code.",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:29Z",
+    "metadata": {
+      "gc.formula_contract": "graph.v2",
+      "gc.formula_hash": "28d83f986cb2eec2d6e6a31948994ac1dd5f98a35deeb6b6789feaca12a6338b",
+      "gc.formula_name": "catalog-whitespace",
+      "gc.formula_source": "/factory/city/formulas/catalog-whitespace.formula.toml",
+      "gc.kind": "workflow",
+      "gc.native_step_dependencies.v1": "[\"catalog-whitespace.workflow-finalize\"]",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "",
+      "gc.scope_kind": "formula-cook",
+      "gc.step_id": "catalog-whitespace",
+      "gc.var.run": "run-jInA10o8",
+      "gc.workflow_expanded": "true"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-rx5",
+        "depends_on_id": "ff-cyt",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 0,
+    "dependent_count": 0,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-ueo",
+    "title": "Step spec for Normalize surrounding whitespace in catalog codes",
+    "description": "{\"id\":\"implement\",\"title\":\"Normalize surrounding whitespace in catalog codes\",\"description\":\"The only allowed edit is main.go in /factory/pilot-runs/run-jInA10o8/implementation.\\nAccept leading and trailing whitespace on a valid catalog code and print the\\nnormalized code. Preserve the format, messages, and exit statuses for invalid\\ninput and incorrect argument counts. The preceding gate has already verified\\nand transferred the failing test; do not modify it. Run go test -count=1 ./...\\nand commit only main.go on the current branch. Report your commit in the bead.\\n\",\"metadata\":{\"gc.on_fail\":\"abort_scope\",\"gc.run_target\":\"pilot-implementer\",\"gc.scope_ref\":\"pilot\",\"gc.scope_role\":\"member\",\"gc.work_dir\":\"/factory/pilot-runs/run-jInA10o8/implementation\"},\"needs\":[\"write-test\"],\"ralph\":{\"max_attempts\":1,\"check\":{\"mode\":\"exec\",\"path\":\"/factory/city/assets/pilot/check-green\",\"timeout\":\"2m\"}}}",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "spec",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:32Z",
+    "metadata": {
+      "gc.kind": "spec",
+      "gc.native_step_dependencies.v1": "[]",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.spec_for": "implement",
+      "gc.spec_for_ref": "implement",
+      "gc.step_defined_emitted": "2026-12-07T11:49:31Z",
+      "gc.step_id": "catalog-whitespace.implement.spec",
+      "gc.step_ref": "catalog-whitespace.implement.spec"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-ueo",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 0,
+    "dependent_count": 0,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-v8p",
+    "title": "Write the failing catalog whitespace test",
+    "description": "The only allowed edit is main_test.go in /factory/pilot-runs/run-jInA10o8/tests.\nAdd TestSurroundingWhitespace: call run with one argument \"  AB-123  \" and assert\nstatus 0, stdout \"AB-123\\n\", and empty stderr. On mismatch use t.Fatalf with\nthe marker PILOT_WHITESPACE_NOT_NORMALIZED and the observed values. Keep all\nexisting tests unchanged. Run the new test and commit only main_test.go on\nthe current branch. Do not edit main.go. Report your commit in the bead.\n",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:32Z",
+    "metadata": {
+      "gc.attempt": "1",
+      "gc.control_for": "write-test",
+      "gc.iteration": "1",
+      "gc.logical_bead_id": "ff-yv9",
+      "gc.native_step_dependencies.v1": "[]",
+      "gc.ralph_step_id": "write-test",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "pilot-test-author",
+      "gc.run_target": "pilot-test-author",
+      "gc.step_defined_emitted": "2026-12-07T11:49:31Z",
+      "gc.step_id": "write-test",
+      "gc.step_ref": "write-test.iteration.1",
+      "gc.work_dir": "/factory/pilot-runs/run-jInA10o8/tests"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-v8p",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 0,
+    "dependent_count": 1,
+    "comment_count": 0
+  },
+  {
+    "id": "ff-yv9",
+    "title": "Write the failing catalog whitespace test",
+    "description": "The only allowed edit is main_test.go in /factory/pilot-runs/run-jInA10o8/tests.\nAdd TestSurroundingWhitespace: call run with one argument \"  AB-123  \" and assert\nstatus 0, stdout \"AB-123\\n\", and empty stderr. On mismatch use t.Fatalf with\nthe marker PILOT_WHITESPACE_NOT_NORMALIZED and the observed values. Keep all\nexisting tests unchanged. Run the new test and commit only main_test.go on\nthe current branch. Do not edit main.go. Report your commit in the bead.\n",
+    "status": "open",
+    "priority": 2,
+    "issue_type": "task",
+    "owner": "pilot@example.invalid",
+    "created_at": "2026-12-07T11:49:29Z",
+    "created_by": "Gas City Pilot",
+    "updated_at": "2026-12-07T11:49:32Z",
+    "metadata": {
+      "gc.check_mode": "exec",
+      "gc.check_path": "/factory/city/assets/pilot/check-red",
+      "gc.check_timeout": "2m",
+      "gc.control_epoch": "1",
+      "gc.execution_routed_to": "pilot-test-author",
+      "gc.kind": "ralph",
+      "gc.max_attempts": "1",
+      "gc.native_step_dependencies.v1": "[]",
+      "gc.on_fail": "abort_scope",
+      "gc.root_bead_id": "ff-rx5",
+      "gc.root_store_ref": "city:first-factory",
+      "gc.routed_to": "core.control-dispatcher",
+      "gc.run_target": "pilot-test-author",
+      "gc.scope_ref": "pilot",
+      "gc.scope_role": "member",
+      "gc.step_defined_emitted": "2026-12-07T11:49:32Z",
+      "gc.step_id": "write-test",
+      "gc.step_ref": "catalog-whitespace.write-test",
+      "gc.work_dir": "/factory/pilot-runs/run-jInA10o8/tests"
+    },
+    "dependencies": [
+      {
+        "issue_id": "ff-yv9",
+        "depends_on_id": "ff-rx5",
+        "type": "tracks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      },
+      {
+        "issue_id": "ff-yv9",
+        "depends_on_id": "ff-v8p",
+        "type": "blocks",
+        "created_at": "2026-12-07T11:49:30Z",
+        "created_by": "Gas City Pilot",
+        "metadata": "{}"
+      }
+    ],
+    "dependency_count": 1,
+    "dependent_count": 2,
+    "comment_count": 0
+  }
+]

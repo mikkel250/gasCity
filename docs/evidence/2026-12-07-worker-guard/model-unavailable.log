@@ -1,0 +1,29 @@
+Guard rehearsal evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.99i4ShOA
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.99i4ShOA/pilot-run'
+Preparing worktree (new branch 'pilot/run-UMJRYY0S/tests')
+HEAD is now at 1f97711 Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-UMJRYY0S/implementation')
+HEAD is now at 1f97711 Record Gas City rig bootstrap metadata
+gc bd: answering from the city store
+gc bd: answering from the city store
+cursor-guard: usage: cursor-guard status
+cursor-guard: route held; inspect cursor-guard status and /factory/city/.gc/runtime/cursor-guard/hold
+cursor-guard: route held; inspect cursor-guard status and /factory/city/.gc/runtime/cursor-guard/hold
+2026/12/07 19:43:08 tmux state cache: refresh failed in 1.198625ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+pilot-run: launch already attempted; inspect /factory/pilot-runs/run-UMJRYY0S/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-B67mR9FE/tests')
+HEAD is now at 1f97711 Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-B67mR9FE/implementation')
+HEAD is now at 1f97711 Record Gas City rig bootstrap metadata
+pilot-run: guard active or held; no pilot dispatched
+2026/12/07 19:43:10 tmux state cache: refresh failed in 1.052458ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+2026/12/07 19:43:10 tmux state cache: refresh failed in 1.293458ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Guard rehearsal passed: layout=command mode=model-unavailable cycle=restart; original workflow pass.
+gc bd: answering from the city store
+Guard rehearsal exit: 0; evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.99i4ShOA

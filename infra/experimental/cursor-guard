@@ -1,0 +1,106 @@
+#!/bin/bash
+# EXPERIMENTAL: tested only with offline fixtures; not installed or enabled.
+# Preserve Cursor's terminal/arguments; latch non-signal CLI failures before GC
+# can retry. This is not an error-text classifier or an alternative provider.
+set -euo pipefail
+city=/factory/city
+state="$city/.gc/runtime/cursor-guard"
+cli=/opt/cursor-agent/cursor-agent
+fail() { printf 'cursor-guard: %s\n' "$*" >&2; exit 75; }
+
+# Metadata probes are harmless, including while held. Never bypass on a mixed
+# argument list (for example --version plus a prompt).
+if [[ $# == 1 && ( $1 == --version || $1 == --help ) ]]; then
+    exec "$cli" "$@"
+fi
+if [[ ${1:-} == status ]]; then
+    [[ $# == 1 ]] || fail 'usage: cursor-guard status'
+    if [[ -e $state/hold ]]; then
+        [[ -f $state/hold/incident.json ]] || fail "held with incomplete evidence: $state/hold"
+        jq . "$state/hold/incident.json"
+    elif [[ -e $state/inflight ]]; then
+        printf '{"guard":"inflight","note":"active or interrupted invocation; not clear"}\n'
+    else
+        printf '{"guard":"clear","note":"does not imply city is resumed"}\n'
+    fi
+    exit 0
+fi
+
+umask 077
+mkdir -p "$state"
+exec 9>"$state/lock"
+# The baseline admits one model role at a time. Serializing the check and CLI
+# lifetime also prevents a queued wrapper from racing the failure latch.
+flock -n 9 || fail 'another guarded invocation or recovery is active'
+
+suspend_city() {
+    # Native per-clone runtime preference; does not rewrite agent/config files.
+    timeout --kill-after=2s 10s gc --city "$city" suspend --json
+}
+if [[ -e $state/inflight ]]; then
+    # Holding the lock here means no previous guarded invocation still owns
+    # it. Preserve an abandoned reservation; do not treat it as a clean exit.
+    suspend_city >&2 || true
+    fail "abandoned reservation: $state/inflight; manual inspection required"
+fi
+if [[ ${1:-} == clear ]]; then
+    [[ $# == 4 && $3 == --reason && -n $4 ]] || fail 'usage: cursor-guard clear INCIDENT_ID --reason TEXT'
+    [[ -d $state/hold && -f $state/hold/incident.json ]] || fail 'no complete hold to acknowledge'
+    incident=$(jq -er '.id | select(type == "string" and length > 0)' "$state/hold/incident.json")
+    [[ $2 == "$incident" && $incident =~ ^[a-zA-Z0-9-]+$ ]] || fail 'incident ID mismatch'
+    # Clearing must not release queued work on an accidentally resumed city.
+    suspend_city >"$state/hold/recovery-suspend.log" 2>&1 || fail 'could not confirm native city suspension; hold retained'
+    mkdir -p "$state/history"
+    [[ ! -e $state/history/$incident ]] || fail 'incident already archived; hold retained'
+    jq -n --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg reason "$4" \
+        '{acknowledged_at: $at, reason: $reason, city_left_suspended: true}' > "$state/hold/recovery.json"
+    mv "$state/hold" "$state/history/$incident"
+    printf 'Acknowledged %s. City remains suspended; inspect work and use gc resume explicitly.\n' "$incident"
+    exit 0
+fi
+
+if [[ -e $state/hold ]]; then
+    # Retry the native pause if its first attempt failed; the latch is the
+    # fail-closed backstop even when GC is unavailable. Never invoke Cursor.
+    suspend_city >>"$state/hold/native-suspend.log" 2>&1 || true
+    fail "route held; inspect cursor-guard status and $state/hold"
+fi
+[[ -x $cli ]] || fail "CLI unavailable: $cli"
+# Reserve the deny marker BEFORE Cursor can spend. Directory creation can
+# fail even when the existing lock file is writable. In that case do not
+# call the CLI; on metadata/storage failure the reservation itself suffices.
+mkdir "$state/inflight" || { suspend_city >&2 || true; fail 'cannot reserve a guarded invocation'; }
+# Record only lifecycle facts; never capture CLI output, prompt, or login.
+# Bash defers caught signals while waiting for a foreground child. Do not
+# install SIG_IGN (which the CLI would inherit), infer its status from a
+# signal on the wrapper, or release an interrupted reservation on a guess.
+# A signal sent to the wrapper alone may remain pending until the CLI exits.
+exec 8>"$state/last-cli" || { suspend_city >&2 || true; fail 'cannot open lifecycle record'; }
+printf 'start %s\n' "$$" >&8
+for sig in HUP TERM INT; do trap "printf 'wrapper %s\\n' $sig >&8 || :" "$sig"; done
+result=0
+# No pipes, capture, background job, or stdin redirection: preserve the TTY.
+"$cli" "$@" 8>&- || result=$?
+printf 'returned %s\n' "$result" >&8 || :
+case "$result" in
+    0|130|137|143)
+        # Operator/reconciler process termination is not a classified provider
+        # error. A wrapper that cannot clean up leaves a deny marker.
+        rmdir "$state/inflight" || { suspend_city >&2 || true; fail 'could not release reservation'; }
+        exit "$result"
+        ;;
+esac
+# Rename on the same filesystem: on failure inflight remains fail-closed.
+mv -T "$state/inflight" "$state/hold" || { suspend_city >&2 || true; fail 'could not finalize hold'; }
+if read -r incident < /proc/sys/kernel/random/uuid && jq -n --arg id "$incident" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+    --arg role "${GC_TEMPLATE:-${GC_AGENT:-unknown}}" --argjson code "$result" \
+    '{id: $id, at: $at, role: $role, exit_code: $code, class: "cli_exit_failure",
+      provider: "cursor", recovery: "explicit_acknowledgement_and_native_resume"}' \
+    > "$state/hold/incident.tmp" && mv "$state/hold/incident.tmp" "$state/hold/incident.json"; then
+    suspend_city >"$state/hold/native-suspend.log" 2>&1 || true
+else
+    suspend_city >&2 || true
+    printf 'cursor-guard: incident metadata incomplete; hold retained\n' >&2
+fi
+printf 'cursor-guard: CLI exit %s; route held at %s/hold (no retry or fallback).\n' "$result" "$state" >&2
+exit "$result"

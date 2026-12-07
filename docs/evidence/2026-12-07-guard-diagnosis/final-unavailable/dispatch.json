@@ -1,0 +1,23 @@
+{
+  "schema_version": "1",
+  "ok": true,
+  "formula": "catalog-whitespace",
+  "mode": "cook",
+  "root_id": "ff-rx5",
+  "created": 11,
+  "id_mapping": {
+    "catalog-whitespace": "ff-rx5",
+    "catalog-whitespace.implement": "ff-1a8",
+    "catalog-whitespace.implement-scope-check": "ff-4k1",
+    "catalog-whitespace.implement.iteration.1": "ff-j83",
+    "catalog-whitespace.implement.spec": "ff-ueo",
+    "catalog-whitespace.pilot": "ff-alq",
+    "catalog-whitespace.workflow-finalize": "ff-cyt",
+    "catalog-whitespace.write-test": "ff-yv9",
+    "catalog-whitespace.write-test-scope-check": "ff-a5h",
+    "catalog-whitespace.write-test.iteration.1": "ff-v8p",
+    "catalog-whitespace.write-test.spec": "ff-7am"
+  },
+  "workflow_id": "ff-rx5",
+  "events_after": 20
+}
