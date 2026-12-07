@@ -1,0 +1,247 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# Canonical CodeRabbit config (repo file = backup / paste source for the UI).
+# Scoped to the Free plan. Do not add paid-only keys — the UI will reject or
+# ignore them.
+#
+# Free GitHub PRs are summarization-only. Full reviews run in the VS Code
+# extension and CLI (path_instructions apply there). Mechanical gates remain
+# `go test -count=1 ./...` in `pilot/`, `bash infra/tests/rehearse-pilot.sh`
+# (gates|isolation|catalog|restart), `bash infra/tests/wait-pilot-unit.sh`, and
+# the targeted no-model suites under `infra/tests/` (guard, provider-error, etc.).
+#
+# Omitted on purpose (paid): pre-merge checks, linter/SAST tools,
+# knowledge-base mappings, MCP, code_generation (test-gen path instructions).
+# Finishing touches are listed only to force their defaults off — several
+# default to true and the UI then refuses to save on Free.
+# Slop detection stays — public repos get it on all plans.
+#
+# Do not treat `infra/experimental/**` as installed production behavior,
+# `docs/evidence/**` as reviewable product code, or charter proposals in
+# `gas_city_software_factory_setup_brief.md` as settled runtime unless
+# `FACTORY_SETUP.md` / `AGENTS.md` records them as decided.
+
+language: en-US
+enable_free_tier: true
+tone_instructions: >
+  Terse and evidence-first. Cite file and function. No filler praise. Prefer
+  one high-confidence issue over five speculative nits. This repo is a Docker
+  Compose Gas City factory bootstrap — not a hosted API or frontend.
+
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  high_level_summary_in_walkthrough: false
+  high_level_summary_instructions: >
+    Summarize factory-safety, gate-integrity, volume/credential, and model-cost
+    risks only. Skip shell style nits. Explicitly call out any new model call
+    path, retry/fallback, provider or model change, guard install, concurrency
+    cap increase, destructive volume op, or bypass of red/green checks. If the
+    PR is docs-only or evidence-only, say so in one line.
+
+  poem: false
+  in_progress_fortune: false
+  review_status: true
+  review_details: true
+  enable_prompt_for_ai_agents: true
+  collapse_walkthrough: true
+  changed_files_summary: true
+  sequence_diagrams: true
+  estimate_code_review_effort: false
+  assess_linked_issues: false
+  related_issues: false
+  related_prs: false
+  abort_on_close: true
+
+  slop_detection:
+    enabled: true
+    # Default skips repo owners; this repo is primarily LLM-authored by the owner.
+    include_all_authors: true
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 0
+    drafts: false
+
+  finishing_touches:
+    unit_tests:
+      enabled: false
+    docstrings:
+      enabled: false
+    autofix:
+      enabled: false
+    simplify:
+      enabled: false
+    fix_ci:
+      enabled: false
+    resolve_merge_conflict:
+      enabled: false
+
+  path_filters:
+    - "!docs/evidence/**"
+    - "!**/node_modules/**"
+    - "!**/vendor/**"
+    - "!**/coverage/**"
+    - "!**/tmp/**"
+    - "!**/.pi-subagents/**"
+    - "!**/*.docx"
+    - "!**/catalog-check"
+    - "!**/.gc/**"
+    - "!**/.beads/**"
+    - "!**/.dolt/**"
+
+  path_instructions:
+
+    - path: "pilot/**/*.{go,mod}"
+      instructions: |
+        Disposable pilot rig source seeded into the `city-data` volume on first
+        boot. Workers mutate copies in `/factory/pilot-runs/...` worktrees —
+        not this seed unless the PR intentionally changes the baseline.
+
+        REAL SCOPE (enforced mechanically by `infra/pilot-workflow/check`):
+        - Test author: may commit only `main_test.go` on the red gate.
+        - Implementer: may commit only `main.go` on the green gate, on top of
+          the accepted test commit.
+        - Green gate tests a clean export of the commit — not dirty worktrees.
+
+        REJECT
+        - Implementer edits to tests, formulas, factory config, or gates to
+          "make it pass"
+        - Scope creep in the catalog-check CLI beyond the selected task
+        - Weakening assertions to `does not throw` or masking failures
+        - New dependencies in `go.mod` for the baseline pilot (stay stdlib)
+        - Publishing/remotes — the pilot has no push credential by design
+
+        GO
+        Small, explicit stdlib code. Prefer table-driven tests with behavior
+        assertions (status, stdout, stderr). Match existing error strings and
+        exit codes used by `check` and `catalog-v1.json` oracle.
+
+    - path: "{infra/pilot-workflow/pilot-run,infra/pilot-workflow/check,infra/pilot-workflow/catalog-v1.json}"
+      instructions: |
+        Operator workflow and deterministic gates — authority over worker output.
+
+        `pilot-run`: prepare → single launch → status/wait/review. Launch
+        consumes Cursor allowance; do not add silent auto-launch on city start.
+        `config_hash` binds runs to city.toml, pack, formulas, agents, assets,
+        and these helpers — changing gates without updating hash logic breaks
+        comparability.
+
+        `check`: red vs green stages, worktree validation, `GOPROXY=off` test
+        exports, CLI oracle. Do not loosen:
+        - Single-parent commits, allowed path lists, untracked file rules
+        - Fast-forward implementation worktree to accepted tests before impl
+        - Failing Go suite before build/oracle on green
+
+        REJECT
+        - Removing or bypassing launch-once / ambiguous-launch guards
+        - Retries that re-dispatch after quota/model errors without operator
+        - Writing to pilot `main`, merging failed branches, or auto-review on fail
+        - Treating `gc events` / wait exit codes as success without gate artifacts
+
+        `wait` exit codes are contractual (0 pass, 1 closed fail, 2 timeout,
+        3 invalid). Timeout is not workflow failure — document behavior, do not
+        "fix" by unbounded polling.
+
+    - path: "infra/experimental/**"
+      instructions: |
+        Experiments not installed in the live city unless `FACTORY_SETUP.md`
+        records an authorized install. Includes `cursor-guard` and native-cook
+        patches.
+
+        Review for safety ideas, but flag any PR that copies experimental
+        helpers into `infra/pilot-workflow/` or shadows `/usr/local/bin/cursor-agent`
+        without: backup/rollback, checksum staging, hold/resume semantics, and
+        explicit note that live verification is still required.
+
+        Do not request installing guard globally based only on disposable
+        rehearsal passes. Operator account `cursor-agent status/login` must
+        remain the real CLI — not the diagnostic wrapper.
+
+    - path: "city/**"
+      instructions: |
+        Image-seeded Gas City config (`city.toml`, `pack.toml`, agents,
+        formulas, assets). Live state lives in the `city-data` volume; reload
+        and doctor apply to `/factory/city`, not wholesale overwrite.
+
+        SETTLED BASELINE (do not drift without approval):
+        - Provider: `builtin:cursor`, model `composer-2.5` in option_defaults
+        - `max_active_sessions = 2` (dispatcher + one model role)
+        - `orders.skip` includes `mol-dog-stale-db` (no stock model maintenance)
+        - Separate test-author and implementer templates; file-scope in prompts
+
+        REJECT
+        - Adding providers, Auto/fallback models, or premium speed tiers
+        - Raising concurrency or removing session caps without brief approval
+        - Formulas that let workers rewrite tests, requirements, or gate scripts
+        - Copying host Pi/CE operator instructions into worker prompts
+        - `mol-dog-stale-db` or other model-backed stock orders re-enabled
+
+        Template edits: `prompt.md` before `agent.toml` references; use
+        `gc prime --strict` mentally — prompts must not claim tools or scopes
+        workers do not have. `cursor-smoke` `max_active_sessions = 0` is
+        intentional (manual smoke only).
+
+    - path: "{compose.yaml,infra/Dockerfile,infra/install-tools.sh,infra/start-city.sh,.dockerignore}"
+      instructions: |
+        Reproducible factory image and bootstrap. Pin digests and release
+        checksums; do not fetch unpinned "latest" in production paths.
+
+        SECURITY / ISOLATION
+        - Non-root `factory` user, `cap_drop: ALL`, `no-new-privileges`
+        - No host home bind mount, no Docker socket, no published host ports
+        - Healthcheck hits loopback supervisor only
+
+        `start-city.sh` seeds pilot git baseline, `gc init` from template,
+        rig registration — preserve forward-only bootstrap markers and shutdown
+        forwarding to `gc supervisor run`.
+
+        Flag changes that would require volume wipe to "fix" tests, expose
+        credentials on the host, or run the supervisor as root without cause.
+
+    - path: "infra/tests/**"
+      instructions: |
+        No-model rehearsals and fixtures. Review as verification contracts.
+
+        Disposable containers (`docker run --network none`, separate compose
+        project `gascity-pilot-rehearsal`, fixture `cursor-agent`) — must not
+        mount live `city-data` / `city-home` or reuse production project name
+        without explicit `-p` isolation.
+
+        REJECT
+        - Tests that delete volumes, re-init the city, or sign in to Cursor
+        - Rehearsals pointed at the live city container without saying so
+        - Fixtures that make quota failures look like pass or auto-retry CLI
+        - Removing evidence capture hooks from guard/provider rehearsals
+
+        Assert behavior and exit codes; isolation suite must retain failed-run
+        residue while successor starts clean at same base/profile/config.
+
+    - path: "{AGENTS.md,gas_city_software_factory_setup_brief.md,FACTORY_SETUP.md,PILOT_RUNBOOK.md,README.md,docs/handoffs/**/*.md}"
+      instructions: |
+        Operator and charter docs — flag contradictions with pinned config,
+        gates, runbook commands, or verified checkpoints.
+
+        Authority order: owner direction > `FACTORY_SETUP.md` verified record >
+        `PILOT_RUNBOOK.md` operations > `gas_city_software_factory_setup_brief.md`
+        (mix of decisions, proposals, and future phases).
+
+        REJECT doc changes that
+        - Encourage push to `main`, auto-merge, or volume resets for convenience
+        - Describe experimental guard/cook as production without setup record
+        - Invent CLI flags or paths not in installed `gc` / `pilot-run`
+
+        Skip grammar nits. Handoffs are session context, not runtime architecture.
+
+    - path: "{.gitignore,pilot/.gitignore}"
+      instructions: |
+        Keep `.env`, `.config/cursor/`, and volume-local state out of git.
+        `pilot/.beads/config.yaml` may be tracked after rig bootstrap in the
+        live volume — root `.beads/` ignore must not block that pattern in
+        `pilot/.gitignore`.
+
+chat:
+  art: false
+  auto_reply: true
