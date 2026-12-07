@@ -1,0 +1,4 @@
+e5c38a2175f5a037de1120cb66e52bf88961425b98b66d044b49fa2ccadea964  infra/tests/rehearse-pilot.sh
+f13633e12cd48a0f33469757ed3601522fd37fdd9f3ce2cc3b4adbd9f601c8a6  infra/tests/cursor-agent-pilot-fixture
+d713da59397162f8ce64e41dbc4b4fb83c0666432b7a4eeb443705d2d51026a0  infra/tests/probe-provider-error.sh
+9e4887866b01ebc333ee31548b161e627594c632f83ddb7b346bc38c145da172  infra/tests/cursor-agent-error-fixture

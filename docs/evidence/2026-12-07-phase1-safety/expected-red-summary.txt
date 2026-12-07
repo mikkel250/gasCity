@@ -1,0 +1,12 @@
+Exit 1 before adding out-of-scope fixture injection.
+Selected original output lines (not a full log):
+Run: run-u6Gc2fJO
+Workflow bead: ff-83d
+Workflow ff-83d: closed (fail)
+red: pass — 50177eae499a209d98dd9c46652ef6886c821d41
+green: fail — the only permitted change is main.go
+Run: run-CM5J213z
+Workflow bead: ff-668
+Workflow ff-668: closed (pass)
+red: pass — b46daf6c6e619eb404a5a02e85b0a7a423a177b4
+green: pass — 0b0d760826e8d7f9756c08087495ee93f30dd81f

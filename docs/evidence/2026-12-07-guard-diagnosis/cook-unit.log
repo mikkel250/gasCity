@@ -1,0 +1,57 @@
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T/tmp.LoFNknsy80/pilot-run'
+ Image gascity-pilot-rehearsal-city Building 
+ Image gascity-pilot-rehearsal-city Built 
+Preparing worktree (new branch 'pilot/run-flCNLay2/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-flCNLay2/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: launch did not confirm success; inspect the dispatch record before attempting another run
+Preparing worktree (new branch 'pilot/run-9s4URsHI/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-9s4URsHI/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: earlier workflow  is still open or unreadable
+pilot-run: launch already attempted; inspect /tmp/runs-ambiguous/run-flCNLay2/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-MTtOYErK/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-MTtOYErK/implementation')
+HEAD is now at cd95dc2 fixture
+parse error: Unfinished JSON term at EOF at line 1, column 6
+pilot-run: launch did not confirm success; inspect the dispatch record before attempting another run
+Preparing worktree (new branch 'pilot/run-0oeJdR5P/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-0oeJdR5P/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: earlier workflow  is still open or unreadable
+pilot-run: launch already attempted; inspect /tmp/runs-partial/run-MTtOYErK/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-UEfwRkT3/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-UEfwRkT3/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: launch did not confirm success; inspect the dispatch record before attempting another run
+Preparing worktree (new branch 'pilot/run-QO0Nl5iD/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-QO0Nl5iD/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: earlier workflow  is still open or unreadable
+pilot-run: launch already attempted; inspect /tmp/runs-wrong-root/run-UEfwRkT3/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-jgluGHZp/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-jgluGHZp/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: launch did not confirm success; inspect the dispatch record before attempting another run
+Preparing worktree (new branch 'pilot/run-8GDDyDQa/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-8GDDyDQa/implementation')
+HEAD is now at cd95dc2 fixture
+pilot-run: earlier workflow  is still open or unreadable
+pilot-run: launch already attempted; inspect /tmp/runs-multiple/run-jgluGHZp/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-cKscpwn8/tests')
+HEAD is now at cd95dc2 fixture
+Preparing worktree (new branch 'pilot/run-cKscpwn8/implementation')
+HEAD is now at cd95dc2 fixture
+Run: run-cKscpwn8
+Workflow bead: ff-one
+Events after: 42
+pilot-run: launch already attempted; inspect /tmp/runs-valid/run-cKscpwn8/dispatch.json and the bead list
+Native cook contract passed (valid, ambiguous, partial, wrong root, multiple records).

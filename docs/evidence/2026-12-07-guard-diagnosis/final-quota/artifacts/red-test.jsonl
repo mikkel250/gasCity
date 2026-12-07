@@ -1,0 +1,25 @@
+{"Time":"2026-12-07T11:42:11.226068005Z","Action":"start","Package":"example.invalid/gascity/catalog-check"}
+{"Time":"2026-12-07T11:42:11.229703505Z","Action":"run","Package":"example.invalid/gascity/catalog-check","Test":"TestRun"}
+{"Time":"2026-12-07T11:42:11.229809172Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun","Output":"=== RUN   TestRun\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229831755Z","Action":"run","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/valid_code"}
+{"Time":"2026-12-07T11:42:11.229834463Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/valid_code","Output":"=== RUN   TestRun/valid_code\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229841338Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/valid_code","Output":"--- PASS: TestRun/valid_code (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229844505Z","Action":"pass","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/valid_code","Elapsed":0}
+{"Time":"2026-12-07T11:42:11.229850255Z","Action":"run","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/malformed_code"}
+{"Time":"2026-12-07T11:42:11.229852047Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/malformed_code","Output":"=== RUN   TestRun/malformed_code\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229854338Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/malformed_code","Output":"--- PASS: TestRun/malformed_code (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229856297Z","Action":"pass","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/malformed_code","Elapsed":0}
+{"Time":"2026-12-07T11:42:11.229857755Z","Action":"run","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/missing_argument"}
+{"Time":"2026-12-07T11:42:11.229859172Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/missing_argument","Output":"=== RUN   TestRun/missing_argument\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.22986113Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/missing_argument","Output":"--- PASS: TestRun/missing_argument (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229862838Z","Action":"pass","Package":"example.invalid/gascity/catalog-check","Test":"TestRun/missing_argument","Elapsed":0}
+{"Time":"2026-12-07T11:42:11.229865213Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestRun","Output":"--- PASS: TestRun (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229867047Z","Action":"pass","Package":"example.invalid/gascity/catalog-check","Test":"TestRun","Elapsed":0}
+{"Time":"2026-12-07T11:42:11.22986863Z","Action":"run","Package":"example.invalid/gascity/catalog-check","Test":"TestSurroundingWhitespace"}
+{"Time":"2026-12-07T11:42:11.229870047Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestSurroundingWhitespace","Output":"=== RUN   TestSurroundingWhitespace\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229872297Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestSurroundingWhitespace","Output":"    main_test.go:34: PILOT_WHITESPACE_NOT_NORMALIZED: got (1, \"\", \"invalid catalog code: expected AA-123\\n\")\n","OutputType":"error"}
+{"Time":"2026-12-07T11:42:11.229877755Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Test":"TestSurroundingWhitespace","Output":"--- FAIL: TestSurroundingWhitespace (0.00s)\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.229879713Z","Action":"fail","Package":"example.invalid/gascity/catalog-check","Test":"TestSurroundingWhitespace","Elapsed":0}
+{"Time":"2026-12-07T11:42:11.229881172Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Output":"FAIL\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.23014638Z","Action":"output","Package":"example.invalid/gascity/catalog-check","Output":"FAIL\texample.invalid/gascity/catalog-check\t0.003s\n","OutputType":"frame"}
+{"Time":"2026-12-07T11:42:11.230171547Z","Action":"fail","Package":"example.invalid/gascity/catalog-check","Elapsed":0.004}

@@ -1,0 +1,20 @@
+[
+  {
+    "id": "cddbf9a7-ec83-5f6f-8f41-bf603d3b8310",
+    "issue_id": "ff-gj8",
+    "event_type": "closed",
+    "actor": "core.control-dispatcher",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T11:07:42Z"
+  },
+  {
+    "id": "36322631-e86e-53ad-a296-9b5da54dc030",
+    "issue_id": "ff-gj8",
+    "event_type": "created",
+    "actor": "Gas City Pilot",
+    "old_value": "",
+    "new_value": "",
+    "created_at": "2026-12-07T11:05:07Z"
+  }
+]

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+revision=22f0b463e7a5e579904dd6211a520321035526f7
+checksum=5f15e6bfa1b628ebabc84f88508b9652f5c7b8cb4529731e266006ba8f798976
+dest=/opt/factory/pilot-workflow
+archive=$(mktemp)
+trap 'rm -f -- "$archive"' EXIT
+
+curl -fsSL --retry 3 "https://codeload.github.com/obra/superpowers/tar.gz/$revision" -o "$archive"
+printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check
+tar -xzf "$archive" -C "$dest" --strip-components=1 \
+    "superpowers-$revision/LICENSE" \
+    "superpowers-$revision/skills/test-driven-development" \
+    "superpowers-$revision/skills/verification-before-completion"
+printf '%s\n' "$revision" > "$dest/superpowers-revision"

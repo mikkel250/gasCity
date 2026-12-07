@@ -1,0 +1,13 @@
+Guard rehearsal evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.S6rHjVtB
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.S6rHjVtB/pilot-run'
+Preparing worktree (new branch 'pilot/run-AoQORts9/tests')
+HEAD is now at 2aff2b2 Seed catalog-code pilot
+Preparing worktree (new branch 'pilot/run-AoQORts9/implementation')
+HEAD is now at 2aff2b2 Seed catalog-code pilot
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Guard rehearsal passed: layout=command mode=fresh cycle=restart; original workflow pass.
+gc bd: answering from the city store
+Guard rehearsal exit: 0; evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.S6rHjVtB

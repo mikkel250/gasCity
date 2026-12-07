@@ -1,0 +1,162 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() {
+    printf 'pilot %s: %s\n' "$stage" "$*" >&2
+    if [[ -n ${artifacts:-} && -d $artifacts ]]; then
+        jq -n --arg stage "$stage" --arg reason "$*" --arg bead "${GC_BEAD_ID:-}" \
+            '{stage: $stage, result: "fail", reason: $reason, bead: $bead}' > "$artifacts/$stage.json.tmp" &&
+            mv -f -- "$artifacts/$stage.json.tmp" "$artifacts/$stage.json"
+    fi
+    exit 1
+}
+
+stage=${1:?red or green required}
+case "$stage" in
+    red) expected=tests ;;
+    green) expected=implementation ;;
+    *) fail "unknown check" ;;
+esac
+worktree=$(pwd -P)
+run=${worktree%/*}
+id=${run##*/}
+[[ $worktree == "/factory/pilot-runs/$id/$expected" && $id =~ ^run-[a-zA-Z0-9]+$ ]] ||
+    fail "unexpected checker worktree: $worktree"
+manifest="$run/manifest.json"
+artifacts="$run/artifacts"
+[[ -f $manifest && -d $artifacts ]] || fail "missing run manifest or artifact directory"
+
+export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+export PATH="/usr/local/go/bin:$PATH"
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+validate_tree() {
+    local dir=$1 suffix=$2 dirt other
+    [[ $(git -C "$dir" rev-parse --path-format=absolute --git-common-dir) == /factory/pilot/.git ]] ||
+        fail "not a worktree of the pilot repo: $dir"
+    [[ $(git -C "$dir" symbolic-ref --short HEAD) == "pilot/$id/$suffix" ]] ||
+        fail "wrong branch: $dir"
+    dirt=$(git -C "$dir" status --porcelain --untracked-files=no)
+    [[ -z $dirt ]] || fail "commit all tracked changes before submitting: $dir"
+    other=$(git -C "$dir" ls-files --others --exclude-standard \
+        --exclude=.cursor/hooks.json --exclude=.gc/settings.json)
+    [[ -z $other ]] || fail "unexpected untracked files in $dir: $other"
+}
+
+validate_change() {
+    local parent=$1 head=$2 allowed=$3 row
+    [[ $(git rev-list --parents -n 1 "$head") == "$head $parent" ]] ||
+        fail "expected exactly one commit on $parent"
+    [[ $(git diff --no-renames --name-only "$parent" "$head" --) == "$allowed" ]] ||
+        fail "the only permitted change is $allowed"
+    row=$(git ls-tree "$head" -- "$allowed")
+    [[ $row == '100644 blob '* ]] || fail "$allowed must be a regular non-executable file"
+}
+
+snapshot() {
+    mkdir "$scratch/source"
+    git archive "$1" | tar -xf - -C "$scratch/source"
+}
+
+save_result() {
+    local target=$1
+    jq -n --arg stage "$stage" --arg commit "$commit" --arg bead "${GC_BEAD_ID:-}" \
+        '{stage: $stage, result: "pass", commit: $commit, bead: $bead}' > "$artifacts/$target.tmp"
+    mv -f -- "$artifacts/$target.tmp" "$artifacts/$target"
+    printf 'pilot %s passed at %s\n' "$stage" "$commit"
+}
+
+validate_tree "$worktree" "$expected"
+base=$(jq -er '.base | select(test("^[a-f0-9]{40}$"))' "$manifest")
+commit=$(git rev-parse HEAD)
+task=$(jq -er '.task // "whitespace"' "$manifest")
+case "$task" in
+    whitespace) test_name=TestSurroundingWhitespace; marker=PILOT_WHITESPACE_NOT_NORMALIZED ;;
+    help|quiet)
+        catalog=/opt/factory/pilot-workflow/catalog-v1.json
+        test_name=$(jq -er --arg task "$task" '.tasks[$task].test' "$catalog")
+        marker=$(jq -er --arg task "$task" '.tasks[$task].marker' "$catalog")
+        ;;
+    *) fail "unknown catalog task: $task" ;;
+esac
+
+if [[ $stage == red ]]; then
+    validate_change "$base" "$commit" main_test.go
+    removed=$(git diff --numstat "$base" "$commit" -- main_test.go | cut -f 2)
+    [[ $removed == 0 ]] || fail "append the new test without replacing existing lines"
+    snapshot "$commit"
+    result=0
+    (cd "$scratch/source" && go test -json -count=1 ./...) >"$artifacts/red-test.jsonl" 2>"$artifacts/red-test.stderr" || result=$?
+    [[ $result == 1 ]] || fail "expected the new test to fail, not exit $result"
+    jq -es --arg name "$test_name" --arg marker "$marker" '
+        any(.[]; .Test == $name and .Action == "output" and
+            (.Output | contains($marker))) and
+        ([.[] | select(.Action == "fail" and .Test != null) | .Test] == [$name]) and
+        (all(.[]; .Action != "build-fail"))
+    ' "$artifacts/red-test.jsonl" >/dev/null || fail "red did not fail for the expected assertion only"
+
+    validate_tree "$run/implementation" implementation
+    worker=$(git -C "$run/implementation" rev-parse HEAD)
+    [[ $worker == "$base" || $worker == "$commit" ]] || fail "implementation branch unexpectedly moved"
+    git -C "$run/implementation" merge --ff-only "$commit"
+    save_result red.json
+    exit 0
+fi
+
+red=$(jq -er 'select(.result == "pass") | .commit | select(test("^[a-f0-9]{40}$"))' "$artifacts/red.json") ||
+    fail "missing passing red gate"
+validate_change "$red" "$commit" main.go
+snapshot "$commit"
+go -C "$scratch/source" test -json -count=1 ./... \
+    >"$artifacts/green-test.jsonl" 2>"$artifacts/green-test.stderr" || fail "Go test suite failed"
+go -C "$scratch/source" build -o "$scratch/catalog-check" . \
+    2>>"$artifacts/green-test.stderr" || fail "CLI build failed"
+
+probe() {
+    local code=$1 stdout=$2 stderr=$3 actual=0
+    shift 3
+    "$scratch/catalog-check" "$@" >"$scratch/out" 2>"$scratch/err" || actual=$?
+    [[ $actual == "$code" ]] &&
+        cmp -s "$scratch/out" <(printf '%s' "$stdout") &&
+        cmp -s "$scratch/err" <(printf '%s' "$stderr") ||
+        fail "independent CLI check $((case_number + 1)) failed"
+    ((case_number+=1))
+}
+
+case_number=0
+invalid=$'invalid catalog code: expected AA-123\n'
+usage=$'usage: catalog-check CODE\n'
+probe 0 $'AB-123\n' '' AB-123
+case "$task" in
+whitespace)
+probe 0 $'AB-123\n' '' $' \tAB-123\r\n'
+probe 0 $'ZZ-000\n' '' '  ZZ-000  '
+;;
+help)
+probe 0 "$usage" '' --help
+probe 1 '' "$invalid" -h
+probe 1 '' "$invalid" ' --help'
+probe 1 '' "$invalid" ' AB-123 '
+probe 2 '' "$usage" --help AB-123
+probe 2 '' "$usage" --quiet AB-123
+;;
+quiet)
+probe 0 '' '' --quiet ZZ-000
+probe 1 '' "$invalid" --quiet ' AB-123 '
+probe 1 '' "$invalid" --quiet ab-123
+probe 1 '' "$invalid" --quiet ''
+probe 2 '' "$usage" --quiet
+probe 2 '' "$usage" --quiet AB-123 CD-456
+probe 2 '' "$usage" AB-123 --quiet
+probe 1 '' "$invalid" --help
+probe 1 '' "$invalid" ' AB-123 '
+;;
+esac
+probe 1 '' "$invalid" ' AB-12 '
+probe 1 '' "$invalid" ' AB -123 '
+probe 1 '' "$invalid" ' ab-123 '
+probe 1 '' "$invalid" $' \t '
+probe 2 '' "$usage"
+probe 2 '' "$usage" AB-123 CD-456
+save_result green.json

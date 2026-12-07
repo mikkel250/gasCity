@@ -1,0 +1,11 @@
+[workspace]
+name = "first-factory"
+# One model session plus the deterministic Formula v2 dispatcher.
+max_active_sessions = 2
+
+[providers.cursor]
+base = "builtin:cursor"
+option_defaults = { model = "composer-2.5" }
+
+[orders]
+skip = ["mol-dog-stale-db"]

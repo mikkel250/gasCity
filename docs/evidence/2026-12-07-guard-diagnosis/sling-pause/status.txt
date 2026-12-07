@@ -1,0 +1,16 @@
+gc bd: answering from the city store
+Workflow ff-lkb: closed (pass)
+gc bd: answering from the city store
+ff-0yp	closed	pass	Write the failing catalog whitespace test
+ff-1oz	closed	pass	Normalize surrounding whitespace in catalog codes
+ff-1yp	closed	pass	Catalog whitespace pilot
+ff-1zg	closed	pass	Step spec for Write the failing catalog whitespace test
+ff-2nr	closed	pass	Step spec for Normalize surrounding whitespace in catalog codes
+ff-765	closed	pass	Finalize scope for Write the failing catalog whitespace test
+ff-7h3	closed	pass	Normalize surrounding whitespace in catalog codes
+ff-9x0	closed	pass	Write the failing catalog whitespace test
+ff-iq0	closed	pass	Finalize scope for Normalize surrounding whitespace in catalog codes
+ff-ndt	closed	pass	Finalize workflow
+red: pass — 54cc563776363c525af10c08900651fba8e6b334
+green: pass — 129d88db1d6f4648adf996d528a44028c2bdc600
+Artifacts: /factory/pilot-runs/run-PDelfGdA/artifacts

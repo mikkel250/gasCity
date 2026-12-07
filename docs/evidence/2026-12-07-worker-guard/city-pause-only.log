@@ -1,0 +1,9 @@
+Lifecycle evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gc-worker-lifecycle.w1krB6Hn
+gc bd: answering from the city store
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gc-worker-lifecycle.w1krB6Hn/candidate'
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+{"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+native stop exceeded 60s: {"wrapper": "S", "cli": "S", "child": "S", "grandchild": "S"}
+Lifecycle exit 1: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gc-worker-lifecycle.w1krB6Hn

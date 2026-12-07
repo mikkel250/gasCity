@@ -1,0 +1,5 @@
+8572c637554497d8f7a3975ae58669a313a1b390f1b1a66facc60e8346a50a91  infra/experimental/cursor-guard
+979ae955de12536420eb4ed41b5a296848e6146a4a36ad00668300b050f9736c  infra/tests/cursor-guard-unit.sh
+beea0980acd9037237a69488db91adfa7555ce9b7f9cc849db32a645e091cc20  infra/tests/rehearse-cursor-guard.sh
+b960e70693433307bb55c878a429efaacdababbfb7318f2db71a75573980abfd  infra/tests/cursor-agent-error-fixture
+d9d00c639b73117d4c260aa082812ef0b2abee7100d871fedae511dec20ce398  infra/tests/probe-provider-error.sh

@@ -1,0 +1,29 @@
+Guard rehearsal evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.vxTYa1Am
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.vxTYa1Am/pilot-run'
+Preparing worktree (new branch 'pilot/run-KMUdwvIH/tests')
+HEAD is now at 2aff2b2 Seed catalog-code pilot
+Preparing worktree (new branch 'pilot/run-KMUdwvIH/implementation')
+HEAD is now at 2aff2b2 Seed catalog-code pilot
+gc bd: answering from the city store
+gc bd: answering from the city store
+cursor-guard: usage: cursor-guard status
+cursor-guard: route held; inspect cursor-guard status and /factory/city/.gc/runtime/cursor-guard/hold
+cursor-guard: route held; inspect cursor-guard status and /factory/city/.gc/runtime/cursor-guard/hold
+2026/12/07 19:18:12 tmux state cache: refresh failed in 1.31525ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+pilot-run: launch already attempted; inspect /factory/pilot-runs/run-KMUdwvIH/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-ZleZHCdl/tests')
+HEAD is now at 3ef4cb8 Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-ZleZHCdl/implementation')
+HEAD is now at 3ef4cb8 Record Gas City rig bootstrap metadata
+pilot-run: guard active or held; no pilot dispatched
+2026/12/07 19:18:13 tmux state cache: refresh failed in 1.68825ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+2026/12/07 19:18:14 tmux state cache: refresh failed in 33.0035ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+Guard rehearsal passed: layout=command mode=quota cycle=restart; original workflow pass.
+gc bd: answering from the city store
+Guard rehearsal exit: 0; evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.vxTYa1Am

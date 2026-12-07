@@ -1,0 +1,9 @@
+{
+  "id": "6c3052bf-bc4b-4259-8125-558b21cf5dce",
+  "at": "2026-12-07T11:41:06Z",
+  "role": "pilot-test-author",
+  "exit_code": 1,
+  "class": "cli_exit_failure",
+  "provider": "cursor",
+  "recovery": "explicit_acknowledgement_and_native_resume"
+}

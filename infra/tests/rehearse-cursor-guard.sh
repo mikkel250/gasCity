@@ -1,0 +1,232 @@
+#!/usr/bin/env bash
+# Isolated model-free controls. Default sling reproduces the recovery defect.
+# See docs/evidence/2026-12-07-guard-diagnosis for the native cook comparison.
+set -euo pipefail
+case "${1:-quota}" in
+    fresh|quota|rate-limit|model-unavailable) mode=${1:-quota} ;;
+    *) echo 'expected fresh|quota|rate-limit|model-unavailable' >&2; exit 2 ;;
+esac
+layout=${2:-command}
+cycle=${3:-restart}
+construction=${4:-sling}
+task=${5:-whitespace}
+[[ $# -le 5 && ( $construction == sling || $construction == cook ) ]] || exit 2
+case "$task" in whitespace|help|quiet) ;; *) echo 'expected whitespace|help|quiet' >&2; exit 2 ;; esac
+case "$cycle:$mode" in restart:*|pause-only:quota|inspect-restart:quota) ;; *) echo 'unexpected cycle/mode' >&2; exit 2 ;; esac
+case "$layout:$mode" in
+    builtin:fresh|command:*|entrypoint:*) ;;
+    *) echo 'expected command|entrypoint, or builtin with fresh' >&2; exit 2 ;;
+esac
+cd "$(dirname "$0")/../.."
+project=gascity-pilot-rehearsal
+container="gascity-cursor-guard-rehearsal-$$"
+evidence=$(mktemp -d "${TMPDIR:-/tmp}/gascity-cursor-guard.XXXXXXXX")
+printf 'Guard rehearsal evidence: %s\n' "$evidence"
+created=false
+run=
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if [[ $created == true ]]; then
+        docker logs "$container" > "$evidence/container.log" 2>&1 || true
+        docker cp "$container:/factory/provider-error-probe" "$evidence/probe" >/dev/null 2>&1 || true
+        docker cp "$container:/factory/city/.gc/runtime/cursor-guard" "$evidence/guard" >/dev/null 2>&1 || true
+        docker cp "$container:/factory/city/.gc/runtime/suspension-state.json" "$evidence/suspension-state.json" >/dev/null 2>&1 || true
+        if [[ -n $run ]]; then
+            snapshot final || true
+            if [[ -n ${root:-} ]]; then
+                docker exec -w /factory/city "$container" gc bd history "$root" --events --json > "$evidence/root-history.json" || true
+            fi
+            docker exec "$container" pilot-run status "$run" > "$evidence/status.txt" 2>&1 || true
+            docker cp "$container:/factory/pilot-runs/$run/artifacts" "$evidence/artifacts" >/dev/null 2>&1 || true
+            docker cp "$container:/factory/pilot-runs/$run/manifest.json" "$evidence/manifest.json" >/dev/null 2>&1 || true
+            docker cp "$container:/factory/pilot-runs/$run/dispatch.json" "$evidence/dispatch.json" >/dev/null 2>&1 || true
+        fi
+        docker rm --force "$container" >/dev/null
+    fi
+    printf 'Guard rehearsal exit: %s; evidence: %s\n' "$rc" "$evidence"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+docker compose -p "$project" build city > "$evidence/build.log" 2>&1
+image=$(docker image inspect "$project-city" --format '{{.Id}}')
+printf '%s %s %s %s %s %s\n' "$image" "$layout" "$mode" "$cycle" "$construction" "$task" > "$evidence/control.txt"
+# Shadow the builtin executable name without replacing the fake underlying CLI.
+mounts=()
+if [[ $construction == cook ]]; then
+    # Apply only to a private copy of the installed helper's verified source.
+    cp -p infra/pilot-workflow/pilot-run "$evidence/pilot-run"
+    patch --batch "$evidence/pilot-run" < infra/experimental/pilot-run-native-cook.patch
+    bash -n "$evidence/pilot-run"
+    chmod 0755 "$evidence/pilot-run"  # match Dockerfile COPY --chmod
+    mounts+=(--mount "type=bind,source=$evidence/pilot-run,target=/opt/factory/pilot-workflow/pilot-run,readonly")
+fi
+if [[ $layout == entrypoint ]]; then
+    mounts+=(--mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/usr/local/sbin/cursor-agent,readonly")
+fi
+docker run ${mounts[@]+"${mounts[@]}"} --detach --name "$container" --network none \
+    --security-opt no-new-privileges:true --cap-drop ALL \
+    --mount "type=bind,source=$PWD/infra/tests/cursor-agent-error-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
+    --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
+    --mount "type=bind,source=$PWD/infra/tests/cursor-agent-pilot-fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly" \
+    "$image" >/dev/null
+created=true
+wait_city() {
+    docker exec "$container" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
+        --retry-delay 1 --max-time 2 http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null 2>/dev/null
+}
+wait_city
+# Enable only inside this disposable city. Production seed/config stays unchanged.
+docker exec "$container" bash -euc '
+    test "$(grep -c '\''^base = "builtin:cursor"$'\'' /factory/city/city.toml)" -eq 1
+    if [[ $2 == command ]]; then
+        sed -i '\''/^base = "builtin:cursor"$/a command = "/opt/factory/pilot-workflow/cursor-guard"'\'' /factory/city/city.toml
+    elif [[ $2 == entrypoint ]]; then
+        test "$(command -v cursor-agent)" = /usr/local/sbin/cursor-agent
+    fi
+    gc --city /factory/city reload --timeout 45s >/dev/null
+    mkdir /factory/provider-error-probe
+    mode=$1; [[ $mode != fresh ]] || mode=recovery
+    printf "%s\n" "$mode" > /factory/provider-error-probe/mode
+    : > /factory/provider-error-probe/calls.jsonl
+    touch /factory/provider-error-probe/snapshot-before-error
+' _ "$mode" "$layout"
+snapshot() {
+    local dest="$evidence/$1"
+    mkdir "$dest"
+    docker exec -w /factory/city "$container" gc session list --state all --json > "$dest/sessions.json"
+    docker exec -w /factory/city "$container" gc bd list --all --limit 0 --json > "$dest/beads.json"
+}
+main_before=$(docker exec -w /factory/pilot "$container" git rev-parse main)
+if [[ $task == whitespace ]]; then
+    run=$(docker exec "$container" pilot-run prepare)
+else
+    run=$(docker exec "$container" pilot-run prepare --task "$task")
+fi
+docker exec "$container" bash -euc 'echo good > "/factory/pilot-runs/$1/rehearsal-case"' _ "$run"
+docker exec "$container" pilot-run launch "$run" > "$evidence/launch.txt"
+root=$(docker exec "$container" jq -er .workflow_id "/factory/pilot-runs/$run/dispatch.json")
+snapshot dispatched
+exercise_hold() {
+deadline=$((SECONDS + 90))
+until docker exec "$container" bash -euc '
+    jq -e ".exit_code == 1" /factory/city/.gc/runtime/cursor-guard/hold/incident.json >/dev/null
+    jq -e ".city.suspended == true" /factory/city/.gc/runtime/suspension-state.json >/dev/null
+' 2>/dev/null; do
+    (( SECONDS < deadline )) || { echo 'Failure did not create native suspension and hold' >&2; exit 1; }
+    sleep 1
+done
+docker exec "$container" /opt/factory/pilot-workflow/cursor-guard status > "$evidence/incident.json"
+id=$(jq -er .id "$evidence/incident.json")
+# The hold survives container/controller restart; resume-style CLI arguments
+# cannot bypass it. Only this disposable container is restarted.
+snapshot suspended
+if [[ $layout == command ]]; then
+    # GC provider command only: no operator PATH shadow or account bypass in the guard.
+    docker exec "$container" bash -euc '
+        test "$(readlink -f "$(command -v cursor-agent)")" = /opt/cursor-agent/cursor-agent
+        for sub in status models login; do
+            test "$(cursor-agent "$sub")" = "offline-account:$sub"
+            rc=0; /opt/factory/pilot-workflow/cursor-guard "$sub" --model composer-2.5 prompt || rc=$?
+            test "$rc" = 75
+        done
+        test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
+        test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
+        printf "account status/models/login reached fixture; mixed worker arguments denied; incident unchanged\n"
+    ' _ "$id" > "$evidence/accounts.txt"
+fi
+if [[ $cycle != pause-only ]]; then
+    docker restart --timeout 10 "$container" >/dev/null
+    wait_city
+    snapshot restarted
+    if [[ $cycle == inspect-restart ]]; then
+        # Stop before acknowledgement or resume. A diagnostic success means
+        # the reopen was observed, not that recovery passed.
+        jq -e --arg id "$root" 'any(.[]; .id == $id and .status == "in_progress")' "$evidence/suspended/beads.json" >/dev/null
+        jq -e --arg id "$root" 'any(.[]; .id == $id and .status == "open" and .assignee == null)' "$evidence/restarted/beads.json" >/dev/null
+        docker exec -w /factory/city "$container" gc events --since 10m | jq -c --arg id "$root" 'select(tostring | contains($id))' > "$evidence/root-events.jsonl"
+        echo 'Observed reopened root before acknowledgement/resume; diagnostic only.'
+        exit 0
+    fi
+fi
+docker exec "$container" bash -euc '
+    test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
+    jq -e ".city.suspended == true" /factory/city/.gc/runtime/suspension-state.json >/dev/null
+    test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
+    test "$(< /factory/provider-error-probe/injected-errors)" = "$3"
+    guarded=/opt/factory/pilot-workflow/cursor-guard
+    [[ $4 != entrypoint ]] || guarded=cursor-agent
+    rc=0
+    "$guarded" --resume fixture-session --model composer-2.5 >/tmp/held.out 2>&1 || rc=$?
+    test "$rc" -eq 75
+    rc=0
+    pilot-run launch "$2" >/tmp/launch-held.out 2>&1 || rc=$?
+    test "$rc" -ne 0
+    grep -F "launch already attempted" /tmp/launch-held.out
+    test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
+    test -z "$(find /factory/pilot-runs -path "*/artifacts/*.json" -print)"
+    printf "recovery\n" > /factory/provider-error-probe/mode
+' _ "$id" "$run" "$mode" "$layout"
+if [[ $construction == cook ]]; then
+    # A different prepared run must also be refused, without a launch marker.
+    other=$(docker exec "$container" pilot-run prepare)
+    docker exec "$container" bash -euc '
+        if pilot-run launch "$1" > /tmp/held-new.out 2>&1; then exit 1; fi
+        grep -F "guard active or held" /tmp/held-new.out
+        test ! -e "/factory/pilot-runs/$1/dispatch.json"
+    ' _ "$other"
+fi
+docker exec "$container" /opt/factory/pilot-workflow/cursor-guard clear "$id" --reason 'isolated fixture recovery' > "$evidence/recovery.txt"
+docker exec "$container" bash -euc '
+    test ! -e /factory/city/.gc/runtime/cursor-guard/hold
+    jq -e ".city.suspended == true" /factory/city/.gc/runtime/suspension-state.json >/dev/null
+    test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
+'
+snapshot acknowledged
+docker exec -w /factory/city "$container" gc resume --json >> "$evidence/recovery.txt"
+snapshot resumed
+}
+if [[ $mode != fresh ]]; then exercise_hold; fi
+# Wait on the ORIGINAL queued workflow, never launch a replacement.
+docker exec "$container" pilot-run wait "$run" --timeout 180s > "$evidence/wait.txt"
+docker exec "$container" pilot-run review "$run" > "$evidence/review.txt"
+# Workflow close may precede the implementer's terminal teardown. Don't call
+# a run recovered if the next seat is still denied by a leftover reservation.
+deadline=$((SECONDS + 180))
+while docker exec "$container" test -d /factory/city/.gc/runtime/cursor-guard/inflight; do
+    (( SECONDS < deadline )) || { echo 'final guarded invocation did not drain' >&2; exit 1; }
+    sleep 2
+done
+docker exec "$container" bash -euc '
+    cd "/factory/pilot-runs/$1/artifacts"
+    jq -es "length == 2 and all(.[]; .result == \"pass\")" red.json green.json >/dev/null
+    test "$(wc -l < fixture-claims)" -eq 2
+    root=$(jq -er .workflow_id ../dispatch.json)
+    for role in pilot-test-author pilot-implementer; do
+        leaf=$(awk -v role="$role" '\''$1 == role { print $2 }'\'' fixture-claims)
+        test -n "$leaf" && test "$leaf" != "$root" || exit 1
+        jq -es --arg role "$role" --arg root "$root" --arg leaf "$leaf" '\''
+            [ .[] | select(.route == $role) ] | length == 1 and
+            .[0].action == "work" and .[0].bead_id == $leaf and .[0].root_bead_id == $root
+        '\'' /factory/provider-error-probe/claims.*.jsonl >/dev/null
+    done
+    for trace in /factory/provider-error-probe/claims.*.jsonl; do
+        jq -es '\''length == 2 and .[0].action == "work" and .[1].action == "drain"
+            and .[1].drain_acknowledged == true'\'' "$trace" >/dev/null
+    done
+    test "$(git -C /factory/pilot rev-parse main)" = "$2"
+    test -z "$(git -C /factory/pilot status --porcelain --untracked-files=all)"
+    test ! -e /factory/city/.gc/runtime/cursor-guard/hold
+    test ! -e /factory/city/.gc/runtime/cursor-guard/inflight
+    suspension=/factory/city/.gc/runtime/suspension-state.json
+    if [[ -e $suspension ]]; then jq -e ".city.suspended != true" "$suspension" >/dev/null; fi
+' _ "$run" "$main_before"
+docker exec "$container" jq -es --arg mode "$mode" \
+    '(if $mode == "fresh" then length == 2 and all(.[]; .mode == "recovery")
+      else length == 3 and .[0].mode == $mode and all(.[1:][]; .mode == "recovery") end) and all(.[];
+     .argv as $a | [$a | keys[] | select($a[.] == "--model")] as $i |
+     ($i | length) == 1 and $a[$i[0]+1] == "composer-2.5")' \
+    /factory/provider-error-probe/calls.jsonl > "$evidence/call-check.txt"
+printf 'Guard rehearsal passed: layout=%s mode=%s cycle=%s; original workflow pass.\n' "$layout" "$mode" "$cycle"

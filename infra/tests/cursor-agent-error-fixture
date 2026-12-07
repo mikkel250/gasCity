@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Synthetic startup failures only: never invokes a model or claims work.
+set -euo pipefail
+if [[ $# == 1 ]]; then
+    case "$1" in
+        --version) echo offline-provider-error-fixture; exit 0 ;;
+        --help) exit 0 ;;
+        status|login|models) printf 'offline-account:%s\n' "$1"; exit 0 ;;
+    esac
+fi
+probe=/factory/provider-error-probe
+mode=$(<"$probe/mode")
+case "$mode" in
+    quota) message='Error: usage limit reached for this billing period.' ;;
+    rate-limit) message='Error: HTTP 429 Too Many Requests.' ;;
+    model-unavailable) message='Error: model composer-2.5 is unavailable.' ;;
+    recovery) message= ;;
+    *) printf 'Unknown fixture mode: %s\n' "$mode" >&2; exit 2 ;;
+esac
+jq -nc --arg mode "$mode" --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" \
+    --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --args \
+    '{mode: $mode, role: $role, at: $time, argv: $ARGS.positional}' -- "$@" >> "$probe/calls.jsonl"
+if [[ $mode == recovery ]]; then
+    # Keep this script's cursor-agent process identity for GC's liveness checks.
+    # Offline diagnostic: record both hook results, including the post-close
+    # drain call. No changes to claim, work or gate behavior.
+    gc() {
+        if [[ ${3:-} == hook && ${4:-} == --claim ]]; then
+            command gc "$@" | tee -a "$probe/claims.${GC_SESSION_ID:-unknown}.$$.jsonl"
+        else
+            command gc "$@"
+        fi
+    }
+    source /opt/guard-fixtures/cursor-agent-pilot-fixture
+    exit 0
+fi
+# Keep pre-exit state from the guard integration only. The unguarded retry
+# probe does not opt in and its failure timing is unchanged.
+if [[ -f $probe/snapshot-before-error ]]; then
+    gc --city /factory/city session list --state all --json > "$probe/pre-error-sessions.json"
+    gc --city /factory/city bd list --all --limit 0 --json > "$probe/pre-error-beads.json"
+    printf '%s\n' "$mode" >> "$probe/injected-errors"
+fi
+printf '%s\n' "$message" >&2
+exit 1

@@ -1,0 +1,25 @@
+Guard rehearsal evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.9FZBcpK6
+patching file '/var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.9FZBcpK6/pilot-run'
+Preparing worktree (new branch 'pilot/run-niUQJKle/tests')
+HEAD is now at a945d7a Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-niUQJKle/implementation')
+HEAD is now at a945d7a Record Gas City rig bootstrap metadata
+gc bd: answering from the city store
+gc bd: answering from the city store
+2026/12/07 11:31:28 tmux state cache: refresh failed in 1.44825ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+pilot-run: launch already attempted; inspect /factory/pilot-runs/run-niUQJKle/dispatch.json and the bead list
+Preparing worktree (new branch 'pilot/run-bKooQcgV/tests')
+HEAD is now at a945d7a Record Gas City rig bootstrap metadata
+Preparing worktree (new branch 'pilot/run-bKooQcgV/implementation')
+HEAD is now at a945d7a Record Gas City rig bootstrap metadata
+pilot-run: guard active or held; no pilot dispatched
+2026/12/07 11:31:30 tmux state cache: refresh failed in 1.106458ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+2026/12/07 11:31:30 tmux state cache: refresh failed in 1.23075ms: runtime unavailable: liveness observation failed: no tmux server running
+gc bd: answering from the city store
+gc bd: answering from the city store
+gc bd: answering from the city store
+pilot-run: timed out waiting for workflow ff-qu5 (run run-niUQJKle) after 180s
+gc bd: answering from the city store
+Guard rehearsal exit: 2; evidence: /var/folders/h0/367ktq212bzddjxnr386b2_h0000gn/T//gascity-cursor-guard.9FZBcpK6

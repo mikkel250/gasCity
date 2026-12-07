@@ -1,0 +1,16 @@
+{
+  "run": "run-QQRpyDie",
+  "base": "62184050e16d1654374683d97514f508976c783c",
+  "formula": "catalog-whitespace",
+  "task": "whitespace",
+  "config_sha256": "03dac35b615668433fb9b7644755b2a359f8519e0ebd5104704c2fad963387ea",
+  "gas_city": "1.5.1",
+  "profile": "composer-pilot-v1",
+  "provider": "cursor",
+  "requested_model": "composer-2.5",
+  "cursor_cli": "offline-provider-error-fixture",
+  "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "risk": "routine",
+  "reason": "one-file change with a deterministic CLI oracle",
+  "prepared_at": "2026-12-07T11:05:06Z"
+}

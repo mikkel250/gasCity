@@ -1,0 +1,8 @@
+description = "Write only the test for the catalog whitespace pilot"
+provider = "cursor"
+work_dir = "/factory/pilot-seats/test-author"
+wake_mode = "fresh"
+sleep_after_idle = "2m"
+
+[option_defaults]
+model = "composer-2.5"

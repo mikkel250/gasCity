@@ -1,0 +1,1 @@
+"none" [{"Type":"bind","Source":"/Users/mikkel250/coding/gasCity/infra/tests/cursor-agent-error-fixture","Destination":"/opt/cursor-agent/cursor-agent","Mode":"","RW":false,"Propagation":"rprivate"}]

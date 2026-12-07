@@ -1,0 +1,8 @@
+description = "Manual Composer connectivity probe; not a factory worker"
+work_dir = "/factory/pilot"
+provider = "cursor"
+# Disable automatic pool workers while still allowing `gc session new`.
+max_active_sessions = 0
+
+[option_defaults]
+model = "composer-2.5"

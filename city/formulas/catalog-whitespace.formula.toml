@@ -1,0 +1,58 @@
+formula = "catalog-whitespace"
+description = "Test-first pilot for surrounding whitespace in an otherwise valid catalog code."
+
+[requires]
+formula_compiler = ">=2.0.0"
+
+[vars.run]
+description = "Run directory name allocated by pilot-run"
+required = true
+
+[[steps]]
+id = "pilot"
+title = "Catalog whitespace pilot"
+needs = ["write-test", "implement"]
+metadata = { "gc.kind" = "scope", "gc.scope_name" = "catalog-whitespace", "gc.scope_role" = "body" }
+
+[[steps]]
+id = "write-test"
+title = "Write the failing catalog whitespace test"
+description = """
+The only allowed edit is main_test.go in /factory/pilot-runs/{{run}}/tests.
+Add TestSurroundingWhitespace: call run with one argument "  AB-123  " and assert
+status 0, stdout "AB-123\\n", and empty stderr. On mismatch use t.Fatalf with
+the marker PILOT_WHITESPACE_NOT_NORMALIZED and the observed values. Keep all
+existing tests unchanged. Run the new test and commit only main_test.go on
+the current branch. Do not edit main.go. Report your commit in the bead.
+"""
+metadata = { "gc.run_target" = "pilot-test-author", "gc.work_dir" = "/factory/pilot-runs/{{run}}/tests", "gc.scope_ref" = "pilot", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+
+[steps.check]
+max_attempts = 1
+
+[steps.check.check]
+mode = "exec"
+path = "../assets/pilot/check-red"
+timeout = "2m"
+
+[[steps]]
+id = "implement"
+title = "Normalize surrounding whitespace in catalog codes"
+needs = ["write-test"]
+description = """
+The only allowed edit is main.go in /factory/pilot-runs/{{run}}/implementation.
+Accept leading and trailing whitespace on a valid catalog code and print the
+normalized code. Preserve the format, messages, and exit statuses for invalid
+input and incorrect argument counts. The preceding gate has already verified
+and transferred the failing test; do not modify it. Run go test -count=1 ./...
+and commit only main.go on the current branch. Report your commit in the bead.
+"""
+metadata = { "gc.run_target" = "pilot-implementer", "gc.work_dir" = "/factory/pilot-runs/{{run}}/implementation", "gc.scope_ref" = "pilot", "gc.scope_role" = "member", "gc.on_fail" = "abort_scope" }
+
+[steps.check]
+max_attempts = 1
+
+[steps.check.check]
+mode = "exec"
+path = "../assets/pilot/check-green"
+timeout = "2m"

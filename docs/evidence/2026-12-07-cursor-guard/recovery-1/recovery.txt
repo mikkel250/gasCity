@@ -1,0 +1,2 @@
+Acknowledged 9bd950db-c186-40a4-9af2-77b8e28d600b. City remains suspended; inspect work and use gc resume explicitly.
+{"schema_version":"1","ok":true,"command":"resume","action":"resume","message":"City resumed.","city_path":"/factory/city"}

@@ -1,0 +1,17 @@
+{
+  "base": "2aff2b21b6a5fb9d9b192013db169ab83738b9b6",
+  "tasks": {
+    "help": {
+      "brief": "When --help is the sole argument, print exactly usage: catalog-check CODE followed by a newline to stdout, leave stderr empty, and exit 0. No other argument is a help alias. Preserve all other baseline behavior, including the usage error for wrong argument counts.",
+      "test": "TestHelp",
+      "marker": "PILOT_HELP_FAILED",
+      "example": "run with [\"--help\"] must return 0, stdout \"usage: catalog-check CODE\\n\", stderr empty"
+    },
+    "quiet": {
+      "brief": "Accept --quiet CODE. Use the same strict catalog validation as the one-code form. On success exit 0 with both streams empty. On invalid CODE exit 1 with the unchanged invalid-code diagnostic. A lone --quiet or extra arguments to --quiet produce the baseline usage error (exit 2). Preserve the original invocation and all other behavior.",
+      "test": "TestQuiet",
+      "marker": "PILOT_QUIET_FAILED",
+      "example": "run with [\"--quiet\", \"AB-123\"] must return 0, stdout empty, stderr empty"
+    }
+  }
+}

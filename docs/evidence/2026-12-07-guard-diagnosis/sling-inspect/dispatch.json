@@ -1,0 +1,15 @@
+{
+  "bead_id": "ff-abf",
+  "dashboard_url": "http://127.0.0.1:8372/city/first-factory/runs/ff-abf",
+  "dry_run": false,
+  "formula": "catalog-whitespace",
+  "method": "formula",
+  "ok": true,
+  "queued": false,
+  "routed": true,
+  "schema_version": "1",
+  "success": true,
+  "target": "pilot-test-author",
+  "workflow_id": "ff-abf",
+  "events_after": 20
+}

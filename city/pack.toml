@@ -1,0 +1,12 @@
+[pack]
+name = "first-factory"
+version = "0.1.0"
+schema = 2
+
+[imports.bd]
+source = "https://github.com/gastownhall/gascity/tree/main/examples/bd"
+version = "sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"
+
+[imports.core]
+source = "https://github.com/gastownhall/gascity/tree/main/internal/bootstrap/packs/core"
+version = "sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"
