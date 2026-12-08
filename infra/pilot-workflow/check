@@ -83,15 +83,20 @@ esac
 
 if [[ $stage == red ]]; then
     validate_change "$base" "$commit" main_test.go
-    removed=$(git diff --numstat "$base" "$commit" -- main_test.go | cut -f 2)
-    [[ $removed == 0 ]] || fail "append the new test without replacing existing lines"
     snapshot "$commit"
+    git cat-file blob "$base:main_test.go" > "$scratch/base-test"
+    cmp -s -n "$(wc -c < "$scratch/base-test")" "$scratch/base-test" "$scratch/source/main_test.go" ||
+        fail "append the new test after the unchanged baseline main_test.go"
+    gate_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    (cd "$scratch" && go run "$gate_dir/flat-test.go" base-test source/main_test.go "$test_name") ||
+        fail "appended test failed structure validation"
     result=0
     (cd "$scratch/source" && go test -json -count=1 ./...) >"$artifacts/red-test.jsonl" 2>"$artifacts/red-test.stderr" || result=$?
     [[ $result == 1 ]] || fail "expected the new test to fail, not exit $result"
     jq -es --arg name "$test_name" --arg marker "$marker" '
         any(.[]; .Test == $name and .Action == "output" and
             (.Output | contains($marker))) and
+        (all(.[]; ((.Test // "") | startswith($name + "/") | not))) and
         ([.[] | select(.Action == "fail" and .Test != null) | .Test] == [$name]) and
         (all(.[]; .Action != "build-fail"))
     ' "$artifacts/red-test.jsonl" >/dev/null || fail "red did not fail for the expected assertion only"

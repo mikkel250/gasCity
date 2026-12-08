@@ -1,0 +1,16 @@
+{
+  "run": "run-AoQORts9",
+  "base": "2aff2b21b6a5fb9d9b192013db169ab83738b9b6",
+  "formula": "catalog-cli",
+  "task": "quiet",
+  "config_sha256": "6f48822bf61e0c67b875380e5345cea0e3d5132af20ad7cd72d083e6975424be",
+  "gas_city": "1.5.1",
+  "profile": "composer-pilot-v1",
+  "provider": "cursor",
+  "requested_model": "composer-2.5",
+  "cursor_cli": "offline-provider-error-fixture",
+  "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "risk": "routine",
+  "reason": "one-file change with a deterministic CLI oracle",
+  "prepared_at": "2026-12-07T19:22:06Z"
+}

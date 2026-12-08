@@ -1,0 +1,23 @@
+{
+  "schema_version": "1",
+  "ok": true,
+  "formula": "catalog-cli",
+  "mode": "cook",
+  "root_id": "ff-wl5",
+  "created": 11,
+  "id_mapping": {
+    "catalog-cli": "ff-wl5",
+    "catalog-cli.implement": "ff-72i",
+    "catalog-cli.implement-scope-check": "ff-c9n",
+    "catalog-cli.implement.iteration.1": "ff-9bv",
+    "catalog-cli.implement.spec": "ff-fui",
+    "catalog-cli.pilot": "ff-zzy",
+    "catalog-cli.workflow-finalize": "ff-2hc",
+    "catalog-cli.write-test": "ff-xyp",
+    "catalog-cli.write-test-scope-check": "ff-nmd",
+    "catalog-cli.write-test.iteration.1": "ff-4jo",
+    "catalog-cli.write-test.spec": "ff-z9w"
+  },
+  "workflow_id": "ff-wl5",
+  "events_after": 20
+}

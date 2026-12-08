@@ -16,7 +16,7 @@ config_hash() (
     cd "$city"
     sha256sum city.toml pack.toml formulas/{catalog-whitespace,catalog-cli}.formula.toml \
         agents/pilot-{test-author,implementer}/{agent.toml,prompt.md} \
-        assets/pilot/check-{red,green} "$tools"/{check,pilot-run,superpowers-revision,catalog-v1.json} |
+        assets/pilot/check-{red,green} "$tools"/{check,flat-test.go,pilot-run,superpowers-revision,catalog-v1.json} |
         sha256sum | cut -d ' ' -f 1
 )
 

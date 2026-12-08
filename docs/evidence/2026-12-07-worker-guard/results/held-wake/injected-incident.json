@@ -1,0 +1,9 @@
+{
+  "id": "a33e89cf-b6fe-4a8a-ae6d-35db54cb396a",
+  "at": "2026-12-07T19:37:11Z",
+  "role": "unknown",
+  "exit_code": 1,
+  "class": "cli_exit_failure",
+  "provider": "cursor",
+  "recovery": "explicit_acknowledgement_and_native_resume"
+}

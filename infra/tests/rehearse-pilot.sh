@@ -22,6 +22,13 @@ wait_for_city() {
         { docker logs --since 2m "$container" >&2; return 1; }
 }
 wait_for_city
+docker exec -w /factory/pilot "$container" sh -ec '
+    git ls-files --error-unmatch -- .gitignore .beads/config.yaml >/dev/null
+    rc=0; git check-ignore -q --no-index -- .beads/config.yaml || rc=$?
+    test "$rc" -eq 1
+    git check-ignore -q --no-index -- .beads/local-state-probe
+    git merge-base --is-ancestor "$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)" HEAD
+'
 docker exec -w /factory/pilot "$container" go test -count=1 ./...
 docker exec "$container" pilot-run install-config >/dev/null
 

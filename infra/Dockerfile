@@ -1,4 +1,4 @@
-FROM golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0
+FROM golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 AS factory-base
 
 ARG TARGETARCH
 ENV HOME=/home/factory \
@@ -26,3 +26,27 @@ RUN /opt/factory/pilot-workflow/install-skills \
 USER factory
 WORKDIR /factory
 CMD ["sh", "/opt/factory/start-city.sh"]
+
+# Opt-in, reviewed pair. Nothing here changes the default Compose target.
+FROM factory-base AS worker-guard
+USER root
+COPY infra/worker-guard.sha256 infra/experimental/cursor-guard infra/experimental/pilot-run-native-cook.patch /tmp/worker-guard/
+COPY --chmod=0755 infra/start-worker-guard-city.sh /opt/factory/start-worker-guard-city.sh
+RUN set -eu; cd /tmp/worker-guard; \
+    p=/opt/factory/pilot-workflow; \
+    cp "$p/pilot-run" pilot-run.preimage; \
+    sha256sum -c --ignore-missing worker-guard.sha256; \
+    cp pilot-run.preimage pilot-run; \
+    git apply -p0 pilot-run-native-cook.patch; \
+    sha256sum -c worker-guard.sha256; \
+    bash -n pilot-run; bash -n cursor-guard; \
+    install -m 0755 pilot-run cursor-guard "$p/"; \
+    rm -rf /tmp/worker-guard; \
+    seed=/opt/factory/city-template/city.toml; \
+    test "$(grep -Fxc '[providers.cursor]' "$seed")" = 1; \
+    sed -i '/^\[providers\.cursor\]$/a command = "/opt/factory/pilot-workflow/cursor-guard"' "$seed"
+USER factory
+CMD ["sh", "/opt/factory/start-worker-guard-city.sh"]
+
+# Keep the non-guarded bootstrap as the implicit build/Compose target.
+FROM factory-base AS factory
