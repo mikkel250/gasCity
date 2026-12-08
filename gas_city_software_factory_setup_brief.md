@@ -2,7 +2,7 @@
 
 **Version:** 0.6 · **Date:** December 7, 2026 · **Setup assistants:** GPT 6.2 Astra / Sol · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
 
-**Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes v0.4 (`gas_city_software_factory_setup_brief.md`) and v0.5 (`gas_city_software_factory_setup_brief_v0_5.md`).
+**Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes the archived [v0.4 charter](docs/archive/gas_city_software_factory_setup_brief_v0_4.md) and [v0.5 charter](docs/archive/gas_city_software_factory_setup_brief_v0_5.md).
 
 ## 1. How to use this charter
 

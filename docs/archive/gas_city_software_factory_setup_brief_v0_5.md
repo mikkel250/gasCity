@@ -322,7 +322,7 @@ Preserve the worker brief (minus test authoring), blocker format, findings schem
 - Done, offline rehearsal:
   - a worker edit to a test is rejected;
   - an out-of-scope change is rejected;
-  - a failed bead leaves no residue;
+  - the successor starts with clean worktrees and inherits no failed commit or dirty/untracked files; the failed worktrees and their diagnostic residue are retained;
   - the first live pilot passed.
 - Open:
   - a quota or model error causes no tier-up or provider switch (the §2 blocker);
