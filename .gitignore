@@ -35,3 +35,6 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# Compound Engineering local scratch
+/.context/compound-engineering/
