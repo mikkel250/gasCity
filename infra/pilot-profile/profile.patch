@@ -1,0 +1,54 @@
+diff --git a/pilot-workflow/pilot-run b/pilot-workflow/pilot-run
+index f213ccb..d2e51f5 100755
+--- a/pilot-workflow/pilot-run
++++ b/pilot-workflow/pilot-run
+@@ -55 +55 @@ prepare() {
+-    local ref=refs/heads/main base dir id hash task=whitespace
++    local ref=refs/heads/main base dir id hash identity task=whitespace
+@@ -70,0 +71 @@ prepare() {
++    identity=$(profile_identity) || fail "could not validate pilot profile"
+@@ -82,4 +83,3 @@ prepare() {
+-        --arg skills "$(<"$tools/superpowers-revision")" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+-        '{run: $run, base: $base, formula: $formula, task: $task, config_sha256: $config, gas_city: $city_version,
+-          profile: "composer-pilot-v1", provider: "cursor", requested_model: "composer-2.5",
+-          cursor_cli: $provider_version, superpowers_revision: $skills,
++        --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
++        '$identity + {run: $run, base: $base, formula: $formula, task: $task, config_sha256: $config, gas_city: $city_version,
++          cursor_cli: $provider_version,
+@@ -100 +100 @@ launch() {
+-    local prior root hash main task
++    local prior root hash main identity task
+@@ -133,0 +134,3 @@ launch() {
++    identity=$(profile_identity) || fail "could not validate pilot profile"
++    record_matches_profile "$identity" < "$dir/manifest.json" ||
++        fail "profile changed since prepare (or invalid manifest); prepare a new run"
+@@ -142 +145,2 @@ launch() {
+-        '{events_after:$seq, pre_launch:{run:$run, main:$main, config_sha256:$hash}}' > "$dir/dispatch.json.tmp"
++        --argjson identity "$identity" \
++        '{events_after:$seq, pre_launch:($identity + {run:$run, main:$main, config_sha256:$hash})}' > "$dir/dispatch.json.tmp"
+diff --git a/pilot-workflow/verification.sh b/pilot-workflow/verification.sh
+index af19a00..8eb4fc9 100644
+--- a/pilot-workflow/verification.sh
++++ b/pilot-workflow/verification.sh
+@@ -2,0 +3,10 @@ gate_pack=/opt/factory/pilot-gates
++profile_path=/opt/factory/profiles/composer-pilot-v1.json
++
++profile_identity() (
++    cd "$city" && python3 -I "$tools/validate-profile.py"
++)
++
++record_matches_profile() {
++    jq -es --argjson identity "$1" '
++        length == 1 and (.[0] | type == "object" and (. + $identity == .))' >/dev/null
++}
+@@ -10 +20,2 @@ config_hash() (
+-        "$tools"/{check,pilot-run,verification.sh,cursor-guard,superpowers-revision,catalog-v1.json}
++        "$tools"/{check,pilot-run,verification.sh,cursor-guard,superpowers-revision,catalog-v1.json,validate-profile.py}
++        "$profile_path"
+@@ -51 +62 @@ verify_completion() {
+-    local snapshot expected_hash main hash
++    local snapshot expected_hash main hash identity
+@@ -61,0 +73,3 @@ verify_completion() {
++    identity=$(profile_identity) || die "could not validate current pilot profile for $id"
++    record_matches_profile "$identity" <<<"$snapshot" || die "profile changed since launch or snapshot is invalid for $id"
++    record_matches_profile "$identity" < "$dir/manifest.json" || die "prepared profile disagrees with launch snapshot for $id"

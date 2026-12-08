@@ -48,6 +48,12 @@ The reviewed helper is installed in the running Linux container. The isolated re
 
 The candidate cannot retroactively verify pre-Option-C dispatches. `install-config` is not a migration for existing volumes. Neither this candidate nor its new behavior is installed in the live city. See [the isolated verification and limitations](docs/evidence/2026-12-08-option-c/README.md).
 
+### Versioned profile derivative (offline only)
+
+The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a separate Option C derivative. `prepare` checks the active GC configuration against it before allocating worktrees. `launch` verifies the same identity before native cook; terminal `wait` and `review` require the current profile, prepared manifest, and pre-launch snapshot to agree, in addition to Option C's `main` and `config_sha256` checks. `profile_sha256` covers the exact JSON bytes; `config_sha256` covers the wider pilot inputs. Earlier manifests and dispatches lack the required profile identity, so this derivative cannot verify them. Do not edit old records to make them pass.
+
+Reproduce with `bash infra/tests/rehearse-pilot-profile.sh`. See [offline results](docs/evidence/2026-12-08-pilot-profile/README.md). Neither derivative is installed; the live guard and launcher are unchanged.
+
 ## What the city does
 
 1. The test author commits only `main_test.go` in the `tests` worktree. The source red check requires the committed baseline file to be an exact byte prefix, rejects additional paths, and expects exactly the named flat test (no subtests) to fail with the selected task’s marker. The existing live image predates the exact-prefix and flatness checks. A passing test, build error, or unrelated test failure is not a valid red result.

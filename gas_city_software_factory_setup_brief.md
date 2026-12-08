@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 
 ### 2.6 Proposed next action
 1. Keep the installed city suspended until the owner separately approves dispatch release. Use the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) for authorized recreation or rollback; do not use the source-built image or the prior image alone.
-2. Option C footgun hardening (§4.1) is implemented and [verified offline](docs/evidence/2026-12-08-option-c/README.md), not installed. Any installation requires a separate reviewed migration and approval. Continue Phase 1a offline with the versioned profile config file and `ai-code-tracking.db` model capture in `manifest.json`.
+2. Option C hardening (§4.1) and the [versioned Composer baseline profile](docs/evidence/2026-12-08-pilot-profile/README.md) are verified offline, not installed. Any installation requires a separate reviewed migration and approval. Continue Phase 1a offline with `ai-code-tracking.db` model attribution in `manifest.json`.
 3. Begin Phase 1b (§13).
 
 ## 3. Goal, constraints, launch scope
@@ -119,7 +119,7 @@ No profile may change these. Only the owner can, by explicit instruction.
 
 ### 4.2 Profile axes
 
-A profile is a versioned configuration file (e.g., `profiles/composer-pilot-v1.json`) whose hash covers settings, prompts/briefs, formulas, gates, and skill-pack versions:
+A profile is a versioned configuration file (e.g., `profiles/composer-pilot-v1.json`). The profile digest covers its exact bytes; the run's aggregate `config_sha256` also covers the protected pilot inputs, including prompts/briefs, formulas, gates, and pinned skills. Profile axes:
 - per-role `{harness, model}` (for Cursor, effort is expressed in the pinned model slug; add an explicit `effort` field only for harnesses that accept one separately)
 - stage implementation / method pack
 - review stages, count, personas, depth
@@ -292,7 +292,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery. Dispatch was not released.
 - **Remaining exit gates:**
   1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. A separate approved migration/install is still required; dispatch remains suspended.
-  2. Replace hardcoded manifest fields in `pilot-run` with a versioned `profiles/composer-pilot-v1.json` validated against config, and harvest `ai-code-tracking.db` model attribution into `manifest.json`.
+  2. Versioned profile: [implemented and verified offline](docs/evidence/2026-12-08-pilot-profile/README.md). The derivative is not installed. Model attribution from `ai-code-tracking.db` into `manifest.json` remains open.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue.**
 - **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
