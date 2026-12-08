@@ -113,7 +113,11 @@ To roll back **only this helper**, select the recorded root-owned backup (set `B
 
 Host `infra/pilot-workflow/pilot-run` already contains the reviewed helper. The Dockerfile copies the workflow directory into the image and creates the command symlink, so a future authorized rebuild includes it without relying on the running container’s replacement. The operator-only install did not update the existing image: recreating from that old image would revert the helper. A CLI-only update needs no `install-config`; use it only when installing formula/template changes.
 
-Fresh city volumes seed the pilot config from the image. The commands below build the **stock** image; do not use them against a volume configured for the worker guard. For a separately authorized stock image/config upgrade on an existing city, confirm no finished smoke conversation is left asleep before rebuilding: Gas City can resume an old conversation after a restart. Then build the image and, if installing new pilot config, install those files into the live volume once:
+Fresh city volumes seed the pilot config from the image. The commands below build the **stock** image; do not use them against a volume configured for the worker guard.
+
+**Before a separately authorized stock upgrade on an existing city, freeze new launches and verify quiescence.** Let already-dispatched workflows finish on the current image, or explicitly cancel them and verify closure. Check Gas City state and the run dispatch records: no open or in-progress workflows, no unresolved dispatches, and no workers or gates still running. Close or durably suspend idle model sessions, including smoke sessions; Gas City can resume an asleep conversation after a restart. Do not rebuild unless these checks pass, and keep new launches frozen through the upgrade. `pilot-run launch` checks `config_sha256` before dispatch, but the gates do not recheck it, so a resumed workflow could otherwise run against different gates.
+
+Then build the image and, if installing new pilot config, install those files into the live volume once:
 
 ```sh
 docker compose up --build --wait --wait-timeout 180

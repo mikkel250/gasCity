@@ -101,13 +101,13 @@ No profile may change these. Only the owner can, by explicit instruction.
 
 **Trust model (Decision — Option C):** For Phases 1–3, the factory runs in a single Docker container (`city`) for trusted owner repositories, combining **hard physical isolation for secrets and holdout tests** with **mechanical tamper checks inside the container**:
 - **Physically outside the worker container (hard boundary):** (1) hidden/held-out evaluation oracles, and (2) future GitHub/publishing credentials and PR push operations. Workers physically cannot read holdout tests or push to remotes.
-- **Inside the worker container (accident-resistant mechanical checks):** pinned skills live in their own directory (e.g., `/opt/factory/skills/`) separate from gate scripts; in-container gate scripts are root-owned and immutable to `factory`; `pilot-run` verifies post-run that `main` and `config_sha256` match the pre-launch snapshot; gates inspect clean git exports, not dirty worktrees.
+- **Inside the worker container (accident-resistant mechanical checks):** the pilot runs tests on clean Git exports and uses pinned skills from `/opt/factory/pilot-workflow/skills/` (§2.2). **Planned for the Phase 1a exit (§13):** move skills to `/opt/factory/skills/`, make in-container gate scripts root-owned and immutable to `factory`, and have `pilot-run` verify post-run that `main` and `config_sha256` match the pre-launch snapshot.
 - **Hostile-code / multi-tenant OS sandboxing** (per-worker container/UID isolation, protecting Cursor `auth.json` from untrusted third-party inputs/issues) is **Future (Phase 4 / optional)** and only required if untrusted external repos or inputs are admitted.
 
 **Invariants:**
 1. **GC owns orchestration; mechanical gates are authoritative.** Queueing, dispatch, scope checks, test execution, and gate verdicts are deterministic. *(Phase 1a note: pilot workers currently run `git commit` and `gc bd update/close` via prompt; move mechanical commit/status bookkeeping into deterministic runner hooks as Phase 1b matures.)*
 2. **Workers are disposable and isolated per bead.** One bead, fresh session (`wake_mode = "fresh"`), own worktree/branch, no conversational history. Failed beads' commits and dirty residue never reach a later bead.
-3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits and verify `config_sha256` + `main` are unchanged post-run.
+3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits. Post-run verification that `config_sha256` and `main` are unchanged is a Phase 1a exit gate (§13), not a current pilot check.
 4. **Deterministic gates are mandatory.** The runner's recorded gate artifacts are authoritative, never worker self-report.
 5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
 6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
@@ -115,7 +115,7 @@ No profile may change these. Only the owner can, by explicit instruction.
 8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms.
 9. **Hidden/held-out oracles live outside the worker container.** Workers must never have filesystem access to evaluation holdout tests.
 10. **No unapproved spend, provider, key, or subscription.** No silent model, harness, or skill-pack substitution. No model tier-up or fallback on quota, rate-limit, or unavailable-model errors. No `*-fast` or floating aliases.
-11. **Every run records its profile name and config hash** read from versioned profile configuration (never hardcoded literals), verified at both launch and completion.
+11. **Every run must record its profile name and config hash** read from versioned profile configuration (never hardcoded literals), with verification required at both launch and completion. Versioned profiles and completion verification are Phase 1a exit gates (§13).
 
 ### 4.2 Profile axes
 
