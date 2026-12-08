@@ -210,13 +210,13 @@ Classify at the higher tier when a bead sits between two.
 **Decision.** The test author commits failing tests before any worker starts. Mechanical gates enforce:
 1. Tests exist as a separate commit before implementation begins.
 2. **Red check:** baseline suite is green without the new tests; with them, the new tests fail (compiled-language symbol errors defined per language) and nothing else regresses.
-3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`; `main` and `config_sha256` remain unchanged.
+3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Post-run verification that `main` and `config_sha256` remain unchanged is planned Phase 1a exit work (§13), not a current pilot check.
 4. **Held-out oracle (external):** runs **outside the worker container** against the candidate commit SHA for benchmark/comparison evaluation (Invariant 9).
 
 **Per-bead sequence**
 1. Create fresh worktrees from the agreed base revision. Run test author → red check.
 2. Fast-forward the implementation worktree to the accepted test commit. Start worker with only the bead and its context pack.
-3. Commit the implementation in its worktree. Run the green gate (lint, typecheck, bead tests and full suite as applicable) on a clean export of that commit; verify scope/test immutability and the post-run `main`/`config_sha256` checks.
+3. Commit the implementation in its worktree. Run the green gate (lint, typecheck, bead tests and full suite as applicable) on a clean export of that commit; verify scope and test immutability.
 4. Only after all required gates pass, queue that exact commit for integration. On exhaustion of attempt cap, retain failed worktree for diagnosis (never merge/reuse) and mark the bead and dependents blocked.
 
 **Integration conflicts.** Schedule beads with overlapping `Files` serially. If independently passing beads conflict at integration, the planner decides whether to create an integration bead.

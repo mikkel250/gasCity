@@ -7,20 +7,23 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: flat-test BASELINE SUBMISSION")
+	if len(os.Args) != 4 {
+		fmt.Fprintln(os.Stderr, "usage: flat-test BASELINE SUBMISSION TEST_NAME")
 		os.Exit(1)
 	}
-	if err := checkFlat(os.Args[1], os.Args[2]); err != nil {
+	if err := checkFlat(os.Args[1], os.Args[2], os.Args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
-func checkFlat(baseline, submission string) error {
+func checkFlat(baseline, submission, testName string) error {
 	base, err := os.Stat(baseline)
 	if err != nil {
 		return err
@@ -30,6 +33,23 @@ func checkFlat(baseline, submission string) error {
 	if err != nil {
 		return err
 	}
+	var tests []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || int64(files.PositionFor(fn.Pos(), false).Offset) < base.Size() {
+			continue
+		}
+		// Match go test's naming rule: Test is not followed by a lowercase letter.
+		suffix, hasPrefix := strings.CutPrefix(fn.Name.Name, "Test")
+		first, _ := utf8.DecodeRuneInString(suffix)
+		if hasPrefix && !unicode.IsLower(first) {
+			tests = append(tests, fn.Name.Name)
+		}
+	}
+	if len(tests) != 1 || tests[0] != testName {
+		return fmt.Errorf("expected exactly one appended test named %s, found %v", testName, tests)
+	}
+
 	// The prefix is checked separately and may have its own subtests. In the
 	// appended code, reject Run selectors even if a call would never execute
 	// or the method is first assigned to a variable.

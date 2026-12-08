@@ -88,8 +88,8 @@ if [[ $stage == red ]]; then
     cmp -s -n "$(wc -c < "$scratch/base-test")" "$scratch/base-test" "$scratch/source/main_test.go" ||
         fail "append the new test after the unchanged baseline main_test.go"
     gate_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-    (cd "$scratch" && go run "$gate_dir/flat-test.go" base-test source/main_test.go) ||
-        fail "appended test failed flatness validation"
+    (cd "$scratch" && go run "$gate_dir/flat-test.go" base-test source/main_test.go "$test_name") ||
+        fail "appended test failed structure validation"
     result=0
     (cd "$scratch/source" && go test -json -count=1 ./...) >"$artifacts/red-test.jsonl" 2>"$artifacts/red-test.stderr" || result=$?
     [[ $result == 1 ]] || fail "expected the new test to fail, not exit $result"
