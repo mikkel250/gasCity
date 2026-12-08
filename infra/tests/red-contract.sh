@@ -14,7 +14,7 @@ cp /opt/factory/pilot/{go.mod,main.go,main_test.go} "$repo/"
 git -C "$repo" add .; git -C "$repo" commit -qm base
 base=$(git -C "$repo" rev-parse HEAD)
 errors=0
-for mode in append insert subtest unrelated; do
+for mode in append insert subtest subtestlate unrelated; do
     id=run-$mode; run=/factory/pilot-runs/$id; mkdir -p "$run/artifacts"
     printf '{"base":"%s"}\n' "$base" > "$run/manifest.json"
     for tree in tests implementation; do
@@ -24,7 +24,11 @@ for mode in append insert subtest unrelated; do
     [[ $mode != insert ]] || sed -i '1i// Inserted before the baseline.' main_test.go
     printf '\nfunc TestSurroundingWhitespace(t *testing.T) {\n' >> main_test.go
     [[ $mode != subtest ]] || echo 't.Run("child", func(t *testing.T) {})' >> main_test.go
-    echo 't.Fatal("PILOT_WHITESPACE_NOT_NORMALIZED") }' >> main_test.go
+    echo 't.Fatal("PILOT_WHITESPACE_NOT_NORMALIZED (no t.Run events)")' >> main_test.go
+    if [[ $mode == subtestlate ]]; then
+        printf 't.\nRun("child", func(t *testing.T) {})\n' >> main_test.go
+    fi
+    echo '}' >> main_test.go
     [[ $mode != unrelated ]] || echo 'func TestUnrelated(t *testing.T) { t.Fatal("other failure") }' >> main_test.go
     git add main_test.go; git commit -qm "$mode"
     rc=0; /opt/factory/pilot-workflow/check red || rc=$?
@@ -34,7 +38,10 @@ for mode in append insert subtest unrelated; do
         ! jq -e --arg r "$expected" '.stage=="red" and .result==$r' "$run/artifacts/red.json" >/dev/null; then
         echo "wrong red verdict or handoff: $mode" >&2; errors=$((errors+1))
     fi
+    if [[ $mode == subtest* && -e $run/artifacts/red-test.jsonl ]]; then
+        echo "non-flat test was executed: $mode" >&2; errors=$((errors+1))
+    fi
 done
 ((errors == 0))
-echo 'Red contract passed: append accepted; insertion, subtest and unrelated failure rejected.'
+echo 'Red contract passed: flat append accepted; insertion, subtests and unrelated failure rejected.'
 TEST

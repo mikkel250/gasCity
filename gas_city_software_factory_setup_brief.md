@@ -78,7 +78,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
 ### 2.6 Proposed next action
-1. Prepare and rehearse the reproducible rollout package for the reviewed `command`-layout `cursor-guard` + `gc formula cook` slice; a backed-up live install requires separate owner go-ahead.
+1. Follow the [opt-in guard + native cook package checkpoint](docs/evidence/2026-12-08-worker-guard-package/README.md). Before a live rollout, reconcile the source image’s differing gate/template bytes and prepare rollback to the actually installed launcher, not just the old image. A backed-up, suspended live install requires separate owner go-ahead.
 2. Close remaining Phase 1a items: Option C footgun hardening (§4.1), versioned profile config file, and `ai-code-tracking.db` model capture in `manifest.json`.
 3. Begin Phase 1b (§13).
 
@@ -241,7 +241,7 @@ Classify at the higher tier when a bead sits between two.
 
 **Never-low list (human review required before merge):** auth/sessions; security-sensitive behavior/headers; rate limiting; secrets/env config; database schema/migrations; major dependency upgrades; deployment/CI/infra changes; multi-area large changes; any change to factory verification, permissions, or merge mechanisms.
 
-**Findings format.** Severity P0–P3; confidence 50/75/100; verbatim evidence from diff/tests/plan; `fix_complexity`; `specific_fix`. Drop findings without evidence; raise Routine findings lacking a specific fix to Complex; request changes on any P0 or P1 (confidence ≥75). Planner deduplicates and creates bounded fix beads.
+**Findings format.** Severity P0–P3; confidence 50/75/100; verbatim evidence from diff/tests/plan; `fix_complexity`; `specific_fix`. Drop findings without evidence; raise Routine findings lacking a specific fix to Complex; request changes on any P0 regardless of confidence, or on a P1 with confidence ≥75%. Planner deduplicates and creates bounded fix beads.
 
 **PRs & integration queue (deterministic, outside worker container).** Collect passing bead commits, integrate onto a branch, run integration checks, and push/open/update one PR per plan (preserving bead-to-commit traceability) using host-side or publisher-only credentials—never inside the worker container, never merging to `main`.
 

@@ -1,0 +1,294 @@
+{
+  "exit": 0,
+  "images": {
+    "factory": {
+      "id": "sha256:0138756c9c7692b16f814dd9d785d3a132a4005d71a3ab45215c96c0a4b3ff72",
+      "platform": "linux/arm64",
+      "command": "[\"sh\",\"/opt/factory/start-city.sh\"]"
+    },
+    "worker-guard": {
+      "id": "sha256:237782d4c29bc2d3cc7f45c9ae0baf755ab597638cf78fb120e27c72e3f90704",
+      "platform": "linux/arm64",
+      "command": "[\"sh\",\"/opt/factory/start-worker-guard-city.sh\"]"
+    }
+  },
+  "rejected_partial": "worker-guard image found incomplete factory storage; refusing to bootstrap.",
+  "partial_fixture_preserved": "incomplete volume",
+  "rejected_unpaired": "worker-guard image requires the matching provider command in the existing city; refusing to start.",
+  "resolved_provider_changed_only_command": true,
+  "packaged_payload_hashes": [
+    "85bcbb6cad2683803f46dbc28bc9e399a7185672ed8c2ebd41f6739474c308a7  /opt/factory/pilot-workflow/pilot-run",
+    "b497495c57557de839e24fc51cbde14d7b381d296ac9ed448641ec818b7a8571  /opt/factory/pilot-workflow/cursor-guard"
+  ],
+  "hold": {
+    "id": "53d4cb3d-cb3f-40dd-93e7-4ca165dede44",
+    "exit_code": 1,
+    "same_incident_after_recreation": true,
+    "one_start_while_held": true
+  },
+  "workflow": {
+    "wait": "Run run-LHU5S3ym: pass (workflow ff-j9u)",
+    "kind": "cook",
+    "root_id": "ff-j9u",
+    "root_worker_route": "",
+    "claims": [
+      "pilot-test-author ff-4ao",
+      "pilot-implementer ff-37n"
+    ],
+    "red": {
+      "stage": "red",
+      "result": "pass",
+      "commit": "1392b1b66eab83d7734d72f159971097594ce314",
+      "bead": "ff-4ao"
+    },
+    "green": {
+      "stage": "green",
+      "result": "pass",
+      "commit": "5389c3259de8a60dde6883bd839e02f68b54a338",
+      "bead": "ff-37n"
+    },
+    "expected_3_starts_and_model_check": true
+  },
+  "native_wake": {
+    "session": "ff-wisp-z65",
+    "resume_key_check": true,
+    "stop_times": [
+      "initialize: 4s",
+      "measured: 3s",
+      "woken: 3s"
+    ],
+    "observed_processes_by_stop": {
+      "initialize": [
+        {
+          "process": "wrapper",
+          "state": "gone",
+          "pid": 4243,
+          "start": "5970282",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "cli",
+          "state": "gone",
+          "pid": 4250,
+          "start": "5970283",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "child",
+          "state": "gone",
+          "pid": 4514,
+          "start": "5970352",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "grandchild",
+          "state": "gone",
+          "pid": 4520,
+          "start": "5970353",
+          "pgid": 4243,
+          "sid": 4243
+        }
+      ],
+      "measured": [
+        {
+          "process": "wrapper",
+          "state": "gone",
+          "pid": 4243,
+          "start": "5970282",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "cli",
+          "state": "gone",
+          "pid": 4250,
+          "start": "5970283",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "wrapper",
+          "state": "gone",
+          "pid": 11065,
+          "start": "5976255",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "cli",
+          "state": "gone",
+          "pid": 11073,
+          "start": "5976255",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "child",
+          "state": "gone",
+          "pid": 4514,
+          "start": "5970352",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "grandchild",
+          "state": "gone",
+          "pid": 4520,
+          "start": "5970353",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "child",
+          "state": "gone",
+          "pid": 11240,
+          "start": "5976325",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "grandchild",
+          "state": "gone",
+          "pid": 11252,
+          "start": "5976327",
+          "pgid": 11065,
+          "sid": 11065
+        }
+      ],
+      "woken": [
+        {
+          "process": "wrapper",
+          "state": "gone",
+          "pid": 4243,
+          "start": "5970282",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "cli",
+          "state": "gone",
+          "pid": 4250,
+          "start": "5970283",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "wrapper",
+          "state": "gone",
+          "pid": 11065,
+          "start": "5976255",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "cli",
+          "state": "gone",
+          "pid": 11073,
+          "start": "5976255",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "wrapper",
+          "state": "gone",
+          "pid": 18459,
+          "start": "5982304",
+          "pgid": 18459,
+          "sid": 18459
+        },
+        {
+          "process": "cli",
+          "state": "gone",
+          "pid": 18466,
+          "start": "5982304",
+          "pgid": 18459,
+          "sid": 18459
+        },
+        {
+          "process": "child",
+          "state": "gone",
+          "pid": 4514,
+          "start": "5970352",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "grandchild",
+          "state": "gone",
+          "pid": 4520,
+          "start": "5970353",
+          "pgid": 4243,
+          "sid": 4243
+        },
+        {
+          "process": "child",
+          "state": "gone",
+          "pid": 11240,
+          "start": "5976325",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "grandchild",
+          "state": "gone",
+          "pid": 11252,
+          "start": "5976327",
+          "pgid": 11065,
+          "sid": 11065
+        },
+        {
+          "process": "child",
+          "state": "gone",
+          "pid": 18642,
+          "start": "5982364",
+          "pgid": 18459,
+          "sid": 18459
+        },
+        {
+          "process": "grandchild",
+          "state": "gone",
+          "pid": 18647,
+          "start": "5982366",
+          "pgid": 18459,
+          "sid": 18459
+        }
+      ]
+    }
+  },
+  "rollback": {
+    "restored_file_hashes_ownership_modes_and_symlinks": [
+      "261bd808e7bce9ac945c9c15f0e49cea7c4120a44d2e21bd1632087a386da3a1  /opt/factory/pilot-workflow/pilot-run",
+      "744b45a8bcc347f10028423cf7ecb38549fb885cb9bab5db36e194afe64c0581  /factory/city/city.toml",
+      "0:0 755 /opt/factory/pilot-workflow/pilot-run",
+      "10001:10001 644 /factory/city/city.toml",
+      "/opt/cursor-agent/cursor-agent",
+      "/opt/factory/pilot-workflow/pilot-run"
+    ],
+    "same_file_record": "7e37d081b356f7bbf3bea6d79fc7eae80c958be95bf39cd18f01432d6e70c9d2",
+    "same_config_sha256": "744b45a8bcc347f10028423cf7ecb38549fb885cb9bab5db36e194afe64c0581",
+    "same_resolved_route_sha256": "0742cc7a8779d8536549698461b4fa20724aec4a7cdd900534844d9403b37e77",
+    "same_nonempty_history_manifest_sha256": "961cb04943bae2c7a3202512ef61754d787e7ab1cb9f8ec2bedd4052487fc85b",
+    "history_manifest": [
+      "bbebde14018875c33435f5c35b45bdfeb1eaee45397d256ff474687e5dddda4b  history/53d4cb3d-cb3f-40dd-93e7-4ca165dede44/incident.json",
+      "f03fba72a219e0e2ec08012a95c0ac57aa25fcf647b1eca7222162331fd65bed  history/53d4cb3d-cb3f-40dd-93e7-4ca165dede44/native-suspend.log",
+      "7b340361e58b7ecb5888b953d03855eb9eb4ef962c4e4a00ac2bc3a8858877c2  history/53d4cb3d-cb3f-40dd-93e7-4ca165dede44/recovery-suspend.log",
+      "73d244fbd621f359ca2bf1da850eaa17957e68062df97023a8c4507a5c36d016  history/53d4cb3d-cb3f-40dd-93e7-4ca165dede44/recovery.json"
+    ],
+    "http": 200,
+    "doctor": [
+      "\u2713 config-valid \u2014 agents, rigs, and services valid",
+      "  \u2713 config-refs \u2014 all config references valid",
+      "  \u2713 config-semantics \u2014 config semantics valid",
+      "  \u2713 controller \u2014 controller running (sessions managed)",
+      "",
+      "4 passed"
+    ],
+    "wait": "Run run-LHU5S3ym: pass (workflow ff-j9u)",
+    "suspended_observation_seconds": 35,
+    "no_additional_workflow_start": true,
+    "no_additional_lifecycle_start": true
+  }
+}
