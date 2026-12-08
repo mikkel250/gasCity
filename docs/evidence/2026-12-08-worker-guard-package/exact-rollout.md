@@ -16,7 +16,7 @@ From the repository root, run `shasum -a 256 -c docs/evidence/2026-12-08-worker-
 ## Maintenance procedure — only after separate explicit approval
 
 1. **Verify target and quiesce.** Use a verified Docker context and `gascity-factory`/`city`. Match the image, installed launcher, gate, template, real CLI, symlinks and `/factory/city/city.toml` metadata (including no extended attributes or additional hardlinks) to [the exact evidence](exact-verification.json) for the current state, including the [live installation record](suspended-installation.md) if guarded. Recheck `gascity-factory_city-data` at `/factory` and `gascity-factory_city-home` at `/home/factory` against the captured mount identities, the current container ID, and unchanged service settings. Verify both rehearsed image IDs are available locally; a mutable tag is not acceptance. Freeze all operator launches/resumes and follow [Stop and verify](../../../PILOT_RUNBOOK.md#worker-only-guard-stop-recover-or-roll-back). Require no open workflow, ambiguous dispatch, active/sleeping model session that could restart, live worker/descendant, unresolved `inflight` or `hold`. Capture the complete resolved Cursor provider, known completed run/root and artifacts, and the existing incident-history file manifest (or explicit absence). Verify native suspension persisted; do not rely on Compose stopping alone. No live Cursor command is needed, including account commands.
-2. **Stop first; take a private preimage.** Stop the exact current Compose service with its 45-second grace period. Verify it exited and nothing else is running against either volume. Reconfirm the two volume identities (do not create a replacement). Off-container, use a unique private directory (`umask 077`, directory `0700`). Preserve the installed launcher and its metadata. Check the installed launcher's hash and metadata against the launcher in the exact candidate image (`85bcbb6c…`) if guarded, or against the recorded installed stock launcher (`261bd808…`) if stock. Separately verify the launcher in the exact rollback image against the reviewed stock hash and metadata (`261bd808…`, `root:root 0755`).
+2. **Stop first; take a private preimage.** Stop the exact current Compose service with its 45-second grace period. Verify it exited and nothing else is running against either volume. Set `CITY_CID` to that stopped container id for the pairing checks below; it must show `State.Running=false`, and no running container may still mount `DATA`. Reconfirm the two volume identities (do not create a replacement). Off-container, use a unique private directory (`umask 077`, directory `0700`). Preserve the installed launcher and its metadata. Check the installed launcher's hash and metadata against the launcher in the exact candidate image (`85bcbb6c…`) if guarded, or against the recorded installed stock launcher (`261bd808…`) if stock. Separately verify the launcher in the exact rollback image against the reviewed stock hash and metadata (`261bd808…`, `root:root 0755`).
 
    Record the installed config checksum and metadata. Use the path below for the verified config state to create a private copy of the **stock** preimage on independent persistent storage, not just in the stopped container or `/factory`. The backup includes config bytes; do not save it in Git, print it, or copy credentials. If the config embeds a secret or the live preimage has drifted, stop and resolve that separately; never back up the whole container or home directory.
 3. **Pair, create, inspect, then start.** The one-shot administrative job can use the exact rollback/candidate image with `--network none` and only the preverified data volume, no entrypoint that can start GC and no home mount. From the repository root, the pairing interface is:
@@ -26,12 +26,22 @@ From the repository root, run `shasum -a 256 -c docs/evidence/2026-12-08-worker-
    # BACKUP to an unused private file, and ROLLBACK/CANDIDATE to rehearsed IDs.
    set -euo pipefail
    umask 077
+   require_pair_host() {
+       [[ -n "${CITY_CID:-}" ]] || { echo 'CITY_CID is required' >&2; exit 1; }
+       [[ -n "${DATA:-}" ]] || { echo 'DATA is required' >&2; exit 1; }
+       local running
+       running=$(docker inspect -f '{{.State.Running}}' "$CITY_CID" 2>/dev/null) ||
+           { echo 'CITY_CID is not a container' >&2; exit 1; }
+       [[ "$running" == "false" ]] || { echo 'controller is still running' >&2; exit 1; }
+       local users
+       users=$(docker ps -q --filter "volume=$DATA" 2>/dev/null || true)
+       [[ -z "$users" ]] || { echo 'volume is still in use by a running container' >&2; exit 1; }
+   }
    pair_job() {
        local image=$1 action=$2
-       if docker ps --format '{{.ID}}' --filter "volume=$DATA" | grep -q .; then
-           printf 'refusing pair_job while a running container mounts %s\n' "$DATA" >&2
-           return 1
-       fi
+       case "$action" in
+           backup|install|rollback) require_pair_host ;;
+       esac
        docker run --rm -i --init --network none --cap-drop ALL --security-opt no-new-privileges:true \
            --log-driver none \
            --mount "type=volume,source=$DATA,target=/factory,volume-nocopy" \

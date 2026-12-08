@@ -88,12 +88,36 @@ validate() {
               ([[$repo+"/infra/tests/cursor-agent-error-fixture",$cli,false],
                 [$repo+"/infra/tests/cursor-agent-pilot-fixture","/opt/guard-fixtures/cursor-agent-pilot-fixture",false]] | sort)' >/dev/null
 }
+require_pair_quiescent() {
+    local action=$1
+    case "$action" in
+        verify-*)
+            if [[ -n $cid ]]; then
+                [[ $(docker inspect --format '{{.State.Status}}' "$cid") == created ]] || return 1
+            fi
+            return 0
+            ;;
+    esac
+    if [[ -n $cid ]]; then
+        local running
+        running=$(docker inspect --format '{{.State.Running}}' "$cid" 2>/dev/null || echo true)
+        [[ "$running" == "false" ]] || {
+            echo 'controller is still running' >&2
+            return 1
+        }
+    fi
+    local users
+    users=$(docker ps -q --filter "volume=$data" 2>/dev/null || true)
+    [[ -z $users ]] || {
+        echo 'volume is still in use by a running container' >&2
+        return 1
+    }
+}
+
 config_job() {
     # Allow verification after `compose create`, but never on a running controller.
     local image=$1 action=$2
-    if [[ -n $cid ]]; then
-        [[ $action == verify-* && $(docker inspect --format '{{.State.Status}}' "$cid") == created ]] || return 1
-    fi
+    require_pair_quiescent "$action" || return 1
     admin=$(docker create -i "${options[@]}" "${mounts[@]}" --log-driver none --entrypoint /usr/bin/timeout "$image" \
         -k 2 20 python3 -c "$(<"$p/config-pair.py")" "$action") || return 1
     validate "$admin" "$image" || return 1
@@ -202,6 +226,9 @@ x jq -es 'length==2' "$probe/calls.jsonl" > "$d/preimage.call-count"
 x sha256sum "$probe/calls.jsonl" > "$d/preimage.calls.sha256"
 # Fresh bootstrap uses 0644; the existing live config is 0600. Match its
 # metadata in this fixture before taking the exact backup (never chmod live).
+phase=pair-while-running
+if config_job "$rollback" backup </dev/null >"$d/running.pair.out" 2>"$d/running.pair.err"; then exit 1; fi
+grep -F 'controller is still running' "$d/running.pair.err"
 x chmod 0600 "$city/city.toml"
 x sh -ec 'mkdir -p "$1/history"; printf "disposable home\n" > "$HOME/exact-rehearsal-marker"' _ "$state"
 tar --no-xattrs -C "$(dirname "$incident_dir")" -cf - "$(basename "$incident_dir")" |
@@ -213,6 +240,12 @@ if config_job "$rollback" backup </dev/null > "$d/running.backup.json"; then exi
 GUARDED_HEALTH=1 EXPECT_HEALTH=unhealthy start_city unpaired-candidate "$candidate"
 stop_city
 GUARDED_HEALTH= EXPECT_HEALTH=healthy
+
+phase=metadata-refusal
+docker run --rm "${options[@]}" "${mounts[@]}" --entrypoint /bin/chmod "$rollback" 644 "$city/city.toml"
+if config_job "$rollback" backup </dev/null >"$d/badmeta.out" 2>"$d/badmeta.err"; then exit 1; fi
+grep -F 'unexpected config metadata' "$d/badmeta.err"
+docker run --rm "${options[@]}" "${mounts[@]}" --entrypoint /bin/chmod "$rollback" 600 "$city/city.toml"
 
 phase=pair-candidate
 config_job "$rollback" backup </dev/null > "$d/preimage.private.json"

@@ -49,8 +49,16 @@ def require_equal(label, declared, actual):
         raise ValueError(f'profile/config mismatch: {label}')
 
 
+GC_TIMEOUT_SECS = 15
+
+
 def gc_output(*args):
-    return subprocess.check_output(['gc', *args], text=True, stderr=subprocess.DEVNULL)
+    try:
+        return subprocess.check_output(
+            ['gc', *args], text=True, stderr=subprocess.DEVNULL, timeout=GC_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError('profile/config mismatch: gc timed out') from error
 
 
 def validate():
@@ -81,7 +89,10 @@ def validate():
         **{key: resolved[key] for key in ('command', 'args', 'option_defaults')},
     })
     model = profile['provider']['option_defaults']['model']
-    if not isinstance(model, str) or not model or model.endswith('-fast'):
+    if not isinstance(model, str):
+        raise ValueError('unsupported model slug')
+    stripped = model.strip()
+    if not stripped or stripped.casefold().endswith('-fast'):
         raise ValueError('unsupported model slug')
 
     def agent(name):

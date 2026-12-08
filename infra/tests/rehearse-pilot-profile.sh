@@ -83,12 +83,37 @@ x sh -euc 'test ! -w "$1"; test ! -w "${1%/*}"; printf "good\n" > "$2/rehearsal-
 
 # Mutate actual role config only in the disposable data volume.
 role="$city/agents/pilot-implementer/agent.toml"
+x cp "$city/agents/pilot-test-author/agent.toml" "$out/test-author.agent.orig"
+x cp "$city/agents/pilot-implementer/agent.toml" "$out/implementer.agent.orig"
 x cp "$role" "$role.orig"
 x sed -i 's/model = "composer-2.5"/model = "different-model"/' "$role"
 expect_refusal 1 'profile/config mismatch: pilot-implementer' mismatch-prepare prepare --task help
 [[ $(x find "$runs" -maxdepth 1 -type d -name 'run-*' -print) == "$dir" ]]
 expect_refusal 1 'profile/config mismatch: pilot-implementer' mismatch-launch launch "$run"
 x mv "$role.orig" "$role"
+
+fast_slug_refusal() {
+    local role_model=$1
+    docker exec -u 0 "$cid" bash -euc 'jq --arg m "$2" "
+        .provider.option_defaults.model=\$m |
+        .roles[\"pilot-implementer\"].model=\$m |
+        .roles[\"pilot-test-author\"].model=\$m" "$1" >"$1.tmp" && mv "$1.tmp" "$1"' _ "$profile" "$role_model"
+    x cp "$out/test-author.agent.orig" "$city/agents/pilot-test-author/agent.toml"
+    x cp "$out/implementer.agent.orig" "$city/agents/pilot-implementer/agent.toml"
+    x sed -i "s/model = \"composer-2.5\"/model = \"${role_model}\"/" "$city/agents/pilot-test-author/agent.toml"
+    x sed -i "s/model = \"composer-2.5\"/model = \"${role_model}\"/" "$city/agents/pilot-implementer/agent.toml"
+}
+restore_fast_slug() {
+    restore_profile
+    x cp "$out/test-author.agent.orig" "$city/agents/pilot-test-author/agent.toml"
+    x cp "$out/implementer.agent.orig" "$city/agents/pilot-implementer/agent.toml"
+}
+fast_slug_refusal 'composer-2.5-Fast'
+expect_refusal 1 'unsupported model slug' fast-suffix-case prepare --task help
+restore_fast_slug
+fast_slug_refusal 'composer-2.5-fast '
+expect_refusal 1 'unsupported model slug' fast-suffix-space prepare --task help
+restore_fast_slug
 
 # Config hashes alone cannot detect edited identity labels in the run records.
 x cp "$dir/manifest.json" "$dir/manifest.orig"
@@ -142,6 +167,8 @@ gc_test bd show "$root" --json | jq -e --arg root "$root" '
     length==1 and .[0].id==$root and .[0].status=="closed" and .[0].metadata["gc.outcome"]=="pass"' > "$out/root.ok"
 x sha256sum "$dir/artifacts/"{red.json,green.json} | diff -u "$out/gates.sha256" -
 x pilot-run review "$run" > "$out/restored.review"
-x jq -es 'length==2 and all(.[]; .mode=="recovery" and (.argv|index("composer-2.5"))) and
-    (map(.role)|sort)==["pilot-implementer","pilot-test-author"]' "$probe/calls.jsonl" > "$out/fake-calls.ok"
+x jq -es '
+    length==2 and (map(.role)|sort)==["pilot-implementer","pilot-test-author"] and
+    all(.[]; .mode=="recovery" and (.argv as $a | ($a | index("--model")) as $i |
+        $i != null and $a[$i + 1] == "composer-2.5"))' "$probe/calls.jsonl" > "$out/fake-calls.ok"
 echo 'PASS: baseline accepted; mismatch and profile drift refused; Option C main/config checks preserved; two fake Composer starts.' | tee "$out/result.txt"
