@@ -1,671 +1,349 @@
-# Gas City Software Factory
-## Interactive setup charter for Sol
+# Gas City Software Factory — Charter
 
-**Version:** 0.4  
-**Date:** December 6, 2026  
-**Purpose:** A working charter for collaboratively discovering, designing, and setting up a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent architectural commitment. This document captures the owner's goals, constraints, current decisions, and hypotheses; it is not a claim that the implementation details are already known or fully specified.
+**Version:** 0.6 · **Date:** December 7, 2026 · **Setup assistants:** GPT 6.2 Astra / Sol · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
 
-> **Working approach:** Inspect the actual Gas City installation, harnesses, repository, and available skills before committing to an architecture. Use this brief to guide an interactive design conversation with the owner. Be willing to revise implementation proposals when the real tooling suggests a simpler or more reliable approach. The desired outcomes and safety constraints matter more than preserving a speculative mechanism in this document.
+**Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes v0.4 (`gas_city_software_factory_setup_brief.md`) and v0.5 (`gas_city_software_factory_setup_brief_v0_5.md`).
 
----
+## 1. How to use this charter
 
-## 1. How to use this brief
+This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md`, and day-to-day commands live in `PILOT_RUNBOOK.md`. Translate the owner's intent into the smallest reliable implementation the real installed tools support, and revise proposed mechanisms when real tooling suggests something simpler.
 
-Read the whole brief before acting. It replaces earlier working drafts where they conflict, but it is a **living design document**, not a finished technical specification.
+**Labels**
+- **Decision:** the owner's settled direction. Never change silently. Raise concerns and discuss.
+- **Initial default:** the intended starting configuration. Verify that it exists and is sensible.
+- **Proposed approach:** a candidate mechanism. Evaluate against real tooling and recommend simpler alternatives.
+- **Experiment:** a candidate to test, not a default to enable.
+- **Verify:** an assumption to check against current software, docs, or a real test.
+- **Future:** out of scope for the first working version.
 
-Use these labels:
+**Working approach**
+1. **Discover first.** Inspect `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, installed CLI help, actual live config, and the pilot repo before writing code or configuration. Do not repeat broad discovery already verified in §2.
+2. **Report what is real.** Separate verified facts, assumptions, unsupported features, and workarounds. Cite exact files, commands, or help output.
+3. **Propose before committing.** Give a concise recommended design for the next slice, meaningful alternatives, and only the owner decisions genuinely needed. Prefer the simplest working option.
+4. **Implement in small slices.** Run each slice, inspect artifacts and logs, and report what worked, what failed, and what remains unverified before expanding.
+5. **Keep documents current.** When reality contradicts a proposed mechanism, update the charter: preserve the goal, record the verified choice, and log status in `FACTORY_SETUP.md`.
 
-- **Decision** — the owner's current settled direction. Do not change it silently; raise a concern and discuss it if implementation reality makes it problematic.
-- **Initial default** — the intended starting configuration. Verify that it is available and sensible in the installed environment.
-- **Proposed approach** — a candidate implementation or experiment design. Evaluate it against the real tooling and recommend a simpler alternative when appropriate.
-- **Experiment** — a candidate to test, not a default to enable.
-- **Verify** — an assumption or implementation detail that must be checked against current software, documentation, or a real test.
-- **Future** — intentionally out of scope for the first working version.
+**Checkpoint report:** (a) what was inspected and verified, (b) recommended next step, (c) alternatives and trade-offs, (d) owner decisions or approvals needed, (e) evidence that will show the step is complete.
 
-### How to work with the owner
+**Technical guidance & model guardrails (for Astra / Sol)**
+- **Do not invent Gas City 1.5.1 features.** Check `--help` and §2 before designing. In particular, GC 1.5.1 has **no** native stage-N replay command, **no** separate Cursor `--effort` flag, **no** built-in per-call token telemetry for interactive `builtin:cursor` sessions, and `gc suspend` alone does **not** terminate an already-running pinned session.
+- **Prefer native Gas City capabilities.** Use small deterministic scripts for mechanical gaps. Do not build parallel orchestration or bespoke experiment platforms.
+- **Never weaken safeguards silently.** If a verified limitation conflicts with an invariant or desired outcome, stop and propose options rather than pretending an approximation is complete.
+- **Protect live state.** Never reset `city-data` / `city-home` volumes, reinitialize the city, overwrite credentials, or point destructive tests at the live container.
+- **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository permissions, merge behavior, or any invariant in §4.1.
+- **Spend rule:** Spend included quota productively when it speeds up the build or buys a real decision; avoid unnecessary or uncalibrated spend. Default to no-model rehearsals for mechanics. Every real model run must state the decision it informs, expected usage, and stay within included allowance.
+- **Setup-assistant leverage split (host operator only — not factory workers):** Use **Sol (High)** as the default host driver for routine CLI/helper wiring, test plumbing, rehearsals, and doc updates. Reserve a focused **Astra (`high` default; `medium` for lighter checks, `xhigh` for dense DAG/lifecycle edge cases—never `max`)** design, fresh-context hardening review, or 2-strike escalation pass for high-leverage factory contracts where a subtle flaw propagates to every bead: Formula v2 DAGs (`city/formulas/*.formula.toml` — `needs`, `gc.scope_*`, `gc.on_fail`, `[steps.check]`), deterministic gates and provider/lifecycle stop guards (`cursor-guard`, `gc formula cook`, `gc session suspend`), pinned Superpowers prompt contracts, Phase 1b profile schemas, planner/context-pack contracts, and external integration/PR boundaries. (See `AGENTS.md` for Pi session/delegation triggers; this never alters factory worker profiles.)
 
-The owner and assistant are developing the design while still learning the practical details of the current Gas City implementation. Do not treat every technical detail in this brief as an immutable requirement. The goal is to translate the owner's intent into the smallest reliable implementation that the actual tools support.
+**Decision hierarchy:** (1) the owner's current instruction; (2) invariants (§4.1), Decisions, and Initial defaults, read in light of the owner's goals; (3) verified capabilities and limits of the installed environment (§2); (4) Proposed approaches, Experiments, and notes, which are not binding.
 
-Work interactively at meaningful decision points:
+## 2. Current verified state and installed contracts
 
-1. **Discover first.** Inspect the installed Gas City version, CLI help, current provider/harness options, relevant documentation, available method/skill packs, the pilot repository, and existing project conventions. Do not begin by writing a large configuration based only on this document or old research notes.
-2. **Report what is real.** Separate verified capabilities, unverified assumptions, unsupported features, and features that would require custom scripting or workarounds. Cite the relevant local docs/help output or show the exact command/test used where possible.
-3. **Propose before committing to architecture.** Present a concise recommended design for the first thin vertical slice, explain meaningful alternatives and trade-offs, and identify which choices genuinely need the owner's input. Prefer the simplest working option over speculative generality.
-4. **Ask focused questions.** Ask the owner when a decision depends on their priorities, a material trade-off, budget approval, or an irreversible action. Inspect first rather than asking the owner to answer questions that the environment can resolve. Do not turn every open checklist item into a question.
-5. **Implement in small slices.** After agreement on the relevant design choices, implement one coherent piece, run it, inspect the actual artifacts and logs, and report what worked, what failed, and what remains uncertain before expanding the system.
-6. **Keep this brief current.** When implementation reveals that a proposed mechanism is wrong, update the document: preserve the underlying goal, record the verified implementation choice, and note important deviations or unresolved questions. Do not let the document drift away from the working system.
+*Full verification history and commands: `FACTORY_SETUP.md` and `PILOT_RUNBOOK.md`.*
 
-At a meaningful checkpoint, report: (a) what was inspected and verified, (b) the recommended next step, (c) the alternatives and trade-offs that matter, (d) any owner decision or approval needed, and (e) the evidence that will show the step is complete.
+### 2.1 Verified environment & live city
+- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
+- **Pilot rig:** Dependency-free Go CLI (`pilot/`, rig `pilot`, prefix `plt`, branch `main`), local-only, no Git remote or publishing credentials.
+- **Live config notes:** `city.toml` sets `max_active_sessions = 2` (1 deterministic Formula v2 control dispatcher + 1 sequential model seat), `base = "builtin:cursor"`, `option_defaults = { model = "composer-2.5" }`, and `orders.skip = ["mol-dog-stale-db"]`. Live `/factory/city/city.toml` also carries `ready_delay_ms = 0` and `[[rigs]]` (differs from image seed `city/city.toml`). Stock `dog` and `cursor` pack agents remain defined in resolved config; an asleep `cursor-smoke` session (`composer-check` / `ff-wisp-bvk8`) exists and must be closed before any container upgrade.
+- **Billing (Dec 6, external dashboard — not inspectable in container):** on-demand usage off; pre-smoke snapshot 0% first-party, 7% third-party.
+- **Repo-side CodeRabbit:** `.coderabbit.yaml` is committed and enabled (Free tier, `auto_review: true`) for reviewing this **setup repository** itself. This is separate from Phase 2 factory-worker review (§10).
 
-### Technical implementation guidance
+### 2.2 Verified CLI, provider & telemetry contracts
+- **Local CLI execution:** `gc config explain --provider cursor --json` confirms `builtin:cursor` invokes the **local** CLI interactively (`cursor-agent -f --trust --model composer-2.5`), not Cursor Cloud Agents and not `--print --output-format stream-json`. (`pi` is also a built-in GC 1.5.1 provider, not enabled or authorized for factory workers.)
+- **Model slugs & effort:** Cursor CLI encodes effort as **explicit model slugs** (`-low`, `-medium`, `-high`, `-xhigh`, `-max`), not a separate `--effort` flag. Verified live account roster includes `composer-2.5` (no effort variants; `composer-2.5-fast` is banned), `grok-4.7-{low,medium,high,xhigh}`, `gpt-5.6-sol-{high,xhigh}`, `claude-sonnet-5-thinking-{high,xhigh}`, and `claude-opus-5-5-{low,medium,high,xhigh,max}`.
+- **Interactive vs. `--print` telemetry:**
+  - `gc analyze reliability` reports `missing_model: 28/28` for interactive worker sessions, and interactive `.jsonl` transcripts omit token counts (`store.db` blobs are encrypted).
+  - **Available for free on disk:** `/home/factory/.cursor/ai-tracking/ai-code-tracking.db` (`ai_code_hashes`) records CLI-side `model`, `conversationId`, `fileName`, and `timestamp` for edit-producing sessions—verified across all 6 worker sessions of the 3 live runs (`model = "composer-2.5"`). This is CLI-reported (not server billing) and does not cover read-only roles.
+  - **One-shot `--print --output-format stream-json`** returns CLI-reported model and token usage (verified on the shadow review of `326331e`), **but timed out** (`15s`–`21s`) on an invalid model slug instead of failing fast. Every `--print` invocation must therefore run under an explicit timeout.
+- **Pinned skills:** Two Superpowers skills (`test-driven-development`, `verification-before-completion`) are extracted from a checksum-verified commit into `/opt/factory/pilot-workflow/skills/` and read via worker prompt instructions (verified in live `gc session logs`).
 
-- Do not invent Gas City syntax. Check current documentation and the installed version's `--help` output before writing configuration.
-- Treat prior research notes and model names/prices in this brief as historical context until independently verified.
-- Prefer native Gas City capabilities when they fit. Use deterministic scripts for mechanical gaps. Avoid building custom infrastructure to imitate a feature the platform already provides.
-- If a requested outcome is unsupported, explain the limitation and offer the smallest safe alternative. Do not pretend a requirement is implemented when it is only approximated.
-- Ask before adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the approved/included allowance; or changing repository permissions, merge behavior, or other consequential safeguards.
-- Work in phases, but adapt phase details to what discovery shows. Do not skip verification or silently substitute a model, harness, skill pack, or provider.
+### 2.3 Verified pilot runs & rehearsals
+- **Live passing runs (3/3 passed on attempt 1, `main` unchanged):**
+  - `run-Sf0oHzTS` / `ff-s9y` (`catalog-whitespace`, earlier base/gate revision).
+  - `run-oF5PgGek` / `ff-7xb` (`catalog-cli` `help`, frozen seed `2aff2b21...`).
+  - `run-F0EVhmfk` / `ff-w2y` (`catalog-cli` `quiet`, frozen seed `2aff2b21...`).
+- **Operator wait helper:** `pilot-run wait RUN_ID --timeout DURATION` is implemented and installed in the running container (82 unit assertions passed; fresh event arrival and cursor continuity across event-store rotation remain unverified).
+- **No-model rehearsals passed:** `gates` (5 cases), `isolation` (unauthorized test edit, non-test out-of-scope file, clean successor retaining failed residue, `main` unchanged), `catalog` (3 tasks + 2 oracle rejections), and `restart` (claimed-stage restart recovery).
 
-### Decision hierarchy
+### 2.4 Current Phase 1a blocker: provider-error stopping (offline verified, NOT installed)
+- **Observed bug:** Unguarded `probe-provider-error.sh quota` saw two automatic `composer-2.5` CLI starts ~31s apart from one workflow launch while pending. Formula `max_attempts = 1` does **not** cap provider startup retries.
+- **Root cause of slung-root recovery failure:** `pilot-run launch` used `gc sling pilot-test-author <formula>`, which sets `gc.routed_to = "pilot-test-author"` on the **workflow root**. After restart, the controller reopened the unassigned root, and the test author's post-close drain call claimed it.
+- **Verified offline candidate (not installed in production):**
+  - Provider `[providers.cursor] command = "/opt/factory/pilot-workflow/cursor-guard"` (avoids global PATH shadowing; operator `cursor-agent status/login/models` stay untouched) + `gc formula cook` (`infra/experimental/pilot-run-native-cook.patch`, leaves keep explicit routes while root has no worker route).
+  - **Passed offline suites:** `cursor-guard-unit.sh` (30 exit assertions), `native-cook-unit.sh`, `rehearse-cursor-guard.sh` (`quota`, `rate-limit`, `model-unavailable`, `fresh`, `help`, `quiet`), and `rehearse-worker-lifecycle.sh` (`lifecycle`, `settled`, `held-wake`, `rollback-only`).
+  - **Verified stop semantics:** `gc suspend` inhibits new starts only and does **not** kill an already-running pinned session (`city-pause-only.log` negative control). Native `gc session suspend <id>` terminated the full 4-process tree (`wrapper`, `cli`, `child`, `grandchild`) within `1s–35s`.
+  - **Real interactive CLI probe (0 quota):** `cursor-agent -f --trust --model nonexistent-model-xyz-probe` (with and without prompt arg) exited cleanly with code `1` in `1.77s–3.10s`, proving `cursor-guard`'s exit-code latch catches real interactive model-unavailable startup failures. *Remaining limit:* mid-session quota/429 behavior once a session is already running is unverified until encountered.
+- **Release boundary:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the offline `command` + `formula cook` candidate for rollout preparation. The [checkpoint](docs/evidence/2026-12-07-worker-guard/README.md) pins the rendered helper and the runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Verify reproducible image/source packaging and the exact live preimage before a separately owner-approved install. Dispatch release is separate.
 
-When details conflict, use this order:
+### 2.5 Not yet built or verified
+- Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
-1. The owner's explicit, current instruction in the conversation.
-2. The **Decision** and **Initial default** statements in this brief, interpreted in light of the owner's goals and constraints.
-3. Verified capabilities and limitations of the installed Gas City environment.
-4. **Proposed approach**, **Experiment**, and prior research notes, which are not binding.
+### 2.6 Proposed next action
+1. Prepare and rehearse the reproducible rollout package for the reviewed `command`-layout `cursor-guard` + `gc formula cook` slice; a backed-up live install requires separate owner go-ahead.
+2. Close remaining Phase 1a items: Option C footgun hardening (§4.1), versioned profile config file, and `ai-code-tracking.db` model capture in `manifest.json`.
+3. Begin Phase 1b (§13).
 
-If a verified technical limitation conflicts with a desired outcome, explain the conflict and discuss options rather than silently weakening the outcome or forcing an unsuitable implementation.
+## 3. Goal, constraints, launch scope
 
-## 2. Goal, constraints, and launch scope
+**Goal (Decision).** Build a software factory in Gas City that is as autonomous ("dark") as practical while preserving reliable verification and owner control. Humans provide or approve the spec. The factory decomposes it, writes tests, implements bounded tasks, verifies, and prepares changes for review. The point of Gas City is not just parallelism but a reproducible, measurable workflow, so each stage is kept, changed, or removed on evidence. The factory must also be reconfigurable for different operating conditions (cost-constrained solo work vs. speed-first client work) without redesign.
 
-### Goal
+**Budget (Decision).**
+- The legacy $20/month Cursor Pro plan is the budget reference (soft target, not a ceiling on value). Ask before adding any subscription, API key, or paid overage.
+- Use included monthly quota productively when it accelerates the build or informs a real decision; avoid unnecessary or uncalibrated spend.
+- **Verify:** current pool definitions, model-to-pool mapping, limits, and behavior at 100%.
 
-**Decision.** Build a software factory in Gas City that is as autonomous (“dark”) as is practical while preserving reliable verification and owner control.
+**Launch scope (Phase 1b).** Deliberately thin: one pilot repo; one bounded, machine-verifiable work type; a planner that decomposes an approved task into beads with context packs; a separate test-author step; disposable workers (one bead, own worktree); deterministic gates and an integration/PR queue (publishing outside the worker container); versioned baseline profile and run manifest. Out of scope at launch: multi-provider orchestration, reviewer swarms, auto-merge, dashboards.
 
-Humans provide or approve the product/specification. The factory decomposes approved work, writes tests, implements bounded tasks, verifies results, and prepares changes for review. The initial system must not merge to `main`. High-risk changes remain subject to human review and approval until measured results justify a carefully scoped change in policy.
+## 4. Invariants, trust boundary, profiles, and baseline
 
-The point of Gas City is not merely parallel execution. It is to make the workflow reproducible and measurable so that each stage can be kept, changed, or removed based on demonstrated value. The factory should also be reconfigurable for different operating conditions: a cost-constrained solo project and a paying client who values speed and has a large budget may need very different model, review, and concurrency settings without requiring a redesign of the factory.
+### 4.1 Invariants and trust boundary (Decisions)
 
-### Budget and model-use constraints
+No profile may change these. Only the owner can, by explicit instruction.
 
-**Decision.** Use the legacy $20/month Cursor Pro plan as the budget reference. The $20 figure is a soft target, not a hard ceiling on the value of the system: another subscription may be worthwhile if evidence shows that it materially improves results. Do not add one without asking first.
+**Trust model (Decision — Option C):** For Phases 1–3, the factory runs in a single Docker container (`city`) for trusted owner repositories, combining **hard physical isolation for secrets and holdout tests** with **mechanical tamper checks inside the container**:
+- **Physically outside the worker container (hard boundary):** (1) hidden/held-out evaluation oracles, and (2) future GitHub/publishing credentials and PR push operations. Workers physically cannot read holdout tests or push to remotes.
+- **Inside the worker container (accident-resistant mechanical checks):** pinned skills live in their own directory (e.g., `/opt/factory/skills/`) separate from gate scripts; in-container gate scripts are root-owned and immutable to `factory`; `pilot-run` verifies post-run that `main` and `config_sha256` match the pre-launch snapshot; gates inspect clean git exports, not dirty worktrees.
+- **Hostile-code / multi-tenant OS sandboxing** (per-worker container/UID isolation, protecting Cursor `auth.json` from untrusted third-party inputs/issues) is **Future (Phase 4 / optional)** and only required if untrusted external repos or inputs are admitted.
 
-**Decision.** Make productive use of the included monthly Cursor quota rather than artificially conserving it. This does not authorize unapproved paid overages, subscriptions, API keys, or spend outside the included allowance.
+**Invariants:**
+1. **GC owns orchestration; mechanical gates are authoritative.** Queueing, dispatch, scope checks, test execution, and gate verdicts are deterministic. *(Phase 1a note: pilot workers currently run `git commit` and `gc bd update/close` via prompt; move mechanical commit/status bookkeeping into deterministic runner hooks as Phase 1b matures.)*
+2. **Workers are disposable and isolated per bead.** One bead, fresh session (`wake_mode = "fresh"`), own worktree/branch, no conversational history. Failed beads' commits and dirty residue never reach a later bead.
+3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits and verify `config_sha256` + `main` are unchanged post-run.
+4. **Deterministic gates are mandatory.** The runner's recorded gate artifacts are authoritative, never worker self-report.
+5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
+6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
+7. **The factory stops at an open PR.** No merge or push to `main`, no auto-merge. PR publishing runs outside the worker container so workers never hold push credentials. Low-risk auto-merge is Future and requires explicit owner approval of a documented policy based on measured escape/revert rates.
+8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms.
+9. **Hidden/held-out oracles live outside the worker container.** Workers must never have filesystem access to evaluation holdout tests.
+10. **No unapproved spend, provider, key, or subscription.** No silent model, harness, or skill-pack substitution. No model tier-up or fallback on quota, rate-limit, or unavailable-model errors. No `*-fast` or floating aliases.
+11. **Every run records its profile name and config hash** read from versioned profile configuration (never hardcoded literals), verified at both launch and completion.
 
-**Initial default.** Use Composer 2.5 for every LLM-driven role in the initial baseline, wherever the selected harness supports it. Treat any third-party or otherwise scarce model allowance as a constrained resource until current pool limits and routing are verified. Do not build the factory around a particular pool name, dollar value, or exhaustion behavior before testing it.
+### 4.2 Profile axes
 
-**Verify.** The earlier draft described two legacy Cursor usage pools (“Cursor Models” and “Other Models”) and reported that Auto continued working after other pools reached 100%. Pool definitions, model-to-pool mapping, actual limits, and behavior at 100% may have changed. Confirm them in the current account and CLI. Treat the previous observations as historical notes, not guarantees.
+A profile is a versioned configuration file (e.g., `profiles/composer-pilot-v1.json`) whose hash covers settings, prompts/briefs, formulas, gates, and skill-pack versions:
+- per-role `{harness, model}` (for Cursor, effort is expressed in the pinned model slug; add an explicit `effort` field only for harnesses that accept one separately)
+- stage implementation / method pack
+- review stages, count, personas, depth
+- concurrency and WIP
+- attempt and wall-time limits
+- escalation policy (schema may express it; build mechanism only when a profile needs it)
+- optional verification (e.g., mutation checks)
+- PR grouping
+- objective and primary metric
 
-### Launch scope
+**Platform/runtime limits vs. profile settings:** Record which limits are external plan limits versus local runtime choices. Note that `max_active_sessions = 2` in `city.toml` is a **local config choice** (dispatcher + 1 model seat), and `cursor-guard`'s current `flock` enforces single-seat concurrency; higher concurrency (§4.4) requires updating both.
 
-The first version should be deliberately thin:
+### 4.3 Baseline profile (Initial defaults)
 
-- one pilot repository;
-- one bounded, machine-verifiable type of work;
-- a planner that decomposes an approved task into beads;
-- a separate test-author step;
-- disposable workers, each operating on one bead in its own worktree;
-- deterministic gates and an integration/PR queue;
-- basic event logging and usage measurement.
+- `composer-2.5` for every LLM-driven role.
+- Superpowers pinned skills (`test-driven-development`, `verification-before-completion`; add planning skill in Phase 1b as needed).
+- 1 worker seat (`max_active_sessions = 2` with dispatcher). Phase 1a pilot formulas use `max_attempts = 1`; confirm Phase 1b per-bead attempt cap (target: up to 3) and worker wall-time cap before unattended batches.
+- No escalation.
+- No factory reviewer until Phase 2, then one read-only Composer reviewer via `--print --output-format stream-json` (with explicit timeout).
+- One PR per plan.
+- **Objective:** maximize accepted beads per unit of included quota (cost and reliable throughput, not elapsed time).
 
-Do not begin by building a large multi-provider orchestration system, a complex reviewer swarm, or automatic merge behavior. Add complexity only when the thin loop works and measurements show a reason.
+### 4.4 Second profile, as a schema test
 
-## 3. Architectural decisions
+Write this profile on paper during Phase 1b (do not run it) to confirm the schema can express it without core orchestration rewrites:
 
-1. **Gas City owns orchestration.** Gas City should handle scheduling, dispatch, isolation, state transitions, and queue coordination. Scripts or deterministic runners should handle mechanical work wherever possible.
-2. **Keep mechanical orchestration out of LLM prompts.** Queueing, dispatch, status writes, lint/typecheck/test execution, scope checks, blocker logging, event recording, and issue/fix-bead bookkeeping should be deterministic.
-3. **Workers are disposable and isolated.** Each worker receives one bead, starts in a fresh session and worktree, and does not depend on conversational history.
-4. **The bead is the worker's world.** The planner supplies a context pack for each bead: relevant files, interfaces, test locations, constraints, dependencies, expected behavior, and any important implementation notes.
-5. **Tests are a separate artifact.** A separate test-author step writes the tests before implementation. Workers may read tests but must not edit them.
-6. **Verification loops are mandatory.** Do not remove deterministic gates to make the system appear more autonomous or faster.
-7. **Start with Superpowers only.** The initial method pack/workflow should use Superpowers. Do not run CE's hands-off `/lfg` pipeline inside a worker; it would put a second orchestrator inside a disposable Gas City session.
-8. **Add CE selectively later.** Compound Engineering may be introduced in a later phase for specific capabilities that demonstrate value, such as its review process or compounding/learning step. Do not make CE a launch dependency. Reusing an existing worker brief, findings schema, or other useful artifact does not mean the CE workflow itself is active.
-9. **Use Composer 2.5 as the initial baseline.** Configure all LLM-driven roles to use Composer 2.5 wherever technically supported and verified. Other models are comparison candidates, not silent fallbacks or launch defaults.
-10. **Make the factory configurable by profile.** Model routing, method/workflow pack, review depth, concurrency, retry/attempt limits, and other meaningful operating choices should be expressed as versioned configuration wherever practical, not hard-coded into prompts or orchestration logic. This allows different profiles for different budgets, speed requirements, and quality requirements.
-11. **Make measurement, artifact preservation, and comparison first-class capabilities, but keep them lightweight.** Each run should identify the configuration and environment that produced it, and preserve or reference the important intermediate artifacts: approved spec, plan/beads, context packs, tests, worker changes, gate results, review findings, and final human decision. Support repeatable comparisons of models, role assignments, and workflow architectures (for example, Superpowers versus selected CE capabilities) without building a bespoke experimentation platform.
-12. **Measure both stage quality and downstream impact.** Review plans and tests as artifacts, but also test whether they help the fixed downstream pipeline produce better accepted software. An upstream model change can affect every later stage; do not infer its value from the upstream artifact alone.
-13. **Change one important variable at a time by default.** Compare models while keeping the workflow fixed; compare workflow architectures while keeping models and tasks fixed. Test interactions between variables only when initial results justify the added complexity.
-14. **Escalation is exceptional, not automatic.** Do not automatically move a task to a more expensive model because it is difficult, has failed, or has received a high risk classification. Alternative routes must be configured as explicit profiles or approved experiments, bounded, measured, and within an owner-approved budget.
-15. **Retries depend on error class.** A code/quality failure, quota/rate-limit failure, unavailable model, and infrastructure failure require different handling.
-16. **Only the planner creates beads.** Workers and reviewers may propose follow-up work. The planner decides whether to create it, avoiding uncontrolled backlog growth.
-
-## 4. Roles and initial model policy
-
-The roles below describe responsibilities. They do not imply that every role needs a separate agent or a distinct model in the first version.
-
-| Role | Responsibility | Launch policy |
+| Axis | Baseline | Speed-first client |
 |---|---|---|
-| Planner | Converts an approved spec into ordered beads with context packs and file scopes | Composer 2.5, subject to Phase 0 verification. |
-| Classifier | Assigns Routine, Complex, or Difficult | Deterministic pre-pass first; Composer 2.5 handles only residual ambiguity. |
-| Test author | Writes failing tests before implementation and commits them separately | Composer 2.5. Test quality is evaluated independently; tests are immutable to workers. |
-| Worker | Implements one bead in its own worktree | Composer 2.5 for all tiers in the baseline. Risk tier changes verification/review requirements, not model routing. |
-| Reviewer | Independently inspects a completed change and reports evidence-based findings | When introduced, Composer 2.5 in a fresh, read-only session for the baseline. Alternative reviewers are comparison arms. |
-| Adversarial reviewer | Looks for ways a change or verification mechanism could pass while still being wrong | Experiment only. Other model families/frontier models may be tested on selected diffs, but are not a launch dependency. |
-| Fixer | Implements validated review findings as bounded fix beads | Composer 2.5 in the baseline; alternative routes require an explicit profile or experiment. |
-| Curator | Produces reusable learnings from completed work | Future/optional. Introduce with a selected CE capability only if it proves useful; any repository changes still pass the normal gates. |
-| Integration queue | Runs integration checks and prepares or updates PRs | Deterministic. It does not merge to `main` in the initial policy. |
+| Harness/model per role | `composer-2.5` everywhere | Strongest explicit slugs per role, other harnesses allowed |
+| Concurrency | 1 worker seat | Multi-worker up to conflict/rate limits (requires multi-seat guard) |
+| Attempts / escalation | Up to 3 attempts, no escalation | More attempts, escalate to stronger explicit slug on repeated failure |
+| Review | One Composer reviewer (Phase 2) | Multi-persona/adversarial, async |
+| PRs | One per plan | Smaller, for faster human turnaround |
+| Stage implementations | Superpowers | Whatever wins comparisons |
+| Primary metric | Accepted beads per unit of quota | Time to accepted PR |
 
-### Candidate models
+Invariants are identical in both columns. Surface any axis requiring new mechanics (multi-seat guard, dynamic per-attempt template routing, merge train) during Phase 1b schema review.
 
-Composer 2.5 is the **initial baseline model for every LLM-driven role**. The earlier design also discussed Haiku and Grok 4.7 as inexpensive alternatives, and Sonnet, Sol, and other frontier-class models as possible higher-capability alternatives. These are **experiment candidates from prior research, not a guaranteed current roster or launch routing**.
+## 5. Stage contract
 
-**Verify before configuring:**
-- which model IDs/slugs are currently exposed by the installed CLI/provider;
-- whether the chosen Gas City harness can invoke them;
-- which usage pool each model consumes;
-- whether reasoning/effort settings are supported and actually honored;
-- how usage and model served can be observed.
+The artifact chain is: `spec → plan + beads + context packs → test commit → implementation commit → gate results → findings → PR`.
+- **Keep lineage lightweight on GC 1.5.1:** Do not build a parallel artifact database. Use GC bead IDs/edges (`gc.root_bead_id`, `blocks`, `tracks`), Git commit SHAs (which already provide content hashes and parent commits), and compact JSON gate/manifest records carrying `run_id`, `profile`, `config_sha256`, `bead_id`, `parent_commit`, `commit`, `stage`, `result`, and `reason`.
+- Deterministic gates sit on every stage boundary.
+- A method pack or stage implementation may change **how** a stage produces its artifact, never the contract or the gates.
+- **Context pack (the bead is the worker's world):** relevant files, interfaces, test locations, constraints, dependencies, expected behavior, and implementation notes.
+- **Superpowers** is the baseline stage implementation. **Do not run CE's `/lfg` inside workers.**
+- **CE** (Compound Engineering) enters only in Phase 3 as selected, named stage implementations that prove value on evidence.
 
-Do not use `*-fast` slugs or `sonnet-latest`, and do not use floating aliases as silent substitutes for pinned models. If a requested slug is unavailable, record that fact and stop that route until the owner approves an alternative. The exact model-listing command must be discovered from the currently installed CLI; do not assume the earlier `cursor-agent --list-models` command is still valid.
+## 6. Roles and models
 
-### Model routing principles
+Roles describe responsibilities, not necessarily separate agents or models.
 
-- **Initial default:** Composer 2.5 for every LLM-driven role, including planning, residual classification, test writing, implementation, and the first reviewer once that stage is enabled, provided Phase 0 verifies the route.
-- The model-to-role mapping is deliberately simple at launch. Alternative role assignments are introduced as named experiment profiles, not by editing worker prompts or silently changing defaults.
-- Keep model selection, effort, bead size, attempt limits, review enablement, and concurrency in configuration, not buried in prompt text.
-- Treat Auto as an overflow/fallback candidate only after verifying what it serves, how it behaves at quota limits, and whether the served model can be identified. Auto is not part of a controlled model comparison; log runs as “model unknown” whenever the actual model cannot be established.
-- A difficult bead may require better decomposition, a smaller bead, a clearer spec, a human decision, or a different verification approach. A more expensive model is not the automatic answer.
-- If later experiments show that another model materially improves a particular stage, compare it against the Composer 2.5 baseline on the same tasks and measure its incremental benefit and cost. Ask before adding a subscription or enabling paid use.
+| Role | Responsibility | Baseline policy |
+|---|---|---|
+| Planner | Ordered beads with context packs and `Files` scopes | `composer-2.5` (Phase 1b) |
+| Classifier | Assigns risk tier & flags | Deterministic pre-pass (§7) |
+| Test author | Failing tests first, committed separately | `composer-2.5`; tests immutable to workers |
+| Worker | One bead in its own worktree | `composer-2.5`, all tiers |
+| Reviewer | Independent read-only evidence-based findings | Phase 2: `composer-2.5` via `--print --output-format stream-json` + timeout |
+| Adversarial reviewer | Ways a change or verification could pass while wrong | Experiment only |
+| Fixer | Implements validated findings as bounded fix beads | `composer-2.5` |
+| Curator | Reusable learnings | Future (Phase 3+) |
+| Integration queue / Publisher | Rebase/integrate, run integration checks, open/update PR **outside worker container** | Deterministic; never merges |
 
-## 5. Experimentation and configuration profiles
+**Comparison candidates (verified in live CLI roster; pool/cost behavior still to verify):** `grok-4.7-{low,medium,high,xhigh}` as inexpensive/effort alternatives; `gpt-5.6-sol-{high,xhigh}`, `claude-sonnet-5-thinking-{high,xhigh}`, `claude-opus-5-5-*` as higher-capability alternatives.
 
-**Decision.** Treat the ability to compare configurations as a core factory requirement from the beginning. Models and workflow requirements change quickly, and different projects or clients can have different optimization goals. The factory should be adaptable without rewriting its orchestration architecture.
+**Routing principles**
+- Never use `*-fast` slugs, `*-latest`, or floating aliases. If a pinned slug is unavailable, stop that route and report to the owner.
+- Risk tier changes verification and review depth, **not** model routing.
+- `auto` is never used in controlled comparisons and only considered as a fallback if its served model and quota-limit behavior are explicitly verified.
+- Keep model, attempt limits, review enablement, and concurrency in versioned profile config, not prompts.
+- Any one-shot `--print` role must enforce an explicit timeout (CLI `2026.11.11-043ef28` hung on an invalid model slug under `--print`).
 
-### What should be configurable
-
-Where Gas City supports it, keep these choices in versioned configuration rather than hard-coded prompts or scripts:
-
-- model per role, including model ID and supported reasoning/effort settings;
-- workflow or method pack (initially Superpowers; selected CE capabilities can be tested later);
-- review stages, reviewer count/personas, and review depth;
-- worker concurrency and WIP limits;
-- retry/attempt and time limits;
-- optional verification stages such as mutation testing;
-- operating objective/profile, such as cost-conscious, balanced, or speed/quality-first.
-
-Keep deterministic safety gates and repository protections independent of the selected profile. A speed-first profile may spend more, use more parallelism, and run deeper reviews, but it must not silently bypass correctness gates, scope controls, or human approval requirements.
-
-### Baseline and experiment profiles
-
-- **Baseline profile (launch):** Composer 2.5 for every LLM-driven role; Superpowers workflow; conservative concurrency; required deterministic gates; no automatic merge.
-- **Model comparison profiles:** change one model or role assignment while keeping the same workflow, tasks, base revision, and gates.
-- **Architecture comparison profiles:** compare Superpowers-only with a defined CE-enabled variant while keeping models, tasks, base revision, and gates as constant as practical. Be explicit about which CE capabilities are enabled; “CE” must not be an undefined bundle.
-- **Operating profiles:** after the baseline is reliable, create configurations for materially different goals—for example, cost-minimizing versus speed/quality-first for a well-funded client. These are intentional profiles, not ad hoc edits to prompts.
-
-Do not build all these profiles up front. Implement the ability to define and identify them; start with the Composer 2.5 baseline and add alternatives only when there is a concrete comparison to run.
-
-### Minimum viable experiment support
-
-The initial factory should provide:
-
-1. **Versioned configuration:** each run references a profile name and immutable config revision/hash.
-2. **Run manifest:** record the profile/config version, Gas City and harness versions, provider, method pack and skill versions, task/spec ID, repository base commit, test/oracle version, requested model per role, actual model served where observable, effort settings, timestamps, and relevant resource measurements.
-3. **Repeatable task set:** allow the same bounded tasks to be run under different profiles from the same base revision. Keep hidden holdout tests/oracles outside worker reach.
-4. **Comparable results:** record correctness/gate outcomes, first-pass success, attempts, wall time, model/pool usage or cost where observable, review findings, and escaped defects.
-5. **Artifact lineage and run isolation:** link each stage output to its parent input, run ID, and configuration revision. Ensure one experiment arm cannot inherit another arm's code, artifacts, context, or state. Use fresh worktrees and reset to the same base revision. Preserve artifacts or stable references/hashes so results can be inspected and, where feasible, replayed.
-
-Reuse Gas City's existing run/bead metadata where possible. If it already captures a field reliably, do not create a duplicate store. A JSONL/SQLite event log is a fallback only for missing data.
-
-**Keep the overhead proportionate.** Do not build a bespoke experiment dashboard, generalized A/B testing service, or elaborate analytics pipeline in Phase 1. A versioned profile, a run manifest, a basic append-only event record, and a script/report that compares runs are sufficient. The same machinery should be useful for both an ordinary project and a later client-specific configuration.
-
-### Evaluate artifacts and downstream outcomes
-
-A change to an upstream role can alter the entire downstream pipeline. For example, a different planner may change bead boundaries, files, dependencies, and context; a different test author may change what workers optimize against. Therefore, evaluation must have more than one layer.
-
-1. **Stage-artifact quality.** Inspect the output of the changed stage independently. For a plan, assess completeness, decomposition, dependency accuracy, file scope, clarity, and whether beads are appropriately sized and actionable. For tests, assess whether they pass on a correct implementation and detect seeded faults or meaningful mutations. Use a consistent rubric and, where practical, independent human adjudication.
-2. **Downstream effectiveness.** Feed each candidate artifact through the same downstream configuration. For a planner comparison, keep the test-author, worker model, gates, and reviewer configuration fixed while allowing each planner's plan to flow through the normal pipeline. Compare whether the resulting work passes independent acceptance checks, how many attempts/fixes it needs, and whether it stays in scope. For a test-author comparison, keep the plan and workers fixed, substitute only the test-author output, and score both the generated tests and the final implementation against an independent oracle.
-3. **End-to-end pipeline outcome.** Compare complete configurations using the same task, base revision, independent acceptance criteria, and resource boundaries. This measures the practical effect of the whole configuration, including interactions between stages.
-
-Keep these results distinct. A more impressive-looking plan or a larger test suite is not automatically better if it does not improve downstream correctness, reliability, or efficiency. Conversely, a stage may be valuable because it reduces rework even when its artifact is not obviously superior in isolation.
-
-For the first experiments, use the simplest paired comparison that answers the question: change one upstream role, hold downstream roles constant, and compare final outcomes. Preserve the intermediate artifacts and their lineage so they can be inspected or replayed later. Do not build a full factorial experiment system at launch. Test combinations of planner/test-author/worker changes only when single-variable results suggest an interaction worth investigating.
-
-### Comparison discipline
-
-- Change one major variable at a time by default. For example, compare Composer and another model using the same workflow; then compare Superpowers and a defined CE variant using the same model.
-- Use the same task set, starting commit, tests, oracle, gates, and resource limits when the goal is to isolate one variable.
-- Repeat runs where practical because agent outputs vary. Three repetitions per arm is a starting target for benchmark comparisons, not a mandatory cost for every small experiment.
-- Separate quality from efficiency. A faster or cheaper run is not better if it fails correctness or safety gates.
-- Track actual served model, not just requested model. If the provider cannot expose it, mark the result as partially attributed rather than pretending the model identity is known.
-- Record experiment intent and the decision it is meant to inform before running it. Avoid collecting metrics that have no plausible decision attached.
-
-**Important:** Comparing different architectures may require more than changing a model slug. When comparing Superpowers with CE, define the exact workflow difference (steps, review passes, compounding, etc.) and acknowledge that the result measures that defined configuration, not every possible form of CE.
-
-## 6. Classification
-
-Keep the existing three-tier criteria:
+## 7. Classification and risk flags
 
 | Tier | Criteria |
 |---|---|
-| **Routine** | All must be true: one file or isolated module; clear specification; no API, auth, billing, or data-model change; failure is obvious and cheap to detect. |
-| **Complex** | Any one is enough: coordinated multi-file change; new abstraction or pattern; touches a public interface, shared state, or data model. |
-| **Difficult** | Any one is enough: architecture decision with long-term implications; auth, billing, or security; cross-cutting concern; plan flags material uncertainty. |
+| Routine | All: one file or isolated module; clear spec; no API, auth, billing, or data-model change; failure is obvious and cheap to detect |
+| Complex | Any: coordinated multi-file change; new abstraction or pattern; touches a public interface, shared state, or data model |
+| Difficult | Any: architecture decision with long-term implications; auth, billing, or security; cross-cutting concern; plan flags material uncertainty |
 
-If a bead sits between two tiers, classify it at the higher tier.
+Classify at the higher tier when a bead sits between two.
 
-**Decision.** Make classification partly deterministic:
-- derive file count from the plan's `Files` field;
-- use path/glob rules for auth, billing, migrations, security-sensitive areas, and CI/infra;
-- identify files shared across multiple plan units;
-- let an LLM classify only what the deterministic pre-pass cannot settle.
+**Decision.** Classification is deterministic first: file count from plan `Files`; path/glob rules for auth, billing, migrations, security-sensitive areas, and CI/infra; files shared across plan units. Phase 1b implements deterministic flags only (logged and surfaced in the PR human-review list). LLM ambiguity resolution and historical failure-rate adjustments wait until reliable run history exists. Classification never authorizes a model tier-up.
 
-**Decision.** Add bead history (attempts and outcomes by area) when enough reliable history exists. Do not invent historical evidence before it exists.
+## 8. Test-first workflow and per-bead gates
 
-**Experiment.** Log tier against outcome and tune the thresholds from actual results. Defaulting everything to Difficult is not the safe answer if that tier consumes scarce resources; the initial policy is to classify from evidence, use the higher tier when genuinely uncertain, and retain human review for risky work.
+**Decision.** The test author commits failing tests before any worker starts. Mechanical gates enforce:
+1. Tests exist as a separate commit before implementation begins.
+2. **Red check:** baseline suite is green without the new tests; with them, the new tests fail (compiled-language symbol errors defined per language) and nothing else regresses.
+3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`; `main` and `config_sha256` remain unchanged.
+4. **Held-out oracle (external):** runs **outside the worker container** against the candidate commit SHA for benchmark/comparison evaluation (Invariant 9).
 
-**Important distinction:** classification affects decomposition, verification, and review requirements. It does not by itself authorize a model tier-up.
+**Per-bead sequence**
+1. Create fresh worktrees from the agreed base revision. Run test author → red check.
+2. Fast-forward the implementation worktree to the accepted test commit. Start worker with only the bead and its context pack.
+3. Commit the implementation in its worktree. Run the green gate (lint, typecheck, bead tests and full suite as applicable) on a clean export of that commit; verify scope/test immutability and the post-run `main`/`config_sha256` checks.
+4. Only after all required gates pass, queue that exact commit for integration. On exhaustion of attempt cap, retain failed worktree for diagnosis (never merge/reuse) and mark the bead and dependents blocked.
 
-## 7. Test-first workflow
+**Integration conflicts.** Schedule beads with overlapping `Files` serially. If independently passing beads conflict at integration, the planner decides whether to create an integration bead.
 
-**Decision.** The test-author step produces and commits failing tests before any worker starts implementing the bead.
+## 9. Failure handling and limits
 
-**Initial default.** Enforce the test-first contract mechanically rather than relying on worker self-report. At minimum, the runner should verify:
+- **Quality failure:** retry within the profile's attempt cap using gate output and error class. Never mutate tests or expand scope. After the cap, mark blocked and state what decision or information is needed.
+- **Quota, rate-limit, unavailable model:** never tier up or switch providers. Back off/hold via deterministic guard + native `gc suspend`, require explicit incident acknowledgement and separate `gc resume`. Real mid-session quota/429 behavior remains to be verified when encountered.
+- **Infrastructure failure (Proposed approach):** bounded retry with backoff, logged, not counted against the quality attempt cap.
+- **Controls required before any unattended batch:**
+  - **Working kill switch:** `gc suspend` (blocks new starts) **plus** `gc session suspend <id>` or `gc stop` / `docker compose stop` (terminates active pinned sessions—verified that `gc suspend` alone does not stop an active CLI).
+  - Per-bead attempt cap, worker wall-time cap, and WIP limit.
+  - Documented recovery for abandoned `cursor-guard/inflight` reservations.
+- **Phase 4 controls (Future):** circuit breaker, daily cap on scarce allowance, daily digest.
 
-1. the tests exist before implementation begins;
-2. the tests fail against the bead's base revision for the expected reason;
-3. the tests pass after the implementation, unless the bead is correctly rejected;
-4. the worker did not modify test files (use a path or content-hash check);
-5. the worker did not add new `skip`, `xfail`, or `only` markers;
-6. changed files remain within the plan's declared `Files` scope.
+## 10. Review, PRs, integration
 
-Mutation testing on changed lines is a useful **experiment**. It may catch tests that execute code without meaningfully constraining behavior, but it should be added after the basic loop is reliable.
+**Review layer (Phase 2).** Prove planner → tests → worker → gates → PR first. Then:
+- Baseline reviewer: read-only `composer-2.5` via `--print --output-format stream-json` (with explicit timeout) in an isolated disposable container (same pattern as the shadow reviewer in `FACTORY_SETUP.md`), given only the task, tests, and diff—never gate results, oracle cases, or worker reasoning.
+- Deterministic risk signals raise review depth (out-of-scope attempts, large diffs, multi-area changes, never-low paths).
+- CE personas, adversarial frontier review, and CodeRabbit on factory PRs are optional comparison arms.
 
-Workers follow the existing worker brief where applicable: red/green discipline, establish type signatures first, predict pass/fail per test, lint, run an internal critic, record coupling tags, and perform one self-fix pass before stopping. Remove the test-writing responsibility from that brief. Preserve the blocker format, findings format, specificity guard, and verdict rules where they remain compatible with the Superpowers-first workflow.
+**Never-low list (human review required before merge):** auth/sessions; security-sensitive behavior/headers; rate limiting; secrets/env config; database schema/migrations; major dependency upgrades; deployment/CI/infra changes; multi-area large changes; any change to factory verification, permissions, or merge mechanisms.
 
-## 8. Per-bead execution and gates
+**Findings format.** Severity P0–P3; confidence 50/75/100; verbatim evidence from diff/tests/plan; `fix_complexity`; `specific_fix`. Drop findings without evidence; raise Routine findings lacking a specific fix to Complex; request changes on any P0 or P1 (confidence ≥75). Planner deduplicates and creates bounded fix beads.
 
-The deterministic runner/Gas City workflow should perform the following sequence:
+**PRs & integration queue (deterministic, outside worker container).** Collect passing bead commits, integrate onto a branch, run integration checks, and push/open/update one PR per plan (preserving bead-to-commit traceability) using host-side or publisher-only credentials—never inside the worker container, never merging to `main`.
 
-1. Create a fresh worktree from the agreed base revision.
-2. Apply the test-author's separate test commit.
-3. Verify the tests are present and fail on the base implementation for the expected reason.
-4. Start the worker with only the bead and its context pack.
-5. Run lint, typecheck, and the bead's tests.
-6. Run the full test suite. Attribute any newly introduced failure to the bead being evaluated.
-7. Check that changed files are a subset of the plan's declared `Files`.
-8. Check that test files and protected plan/config files were not modified by the worker.
-9. Run mutation checks if that experiment has been enabled.
-10. If every required gate passes, commit the worker's implementation in its worktree and send it to the integration queue.
-11. If a required gate fails after the allowed attempts, discard the worktree and mark the bead blocked. Never allow a later bead to inherit changes from a failed bead.
+**CodeRabbit clarification.** `.coderabbit.yaml` is active (Free tier, `auto_review: true`) for reviewing this **setup repository** itself. Using CodeRabbit's free tier on **factory-produced PRs** remains an optional Phase 2 shadow arm: verify rate-limit/comment behavior first, poll deterministically, and never treat a green status check alone as a completed review.
 
-A bead must not be considered complete because the worker says it is complete. The runner's recorded gate results are authoritative.
+## 11. Experimentation and measurement
 
-## 9. Failure handling, retries, and resource limits
+### 11.1 Principles (Decision)
+Comparison is a core requirement, kept lightweight. No bespoke dashboard, A/B service, or analytics platform in Phases 1–2. Design backward from the next concrete decision the owner wants to make, and record the experiment's intent and decision criterion before launching.
 
-Handle failures by category.
+### 11.2 Substrate (five lightweight primitives)
+1. **Versioned profile file + hash** (§4.2).
+2. **Run manifest** (§11.3), reading profile/config dynamically rather than hardcoding literals.
+3. **Lightweight stage lineage** (§5): GC bead IDs + Git SHAs + gate JSON (`run_id`, `config_sha256`, `parent_commit`, `commit`).
+4. **Minimal replay (deterministic script, not native GC):** GC 1.5.1 has no native stage-N replay. Support worker replay via `pilot-run prepare --from-test-commit <sha>` with a single-step implement formula, and reviewer replay via static diff packets (`FACTORY_SETUP.md`).
+5. **Compare script:** A small `jq`/Python script producing a paired per-task table across two profiles on the same tasks and base commit.
 
-### Capability or quality failure
+### 11.3 Run manifest & telemetry (Decision — Option B hybrid)
+- **Identity/config:** `run_id`, `workflow_id`, plan/bead IDs, `profile`, `config_sha256`, tool/CLI/skill versions, base commit, task/spec version, external oracle version.
+- **Per stage/call:** role, requested explicit model slug, attempt, timestamps/wall time, outcome, plus:
+  - **Interactive editing workers:** harvest CLI-recorded `model` and `conversationId` from `/home/factory/.cursor/ai-tracking/ai-code-tracking.db` (`ai_code_hashes`)—label as `cli_tracked` (not server-billed); mark per-call token usage `unavailable_interactive` and record periodic account-level % pool snapshots for coarse quota sizing.
+  - **One-shot `--print --output-format stream-json` stages (e.g., reviewer):** record CLI-reported model and token usage directly from the JSON stream.
+- **Results:** gate outcomes & failure category, changed files & scope result, deterministic tier/flags, external oracle pass/fail, findings & triage, final outcome, human PR decision, and post-merge reverts/escapes traced to originating bead.
 
-If implementation or verification fails:
-- retry only within a configured attempt limit;
-- use the gate output and error class to guide the next attempt;
-- do not let repeated retries mutate the tests or silently expand scope;
-- after the limit, park the bead as blocked and report what decision or information is needed.
+### 11.4 Evaluation & scorecard
+Track **correctness** (gates, external oracle, seeded faults, escaped defects), **reliability** (first-pass success, attempts, blocked outcomes), **efficiency** (wall time, quota/usage), **review value** (severity-weighted unique real catches per unit cost/time), and **hygiene** (scope, test immutability, unchanged `main`). Never trade correctness or safety for speed or cost. Primary evaluation is always downstream end-to-end outcome against the external oracle; artifact scoring is diagnostic only.
 
-A starting cap of **three attempts per bead** was proposed, along with a wall-time cap. Treat these as provisional settings for the pilot and confirm them before enabling unattended runs.
+### 11.5 Task set & external oracle
+Build a small benchmark on a real/non-trivial workload (tasks hard enough to actually fail sometimes—avoid 100%-passing toy ceiling effects). Split into a **dev set** (used while tuning the factory) and a **held-out set** (used only for comparisons). Keep held-out oracles **outside the worker container** (Invariant 9); setup assistants see pass/fail only.
 
-### Quota, rate-limit, or unavailable-model failure
+### 11.6 Statistics & quota-calibrated sizing (Decision)
+- Change one major variable at a time (models with workflow fixed; workflow/pack with models fixed). Pin explicit model slugs; never use `auto` or `*-fast` in comparisons.
+- **Calibrate size to quota before scaling:**
+  1. Measure actual `% quota per bead` and first-pass failure variance on a small Phase 1b batch (5–10 real beads).
+  2. Start controlled comparisons small (e.g., 5–10 paired non-trivial tasks × 1–2 reps, plus a small A/A sanity check to establish baseline noise).
+  3. Add repetitions **only** when paired results are ambiguous and the decision justifies the extra quota. Report paired per-task wins, losses, and ties alongside coarse quota impact.
+- **Observational path (free):** Weekly read-only digest summarizing manifests/logs by tier, stage, and profile. Reserve controlled experiments for questions observational logs cannot settle.
 
-- Never move up to a more expensive tier because of a quota, rate-limit, or unavailable-slug error.
-- Auto may be used as a fallback only after its behavior has been verified. If Auto is unavailable, unsafe, or cannot be invoked reliably, back off and queue the work rather than silently changing providers or spending more.
-- Test the behavior of explicit model slugs after pool exhaustion. Do not assume that a model continues working because Auto did.
-- Treat 429s, repeated latency spikes, and provider errors as backoff signals and log them.
+## 12. Migration from the existing workflow
 
-### Factory-wide controls
+Move orchestration into Gas City formulas and deterministic scripts; never nest CE's `/lfg` inside disposable workers. Preserve the worker brief's engineering discipline (minus test authoring for implementers), blocker format, findings schema, specificity guard, and verdict rules. Main additions over the existing workflow: separate test author with mechanical red check; per-bead worktrees; plan-driven `Files` scope enforcement; external held-out oracle; deterministic manifests; external PR prep without merging.
 
-**Experiments / proposed pilot controls:**
-- a concurrency/WIP limit (Phase 1 should be one or two active worker sessions);
-- a wall-time limit per bead;
-- a circuit breaker that pauses new work when the failure rate over the last N beads crosses a configured threshold;
-- a kill switch that stops dispatch cleanly;
-- a daily cap on any scarce model allowance, if such a route is later approved.
+## 13. Phases and exit gates
 
-The planner is the only component that creates beads. Reviewers and workers can submit proposals; the planner deduplicates and decides whether to create a fix bead. Cap the number of fix beads per review cycle.
+**Phase 0 — Discovery: done** (§2). Remaining unknowns are tracked in §14.
 
-## 10. Review policy
+**Phase 1a — Single-bead loop & safety (near done).**
+- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; offline `command`-layout `cursor-guard` + `gc formula cook` + `rehearse-worker-lifecycle.sh` (`settled` included); real interactive invalid-model exit probe.
+- **Exit gates to close Phase 1a:**
+  1. Independent review + backed-up live install of `command`-layout `cursor-guard` + `gc formula cook` (with documented `gc session suspend` and abandoned-`inflight` recovery).
+  2. Option C in-container hardening: move skills to `/opt/factory/skills/`, use root-owned gate scripts, and verify post-run `main` + `config_sha256` unchanged.
+  3. Replace hardcoded manifest fields in `pilot-run` with a versioned `profiles/composer-pilot-v1.json` validated against config, and harvest `ai-code-tracking.db` model attribution into `manifest.json`.
 
-Do not build the initial factory around a large multi-agent review swarm. First prove the planner → tests → worker → deterministic gates loop.
-
-When the review layer is introduced:
-
-- Start with a Composer 2.5 reviewer in a fresh, read-only session for the baseline.
-- Give the reviewer the relevant plan units, tests, and diff. Do not give it the worker's private reasoning or rely on the worker's self-assessment.
-- Use a separate model session from the author. Same-model-family review is acceptable as the cheap baseline, but may share the author's blind spots; measure its results.
-- Keep review personas and number of passes configurable.
-- Use deterministic risk signals to increase review depth: attempted out-of-scope changes, unusually large diffs, thin coverage on changed lines, and changes spanning several areas. These signals supplement, rather than replace, the never-low list.
-- CE review personas, adversarial frontier review, and CodeRabbit are optional comparison arms, not mandatory launch components.
-
-### Changes that always require human attention
-
-Keep these on the never-low/high-risk list for human review before merge:
-
-- authentication or sessions;
-- security-sensitive behavior, including headers;
-- rate limiting;
-- secrets or environment configuration;
-- database schema changes or migrations;
-- major dependency upgrades;
-- deployment changes;
-- CI or infrastructure configuration;
-- large changes spanning several areas;
-- any change to the factory's own verification, permissions, or merge mechanisms.
-
-This list is a minimum, not an exhaustive definition of risky work.
-
-### Findings format and routing
-
-Preserve the existing findings format:
-
-- severity: P0–P3;
-- confidence: 50, 75, or 100;
-- verbatim evidence from the diff/tests/plan;
-- `fix_complexity`;
-- `specific_fix`.
-
-Drop findings without evidence. A Routine finding without a specific fix should be raised to Complex. Request changes for any P0, or any P1 with confidence of 75 or higher.
-
-The initial fixer path should use Composer 2.5 workers in the baseline profile. A fix bead must be deduplicated against existing work, created by the planner, and run through the same test and gate requirements as any other bead.
-
-### Reviewer comparison experiment
-
-For the first 20–30 suitable beads or PRs, consider running the cheap reviewer in shadow mode against one or more stronger reviewers and manually triaging the findings. Record:
-- real findings, noise, and duplicates;
-- findings unique to each reviewer;
-- findings by severity and risk tier;
-- escaped defects later traced to merged work;
-- incremental model cost or pool use and time added.
-
-Use evidence from this comparison to decide whether a frontier/adversarial reviewer is worth reserving for selected high-risk diffs. Do not promote it to the default path solely because it has a higher general benchmark score.
-
-## 11. Pull requests and CodeRabbit
-
-**Decision.** Optimize for cost and reliable throughput, not minimum elapsed time. Parallel workers and non-blocking stages should provide throughput; paying for a more expensive model simply to go faster is not the default strategy.
-
-**Initial default.** Group completed beads from a plan into a PR, rather than opening a PR for every bead. Bead-level gates still run locally before integration.
-
-**Experiment.** Split PRs by risk tier when a plan contains high-risk work that needs a distinct human gate. Keep PR size within the current review tool's limits. Preserve bead-to-commit traceability so a problematic bead can be reverted without discarding unrelated work.
-
-### CodeRabbit
-
-- Do not pay for CodeRabbit in the initial setup.
-- Its free tier may be used as an optional shadow-review arm, subject to verifying current limits and behavior.
-- Do not assume a green status check means a review was completed. Inspect the actual review result/comments and distinguish a completed review from a rate-limited or skipped review.
-- Verify the current free-plan limits, rate-limit behavior, trigger command, auto-review settings, and availability of local CLI/IDE review before implementing automation.
-- If automated later, use a deterministic runner to trigger and poll for the review. Do not use an LLM worker to manage the service's rate limits or decide whether a review ran.
-- A cheap LLM may triage retrieved findings, deduplicate them against other review findings, and propose fix beads. The planner remains responsible for creating those beads.
-
-A possible future review sequence is: local gates → inexpensive/CE review → open or update PR → one CodeRabbit review if allowance is available → batch actionable fixes → re-check diff. The exact order and loop limit should be decided only after the free-tier behavior is verified. Do not build a retry loop around unverified commands or assumptions.
-
-## 12. Integration and merge policy
-
-**Decision.** Initially, the factory stops at an open PR. It must not merge to `main`, push directly to `main`, or enable auto-merge.
-
-The deterministic integration queue may:
-- collect passing bead commits;
-- rebase or integrate them on a branch;
-- run required integration gates;
-- reject a batch that fails;
-- create or update the PR;
-- attach test, review, and provenance results.
-
-It may not merge the PR in the initial version.
-
-**Future.** Low-risk auto-merge may be considered only after the factory has accumulated meaningful evidence, the owner has reviewed the policy, and the owner explicitly approves enabling it. High-risk changes remain human-reviewed until the data supports a different decision. Any eventual auto-merge policy must be based on explicit path/risk rules and measured escape/revert rates, not on a model's confidence alone.
-
-## 13. Migration from the existing workflow
-
-The goal is to move responsibilities into a Gas City pipeline, not to nest the existing end-to-end CE orchestrator inside each worker.
-
-| Existing capability/artifact | Initial Gas City treatment |
-|---|---|
-| Task/spec planning | A planner step produces beads, dependencies, file scopes, and context packs. Use the Superpowers-first workflow. |
-| Classification | Deterministic pre-pass plus Composer 2.5 for residual cases in the baseline profile. |
-| Implementation | Gas City dispatches isolated workers using the existing worker brief, with test writing removed. |
-| Code review | Add a simple, read-only reviewer after the thin loop is stable; evaluate CE review selectively later. |
-| End-to-end run command | Replace with a Gas City pipeline whose transitions, retries, and gates live in configuration/scripts. |
-
-Preserve useful existing artifacts where compatible: the worker brief (minus test authoring), blocker format, findings schema, specificity guard, and verdict rules. Do not invoke `/lfg` inside workers.
-
-The main workflow changes are:
-- separate test-author step and mechanical red-test verification;
-- per-bead worktrees and commits rather than one shared uncommitted tree;
-- scope enforcement against the plan's file list;
-- full test suite after each bead;
-- retries based on failure class;
-- deterministic status and verification records;
-- PR preparation without merging.
-
-## 14. Measurement and benchmark plan
-
-Measurement is a core reason for using Gas City. The initial Composer 2.5 configuration is the control/baseline against which later model, role-routing, and workflow-architecture changes can be compared. Do not rely on LLM self-report as the source of truth for execution status or usage.
-
-### Event log and run manifest
-
-Reuse Gas City's bead/run store when it already captures the required information. For missing events, have the deterministic runner emit an append-only record (JSONL or SQLite is sufficient for the initial version).
-
-Each run should record, where available:
-- run, plan, and bead identifiers;
-- experiment/profile name and immutable config revision/hash;
-- pipeline stage and role;
-- requested model and actual model served;
-- provider and harness, including version;
-- method pack/workflow and skill/plugin versions;
-- effort/reasoning settings and relevant runtime parameters;
-- repository base commit, spec/task version, and test/oracle version;
-- attempt number, start/end timestamps, and outcome;
-- gate failures, changed files, and scope result;
-- reviewer findings and triage status;
-- model/pool usage, cost, or before/after snapshots where observable.
-
-Capture the human PR decision (accepted, accepted with changes, or rejected, and why). Track escaped defects such as reverts and follow-up bug beads, and trace them to the original bead and the stage that might have caught them.
-
-### Per-stage scorecard
-
-Track:
-- correctness: required gates passed, hidden holdout/oracle results, seeded faults detected, and escaped defects;
-- reliability: first-pass success, attempts, blocked outcomes, and re-planning frequency;
-- efficiency: wall time, active time if available, model/pool usage or cost, and concurrency;
-- review value: real-finding rate, unique real catches, severity, noise, duplicates, and time added;
-- change hygiene: scope adherence, test immutability, and provenance of commits/PRs.
-
-A useful review metric is severity-weighted unique real catches per unit of incremental cost/time. Do not count the same defect multiple times because several stages reported it. Compare quality and efficiency separately; do not let a low cost or short runtime compensate for a critical correctness failure.
-
-### Model comparisons
-
-Start with the Composer 2.5 baseline across all LLM-driven roles. For each model experiment:
-1. State the question (for example, does a stronger planner reduce downstream worker attempts enough to justify its cost?).
-2. Change one role or one model variable while keeping workflow, task set, base revision, gates, and resource limits constant.
-3. Pin model IDs and effort settings; do not use a floating or hidden Auto route for a controlled model comparison.
-4. Repeat each arm where practical (three runs per arm is a starting target for benchmark tasks).
-5. Compare correctness first, then attempts, wall time, and cost/usage.
-
-Test alternative role assignments only when there is a reason to believe the role is a bottleneck. Do not assume that a model's general benchmark score predicts its value as planner, test author, worker, or reviewer.
-
-For test-author candidates:
-- run generated tests against deliberately wrong implementations/seeded faults;
-- mutation-test the tests against a reference implementation;
-- confirm they pass on the reference and detect the seeded faults.
-
-For planner candidates, use the same workers and compare:
-- first-pass success;
-- attempts and re-planning frequency;
-- whether changed files stay within the planned `Files`;
-- downstream gate failures.
-
-### Workflow-architecture comparisons
-
-Treat the factory architecture/method pack as another experimental variable, not as a permanent assumption. After the Superpowers-first baseline is stable, compare a clearly defined CE-enabled variant against it.
-
-For a fair first comparison:
-- keep Composer 2.5 assigned to the same roles in both arms;
-- use the same frozen tasks, repository base commits, tests/oracles, and deterministic gates;
-- document exactly which CE capabilities are added (for example, reviewer personas, review passes, or compounding), rather than comparing against an undefined “CE” bundle;
-- record additional steps, model calls, elapsed time, cost/usage, findings, and downstream correctness;
-- avoid changing model routing and method pack simultaneously in the first experiment.
-
-This tests whether the selected CE capabilities improve outcomes enough to justify their complexity and resource use. It does not prove that every CE configuration is better or worse.
-
-### Frozen task set and oracle
-
-**Experiment.** Create a frozen task set of roughly 20 beads when the pilot repository supports it: about 10 Routine, 6 multi-file/Complex, and 4 unclear bugs, each with apply-ready specs. Adjust the mix to the actual repository rather than manufacturing unsuitable tasks.
-
-Use an independent oracle: hidden holdout tests written by a human or a frontier model outside the factory and never shown to workers. The factory's own test-author must not write the oracle; otherwise the system is grading itself. Seed known bugs into some tasks when practical to measure detection rates without waiting for production defects.
-
-Keep experiment arms isolated: same base revision, fresh worktrees, no sharing of implementation artifacts or conversational context between arms. Logs show what happened; controlled replay is needed to estimate what would have happened under another model or workflow.
-
-**Keep the experiment system small.** In the first version, a script or concise report comparing run manifests is enough. A dashboard, statistical experimentation service, random holdout scheduler, and complex analytics pipeline are future possibilities only if run volume justifies them.
-
-### Decision rules and maintenance
-
-Before each experiment, write down the decision threshold where practical. A prior proposed starting rule was to accept the cheaper split if it is within five percentage points of the stronger arm on the holdout, median fix rounds are two or fewer, and there are no critical escapes. Treat this as a hypothesis to adapt to the project, not a universal threshold.
-
-Change one thing at a time and tag every run with the factory config version. Re-run comparisons after material model, provider, or workflow changes, or periodically when the data volume justifies it. Avoid tuning against tiny differences when volume is low; act on material effects such as repeated correctness failures, near-zero unique findings, or large cost/time differences.
-
-## 15. Setup phases and acceptance criteria
-
-### Phase 0 — Discovery and architecture proposal (interactive, read-only first)
-
-Begin with inspection rather than implementation. The purpose is to discover what the installed Gas City environment can actually do and to agree on the smallest design that meets the owner's goals.
-
-- Inspect the current Gas City version, documentation, CLI help, harness/provider options, and available method/skill packs.
-- Resolve the Cursor/Grok Build CLI and provider question before committing to a provider-specific design.
-- Confirm whether the chosen provider uses a local CLI, a cloud-agent service, or another execution path.
-- Check whether Composer 2.5 can be requested and identified for the intended roles; do not assume every role can use a separate model route until tested.
-- Confirm how Superpowers skills/method packs are made available to headless workers.
-- Inspect what Gas City already stores for bead state, intermediate artifacts, run metadata, events, and usage/costs. Reuse it where practical.
-- Inspect the pilot repository and identify one bounded, machine-verifiable work type. Avoid UI work unless suitable browser/visual checks already exist or can be added proportionately.
-- Map each important requirement in this brief to: native Gas City support, a small deterministic script, a proposed workaround, or unsupported/not yet verified.
-- Propose the first thin vertical slice, its configuration boundary, the minimum experiment/run metadata, and how its result will be independently evaluated.
-
-Do not write a large configuration, install new providers/packs, add dependencies, or make repository changes during the initial discovery pass. Read-only inspection and small, disposable capability probes are fine. Before consequential implementation, discuss the proposed architecture and any genuine owner decisions. Where a specific answer can be obtained by inspecting documentation or running a safe command, do that rather than asking the owner to speculate.
-
-A comparative run of the existing workflow may be useful as a reference point, but it must not become a dependency of the new Superpowers-only launch path. If a baseline is run, record pass rate, attempts, wall time, review findings, and usage before and after. Treat pool names, limits, and exhaustion behavior as current facts only after verification.
-
-**Acceptance:** a concise discovery report that distinguishes verified facts from assumptions, a requirement-to-capability map, a recommended minimal design with trade-offs, a chosen pilot, a clear list of any owner decisions/approvals needed, and agreement on the first implementation slice. No unverified provider or model assumptions are embedded in the configuration.
-
-**Bootstrap checkpoint (December 6, 2026).** `first-factory` runs in Docker Compose on Linux ARM64 with Gas City 1.5.1, Beads 1.3.2, and Dolt 2.6.0. The dependency-free Go pilot is a local-only rig. The [runbook](README.md) records how to start it and sign in to Cursor inside the container. The direct read-only Cursor CLI probe requested `composer-2.5`, reported login authentication and `Composer 2.5` in its initialization event, and returned `FACTORY_SMOKE_OK` with usage metadata and no tool calls. This verifies the container CLI route, not a Gas City-dispatched role or an independent server-side model identifier. No factory work is dispatched and no publishing is configured. The next slice will stage pinned Superpowers skills and implement separate test-author and worker roles; the upstream pack’s shared implementer continuation does not meet that separation as shipped.
-
-**Billing checkpoint (December 6, 2026).** The owner confirmed on-demand usage is off and reported 0% first-party and 7% third-party usage before the smoke test. These are account-level observations, not per-run billing measurements.
-
-### Phase 1 — Thin Superpowers-first loop and minimum experiment substrate
-
-Build only:
-- planner and classifier;
-- separate test-author step;
-- one or two worker sessions;
-- a fresh worktree per bead;
-- context packs and file-scope enforcement;
-- deterministic per-bead gates;
-- basic failure handling and integration/PR queue;
-- versioned baseline profile (Composer 2.5 for every LLM role);
-- run manifest and basic event/usage logging sufficient to identify and compare runs.
-
-Do not add a second provider, paid service, reviewer swarm, experiment dashboard, generalized A/B platform, or automatic merge. Do not hard-code the model into prompts where role routing can be configured. Keep the configuration surface small and documented.
-
-**Pilot checkpoint (December 6, 2026).** The [catalog-whitespace pilot](PILOT_RUNBOOK.md) passed its first live run, `run-Sf0oHzTS` / `ff-s9y`; see the [setup record](FACTORY_SETUP.md#what-we-learned-and-verified) for commit and artifact references. One Formula v2 scope routes separate test-author and implementer roles configured for Composer 2.5, with pinned Superpowers skills. The controller checks the test-only commit before handing it to the separate implementation worktree, then verifies a production-only commit against the test suite and an independent CLI oracle. The offline rehearsal exercised the successful handoff and confirmed that a test that passed too early, a worker edit to the tests, and an implementation that fooled the supplied tests were rejected. The workspace cap is two because the deterministic dispatcher consumes a session; the launcher admits one pilot workflow at a time. This fixed, local task stops at a reviewable diff; it does not yet satisfy the broader Phase 1 batch, role-model verification, planner, or PR-queue criteria below.
-
-**Scope/isolation checkpoint (December 7, 2026).** The isolated no-model `isolation` rehearsal now separately rejects an unauthorized test edit and a committed non-test out-of-scope file. A subsequent run starts clean in both worktrees at the same base/profile/config and passes without inheriting either failed commit or retained dirty/untracked residue; `main` is unchanged. Production gates and live configuration were not changed. This verifies those bounded pilot safeguards, not planner/classifier integration, a broader live batch, quota/model-error handling, per-role served-model identity, or PR delivery. See [setup record](FACTORY_SETUP.md#what-we-learned-and-verified) and [rehearsal commands](PILOT_RUNBOOK.md#reproduce-the-setup).
-
-**Provider-error checkpoint (December 7, 2026 — unresolved).** An isolated synthetic quota-startup-error probe observed two automatic Cursor CLI starts from one workflow launch, both requesting `composer-2.5`, with the workflow still pending. No model fallback occurred in the captured calls, but quota-specific stopping/backoff is not established; the probe ended after the second start, not after proving an unbounded loop. No real model request, provider change or live mutation occurred. The owner subsequently approved a deterministic guard using native GC controls with unchanged routing and safeguards. The original slung-root experiment failed after red. The revised offline candidate using native formula cook (worker routes on leaves, not the root) passed synthetic quota, rate-limit and unavailable-model restart recovery plus normal dispatch. This does not repair slung runs or establish real account behavior. It is **not installed**; production inputs remain unchanged. See the [setup checkpoint](FACTORY_SETUP.md#current-phase-1-blocker-provider-error-stopping) before changing the launcher or broadening unattended dispatch.
-
-**Acceptance:**
-- A small pilot batch (target around 10 beads where the repository and task volume make that practical) with tests authored before implementation completes with all required gates enforced mechanically;
-- Composer 2.5 is confirmed as the served model for each LLM-driven role, or any unsupported role is explicitly surfaced for owner decision;
-- a deliberate worker attempt to edit a test is rejected;
-- a deliberate out-of-scope file change is rejected;
-- a failed bead leaves no residue for later beads;
-- a quota/model error does not cause a tier-up or unapproved provider switch;
-- every bead/run has an inspectable status, config/profile identity, and links to its important intermediate artifacts;
-- the same task can be rerun from the same base commit under the same profile;
-- the factory stops at a PR and does not merge.
-
-### Phase 2 — First controlled model comparisons and review layer
-
-Add one inexpensive read-only reviewer in a fresh session, using Composer 2.5 for the baseline. Run selected alternative models as shadow/comparison arms, changing one role at a time. Use a small frozen task set and an independent oracle. Optionally evaluate CodeRabbit's free tier after verifying its current behavior and limits.
-
-**Acceptance:** a comparison report that separates stage-artifact assessment from downstream pipeline outcomes, including independent correctness, first-pass success, attempts/fix rounds, scope adherence, wall time, usage/cost where available, and review findings; an owner-reviewed decision about which model/role changes are worth keeping. No alternative model becomes a default merely because it was included in the experiment.
-
-### Phase 3 — Workflow-architecture comparisons and operating profiles
-
-Once the baseline is stable, compare the Superpowers-first architecture with one clearly defined CE-enabled variant, keeping Composer 2.5, task set, base commits, and deterministic gates constant as practical. If useful, introduce named operating profiles for different priorities—for example, cost-conscious versus speed/quality-first—by changing configuration rather than rewriting the factory.
-
-**Acceptance:** a documented comparison of the tested architecture variants and a decision on whether any CE capabilities should be retained. At least one alternate operating profile can be selected without changing core orchestration code. Any added spend or provider still requires owner approval.
-
-### Phase 4 — Operational hardening and measured autonomy
-
-Add circuit breakers, a kill switch, a daily digest, improved scorecards/dashboards only if needed, and bounded recovery. Review whether low-risk auto-merge is justified, but leave it disabled unless the owner explicitly approves a documented policy. Keep high-risk work under a human merge gate.
-
-**Acceptance:** the factory can pause safely, explain blocked work, report its own throughput and resource consumption, and produce evidence-based recommendations for any proposed increase in autonomy.
-
-## 16. Open verification checklist
-
-These questions must be resolved before the affected functionality is configured. They are not invitations to guess.
-
-- [ ] What is the current supported CLI and harness for the Cursor/Grok Build environment? The earlier research notes claimed Cursor was renamed Grok Build and that a unified `grok` CLI replaced `cursor-agent`; this is unverified. Confirm from current official documentation and the installed environment.
-- [ ] Does Gas City's Cursor provider invoke a local CLI, Cursor Cloud Agents, or something else? Do not assume the old CE Task-tool behavior maps directly to Gas City agents.
-- [ ] Is Composer 2.5 currently available through the selected harness for every intended LLM-driven role, and what is the correct command to list/verify model IDs?
-- [ ] Does headless execution load Superpowers skills/method packs? If not, what is the supported way to vendor or expose the required skills? Pin the version so a plugin update cannot silently change behavior.
-- [ ] What happens to explicit model slugs after the relevant pools reach 100%? Which Auto model/route is used, and can it be identified?
-- [ ] Which model do any review sub-agents use in headless mode? Ensure a multi-persona review cannot silently spend frontier allowance on every persona.
-- [ ] Can the CLI/provider expose per-run usage and actual model served? If not, use before/after usage snapshots and mark attribution as approximate.
-- [ ] What does Gas City's bead store already record? Avoid creating a duplicate event store without a reason.
-- [ ] What are CodeRabbit's current free-tier limits, rate-limit signals, trigger commands, and local-review options?
-- [ ] Does a `pi` preset or harness exist? This matters only if a non-Cursor provider is considered later.
-- [ ] What are the practical setup requirements and effort for the current Gas City version? A prior report estimated a full day for experienced engineers; verify rather than treating that estimate as fact.
-- [ ] Which pilot repository and task type provide reliable automated verification?
-
-## 17. Rules for the setup assistant
-
-- Do not add Pi, OpenAI, another provider, or API keys unless the owner asks.
-- Do not add subscriptions or incur unapproved paid spend.
-- Do not let workers edit tests, the approved spec, the plan file, or factory configuration.
-- Do not run `/lfg` inside workers.
-- Start with Superpowers only; do not install or activate CE workflow components as launch dependencies.
-- Use Composer 2.5 as the initial baseline for all LLM-driven roles where supported; report unsupported roles rather than silently substituting.
-- Do not silently substitute unavailable models or use floating/fast aliases as replacements.
-- Keep model routing, workflow/method pack, review depth, and concurrency configurable by versioned profiles where practical; do not hard-code the launch profile into prompts.
-- Record the profile/config revision and run manifest for each run. Do not build a bespoke experiment platform in the initial version.
-- Do not move up a model tier on quota or rate-limit errors.
-- Do not create backlog automatically; workers and reviewers propose, the planner decides.
-- Do not run workers in a shared working tree.
-- Do not merge to or push to `main`; do not enable auto-merge.
-- Do not trust a worker's self-report in place of deterministic gate results.
-- Inspect first, then discuss the recommended architecture before consequential implementation. Ask focused questions only where owner intent, trade-offs, or approval are genuinely needed.
-- Report verification results and unresolved assumptions before building on them.
-- Keep the brief synchronized with verified implementation choices; distinguish decisions from proposed mechanisms and record meaningful deviations.
-- If a requirement cannot be implemented with the verified Gas City capabilities, explain the limitation and propose the smallest safe alternative. Do not invent configuration keys or pretend an unsupported feature exists.
-
-## 18. Metrics to record per bead
-
-At minimum, record:
-
-- plan and bead ID;
-- tier and reason for classification;
-- requested model and actual model served, where observable;
-- profile name and immutable config revision/hash;
-- provider/harness version, workflow/method-pack and skill versions;
-- factory config/version;
-- attempt count and wall time;
-- gate outcomes and failure categories;
-- changed files and scope result;
-- review findings, triage result (real/noise/duplicate), and whether each was fixed;
-- final outcome (passed, blocked, rejected, or merged later by a human);
-- any revert or follow-up bug traceable to the bead;
-- daily model-pool usage snapshot.
-
-## 19. Prior research notes — unverified reference only
-
-The following points came from prior research/chat notes and were not validated in a live Gas City environment. They are context for Phase 0 verification, not instructions to configure the system.
-
-- The notes referred to Gas City v1.5.1 and a set of built-in harnesses including `cursor`, `codex`, and `pi`. Confirm the installed version and current harness list.
-- The notes listed method packs such as `build-basic`, `bmad-build`, `compound-build`, `superpowers-build`, and `gstack-build`, with shared variables such as `review_mode` and `max_iterations`. Confirm current names and supported configuration before use.
-- The notes suggested method-pack skills might not be linked into Cursor workers and may need to be vendored into the repository (for example, under `.cursor/skills` or in `AGENTS.md`). Verify the supported current mechanism; do not assume these paths are correct.
-- The notes claimed `gc costs` meters only selected providers and may not expose Cursor-provider spend. Verify current cost accounting. If per-run usage is unavailable, use dashboard snapshots and mark stage-level attribution as approximate.
-- The notes suggested there may be no native escalate-on-failure behavior and included an untested escalation formula. Do not depend on that formula; implement bounded error handling only with verified Gas City primitives or deterministic scripts.
-- The notes discussed GitHub native merge-queue limitations for personal/private repositories and suggested Gas City's refinery or Mergify as alternatives. Verify current repository eligibility and whether the chosen integration path works with the selected workers. This is not a reason to enable merging.
-- Prior benchmark notes reported Terminal-Bench 4.1 scores of approximately: Grok 4.7 38.8, Haiku 40.0, Sonnet 5.5 63.9, Sol 6.2 61.5, Astra 6.2 62.1, and Opus 5.5 about 65.8. This is a terminal-agent benchmark and weak evidence for planning, test writing, or code review.
-- Prior vendor-run MacroscopeBench notes reported reviewer recall/precision/cost estimates: Sol 6.2 High 73.8% / 91.6% / about $0.69 per review; Astra 6.2 High 77.4% / 90.0% / about $2.17; Opus 5.5 Max 83.8% / 84.0% / about $11.58; Sonnet 5.5 High recall 59.0%. These results are vendor-reported and should not determine routing without local comparison.
-- Prior token price notes (input, cache read, output per million tokens) were: Composer 2.5 $0.50 / $0.20 / $2.50; Grok 4.7 $2 / $0.50 / $6; Opus 5.5 $4 / $0.20 / $20; Sol 6.2 $2 / $0.10 / $10; Astra 6.2 $8 / $0.40 / $40. Verify current prices and whether these prices apply to the actual route/account.
-- Some earlier notes used older model names, including Opus 4.6 and Composer 2. Always verify current IDs and pricing.
-
-## 20. Suggested opening instruction for Sol
-
-The owner can use the following as the first message when starting an interactive setup session:
-
-> Read this entire setup charter before acting. Treat it as the statement of goals, constraints, current decisions, and hypotheses—not as a fully verified technical specification. I want to work through the setup interactively because neither of us should assume we know how every part of the current Gas City implementation behaves.
->
-> Start with a read-only discovery pass. Inspect the installed Gas City version, CLI help, current harness/provider options, relevant docs, available method/skill packs, and the pilot repository. Check what the system already provides for orchestration, bead state, artifact storage, run metadata, model selection, and usage reporting. Do not start by writing a large config or installing anything.
->
-> Then give me a concise report of what is verified, what is unsupported or uncertain, and what that means for the design. Map the key requirements in this brief to native features, small deterministic scripts, workarounds, or gaps. Recommend the smallest working architecture that starts with Composer 2.5 and Superpowers, preserves stage artifacts, and supports basic controlled comparisons from the beginning.
->
-> In particular, design the measurement approach to assess both (1) the quality of intermediate outputs such as plans and tests and (2) whether those outputs improve downstream results when the same downstream configuration is used. We also need independent acceptance checks so the factory is not grading itself. Keep this lightweight; do not build a separate benchmarking platform.
->
-> Before consequential implementation, walk me through the important design choices and trade-offs and ask only for decisions that genuinely require my input. After we agree, build and verify one small vertical slice at a time. Show me actual configs, artifacts, commands, and test results. Update this charter when implementation reality changes a proposed mechanism, while preserving the underlying goals. Do not add paid services, providers, API keys, or change merge/safety behavior without my approval.
-
-## 21. References to check during setup
-
-- Gas City guides: `https://docs.gascity.com/guides` (especially harness recipes and configuring an agent).
-- Compound Engineering plugin: `https://github.com/EveryInc/compound-engineering-plugin` (for selected future capabilities only).
-- Cursor usage limits: `https://cursor.com/help/models-and-usage/usage-limits` (verify current plan behavior).
-- The owner's Notion “Software factories” research pages (treat all untested configurations and claims as unverified).
+**Phase 1b — Planner, multi-bead batch, external PR queue.**
+- **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
+- **Exit gates:**
+  1. Pilot batch of ~5–10 non-trivial beads on a chosen target workload, with tests authored before implementation, all gates enforced mechanically, and external oracle unreachable from the worker container.
+  2. Factory stops at an open PR prepared outside the worker container and never merges to `main`.
+  3. Measured `% quota per bead` and baseline failure variance recorded from the batch (plus small A/A check).
+  4. Second profile (§4.4) written on paper and validated against the profile schema.
+
+**Phase 2 — Reviewer & first controlled comparisons.**
+- Add one read-only `composer-2.5` reviewer (`--print --output-format stream-json` + timeout, isolated container). Run quota-calibrated shadow/paired comparisons one variable at a time on the held-out set against the external oracle. Optionally evaluate CodeRabbit's free tier on factory PRs. Start weekly observational digest.
+- **Exit gate:** Written comparison report separating artifact quality from downstream oracle outcomes + owner-reviewed decision on defaults.
+
+**Phase 3 — Architecture comparisons & operating profiles.**
+- Compare Superpowers vs. one defined CE capability variant (e.g., CE review) holding model, tasks, base commits, and gates constant. Add at least one alternate selectable profile without changing core orchestration.
+
+**Phase 4 — Hardening & measured autonomy.**
+- Circuit breaker, daily cap, daily digest, bounded recovery, optional per-worker OS sandboxing if untrusted repos/inputs are introduced. Re-evaluate low-risk auto-merge only with explicit owner approval of a documented policy.
+
+## 14. Open verification checklist
+
+*(Resolved items—local `builtin:cursor`, `pi` built-in preset, live model slugs/effort encoding, `ai-code-tracking.db`, interactive invalid-model exit, `--print` timeout quirk, and `gc` bead store fields—are now recorded in §2.)*
+
+- [ ] What happens to explicit slugs (e.g., `composer-2.5`) when monthly pools reach 100%, and does interactive `cursor-agent -f --trust` exit non-zero or stay open on a **mid-session** quota/429 error?
+- [ ] Which usage pool (first-party vs. third-party) does each comparison candidate (`grok-4.7-*`, `gpt-5.6-sol-*`, `claude-sonnet-5-*`) draw from?
+- [ ] Does `gc` support dynamic per-bead `work_dir` (instead of shared `/factory/pilot-seats/*`) or worker wall-time caps natively in GC 1.5.1?
+- [ ] Does `pilot-run wait` preserve fresh event delivery and cursor continuity across event-store rotation/restart?
+- [ ] Which models do review sub-agents use in headless mode (when Phase 2/3 multi-persona review is tested)?
+- [ ] CodeRabbit free-tier limits, rate-limit signals, and comment retrieval on **factory-produced PRs** (Phase 2).
+- [ ] Which non-trivial repository / task type will be the Phase 1b multi-bead batch target?
+
+## 15. Rules for the setup assistant (Astra / Sol)
+
+Invariants live in §4.1. These are process rules:
+- Do not add providers, API keys, subscriptions, or paid overages without owner approval.
+- Keep `composer-2.5` as baseline across all factory LLM roles; never use `*-fast` or floating aliases; never silently substitute models on error.
+- Start with Superpowers only; do not activate CE as a launch dependency or run `/lfg` inside workers.
+- Keep model routing, caps, and concurrency in versioned profiles—never hardcoded into scripts or prompts.
+- Do not create backlog automatically; workers/reviewers propose, planner decides.
+- Inspect actual config and evidence before acting; propose before consequential mutations or live installs; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
+- Give high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, stop/lifecycle guards, pinned Superpowers prompt contracts, and profile/planner schemas) a focused Astra (`high`/`xhigh`, never `max`) design or hardening review pass before treating them as settled (§1, `AGENTS.md`).
+- Never read hidden oracle contents; pass/fail only.
+
+## 16. References
+
+- Gas City guides: `https://docs.gascity.com/guides`
+- Compound Engineering plugin (Phase 3+ candidates only): `https://github.com/EveryInc/compound-engineering-plugin`
+- Cursor usage limits: `https://cursor.com/help/models-and-usage/usage-limits`
+- Repo records: `FACTORY_SETUP.md` (verified checkpoints), `PILOT_RUNBOOK.md` (operating procedures), `AGENTS.md` (operator policy)
+
+## Suggested opening message for Astra / Sol
+
+> Read `gas_city_software_factory_setup_brief.md`, `FACTORY_SETUP.md`, and `PILOT_RUNBOOK.md` before acting. Treat §2 as the verified baseline—do not re-run broad discovery or invent unsupported Gas City 1.5.1 features (no native stage-N replay, no Cursor `--effort` flag, no interactive token telemetry, and `gc suspend` does not stop active pinned sessions). Start with §2.6 (closing Phase 1a): propose the exact reviewed rollout/rollback plan for `command`-layout `cursor-guard` + `gc formula cook` (without installing live until I approve), plus Option C footgun hardening and versioned profile/manifest cleanup. Default to no-model rehearsals for mechanics; state expected usage before any live model call; never touch live volumes destructively or read hidden oracle contents.

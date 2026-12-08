@@ -1,0 +1,22 @@
+[
+  {
+    "call": "10331",
+    "session": "ff-wisp-o7e",
+    "wrapper": {
+      "pid": 10323,
+      "start": "3312728",
+      "pgid": 10323,
+      "sid": 10323
+    },
+    "cli": {
+      "pid": 10331,
+      "start": "3312728",
+      "pgid": 10323,
+      "sid": 10323
+    },
+    "guarded": true,
+    "tty": true,
+    "requested_model": "composer-2.5",
+    "resume": null
+  }
+]

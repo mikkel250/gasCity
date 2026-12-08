@@ -1,0 +1,1 @@
+a83579c2c5b0dcee66d3b6a8ca6b7e50bc86eeee7d4d4f9daeda0c6a970f470f  /factory/pilot/.cursor/hooks.json

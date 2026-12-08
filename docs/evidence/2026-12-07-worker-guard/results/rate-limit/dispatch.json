@@ -1,0 +1,23 @@
+{
+  "schema_version": "1",
+  "ok": true,
+  "formula": "catalog-whitespace",
+  "mode": "cook",
+  "root_id": "ff-mzd",
+  "created": 11,
+  "id_mapping": {
+    "catalog-whitespace": "ff-mzd",
+    "catalog-whitespace.implement": "ff-ztj",
+    "catalog-whitespace.implement-scope-check": "ff-ger",
+    "catalog-whitespace.implement.iteration.1": "ff-pvi",
+    "catalog-whitespace.implement.spec": "ff-5x5",
+    "catalog-whitespace.pilot": "ff-hhs",
+    "catalog-whitespace.workflow-finalize": "ff-k4j",
+    "catalog-whitespace.write-test": "ff-zc8",
+    "catalog-whitespace.write-test-scope-check": "ff-k75",
+    "catalog-whitespace.write-test.iteration.1": "ff-xis",
+    "catalog-whitespace.write-test.spec": "ff-dia"
+  },
+  "workflow_id": "ff-mzd",
+  "events_after": 20
+}

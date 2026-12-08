@@ -1,0 +1,62 @@
+[
+  {
+    "call": "10295",
+    "session": "ff-wisp-jtu",
+    "wrapper": {
+      "pid": 10287,
+      "start": "4565882",
+      "pgid": 10287,
+      "sid": 10287
+    },
+    "cli": {
+      "pid": 10295,
+      "start": "4565883",
+      "pgid": 10287,
+      "sid": 10287
+    },
+    "guarded": true,
+    "tty": true,
+    "requested_model": "composer-2.5",
+    "resume": null
+  },
+  {
+    "call": "15271",
+    "session": "ff-wisp-ijm",
+    "wrapper": {
+      "pid": 15264,
+      "start": "4568486",
+      "pgid": 15264,
+      "sid": 15264
+    },
+    "cli": {
+      "pid": 15271,
+      "start": "4568487",
+      "pgid": 15264,
+      "sid": 15264
+    },
+    "guarded": true,
+    "tty": true,
+    "requested_model": "composer-2.5",
+    "resume": null
+  },
+  {
+    "call": "21876",
+    "session": "ff-wisp-ijm",
+    "wrapper": {
+      "pid": 21868,
+      "start": "4571789",
+      "pgid": 21868,
+      "sid": 21868
+    },
+    "cli": {
+      "pid": 21876,
+      "start": "4571789",
+      "pgid": 21868,
+      "sid": 21868
+    },
+    "guarded": true,
+    "tty": true,
+    "requested_model": "composer-2.5",
+    "resume": "b97ea24e-a430-4039-b1ed-a526eced971c"
+  }
+]

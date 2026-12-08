@@ -1,0 +1,16 @@
+{
+  "run": "run-UMJRYY0S",
+  "base": "1f97711f8e2c7698160302703cc7dbf631b7614c",
+  "formula": "catalog-whitespace",
+  "task": "whitespace",
+  "config_sha256": "6f48822bf61e0c67b875380e5345cea0e3d5132af20ad7cd72d083e6975424be",
+  "gas_city": "1.5.1",
+  "profile": "composer-pilot-v1",
+  "provider": "cursor",
+  "requested_model": "composer-2.5",
+  "cursor_cli": "offline-provider-error-fixture",
+  "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "risk": "routine",
+  "reason": "one-file change with a deterministic CLI oracle",
+  "prepared_at": "2026-12-07T19:42:48Z"
+}

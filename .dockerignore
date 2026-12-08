@@ -13,3 +13,8 @@
 !pilot/go.mod
 !pilot/main.go
 !pilot/main_test.go
+
+# Keep local credentials out even beneath an admitted directory.
+**/.env
+**/.env.*
+**/.config/cursor/

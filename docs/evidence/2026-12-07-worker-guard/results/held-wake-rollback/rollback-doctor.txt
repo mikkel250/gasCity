@@ -1,0 +1,6 @@
+  ✓ config-valid — agents, rigs, and services valid
+  ✓ config-refs — all config references valid
+  ✓ config-semantics — config semantics valid
+  ✓ controller — controller running (sessions managed)
+
+4 passed

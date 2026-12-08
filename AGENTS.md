@@ -8,6 +8,17 @@
 - Keep the current approved Cursor/Composer 2.5 factory baseline until an explicit profile change is approved. Permission to use Cursor-hosted Grok or Composer for Pi-side work does not change factory roles. Worker models, scopes, concurrency, attempt limits, and gates belong in versioned factory configuration—not implicit host-session preferences.
 - Do not copy global operator instructions into worker prompts or run CE's hands-off orchestration inside disposable GC workers. CE can assist host-side engineering; adding it to the factory workflow is a separate, measured decision.
 
+## Host assistant workflow (Sol / Astra)
+
+This governs host-side Pi setup and engineering work only; it never changes factory worker models or profiles.
+
+- **Default session driver (`Sol` with `High` thinking):** Handle file inspection, CLI/helper implementation, rehearsal and unit tests, doc/runbook updates, and bounded operator checks directly in the Sol session. Prefer native Pi/Sol over host Cursor CLI for substantial repo coding so host engineering stays separate from the factory's Cursor quota pool.
+- **Standing authorization for focused Astra escalation (one delegate per slice, no swarms):** This section is standing operator authorization (satisfying `~/.pi/agent/AGENTS.md`) for a Sol session to dispatch **one focused Astra delegate** with a compact spec, diff, and evidence packet when any of these concrete triggers apply:
+  - **High-leverage factory contracts** (design before coding or fresh-context hardening review before finalizing): creating or materially modifying `city/formulas/*.formula.toml` (`needs`, `gc.scope_*`, `gc.on_fail`, `[steps.check]`), deterministic gates or provider/lifecycle stop guards (`city/assets/pilot/check-*`, `cursor-guard`, `pilot-run` routing/stop/recovery), pinned Superpowers prompt contracts, versioned profile schemas (`profiles/*.json`), planner/context-pack contracts, external integration/PR boundaries, or any live rollout/container config mutation plan.
+  - **2-strike / hard-problem escalation:** after **2 failed attempts** on a non-trivial bug, race, or Gas City 1.5.1 lifecycle/invariant conflict, stop thrashing and escalate with exact commands, diffs, and logs to Astra for root-cause diagnosis or design.
+- **Astra thinking bounds (never `max`):** Default Astra delegates to **`high`** thinking (`medium` for lighter contract checks; **`xhigh`** only for dense DAG, concurrency, or lifecycle edge cases). **Never assign `max` thinking to Astra** (higher cost for little benefit over `high`/`xhigh`). Verify exact model identifiers and thinking support against the runtime before dispatch; additional frontier delegates or multi-reviewer swarms still require explicit owner approval.
+- **Fresh-context review and live operational supervision:** Give Astra fresh context containing requirements, actual diffs, and test/log evidence—not private author reasoning. Keep live container/config mutations directly supervised in the operator session rather than delegating live mutations as unrestricted subagent work.
+
 ## Roadmap and source of truth
 
 - Use `gas_city_software_factory_setup_brief.md` for goals, settled decisions, phase acceptance criteria, and approval boundaries. Distinguish decisions from proposals, experiments, and historical research. The owner's current explicit direction governs changes to those decisions.

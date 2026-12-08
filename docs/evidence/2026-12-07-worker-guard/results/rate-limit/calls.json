@@ -1,0 +1,20 @@
+[
+  {
+    "mode": "rate-limit",
+    "at": "2026-12-07T19:39:41Z",
+    "role": "pilot-test-author",
+    "requested_model": "composer-2.5"
+  },
+  {
+    "mode": "recovery",
+    "at": "2026-12-07T19:40:30Z",
+    "role": "pilot-test-author",
+    "requested_model": "composer-2.5"
+  },
+  {
+    "mode": "recovery",
+    "at": "2026-12-07T19:41:52Z",
+    "role": "pilot-implementer",
+    "requested_model": "composer-2.5"
+  }
+]

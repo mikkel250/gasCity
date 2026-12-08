@@ -1,6 +1,8 @@
 # Gas City continuation — Phase 1 safety and experimental guard
 
-## Resume here
+> Historical handoff. For the current continuation point, use the [setup record](../../FACTORY_SETUP.md#current-phase-1-blocker-provider-error-stopping) and [worker-only guard review](../evidence/2026-12-07-worker-guard/README.md). The failures below describe the earlier candidate, not the current rehearsal result.
+
+## State at this handoff
 
 Continue `/Users/mikkel250/coding/gasCity`, preserving the existing Compose city and `city-data` / `city-home` volumes. Read current global `~/.pi/agent/AGENTS.md`, project `AGENTS.md`, and the roadmap `gas_city_software_factory_setup_brief.md`. Keep `FACTORY_SETUP.md` concise and current; use `PILOT_RUNBOOK.md` for operational detail.
 
@@ -20,7 +22,7 @@ The next small Phase 1 evidence gap was explicit rejection of a **non-test** out
 
 The earlier wait helper remains implemented and installed. Do not redo it or its entire review cycle. Host and installed `pilot-run` still match SHA-256 `261bd808e7bce9ac945c9c15f0e49cea7c4120a44d2e21bd1632087a386da3a1`.
 
-## Current blocker — approved guard experiment, recovery not accepted
+## Blocker at this checkpoint — recovery not accepted
 
 An isolated unguarded synthetic quota probe (`bash infra/tests/probe-provider-error.sh quota`) observed two CLI starts about 31 seconds apart after one workflow launch. Both requested Composer 2.5; the workflow stayed pending. It stopped after the second start, so this is not evidence of unlimited retries or actual account exhaustion. Native GC's provider-health reader is not an error classifier and missing/stale registry entries fail open. Formula gate `max_attempts = 1` is not a provider startup retry cap.
 
@@ -32,8 +34,8 @@ The owner explicitly chose **“Implement and verify the guard (recommended)”*
 - `infra/tests/cursor-guard-unit.sh`: **passed**, 18 exit assertions plus state/argv/TTY/locking checks. Runs in a disposable network-disabled container with a fake CLI and fake GC.
 - `infra/tests/rehearse-cursor-guard.sh quota`: experimental integration; **not passing acceptance**. It bind-mounts the candidate and enables it only inside the disposable city.
 - `infra/tests/cursor-agent-error-fixture`: synthetic quota/rate-limit/unavailable-model errors; recovery mode uses the existing no-model worker fixture.
-- Guard semantics: preserve CLI args and terminal FDs; serialize the current single model seat; latch non-signal nonzero CLI exit before retry; invoke native `gc suspend`; held invocations do not reach Cursor. Explicit acknowledgement archives incident evidence and leaves the city suspended. Native `gc resume` is a separate action.
-- Limitations: no semantic classification of error text; no coverage for an error that leaves the CLI alive or exits zero; abrupt wrapper kills and signal-style statuses 130/137/143 are excluded. This is not a hostile-worker security boundary.
+- Guard semantics: preserve CLI args and terminal FDs; serialize the current single model seat; latch nonzero CLI exits before retry except statuses 130, 137 and 143; invoke native `gc suspend`; held invocations do not reach Cursor. Explicit acknowledgement archives incident evidence and leaves the city suspended. Native `gc resume` is a separate action.
+- Limitations: no semantic classification of error text; no coverage for an error that leaves the CLI alive or exits zero; only exit statuses 130, 137 and 143 are exempt among nonzero returns. Exit 129 (e.g. child SIGHUP) can create a hold. A wrapper killed before it observes the child result is a separate case. This is not a hostile-worker security boundary.
 
 ### What actually failed
 
@@ -44,19 +46,13 @@ Durable evidence is in `docs/evidence/2026-12-07-cursor-guard/`, particularly `r
 - First: `run-a0gP07f5`, root `ff-ot8`.
 - Second: `run-gy0G5aWP`, root `ff-1ph`.
 
-Between attempts the recovery fixture changed from `exec` to `source` to retain `cursor-agent` process identity. This did **not** resolve the problem. Do not call that hypothesis the root cause. Logs also show ~45-second wrapped-worker startup and repeated root assignment; compare these with native/builtin startup behavior.
+Between attempts the recovery fixture changed from `exec` to `source` to retain `cursor-agent` process identity. This did **not** resolve the problem. Do not call that hypothesis the root cause. At this checkpoint the ~45-second wrapped-worker startup had not yet been compared with the builtin control.
 
 After the second failure, production `city/city.toml`, `infra/Dockerfile`, and `infra/pilot-workflow/pilot-run` were restored byte-for-byte to pre-experiment snapshots. The candidate moved to `infra/experimental/`; tests now enable it via disposable-only mounts/config. This packaging was syntax-checked and unit-tested, but **the full integration was not rerun after relocation**. The preserved failures used the same guard logic with a temporary seed command override, command symlink and launcher hold check, now removed from production inputs. No guard acceptance review or live rollout was done.
 
-## Recommended next bounded investigation
+## Continuation (supersedes the original investigation list)
 
-Diagnose startup/liveness and native workflow recovery before adding more Phase 1 machinery:
-
-1. Inspect the preserved second failure and candidate/test sources; do not rerun broad discovery or the completed wait/isolation work.
-2. Compare a normal positive workflow with/without the command wrapper in isolated fixture cities. Investigate whether retaining the builtin `cursor-agent` entrypoint identity avoids the wrapped-start behavior, without presuming it does.
-3. Preserve exact session/bead snapshots before suspension, before restart, and after explicit resume; determine why the test author reacquires the workflow root. Prefer native controls and verified installed syntax. Do not weaken the gate or alter the fixture to pretend a wrong claim succeeded.
-4. Keep retries bounded and specific. If a native defect requires a GC upgrade or a materially different recovery contract, raise that boundary rather than silently changing versions or policy.
-5. Only after recovery works: test rate-limit/unavailable-model cases, successful normal dispatch, restart/resume behavior, get one focused independent review, then plan a scoped rollback-capable live rollout. No live model request is necessary for these fixture tests.
+The [diagnosis](../evidence/2026-12-07-guard-diagnosis/README.md) and [worker-only checkpoint](../evidence/2026-12-07-worker-guard/README.md) are complete; do not repeat them. The PATH-shadow experiment masked account commands and lacked bounded stop evidence. The reviewed provider-command layout leaves account commands alone; native **session** suspension stopped the tested process tree. City suspension alone did not. The guard is **not installed**. Use the [current runbook](../../PILOT_RUNBOOK.md#worker-only-guard-stop-recover-or-roll-back-candidate-not-installed) for paired packaging, verification, rollback and approval before any live change.
 
 Larger unmet Phase 1 items remain planner/classifier/context packs, broader batch acceptance, per-role model attribution, and integration/PR delivery. The local pilot has no remote; local review is not successful PR delivery. Genuine planner/queue architecture choices still require discussion.
 

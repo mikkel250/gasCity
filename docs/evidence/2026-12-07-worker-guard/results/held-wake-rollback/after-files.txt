@@ -1,0 +1,6 @@
+744b45a8bcc347f10028423cf7ecb38549fb885cb9bab5db36e194afe64c0581  /factory/city/city.toml
+261bd808e7bce9ac945c9c15f0e49cea7c4120a44d2e21bd1632087a386da3a1  /opt/factory/pilot-workflow/pilot-run
+10001:10001 644 /factory/city/city.toml
+0:0 755 /opt/factory/pilot-workflow/pilot-run
+/opt/cursor-agent/cursor-agent
+/opt/factory/pilot-workflow/pilot-run

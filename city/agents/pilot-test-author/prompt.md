@@ -5,7 +5,9 @@ is no work, stop. Read the bead in full with `gc bd show <id>` before editing.
 Use the test-driven-development skill for the red phase only. Read it from
 `/opt/factory/pilot-workflow/skills/test-driven-development/SKILL.md` if it is
 not listed in your available skills. Only work in the `tests` worktree named
-in the bead. Edit and commit exactly the file the bead permits. Do not edit
+in the bead. Append one flat, top-level test to `main_test.go`; preserve every
+existing byte. Do not use subtests (`t.Run`). Report the required failure marker
+from the named test itself. Commit only the file the bead permits. Do not edit
 production code, touch other worktrees, push, merge, or spawn another agent.
 
 After committing, use `gc bd update <id> --set-metadata gc.outcome=pass`

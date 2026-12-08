@@ -22,6 +22,10 @@ mkdir -p "$city" "$pilot" /factory/pilot-seats/test-author /factory/pilot-seats/
 if ! git -C "$pilot" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$pilot" init --initial-branch=main
     cp /opt/factory/pilot/go.mod /opt/factory/pilot/main.go /opt/factory/pilot/main_test.go "$pilot/"
+    # Leave .gitignore out of the frozen source commit; commit it with the rig.
+    if [ ! -e "$pilot/.gitignore" ]; then
+        cp /opt/factory/pilot/.gitignore "$pilot/.gitignore"
+    fi
     git -C "$pilot" add go.mod main.go main_test.go
     GIT_AUTHOR_DATE=2026-12-06T00:00:00Z GIT_COMMITTER_DATE=2026-12-06T00:00:00Z \
         git -C "$pilot" -c user.name='Gas City Pilot' -c user.email='pilot@example.invalid' \
@@ -51,6 +55,16 @@ if ! printf '%s\n' "$rigs" | jq -e --arg pilot "$pilot" '.rigs | any(.name == "p
     gc --city "$city" rig add "$pilot" --name pilot --prefix PLT --default-branch main
 fi
 if [ -f "$rig_pending" ]; then
+    # gc/bd may append .beads/* after our exception. Test as if untracked:
+    # bd init can already have staged the file, masking a broken ignore rule.
+    if git -C "$pilot" check-ignore -q --no-index -- .beads/config.yaml; then
+        printf '\n!.beads/config.yaml\n' >> "$pilot/.gitignore"
+    fi
+    rc=0; git -C "$pilot" check-ignore -q --no-index -- .beads/config.yaml || rc=$?
+    if [ "$rc" != 1 ]; then
+        echo 'Cannot verify that .beads/config.yaml is trackable after rig registration' >&2
+        exit 1
+    fi
     git -C "$pilot" add -- .beads/config.yaml .gitignore
     if ! git -C "$pilot" diff --cached --quiet -- .beads/config.yaml .gitignore; then
         git -C "$pilot" commit -m 'Record Gas City rig bootstrap metadata' -- .beads/config.yaml .gitignore
