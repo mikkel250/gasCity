@@ -16,12 +16,15 @@ remove_city() {
 cleanup() {
     local rc=$?; trap - EXIT; set +e
     remove_city || rc=1
-    if [[ -n $data ]]; then docker volume rm "$data" >/dev/null || rc=1; fi
-    if [[ -n $home ]]; then docker volume rm "$home" >/dev/null || rc=1; fi
+    [[ -z $data ]] || printf 'Retained rehearsal data volume for manual cleanup: %s\n' "$data"
+    [[ -z $home ]] || printf 'Retained rehearsal home volume for manual cleanup: %s\n' "$home"
     printf 'Package rehearsal exit %s: %s\n' "$rc" "$d"; exit "$rc"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-shasum -a 256 -c docs/evidence/2026-12-07-worker-guard/sources.sha256 > "$d/reviewed-inputs.txt"
+# The current launcher and its patched output are pinned by the image build.
+# Check the unchanged inputs and reference output against the earlier checkpoint.
+awk '$2 != "infra/pilot-workflow/pilot-run"' docs/evidence/2026-12-07-worker-guard/sources.sha256 |
+    shasum -a 256 -c > "$d/reviewed-inputs.txt"
 for target in factory worker-guard; do
     # The shared base may fetch the pinned build dependencies. Runtime is offline.
     docker build --progress plain --target "$target" --iidfile "$d/$target.iid" -f infra/Dockerfile . > "$d/$target.build.log" 2>&1

@@ -8,9 +8,11 @@
 bash infra/tests/rehearse-worker-guard-package.sh
 ```
 
-The harness builds local images without tagging the live image, uses only Docker-allocated disposable volumes and read-only fake CLI fixture mounts, and checks `--network none` before startup. The shared base build may fetch pinned tooling; no real Cursor executable is run. The command prints a private evidence directory and removes the containers and volumes it created. The earlier fixture review is the evidence for the broader error matrix and stop controls, including the difference between city suspend and session suspend.
+The harness builds local images without tagging the live image, uses only Docker-allocated disposable volumes and read-only fake CLI fixture mounts, and checks `--network none` before startup. The shared base build may fetch pinned tooling; no real Cursor executable is run. The command prints a private evidence directory, captures logs, and removes its containers. It retains the disposable data and home volumes and prints their names for manual cleanup. The earlier fixture review is the evidence for the broader error matrix and stop controls, including the difference between city suspend and session suspend.
 
 ## Verification
+
+The results and hashes below describe the original package rehearsal (`bace3a7`), before the launcher began hashing the flatness validator.
 
 - Both image targets built on Linux ARM64. The guard unit suite passed 30 exit assertions plus argv/TTY/state checks; the native-cook unit contract passed valid, ambiguous, partial, wrong-root and multiple-response cases. The original checkpoint’s source hashes still match.
 - The packaged city booted from an empty seed, rejected incomplete factory storage without changing its fixture marker, and rejected an existing unpaired config. On the paired volume, the complete resolved provider differed only in `command`; executables were root-owned `0755`, symlinks were unchanged, and operator `status`, `models` and `login` went only to the fake CLI. Mixed worker arguments were denied while held.

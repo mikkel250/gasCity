@@ -26,7 +26,7 @@ Each original root passed `wait`, red and green; both workers claimed leaves, `m
 | `infra/experimental/pilot-run-native-cook.patch` | `9d85490878ecf05760cebe7010113388287703db3e047742a072f4db3c6c99c3` |
 | Rendered `pilot-run` used in the settled rehearsal | `85bcbb6cad2683803f46dbc28bc9e399a7185672ed8c2ebd41f6739474c308a7` |
 
-[sources.sha256](sources.sha256) contains the full source and rendered hashes, including the [rendered reference bytes](../2026-12-07-guard-diagnosis/final-pilot-run.txt). To check without installing anything, from the repo root:
+[sources.sha256](sources.sha256) contains the full source and rendered hashes, including the [rendered reference bytes](../2026-12-07-guard-diagnosis/final-pilot-run.txt). To verify these historical pins without installing anything, run from the repo root at `bace3a7` (before the launcher checksum changed):
 
 ```sh
 shasum -a 256 -c docs/evidence/2026-12-07-worker-guard/sources.sha256

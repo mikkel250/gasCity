@@ -44,4 +44,26 @@ for mode in append insert subtest subtestlate unrelated; do
 done
 ((errors == 0))
 echo 'Red contract passed: flat append accepted; insertion, subtests and unrelated failure rejected.'
+
+# Use real prepare with fake version/config lookups; never launch a workflow.
+export PILOT_CITY=/opt/factory/city-template PILOT_REPO=$repo PILOT_RUNS=/tmp/hash-runs
+export PILOT_TOOLS=/tmp/hash-tools PATH="/tmp/hash-bin:$PATH"
+cp -R /opt/factory/pilot-workflow "$PILOT_TOOLS"
+mkdir /tmp/hash-bin
+printf '#!/bin/sh\ncase "$*" in version) echo fixture;; "formula show catalog-whitespace") exit 0;; *) exit 88;; esac\n' > /tmp/hash-bin/gc
+printf '#!/bin/sh\ntest "$*" = --version && echo fixture\n' > /tmp/hash-bin/cursor-agent
+chmod +x /tmp/hash-bin/*
+manifest_hash() {
+    local id
+    id=$(pilot-run prepare) || return
+    jq -er '.config_sha256 | select(test("^[0-9a-f]{64}$"))' "$PILOT_RUNS/$id/manifest.json"
+}
+before=$(manifest_hash)
+printf 'Unrelated workflow file\n' > "$PILOT_TOOLS/hash-fixture.txt"
+after=$(manifest_hash)
+[[ $after == "$before" ]] || { echo 'unrelated workflow file changed the manifest checksum' >&2; exit 1; }
+printf '\n// Validator checksum fixture.\n' >> "$PILOT_TOOLS/flat-test.go"
+after=$(manifest_hash)
+[[ $after != "$before" ]] || { echo 'changing flat-test.go did not change the manifest checksum' >&2; exit 1; }
+echo 'Manifest checksum tracks the flatness validator, not the whole workflow directory.'
 TEST
