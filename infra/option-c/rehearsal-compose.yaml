@@ -1,0 +1,16 @@
+# Offline Option C rehearsal only. Mirrors production Compose create/inspect/start.
+services:
+  city:
+    image: ${OPTION_C_IMAGE:?set the rehearsed candidate image ID}
+    init: true
+    pull_policy: never
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: volume
+        source: city-data
+        target: /factory
+      - type: volume
+        source: city-home
+        target: /home/factory

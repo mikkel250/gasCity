@@ -19,7 +19,11 @@ probe=/factory/provider-error-probe
 cid= data= home=
 cleanup() {
     local rc=$?; trap - EXIT; set +e
-    if [[ -n $cid ]]; then
+    if [[ -n ${option_c_project:-} && -n ${image:-} ]]; then
+        OPTION_C_IMAGE="$image" docker compose -p "$option_c_project" \
+            -f infra/option-c/rehearsal-compose.yaml -f "$out/isolation-compose.json" \
+            down --remove-orphans >/dev/null 2>&1 || rc=1
+    elif [[ -n $cid ]]; then
         docker logs "$cid" > "$out/city.log" 2>&1
         docker rm -f "$cid" >/dev/null || rc=1
     fi
@@ -60,20 +64,30 @@ data=$(docker volume create); home=$(docker volume create)
 cli=/opt/cursor-agent/cursor-agent
 error_fixture="$PWD/infra/tests/cursor-agent-error-fixture"
 pilot_fixture="$PWD/infra/tests/cursor-agent-pilot-fixture"
-cid=$(docker create --init --pull never --network none --cap-drop ALL --security-opt no-new-privileges:true \
-    --mount "type=volume,source=$data,target=/factory" \
-    --mount "type=volume,source=$home,target=/home/factory" \
-    --mount "type=bind,source=$error_fixture,target=$cli,readonly" \
-    --mount "type=bind,source=$pilot_fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly" "$image")
+option_c_project="gc-option-c-${data:0:20}"
+jq -n --arg data "$data" --arg home "$home" --arg cli "$cli" --arg error "$error_fixture" --arg pilot "$pilot_fixture" '
+    {services:{city:{volumes:[
+        {type:"volume",source:"city-data",target:"/factory"},
+        {type:"volume",source:"city-home",target:"/home/factory"},
+        {type:"bind",source:$error,target:$cli,read_only:true},
+        {type:"bind",source:$pilot,target:"/opt/guard-fixtures/cursor-agent-pilot-fixture",read_only:true}]}},
+     volumes:{"city-data":{external:true,name:$data},"city-home":{external:true,name:$home}}}' > "$out/isolation-compose.json"
+option_c_compose() {
+    OPTION_C_IMAGE="$image" docker compose -p "$option_c_project" \
+        -f infra/option-c/rehearsal-compose.yaml -f "$out/isolation-compose.json" "$@"
+}
+option_c_compose create --no-build --pull never --force-recreate city > "$out/compose.create" 2>&1
+cid=$(option_c_compose ps -aq city)
 docker inspect "$cid" | jq -e --arg image "$image" --arg data "$data" --arg home "$home" \
-    --arg cli "$cli" --arg error "$error_fixture" --arg pilot "$pilot_fixture" '.[0] |
+    --arg cli "$cli" --arg error "$error_fixture" --arg pilot "$pilot_fixture" --arg project "$option_c_project" '.[0] |
     .Image==$image and .State.Status=="created" and .Config.User=="factory" and
     .HostConfig.NetworkMode=="none" and (.Mounts|length)==4 and
+    .Config.Labels["com.docker.compose.project"]==$project and
     ([.Mounts[] | select(.Type=="volume") | [.Name,.Destination,.RW]] | sort)==
         ([[$data,"/factory",true],[$home,"/home/factory",true]] | sort) and
     ([.Mounts[] | select(.Type=="bind") | [(.Source|sub("^/host_mnt(?=/)";"")),.Destination,.RW]] | sort)==
         ([[$error,$cli,false],[$pilot,"/opt/guard-fixtures/cursor-agent-pilot-fixture",false]] | sort)' > "$out/isolated.json"
-docker start "$cid" >/dev/null
+option_c_compose start city > "$out/compose.start" 2>&1
 x() { docker exec "$cid" timeout -k 2 30 "$@"; }
 gc_test() { x gc --city "$city" "$@"; }
 docker exec "$cid" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 --max-time 2 \
@@ -160,6 +174,10 @@ expect_refusal 1 'configuration changed since prepare' prepare-drift launch "$ru
 x test ! -e "$dir/dispatch.json"
 x test ! -e "$probe/calls.jsonl"
 x mv "$city/pack.orig" "$city/pack.toml"
+x cp /opt/factory/pilot-gates/formulas/catalog-cli.formula.toml "$city/formulas/"
+expect_refusal 1 'Option C layout not in use' prelaunch-layout launch "$run"
+x test ! -e "$dir/dispatch.json"
+x rm "$city/formulas/catalog-cli.formula.toml"
 launch
 x bash -euc '
     cd "$1"
@@ -177,6 +195,9 @@ blocked_completion() {
     local text=$1 tag=$2
     expect_refusal 3 "$text" "$tag-wait" wait "$run" --timeout 10s
     expect_refusal 3 "$text" "$tag-review" review "$run"
+    x pilot-run status "$run" > "$out/$tag.status"
+    grep -Fq 'green: pass' "$out/$tag.status"
+    ! grep -Fq 'Verified commit' "$out/$tag.status"
     closed pass
 }
 x git -C "$repo" update-ref refs/heads/main "$base_commit" "$main"
@@ -204,6 +225,10 @@ x cp /opt/factory/pilot-gates/formulas/catalog-cli.formula.toml "$city/formulas/
 blocked_completion 'Option C layout no longer in use' untracked-formula
 x rm "$city/formulas/catalog-cli.formula.toml"
 x sha256sum "$dir/artifacts/"{red.json,green.json} | diff -u "$out/gates.sha256" -
+x mv "$city/pack.toml" "$city/pack.orig"
+x ln -s "$city/pack.orig" "$city/pack.toml"
+expect_refusal 3 'invalid config input' symlink-config wait "$run" --timeout 10s
+x rm "$city/pack.toml" && x mv "$city/pack.orig" "$city/pack.toml"
 x pilot-run wait "$run" --timeout 10s | tee "$out/good.wait"
 x pilot-run review "$run" > "$out/good.review"
 

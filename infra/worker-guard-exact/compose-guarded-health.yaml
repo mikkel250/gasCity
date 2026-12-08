@@ -1,0 +1,14 @@
+# Optional third file for candidate starts that must prove cursor-guard pairing.
+services:
+  city:
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8372/v0/city/first-factory/status &&
+          gc --city /factory/city config explain --provider cursor --json |
+          jq -e --arg guard /opt/factory/pilot-workflow/cursor-guard '.resolved.command==$guard'
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 45s

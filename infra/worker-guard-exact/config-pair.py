@@ -5,9 +5,11 @@ Backup is private (it includes config bytes). Install/rollback take that backup
 on stdin and reject drift. Invoke only after verifying suspension and target.
 """
 import base64
+import fcntl
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import stat
 import sys
@@ -19,6 +21,8 @@ CONFIG = CITY / 'city.toml'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 HEADER = b'[providers.cursor]\n'
 INSERT = f'command = "{GUARD}"\n'.encode()
+SUSPEND = CITY / '.gc/runtime/suspension-state.json'
+LOCK = CITY / '.gc/runtime/worker-guard-pair.lock'
 
 
 def require(condition, message):
@@ -26,12 +30,30 @@ def require(condition, message):
         raise ValueError(message)
 
 
+@contextmanager
+def pair_lock():
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def read_suspension():
+    fd = os.open(SUSPEND, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'rb') as stream:
+        data = json.loads(stream.read())
+    require(data['city']['suspended'] is True, 'city is not suspended')
+
+
 def read_config():
     require((CITY / '.gc/factory-bootstrap-complete').is_file(), 'incomplete bootstrap')
     require(not any(p.exists() for p in (CITY.parent / '.city-bootstrap-pending',
                                          CITY.parent / '.pilot-bootstrap-pending')), 'pending bootstrap')
-    suspend = CITY / '.gc/runtime/suspension-state.json'
-    require(json.loads(suspend.read_bytes())['city']['suspended'] is True, 'city is not suspended')
+    read_suspension()
     with os.fdopen(os.open(CONFIG, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
         st = os.fstat(stream.fileno())
         meta = dict(uid=st.st_uid, gid=st.st_gid, mode=stat.S_IMODE(st.st_mode), mtime_ns=st.st_mtime_ns)
@@ -78,25 +100,37 @@ def sha(content):
 
 
 def main(action):
-    current, meta = read_config()
-    if action == 'backup':
-        guarded_bytes(current)
-        print(json.dumps(dict(version=1, sha256=sha(current), config=base64.b64encode(current).decode(), meta=meta)))
-        return
-    backup = json.load(sys.stdin)
-    plain = base64.b64decode(backup['config'], validate=True)
-    require(backup['version'] == 1 and backup['sha256'] == sha(plain), 'invalid backup')
-    require(meta == backup['meta'], 'config metadata differs from backup')
-    guarded = guarded_bytes(plain)
-    expected, target = {
-        'install': (plain, guarded), 'rollback': (guarded, plain),
-        'verify-guarded': (guarded, guarded), 'verify-stock': (plain, plain),
-    }[action]
-    require(current == expected, 'config bytes differ from expected preimage; refusing to write')
-    if target != current:
-        install_bytes(target, meta)
-    require(read_config() == (target, meta), 'postcondition failed; do not start controller')
-    print(json.dumps(dict(action=action, sha256=sha(target), meta=meta)))
+    with pair_lock():
+        current, meta = read_config()
+        if action == 'backup':
+            guarded_bytes(current)
+            print(json.dumps(dict(version=1, sha256=sha(current), config=base64.b64encode(current).decode(), meta=meta)))
+            return
+        backup = json.load(sys.stdin)
+        plain = base64.b64decode(backup['config'], validate=True)
+        require(backup['version'] == 1 and backup['sha256'] == sha(plain), 'invalid backup')
+        require(meta == backup['meta'], 'config metadata differs from backup')
+        guarded = guarded_bytes(plain)
+        expected, target = {
+            'install': (plain, guarded), 'rollback': (guarded, plain),
+            'verify-guarded': (guarded, guarded), 'verify-stock': (plain, plain),
+        }[action]
+        require(current == expected, 'config bytes differ from expected preimage; refusing to write')
+        wrote = False
+        if target != current:
+            read_suspension()
+            current, meta = read_config()
+            require(current == expected, 'config bytes differ from expected preimage; refusing to write')
+            install_bytes(target, meta)
+            wrote = True
+        try:
+            final, final_meta = read_config()
+            require((final, final_meta) == (target, meta), 'postcondition failed; do not start controller')
+        except ValueError as error:
+            if wrote:
+                raise ValueError('postcondition failed after writing city.toml') from error
+            raise
+        print(json.dumps(dict(action=action, sha256=sha(target), meta=meta)))
 
 
 if __name__ == '__main__':
@@ -104,7 +138,7 @@ if __name__ == '__main__':
         sys.exit('usage: config-pair.py backup|install|rollback|verify-guarded|verify-stock')
     try:
         main(sys.argv[1])
-    except (KeyError, ValueError, OSError):
+    except (KeyError, TypeError, ValueError, OSError):
         # Never print TOML/JSON parser exception text (it can contain config bytes).
         error = sys.exc_info()[1]
         message = str(error) if type(error) is ValueError else type(error).__name__

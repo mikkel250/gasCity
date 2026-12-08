@@ -64,3 +64,26 @@ verify_completion() {
         die "configuration changed since launch for $id (expected $expected_hash, found $hash)"
     option_c_layout_matches || die "Option C layout no longer in use for $id"
 }
+
+# Re-run the root-owned green gate on the implementation worktree so review and
+# wait cannot trust a factory-writable green.json commit without a fresh check.
+verify_green_gate() {
+    local worktree head commit base
+    worktree=$dir/implementation
+    [[ -e $worktree/.git ]] || die "missing implementation worktree for $id"
+    base=$(jq -er '.base' "$dir/manifest.json")
+    (
+        cd "$worktree" || exit 1
+        "$gate_pack/assets/pilot/check-green"
+    ) || die "green gate rejected implementation worktree for $id"
+    commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
+        die "green gate did not record a passing commit for $id"
+    head=$(git -C "$worktree" rev-parse HEAD) ||
+        die "could not read implementation worktree HEAD for $id"
+    [[ $commit == "$head" ]] ||
+        die "green.json commit disagrees with implementation worktree for $id"
+    jq -e --arg base "$base" --arg head "$head" \
+        '.base == $base and .commit == $head and .result == "pass"' \
+        "$dir/artifacts/green.json" >/dev/null ||
+        die "green gate artifact disagrees with manifest base for $id"
+}

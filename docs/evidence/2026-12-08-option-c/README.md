@@ -11,7 +11,7 @@
 
 ## Reproduce and results
 
-From the repository root, check [sources.sha256](sources.sha256), then run `bash infra/tests/rehearse-option-c.sh`. The script needs the exact local image tagged `gascity-worker-guard-exact:20261208-candidate`; it checks the ID before build and layer ancestry after build. No network, no pulls, no Compose project, no live mounts; both volumes are allocated for the test. A read-only fake Cursor mount replaces the real executable. The script prints its evidence directory, keeps logs there and removes its test container/volumes on exit.
+From the repository root, check [sources.sha256](sources.sha256), then run `bash infra/tests/rehearse-option-c.sh`. The script needs the exact local image tagged `gascity-worker-guard-exact:20261208-candidate`; it checks the ID before build and layer ancestry after build. No network, no pulls, and no live mounts; both volumes are allocated for the test. It boots the candidate through a disposable Compose project (`infra/option-c/rehearsal-compose.yaml`) using `create`, inspect, and `start`, matching the exact-pair maintenance shape. A read-only fake Cursor mount replaces the real executable. The script prints its evidence directory, keeps logs there and removes its test container/volumes on exit.
 
 | Check | Observed |
 |---|---|

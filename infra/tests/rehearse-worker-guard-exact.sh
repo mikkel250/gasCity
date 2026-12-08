@@ -69,7 +69,9 @@ jq -n --arg data "$data" --arg home "$home" --arg cli "$cli" --arg repo "$PWD" '
      volumes:{"city-data":{external:true,name:$data},"city-home":{external:true,name:$home}}}' > "$d/isolation.json"
 compose_fixture() {
     local image=$1; shift
-    GC_WORKER_GUARD_IMAGE="$image" docker compose -p "$project" -f compose.yaml -f "$p/compose.yaml" -f "$d/isolation.json" "$@"
+    local files=(-f compose.yaml -f "$p/compose.yaml" -f "$d/isolation.json")
+    [[ -n ${GUARDED_HEALTH:-} ]] && files+=(-f "$p/compose-guarded-health.yaml")
+    GC_WORKER_GUARD_IMAGE="$image" docker compose -p "$project" "${files[@]}" "$@"
 }
 # Allow initial copy-up of the image's factory-owned data/home directories, as
 # Compose does. These are brand-new volumes; replacements reuse the same pair.
@@ -92,7 +94,7 @@ config_job() {
     if [[ -n $cid ]]; then
         [[ $action == verify-* && $(docker inspect --format '{{.State.Status}}' "$cid") == created ]] || return 1
     fi
-    admin=$(docker create -i "${options[@]}" "${mounts[@]}" --entrypoint /usr/bin/timeout "$image" \
+    admin=$(docker create -i "${options[@]}" "${mounts[@]}" --log-driver none --entrypoint /usr/bin/timeout "$image" \
         -k 2 20 python3 -c "$(<"$p/config-pair.py")" "$action") || return 1
     validate "$admin" "$image" || return 1
     local rc=0
@@ -116,9 +118,22 @@ start_city() {
         config_job "$image" "$verification" < "$d/preimage.private.json" > "$d/$phase.before-start"
     fi
     compose_fixture "$image" start city > "$d/$phase.start" 2>&1
+    if [[ ${EXPECT_HEALTH:-healthy} == unhealthy ]]; then
+        local deadline=$((SECONDS+120)) status=
+        while ((SECONDS < deadline)); do
+            status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")
+            [[ $status == unhealthy ]] && printf '%s\n' "$status" > "$d/$phase.health" && return 0
+            sleep 5
+        done
+        printf 'expected unhealthy container, saw %s\n' "${status:-unknown}" >&2
+        return 1
+    fi
     docker exec "$cid" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 --max-time 2 \
         http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null -w '%{http_code}\n' > "$d/$phase.health" 2> "$d/$phase.health-retries"
     grep -Fxq 200 "$d/$phase.health"
+    if [[ -n ${GUARDED_HEALTH:-} ]]; then
+        docker inspect --format '{{.State.Health.Status}}' "$cid" | grep -Fxq healthy
+    fi
 }
 stop_city() {
     docker stop --timeout 45 "$cid" >/dev/null
@@ -186,7 +201,11 @@ tar --no-xattrs -C "$(dirname "$incident_dir")" -cf - "$(basename "$incident_dir
     docker exec -i "$cid" tar -xf - -C "$state/history"
 history > "$d/preimage.history"; test -s "$d/preimage.history"
 route > "$d/preimage.route"; jq -e '.command=="cursor-agent"' "$d/preimage.route" >/dev/null
+phase=running-controller
+if config_job "$rollback" backup </dev/null > "$d/running.backup.json"; then exit 1; fi
+GUARDED_HEALTH=1 EXPECT_HEALTH=unhealthy start_city unpaired-candidate "$candidate"
 stop_city
+GUARDED_HEALTH= EXPECT_HEALTH=healthy
 
 phase=pair-candidate
 config_job "$rollback" backup </dev/null > "$d/preimage.private.json"
@@ -194,7 +213,8 @@ config_job "$rollback" backup </dev/null > "$d/preimage.private.json"
 if config_job "$rollback" rollback < "$d/preimage.private.json" > "$d/wrong-order.out" 2> "$d/wrong-order.refusal"; then exit 1; fi
 grep -F 'config bytes differ from expected preimage' "$d/wrong-order.refusal"
 config_job "$rollback" install < "$d/preimage.private.json" > "$d/candidate.install"
-start_city candidate "$candidate" verify-guarded
+GUARDED_HEALTH=1 start_city candidate "$candidate" verify-guarded
+GUARDED_HEALTH=
 route > "$d/candidate.route"
 jq -S --arg guard "$guard" '.command=$guard' "$d/preimage.route" | diff -u - "$d/candidate.route"
 check_suspended

@@ -185,6 +185,7 @@ index ac5a8a0..087fec0 100755
 +    state=$(workflow_resolution "$root") || die "could not read workflow bead $root"
 +    [[ $state != open ]] || fail "workflow has not passed"
 +    verify_completion
++    verify_green_gate
 +    [[ $state == pass ]] || fail "workflow has not passed"
      base=$(jq -er '.base' "$dir/manifest.json")
      commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
@@ -214,5 +215,17 @@ index ac5a8a0..087fec0 100755
 -            return 1
 -            ;;
          pass)
+             verify_green_gate
              if [[ -f $dir/artifacts/green.json ]] &&
                  jq -e '.result == "pass"' "$dir/artifacts/green.json" >/dev/null 2>&1; then
++                printf 'Run %s: pass (workflow %s)\n' "$id" "$root"
++                exit 0
++            fi
++            die "workflow $root reports pass but green gate artifact is missing or not pass"
++            ;;
++        *)
++            printf 'Run %s: %s (workflow %s)\n' "$id" "$state" "$root"
++            exit 1
++            ;;
++    esac
++}
