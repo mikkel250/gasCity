@@ -1,0 +1,7 @@
+# For a separately approved, suspended replacement only. Always use with the
+# repository's compose.yaml. Never use plain `compose up` with paired storage.
+services:
+  city:
+    build: !reset null
+    image: ${GC_WORKER_GUARD_IMAGE:?set the rehearsed local image ID}
+    pull_policy: never

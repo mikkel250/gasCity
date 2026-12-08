@@ -1,0 +1,282 @@
+{
+  "date_utc": "2026-12-08",
+  "command": "bash infra/tests/rehearse-worker-guard-exact.sh",
+  "exit_code": 0,
+  "docker_engine": "29.10.1",
+  "compose": "5.8.1",
+  "retention_tags": {
+    "candidate": "gascity-worker-guard-exact:20261208-candidate",
+    "rollback": "gascity-worker-guard-exact:20261208-rollback"
+  },
+  "live_mutation": false,
+  "factory_model_calls": 0,
+  "dispatch_release": false,
+  "images": [
+    {
+      "Id": "sha256:222014217b6aebfa6cbabfb6c4d6f642e8da985cbfa5c007dfad41ca6eec169d",
+      "Os": "linux",
+      "Architecture": "arm64",
+      "cmd": [
+        "sh",
+        "/opt/factory/start-city.sh"
+      ],
+      "user": "factory",
+      "layer_count": 17,
+      "top_layer_diff_id": "sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef"
+    },
+    {
+      "Id": "sha256:a8deb1e8034fb505bc1137a8bd46a09582e2ab571d8bd45f42086dd1965e88cf",
+      "Os": "linux",
+      "Architecture": "arm64",
+      "cmd": [
+        "sh",
+        "/opt/factory/start-city.sh"
+      ],
+      "user": "factory",
+      "layer_count": 18,
+      "top_layer_diff_id": "sha256:37e388de527749daa20fe6e617abb16ad3c4090d32f17186849669325fd25535"
+    },
+    {
+      "Id": "sha256:da1706de4ce53edc8fc113b5e0f37d1f6b1551d4055bdcdda08d929cac31acfc",
+      "Os": "linux",
+      "Architecture": "arm64",
+      "cmd": [
+        "sh",
+        "/opt/factory/start-city.sh"
+      ],
+      "user": "factory",
+      "layer_count": 19,
+      "top_layer_diff_id": "sha256:0b8229b7b4ef0edd879ff5557033cbefffc8fceb8675ca7535f61aa426e8fd66"
+    }
+  ],
+  "image_config_unchanged_and_layers_append_only": true,
+  "added_image_layers": {
+    "rollback": "COPY --chown=0:0 --chmod=0755 pilot-run.preimage /opt/factory/pilot-workflow/pilot-run # buildkit",
+    "candidate": "COPY --chown=0:0 --chmod=0755 pilot-run cursor-guard /opt/factory/pilot-workflow/ # buildkit"
+  },
+  "image_file_readout": {
+    "base": [
+      "bc6b286c0ce96c7371bea6600caf3d45c26ad870833e8c32cde6149a00d82ed5  /opt/factory/pilot-workflow/pilot-run",
+      "0:0 755 /opt/factory/pilot-workflow/pilot-run",
+      "absent /opt/factory/pilot-workflow/cursor-guard",
+      "20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d  /opt/factory/pilot-workflow/check",
+      "0:0 755 /opt/factory/pilot-workflow/check",
+      "0174d0fa52a9812af54c3fa8e4e5efb304f9e3d21643710ba4990b7c58a43905  /opt/factory/city-template/agents/pilot-test-author/prompt.md",
+      "0:0 644 /opt/factory/city-template/agents/pilot-test-author/prompt.md",
+      "2ccc9a8e167797641448b5e5c936f006ba137a2555f117f38c5eb76a5238a233  /opt/cursor-agent/cursor-agent",
+      "2000:2000 755 /opt/cursor-agent/cursor-agent",
+      "/opt/cursor-agent/cursor-agent",
+      "/opt/factory/pilot-workflow/pilot-run"
+    ],
+    "rollback": [
+      "261bd808e7bce9ac945c9c15f0e49cea7c4120a44d2e21bd1632087a386da3a1  /opt/factory/pilot-workflow/pilot-run",
+      "0:0 755 /opt/factory/pilot-workflow/pilot-run",
+      "absent /opt/factory/pilot-workflow/cursor-guard",
+      "20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d  /opt/factory/pilot-workflow/check",
+      "0:0 755 /opt/factory/pilot-workflow/check",
+      "0174d0fa52a9812af54c3fa8e4e5efb304f9e3d21643710ba4990b7c58a43905  /opt/factory/city-template/agents/pilot-test-author/prompt.md",
+      "0:0 644 /opt/factory/city-template/agents/pilot-test-author/prompt.md",
+      "2ccc9a8e167797641448b5e5c936f006ba137a2555f117f38c5eb76a5238a233  /opt/cursor-agent/cursor-agent",
+      "2000:2000 755 /opt/cursor-agent/cursor-agent",
+      "/opt/cursor-agent/cursor-agent",
+      "/opt/factory/pilot-workflow/pilot-run"
+    ],
+    "candidate": [
+      "85bcbb6cad2683803f46dbc28bc9e399a7185672ed8c2ebd41f6739474c308a7  /opt/factory/pilot-workflow/pilot-run",
+      "0:0 755 /opt/factory/pilot-workflow/pilot-run",
+      "b497495c57557de839e24fc51cbde14d7b381d296ac9ed448641ec818b7a8571  /opt/factory/pilot-workflow/cursor-guard",
+      "0:0 755 /opt/factory/pilot-workflow/cursor-guard",
+      "20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d  /opt/factory/pilot-workflow/check",
+      "0:0 755 /opt/factory/pilot-workflow/check",
+      "0174d0fa52a9812af54c3fa8e4e5efb304f9e3d21643710ba4990b7c58a43905  /opt/factory/city-template/agents/pilot-test-author/prompt.md",
+      "0:0 644 /opt/factory/city-template/agents/pilot-test-author/prompt.md",
+      "2ccc9a8e167797641448b5e5c936f006ba137a2555f117f38c5eb76a5238a233  /opt/cursor-agent/cursor-agent",
+      "2000:2000 755 /opt/cursor-agent/cursor-agent",
+      "/opt/cursor-agent/cursor-agent",
+      "/opt/factory/pilot-workflow/pilot-run"
+    ]
+  },
+  "live_read_only_baseline": {
+    "container": "b7f4dab93dee6747d7f81baf76e5d67d1c5bb000320206e62e79f6068bd84a4d",
+    "project": "gascity-factory",
+    "service": "city",
+    "network": "gascity-factory_default",
+    "started_at": "2026-12-07T07:15:28.806884293Z",
+    "restart_count": 0,
+    "http_health": 200,
+    "image": "sha256:222014217b6aebfa6cbabfb6c4d6f642e8da985cbfa5c007dfad41ca6eec169d",
+    "launcher_sha256": "261bd808e7bce9ac945c9c15f0e49cea7c4120a44d2e21bd1632087a386da3a1",
+    "config_sha256": "19fac00219226e973544372e372f053feb4228ceeb47b927908083ed0833853b",
+    "config_uid_gid_mode": "10001:10001 600",
+    "config_xattr_count": 0,
+    "config_hardlinks": 1,
+    "implicit_cursor_command": true,
+    "ready_delay_ms": 0,
+    "pilot_rig_registered": true,
+    "bootstrap_complete": true,
+    "bootstrap_pending": false,
+    "mounts": {
+      "/factory": "gascity-factory_city-data",
+      "/home/factory": "gascity-factory_city-home"
+    },
+    "guard_executable_and_state_absent": true,
+    "scope": "observation only, not a maintenance freeze or config backup"
+  },
+  "disposable": {
+    "run": "run-OSTqU7is",
+    "workflow": "ff-l3g",
+    "workflow_seed": "one fixture-only run from the rollback/preimage image on fresh volumes; no resume after suspend",
+    "same_volumes_reused_then_removed": [
+      "ac55b28becbb9a3f83bbe036b04352fecc57548f3b49f94eb9782c847717503a",
+      "669250e1c1f8d73077849aed9359e24113332d17ad047c5d39e1459e854108c7"
+    ],
+    "isolation": "every controller was created and inspected before start: network none, exactly two Docker-allocated volumes, two read-only fake Cursor mounts; administrative jobs used the same isolated volumes with a non-controller entrypoint",
+    "wrong_order_refusal": "Config pairing refused: config bytes differ from expected preimage; refusing to write",
+    "config_operations": {
+      "candidate.install": {
+        "action": "install",
+        "sha256": "5e01b7f5ce3c57e69da2fe47e20f17d8e7cfa35faf065177bdd50829b884fb29",
+        "meta": {
+          "uid": 10001,
+          "gid": 10001,
+          "mode": 384,
+          "mtime_ns": 1796725888478962004
+        }
+      },
+      "candidate.before-start": {
+        "action": "verify-guarded",
+        "sha256": "5e01b7f5ce3c57e69da2fe47e20f17d8e7cfa35faf065177bdd50829b884fb29",
+        "meta": {
+          "uid": 10001,
+          "gid": 10001,
+          "mode": 384,
+          "mtime_ns": 1796725888478962004
+        }
+      },
+      "rollback.restore": {
+        "action": "rollback",
+        "sha256": "744b45a8bcc347f10028423cf7ecb38549fb885cb9bab5db36e194afe64c0581",
+        "meta": {
+          "uid": 10001,
+          "gid": 10001,
+          "mode": 384,
+          "mtime_ns": 1796725888478962004
+        }
+      },
+      "rolled-back.before-start": {
+        "action": "verify-stock",
+        "sha256": "744b45a8bcc347f10028423cf7ecb38549fb885cb9bab5db36e194afe64c0581",
+        "meta": {
+          "uid": 10001,
+          "gid": 10001,
+          "mode": 384,
+          "mtime_ns": 1796725888478962004
+        }
+      },
+      "rollback.after-stop": {
+        "action": "verify-stock",
+        "sha256": "744b45a8bcc347f10028423cf7ecb38549fb885cb9bab5db36e194afe64c0581",
+        "meta": {
+          "uid": 10001,
+          "gid": 10001,
+          "mode": 384,
+          "mtime_ns": 1796725888478962004
+        }
+      }
+    },
+    "resolved_provider_comparison": "entire normalized resolved provider matched except candidate command; preimage and rollback byte-identical",
+    "provider_sha256": {
+      "preimage": "0742cc7a8779d8536549698461b4fa20724aec4a7cdd900534844d9403b37e77",
+      "candidate": "dae794c4404bbc94d41717c3578437aa1306cffe3258e4f5bc4f4f341673d378",
+      "rolled-back": "0742cc7a8779d8536549698461b4fa20724aec4a7cdd900534844d9403b37e77"
+    },
+    "provider_command": {
+      "preimage": "cursor-agent",
+      "candidate": "/opt/factory/pilot-workflow/cursor-guard",
+      "rolled-back": "cursor-agent"
+    },
+    "archived_history_files": [
+      "3e9167aba1e7da3b47d6e8c6cd64987bfbd6c2386dda77cda64505a8f2f1ed47  history/._9bd950db-c186-40a4-9af2-77b8e28d600b",
+      "3e9167aba1e7da3b47d6e8c6cd64987bfbd6c2386dda77cda64505a8f2f1ed47  history/9bd950db-c186-40a4-9af2-77b8e28d600b/._incident.json",
+      "3e9167aba1e7da3b47d6e8c6cd64987bfbd6c2386dda77cda64505a8f2f1ed47  history/9bd950db-c186-40a4-9af2-77b8e28d600b/._native-suspend.log",
+      "3e9167aba1e7da3b47d6e8c6cd64987bfbd6c2386dda77cda64505a8f2f1ed47  history/9bd950db-c186-40a4-9af2-77b8e28d600b/._recovery-suspend.log",
+      "3e9167aba1e7da3b47d6e8c6cd64987bfbd6c2386dda77cda64505a8f2f1ed47  history/9bd950db-c186-40a4-9af2-77b8e28d600b/._recovery.json",
+      "7a27f318250d92e99e9bfcf006a01f07bcc3e31daedda8bfa93a197650fe75b9  history/9bd950db-c186-40a4-9af2-77b8e28d600b/incident.json",
+      "0905a1650f4ec4f9d03ecc2d22a0235401a31722e52c5c26128e4b9b4c267698  history/9bd950db-c186-40a4-9af2-77b8e28d600b/native-suspend.log",
+      "7b340361e58b7ecb5888b953d03855eb9eb4ef962c4e4a00ac2bc3a8858877c2  history/9bd950db-c186-40a4-9af2-77b8e28d600b/recovery-suspend.log",
+      "df732b5dbb3635bbff68d6b330f6973b5d7012f78b6fdc5e7c9274ed182e8d8b  history/9bd950db-c186-40a4-9af2-77b8e28d600b/recovery.json"
+    ],
+    "history_comparison": "byte hashes identical across both replacements; no active hold or inflight marker",
+    "seconds_observed_while_suspended_per_replacement": 35,
+    "phases": [
+      {
+        "phase": "preimage",
+        "identity": "sha256:a8deb1e8034fb505bc1137a8bd46a09582e2ab571d8bd45f42086dd1965e88cf none ac55b28becbb9a3f83bbe036b04352fecc57548f3b49f94eb9782c847717503a:/factory 669250e1c1f8d73077849aed9359e24113332d17ad047c5d39e1459e854108c7:/home/factory :/opt/cursor-agent/cursor-agent :/opt/guard-fixtures/cursor-agent-pilot-fixture",
+        "http_health": 200,
+        "closed_pass": true,
+        "red_and_green_pass": true,
+        "wait": "Run run-OSTqU7is: pass (workflow ff-l3g)",
+        "sessions": [],
+        "nonworkflow_bookkeeping_ids": [],
+        "total_fake_worker_starts": 2
+      },
+      {
+        "phase": "candidate",
+        "identity": "sha256:da1706de4ce53edc8fc113b5e0f37d1f6b1551d4055bdcdda08d929cac31acfc none ac55b28becbb9a3f83bbe036b04352fecc57548f3b49f94eb9782c847717503a:/factory 669250e1c1f8d73077849aed9359e24113332d17ad047c5d39e1459e854108c7:/home/factory :/opt/cursor-agent/cursor-agent :/opt/guard-fixtures/cursor-agent-pilot-fixture",
+        "http_health": 200,
+        "closed_pass": true,
+        "red_and_green_pass": true,
+        "wait": "Run run-OSTqU7is: pass (workflow ff-l3g)",
+        "sessions": [],
+        "nonworkflow_bookkeeping_ids": [],
+        "total_fake_worker_starts": 2,
+        "doctor": [
+          "\u2713 config-valid \u2014 agents, rigs, and services valid",
+          "  \u2713 config-refs \u2014 all config references valid",
+          "  \u2713 config-semantics \u2014 config semantics valid",
+          "  \u2713 controller \u2014 controller running (sessions managed)",
+          "",
+          "4 passed"
+        ],
+        "home_marker": "disposable home",
+        "fake_operator_commands": [
+          "offline-account:status",
+          "offline-account:models",
+          "offline-account:login"
+        ],
+        "model_start_log_lines": 0
+      },
+      {
+        "phase": "rolled-back",
+        "identity": "sha256:a8deb1e8034fb505bc1137a8bd46a09582e2ab571d8bd45f42086dd1965e88cf none ac55b28becbb9a3f83bbe036b04352fecc57548f3b49f94eb9782c847717503a:/factory 669250e1c1f8d73077849aed9359e24113332d17ad047c5d39e1459e854108c7:/home/factory :/opt/cursor-agent/cursor-agent :/opt/guard-fixtures/cursor-agent-pilot-fixture",
+        "http_health": 200,
+        "closed_pass": true,
+        "red_and_green_pass": true,
+        "wait": "Run run-OSTqU7is: pass (workflow ff-l3g)",
+        "sessions": [],
+        "nonworkflow_bookkeeping_ids": [],
+        "total_fake_worker_starts": 2,
+        "doctor": [
+          "\u2713 config-valid \u2014 agents, rigs, and services valid",
+          "  \u2713 config-refs \u2014 all config references valid",
+          "  \u2713 config-semantics \u2014 config semantics valid",
+          "  \u2713 controller \u2014 controller running (sessions managed)",
+          "",
+          "4 passed"
+        ],
+        "home_marker": "disposable home",
+        "fake_operator_commands": [
+          "offline-account:status",
+          "offline-account:models",
+          "offline-account:login"
+        ],
+        "model_start_log_lines": 0
+      }
+    ],
+    "recorded_calls_sha256": "2d8d42aa27ac5046627f7c7ceb4be1df8104e97b59e00d7f52471581ca78bef4"
+  },
+  "review": {
+    "route": "openai-codex/gpt-6-astra:high",
+    "finding": "Wrong-order expected-failure path could ignore failed fixture validation under Bash conditional errexit semantics. Fixed explicit create/validate failure handling before start."
+  }
+}

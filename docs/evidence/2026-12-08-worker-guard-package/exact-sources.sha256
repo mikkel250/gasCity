@@ -1,0 +1,16 @@
+158688e418ceff4ccb1d32d6088b1972625e4fd1df0ca0502b9554fd8f433d22  compose.yaml
+2c712e459987b74c5720b23fed1b010b1d9cc9a4f0ce4c38de4203c50f997b9c  infra/worker-guard-exact/Dockerfile
+5402070b0ee34dce086c2c1a3b14167391d6a8337f26ac12aa55a4d4063162f7  infra/worker-guard-exact/build-images.sh
+ce842bb27898a57eb822757a4cc5355050cfd61d412783c068e693c7f1464a8c  infra/worker-guard-exact/config-pair.py
+dfb472bf8fccca638a3c399878f8d7c8733cbd6e35df1dd445928fbf03ea92d8  infra/worker-guard-exact/compose.yaml
+08ed8506ad62c04405e36a9dcd91113695c6b9e6b8c96693a9c6944d556cdc4c  infra/tests/rehearse-worker-guard-exact.sh
+6de0154c58598852789e8113c07dad77e6cf40274d849836f4718d92032f841f  infra/tests/cursor-agent-error-fixture
+f13633e12cd48a0f33469757ed3601522fd37fdd9f3ce2cc3b4adbd9f601c8a6  infra/tests/cursor-agent-pilot-fixture
+b497495c57557de839e24fc51cbde14d7b381d296ac9ed448641ec818b7a8571  infra/experimental/cursor-guard
+9d85490878ecf05760cebe7010113388287703db3e047742a072f4db3c6c99c3  infra/experimental/pilot-run-native-cook.patch
+fe30a2172f5afe0ae970961dc815cd707d11e898069512af2dab3b48d64feaea  docs/evidence/2026-12-07-worker-guard/sources.sha256
+85bcbb6cad2683803f46dbc28bc9e399a7185672ed8c2ebd41f6739474c308a7  docs/evidence/2026-12-07-guard-diagnosis/final-pilot-run.txt
+7a27f318250d92e99e9bfcf006a01f07bcc3e31daedda8bfa93a197650fe75b9  docs/evidence/2026-12-07-cursor-guard/recovery-1/guard/history/9bd950db-c186-40a4-9af2-77b8e28d600b/incident.json
+0905a1650f4ec4f9d03ecc2d22a0235401a31722e52c5c26128e4b9b4c267698  docs/evidence/2026-12-07-cursor-guard/recovery-1/guard/history/9bd950db-c186-40a4-9af2-77b8e28d600b/native-suspend.log
+7b340361e58b7ecb5888b953d03855eb9eb4ef962c4e4a00ac2bc3a8858877c2  docs/evidence/2026-12-07-cursor-guard/recovery-1/guard/history/9bd950db-c186-40a4-9af2-77b8e28d600b/recovery-suspend.log
+df732b5dbb3635bbff68d6b330f6973b5d7012f78b6fdc5e7c9274ed182e8d8b  docs/evidence/2026-12-07-cursor-guard/recovery-1/guard/history/9bd950db-c186-40a4-9af2-77b8e28d600b/recovery.json
