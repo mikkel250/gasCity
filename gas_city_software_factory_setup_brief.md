@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 
 ### 2.6 Proposed next action
 1. Keep the installed city suspended until the owner separately approves dispatch release. Use the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) for authorized recreation or rollback; do not use the source-built image or the prior image alone.
-2. Close remaining Phase 1a items offline first: Option C footgun hardening (§4.1), versioned profile config file, and `ai-code-tracking.db` model capture in `manifest.json`.
+2. Option C footgun hardening (§4.1) is implemented and [verified offline](docs/evidence/2026-12-08-option-c/README.md), not installed. Any installation requires a separate reviewed migration and approval. Continue Phase 1a offline with the versioned profile config file and `ai-code-tracking.db` model capture in `manifest.json`.
 3. Begin Phase 1b (§13).
 
 ## 3. Goal, constraints, launch scope
@@ -101,13 +101,13 @@ No profile may change these. Only the owner can, by explicit instruction.
 
 **Trust model (Decision — Option C):** For Phases 1–3, the factory runs in a single Docker container (`city`) for trusted owner repositories, combining **hard physical isolation for secrets and holdout tests** with **mechanical tamper checks inside the container**:
 - **Physically outside the worker container (hard boundary):** (1) hidden/held-out evaluation oracles, and (2) future GitHub/publishing credentials and PR push operations. Workers physically cannot read holdout tests or push to remotes.
-- **Inside the worker container (accident-resistant mechanical checks):** the pilot runs tests on clean Git exports and uses pinned skills from `/opt/factory/pilot-workflow/skills/` (§2.2). **Planned for the Phase 1a exit (§13):** move skills to `/opt/factory/skills/`, make in-container gate scripts root-owned and immutable to `factory`, and have `pilot-run` verify post-run that `main` and `config_sha256` match the pre-launch snapshot.
+- **Inside the worker container (accident-resistant mechanical checks):** the pilot runs tests on clean Git exports and uses pinned skills. The installed city still uses `/opt/factory/pilot-workflow/skills/` and volume-backed gate wrappers. The [offline Option C candidate](docs/evidence/2026-12-08-option-c/README.md) moves skills to `/opt/factory/skills/`, invokes root-owned gate wrappers from a protected local pack, and verifies the pre-launch `main` and `config_sha256` at completion.
 - **Hostile-code / multi-tenant OS sandboxing** (per-worker container/UID isolation, protecting Cursor `auth.json` from untrusted third-party inputs/issues) is **Future (Phase 4 / optional)** and only required if untrusted external repos or inputs are admitted.
 
 **Invariants:**
 1. **GC owns orchestration; mechanical gates are authoritative.** Queueing, dispatch, scope checks, test execution, and gate verdicts are deterministic. *(Phase 1a note: pilot workers currently run `git commit` and `gc bd update/close` via prompt; move mechanical commit/status bookkeeping into deterministic runner hooks as Phase 1b matures.)*
 2. **Workers are disposable and isolated per bead.** One bead, fresh session (`wake_mode = "fresh"`), own worktree/branch, no conversational history. Failed beads' commits and dirty residue never reach a later bead.
-3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits. Post-run verification that `config_sha256` and `main` are unchanged is a Phase 1a exit gate (§13), not a current pilot check.
+3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits. Post-run verification that `config_sha256` and `main` are unchanged is an offline-verified Phase 1a exit gate (§13); it is not installed live.
 4. **Deterministic gates are mandatory.** The runner's recorded gate artifacts are authoritative, never worker self-report.
 5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
 6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
@@ -210,7 +210,7 @@ Classify at the higher tier when a bead sits between two.
 **Decision.** The test author commits failing tests before any worker starts. Mechanical gates enforce:
 1. Tests exist as a separate commit before implementation begins.
 2. **Red check:** baseline suite is green without the new tests; with them, the new tests fail (compiled-language symbol errors defined per language) and nothing else regresses.
-3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Post-run verification that `main` and `config_sha256` remain unchanged is planned Phase 1a exit work (§13), not a current pilot check.
+3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Post-run verification that `main` and `config_sha256` remain unchanged passed offline (§13) and is not installed live.
 4. **Held-out oracle (external):** runs **outside the worker container** against the candidate commit SHA for benchmark/comparison evaluation (Invariant 9).
 
 **Per-bead sequence**
@@ -291,7 +291,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 **Phase 1a — Single-bead loop & safety (near done).**
 - **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery. Dispatch was not released.
 - **Remaining exit gates:**
-  1. Option C in-container hardening: move skills to `/opt/factory/skills/`, use root-owned gate scripts, and verify post-run `main` + `config_sha256` unchanged.
+  1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. A separate approved migration/install is still required; dispatch remains suspended.
   2. Replace hardcoded manifest fields in `pilot-run` with a versioned `profiles/composer-pilot-v1.json` validated against config, and harvest `ai-code-tracking.db` model attribution into `manifest.json`.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue.**

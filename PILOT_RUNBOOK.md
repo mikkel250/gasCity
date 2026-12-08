@@ -42,6 +42,12 @@ Exit status is `0` for pass with passing green evidence, `1` for closed non-pass
 
 The reviewed helper is installed in the running Linux container. The isolated regression suite passed all 82 assertions on macOS Bash 3.2 and Linux Bash; both scripts passed `bash -n`. Run `bash infra/tests/wait-pilot-unit.sh` with Bash, jq and Python 3; no city or model is needed. Installed-command smoke checks returned pass for two existing completed runs. These checks and historical event replay do **not** prove fresh event delivery or numeric cursor continuity across event-store rotation/restart. Cancellation coverage uses a cooperative isolated watcher, not arbitrary uncooperative descendants or hangs in synchronous API reads. Launch ordering and ambiguous-launch recovery were preserved, not newly exercised in this verification. ShellCheck was unavailable. Streaming shell output is not a Pi model-turn notification; that integration remains unverified.
 
+### Option C candidate (offline only)
+
+`bash infra/tests/rehearse-option-c.sh` tests a separate exact-image derivative on fresh, disconnected volumes with fake Cursor. Its run acceptance adds `dispatch.json.pre_launch`: `wait` and `review` return exit `3` on drift in `refs/heads/main`, `config_sha256`, or protected formula provenance, or if launch evidence is missing or invalid. `status` still shows raw GC state; a closed `pass` there does not override the verifier. Preserve the dispatch, worktrees and artifacts after a refusal; do not rewrite the snapshot or relaunch to obtain a pass.
+
+The candidate cannot retroactively verify pre-Option-C dispatches. `install-config` is not a migration for existing volumes. Neither this candidate nor its new behavior is installed in the live city. See [the isolated verification and limitations](docs/evidence/2026-12-08-option-c/README.md).
+
 ## What the city does
 
 1. The test author commits only `main_test.go` in the `tests` worktree. The source red check requires the committed baseline file to be an exact byte prefix, rejects additional paths, and expects exactly the named flat test (no subtests) to fail with the selected task’s marker. The existing live image predates the exact-prefix and flatness checks. A passing test, build error, or unrelated test failure is not a valid red result.

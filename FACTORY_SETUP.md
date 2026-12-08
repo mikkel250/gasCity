@@ -13,6 +13,8 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 **Existing guarded city:** The [suspended installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) supersedes the earlier launcher-only install. Do not use the fresh-checkout commands on the live volumes. Recreation and rollback use the [pinned image pair and paired config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md).
 
+**Option C, verified offline only:** A separate derivative of the exact installed image relocates pinned skills and gate entrypoints to root-owned image paths and verifies `main` and `config_sha256` on completion. The [rehearsal and limits](docs/evidence/2026-12-08-option-c/README.md) do not authorize using that image on existing volumes. The installed city remains unchanged and suspended.
+
 ## Reproduce from a fresh checkout
 
 Use Docker with the Compose plugin and access to the image and release download registries. A cloud Linux VM can use the same files over SSH; no Mac tools are required. Run these from the root of the setup repo:
