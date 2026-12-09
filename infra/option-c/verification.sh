@@ -26,7 +26,7 @@ option_c_layout_matches() {
         cmp -s -- "/opt/factory/city-template/$file" "$city/$file" ||
             { printf 'Option C template mismatch: %s\n' "$file" >&2; return 1; }
     done
-    gc_city formula list --json | jq -e --arg pack "$gate_pack" '
+    (cd "$city" && timeout -k 2 15 gc formula list --json) | jq -e --arg pack "$gate_pack" '
         .ok and ([.formulas[] | select(.name == "catalog-cli" or .name == "catalog-whitespace") |
             [.name, .source]] | sort) ==
         [["catalog-cli", $pack + "/formulas/catalog-cli.formula.toml"],

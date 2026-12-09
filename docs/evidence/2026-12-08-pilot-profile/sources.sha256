@@ -1,0 +1,5 @@
+28c69bebbf9992ae9251998d70244a2ed59d418170b85549741a11362a8c8859  profiles/composer-pilot-v1.json
+1a826f6e4b3feb5c7874776ac736a81f2be919ef25c37a6fb102627e8e8b5228  infra/pilot-profile/Dockerfile.append
+1f6dff160f666e248e86d8add24420038259faca75f283388117e64831bf61c8  infra/pilot-profile/profile.patch
+4857becec8638ec17a335a8d8f78bc4e877abd76c0534b1613a49b552b53a1ba  infra/pilot-profile/validate-profile.py
+bdf199138f7a81b25ce3827580f34d91abfe8a45b89417c4d76f1c96ec677a4a  infra/tests/rehearse-pilot-profile.sh

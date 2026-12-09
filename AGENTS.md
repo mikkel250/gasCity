@@ -18,6 +18,10 @@ This governs host-side Pi setup and engineering work only; it never changes fact
   - **2-strike / hard-problem escalation:** after **2 failed attempts** on a non-trivial bug, race, or Gas City 1.5.1 lifecycle/invariant conflict, stop thrashing and escalate with exact commands, diffs, and logs to Astra for root-cause diagnosis or design.
 - **Astra thinking bounds (never `max`):** Default Astra delegates to **`high`** thinking (`medium` for lighter contract checks; **`xhigh`** only for dense DAG, concurrency, or lifecycle edge cases). **Never assign `max` thinking to Astra** (higher cost for little benefit over `high`/`xhigh`). Verify exact model identifiers and thinking support against the runtime before dispatch; additional frontier delegates or multi-reviewer swarms still require explicit owner approval.
 - **Fresh-context review and live operational supervision:** Give Astra fresh context containing requirements, actual diffs, and test/log evidence—not private author reasoning. Keep live container/config mutations directly supervised in the operator session rather than delegating live mutations as unrestricted subagent work.
+- Scope the work: Take one verified slice at a time. Use /ce-plan → /ce-work for substantial changes; handle small edits and read-only checks directly.
+- Review once at the right depth: Use ce-review-tiered for routine code review when its Cursor subscription route is verified. Keep the existing one-Astra rule for high-leverage factory contracts. Don’t run both by default.
+- Capture what matters: Use /ce-compound when verified work corrected a wrong assumption. At a session boundary, write a /ce-handoff under docs/handoffs/ that points to the evidence and says what’s tested, what’s installed, and what can happen next.
+- Keep authority separate: CE runs on the host, not inside Gas City workers. No default /lfg, publishing, merge, or live changes. If a CE skill is unavailable, do the equivalent work directly rather than blocking.
 
 ## Roadmap and source of truth
 
@@ -61,17 +65,3 @@ This governs host-side Pi setup and engineering work only; it never changes fact
 - Shell output alone is not a Pi model-turn notification. Do not claim event delivery across restarts, cursor continuity, or automatic operator wake-up unless that behavior was actually verified.
 - Record requested models and served models only where observable; label missing identity/cost attribution honestly. Preserve run/profile/base/config identity and important artifacts for repeatable comparisons.
 - Report verification commands/results, remaining limitations, and deployment status. Retain useful evidence without turning setup docs into transcripts. Keep operationally important recovery instructions durable, not solely in temporary scratch files.
-
-<!-- BEGIN COMPOUND PI TOOL MAP -->
-## Compound Engineering (Pi compatibility)
-
-This block is added by the pi-compound-engineering package.
-
-Pi extensions used by skills shipped by this package:
-- Required for full functionality: `pi-subagents` (by nicobailon) provides the `subagent` tool used by ce-compound, ce-code-review, ce-plan, ce-compound-refresh, and other parallel-agent skills.
-- Recommended: `pi-ask-user` (by edlsh) provides the `ask_user` tool; skills fall back to numbered options in chat when it is missing.
-
-Install with:
-  pi install npm:pi-subagents
-  pi install npm:pi-ask-user
-<!-- END COMPOUND PI TOOL MAP -->

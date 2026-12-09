@@ -1,0 +1,39 @@
+{
+  "name": "composer-pilot-v1",
+  "schema_version": 1,
+  "provider": {
+    "name": "cursor",
+    "builtin_ancestor": "cursor",
+    "command": "/opt/factory/pilot-workflow/cursor-guard",
+    "args": ["-f", "--trust"],
+    "option_defaults": {"model": "composer-2.5", "mcp_approval": "prompt"}
+  },
+  "roles": {
+    "pilot-test-author": {
+      "provider": "cursor",
+      "model": "composer-2.5",
+      "wake_mode": "fresh",
+      "work_dir": "/factory/pilot-seats/test-author"
+    },
+    "pilot-implementer": {
+      "provider": "cursor",
+      "model": "composer-2.5",
+      "wake_mode": "fresh",
+      "work_dir": "/factory/pilot-seats/implementer"
+    }
+  },
+  "max_active_sessions": 2,
+  "max_worker_seats": 1,
+  "max_open_pilot_workflows": 1,
+  "skipped_orders": ["mol-dog-stale-db"],
+  "formulas": ["catalog-cli", "catalog-whitespace"],
+  "max_attempts_per_step": 1,
+  "gate_timeout": "2m",
+  "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "review_stages": [],
+  "escalation": null,
+  "worker_wall_time": null,
+  "optional_verification": [],
+  "pr_grouping_policy": "one-per-plan",
+  "objective": "accepted-beads-per-unit-of-included-quota"
+}

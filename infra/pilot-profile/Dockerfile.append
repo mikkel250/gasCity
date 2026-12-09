@@ -1,0 +1,14 @@
+# Append to the checksummed Option C Dockerfile in an isolated build context.
+USER root
+COPY --chown=0:0 --chmod=0644 composer-pilot-v1.json /opt/factory/profiles/composer-pilot-v1.json
+COPY --chown=0:0 --chmod=0644 validate-profile.py /opt/factory/pilot-workflow/validate-profile.py
+COPY profile.patch /tmp/pilot-profile.patch
+RUN set -eu; cd /opt/factory; \
+    printf '%s  %s\n' \
+        9627966a9149670b7ebae2eb16dcd634b3feae75a62ffb0b982b10ffae40a388 pilot-workflow/pilot-run \
+        0ea9ebd379980417ad9140d1c744d79fb19e88199cf79f8d05808acd7b371d22 pilot-workflow/verification.sh | sha256sum -c; \
+    git apply --unidiff-zero --whitespace=error /tmp/pilot-profile.patch; \
+    rm /tmp/pilot-profile.patch; \
+    chmod 0755 profiles; \
+    bash -n pilot-workflow/pilot-run; bash -n pilot-workflow/verification.sh
+USER factory
