@@ -1,0 +1,220 @@
+diff --git a/city-template/agents/pilot-implementer/prompt.md b/city-template/agents/pilot-implementer/prompt.md
+index 0ca5d88..c12abcd 100644
+--- a/city-template/agents/pilot-implementer/prompt.md
++++ b/city-template/agents/pilot-implementer/prompt.md
+@@ -2,9 +2,9 @@ You are the implementer for the catalog whitespace pilot. Call
+ `gc hook --claim --drain-ack --json` once to find your assigned bead. If there
+ is no work, stop. Read the bead in full with `gc bd show <id>` before editing.
+ 
+-Use the test-driven-development skill for the green phase only, and the
+-verification-before-completion skill. If they are not listed, read their
+-SKILL.md files under `/opt/factory/pilot-workflow/skills/`. Only work in the
++Use the pinned test-driven-development skill for the green phase only, and
++verification-before-completion. Read both `SKILL.md` files under
++`/opt/factory/skills/` before editing. Only work in the
+ `implementation` worktree named in the bead. The red check already accepted
+ the test. Edit and commit only the permitted production file. Do not edit
+ tests, touch other worktrees, push, merge, or spawn another agent.
+diff --git a/city-template/agents/pilot-test-author/prompt.md b/city-template/agents/pilot-test-author/prompt.md
+index adfc6b4..13a5174 100644
+--- a/city-template/agents/pilot-test-author/prompt.md
++++ b/city-template/agents/pilot-test-author/prompt.md
+@@ -2,10 +2,10 @@ You are the test author for the catalog whitespace pilot. Call
+ `gc hook --claim --drain-ack --json` once to find your assigned bead. If there
+ is no work, stop. Read the bead in full with `gc bd show <id>` before editing.
+ 
+-Use the test-driven-development skill for the red phase only. Read it from
+-`/opt/factory/pilot-workflow/skills/test-driven-development/SKILL.md` if it is
+-not listed in your available skills. Only work in the `tests` worktree named
+-in the bead. Edit and commit exactly the file the bead permits. Do not edit
++Use the pinned test-driven-development skill for the red phase only. Read
++`/opt/factory/skills/test-driven-development/SKILL.md` before editing. Only
++work in the `tests` worktree named in the bead. Edit and commit exactly the
++file the bead permits. Do not edit
+ production code, touch other worktrees, push, merge, or spawn another agent.
+ 
+ After committing, use `gc bd update <id> --set-metadata gc.outcome=pass`
+diff --git a/city-template/city.toml b/city-template/city.toml
+index 1c79339..f782c82 100644
+--- a/city-template/city.toml
++++ b/city-template/city.toml
+@@ -4,6 +4,7 @@ name = "first-factory"
+ max_active_sessions = 2
+ 
+ [providers.cursor]
++command = "/opt/factory/pilot-workflow/cursor-guard"
+ base = "builtin:cursor"
+ option_defaults = { model = "composer-2.5" }
+ 
+diff --git a/city-template/pack.toml b/city-template/pack.toml
+index dc3b519..6c2fb53 100644
+--- a/city-template/pack.toml
++++ b/city-template/pack.toml
+@@ -10,3 +10,6 @@ version = "sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"
+ [imports.core]
+ source = "https://github.com/gastownhall/gascity/tree/main/internal/bootstrap/packs/core"
+ version = "sha:2e643dc2eb5ff84d9853ecaa6961a87a8e4043ae"
++
++[imports.pilot-gates]
++source = "/opt/factory/pilot-gates"
+diff --git a/pilot-workflow/pilot-run b/pilot-workflow/pilot-run
+index ac5a8a0..6eedcd9 100755
+--- a/pilot-workflow/pilot-run
++++ b/pilot-workflow/pilot-run
+@@ -12,19 +12,11 @@ fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
+ die() { printf 'pilot-run: %s\n' "$1" >&2; exit "${2:-3}"; }
+ gc_city() { (cd "$city" && gc "$@"); }
+ 
+-config_hash() (
+-    cd "$city"
+-    sha256sum city.toml pack.toml formulas/{catalog-whitespace,catalog-cli}.formula.toml \
+-        agents/pilot-{test-author,implementer}/{agent.toml,prompt.md} \
+-        assets/pilot/check-{red,green} "$tools"/{check,pilot-run,superpowers-revision,catalog-v1.json} |
+-        sha256sum | cut -d ' ' -f 1
+-)
++source "$tools/verification.sh"
+ 
+ install_config() {
+-    local template=/opt/factory/city-template file mode staged
+-    local files=(assets/pilot/check-{red,green}
+-        agents/pilot-{test-author,implementer}/{agent.toml,prompt.md}
+-        formulas/{catalog-whitespace,catalog-cli}.formula.toml)
++    local template=/opt/factory/city-template file staged
++    local files=(agents/pilot-{test-author,implementer}/{agent.toml,prompt.md})
+     for file in "${files[@]}"; do
+         if [[ -e $city/$file ]] && ! cmp -s -- "$template/$file" "$city/$file"; then
+             fail "live file differs: $city/$file; merge it before installing"
+@@ -46,9 +38,7 @@ install_config() {
+     fi
+     for file in "${files[@]}"; do
+         [[ ! -e $city/$file ]] || continue
+-        mode=0644
+-        [[ $file != assets/* ]] || mode=0755
+-        install -D -m "$mode" "$template/$file" "$city/$file"
++        install -D -m 0644 "$template/$file" "$city/$file"
+     done
+     if cmp -s -- "$staged" "$city/city.toml"; then
+         rm -f -- "$staged"
+@@ -77,8 +67,9 @@ prepare() {
+     [[ $# -le 1 ]] || fail "prepare takes at most one base ref"
+     ref=${1:-$ref}
+     base=$(git -C "$repo" rev-parse --verify --end-of-options "$ref^{commit}")
++    require_option_c_layout
+     gc_city formula show "$formula" >/dev/null
+-    hash=$(config_hash)
++    hash=$(config_hash) || fail "could not compute prepared config_sha256"
+     mkdir -p "$runs"
+     dir=$(mktemp -d "$runs/run-XXXXXXXX")
+     id=${dir##*/}
+@@ -106,7 +97,7 @@ use_run() {
+ }
+ 
+ launch() {
+-    local prior root hash task
++    local prior root hash main task
+     local -a task_vars=()
+     use_run "$@"
+     exec 9>"$runs/launch.lock"
+@@ -128,9 +119,6 @@ launch() {
+             ;;
+         *) fail "unexpected formula/task in manifest: $formula/$task" ;;
+     esac
+-    hash=$(config_hash)
+-    [[ $hash == "$(jq -er '.config_sha256' "$dir/manifest.json")" ]] ||
+-        fail "configuration changed since prepare; prepare a new run"
+     shopt -s nullglob
+     for prior in "$runs"/run-*/dispatch.json; do
+         root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$prior") ||
+@@ -138,30 +126,33 @@ launch() {
+         gc_city bd show "$root" --json | jq -e '.[0].status == "closed"' >/dev/null ||
+             fail "earlier workflow $root is still open or unreadable"
+     done
+-    # Capture an exclusive lower-bound event cursor before sling so wait can
++    # Capture an exclusive lower-bound event cursor before cook so wait can
+     # replay a completion that lands between launch and subscription.
+     events_after=$(gc_city events --seq) || fail "could not read events cursor before launch"
+     events_after=$(printf '%s' "$events_after" | tr -d '[:space:]')
+     [[ $events_after =~ ^[0-9]+$ ]] || fail "events cursor before launch was not a seq: $events_after"
+-    printf '%s\n' "$events_after" >"$dir/.events-after.tmp"
+-    # Diagnostic only: instantiate the native v2 graph without slinging its
+-    # workflow root to a model role. The formula routes its own leaves. Keep
+-    # the write-ahead dispatch marker even on an ambiguous/partial cook.
+-    : > "$dir/dispatch.json"
++    hash=$(config_hash) || fail "could not compute current config_sha256"
++    manifest_matches_config "$hash" ||
++        fail "configuration changed since prepare; prepare a new run"
++    require_option_c_layout
++    main=$(main_ref) || fail "could not read refs/heads/main before launch"
++    # Record an unconfirmed dispatch before cook. Ambiguous/partial cook must
++    # leave this snapshot and no confirmed root, so no new launch can follow it.
++    jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after"         '{events_after:$seq, pre_launch:{run:$run, main:$main, config_sha256:$hash}}' > "$dir/dispatch.json.tmp"
++    mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
+     if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
+-        ! jq -es --arg formula "$formula" 'select(length == 1) | .[0] |
++        ! jq -es --arg formula "$formula" --slurpfile dispatch "$dir/dispatch.json" 'select(length == 1) | .[0] |
+             select(.ok == true and .mode == "cook" and .formula == $formula and
+                 (.root_id | type == "string" and length > 0) and .id_mapping[$formula] == .root_id) |
+-            . + {workflow_id: .root_id}' "$dir/cook.json" > "$dir/dispatch.json"; then
+-        rm -f -- "$dir/.events-after.tmp"
++            . + $dispatch[0] + {workflow_id: .root_id}' "$dir/cook.json" > "$dir/dispatch.json.tmp"; then
++        rm -f -- "$dir/dispatch.json.tmp"
+         fail "launch did not confirm success; inspect the dispatch record before attempting another run"
+     fi
+-    root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$dir/dispatch.json") ||
+-        fail "no workflow ID returned; inspect dispatch.json before attempting another run"
+-    mv -- "$dir/.events-after.tmp" "$dir/events-after"
+-    jq --argjson events_after "$events_after" '. + {events_after: $events_after}' \
+-        "$dir/dispatch.json" >"$dir/dispatch.json.tmp"
++    root=$(jq -er .workflow_id "$dir/dispatch.json.tmp")
+     mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
++    # Retain the legacy cursor file for inspecting runs with an older helper.
++    printf '%s\n' "$events_after" > "$dir/.events-after.tmp"
++    mv -- "$dir/.events-after.tmp" "$dir/events-after"
+     printf 'Run: %s\nWorkflow bead: %s\nEvents after: %s\n' "$id" "$root" "$events_after"
+ }
+ 
+@@ -182,14 +173,18 @@ status() {
+ }
+ 
+ review() {
++    local state base commit
+     use_run "$@"
++    root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$dir/dispatch.json") ||
++        fail "no confirmed workflow ID"
++    state=$(workflow_resolution "$root") || die "could not read workflow bead $root"
++    [[ $state != open ]] || fail "workflow has not passed"
++    verify_completion
++    verify_green_gate
++    [[ $state == pass ]] || fail "workflow has not passed"
+     base=$(jq -er '.base' "$dir/manifest.json")
+     commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
+         fail "no passing green result"
+-    root=$(jq -er '.workflow_id' "$dir/dispatch.json") || fail "no confirmed workflow ID"
+-    gc_city bd show "$root" --json |
+-        jq -e '.[0] | .status == "closed" and .metadata["gc.outcome"] == "pass"' >/dev/null ||
+-        fail "workflow has not passed"
+     printf 'Verified commit: %s\nLocal review only; nothing was published.\n' "$commit"
+     git -C "$repo" --no-pager diff "$base" "$commit" --
+ }
+@@ -223,16 +218,16 @@ workflow_resolution() {
+     ' <<<"$json"
+ }
+ 
+-# Exit 0 only for closed pass with a passing green gate artifact.
+-# Exit 1 for closed non-pass. Exit 3 for inconsistent/malformed state.
++# Exit 0 only for closed pass with a passing green gate and intact snapshot.
++# Exit 1 for closed non-pass with intact snapshot. Exit 3 for invalid state.
+ # Returns 1 (without exiting) when still open so the caller can wait.
+ settle_wait() {
+     local state=$1
++    [[ $state != open ]] || return 1
++    verify_completion
+     case "$state" in
+-        open)
+-            return 1
+-            ;;
+         pass)
++            verify_green_gate
+             if [[ -f $dir/artifacts/green.json ]] &&
+                 jq -e '.result == "pass"' "$dir/artifacts/green.json" >/dev/null 2>&1; then
+                 printf 'Run %s: pass (workflow %s)\n' "$id" "$root"

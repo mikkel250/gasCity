@@ -11,6 +11,10 @@
 # Cursor CLI credentials — never copy container login into the repo
 .config/cursor/
 
+# Python bytecode (e.g. py_compile on host helpers)
+__pycache__/
+*.py[cod]
+
 # Go build and test artifacts (local pilot checks and gate helpers)
 *.exe
 *.exe~
@@ -35,3 +39,6 @@ Thumbs.db
 .idea/
 *.swp
 *~
+
+# Compound Engineering local scratch
+/.context/compound-engineering/
