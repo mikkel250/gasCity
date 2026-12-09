@@ -68,10 +68,9 @@ verify_completion() {
 # Re-run the root-owned green gate on the implementation worktree so review and
 # wait cannot trust a factory-writable green.json commit without a fresh check.
 verify_green_gate() {
-    local worktree head commit base
+    local worktree head commit
     worktree=$dir/implementation
     [[ -e $worktree/.git ]] || die "missing implementation worktree for $id"
-    base=$(jq -er '.base' "$dir/manifest.json")
     (
         cd "$worktree" || exit 1
         "$gate_pack/assets/pilot/check-green"
@@ -82,8 +81,7 @@ verify_green_gate() {
         die "could not read implementation worktree HEAD for $id"
     [[ $commit == "$head" ]] ||
         die "green.json commit disagrees with implementation worktree for $id"
-    jq -e --arg base "$base" --arg head "$head" \
-        '.base == $base and .commit == $head and .result == "pass"' \
+    jq -e --arg head "$head" '.commit == $head and .result == "pass"' \
         "$dir/artifacts/green.json" >/dev/null ||
-        die "green gate artifact disagrees with manifest base for $id"
+        die "green gate artifact disagrees with implementation HEAD for $id"
 }

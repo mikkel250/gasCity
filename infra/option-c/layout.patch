@@ -58,7 +58,7 @@ index dc3b519..6c2fb53 100644
 +[imports.pilot-gates]
 +source = "/opt/factory/pilot-gates"
 diff --git a/pilot-workflow/pilot-run b/pilot-workflow/pilot-run
-index ac5a8a0..087fec0 100755
+index ac5a8a0..6eedcd9 100755
 --- a/pilot-workflow/pilot-run
 +++ b/pilot-workflow/pilot-run
 @@ -12,19 +12,11 @@ fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
@@ -125,7 +125,7 @@ index ac5a8a0..087fec0 100755
      shopt -s nullglob
      for prior in "$runs"/run-*/dispatch.json; do
          root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$prior") ||
-@@ -138,30 +126,34 @@ launch() {
+@@ -138,30 +126,33 @@ launch() {
          gc_city bd show "$root" --json | jq -e '.[0].status == "closed"' >/dev/null ||
              fail "earlier workflow $root is still open or unreadable"
      done
@@ -147,8 +147,7 @@ index ac5a8a0..087fec0 100755
 +    main=$(main_ref) || fail "could not read refs/heads/main before launch"
 +    # Record an unconfirmed dispatch before cook. Ambiguous/partial cook must
 +    # leave this snapshot and no confirmed root, so no new launch can follow it.
-+    jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after" \
-+        '{events_after:$seq, pre_launch:{run:$run, main:$main, config_sha256:$hash}}' > "$dir/dispatch.json.tmp"
++    jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after"         '{events_after:$seq, pre_launch:{run:$run, main:$main, config_sha256:$hash}}' > "$dir/dispatch.json.tmp"
 +    mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
      if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
 -        ! jq -es --arg formula "$formula" 'select(length == 1) | .[0] |
@@ -174,7 +173,7 @@ index ac5a8a0..087fec0 100755
      printf 'Run: %s\nWorkflow bead: %s\nEvents after: %s\n' "$id" "$root" "$events_after"
  }
  
-@@ -182,14 +174,17 @@ status() {
+@@ -182,14 +173,18 @@ status() {
  }
  
  review() {
@@ -197,7 +196,7 @@ index ac5a8a0..087fec0 100755
      printf 'Verified commit: %s\nLocal review only; nothing was published.\n' "$commit"
      git -C "$repo" --no-pager diff "$base" "$commit" --
  }
-@@ -223,15 +218,14 @@ workflow_resolution() {
+@@ -223,16 +218,16 @@ workflow_resolution() {
      ' <<<"$json"
  }
  
@@ -215,17 +214,7 @@ index ac5a8a0..087fec0 100755
 -            return 1
 -            ;;
          pass)
-             verify_green_gate
++            verify_green_gate
              if [[ -f $dir/artifacts/green.json ]] &&
                  jq -e '.result == "pass"' "$dir/artifacts/green.json" >/dev/null 2>&1; then
-+                printf 'Run %s: pass (workflow %s)\n' "$id" "$root"
-+                exit 0
-+            fi
-+            die "workflow $root reports pass but green gate artifact is missing or not pass"
-+            ;;
-+        *)
-+            printf 'Run %s: %s (workflow %s)\n' "$id" "$state" "$root"
-+            exit 1
-+            ;;
-+    esac
-+}
+                 printf 'Run %s: pass (workflow %s)\n' "$id" "$root"

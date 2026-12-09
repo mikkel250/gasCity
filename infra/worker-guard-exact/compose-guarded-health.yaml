@@ -7,7 +7,7 @@ services:
         - >-
           curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8372/v0/city/first-factory/status &&
           gc --city /factory/city config explain --provider cursor --json |
-          jq -e --arg guard /opt/factory/pilot-workflow/cursor-guard '.resolved.command==$guard'
+          jq -e '.resolved.command=="/opt/factory/pilot-workflow/cursor-guard"'
       interval: 5s
       timeout: 5s
       retries: 12

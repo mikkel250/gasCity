@@ -132,7 +132,14 @@ start_city() {
         http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null -w '%{http_code}\n' > "$d/$phase.health" 2> "$d/$phase.health-retries"
     grep -Fxq 200 "$d/$phase.health"
     if [[ -n ${GUARDED_HEALTH:-} ]]; then
-        docker inspect --format '{{.State.Health.Status}}' "$cid" | grep -Fxq healthy
+        local deadline=$((SECONDS+180)) status=
+        while (( SECONDS < deadline )); do
+            status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$cid")
+            [[ $status == healthy ]] && printf '%s\n' "$status" > "$d/$phase.docker-health" && return 0
+            sleep 5
+        done
+        printf 'expected healthy guarded container, saw %s\n' "${status:-unknown}" >&2
+        return 1
     fi
 }
 stop_city() {
