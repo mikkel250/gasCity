@@ -6,7 +6,7 @@ COPY profile.patch /tmp/pilot-profile.patch
 RUN set -eu; cd /opt/factory; \
     printf '%s  %s\n' \
         ced6da69df98e3a165c27a87f20e149fdb515d113e7dec5d77b21e45186b3048 pilot-workflow/pilot-run \
-        e1c35e901ef3ed4400f7b4584054746d9f0ca01858ae98024816b3f2d4e2031e pilot-workflow/verification.sh | sha256sum -c; \
+        e3580d18f966863c0ad723f8dca8b0d0a689ad031fca0245228296bc6f97fea6 pilot-workflow/verification.sh | sha256sum -c; \
     git apply --unidiff-zero --whitespace=error /tmp/pilot-profile.patch; \
     rm /tmp/pilot-profile.patch; \
     chmod 0755 profiles; \

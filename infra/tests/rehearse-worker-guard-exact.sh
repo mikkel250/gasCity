@@ -107,7 +107,10 @@ require_pair_quiescent() {
         }
     fi
     local users
-    users=$(docker ps -q --filter "volume=$data" 2>/dev/null || true)
+    users=$(docker ps -q --filter "volume=$data") || {
+        echo 'cannot confirm data volume is unused' >&2
+        return 1
+    }
     [[ -z $users ]] || {
         echo 'volume is still in use by a running container' >&2
         return 1
@@ -240,6 +243,18 @@ if config_job "$rollback" backup </dev/null > "$d/running.backup.json"; then exi
 GUARDED_HEALTH=1 EXPECT_HEALTH=unhealthy start_city unpaired-candidate "$candidate"
 stop_city
 GUARDED_HEALTH= EXPECT_HEALTH=healthy
+
+phase=volume-lookup-refusal
+# Refuse before creating an admin container if Docker cannot list volume users.
+if (
+    docker() {
+        if [[ $1 == ps ]]; then return 42; fi
+        printf 'unexpected Docker command during lookup failure: %s\n' "$1" >&2
+        return 1
+    }
+    config_job "$rollback" backup
+) </dev/null >"$d/volume-lookup.out" 2>"$d/volume-lookup.err"; then exit 1; fi
+diff -u <(printf '%s\n' 'cannot confirm data volume is unused') "$d/volume-lookup.err"
 
 phase=metadata-refusal
 docker run --rm "${options[@]}" "${mounts[@]}" --entrypoint /bin/chmod "$rollback" 644 "$city/city.toml"

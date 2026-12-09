@@ -34,7 +34,8 @@ From the repository root, run `shasum -a 256 -c docs/evidence/2026-12-08-worker-
            { echo 'CITY_CID is not a container' >&2; exit 1; }
        [[ "$running" == "false" ]] || { echo 'controller is still running' >&2; exit 1; }
        local users
-       users=$(docker ps -q --filter "volume=$DATA" 2>/dev/null || true)
+       users=$(docker ps -q --filter "volume=$DATA") ||
+           { echo 'cannot confirm data volume is unused' >&2; exit 1; }
        [[ -z "$users" ]] || { echo 'volume is still in use by a running container' >&2; exit 1; }
    }
    pair_job() {
