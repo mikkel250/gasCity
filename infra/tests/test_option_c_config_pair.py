@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -40,7 +41,7 @@ def meta_for(path: Path) -> dict:
 class CityFixture:
     def __init__(self):
         self.root = Path(tempfile.mkdtemp(prefix='gc-option-c-city-'))
-        self.city = self.root
+        self.city = self.root / 'city'
         self._write_runtime(suspended=True)
 
     def _write_runtime(self, suspended: bool):
@@ -508,8 +509,8 @@ class OptionCConfigPairTests(unittest.TestCase):
         atomic_write = pair.atomic_write
         restored = self.fix.city / pair.INSTALL_STEPS[-1]
 
-        def lose_suspension(path, content, meta=None):
-            atomic_write(path, content, meta)
+        def lose_suspension(path, content, meta=None, *, staging_token, hold=False):
+            atomic_write(path, content, meta, staging_token=staging_token, hold=hold)
             if path == restored:
                 self.fix._write_runtime(suspended=False)
 
@@ -531,6 +532,80 @@ class OptionCConfigPairTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         proc = self.fix.run('verify-migrated', backup)
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_pending_bootstrap_marker_is_inside_the_fixture_root(self):
+        self.fix.build_preimage()
+        backup = self.fix.manual_backup()
+        marker = self.fix.root / '.city-bootstrap-pending'
+        marker.write_bytes(b'')
+        proc = self.fix.run('verify-guarded', backup)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('pending bootstrap', proc.stderr.lower())
+        marker.unlink()
+        proc = self.fix.run('verify-guarded', backup)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_recover_refuses_unattributed_staging_file(self):
+        self.fix.build_preimage()
+        backup = self.fix.manual_backup()
+        proc = self.fix.run('install', backup, fail_after=pair.INSTALL_STEPS[0])
+        self.assertNotEqual(proc.returncode, 0)
+        planted = self.fix.city / 'formulas' / (
+            '.catalog-cli.formula.toml.option-c-'
+            'ffffffffffffffffffffffffffffffff-aaaaaaaa')
+        planted.write_bytes(b'not our staging file')
+        proc = self.fix.run('recover', backup)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('unattributed staging file', proc.stderr)
+        self.assertTrue(planted.is_file())
+        self.assertTrue(pair.interruption_path(self.fix.city).is_file())
+
+    def test_kill_after_staging_recovers_guarded_bytes_without_leftovers(self):
+        self.fix.build_preimage()
+        backup = self.fix.manual_backup()
+        before = {rel: (self.fix.city / rel).read_bytes() for rel in pair.MANAGED}
+        env = os.environ.copy()
+        env['GC_CONFIG_PAIR_CITY'] = str(self.fix.city)
+        env['GC_CONFIG_PAIR_HOLD_BEFORE_RENAME'] = '1'
+        proc = subprocess.Popen(
+            [sys.executable, str(SCRIPT), 'install'],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(json.dumps(backup))
+            proc.stdin.close()
+            ready = False
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                staged = [path for path in self.fix.city.rglob('*')
+                          if '.option-c-' in path.name and path.is_file() and not path.is_symlink()]
+                if pair.interruption_path(self.fix.city).is_file() and staged:
+                    ready = True
+                    break
+                if proc.poll() is not None:
+                    err = proc.stderr.read() if proc.stderr else ''
+                    self.fail(f'pairing exited {proc.returncode}: {err}')
+                time.sleep(0.05)
+            self.assertTrue(ready, 'staging file was not created before rename')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+        self.assertLess(proc.returncode, 0)
+        recovered = self.fix.run('recover', backup)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        for rel, content in before.items():
+            self.assertEqual((self.fix.city / rel).read_bytes(), content, rel)
+        self.assertFalse(pair.interruption_path(self.fix.city).exists())
+        leftovers = [path for path in self.fix.city.rglob('*') if '.option-c-' in path.name]
+        self.assertEqual(leftovers, [])
+        verified = self.fix.run('verify-guarded', backup)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
 
 
 if __name__ == '__main__':

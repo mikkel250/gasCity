@@ -135,10 +135,12 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 ### Check the suspended event range
 
-Capture the starting and ending sequence with bounded `gc events --seq`. For the stopped check, take the end from the final line of the persisted journal; it must be at least the last sequence observed while running. From `/factory/city/.gc/events.jsonl`, collect a private JSON Lines file containing only `seq` and `type`. Verify the journal is readable and, when stopped, still contains the original starting sequence. The check below takes numeric `START` and `END` and the private `EVENTS` path. In the verified suspended intervals only `controller.started` and `storage.binding.not_configured` were expected; an unfamiliar type is not proof of quiescence. A sequence gap, unexpected type or unclassifiable journal blocks a start or restoration. Do not use the fixture's event denylist for live acceptance.
+Capture the starting and ending sequence with bounded `gc events --seq`. For the stopped check, take the end from the final line of the persisted journal; it must be at least the last sequence observed while running. From `/factory/city/.gc/events.jsonl`, collect a private JSON Lines file containing only `seq` and `type`. Verify the journal is readable and, when stopped, still contains the original starting sequence. The check below takes numeric `START` and `END` and the private `EVENTS` path. Require an integer `seq` on every collected record before filtering to the requested range. In the verified suspended intervals, including the guarded and candidate stop paths from the exact disposable replay, only `controller.started` and `storage.binding.not_configured` occurred; an unfamiliar type is not proof of quiescence. A sequence gap, unexpected type or unclassifiable journal blocks a start or restoration. The rehearsal check uses this same allowlist.
 
 ```bash
 jq -es --argjson start "$START" --argjson end "$END" '
+  def integer: type == "number" and . == floor;
+  all(.[]; (.seq | integer)) and
   ($end >= $start) and
   (map(select(.seq > $start and .seq <= $end)) |
     length == ($end - $start) and

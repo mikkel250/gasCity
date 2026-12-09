@@ -11,6 +11,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import time
 from contextlib import contextmanager
 from pathlib import Path
 import stat
@@ -20,7 +22,7 @@ import tomllib
 import zlib
 
 BACKUP_VERSION = 1
-INTENT_VERSION = 2
+INTENT_VERSION = 3
 PILOT_GATES_IMPORT = '[imports.pilot-gates]\nsource = "/opt/factory/pilot-gates"\n'
 PACK_PATH = 'pack.toml'
 FORMULA_PATHS = (
@@ -434,8 +436,10 @@ def sync_dir(path: Path):
         os.close(fd)
 
 
-def atomic_write(path: Path, content: bytes, meta: dict | None = None):
-    fd, temp = tempfile.mkstemp(prefix=f'.{path.name}.option-c-', dir=path.parent)
+def atomic_write(path: Path, content: bytes, meta: dict | None = None, *,
+                 staging_token: str, hold: bool = False):
+    require(re.fullmatch(r'[0-9a-f]{32}', staging_token) is not None, 'invalid staging token')
+    fd, temp = tempfile.mkstemp(prefix=f'.{path.name}.option-c-{staging_token}-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(content)
@@ -445,6 +449,8 @@ def atomic_write(path: Path, content: bytes, meta: dict | None = None):
                 os.utime(stream.fileno(), ns=(meta['mtime_ns'], meta['mtime_ns']))
                 require(metadata(os.fstat(stream.fileno())) == meta, 'cannot restore managed-file metadata')
             os.fsync(stream.fileno())
+        if hold and os.environ.get('GC_CONFIG_PAIR_HOLD_BEFORE_RENAME') == '1':
+            time.sleep(60)
         os.replace(temp, path)
         sync_dir(path.parent)
     finally:
@@ -456,19 +462,62 @@ def remove_file(path: Path):
     sync_dir(path.parent)
 
 
-def load_intent(root: Path, backup_id: str) -> bool:
+def load_intent(root: Path, backup_id: str) -> dict | None:
     entry = read_entry(root, interruption_path(root).relative_to(root))
     if not entry['present']:
-        return False
+        return None
     intent = json.loads(entry['content'])
-    require(exact_keys(intent, ('version', 'operation', 'backup_sha256'))
+    require(exact_keys(intent, ('version', 'operation', 'backup_sha256', 'staging_token'))
             and type(intent['version']) is int and intent['version'] == INTENT_VERSION
-            and intent['operation'] in ('install', 'rollback'), 'invalid migration intent')
+            and intent['operation'] in ('install', 'rollback')
+            and re.fullmatch(r'[0-9a-f]{32}', intent['staging_token']) is not None,
+            'invalid migration intent')
     require(intent['backup_sha256'] == backup_id, 'migration intent belongs to a different backup')
-    return True
+    return intent
 
 
-def apply_sequence(root: Path, action: str, files: dict, prefix: int):
+def staging_directories(root: Path) -> dict[Path, set[str]]:
+    grouped: dict[Path, set[str]] = {}
+    rels = (*INSTALL_STEPS, interruption_path(root).relative_to(root).as_posix())
+    for rel in rels:
+        path = root / rel
+        grouped.setdefault(path.parent, set()).add(path.name)
+    return grouped
+
+
+def reclaim_staging(root: Path, token: str | None):
+    """Remove staging files named for this intent, or refuse if one cannot be attributed."""
+    doomed = []
+    for directory, names in staging_directories(root).items():
+        if lstat_optional(directory) is None:
+            continue
+        check_parent(root, directory / '.probe')
+        with os.scandir(directory) as scan:
+            entries = list(scan)
+        for entry in entries:
+            rest = None
+            base = None
+            for name in names:
+                prefix = f'.{name}.option-c-'
+                if entry.name.startswith(prefix):
+                    base = name
+                    rest = entry.name[len(prefix):]
+                    break
+            if rest is None:
+                continue
+            attributed = (token is not None
+                          and re.fullmatch(rf'{token}-[a-z0-9_]{{8}}', rest) is not None)
+            if not attributed:
+                raise ValueError(f'unattributed staging file: {base}')
+            st = entry.stat(follow_symlinks=False)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid(),
+                    f'unattributed staging file: {base}')
+            doomed.append(directory / entry.name)
+    for path in doomed:
+        remove_file(path)
+
+
+def apply_sequence(root: Path, action: str, files: dict, prefix: int, staging_token: str):
     fail_after = os.environ.get('GC_CONFIG_PAIR_FAIL_AFTER')
     steps = INSTALL_STEPS if action == 'install' else reversed(INSTALL_STEPS[:prefix])
     for rel in steps:
@@ -479,7 +528,7 @@ def apply_sequence(root: Path, action: str, files: dict, prefix: int):
         else:
             before = files[rel]
             content = post_content(rel, before) if action == 'install' else before['content']
-            atomic_write(path, content, before['meta'])
+            atomic_write(path, content, before['meta'], staging_token=staging_token, hold=True)
         if fail_after == rel:
             raise PairInterrupted(rel, action)
 
@@ -524,6 +573,8 @@ def main(action: str):
 
         if action != 'recover':
             require(not active, 'pending migration intent; use recover before proceeding')
+        if action == 'recover':
+            reclaim_staging(root, active['staging_token'] if active else None)
         if readonly:
             require(prefix == endpoint, f'layout is not {state}')
         else:
@@ -532,10 +583,15 @@ def main(action: str):
                 require_restorable(root, files)
                 if not active:
                     # Publish and sync once, before the first managed write.
+                    token = secrets.token_hex(16)
                     intent = dict(version=INTENT_VERSION, backup_sha256=backup_id,
-                                  operation='install' if action == 'install' else 'rollback')
-                    atomic_write(interruption_path(root), canonical_json(intent))
-                apply_sequence(root, action, files, prefix)
+                                  operation='install' if action == 'install' else 'rollback',
+                                  staging_token=token)
+                    atomic_write(interruption_path(root), canonical_json(intent),
+                                 staging_token=token)
+                else:
+                    token = active['staging_token']
+                apply_sequence(root, action, files, prefix, token)
                 finish(root, backup, files, endpoint)
             if action != 'recover':
                 result['changed'] = prefix != endpoint

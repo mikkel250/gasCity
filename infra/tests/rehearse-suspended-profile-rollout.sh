@@ -135,8 +135,8 @@ finish_fixture() {
     local name
     for name in "$data" "$home"; do
         owned_volume "$name"
-        "${D[@]}" volume rm "$name" >> "$log/removed-volumes.txt"
     done
+    printf 'Retained disposable volumes %s and %s\n' "$data" "$home" | tee "$log/retained-volumes.txt" >&2
     rm -f -- "$log/seed.private.json" "$backup"
     project= data= home= backup= cursor= observed_head=
 }
@@ -367,13 +367,24 @@ SH
 event_checkpoint() {
     cursor=$(gc_test events --seq) && [[ $cursor =~ ^[0-9]+$ ]]
 }
+# Same predicate as PILOT_RUNBOOK.md "Check the suspended event range".
+live_event_gate() {
+    local start=$1 end=$2 file=$3
+    jq -es --argjson start "$start" --argjson end "$end" '
+        def integer: type == "number" and . == floor;
+        all(.[]; (.seq | integer)) and
+        ($end >= $start) and
+        (map(select(.seq > $start and .seq <= $end)) |
+          length == ($end - $start) and
+          all(to_entries[];
+            .value.seq == ($start + .key + 1) and
+            (.value.type == "controller.started" or .value.type == "storage.binding.not_configured")))
+    ' "$file"
+}
 check_events() {
     local start=$1 end=$2 file=$3
-    jq -es --argjson cursor "$start" --argjson now "$end" '
-        map(select(.seq>$cursor and .seq<=$now)) |
-        length==($now-$cursor) and
-        all(to_entries[]; .value.seq==$cursor+.key+1 and (.value.type|type)=="string" and
-          (.value.type|test("^(session|worker|execution)\\.|^bead\\.(created|closed|claimed|updated|deleted)$")|not))' "$file"
+    live_event_gate "$start" "$end" "$file" || return 1
+    printf '%s\t%s\t%s\n' "$start" "$end" "$file" >> "$out/event-gates.txt"
 }
 no_worker_activity() {
     local dest=$1 now
@@ -472,7 +483,13 @@ stop_for_reversal() {
     local rc=0
     # Always stop even when collection fails. Never restore or restart unless
     # the running comparison and the stopped event/file checks both succeed.
-    observe "$dest.final" && unchanged "$baseline" "$dest.final" || rc=40
+    # 40 is drift after a complete observation. 41 is an incomplete observation
+    # and must not satisfy an incident test that expects 40.
+    if ! observe "$dest.final"; then
+        stop_controller || return 125
+        return 41
+    fi
+    unchanged "$baseline" "$dest.final" || rc=40
     stop_controller || return 125
     [[ $rc == 0 ]] || return "$rc"
     check_stopped "$image" "$baseline" "$dest.stopped"
@@ -729,7 +746,23 @@ event_checkpoint
 # decision must refuse restoration even though the migrated files are intact.
 x sh -ec 'mkdir -p "$1/history"; printf "unexpected fixture incident\n" > "$1/history/unexpected.txt"' _ "$state"
 expect_exit 40 activity-drift stop_for_reversal "$profile_candidate" "$log/fake.final" "$log/drift"
+incident=$(printf 'unexpected fixture incident\n' | shasum -a 256 | awk 'NR==1{print $1}')
+incident_line="$incident  city/.gc/runtime/cursor-guard/history/unexpected.txt"
+grep -Fxq "$incident_line" "$log/drift.final.guards"
+if grep -Fxq "$incident_line" "$log/fake.final.guards"; then
+    fail 'baseline already contained the injected incident'
+    exit 1
+fi
+for part in sessions beads runs roots home; do
+    cmp "$log/fake.final.$part" "$log/drift.final.$part"
+done
 [[ -z $cid ]]; quiescent_volumes
 pair "$profile_candidate" verify-migrated < "$backup" > "$log/drift.not-restored"
 finish_fixture
+phase=event-audit
+[[ -s $out/event-gates.txt ]]
+while IFS=$'\t' read -r start end file; do
+    [[ $start =~ ^[0-9]+$ && $end =~ ^[0-9]+$ && -f $file ]] || { fail "retained journal is incomplete: $file"; exit 1; }
+    live_event_gate "$start" "$end" "$file" >/dev/null || { fail "retained events rejected: $file"; exit 1; }
+done < "$out/event-gates.txt"
 echo 'PASS: stopped-volume preflight; exact suspended upgrade, recovery and rollback; separate migrated fake workflow.' | tee "$out/result.txt"

@@ -27,7 +27,7 @@ shasum -a 256 -c docs/evidence/2026-12-08-pilot-profile/sources.sha256
 bash infra/tests/rehearse-suspended-profile-rollout.sh
 ```
 
-The [harness](../../../infra/tests/rehearse-suspended-profile-rollout.sh) takes no target arguments. It uses `compose.yaml` plus the pinned-image and guarded-health overrides, unique labeled volumes, no host ports, `network_mode: none`, and read-only fake Cursor bind mounts. The one-shot jobs have a read-only root filesystem, no network or home-volume mount, and only the inspected disposable data volume. Successful fixtures are removed; a failing fixture is stopped and retained for diagnosis. The harness prints the private local evidence directory. Do not publish its raw logs, process arguments, or backups.
+The [harness](../../../infra/tests/rehearse-suspended-profile-rollout.sh) takes no target arguments. It uses `compose.yaml` plus the pinned-image and guarded-health overrides, unique labeled volumes, no host ports, `network_mode: none`, and read-only fake Cursor bind mounts. The one-shot jobs have a read-only root filesystem, no network or home-volume mount, and only the inspected disposable data volume. Successful fixtures leave both disposable volumes stopped and labeled, and report their names. A failing fixture is stopped and retained for diagnosis. The harness prints the private local evidence directory. Do not publish its raw logs, process arguments, or backups.
 
 ## Replay results
 
