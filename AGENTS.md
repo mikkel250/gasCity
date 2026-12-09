@@ -39,6 +39,12 @@ This governs host-side Pi setup and engineering work only; it never changes fact
 - Do not publish/push changes or open external PRs without the relevant authorization. Never push directly to `main`, merge to `main`, or enable auto-merge under the initial factory policy. Preparing reviewable changes does not grant publishing or merge authority.
 - Keep premium fast/priority/accelerated modes and higher-priced speed variants disabled for host delegates and factory profiles. Prefer standard-priced service; inexpensive Flash/Mini model families are not banned by this rule.
 
+## Host branches and pull requests
+
+- Start from up-to-date `main`, but work on a short-lived branch. Use one PR for changes that need to be tested and landed together.
+- Avoid stacked PRs by default. When a prerequisite can land independently, let the owner merge it first, then start dependent work from the updated `main`. For an existing stack, integrate in dependency order and rerun the relevant checks on the combined changes before merge.
+- Merge approval is not rollout approval. Installing changes on the live city and releasing dispatch remain separate decisions.
+
 ## Protect the existing factory
 
 - Preserve the existing Compose workspace and persistent `city-data` / `city-home` volumes. They hold pilot repositories, run artifacts, configuration, and container login state. A clean checkout does not reproduce this history.
