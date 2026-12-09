@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 
 ### 2.6 Proposed next action
 1. Keep the installed city suspended until the owner separately approves dispatch release. Use the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) for authorized recreation or rollback; do not use the source-built image or the prior image alone.
-2. Option C hardening (§4.1) and the [versioned Composer baseline profile](docs/evidence/2026-12-08-pilot-profile/README.md) are verified offline, not installed. Any installation requires a separate reviewed migration and approval. Continue Phase 1a offline with `ai-code-tracking.db` model attribution in `manifest.json`.
+2. Option C hardening (§4.1) and the [versioned Composer baseline profile](docs/evidence/2026-12-08-pilot-profile/README.md) are verified offline, not installed. Any installation requires a separate reviewed migration and approval. The [offline attribution report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) keeps Cursor CLI edit evidence separate from the prepare-time manifest.
 3. Begin Phase 1b (§13).
 
 ## 3. Goal, constraints, launch scope
@@ -262,7 +262,7 @@ Comparison is a core requirement, kept lightweight. No bespoke dashboard, A/B se
 ### 11.3 Run manifest & telemetry (Decision — Option B hybrid)
 - **Identity/config:** `run_id`, `workflow_id`, plan/bead IDs, `profile`, `config_sha256`, tool/CLI/skill versions, base commit, task/spec version, external oracle version.
 - **Per stage/call:** role, requested explicit model slug, attempt, timestamps/wall time, outcome, plus:
-  - **Interactive editing workers:** harvest CLI-recorded `model` and `conversationId` from `/home/factory/.cursor/ai-tracking/ai-code-tracking.db` (`ai_code_hashes`)—label as `cli_tracked` (not server-billed); mark per-call token usage `unavailable_interactive` and record periodic account-level % pool snapshots for coarse quota sizing.
+  - **Interactive editing workers:** the offline companion `model-attribution.json` records unambiguous CLI-reported `model` and `conversationId` from `ai-code-tracking.db` (`ai_code_hashes`) as `cli_tracked` for a worktree and time window, not as proof of a worker session or a server-billed model. Keep `manifest.json` unchanged. Mark token usage `unavailable_interactive` and record periodic account-level % pool snapshots for coarse quota sizing.
   - **One-shot `--print --output-format stream-json` stages (e.g., reviewer):** record CLI-reported model and token usage directly from the JSON stream.
 - **Results:** gate outcomes & failure category, changed files & scope result, deterministic tier/flags, external oracle pass/fail, findings & triage, final outcome, human PR decision, and post-merge reverts/escapes traced to originating bead.
 
@@ -292,7 +292,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery. Dispatch was not released.
 - **Remaining exit gates:**
   1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. A separate approved migration/install is still required; dispatch remains suspended.
-  2. Versioned profile: [implemented and verified offline](docs/evidence/2026-12-08-pilot-profile/README.md). The derivative is not installed. Model attribution from `ai-code-tracking.db` into `manifest.json` remains open.
+  2. Versioned profile: [implemented and verified offline](docs/evidence/2026-12-08-pilot-profile/README.md). The derivative is not installed. The [host-side companion report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) passed synthetic tests and a metadata-only snapshot of legacy run `run-F0EVhmfk` (`ff-w2y`): 6 edit records in `tests/` and 31 in `implementation/` reported `composer-2.5`. The legacy gate binding, worker session identity, server-served model, and billing attribution remain unverified by the report.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue.**
 - **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
