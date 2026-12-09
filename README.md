@@ -6,6 +6,8 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
+**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Do not run `docker compose up` on its paired volumes or release dispatch without approval. For an approved recreation, use the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). The following start command is for **fresh storage**.
+
 ```sh
 docker compose up --build --wait --wait-timeout 180
 docker compose exec city gc cities
@@ -16,9 +18,11 @@ docker compose exec -w /factory/pilot city go test ./...
 
 `infra/install-tools.sh` pins and checksums the Gas City, Beads, Dolt, and Cursor CLI archives for Linux ARM64 and AMD64. The Go base image is pinned by digest. No services are exposed on host ports, and the container runs as a non-root user without mounts from your host home or access to the Docker socket.
 
-`city/` and `pilot/` are image inputs. The first boot snapshots them into the `city-data` volume and records a clean local baseline for the pilot. Later boots preserve the running city config, rig, and Beads data; rebuilding the image does not overwrite that state. `city-home` holds the supervisor registry and, after sign-in, container-local Cursor credentials. Use `docker compose stop` to pause and `docker compose up -d --wait` to resume. On a new cloud host, use the same Compose files and sign in there separately.
+`city/` and `pilot/` are image inputs. The first boot snapshots them into the `city-data` volume and records a clean local baseline for the pilot. Later boots preserve the running city config, rig, and Beads data; rebuilding the image does not overwrite that state. `city-home` holds the supervisor registry and, after sign-in, container-local Cursor credentials. Stopping the Compose service stops its controller; it is not a substitute for native city suspension. See the [runbook](PILOT_RUNBOOK.md) for dispatch and session controls. On a new cloud host, use fresh volumes and sign in there separately.
 
 ## Connect Composer
+
+These are fresh-account setup and approved smoke-test commands, not suspended-installation checks. Do not run either smoke test against the suspended live city without separate approval.
 
 Sign in inside the container with your existing account. Open the URL printed by the CLI in your browser and finish the flow without copying your Mac's credential files into the container.
 

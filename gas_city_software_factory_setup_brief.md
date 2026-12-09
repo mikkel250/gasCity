@@ -43,12 +43,12 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 ### 2.1 Verified environment & live city
 - **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
 - **Pilot rig:** Dependency-free Go CLI (`pilot/`, rig `pilot`, prefix `plt`, branch `main`), local-only, no Git remote or publishing credentials.
-- **Live config notes:** `city.toml` sets `max_active_sessions = 2` (1 deterministic Formula v2 control dispatcher + 1 sequential model seat), `base = "builtin:cursor"`, `option_defaults = { model = "composer-2.5" }`, and `orders.skip = ["mol-dog-stale-db"]`. Live `/factory/city/city.toml` also carries `ready_delay_ms = 0` and `[[rigs]]` (differs from image seed `city/city.toml`). Stock `dog` and `cursor` pack agents remain defined in resolved config; an asleep `cursor-smoke` session (`composer-check` / `ff-wisp-bvk8`) exists and must be closed before any container upgrade.
+- **Live config notes:** `city.toml` sets `max_active_sessions = 2` (1 deterministic Formula v2 control dispatcher + 1 sequential model seat), `base = "builtin:cursor"`, `option_defaults = { model = "composer-2.5" }`, and `orders.skip = ["mol-dog-stale-db"]`. Live `/factory/city/city.toml` also carries `ready_delay_ms = 0` and `[[rigs]]` (differs from image seed `city/city.toml`). Stock `dog` and `cursor` pack agents remain defined in resolved config. The prior `cursor-smoke` session (`composer-check` / `ff-wisp-bvk8`) was already closed by the package preflight; no active or sleeping sessions remained at the suspended install.
 - **Billing (Dec 6, external dashboard — not inspectable in container):** on-demand usage off; pre-smoke snapshot 0% first-party, 7% third-party.
 - **Repo-side CodeRabbit:** `.coderabbit.yaml` is committed and enabled (Free tier, `auto_review: true`) for reviewing this **setup repository** itself. This is separate from Phase 2 factory-worker review (§10).
 
 ### 2.2 Verified CLI, provider & telemetry contracts
-- **Local CLI execution:** `gc config explain --provider cursor --json` confirms `builtin:cursor` invokes the **local** CLI interactively (`cursor-agent -f --trust --model composer-2.5`), not Cursor Cloud Agents and not `--print --output-format stream-json`. (`pi` is also a built-in GC 1.5.1 provider, not enabled or authorized for factory workers.)
+- **Local CLI execution:** `builtin:cursor` uses the **local** CLI interactively (`cursor-agent -f --trust --model composer-2.5`), not Cursor Cloud Agents and not `--print --output-format stream-json`. The live provider now routes that invocation through `cursor-guard`; its other resolved fields were verified unchanged. (`pi` is also a built-in GC 1.5.1 provider, not enabled or authorized for factory workers.)
 - **Model slugs & effort:** Cursor CLI encodes effort as **explicit model slugs** (`-low`, `-medium`, `-high`, `-xhigh`, `-max`), not a separate `--effort` flag. Verified live account roster includes `composer-2.5` (no effort variants; `composer-2.5-fast` is banned), `grok-4.7-{low,medium,high,xhigh}`, `gpt-5.6-sol-{high,xhigh}`, `claude-sonnet-5-thinking-{high,xhigh}`, and `claude-opus-5-5-{low,medium,high,xhigh,max}`.
 - **Interactive vs. `--print` telemetry:**
   - `gc analyze reliability` reports `missing_model: 28/28` for interactive worker sessions, and interactive `.jsonl` transcripts omit token counts (`store.db` blobs are encrypted).
@@ -64,22 +64,22 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Operator wait helper:** `pilot-run wait RUN_ID --timeout DURATION` is implemented and installed in the running container (82 unit assertions passed; fresh event arrival and cursor continuity across event-store rotation remain unverified).
 - **No-model rehearsals passed:** `gates` (5 cases), `isolation` (unauthorized test edit, non-test out-of-scope file, clean successor retaining failed residue, `main` unchanged), `catalog` (3 tasks + 2 oracle rejections), and `restart` (claimed-stage restart recovery).
 
-### 2.4 Current Phase 1a blocker: provider-error stopping (offline verified, NOT installed)
+### 2.4 Provider-error stopping: installed while suspended; dispatch not released
 - **Observed bug:** Unguarded `probe-provider-error.sh quota` saw two automatic `composer-2.5` CLI starts ~31s apart from one workflow launch while pending. Formula `max_attempts = 1` does **not** cap provider startup retries.
 - **Root cause of slung-root recovery failure:** `pilot-run launch` used `gc sling pilot-test-author <formula>`, which sets `gc.routed_to = "pilot-test-author"` on the **workflow root**. After restart, the controller reopened the unassigned root, and the test author's post-close drain call claimed it.
-- **Verified offline candidate (not installed in production):**
+- **Mechanics verified offline before installation:**
   - Provider `[providers.cursor] command = "/opt/factory/pilot-workflow/cursor-guard"` (avoids global PATH shadowing; operator `cursor-agent status/login/models` stay untouched) + `gc formula cook` (`infra/experimental/pilot-run-native-cook.patch`, leaves keep explicit routes while root has no worker route).
   - **Passed offline suites:** `cursor-guard-unit.sh` (30 exit assertions), `native-cook-unit.sh`, `rehearse-cursor-guard.sh` (`quota`, `rate-limit`, `model-unavailable`, `fresh`, `help`, `quiet`), and `rehearse-worker-lifecycle.sh` (`lifecycle`, `settled`, `held-wake`, `rollback-only`).
   - **Verified stop semantics:** `gc suspend` inhibits new starts only and does **not** kill an already-running pinned session (`city-pause-only.log` negative control). Native `gc session suspend <id>` terminated the full 4-process tree (`wrapper`, `cli`, `child`, `grandchild`) within `1s–35s`.
   - **Real interactive CLI probe (0 quota):** `cursor-agent -f --trust --model nonexistent-model-xyz-probe` (with and without prompt arg) exited cleanly with code `1` in `1.77s–3.10s`, proving `cursor-guard`'s exit-code latch catches real interactive model-unavailable startup failures. *Remaining limit:* mid-session quota/429 behavior once a session is already running is unverified until encountered.
-- **Release boundary:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the offline `command` + `formula cook` candidate for rollout preparation. The [checkpoint](docs/evidence/2026-12-07-worker-guard/README.md) pins the rendered helper and the runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Verify reproducible image/source packaging and the exact live preimage before a separately owner-approved install. Dispatch release is separate.
+- **Release boundary:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate for rollout preparation. The [exact-scope installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was approved and verified while suspended on December 8. It preserved the live gate, template, volumes and completed run; no model was invoked. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Dispatch release still requires separate approval.
 
 ### 2.5 Not yet built or verified
 - Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
 ### 2.6 Proposed next action
-1. Follow the [opt-in guard + native cook package checkpoint](docs/evidence/2026-12-08-worker-guard-package/README.md). Before a live rollout, reconcile the source image’s differing gate/template bytes and prepare rollback to the actually installed launcher, not just the old image. A backed-up, suspended live install requires separate owner go-ahead.
-2. Close remaining Phase 1a items: Option C footgun hardening (§4.1), versioned profile config file, and `ai-code-tracking.db` model capture in `manifest.json`.
+1. Keep the installed city suspended until the owner separately approves dispatch release. Use the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) for authorized recreation or rollback; do not use the source-built image or the prior image alone.
+2. Close remaining Phase 1a items offline first: Option C footgun hardening (§4.1), versioned profile config file, and `ai-code-tracking.db` model capture in `manifest.json`.
 3. Begin Phase 1b (§13).
 
 ## 3. Goal, constraints, launch scope
@@ -289,11 +289,10 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 **Phase 0 — Discovery: done** (§2). Remaining unknowns are tracked in §14.
 
 **Phase 1a — Single-bead loop & safety (near done).**
-- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; offline `command`-layout `cursor-guard` + `gc formula cook` + `rehearse-worker-lifecycle.sh` (`settled` included); real interactive invalid-model exit probe.
-- **Exit gates to close Phase 1a:**
-  1. Independent review + backed-up live install of `command`-layout `cursor-guard` + `gc formula cook` (with documented `gc session suspend` and abandoned-`inflight` recovery).
-  2. Option C in-container hardening: move skills to `/opt/factory/skills/`, use root-owned gate scripts, and verify post-run `main` + `config_sha256` unchanged.
-  3. Replace hardcoded manifest fields in `pilot-run` with a versioned `profiles/composer-pilot-v1.json` validated against config, and harvest `ai-code-tracking.db` model attribution into `manifest.json`.
+- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery. Dispatch was not released.
+- **Remaining exit gates:**
+  1. Option C in-container hardening: move skills to `/opt/factory/skills/`, use root-owned gate scripts, and verify post-run `main` + `config_sha256` unchanged.
+  2. Replace hardcoded manifest fields in `pilot-run` with a versioned `profiles/composer-pilot-v1.json` validated against config, and harvest `ai-code-tracking.db` model attribution into `manifest.json`.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue.**
 - **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
