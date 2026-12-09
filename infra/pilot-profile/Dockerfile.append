@@ -5,8 +5,8 @@ COPY --chown=0:0 --chmod=0644 validate-profile.py /opt/factory/pilot-workflow/va
 COPY profile.patch /tmp/pilot-profile.patch
 RUN set -eu; cd /opt/factory; \
     printf '%s  %s\n' \
-        ced6da69df98e3a165c27a87f20e149fdb515d113e7dec5d77b21e45186b3048 pilot-workflow/pilot-run \
-        e3580d18f966863c0ad723f8dca8b0d0a689ad031fca0245228296bc6f97fea6 pilot-workflow/verification.sh | sha256sum -c; \
+        9627966a9149670b7ebae2eb16dcd634b3feae75a62ffb0b982b10ffae40a388 pilot-workflow/pilot-run \
+        0ea9ebd379980417ad9140d1c744d79fb19e88199cf79f8d05808acd7b371d22 pilot-workflow/verification.sh | sha256sum -c; \
     git apply --unidiff-zero --whitespace=error /tmp/pilot-profile.patch; \
     rm /tmp/pilot-profile.patch; \
     chmod 0755 profiles; \

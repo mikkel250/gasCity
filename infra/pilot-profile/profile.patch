@@ -1,13 +1,28 @@
 diff --git a/pilot-workflow/pilot-run b/pilot-workflow/pilot-run
-index f213ccb..d2e51f5 100755
+index 6eedcd9..a9b3640 100755
 --- a/pilot-workflow/pilot-run
 +++ b/pilot-workflow/pilot-run
-@@ -55 +55 @@ prepare() {
+@@ -52,7 +52,7 @@ install_config() {
+ }
+ 
+ prepare() {
 -    local ref=refs/heads/main base dir id hash task=whitespace
 +    local ref=refs/heads/main base dir id hash identity task=whitespace
-@@ -70,0 +71 @@ prepare() {
+     if [[ ${1:-} == --task ]]; then
+         [[ $# -ge 2 ]] || fail "expected --task whitespace|help|quiet"
+         task=$2
+@@ -68,6 +68,7 @@ prepare() {
+     ref=${1:-$ref}
+     base=$(git -C "$repo" rev-parse --verify --end-of-options "$ref^{commit}")
+     require_option_c_layout
 +    identity=$(profile_identity) || fail "could not validate pilot profile"
-@@ -82,4 +83,3 @@ prepare() {
+     gc_city formula show "$formula" >/dev/null
+     hash=$(config_hash) || fail "could not compute prepared config_sha256"
+     mkdir -p "$runs"
+@@ -79,10 +80,9 @@ prepare() {
+     git -C "$repo" worktree add -b "pilot/$id/implementation" "$dir/implementation" "$base" >&2
+     jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg task "$task" \
+         --arg city_version "$(gc version)" --arg provider_version "$(cursor-agent --version)" \
 -        --arg skills "$(<"$tools/superpowers-revision")" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
 -        '{run: $run, base: $base, formula: $formula, task: $task, config_sha256: $config, gas_city: $city_version,
 -          profile: "composer-pilot-v1", provider: "cursor", requested_model: "composer-2.5",
@@ -15,22 +30,44 @@ index f213ccb..d2e51f5 100755
 +        --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
 +        '$identity + {run: $run, base: $base, formula: $formula, task: $task, config_sha256: $config, gas_city: $city_version,
 +          cursor_cli: $provider_version,
-@@ -100 +100 @@ launch() {
+           risk: "routine", reason: "one-file change with a deterministic CLI oracle", prepared_at: $time}' \
+         > "$dir/.manifest.tmp"
+     mv "$dir/.manifest.tmp" "$dir/manifest.json"
+@@ -97,7 +97,7 @@ use_run() {
+ }
+ 
+ launch() {
 -    local prior root hash main task
 +    local prior root hash main identity task
-@@ -133,0 +134,3 @@ launch() {
+     local -a task_vars=()
+     use_run "$@"
+     exec 9>"$runs/launch.lock"
+@@ -131,6 +131,9 @@ launch() {
+     events_after=$(gc_city events --seq) || fail "could not read events cursor before launch"
+     events_after=$(printf '%s' "$events_after" | tr -d '[:space:]')
+     [[ $events_after =~ ^[0-9]+$ ]] || fail "events cursor before launch was not a seq: $events_after"
 +    identity=$(profile_identity) || fail "could not validate pilot profile"
 +    record_matches_profile "$identity" < "$dir/manifest.json" ||
 +        fail "profile changed since prepare (or invalid manifest); prepare a new run"
-@@ -142 +145,2 @@ launch() {
--        '{events_after:$seq, pre_launch:{run:$run, main:$main, config_sha256:$hash}}' > "$dir/dispatch.json.tmp"
-+        --argjson identity "$identity" \
-+        '{events_after:$seq, pre_launch:($identity + {run:$run, main:$main, config_sha256:$hash})}' > "$dir/dispatch.json.tmp"
+     hash=$(config_hash) || fail "could not compute current config_sha256"
+     manifest_matches_config "$hash" ||
+         fail "configuration changed since prepare; prepare a new run"
+@@ -138,7 +141,7 @@ launch() {
+     main=$(main_ref) || fail "could not read refs/heads/main before launch"
+     # Record an unconfirmed dispatch before cook. Ambiguous/partial cook must
+     # leave this snapshot and no confirmed root, so no new launch can follow it.
+-    jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after"         '{events_after:$seq, pre_launch:{run:$run, main:$main, config_sha256:$hash}}' > "$dir/dispatch.json.tmp"
++    jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after" --argjson identity "$identity" '{events_after:$seq, pre_launch:($identity + {run:$run, main:$main, config_sha256:$hash})}' > "$dir/dispatch.json.tmp"
+     mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
+     if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
+         ! jq -es --arg formula "$formula" --slurpfile dispatch "$dir/dispatch.json" 'select(length == 1) | .[0] |
 diff --git a/pilot-workflow/verification.sh b/pilot-workflow/verification.sh
-index af19a00..8eb4fc9 100644
+index b15c0ab..6d29131 100644
 --- a/pilot-workflow/verification.sh
 +++ b/pilot-workflow/verification.sh
-@@ -2,0 +3,10 @@ gate_pack=/opt/factory/pilot-gates
+@@ -1,5 +1,15 @@
+ # Sourced only by the Option C launcher.
+ gate_pack=/opt/factory/pilot-gates
 +profile_path=/opt/factory/profiles/composer-pilot-v1.json
 +
 +profile_identity() (
@@ -41,14 +78,35 @@ index af19a00..8eb4fc9 100644
 +    jq -es --argjson identity "$1" '
 +        length == 1 and (.[0] | type == "object" and (. + $identity == .))' >/dev/null
 +}
-@@ -10 +20,2 @@ config_hash() (
+ 
+ # Hash an explicit set of pilot inputs,
+ # not runtime files or worker output. A missing/unreadable input fails closed.
+@@ -7,7 +17,8 @@ config_hash() (
+     cd "$city" || return 1
+     local file files=(city.toml pack.toml
+         agents/pilot-{test-author,implementer}/{agent.toml,prompt.md}
 -        "$tools"/{check,pilot-run,verification.sh,cursor-guard,superpowers-revision,catalog-v1.json}
 +        "$tools"/{check,pilot-run,verification.sh,cursor-guard,superpowers-revision,catalog-v1.json,validate-profile.py}
 +        "$profile_path"
-@@ -51 +62 @@ verify_completion() {
+         "$gate_pack"/pack.toml "$gate_pack"/formulas/{catalog-whitespace,catalog-cli}.formula.toml
+         "$gate_pack"/assets/pilot/check-{red,green}
+         /opt/factory/skills/test-driven-development/{SKILL.md,writing-good-tests.md}
+@@ -48,7 +59,7 @@ main_ref() {
+ }
+ 
+ verify_completion() {
 -    local snapshot expected_hash main hash
 +    local snapshot expected_hash main hash identity
-@@ -61,0 +73,3 @@ verify_completion() {
+     snapshot=$(jq -ces --arg run "$id" '
+         select(length == 1) | .[0].pre_launch | objects |
+         select(.run == $run and (.main | strings | test("\\A[0-9a-f]{40}\\z")) and
+@@ -59,6 +70,9 @@ verify_completion() {
+     main=$(main_ref) || die "could not read current refs/heads/main for $id"
+     jq -e --arg main "$main" '.main == $main' <<<"$snapshot" >/dev/null ||
+         die "main changed since launch for $id (found $main)"
 +    identity=$(profile_identity) || die "could not validate current pilot profile for $id"
 +    record_matches_profile "$identity" <<<"$snapshot" || die "profile changed since launch or snapshot is invalid for $id"
 +    record_matches_profile "$identity" < "$dir/manifest.json" || die "prepared profile disagrees with launch snapshot for $id"
+     hash=$(config_hash) || die "could not compute current config_sha256 for $id"
+     jq -e --arg hash "$hash" '.config_sha256 == $hash' <<<"$snapshot" >/dev/null ||
+         die "configuration changed since launch for $id (expected $expected_hash, found $hash)"

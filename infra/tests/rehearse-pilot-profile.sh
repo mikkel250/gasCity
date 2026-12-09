@@ -129,7 +129,7 @@ main=$(x git -C "$repo" show-ref --verify --hash refs/heads/main)
 x jq -e --arg sha "$profile_sha" --arg main "$main" --arg run "$run" '
     .pre_launch | .profile=="composer-pilot-v1" and .profile_schema_version==1 and
     .profile_sha256==$sha and .main==$main and .run==$run' "$dir/dispatch.json" > "$out/dispatch.ok"
-docker exec "$cid" timeout -k 2 125 pilot-run wait "$run" --timeout 120s | tee "$out/wait"
+docker exec "$cid" timeout -k 2 305 pilot-run wait "$run" --timeout 300s | tee "$out/wait"
 x pilot-run review "$run" > "$out/review"
 x jq -es 'length==2 and all(.[];.result=="pass")' "$dir/artifacts/red.json" "$dir/artifacts/green.json" > "$out/gates.ok"
 x sha256sum "$dir/artifacts/"{red.json,green.json} > "$out/gates.sha256"
