@@ -454,6 +454,54 @@ class OptionCConfigPairTests(unittest.TestCase):
                 self.assertIn('not a plain city directory: formulas', proc.stderr)
         self.assertEqual((self.fix.city / pair.PACK_PATH).read_bytes(), pair.GUARDED_PACK)
 
+    def run_main(self, action, backup, stdout):
+        with patch.dict(os.environ, {'GC_CONFIG_PAIR_CITY': str(self.fix.city)}), \
+             patch('sys.stdin', io.StringIO(json.dumps(backup))), \
+             contextlib.redirect_stdout(stdout):
+            pair.main(action)
+
+    def test_noop_completion_syncs_intent_directory_before_reporting(self):
+        self.fix.build_preimage()
+        backup = self.fix.manual_backup()
+        intent_dir = pair.interruption_path(self.fix.city).parent
+        real_sync = pair.sync_dir
+
+        def assert_noop(action, changed):
+            before = pair.snapshot(self.fix.city, pair.MANAGED)
+            calls = []
+
+            def record(path):
+                calls.append(path)
+                real_sync(path)
+
+            stdout = io.StringIO()
+            with patch.object(pair, 'sync_dir', record), \
+                 patch.object(pair, 'apply_sequence', side_effect=AssertionError('reapplied')), \
+                 patch.object(pair, 'finish', side_effect=AssertionError('finished')):
+                self.run_main(action, backup, stdout)
+            self.assertEqual(calls, [intent_dir])
+            self.assertEqual(pair.snapshot(self.fix.city, pair.MANAGED), before)
+            self.assertFalse(pair.interruption_path(self.fix.city).exists())
+            reported = json.loads(stdout.getvalue())
+            self.assertEqual(reported['action'], action)
+            if changed is None:
+                self.assertNotIn('changed', reported)
+            else:
+                self.assertIs(reported['changed'], changed)
+
+        assert_noop('rollback', False)
+        assert_noop('recover', None)
+        self.run_in_process('install', backup)
+        assert_noop('install', False)
+
+        before = pair.snapshot(self.fix.city, pair.MANAGED)
+        stdout = io.StringIO()
+        with patch.object(pair, 'sync_dir', side_effect=OSError('intent directory sync failed')), \
+             self.assertRaisesRegex(OSError, 'intent directory sync failed'):
+            self.run_main('install', backup, stdout)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(pair.snapshot(self.fix.city, pair.MANAGED), before)
+
     def test_install_checks_formula_ownership_before_retirement(self):
         self.fix.build_preimage()
         before = self.fix.manual_backup()

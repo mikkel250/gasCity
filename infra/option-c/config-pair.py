@@ -593,6 +593,10 @@ def main(action: str):
                     token = active['staging_token']
                 apply_sequence(root, action, files, prefix, token)
                 finish(root, backup, files, endpoint)
+            else:
+                # A previous completion may have unlinked the intent without
+                # syncing its directory. Flush that directory before success.
+                sync_dir(interruption_path(root).parent)
             if action != 'recover':
                 result['changed'] = prefix != endpoint
         print(json.dumps(result))

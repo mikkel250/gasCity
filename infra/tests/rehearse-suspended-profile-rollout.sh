@@ -296,9 +296,13 @@ for path in sorted(root.iterdir()):
     record = dict(run=name, formula=formula, files=files)
     dispatch_file = path / 'dispatch.json'
     artifacts = path / 'artifacts'
+    # Refuse leftover launch staging before classifying prepared or confirmed.
+    require(not any((path / marker).exists() or (path / marker).is_symlink()
+                    for marker in ('.events-after.tmp', 'dispatch.json.tmp')),
+            'incomplete launch record')
     if not dispatch_file.exists() and not dispatch_file.is_symlink():
         require(not any((path / name).exists() or (path / name).is_symlink()
-                        for name in ('dispatch.json.tmp', 'cook.json', '.events-after.tmp', 'events-after')),
+                        for name in ('cook.json', 'events-after')),
                 'unconfirmed dispatch')
         require(artifacts.is_dir() and not artifacts.is_symlink() and not any(artifacts.iterdir()),
                 'prepared run has missing or unexpected artifacts')
@@ -628,6 +632,13 @@ p.write_text(json.dumps(record))
 expect_exit 1 inconsistent-sling stopped_inventory "$guarded_baseline"
 grep -Fq 'bad sling identity' "$log/inconsistent-sling.err"
 job "$guarded_baseline" true 25 mv "$runs/$legacy_sling/dispatch.refusal" "$runs/$legacy_sling/dispatch.json" </dev/null
+# Leftover launch staging is incomplete even when dispatch.json is a closed sling.
+job "$guarded_baseline" true 25 touch "$runs/$legacy_sling/.events-after.tmp" </dev/null
+expect_exit 1 incomplete-launch stopped_inventory "$guarded_baseline"
+grep -Fq 'incomplete launch record' "$log/incomplete-launch.err"
+job "$guarded_baseline" true 25 rm "$runs/$legacy_sling/.events-after.tmp" </dev/null
+stopped_inventory "$guarded_baseline" > "$log/incomplete-launch.restored"
+cmp "$log/base.runs" "$log/incomplete-launch.restored"
 # Check a well-formed inventory with a wrong root against authoritative state.
 jq 'map(if .kind=="sling" then .root="unmatched-root" else . end)' "$log/base.runs" > "$log/unmatched.runs"
 expect_exit 1 unmatched-confirmed-root match_roots "$log/unmatched.runs" "$log/base.beads"
