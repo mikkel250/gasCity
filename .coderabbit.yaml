@@ -26,9 +26,7 @@ enable_free_tier: true
 tone_instructions: >
   Use REVIEW.md and CODING_STANDARDS.md for repository review rules.
   Terse and evidence-first. Cite file and function. No filler praise. Prefer
-  one high-confidence issue over five speculative nits. This repo is a Docker
-  Compose Gas City factory bootstrap — not a hosted API or frontend.
-
+  one high-confidence issue over five speculative nits. 
 reviews:
   profile: assertive
   request_changes_workflow: false
