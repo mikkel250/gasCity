@@ -70,6 +70,26 @@ To inspect an **existing** run safely, use its recorded ID with `status`, `wait 
 
 If a gate fails, `status` shows the outcome and the worktrees are retained for diagnosis. A new run starts from `main`, not from a failed branch. For a comparison, pass the recorded base SHA to `pilot-run prepare` and compare the manifest’s config checksum too. A fresh volume creates its own rig-registration commit; its `main` is not necessarily the recorded base, even with the same Go source.
 
+### Cursor model attribution (offline)
+
+After independently verifying a completed pass, use a private copy of `run-<ID>` containing `manifest.json`, `dispatch.json`, and `artifacts/{red,green}.json`. Preserve the original gate file modification times. Use a standalone SQLite backup of Cursor’s `ai-code-tracking.db`, not a copy of just the main database from an active WAL database. The backup can contain tracked file contents; keep it out of Git and PR artifacts.
+
+```sh
+python3 -I infra/pilot-telemetry/model-attribution.py \
+  --run-dir /path/to/copy/RUN_ID \
+  --tracking-db /path/to/backup/ai-code-tracking.db
+```
+
+Replace `RUN_ID` with the actual `run-…` directory name. On success, save stdout as `model-attribution.json` beside the copied manifest if you need to retain the report. It includes conversation IDs, so keep it with private run evidence. The tool does not modify its inputs, contact Gas City, or run Cursor. It does not verify a workflow result, even for legacy runs with passing gate artifacts.
+
+`worktree_window_only` describes the evidence: edits in `tests/` from prepare through red, and in `implementation/` from red through green. These are not worker session boundaries. For example, a CLI edit after prepare but before launch can appear in the `tests/` window. With native-cook dispatches, both gate bead IDs must match their iteration IDs in the dispatch. Legacy dispatches without that mapping are labeled `legacy_unverified`.
+
+`cli_tracked` means the matching edits agree on one CLI model label and one conversation that is not shared with another worktree. `no_evidence`, `incomplete`, and `ambiguous` leave the model label unset rather than substituting the requested slug. Rejected inputs exit `2` without a report. Edit telemetry cannot cover read-only calls, prove a server-served model, or measure token use or billed usage.
+
+Test the helper without Docker or a model: `python3 -B infra/tests/test_model_attribution.py`.
+
+### Stop or abandon a run
+
 If you need to stop a live run immediately, `docker compose stop` pauses the container without deleting state. To abandon a workflow while the city is running, `gc convoy delete` previews which beads would be closed; add `--force` only if you intend to abandon that workflow. Leave off `--delete` to preserve the bead history:
 
 ```sh
