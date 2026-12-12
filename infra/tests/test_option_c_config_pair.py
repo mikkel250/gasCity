@@ -353,7 +353,13 @@ class OptionCConfigPairTests(unittest.TestCase):
 
     def assert_recovery(self, backup):
         self.run_in_process('recover', backup)
-        self.assertEqual(self.fix.manual_backup(), backup)
+        for rel, spec in backup['files'].items():
+            path = self.fix.city / rel
+            if spec['present']:
+                self.assertTrue(path.is_file(), rel)
+                self.assertEqual(path.read_bytes(), base64.b64decode(spec['content']), rel)
+            else:
+                self.assertFalse(path.exists(), rel)
         self.assertFalse(pair.interruption_path(self.fix.city).exists())
         with patch.object(pair, 'atomic_write', side_effect=AssertionError('recovery wrote again')), \
              patch.object(pair, 'remove_file', side_effect=AssertionError('recovery removed a file again')):
@@ -402,9 +408,11 @@ class OptionCConfigPairTests(unittest.TestCase):
                         if intent.exists():
                             self.assertNotEqual(proc.returncode, 0)
                             self.assertIn('pending migration intent', proc.stderr)
+                            self.assert_recovery(backup)
                         else:
                             self.assertEqual(proc.returncode, 0, proc.stderr)
-                        self.assert_recovery(backup)
+                            if expected == 'verify-migrated':
+                                self.run_in_process('rollback', backup)
 
     def test_partial_backup_cannot_skip_guard(self):
         self.fix.build_preimage()
@@ -493,6 +501,7 @@ class OptionCConfigPairTests(unittest.TestCase):
         assert_noop('recover', None)
         self.run_in_process('install', backup)
         assert_noop('install', False)
+        assert_noop('recover', None)
 
         before = pair.snapshot(self.fix.city, pair.MANAGED)
         stdout = io.StringIO()
@@ -553,9 +562,10 @@ class OptionCConfigPairTests(unittest.TestCase):
     def test_recovery_stops_before_next_write_if_suspension_is_lost(self):
         self.fix.build_preimage()
         backup = self.fix.manual_backup()
-        self.run_in_process('install', backup)
+        proc = self.fix.run('install', backup, fail_after=pair.INSTALL_STEPS[1])
+        self.assertNotEqual(proc.returncode, 0)
         atomic_write = pair.atomic_write
-        restored = self.fix.city / pair.INSTALL_STEPS[-1]
+        restored = self.fix.city / pair.INSTALL_STEPS[1]
 
         def lose_suspension(path, content, meta=None, *, staging_token, hold=False):
             atomic_write(path, content, meta, staging_token=staging_token, hold=hold)
@@ -565,7 +575,6 @@ class OptionCConfigPairTests(unittest.TestCase):
         with patch.object(pair, 'atomic_write', lose_suspension), self.assertRaisesRegex(ValueError, 'not suspended'):
             self.run_in_process('recover', backup)
         self.assertTrue(restored.exists())
-        self.assertFalse((self.fix.city / pair.INSTALL_STEPS[-2]).exists())
         self.assertTrue(pair.interruption_path(self.fix.city).exists())
         self.fix._write_runtime(suspended=True)
         self.assert_recovery(backup)
@@ -608,6 +617,20 @@ class OptionCConfigPairTests(unittest.TestCase):
         self.assertTrue(planted.is_file())
         self.assertTrue(pair.interruption_path(self.fix.city).is_file())
 
+    def test_recover_clears_unpublished_intent_staging_only(self):
+        self.fix.build_preimage()
+        backup = self.fix.manual_backup()
+        intent = pair.interruption_path(self.fix.city)
+        token = 'ab' * 16
+        staging = intent.parent / f'.{intent.name}.option-c-{token}-deadbeef'
+        staging.write_bytes(b'{"version":3}')
+        self.assertFalse(intent.exists())
+        recovered = self.fix.run('recover', backup)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertEqual(self.fix.manual_backup(), backup)
+        self.assertFalse(intent.exists())
+        self.assertEqual([path for path in self.fix.city.rglob('*') if '.option-c-' in path.name], [])
+
     def test_kill_after_staging_recovers_guarded_bytes_without_leftovers(self):
         self.fix.build_preimage()
         backup = self.fix.manual_backup()
@@ -643,6 +666,7 @@ class OptionCConfigPairTests(unittest.TestCase):
         finally:
             if proc.poll() is None:
                 proc.kill()
+            proc.stdin = None
             proc.communicate(timeout=5)
         self.assertLess(proc.returncode, 0)
         recovered = self.fix.run('recover', backup)

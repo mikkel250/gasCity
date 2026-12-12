@@ -400,7 +400,9 @@ no_worker_activity() {
     now=$(gc_test events --seq) && [[ $now =~ ^[0-9]+$ ]] && ((now >= cursor)) || return 1
     # GC 1.5.1 only accepts --after for streaming. Read the persisted city
     # journal and require every sequence through the API head instead.
-    x jq -c --argjson start "$cursor" 'select(.seq>$start) | {seq,type}' "$city/.gc/events.jsonl" > "$dest.events.jsonl" &&
+    x jq -c --argjson start "$cursor" '
+        if (.seq|type)!="number" or .seq!=floor then error("invalid event sequence")
+        else select(.seq>$start) end | {seq,type}' "$city/.gc/events.jsonl" > "$dest.events.jsonl" &&
         check_events "$cursor" "$now" "$dest.events.jsonl" > "$dest.no-work-events" || return 1
     observed_head=$now
     printf '%s\n' "$now" > "$dest.event-head"
@@ -422,10 +424,14 @@ check_stopped_events() {
     local image=$1 dest=$2 log_end
     [[ -n $cursor ]] || return 0
     job "$image" false 30 jq -c --argjson start "$cursor" '
-        if (.seq|type)!="number" then error("invalid event sequence") else select(.seq>=$start) end | {seq,type}' \
+        if (.seq|type)!="number" or .seq!=floor then error("invalid event sequence")
+        else select(.seq>=$start) end | {seq,type}' \
         "$city/.gc/events.jsonl" </dev/null > "$dest.events.jsonl" &&
-    jq -es --argjson start "$cursor" 'length>0 and .[0].seq==$start' "$dest.events.jsonl" >/dev/null &&
+    jq -es --argjson start "$cursor" '
+        def integer: type == "number" and . == floor;
+        length>0 and .[0].seq==$start and all(.[]; (.seq | integer))' "$dest.events.jsonl" >/dev/null &&
     log_end=$(jq -ser '.[-1].seq' "$dest.events.jsonl") && [[ $log_end =~ ^[0-9]+$ ]] &&
+    jq -es --argjson log_end "$log_end" 'all(.[]; .seq <= $log_end)' "$dest.events.jsonl" >/dev/null &&
     ((log_end >= ${observed_head:-cursor})) && check_events "$cursor" "$log_end" "$dest.events.jsonl" > "$dest.no-work-events"
 }
 check_stopped() {

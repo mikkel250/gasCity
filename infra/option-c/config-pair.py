@@ -12,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -416,6 +417,40 @@ def verify_guards(root: Path, backup: dict):
     read_bootstrap(root)
     read_suspension(root)
     require(unchanged_hashes(root) == backup['unchanged'], 'unchanged config drifted')
+    verify_managed_storage(root)
+
+
+def verify_managed_storage(root: Path):
+    """Reject xattrs and inheritable default ACLs the helper cannot preserve."""
+    seen_dirs: set[Path] = set()
+    for rel in MANAGED:
+        path = root / rel
+        check_parent(root, path)
+        entry = read_entry(root, rel)
+        if not entry['present']:
+            continue
+        listxattr = getattr(os, 'listxattr', None)
+        if listxattr is not None:
+            try:
+                xattrs = listxattr(path, follow_symlinks=False)
+            except OSError:
+                xattrs = ()
+            require(not xattrs, f'extended attributes on managed file: {rel}')
+        directory = path.parent
+        if directory in seen_dirs:
+            continue
+        seen_dirs.add(directory)
+        try:
+            proc = subprocess.run(
+                ('getfacl', '-d', '--absolute-names', '-p', str(directory)),
+                capture_output=True, text=True, check=False)
+        except FileNotFoundError:
+            continue
+        if proc.returncode != 0:
+            continue
+        for line in proc.stdout.splitlines():
+            require(not line.startswith('default:'),
+                    f'default ACL on managed-file directory: {directory.relative_to(root)}')
 
 
 def require_restorable(root: Path, files: dict):
@@ -483,6 +518,28 @@ def staging_directories(root: Path) -> dict[Path, set[str]]:
         path = root / rel
         grouped.setdefault(path.parent, set()).add(path.name)
     return grouped
+
+
+def unpublished_intent_token(root: Path) -> str | None:
+    intent_rel = interruption_path(root).relative_to(root).as_posix()
+    if read_entry(root, intent_rel)['present']:
+        return None
+    directory = interruption_path(root).parent
+    if lstat_optional(directory) is None:
+        return None
+    check_parent(root, directory / '.probe')
+    prefix = f'.{interruption_path(root).name}.option-c-'
+    tokens: set[str] = set()
+    with os.scandir(directory) as scan:
+        for entry in scan:
+            if not entry.name.startswith(prefix):
+                continue
+            rest = entry.name[len(prefix):]
+            match = re.fullmatch(r'([0-9a-f]{32})-[a-z0-9_]{8}', rest)
+            if match is not None:
+                tokens.add(match.group(1))
+    require(len(tokens) <= 1, 'conflicting unpublished migration intent staging')
+    return next(iter(tokens)) if tokens else None
 
 
 def reclaim_staging(root: Path, token: str | None):
@@ -555,6 +612,7 @@ def main(action: str):
                     'pending migration intent; retain the original backup')
             live = snapshot(root, MANAGED)
             verify_guarded_preimage(live)
+            verify_managed_storage(root)
             print(json.dumps(dict(version=BACKUP_VERSION, kind='option-c',
                                   files={rel: encode_entry(live[rel]) for rel in MANAGED},
                                   post=post_profile(live), unchanged=unchanged_hashes(root))))
@@ -574,12 +632,13 @@ def main(action: str):
         if action != 'recover':
             require(not active, 'pending migration intent; use recover before proceeding')
         if action == 'recover':
-            reclaim_staging(root, active['staging_token'] if active else None)
+            reclaim_staging(root, active['staging_token'] if active else unpublished_intent_token(root))
         if readonly:
             require(prefix == endpoint, f'layout is not {state}')
         else:
             require(active or prefix in (0, migrated), 'partial migration without matching intent')
-            if active or prefix != endpoint:
+            needs_sequence = bool(active) if action == 'recover' else bool(active or prefix != endpoint)
+            if needs_sequence:
                 require_restorable(root, files)
                 if not active:
                     # Publish and sync once, before the first managed write.
@@ -591,6 +650,7 @@ def main(action: str):
                                  staging_token=token)
                 else:
                     token = active['staging_token']
+                    sync_dir(interruption_path(root).parent)
                 apply_sequence(root, action, files, prefix, token)
                 finish(root, backup, files, endpoint)
             else:
