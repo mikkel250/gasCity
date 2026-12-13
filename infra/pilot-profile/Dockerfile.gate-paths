@@ -1,0 +1,19 @@
+# Use build-gate-paths.sh, which verifies the local parent before building.
+ARG PROFILE_BASE=gascity-profile-gate-build:base-ed57dcbbdb38
+FROM ${PROFILE_BASE}
+USER root
+RUN set -eu; cd /opt/factory/pilot-gates/formulas; \
+    validator=/opt/factory/pilot-workflow/validate-profile.py; \
+    printf '%s  %s\n' 376c1b32fc3a90a14915390e3e95a6b809c7cd1c97071dfb41e4408ce7cf0bc5 "$validator" | sha256sum -c; \
+    printf '%s  %s\n' \
+        acfa23fb2368c80bc57c471add44b4bdc463b34a88e154c4b83562e00cdcfbf6 catalog-cli.formula.toml \
+        28d83f986cb2eec2d6e6a31948994ac1dd5f98a35deeb6b6789feaca12a6338b catalog-whitespace.formula.toml | sha256sum -c; \
+    sed -i 's|^path = "\.\./assets/pilot/check-|path = "/opt/factory/pilot-gates/assets/pilot/check-|' \
+        catalog-cli.formula.toml catalog-whitespace.formula.toml; \
+    printf '%s  %s\n' \
+        583ac7b37566381bdd7af5d784216588e0b25fa1423c5930099e01ff5e3dd225 catalog-cli.formula.toml \
+        ab47287015b0fba41fc58d6c13048829295e515b499f7b5b457688bad086b407 catalog-whitespace.formula.toml | sha256sum -c; \
+    sed -i "s|'\.\./assets/pilot/check-' + gate|str(PACK / 'assets' / 'pilot' / ('check-' + gate))|" "$validator"; \
+    printf '%s  %s\n' fb7543f4e80f969f63f434b25526b13bc8b6a9597a51589ae09f832e1fa50fc8 "$validator" | sha256sum -c; \
+    python3 -I -B -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); compile(p.read_bytes(), str(p), "exec")' "$validator"
+USER factory

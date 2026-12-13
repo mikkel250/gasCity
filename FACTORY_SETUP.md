@@ -13,7 +13,7 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 **Existing guarded city:** The [suspended installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) supersedes the earlier launcher-only install. Do not use the fresh-checkout commands on the live volumes. Recreation and rollback use the [pinned image pair and paired config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md).
 
-**Option C, verified offline only:** A separate derivative of the exact installed image relocates pinned skills and gate entrypoints to root-owned image paths and verifies `main` and `config_sha256` on completion. The [rehearsal and limits](docs/evidence/2026-12-08-option-c/README.md) do not authorize using that image on existing volumes. The installed city remains unchanged and suspended.
+**Option C and the Composer profile, offline only:** The original [Option C rehearsal](docs/evidence/2026-12-08-option-c/README.md) used fresh volumes. The [existing-volume candidate](docs/evidence/suspended-profile-rollout/README.md) pins compiled gate paths so they bypass the legacy wrappers and pairs the image with a narrow stopped-volume migration. The live city remains on the guarded image. Use the [suspended migration and rollback procedure](PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) only after separate maintenance approval. Installing while suspended does not release dispatch.
 
 ## Reproduce from a fresh checkout
 
