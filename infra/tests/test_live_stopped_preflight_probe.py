@@ -35,6 +35,13 @@ class AllowedStderrTests(unittest.TestCase):
         msg = self.probe._redact_cli_output(b'secret-bytes', b'err line\n')
         self.assertIn('stdout_bytes=12', msg)
         self.assertNotIn('secret', msg)
+        self.assertNotIn('err line', msg)
+
+    def test_sleeping_with_closed_flag_not_quiescent(self):
+        self.assertFalse(self.probe.session_is_quiescent({'closed': True, 'state': 'sleeping'}))
+
+    def test_closed_state_is_quiescent(self):
+        self.assertTrue(self.probe.session_is_quiescent({'closed': True, 'state': 'closed'}))
 
 
 if __name__ == '__main__':

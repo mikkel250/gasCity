@@ -42,9 +42,24 @@ def file_entry(p):
 
 
 def _redact_cli_output(stdout: bytes, stderr: bytes) -> str:
-    stderr_text = stderr.decode('utf-8', 'replace')[:400]
-    digest = hashlib.sha256(stdout).hexdigest()[:16] if stdout else 'empty'
-    return f'stderr={stderr_text!r}; stdout_bytes={len(stdout)}; stdout_sha256_prefix={digest}'
+    stderr_digest = hashlib.sha256(stderr).hexdigest()[:16] if stderr else 'empty'
+    stdout_digest = hashlib.sha256(stdout).hexdigest()[:16] if stdout else 'empty'
+    return (
+        f'stderr_bytes={len(stderr)}; stderr_sha256_prefix={stderr_digest}; '
+        f'stdout_bytes={len(stdout)}; stdout_sha256_prefix={stdout_digest}'
+    )
+
+
+_ACTIVE_SESSION_STATES = frozenset({'active', 'sleeping', 'held', 'running', 'starting'})
+
+
+def session_is_quiescent(session: dict) -> bool:
+    state = session.get('state')
+    if state in _ACTIVE_SESSION_STATES:
+        return False
+    if state == 'closed':
+        return True
+    return session.get('closed') is True and state in (None, 'closed')
 
 
 def cli(label, *args):
@@ -73,7 +88,7 @@ def cli(label, *args):
     if unexpected:
         raise ValueError(
             f'{label}: unexpected diagnostic; completeness not established '
-            f'(stderr={unexpected!r}; {_redact_cli_output(proc.stdout, proc.stderr)})'
+            f'(unexpected_stderr_lines={len(unexpected)}; {_redact_cli_output(proc.stdout, proc.stderr)})'
         )
     return proc.stdout
 
@@ -185,7 +200,7 @@ def main():
 
     # Do not substitute filesystem evidence for an authoritative store response.
     sessions = gc('session list', 'session', 'list', '--state', 'all', '--json')['sessions']
-    require(isinstance(sessions, list) and all(s.get('closed') is True or s.get('state') == 'closed' for s in sessions),
+    require(isinstance(sessions, list) and all(session_is_quiescent(s) for s in sessions),
             'active, sleeping or unclassified sessions')
     emit('session-store', records=len(sessions), nonclosed=0)
     beads = gc('bead list', 'bd', 'list', '--all', '--limit', '0', '--json')

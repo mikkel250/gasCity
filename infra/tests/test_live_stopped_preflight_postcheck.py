@@ -38,6 +38,17 @@ class PostcheckExitTests(unittest.TestCase):
           'journal_observed_head': 12,
         }
 
+    def test_file_entry_rejects_symlinked_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'real'
+            target.mkdir()
+            (target / 'file').write_text('x\n')
+            link = root / 'link'
+            link.symlink_to(target)
+            with self.assertRaises(ValueError):
+                self.mod.file_entry(link / 'file')
+
     def test_exits_nonzero_when_preimage_drifts(self):
         exits = []
 

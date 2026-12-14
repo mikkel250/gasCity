@@ -32,13 +32,19 @@ label=io.gascity.stopped-preflight
 job=
 post=
 phase=prechecks
+store_probe_started=0
+event_audit=$repo/infra/option-c/suspended-event-audit.sh
 
 validate_protected_image_drift() {
-    jq -e 'length == 0 or (sort_by(.Path) == [
-        {Kind: 0, Path: "/usr"},
-        {Kind: 0, Path: "/usr/sbin"},
-        {Kind: 1, Path: "/usr/sbin/docker-init"}
-    ])' "$1" >/dev/null
+    jq -e '
+        if length == 0 then true
+        elif length == 3 then sort_by(.Path) == [
+            {Kind: 0, Path: "/usr"},
+            {Kind: 0, Path: "/usr/sbin"},
+            {Kind: 1, Path: "/usr/sbin/docker-init"}
+        ]
+        else false
+        end' "$1" >/dev/null
 }
 
 record_protected_image_drift() {
@@ -98,13 +104,32 @@ inspect_created_job() {
 
 pause_for_supervised_start() {
     local name=$1 id=$2 evidence=$3
-    if [[ -t 0 && ${GC_STOPPED_PREFLIGHT_AUTO_START:-} != 1 ]]; then
+    if [[ ${GC_STOPPED_PREFLIGHT_AUTO_START:-} != 1 ]]; then
+        if [[ ! -t 0 ]]; then
+            printf 'Stopped preflight: need a TTY or GC_STOPPED_PREFLIGHT_AUTO_START=1 to start %s\n' "$name" >&2
+            return 1
+        fi
         printf 'Inspect %s job %s in %s, then press Enter to start...\n' "$name" "$id" "$evidence" >&2
         read -r _ </dev/tty || {
             printf 'Stopped preflight: need a TTY or GC_STOPPED_PREFLIGHT_AUTO_START=1 to start %s\n' "$name" >&2
             return 1
         }
     fi
+    no_live_users
+}
+
+ensure_owned_store_probe_stopped() {
+    local deadline=$((SECONDS + 120)) status
+    [[ -n $job && $job =~ ^[a-f0-9]{64}$ ]] || return 0
+    while ((SECONDS < deadline)); do
+        status=$("${D[@]}" inspect -f '{{.State.Status}}' "$job" 2>/dev/null) || return 1
+        [[ $status == exited || $status == created ]] && return 0
+        sleep 1
+    done
+    printf 'Stopped preflight: writable store probe still running; forcing removal before postcheck\n' >&2
+    "${D[@]}" rm -f "$job" >/dev/null || return 1
+    job=
+    sleep 1
     no_live_users
 }
 
@@ -149,6 +174,11 @@ record_probe_exit() {
 run_readonly_postcheck() {
     local post_rc=0
     phase=postcheck
+    rm -f "$root/postcheck.skipped"
+    ensure_owned_store_probe_stopped || {
+        printf 'writable store probe not quiescent; postcheck not attempted\n' > "$root/postcheck.skipped"
+        return 1
+    }
     post=$("${D[@]}" create -i --pull never --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges:true --log-driver none --label "$label=post-$nonce" \
         --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m --env HOME=/tmp/gc-home --user factory \
@@ -166,6 +196,16 @@ run_readonly_postcheck() {
     "${D[@]}" start -ai "$post" < "$root/expected.json" > "$root/postcheck.json" 2> "$root/postcheck.stderr" || post_rc=$?
     printf '%s\n' "$post_rc" > "$root/postcheck.status"
     return "$post_rc"
+}
+
+writable_postcheck_recovery() {
+    local rc=$1
+    if ((store_probe_started)); then
+        ensure_owned_store_probe_stopped || true
+        phase=postcheck-recovery
+        run_readonly_postcheck || printf 'postcheck recovery failed after signal\n' > "$root/postcheck.skipped"
+    fi
+    exit "$rc"
 }
 
 finalize_stopped_preflight() {
@@ -207,10 +247,13 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'writable_postcheck_recovery 130' INT
+trap 'writable_postcheck_recovery 143' TERM
 
 [[ -r $probe_src ]] || exit 1
+[[ -r $event_audit ]] || exit 1
+# shellcheck source=infra/option-c/suspended-event-audit.sh
+source "$event_audit"
 [[ $(docker context show) == "$docker_context" ]] || exit 1
 no_live_users
 "${D[@]}" inspect "$cid" | jq -e --arg c "$cid" --arg g "$guarded" --arg d "$data" --arg h "$home" \
@@ -251,7 +294,7 @@ no_live_users
 phase=store-probe
 job=$("${D[@]}" create -i --name "gascity-stopped-preflight-$nonce" --pull never --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges:true --log-driver none --label "$label=$nonce" \
-    --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m --env HOME=/tmp/gc-home --env GIT_OPTIONAL_LOCKS=0 \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m --env HOME=/tmp/gc-home --env GIT_OPTIONAL_LOCKS=0 --user factory \
     --mount "type=volume,source=$data,target=/factory,volume-nocopy" \
     --entrypoint /usr/bin/timeout "$guarded" -k 2 100 bash -euc \
     'mkdir -m 700 "$HOME"; exec python3 -I -c "$1" "$2" "$3" "$4"' _ \
@@ -263,7 +306,9 @@ jq -e --arg g "$guarded" '
     "$root/job-inspected.json" >/dev/null
 pause_for_supervised_start store-probe "$job" "$root/job-inspected.json" || exit 1
 probe_rc=0
+store_probe_started=1
 "${D[@]}" start -ai "$job" < "$root/expected.json" > "$root/observations.jsonl" 2> "$root/job.stderr" || probe_rc=$?
+ensure_owned_store_probe_stopped || { ((probe_rc == 0)) && probe_rc=1; }
 verify_rc=0
 record_probe_exit "$probe_rc" || verify_rc=$?
 primary_rc=$probe_rc
@@ -282,7 +327,6 @@ if ((primary_rc == 0)); then
         jq -c 'select(.check=="journal")|.events[]' "$root/observations.jsonl" > "$root/events.jsonl" || journal_rc=1
     fi
     if ((journal_rc == 0)); then
-        source infra/option-c/suspended-event-audit.sh
         suspended_event_range stopped "$anchor" "$head" "$root/events.jsonl" > "$root/verified-event-head" || journal_rc=1
     fi
     if ((journal_rc == 0)); then

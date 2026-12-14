@@ -30,7 +30,13 @@ def project_journal(prior, anchor, observed_head, collect):
     return projected
 
 
+def plain_path(path: Path) -> None:
+    if path.resolve(strict=True) != path:
+        raise ValueError(f'path contains a symlink: {path}')
+
+
 def file_entry(path: Path):
+    plain_path(path)
     s = path.lstat()
     if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
         raise ValueError(f'not a plain file: {path}')

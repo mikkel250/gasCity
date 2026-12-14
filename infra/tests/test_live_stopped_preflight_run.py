@@ -32,7 +32,7 @@ class PreflightResultTests(unittest.TestCase):
             (root / 'fake-observations.jsonl').write_text(observations)
             (root / 'expected.json').write_text('{}\n')
             (root / 'fake-postcheck.json').write_text(json.dumps({'ok': postcheck_ok}) + '\n')
-            setup = r'''
+            setup = f'source "{_REPO}/infra/option-c/suspended-event-audit.sh"\n' + r'''
 set -euo pipefail
 root=$1
 volume_in_use=$2
@@ -67,11 +67,15 @@ fake_docker() {
         return 0
     fi
     case "$1:$2:${3-}" in
-        inspect:-f:*ExitCode*) printf '%s\n' "$store_state" ;;
+        inspect:-f:*ExitCode*)
+            if [[ ${4-} == "$job" ]]; then printf '%s\n' "$store_state"; return 0; fi
+            printf '%s\n' "$store_state" ;;
         inspect:-f:*State.Status*)
+            if [[ ${4-} == "$job" ]]; then printf '%s\n' exited; return 0; fi
             printf '%s\n' "$expected_stopped_state" ;;
         inspect:-f:*Config.Labels*)
             if [[ $4 == "$post_id" ]]; then printf '%s\n' "$job_label"
+            elif [[ $4 == "$job" ]]; then printf '%s\n' "$nonce"
             else printf '%s\n' "$nonce"; fi ;;
         ps:-q:*)
             if [[ $volume_in_use == yes ]]; then printf '%s\n' unexpected-user; fi

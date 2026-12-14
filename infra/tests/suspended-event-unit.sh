@@ -48,6 +48,9 @@ observed='{"seq":12012,"type":"storage.binding.not_configured"}
 accept projection-redacts-payload "$a" '{"seq":11,"type":"controller.started","payload":"discard me"}' project 10
 reject running-rejects-tail-past-observed-head "$a"$'\n'"$b"$'\n'"$later_unknown" check_range running 10 12
 accept observed-startup-events 12013 "$observed"$'\n' check_range running 12011 12013
+stopped_projected='{"seq":12011,"type":"controller.started"}'
+stopped_projected+=$'\n'"$observed"
+accept projected-rows-reredact-stopped-range 12013 "$stopped_projected" check_range stopped 12011 12013
 accept running-empty-interval 10 '' check_range running 10 10
 reject malformed-joined-json-lines "$anchor $a" check_range stopped 10 11
 reject malformed-leading-zero "$anchor"$'\n''{"seq":011,"type":"controller.started"}' check_range stopped 10 11
