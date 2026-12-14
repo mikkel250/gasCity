@@ -82,6 +82,32 @@ no_live_users() {
     done
 }
 
+inspect_created_job() {
+    local id=$1 evidence=$2 label_value=$3 mount_rw=$4
+    "${D[@]}" inspect "$id" > "$evidence" || return $?
+    jq -e --arg g "$guarded" --arg d "$data" --arg l "$label" --arg n "$label_value" --argjson mrw "$mount_rw" '
+        length==1 and (.[0]|.State.Status=="created" and .Image==$g and .Config.User=="factory" and
+        .Config.Labels[$l]==$n and .Config.Entrypoint==["/usr/bin/timeout"] and
+        .HostConfig.NetworkMode=="none" and .HostConfig.ReadonlyRootfs==true and .HostConfig.Privileged==false and
+        .HostConfig.CapDrop==["ALL"] and .HostConfig.SecurityOpt==["no-new-privileges:true"] and
+        .HostConfig.LogConfig.Type=="none" and (.HostConfig.PortBindings // {})=={} and
+        .HostConfig.Tmpfs=={"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"} and
+        ([.Mounts[]|select(.Type!="tmpfs")|[.Type,.Name,.Destination,.RW]]==[["volume",$d,"/factory",$mrw]]))' \
+        "$evidence" >/dev/null
+}
+
+pause_for_supervised_start() {
+    local name=$1 id=$2 evidence=$3
+    if [[ -t 0 && ${GC_STOPPED_PREFLIGHT_AUTO_START:-} != 1 ]]; then
+        printf 'Inspect %s job %s in %s, then press Enter to start...\n' "$name" "$id" "$evidence" >&2
+        read -r _ </dev/tty || {
+            printf 'Stopped preflight: need a TTY or GC_STOPPED_PREFLIGHT_AUTO_START=1 to start %s\n' "$name" >&2
+            return 1
+        }
+    fi
+    no_live_users
+}
+
 write_result() {
     local rc=$1 probe_sha
     if ((rc == 0)); then
@@ -196,16 +222,11 @@ job=$("${D[@]}" create -i --name "gascity-stopped-preflight-$nonce" --pull never
     'mkdir -m 700 "$HOME"; exec python3 -I -c "$1" "$2" "$3" "$4"' _ \
     "$(<"$probe_src")" "$(<infra/option-c/suspended-event-project.py)" "$anchor" "$head")
 [[ $job =~ ^[a-f0-9]{64}$ && $job != "$cid" ]] || exit 1
-"${D[@]}" inspect "$job" | jq -e --arg g "$guarded" --arg d "$data" --arg l "$label" --arg n "$nonce" '
-    length==1 and (.[0]|.State.Status=="created" and .Image==$g and .Config.User=="factory" and
-    .Config.Labels[$l]==$n and .Config.Entrypoint==["/usr/bin/timeout"] and
-    .Config.Cmd[:5]==["-k","2","100","bash","-euc"] and
-    .HostConfig.NetworkMode=="none" and .HostConfig.ReadonlyRootfs==true and .HostConfig.Privileged==false and
-    .HostConfig.CapDrop==["ALL"] and .HostConfig.SecurityOpt==["no-new-privileges:true"] and
-    .HostConfig.LogConfig.Type=="none" and (.HostConfig.PortBindings // {})=={} and
-    .HostConfig.Tmpfs=={"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"} and
-    ([.Mounts[]|select(.Type!="tmpfs")|[.Type,.Name,.Destination,.RW]]==[["volume",$d,"/factory",true]]))' > "$root/job-inspected.json"
-no_live_users
+inspect_created_job "$job" "$root/job-inspected.json" "$nonce" true || exit 1
+jq -e --arg g "$guarded" '
+    .[0].State.Status=="created" and .[0].Image==$g and .[0].Config.Cmd[:5]==["-k","2","100","bash","-euc"]' \
+    "$root/job-inspected.json" >/dev/null
+pause_for_supervised_start store-probe "$job" "$root/job-inspected.json" || exit 1
 probe_rc=0
 "${D[@]}" start -ai "$job" < "$root/expected.json" > "$root/observations.jsonl" 2> "$root/job.stderr" || probe_rc=$?
 verify_rc=0
@@ -231,6 +252,11 @@ post=$("${D[@]}" create -i --pull never --network none --read-only --cap-drop AL
     "$(<"$repo/infra/operator/live-stopped-preflight-postcheck.py")" \
     "$(<"$repo/infra/option-c/suspended-event-project.py")")
 [[ $post =~ ^[0-9a-f]{64}$ && $post != "$cid" && $post != "$job" ]] || exit 1
+inspect_created_job "$post" "$root/postcheck-inspected.json" "post-$nonce" false || exit 1
+jq -e --arg g "$guarded" '
+    .[0].State.Status=="created" and .[0].Image==$g and .[0].Config.Cmd[:5]==["-k","2","40","bash","-euc"]' \
+    "$root/postcheck-inspected.json" >/dev/null
+pause_for_supervised_start postcheck "$post" "$root/postcheck-inspected.json" || exit 1
 post_rc=0
 "${D[@]}" start -ai "$post" < "$root/expected.json" > "$root/postcheck.json" 2> "$root/postcheck.stderr" || post_rc=$?
 ((post_rc == 0)) || exit "$post_rc"

@@ -56,8 +56,15 @@ guarded=test-image
 data=data
 home=home
 expected_stopped_state='exited 2026-12-13T21:08:42.030437092Z 2026-12-13T21:08:57.190849585Z'
+GC_STOPPED_PREFLIGHT_AUTO_START=1
+job_fixture='[{"State":{"Status":"created"},"Image":"test-image","Config":{"User":"factory","Labels":{"io.gascity.stopped-preflight":"test"},"Entrypoint":["/usr/bin/timeout"],"Cmd":["-k","2","100","bash","-euc"]},"HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"Privileged":false,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"LogConfig":{"Type":"none"},"PortBindings":{},"Tmpfs":{"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"}},"Mounts":[{"Type":"volume","Name":"data","Destination":"/factory","RW":true}]}]'
 docker() { printf '%s\n' 'Real Docker is disallowed in this test' >&2; return 99; }
 fake_docker() {
+    if [[ $1 == inspect && $2 == "$job" ]]; then printf '%s\n' "$job_fixture"; return 0; fi
+    if [[ $1 == inspect && $2 == "$post_id" ]]; then
+        printf '%s\n' '[{"State":{"Status":"created"},"Image":"test-image","Config":{"User":"factory","Labels":{"io.gascity.stopped-preflight":"post-test"},"Entrypoint":["/usr/bin/timeout"],"Cmd":["-k","2","40","bash","-euc"]},"HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"Privileged":false,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"LogConfig":{"Type":"none"},"PortBindings":{},"Tmpfs":{"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"}},"Mounts":[{"Type":"volume","Name":"data","Destination":"/factory","RW":false}]}]'
+        return 0
+    fi
     case "$1:$2:${3-}" in
         inspect:-f:*ExitCode*) printf '%s\n' "$store_state" ;;
         inspect:-f:*State.Status*)
