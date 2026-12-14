@@ -146,6 +146,41 @@ record_probe_exit() {
     "${D[@]}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$job" > "$root/job.state"
 }
 
+run_readonly_postcheck() {
+    local post_rc=0
+    phase=postcheck
+    post=$("${D[@]}" create -i --pull never --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges:true --log-driver none --label "$label=post-$nonce" \
+        --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m --env HOME=/tmp/gc-home --user factory \
+        --mount "type=volume,source=$data,target=/factory,volume-nocopy,readonly" \
+        --entrypoint /usr/bin/timeout "$guarded" -k 2 40 bash -euc \
+        'exec python3 -I -c "$1" "$2"' _ \
+        "$(<"$repo/infra/operator/live-stopped-preflight-postcheck.py")" \
+        "$(<"$repo/infra/option-c/suspended-event-project.py")") || return $?
+    [[ $post =~ ^[0-9a-f]{64}$ && $post != "$cid" && $post != "$job" ]] || return 1
+    inspect_created_job "$post" "$root/postcheck-inspected.json" "post-$nonce" false || return $?
+    jq -e --arg g "$guarded" '
+        .[0].State.Status=="created" and .[0].Image==$g and .[0].Config.Cmd[:5]==["-k","2","40","bash","-euc"]' \
+        "$root/postcheck-inspected.json" >/dev/null || return $?
+    pause_for_supervised_start postcheck "$post" "$root/postcheck-inspected.json" || return $?
+    "${D[@]}" start -ai "$post" < "$root/expected.json" > "$root/postcheck.json" 2> "$root/postcheck.stderr" || post_rc=$?
+    printf '%s\n' "$post_rc" > "$root/postcheck.status"
+    return "$post_rc"
+}
+
+finalize_stopped_preflight() {
+    local primary_rc=$1 fail_phase=$phase post_rc=0 post_ok_rc=0
+    run_readonly_postcheck || post_rc=$?
+    if ((primary_rc != 0)); then
+        phase=$fail_phase
+        exit "$primary_rc"
+    fi
+    ((post_rc == 0)) || exit "$post_rc"
+    post_ok_rc=0
+    jq -e '.ok==true' "$root/postcheck.json" >/dev/null || post_ok_rc=$?
+    exit "$post_ok_rc"
+}
+
 cleanup() {
     local rc=$? post_cleanup_rc=0 job_cleanup_rc=0 quiescence_rc=0 result_rc=0
     trap - EXIT
@@ -231,33 +266,31 @@ probe_rc=0
 "${D[@]}" start -ai "$job" < "$root/expected.json" > "$root/observations.jsonl" 2> "$root/job.stderr" || probe_rc=$?
 verify_rc=0
 record_probe_exit "$probe_rc" || verify_rc=$?
-((probe_rc == 0)) || exit "$probe_rc"
-((verify_rc == 0)) || exit "$verify_rc"
-[[ $(<"$root/job.state") == 'exited 0' ]] || exit 1
-no_live_users
-phase=journal
-jq -es '[.[] | select(.check=="journal")] | length==1' "$root/observations.jsonl" >/dev/null
-jq -c 'select(.check=="journal")|.events[]' "$root/observations.jsonl" > "$root/events.jsonl"
-source infra/option-c/suspended-event-audit.sh
-suspended_event_range stopped "$anchor" "$head" "$root/events.jsonl" > "$root/verified-event-head"
-[[ -s $root/verified-event-head ]] || exit 1
-no_live_users
-phase=postcheck
-post=$("${D[@]}" create -i --pull never --network none --read-only --cap-drop ALL \
-    --security-opt no-new-privileges:true --log-driver none --label "$label=post-$nonce" \
-    --tmpfs /tmp:rw,nosuid,nodev,mode=1777,size=64m --env HOME=/tmp/gc-home --user factory \
-    --mount "type=volume,source=$data,target=/factory,volume-nocopy,readonly" \
-    --entrypoint /usr/bin/timeout "$guarded" -k 2 40 bash -euc \
-    'exec python3 -I -c "$1" "$2"' _ \
-    "$(<"$repo/infra/operator/live-stopped-preflight-postcheck.py")" \
-    "$(<"$repo/infra/option-c/suspended-event-project.py")")
-[[ $post =~ ^[0-9a-f]{64}$ && $post != "$cid" && $post != "$job" ]] || exit 1
-inspect_created_job "$post" "$root/postcheck-inspected.json" "post-$nonce" false || exit 1
-jq -e --arg g "$guarded" '
-    .[0].State.Status=="created" and .[0].Image==$g and .[0].Config.Cmd[:5]==["-k","2","40","bash","-euc"]' \
-    "$root/postcheck-inspected.json" >/dev/null
-pause_for_supervised_start postcheck "$post" "$root/postcheck-inspected.json" || exit 1
-post_rc=0
-"${D[@]}" start -ai "$post" < "$root/expected.json" > "$root/postcheck.json" 2> "$root/postcheck.stderr" || post_rc=$?
-((post_rc == 0)) || exit "$post_rc"
-jq -e '.ok==true' "$root/postcheck.json" > /dev/null
+primary_rc=$probe_rc
+if ((primary_rc == 0 && verify_rc != 0)); then primary_rc=$verify_rc; fi
+if ((primary_rc == 0)); then
+    [[ $(<"$root/job.state") == 'exited 0' ]] || primary_rc=1
+fi
+if ((primary_rc == 0)); then
+    no_live_users || primary_rc=$?
+fi
+if ((primary_rc == 0)); then
+    phase=journal
+    journal_rc=0
+    jq -es '[.[] | select(.check=="journal")] | length==1' "$root/observations.jsonl" >/dev/null || journal_rc=1
+    if ((journal_rc == 0)); then
+        jq -c 'select(.check=="journal")|.events[]' "$root/observations.jsonl" > "$root/events.jsonl" || journal_rc=1
+    fi
+    if ((journal_rc == 0)); then
+        source infra/option-c/suspended-event-audit.sh
+        suspended_event_range stopped "$anchor" "$head" "$root/events.jsonl" > "$root/verified-event-head" || journal_rc=1
+    fi
+    if ((journal_rc == 0)); then
+        [[ -s $root/verified-event-head ]] || journal_rc=1
+    fi
+    if ((journal_rc == 0)); then
+        no_live_users || journal_rc=$?
+    fi
+    ((journal_rc == 0)) || primary_rc=$journal_rc
+fi
+finalize_stopped_preflight "$primary_rc"

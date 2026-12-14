@@ -17,9 +17,10 @@ class PreflightResultTests(unittest.TestCase):
         runner = _RUNNER.read_text()
         start = runner.index('\nno_live_users() {\n')
         stop = runner.index('\n[[ -r $probe_src ]]', start)
+        if store_state is None:
+            store_state = 'exited 0'
         if end is None:
-            marker = '\nprobe_rc=0\n' if store_state is not None else '\nphase=journal\n'
-            end = runner[runner.index(marker, stop):]
+            end = runner[runner.index('\nprobe_rc=0\n', stop):]
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             events = [] if bad_journal else [
@@ -113,20 +114,20 @@ fake_docker() {
         self.assertEqual(call.returncode, 125, call.stderr)
         self.assertEqual(result['phase'], 'store-probe')
         self.assertEqual(result['exit_code'], 125)
-        self.assertEqual(removed, [f'{1:064d}'])
+        self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
 
     def test_store_state_mismatch_stops_even_when_attachment_exits_zero(self):
         call, result, removed = self.run_exit_trap(store_state='created 0')
         self.assertEqual(call.returncode, 1, call.stderr)
         self.assertEqual(result['phase'], 'store-probe')
-        self.assertEqual(removed, [f'{1:064d}'])
+        self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
 
-    def test_rejected_journal_stops_before_postcheck(self):
+    def test_rejected_journal_still_runs_postcheck_before_exit(self):
         call, result, removed = self.run_exit_trap(bad_journal=True)
         self.assertNotEqual(call.returncode, 0)
         self.assertEqual(result['status'], 'failed')
         self.assertEqual(result['phase'], 'journal')
-        self.assertEqual(removed, [f'{1:064d}'])
+        self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
 
     def test_postcheck_drift_cannot_publish_passed_even_if_postcheck_process_exits_zero(self):
         call, result, removed = self.run_exit_trap(postcheck_ok=False)
