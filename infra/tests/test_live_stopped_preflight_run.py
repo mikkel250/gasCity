@@ -1,0 +1,280 @@
+import json
+from pathlib import Path
+import socket
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+
+_REPO = Path(__file__).resolve().parents[2]
+_RUNNER = _REPO / 'infra/operator/live-stopped-preflight-run.sh'
+
+
+class PreflightResultTests(unittest.TestCase):
+    def run_exit_trap(self, end=None, *, active_volume=False, wrong_label=False,
+                      bad_journal=False, postcheck_ok=True, store_exit=0,
+                      store_state=None, post_remove_exit=0, quiescence_exit=0):
+        # Exercise the runner's real EXIT trap without executing any live setup.
+        runner = _RUNNER.read_text()
+        start = runner.index('\nno_live_users() {\n')
+        stop = runner.index('\n[[ -r $probe_src ]]', start)
+        if end is None:
+            marker = '\nprobe_rc=0\n' if store_state is not None else '\nphase=journal\n'
+            end = runner[runner.index(marker, stop):]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events = [] if bad_journal else [
+                {'seq': 10, 'type': 'controller.started'},
+                {'seq': 11, 'type': 'storage.binding.not_configured'},
+            ]
+            observations = json.dumps({'check': 'journal', 'events': events}) + '\n'
+            (root / 'observations.jsonl').write_text(observations)
+            (root / 'fake-observations.jsonl').write_text(observations)
+            (root / 'expected.json').write_text('{}\n')
+            (root / 'fake-postcheck.json').write_text(json.dumps({'ok': postcheck_ok}) + '\n')
+            setup = r'''
+set -euo pipefail
+root=$1
+volume_in_use=$2
+job_label=$3
+probe_src=$4
+repo=$5
+store_exit=$6
+post_remove_exit=$7
+quiescence_exit=$8
+store_state=$9
+phase=store-probe
+cid=controller
+job=$(printf '%064d' 1)
+post_id=$(printf '%064d' 2)
+post=
+nonce=test
+D=(fake_docker)
+label=io.gascity.stopped-preflight
+anchor=10
+head=11
+guarded=test-image
+data=data
+home=home
+expected_stopped_state='exited 2026-12-13T21:08:42.030437092Z 2026-12-13T21:08:57.190849585Z'
+docker() { printf '%s\n' 'Real Docker is disallowed in this test' >&2; return 99; }
+fake_docker() {
+    case "$1:$2:${3-}" in
+        inspect:-f:*ExitCode*) printf '%s\n' "$store_state" ;;
+        inspect:-f:*State.Status*)
+            printf '%s\n' "$expected_stopped_state" ;;
+        inspect:-f:*Config.Labels*)
+            if [[ $4 == "$post_id" ]]; then printf '%s\n' "$job_label"
+            else printf '%s\n' "$nonce"; fi ;;
+        ps:-q:*)
+            if [[ $volume_in_use == yes ]]; then printf '%s\n' unexpected-user; fi
+            return "$quiescence_exit" ;;
+        create:-i:*) printf '%s\n' "$post_id" ;;
+        start:-ai:*)
+            if [[ $3 == "$job" ]]; then
+                printf '%s\n' "$(<"$root/fake-observations.jsonl")"
+                return "$store_exit"
+            fi
+            [[ $3 == "$post_id" ]] && printf '%s\n' "$(<"$root/fake-postcheck.json")" ;;
+        rm:-f:*)
+            if [[ $3 == "$post_id" && $post_remove_exit != 0 ]]; then return "$post_remove_exit"; fi
+            printf '%s\n' "$3" >> "$root/removed" ;;
+        *) printf 'Unexpected fake Docker call: %s\n' "$1" >&2; return 99 ;;
+    esac
+}
+'''
+            call = subprocess.run(
+                ['bash', '-c', setup + runner[start:stop] + '\n' + end,
+                 'preflight-test', tmp, 'yes' if active_volume else 'no',
+                 'unrelated' if wrong_label else 'post-test', str(_RUNNER), str(_REPO),
+                 str(store_exit), str(post_remove_exit), str(quiescence_exit), store_state or 'exited 0'],
+                cwd=_REPO, capture_output=True, text=True, timeout=10,
+            )
+            evidence = root / 'result.json'
+            self.assertTrue(evidence.is_file(), call.stderr)
+            return call, json.loads(evidence.read_text()), (root / 'removed').read_text().splitlines()
+
+    def test_late_journal_failure_cannot_publish_passed(self):
+        call, result, _ = self.run_exit_trap('phase=journal\nexit 7')
+        self.assertEqual(call.returncode, 7, call.stderr)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['phase'], 'journal')
+        self.assertEqual(result['exit_code'], 7)
+        self.assertNotIn('postcheck_readonly', result)
+
+    def test_store_start_exit_preserved_when_container_did_not_start(self):
+        call, result, removed = self.run_exit_trap(store_exit=125, store_state='created 0')
+        self.assertEqual(call.returncode, 125, call.stderr)
+        self.assertEqual(result['phase'], 'store-probe')
+        self.assertEqual(result['exit_code'], 125)
+        self.assertEqual(removed, [f'{1:064d}'])
+
+    def test_store_state_mismatch_stops_even_when_attachment_exits_zero(self):
+        call, result, removed = self.run_exit_trap(store_state='created 0')
+        self.assertEqual(call.returncode, 1, call.stderr)
+        self.assertEqual(result['phase'], 'store-probe')
+        self.assertEqual(removed, [f'{1:064d}'])
+
+    def test_rejected_journal_stops_before_postcheck(self):
+        call, result, removed = self.run_exit_trap(bad_journal=True)
+        self.assertNotEqual(call.returncode, 0)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['phase'], 'journal')
+        self.assertEqual(removed, [f'{1:064d}'])
+
+    def test_postcheck_drift_cannot_publish_passed_even_if_postcheck_process_exits_zero(self):
+        call, result, removed = self.run_exit_trap(postcheck_ok=False)
+        self.assertNotEqual(call.returncode, 0)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['phase'], 'postcheck')
+        self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
+
+    def test_lost_exclusivity_cannot_publish_passed(self):
+        call, result, _ = self.run_exit_trap('phase=final-verification\ntrue', active_volume=True)
+        self.assertNotEqual(call.returncode, 0)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['phase'], 'final-quiescence')
+
+    def test_cleanup_refuses_unowned_postcheck_and_cannot_publish_passed(self):
+        call, result, removed = self.run_exit_trap(wrong_label=True)
+        self.assertNotEqual(call.returncode, 0)
+        self.assertEqual(result['status'], 'failed')
+        self.assertEqual(result['phase'], 'probe-cleanup')
+        self.assertEqual(removed, [f'{1:064d}'])
+        self.assertNotIn('probe_removed', result)
+
+    def test_first_cleanup_exit_preserved_and_other_job_removed(self):
+        call, result, removed = self.run_exit_trap(post_remove_exit=23)
+        self.assertEqual(call.returncode, 23, call.stderr)
+        self.assertEqual(result['phase'], 'probe-cleanup')
+        self.assertEqual(result['exit_code'], 23)
+        self.assertEqual(removed, [f'{1:064d}'])
+
+    def test_cleanup_failure_does_not_replace_earlier_body_exit(self):
+        call, result, removed = self.run_exit_trap('phase=postcheck\npost=$post_id\nexit 7', post_remove_exit=23)
+        self.assertEqual(call.returncode, 7, call.stderr)
+        self.assertEqual(result['phase'], 'postcheck')
+        self.assertEqual(result['exit_code'], 7)
+        self.assertEqual(removed, [f'{1:064d}'])
+
+    def test_volume_query_exit_preserved_at_final_quiescence(self):
+        call, result, _ = self.run_exit_trap('phase=postcheck\ntrue', quiescence_exit=69)
+        self.assertEqual(call.returncode, 69, call.stderr)
+        self.assertEqual(result['phase'], 'final-quiescence')
+        self.assertEqual(result['exit_code'], 69)
+
+    def test_success_publishes_passed_only_after_both_jobs_removed(self):
+        call, result, removed = self.run_exit_trap(store_state='exited 0')
+        self.assertEqual(call.returncode, 0, call.stderr)
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(result['checks'], ['journal'])
+        self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
+
+
+_INIT_TRIO = [
+    {'Kind': 0, 'Path': '/usr'},
+    {'Kind': 0, 'Path': '/usr/sbin'},
+    {'Kind': 1, 'Path': '/usr/sbin/docker-init'},
+]
+
+
+class ProtectedImageDriftTests(unittest.TestCase):
+    def run_gate(self, body, *, api_exit=0, http_status=200, endpoint=None, raw=False):
+        # Source just the drift gate, with neither Docker nor a real HTTP client.
+        runner = _RUNNER.read_text()
+        start = runner.index('\nvalidate_protected_image_drift() {\n')
+        stop = runner.index('\nno_live_users() {\n', start)
+        with TemporaryDirectory(dir='/tmp') as tmp, socket.socket(socket.AF_UNIX) as sock:
+            sock_path = Path(tmp) / 'engine.sock'
+            sock.bind(str(sock_path))
+            setup = r'''
+set -euo pipefail
+root=$1
+fixture_endpoint=$2
+api_exit=$3
+payload=$4
+http_status=$5
+docker_context=fixture-context
+cid=$(printf '%064d' 1)
+D=(fake_docker)
+fake_docker() {
+    [[ "$*" == 'context inspect fixture-context --format {{.Endpoints.docker.Host}}' ]] || return 99
+    printf '%s\n' "$fixture_endpoint"
+}
+curl() {
+    [[ ${@: -4:1} == --unix-socket && ${@: -3:1} == "$root/engine.sock" &&
+       ${@: -1} == "http://localhost/containers/$cid/changes" ]] || return 99
+    printf '%s\n%s' "$payload" "$http_status"
+    return "$api_exit"
+}
+'''
+            call = subprocess.run(
+                ['bash', '-c', setup + runner[start:stop] + '\nrecord_protected_image_drift\n',
+                 'drift-gate-test', tmp, endpoint or f'unix://{sock_path}', str(api_exit),
+                 body if raw else json.dumps(body), str(http_status)],
+                cwd=_REPO, capture_output=True, text=True, timeout=10,
+            )
+            evidence = Path(tmp) / 'protected-image-drift.json'
+            filtered = json.loads(evidence.read_text()) if evidence.exists() and evidence.stat().st_size else None
+            return call, filtered
+
+    def test_accepts_no_protected_changes(self):
+        for body in ([], None, [{'Kind': 0, 'Path': '/tmp/unrelated'}]):
+            with self.subTest(body=body):
+                call, filtered = self.run_gate(body)
+                self.assertEqual(call.returncode, 0, call.stderr)
+                self.assertEqual(filtered, [])
+
+    def test_accepts_exact_init_changes_in_any_order_and_keeps_filtered_evidence(self):
+        for entries in (_INIT_TRIO, _INIT_TRIO[::-1]):
+            with self.subTest(entries=entries):
+                call, filtered = self.run_gate([{'Kind': 0, 'Path': '/tmp/unrelated'}, *entries])
+                self.assertEqual(call.returncode, 0, call.stderr)
+                self.assertEqual(filtered, entries)
+
+    def test_rejects_unexpected_protected_changes(self):
+        for entries in (
+            _INIT_TRIO[:2],
+            _INIT_TRIO + _INIT_TRIO[:1],
+            _INIT_TRIO[:2] + [{'Kind': 0, 'Path': '/usr/sbin/docker-init'}],
+            _INIT_TRIO + [{'Kind': 0, 'Path': '/usr/bin'}],
+            _INIT_TRIO + [{'Kind': 2, 'Path': '/opt/factory/config.toml'}],
+        ):
+            with self.subTest(entries=entries):
+                call, filtered = self.run_gate(entries)
+                self.assertEqual(call.returncode, 1, call.stderr)
+                self.assertEqual(filtered, entries)
+
+    def test_preserves_spaces_and_newlines_in_unallowed_paths(self):
+        for suffix in (' other', '\nother'):
+            with self.subTest(suffix=suffix):
+                entries = _INIT_TRIO[:2] + [{'Kind': 1, 'Path': '/usr/sbin/docker-init' + suffix}]
+                call, filtered = self.run_gate(entries)
+                self.assertEqual(call.returncode, 1, call.stderr)
+                self.assertEqual(filtered, entries)
+
+    def test_refuses_invalid_engine_responses(self):
+        for response in ('', '[] []', '[', '{}', '[{"Kind":9,"Path":"/tmp/unrelated"}]',
+                         '[{"Kind":0,"Path":"usr"}]'):
+            with self.subTest(response=response):
+                call, filtered = self.run_gate(response, raw=True)
+                self.assertNotEqual(call.returncode, 0)
+                self.assertIsNone(filtered)
+
+    def test_api_failure_does_not_accept_even_an_expected_body(self):
+        call, filtered = self.run_gate(_INIT_TRIO, api_exit=47)
+        self.assertEqual(call.returncode, 47, call.stderr)
+        self.assertIsNone(filtered)
+
+    def test_rejects_http_redirect_even_with_expected_body(self):
+        call, filtered = self.run_gate(_INIT_TRIO, http_status=302)
+        self.assertEqual(call.returncode, 1, call.stderr)
+        self.assertIsNone(filtered)
+
+    def test_declines_non_unix_docker_endpoint(self):
+        call, filtered = self.run_gate([], endpoint='tcp://127.0.0.1:2375')
+        self.assertEqual(call.returncode, 1, call.stderr)
+        self.assertIsNone(filtered)
+
+
+if __name__ == '__main__':
+    unittest.main()

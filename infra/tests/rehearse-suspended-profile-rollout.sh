@@ -371,39 +371,22 @@ SH
 event_checkpoint() {
     cursor=$(gc_test events --seq) && [[ $cursor =~ ^[0-9]+$ ]]
 }
-# Same predicate as PILOT_RUNBOOK.md "Check the suspended event range".
-live_event_gate() {
-    local start=$1 end=$2 file=$3
-    jq -es --argjson start "$start" --argjson end "$end" '
-        def integer: type == "number" and . == floor;
-        all(.[]; (.seq | integer)) and
-        ($end >= $start) and
-        (map(select(.seq > $start and .seq <= $end)) |
-          length == ($end - $start) and
-          all(to_entries[];
-            .value.seq == ($start + .key + 1) and
-            (.value.type == "controller.started" or .value.type == "storage.binding.not_configured")))
-    ' "$file"
-}
-check_events() {
-    local start=$1 end=$2 file=$3
-    live_event_gate "$start" "$end" "$file" || return 1
-    printf '%s\t%s\t%s\n' "$start" "$end" "$file" >> "$out/event-gates.txt"
-}
+# Shared with PILOT_RUNBOOK.md "Check the suspended event range".
+source infra/option-c/suspended-event-audit.sh
+source infra/tests/suspended-seed-drain.sh
+event_project_code=$(<infra/option-c/suspended-event-project.py)
 no_worker_activity() {
     local dest=$1 now
     "${D[@]}" top "$cid" -eo pid,comm,args > "$dest.processes" || return 1
-    if grep -Eq '(^|[ /])(cursor-agent|cursor-guard|claude|codex|opencode)([[:space:]]|$)|gc nudge poll .*pilot-(implementer|test-author)' "$dest.processes"; then
+    if grep -Eq "$pilot_worker_pattern|$pilot_poll_pattern" "$dest.processes"; then
         fail 'worker process present'; return 1
     fi
     [[ -n $cursor ]] || return 0
     now=$(gc_test events --seq) && [[ $now =~ ^[0-9]+$ ]] && ((now >= cursor)) || return 1
     # GC 1.5.1 only accepts --after for streaming. Read the persisted city
     # journal and require every sequence through the API head instead.
-    x jq -c --argjson start "$cursor" '
-        if (.seq|type)!="number" or .seq!=floor then error("invalid event sequence")
-        else select(.seq>$start) end | {seq,type}' "$city/.gc/events.jsonl" > "$dest.events.jsonl" &&
-        check_events "$cursor" "$now" "$dest.events.jsonl" > "$dest.no-work-events" || return 1
+    x python3 -I -c "$event_project_code" "$cursor" "$city/.gc/events.jsonl" > "$dest.events.jsonl" &&
+        record_suspended_event_range "$out/event-gates.txt" running "$cursor" "$now" "$dest.events.jsonl" > "$dest.no-work-events" || return 1
     observed_head=$now
     printf '%s\n' "$now" > "$dest.event-head"
 }
@@ -421,18 +404,11 @@ unchanged() {
     for k in guards sessions beads runs roots home; do cmp "$1.$k" "$2.$k" || return 1; done
 }
 check_stopped_events() {
-    local image=$1 dest=$2 log_end
+    local image=$1 dest=$2
     [[ -n $cursor ]] || return 0
-    job "$image" false 30 jq -c --argjson start "$cursor" '
-        if (.seq|type)!="number" or .seq!=floor then error("invalid event sequence")
-        else select(.seq>=$start) end | {seq,type}' \
+    job "$image" false 30 python3 -I -c "$event_project_code" "$cursor" \
         "$city/.gc/events.jsonl" </dev/null > "$dest.events.jsonl" &&
-    jq -es --argjson start "$cursor" '
-        def integer: type == "number" and . == floor;
-        length>0 and .[0].seq==$start and all(.[]; (.seq | integer))' "$dest.events.jsonl" >/dev/null &&
-    log_end=$(jq -ser '.[-1].seq' "$dest.events.jsonl") && [[ $log_end =~ ^[0-9]+$ ]] &&
-    jq -es --argjson log_end "$log_end" 'all(.[]; .seq <= $log_end)' "$dest.events.jsonl" >/dev/null &&
-    ((log_end >= ${observed_head:-cursor})) && check_events "$cursor" "$log_end" "$dest.events.jsonl" > "$dest.no-work-events"
+    record_suspended_event_range "$out/event-gates.txt" stopped "$cursor" "${observed_head:-$cursor}" "$dest.events.jsonl" > "$dest.no-work-events"
 }
 check_stopped() {
     local image=$1 snapshot=$2 dest=$3
@@ -595,9 +571,11 @@ prepared=$run
 gc_test suspend --json > "$log/$phase.suspend"; paused; await_idle; check_refs
 x mkdir -p "$state/history"
 x sh -ec 'printf "synthetic prior incident\n" > "$1/preserved-fixture.txt"' _ "$state/history"
-# A seed session may close before its asynchronous start call resolves.
-# Stop that controller before beginning the strict no-activity interval.
-# Check boot/suspension again and compare the full seed evidence after restart.
+# Session closure can precede process exit. Give the disposable seed up to
+# 30 seconds of polling before requiring a clean pre-stop observation.
+wait_for_seed_nudge_drain "$log/seed.drain.processes" 16 "${D[@]}" top "$cid" -eo pid,comm,args
+# Start the strict no-activity interval only after stopping the seed and
+# verifying suspension and the full seed evidence again after restart.
 observe "$log/seed.before-stop"
 stop_controller
 phase=guarded-recheck
@@ -777,9 +755,25 @@ done
 pair "$profile_candidate" verify-migrated < "$backup" > "$log/drift.not-restored"
 finish_fixture
 phase=event-audit
-[[ -s $out/event-gates.txt ]]
-while IFS=$'\t' read -r start end file; do
-    [[ $start =~ ^[0-9]+$ && $end =~ ^[0-9]+$ && -f $file ]] || { fail "retained journal is incomplete: $file"; exit 1; }
-    live_event_gate "$start" "$end" "$file" >/dev/null || { fail "retained events rejected: $file"; exit 1; }
-done < "$out/event-gates.txt"
+# Require every observation in order, not just the rows still in the index.
+audit_suspended_event_ranges "$out/event-gates.txt" \
+    "running:$out/paused/base.events.jsonl" \
+    "running:$out/paused/base.after-interval.final.events.jsonl" \
+    "stopped:$out/paused/base.after-interval.stopped.events.jsonl" \
+    "stopped:$out/paused/after-dispatch-refusals.events.jsonl" \
+    "stopped:$out/paused/interrupted.before-recover.events.jsonl" \
+    "stopped:$out/paused/before-install.events.jsonl" \
+    "stopped:$out/paused/candidate.stopped.events.jsonl" \
+    "running:$out/paused/candidate.first.events.jsonl" \
+    "running:$out/paused/candidate.last.events.jsonl" \
+    "running:$out/paused/bad-candidate.final.events.jsonl" \
+    "stopped:$out/paused/bad-candidate.stopped.events.jsonl" \
+    "stopped:$out/paused/before-rollback.events.jsonl" \
+    "stopped:$out/paused/rollback.stopped.events.jsonl" \
+    "running:$out/paused/rollback.first.events.jsonl" \
+    "running:$out/paused/rollback.last.events.jsonl" \
+    "running:$out/paused/rollback.final-check.final.events.jsonl" \
+    "stopped:$out/paused/rollback.final-check.stopped.events.jsonl" \
+    "stopped:$out/paused/rollback.after-stop.events.jsonl" \
+    "running:$out/fake/drift.final.events.jsonl"
 echo 'PASS: stopped-volume preflight; exact suspended upgrade, recovery and rollback; separate migrated fake workflow.' | tee "$out/result.txt"

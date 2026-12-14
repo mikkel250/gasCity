@@ -1,0 +1,220 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+city = Path('/factory/city')
+pilot = Path('/factory/pilot')
+runs = Path('/factory/pilot-runs')
+
+ALLOWED_STDERR_EXACT = frozenset({'gc bd: answering from the city store'})
+TMUX_CACHE_STDERR = re.compile(
+    r'^(?:.*\btmux state cache: refresh failed in [\d.]+ms: .*no tmux server running|'
+    r'.*tmux state cache: refresh failed\b.*\bno tmux server running)\s*$'
+)
+
+
+def allowed_stderr_line(line: str) -> bool:
+    if line in ALLOWED_STDERR_EXACT:
+        return True
+    return TMUX_CACHE_STDERR.match(line) is not None
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def directory(p):
+    require(stat.S_ISDIR(p.lstat().st_mode), f'not a plain directory: {p.name}')
+
+
+def file_entry(p):
+    s = p.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1, f'not a plain file: {p.name}')
+    return {'sha256': hashlib.sha256(p.read_bytes()).hexdigest(), 'meta': {
+        'uid': s.st_uid, 'gid': s.st_gid, 'mode': stat.S_IMODE(s.st_mode), 'mtime_ns': s.st_mtime_ns}}
+
+
+def _redact_cli_output(stdout: bytes, stderr: bytes) -> str:
+    stderr_text = stderr.decode('utf-8', 'replace')[:400]
+    digest = hashlib.sha256(stdout).hexdigest()[:16] if stdout else 'empty'
+    return f'stderr={stderr_text!r}; stdout_bytes={len(stdout)}; stdout_sha256_prefix={digest}'
+
+
+def cli(label, *args):
+    try:
+        proc = subprocess.run(
+            args, capture_output=True, check=False, timeout=12, start_new_session=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if getattr(exc, 'pid', None):
+            try:
+                os.killpg(os.getpgid(exc.pid), signal.SIGKILL)
+            except OSError:
+                pass
+        raise ValueError(f'{label}: unavailable or timed out') from None
+    except OSError:
+        raise ValueError(f'{label}: unavailable or timed out') from None
+    if proc.returncode != 0:
+        error = proc.stderr.lower()
+        reason = next((msg.decode() for msg in (b'read-only file system', b'connection refused',
+                      b'no tmux server', b'permission denied', b'no such file') if msg in error), 'unclassified CLI failure')
+        raise ValueError(
+            f'{label}: exit {proc.returncode} ({reason}); {_redact_cli_output(proc.stdout, proc.stderr)}'
+        )
+    stderr = [s for s in proc.stderr.decode('utf-8', 'replace').splitlines() if s.strip()]
+    unexpected = [s for s in stderr if not allowed_stderr_line(s)]
+    if unexpected:
+        raise ValueError(
+            f'{label}: unexpected diagnostic; completeness not established '
+            f'(stderr={unexpected!r}; {_redact_cli_output(proc.stdout, proc.stderr)})'
+        )
+    return proc.stdout
+
+
+def gc(label, *args):
+    return json.loads(cli(label, 'gc', '--city', str(city), *args))
+
+
+def emit(check, **observations):
+    print(json.dumps({'check': check, **observations}, sort_keys=True), flush=True)
+
+
+def project_journal(prior, anchor, observed_head, collect):
+    journal = city / '.gc/events.jsonl'
+    require(stat.S_ISREG(journal.lstat().st_mode), 'journal not a plain file')
+    prefix = hashlib.sha256()
+    with journal.open('rb') as source:
+        def with_prefix_hash():
+            for n, line in enumerate(source, 1):
+                if n <= prior['journal']['records']:
+                    prefix.update(line)
+                yield line
+
+        projected = collect(with_prefix_hash(), anchor)
+    require(prefix.hexdigest() == prior['journal']['sha256'], 'journal prefix differs from last stopped snapshot')
+    require(len(projected) == 3 and projected[0]['seq'] == anchor and projected[1:] == prior['expected_events'],
+            'journal tail differs from last verified stop')
+    require(projected[-1]['seq'] == observed_head, 'journal differs from last observed API head')
+    return projected
+
+
+def main():
+    prior = json.load(sys.stdin)
+    ns = {'__name__': 'preflight_projector'}
+    exec(sys.argv[1], ns)
+    anchor, previous_api_head = int(sys.argv[2]), int(sys.argv[3])
+    for p in (Path('/factory'), city, pilot, runs, city / '.gc', city / '.gc/runtime'):
+        directory(p)
+    for name in ('.city-bootstrap-pending', '.pilot-bootstrap-pending'):
+        require(not os.path.lexists(Path('/factory') / name), 'bootstrap pending')
+    require(not os.path.lexists(city / '.gc/runtime/option-c-pair.interruption.json'), 'migration intent present')
+    require(file_entry(city / '.gc/factory-bootstrap-complete') == prior['bootstrap'], 'bootstrap marker changed')
+    suspended = city / '.gc/runtime/suspension-state.json'
+    require(file_entry(suspended) == prior['suspension'], 'suspension file changed')
+    require(json.loads(suspended.read_bytes())['city']['suspended'] is True, 'city not suspended')
+    state = city / '.gc/runtime/cursor-guard'
+    if os.path.lexists(state):
+        directory(state)
+    for name in ('hold', 'inflight', 'history'):
+        require(not os.path.lexists(state / name), f'guard {name} present')
+    for rel, expected in prior['protected'].items():
+        p = city / rel
+        require(p.resolve(strict=True) == p, f'protected path contains a symlink: {rel}')
+        require(file_entry(p) == expected, f'guarded preimage differs: {rel}')
+    orig_cfg = file_entry(city / 'city.toml')
+    require(orig_cfg == prior['installation_config'], 'city.toml differs from authorized install')
+    emit('guarded-files', count=len(prior['protected']), suspended=True, latches=0, history_present=False)
+
+    journal = city / '.gc/events.jsonl'
+    require(stat.S_ISREG(journal.lstat().st_mode), 'journal not a plain file')
+
+    refs = {ref: cli(f'pilot {ref}', 'git', '-C', str(pilot), 'rev-parse', '--verify', f'{ref}^{{commit}}').decode().strip()
+            for ref in ('HEAD', 'refs/heads/main')}
+    require(refs == prior['refs'], 'pilot refs changed')
+    rigs = gc('rig list', 'rig', 'list', '--json')['rigs']
+    require(len(rigs) == prior['rigs']['total'] and [r['path'] for r in rigs if r['name'] == 'pilot'] == [str(pilot)],
+            'pilot rig identity drift')
+    emit('pilot', refs=refs, rig_path=str(pilot), rig_count=len(rigs))
+
+    prior_by_name = {r['run']: r for r in prior['runs']}
+    entries = {p.name: p for p in runs.iterdir()}
+    if 'launch.lock' in entries:
+        file_entry(entries.pop('launch.lock'))
+    require(entries.keys() == prior_by_name.keys(), 'run inventory changed')
+    for name, path in sorted(entries.items()):
+        directory(path)
+        directory(path / 'artifacts')
+        for pending in ('.events-after.tmp', 'dispatch.json.tmp', 'cook.json', 'events-after'):
+            require(not os.path.lexists(path / pending), f'unexpected launch evidence in {name}')
+        expected = prior_by_name[name]
+        require(expected['kind'] == 'sling', 'unexpected baseline dispatch shape')
+        artifact_files = set()
+        for artifact in (path / 'artifacts').rglob('*'):
+            if not stat.S_ISDIR(artifact.lstat().st_mode):
+                file_entry(artifact)
+                artifact_files.add(str(artifact.relative_to(path)))
+        require(set(expected['files']) == artifact_files | {'dispatch.json', 'manifest.json'}, f'artifact inventory differs in {name}')
+        for rel, entry in expected['files'].items():
+            require(file_entry(path / rel) == entry, f'run evidence changed in {name}/{rel}')
+        dispatch = json.loads((path / 'dispatch.json').read_bytes())
+        require(dispatch.get('workflow_id') == expected['root'], f'root identity changed in {name}')
+    emit('filesystem-runs', count=len(entries), prepared_only=0, kinds=['sling'])
+
+    resolved = gc('provider explain', 'config', 'explain', '--provider', 'cursor', '--json')['resolved']
+    require(resolved.get('command') == '/opt/factory/pilot-workflow/cursor-guard', 'unexpected provider route')
+    provider_digest = hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    formula_sources = gc('formula list', 'formula', 'list', '--json')
+    formulas = ('catalog-cli', 'catalog-whitespace')
+    for formula in formulas:
+        source = f'{city}/formulas/{formula}.formula.toml'
+        require([f['source'] for f in formula_sources['formulas'] if f['name'] == formula] == [source],
+                f'unexpected source for {formula}')
+        compiled = gc('formula show', 'formula', 'show', formula, '--json')
+        paths = [step['metadata'].get('gc.check_path') for step in compiled['steps']
+                 if (step.get('metadata') or {}).get('gc.check_mode') == 'exec']
+        require(paths == [f'{city}/assets/pilot/check-red', f'{city}/assets/pilot/check-green'],
+                f'unexpected check path for {formula}')
+    emit('guarded-routing', provider_digest=provider_digest, formula_count=len(formulas))
+
+    # Do not substitute filesystem evidence for an authoritative store response.
+    sessions = gc('session list', 'session', 'list', '--state', 'all', '--json')['sessions']
+    require(isinstance(sessions, list) and all(s.get('closed') is True or s.get('state') == 'closed' for s in sessions),
+            'active, sleeping or unclassified sessions')
+    emit('session-store', records=len(sessions), nonclosed=0)
+    beads = gc('bead list', 'bd', 'list', '--all', '--limit', '0', '--json')
+    require(isinstance(beads, list) and all(b.get('status') == 'closed' for b in beads),
+            'open, queued or unclassified bead records')
+    roots = [b for b in beads if (b.get('metadata') or {}).get('gc.kind') == 'workflow']
+    require(len(roots) == len(prior_by_name) and len({r['id'] for r in roots}) == len(roots), 'ambiguous workflow inventory')
+    for root in roots:
+        md = root['metadata']
+        run = prior_by_name.get(md.get('gc.var.run'))
+        require(run is not None and root['id'] == run['root'] and md.get('gc.formula_name') == run['formula'],
+                'authoritative root does not match filesystem inventory')
+        require(md.get('gc.outcome') == 'pass', 'outcome differs from verified prior run evidence')
+    emit('workflow-queue-store', roots=len(roots), beads=len(beads), nonclosed=0)
+
+    projected = project_journal(prior, anchor, previous_api_head, ns['collect'])
+    emit('journal', anchor=anchor, observed_head=previous_api_head, events=projected,
+         journal_sha256=hashlib.sha256(json.dumps(projected, separators=(',', ':')).encode()).hexdigest())
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except ValueError as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            print('preflight stopped: invalid JSON in probe evidence', file=sys.stderr)
+        else:
+            print(f'preflight stopped: {exc}', file=sys.stderr)
+        sys.exit(1)
+    except (AttributeError, KeyError, OSError, TypeError) as exc:
+        print(f'preflight stopped: {type(exc).__name__} while inspecting evidence', file=sys.stderr)
+        sys.exit(1)

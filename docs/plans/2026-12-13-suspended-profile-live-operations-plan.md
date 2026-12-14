@@ -1,0 +1,13 @@
+# Suspended Composer profile: live operations plan
+
+**Proposed, not authorized.** Start with a read-only live preflight after the owner confirms. This plan does not authorize maintenance, dispatch release, or changes to the live city. Use the [merged runbook](../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) for commands and stop conditions, the [rollout plan](2026-12-08-1853-feat-suspended-profile-rollout-plan.md) for requirements, and the [offline evidence](../evidence/suspended-profile-rollout/README.md) for the exact image IDs. Do not substitute tags, the fresh-volume candidate, or the stock seed.
+
+| Step | Evidence and decision |
+| --- | --- |
+| 1. Read-only preflight, after confirmation | Verify the current Docker context, project, service, container ID and start time, both volume identities, both pinned images, and the actual guarded preimage. Verify persisted suspension, quiescence, and guard state. Reconcile every confirmed run one-to-one against GC and list prepared-only directories separately. Preserve outcomes, gate files, and explicit absences. Record redacted evidence and stop on ambiguity, drift, activity, or missing proof. Do not prepare, launch, wake, resume, or invoke Cursor. |
+| 2. Request maintenance approval | Only after preflight passes, present the exact candidate and rollback image IDs, config pair, maintenance window, and rollback conditions. Repeat preflight in that window. Neither PR merge nor preflight grants permission to install. |
+| 3. Cut over while suspended, only if approved | Follow the runbook's stop, stopped-volume checks, private preimage capture, pairing, and create–inspect–start sequence. Verify health, exact protected formula sources and compiled gate paths, profile and guard, suspension, pilot refs, full inventory, and no work over the prescribed reconcile interval. Keep dispatch suspended. |
+| 4. Stop or roll back if acceptance fails | Stop the candidate. Restore and restart the guarded pair only if the runbook's rollback prerequisites still hold. If work started, evidence is incomplete, or state is unknown, leave stopped and report. Preserve both volumes in all cases. |
+| 5. Decide on dispatch separately | Report the actual installed image/config and verification evidence. Ask for a separate release decision and any separately approved verification workload. Do not resume as part of maintenance. |
+
+The next session should cover Step 1 only unless the owner later approves more. Use the original guarded installation record to verify what is installed, not a new backup taken from an unexplained state.
