@@ -1,0 +1,14 @@
+{
+  "repo": "/absolute/path/to/gasCity",
+  "docker_context": "desktop-linux",
+  "cid": "64-hex-char-controller-container-id",
+  "guarded_image": "sha256:…",
+  "candidate_image": "sha256:…",
+  "data_volume": "gascity-factory_city-data",
+  "home_volume": "gascity-factory_city-home",
+  "baseline_evidence": "/path/to/prior-stopped-preflight-evidence",
+  "last_live_preflight": "/path/to/guarded-live-preflight-evidence",
+  "install_evidence": "/path/to/worker-guard-install-evidence",
+  "controller_stopped_state": "exited <StartedAt> <FinishedAt>",
+  "installation_config_sha256": "64-hex-sha256-of-authorized-city.toml"
+}
