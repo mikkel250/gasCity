@@ -12,7 +12,8 @@ _RUNNER = _REPO / 'infra/operator/live-stopped-preflight-run.sh'
 class PreflightResultTests(unittest.TestCase):
     def run_exit_trap(self, end=None, *, active_volume=False, wrong_label=False,
                       bad_journal=False, postcheck_ok=True, store_exit=0,
-                      store_state=None, post_remove_exit=0, quiescence_exit=0):
+                      store_state=None, post_remove_exit=0, quiescence_exit=0,
+                      auto_start=True, store_job_status='exited'):
         # Exercise the runner's real EXIT trap without executing any live setup.
         runner = _RUNNER.read_text()
         start = runner.index('\nno_live_users() {\n')
@@ -57,7 +58,8 @@ guarded=test-image
 data=data
 home=home
 expected_stopped_state='exited 2026-12-13T21:08:42.030437092Z 2026-12-13T21:08:57.190849585Z'
-GC_STOPPED_PREFLIGHT_AUTO_START=1
+store_job_status=''' + repr(store_job_status) + r'''
+store_status_seen_running=0
 job_fixture='[{"State":{"Status":"created"},"Image":"test-image","Config":{"User":"factory","Labels":{"io.gascity.stopped-preflight":"test"},"Entrypoint":["/usr/bin/timeout"],"Cmd":["-k","2","100","bash","-euc"]},"HostConfig":{"NetworkMode":"none","ReadonlyRootfs":true,"Privileged":false,"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges:true"],"LogConfig":{"Type":"none"},"PortBindings":{},"Tmpfs":{"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"}},"Mounts":[{"Type":"volume","Name":"data","Destination":"/factory","RW":true}]}]'
 docker() { printf '%s\n' 'Real Docker is disallowed in this test' >&2; return 99; }
 fake_docker() {
@@ -71,7 +73,15 @@ fake_docker() {
             if [[ ${4-} == "$job" ]]; then printf '%s\n' "$store_state"; return 0; fi
             printf '%s\n' "$store_state" ;;
         inspect:-f:*State.Status*)
-            if [[ ${4-} == "$job" ]]; then printf '%s\n' exited; return 0; fi
+            if [[ ${4-} == "$job" ]]; then
+                if [[ $store_job_status == running_once && store_status_seen_running -eq 0 ]]; then
+                    store_status_seen_running=1
+                    printf '%s\n' running
+                    return 0
+                fi
+                printf '%s\n' exited
+                return 0
+            fi
             printf '%s\n' "$expected_stopped_state" ;;
         inspect:-f:*Config.Labels*)
             if [[ $4 == "$post_id" ]]; then printf '%s\n' "$job_label"
@@ -94,12 +104,16 @@ fake_docker() {
     esac
 }
 '''
+            if auto_start:
+                setup += 'GC_STOPPED_PREFLIGHT_AUTO_START=1\n'
+            setup += 'GC_STOPPED_PREFLIGHT_STORE_QUIESCE_SECONDS=5\n'
             call = subprocess.run(
                 ['bash', '-c', setup + runner[start:stop] + '\n' + end,
                  'preflight-test', tmp, 'yes' if active_volume else 'no',
                  'unrelated' if wrong_label else 'post-test', str(_RUNNER), str(_REPO),
                  str(store_exit), str(post_remove_exit), str(quiescence_exit), store_state or 'exited 0'],
-                cwd=_REPO, capture_output=True, text=True, timeout=10,
+                cwd=_REPO, capture_output=True, text=True, timeout=15,
+                stdin=subprocess.DEVNULL if not auto_start else None,
             )
             evidence = root / 'result.json'
             self.assertTrue(evidence.is_file(), call.stderr)
@@ -181,6 +195,27 @@ fake_docker() {
         self.assertEqual(result['checks'], ['journal'])
         self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
 
+    def test_non_tty_without_auto_start_rejects_supervised_start(self):
+        call, _, _ = self.run_exit_trap(
+            end='pause_for_supervised_start store-probe "$job" "$root/job-inspected.json"\n',
+            auto_start=False,
+        )
+        self.assertNotEqual(call.returncode, 0)
+        self.assertIn('GC_STOPPED_PREFLIGHT_AUTO_START=1', call.stderr)
+
+    def test_running_store_probe_quiesces_before_postcheck(self):
+        call, result, removed = self.run_exit_trap(store_job_status='running_once')
+        self.assertEqual(call.returncode, 0, call.stderr)
+        self.assertEqual(result['status'], 'passed')
+        self.assertCountEqual(removed, [f'{1:064d}', f'{2:064d}'])
+
+    def test_inspect_job_state_status_uses_container_id_not_dash_f(self):
+        """Regression: inspect -f must target the store job container id (${4-} in fake_docker)."""
+        runner = _RUNNER.read_text()
+        anchor = runner.index('ensure_owned_store_probe_stopped()')
+        snippet = runner[anchor:runner.index('write_result()', anchor)]
+        self.assertIn("inspect -f '{{.State.Status}}' \"$job\"", snippet)
+
 
 _INIT_TRIO = [
     {'Kind': 0, 'Path': '/usr'},
@@ -242,6 +277,11 @@ curl() {
                 call, filtered = self.run_gate([{'Kind': 0, 'Path': '/tmp/unrelated'}, *entries])
                 self.assertEqual(call.returncode, 0, call.stderr)
                 self.assertEqual(filtered, entries)
+
+    def test_rejects_partial_init_trio(self):
+        call, filtered = self.run_gate(_INIT_TRIO[:2])
+        self.assertEqual(call.returncode, 1, call.stderr)
+        self.assertEqual(filtered, _INIT_TRIO[:2])
 
     def test_rejects_unexpected_protected_changes(self):
         for entries in (

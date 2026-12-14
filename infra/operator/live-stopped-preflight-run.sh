@@ -119,7 +119,8 @@ pause_for_supervised_start() {
 }
 
 ensure_owned_store_probe_stopped() {
-    local deadline=$((SECONDS + 120)) status
+    local wait_seconds=${GC_STOPPED_PREFLIGHT_STORE_QUIESCE_SECONDS:-120} status
+    local deadline=$((SECONDS + wait_seconds))
     [[ -n $job && $job =~ ^[a-f0-9]{64}$ ]] || return 0
     while ((SECONDS < deadline)); do
         status=$("${D[@]}" inspect -f '{{.State.Status}}' "$job" 2>/dev/null) || return 1

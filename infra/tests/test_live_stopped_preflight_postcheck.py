@@ -57,6 +57,7 @@ class PostcheckExitTests(unittest.TestCase):
             raise SystemExit(code)
 
         with mock.patch.object(sys, 'stdin', io.StringIO(json.dumps(self._prior()))), \
+             mock.patch.object(sys, 'stdout', io.StringIO()), \
              mock.patch.object(sys, 'argv', ['postcheck.py', self.projector]), \
              mock.patch.object(sys, 'exit', capture_exit), \
              mock.patch.object(self.mod, 'file_entry', return_value={'sha256': 'drift', 'meta': {}}), \
