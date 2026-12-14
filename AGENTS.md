@@ -29,7 +29,7 @@ This governs host-side engineering only; it never changes factory worker models 
 ## Roadmap and source of truth
 
 - Use `gas_city_software_factory_setup_brief.md` for goals, settled decisions, phase acceptance criteria, and approval boundaries. Distinguish decisions from proposals, experiments, and historical research. The owner's current explicit direction governs changes to those decisions.
-- Use `FACTORY_SETUP.md` for concise, reproducible setup and verified checkpoints; use `PILOT_RUNBOOK.md` for operating commands, workload contracts, evidence inspection, and recovery.
+- Use `FACTORY_SETUP.md` for concise, reproducible setup and verified checkpoints; use `PILOT_RUNBOOK.md` for operating commands, workload contracts, evidence inspection, and recovery; use `docs/OPERATOR_POLICY.md` for live staging, volume backup, clone-first rollout, and standing maintenance autonomy tiers.
 - Verify installed CLI capabilities and actual configuration before relying on syntax or assumptions. Inspect the relevant slice; do not repeat a broad discovery pass at every step.
 - `docs/solutions/` is the documented solutions store. Its YAML frontmatter (`module`, `tags`, `problem_type`) helps find relevant lessons when implementing or debugging in a documented area.
 - See `CODING_STANDARDS.md` for factory coding rules and `REVIEW.md` for review priorities.
@@ -51,6 +51,22 @@ This governs host-side engineering only; it never changes factory worker models 
 - Start from up-to-date `main`, but work on a short-lived branch. Use one PR for changes that need to be tested and landed together.
 - Avoid stacked PRs by default. When a prerequisite can land independently, let the owner merge it first, then start dependent work from the updated `main`. For an existing stack, integrate in dependency order and rerun the relevant checks on the combined changes before merge.
 - Merge approval is not rollout approval. Installing changes on the live city and releasing dispatch remain separate decisions.
+
+## Live maintenance staging (owner policy)
+
+Follow `docs/OPERATOR_POLICY.md`. Summary:
+
+1. **Before any live maintenance write:** stopped controller + volume snapshot (or manifest) under `~/.local/state/gascity/backups/<timestamp>/` with recorded volume IDs and image IDs (`infra/operator/volume-snapshot.sh`).
+2. **First live apply** of a new maintenance procedure: only after the **same procedure succeeded once** on a **staging clone** (`gascity-factory-staging` and `infra/operator/compose-staging.yaml`).
+3. **Restore drill** on staging only: quarterly or before the first live apply of a new procedure class (`gc doctor`, spot-check a completed `run-*`).
+
+**Standing autonomy tiers** (report evidence paths; do not restate “not installed” on read-only preflight):
+
+- **Tier A — proceed without asking:** setup-repo work, `infra/tests/*` disposable rehearsals, stopped preflight (observe-only), Rule 1 snapshots while live is already stopped.
+- **Tier B — proceed without asking:** run the full maintenance recipe on **staging clone** after offline rehearsal + stopped preflight; restore drills on staging.
+- **Tier C — owner explicit approval per window:** first live apply of a new procedure class; live maintenance without a fresh Rule 1 snapshot; restore onto **live** volume names; dispatch release; live provider/model/profile changes; `docker compose down --volumes` or other destructive volume operations.
+
+Narrow runbook backups (for example `config-pair.py backup`) remain mandatory where documented, in addition to volume snapshots.
 
 ## Protect the existing factory
 

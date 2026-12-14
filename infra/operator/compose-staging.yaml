@@ -1,0 +1,19 @@
+# Staging factory: same service definition as live, different Compose project volumes.
+# Use only with copied data (see docs/OPERATOR_POLICY.md). Example:
+#
+#   docker --context desktop-linux compose --env-file /dev/null \
+#     -p gascity-factory-staging \
+#     -f compose.yaml -f infra/operator/compose-staging.yaml \
+#     up -d --wait --wait-timeout 180
+#
+name: gascity-factory-staging
+
+services:
+  city:
+    volumes:
+      - city-data:/factory
+      - city-home:/home/factory
+
+volumes:
+  city-data:
+  city-home:
