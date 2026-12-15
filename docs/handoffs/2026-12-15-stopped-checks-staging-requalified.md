@@ -12,6 +12,8 @@ branch: "fix/rule1-volume-snapshot"
 head: "bb5be25fb727fedde5d963c03f7ab9664b77277df8cf8499467617175734ba6b"
 ---
 
+> **Superseded for resume (2026-12-15):** [Tier C stopped at host routing](2026-12-15-tier-c-stopped-at-host-routing.md). [Tier C approval request](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off) and [live operations plan](../plans/2026-12-13-suspended-profile-live-operations-plan.md). This document keeps the staging requalification record and evidence paths only.
+
 ## Completed
 
 - The owner approved qualifying the stopped-state checks on disposable volumes and on staging if required. Plan and implementation reviews are recorded separately in the [host review log](../evidence/host-review-log.md). The implementation review required repeating the staging round trip. It did not approve live operations.

@@ -12,6 +12,8 @@ branch: "fix/rule1-volume-snapshot"
 head: "bb5be25fb727fedde5d963c03f7ab9664b77277df8cf8499467617175734ba6b"
 ---
 
+> **Historical (resolved on `main`, [PR #14](https://github.com/mikkel250/gasCity/pull/14)):** The proposed healthcheck split passed review, staging rehearsal, [read-only live preflight](2026-12-15-read-only-live-preflight-passed.md), and [Rule 3 archive recovery](2026-12-15-rule3-archive-recovery-passed.md). Resume from [Tier C stopped at host routing](2026-12-15-tier-c-stopped-at-host-routing.md) and the [live operations plan](../plans/2026-12-13-suspended-profile-live-operations-plan.md), not from this failed parity attempt.
+
 ## What stopped the preflight
 
 The owner authorized a read-only live preflight after the [staging requalification handoff](2026-12-15-stopped-checks-staging-requalified.md). On `desktop-linux`, the stopped `gascity-factory` controller and both live volume identities matched their recorded baselines. Both pinned Linux arm64 images were available. The guarded and candidate runbook renders used the expected volumes and network, published no ports, and differed from each other only by image.

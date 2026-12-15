@@ -12,6 +12,8 @@ branch: "chore/host-workflow-and-ops-docs"
 head: "c7816241976657f8b74c1f033ace561c85afe9898472b593ee2ac3262d50e7a0"
 ---
 
+> **Historical:** PRs #11–#14 are merged; resume from [Tier C stopped at host routing](2026-12-15-tier-c-stopped-at-host-routing.md), not this pre-merge review slice.
+
 ## Where work stands
 
 - [PR #11](https://github.com/mikkel250/gasCity/pull/11) is open against `main` at `e121851`, after `cacc59f` (Rule 1 snapshot and clone tooling) and `7e74b88` (stopped-rollout checks). GitHub reports it can merge cleanly; the listed CodeRabbit check was skipped. That does not clear the local review findings or verify the follow-up patch.
