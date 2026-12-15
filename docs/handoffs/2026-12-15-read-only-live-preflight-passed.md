@@ -9,7 +9,7 @@ resume_focus: "Verify the stopped target and review the exact Tier C scope with 
 repository: "gasCity"
 repo_root_sha: "fa01f28bd755a86020cd1d41b15c49acd936defa688bdb835fe6ca6a1455f0cd"
 branch: "chore/phase-specific-rollout-healthchecks"
-head: "39a92fffcf89c244250e28f593828367e3460473daa30de11ae9c4e0e2124fd1"
+head: "dc3f2bbf28a29ac1f08f8acf6cb9a2c35efd2d9b68168c489f9f2960e0d8e04a"
 ---
 
 ## Where things stand
@@ -27,4 +27,6 @@ head: "39a92fffcf89c244250e28f593828367e3460473daa30de11ae9c4e0e2124fd1"
 
 ## Checkout and verification
 
-The rollout changes are **uncommitted and unpublished** in this worktree. A fresh checkout at `39a92ff` does not contain them. Inspect and preserve the diff before switching branches. The rollout slice touches `PILOT_RUNBOOK.md`, the live operations plan, `stopped-operator-checks.md`, `host-review-log.md`, and `infra/tests/rehearse-suspended-profile-rollout.sh`. The worktree also has separate edits in `AGENTS.md`, `docs/HOST_CURSOR_CLI.md` and `gas_city_software_factory_setup_brief.md`; keep those out of a rollout-only commit unless the owner directs otherwise. No commit or push was made. The last focused checks passed: 45 stopped-preflight Python tests, 47 suspended-event cases, rollout helper unit checks, `bash -n`, and `git diff --check`.
+Resume from the rollout procedure in [PR #14](https://github.com/mikkel250/gasCity/pull/14). The `head` above identifies the published PR snapshot used for review, not a merge commit. Check the PR for follow-up fixes before using its runbook or live operations plan.
+
+Historical verification for this handoff: 45 stopped-preflight Python tests, 47 suspended-event cases, rollout helper unit checks, `bash -n`, and `git diff --check` passed. The operational receipts above describe past checks, not a fresh verification of the resumed checkout or target.

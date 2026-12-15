@@ -251,14 +251,32 @@ trap cleanup EXIT
 trap 'writable_postcheck_recovery 130' INT
 trap 'writable_postcheck_recovery 143' TERM
 
-[[ -r $probe_src ]] || exit 1
-[[ -r $event_audit ]] || exit 1
-# shellcheck source=infra/option-c/suspended-event-audit.sh
-source "$event_audit"
-[[ $(docker context show) == "$docker_context" ]] || exit 1
-no_live_users
-"${D[@]}" inspect "$cid" | jq -e --arg c "$cid" --arg g "$guarded" --arg d "$data" --arg h "$home" \
+inspect_stopped_controller() {
+    # candidate.compose.json is the render from the original guarded installation.
+    "${D[@]}" inspect "$cid" | jq -e --arg c "$cid" --arg g "$guarded" --arg d "$data" --arg h "$home" \
     --slurpfile install "$install/candidate.compose.json" '
+    # Compose renders short durations as strings; Docker inspect reports integer ns.
+    # Accept single-unit renders exactly representable in ns. Fail closed on other formats.
+    def ns:
+        if type != "string" then error("expected Compose duration string") else
+            capture("\\A(?<whole>[0-9]+)(?:[.](?<fraction>[0-9]+))?(?<unit>ns|µs|ms|s)\\z") // error("unsupported Compose duration")
+        end |
+        (.unit | {"ns":0,"µs":3,"ms":6,"s":9}[.]) as $scale |
+        (.fraction // "") as $fraction |
+        if ($fraction | length) > $scale then error("sub-nanosecond Compose duration") else
+            (.whole + (($fraction + "000000000")[:$scale]) | tonumber) |
+            if . <= 9007199254740991 then . else error("Compose duration exceeds exact jq integer range") end
+        end;
+    def matches_healthcheck($render):
+        (if has("StartInterval") then . else . + {StartInterval:0} end) as $actual |
+        $render | type=="object" and
+        (keys - ["disable","interval","retries","start_interval","start_period","test","timeout"] == []) and
+        (if has("disable") then .disable==false else true end) and
+        (.test | type=="array" and length>1 and .[0]=="CMD" and all(.[]; type=="string")) and
+        (.retries | type=="number" and .>0 and .<=2147483647 and .==floor) and
+        ({Test:.test, Interval:(.interval | ns), Timeout:(.timeout | ns), Retries:.retries,
+          StartPeriod:(.start_period | ns), StartInterval:(if has("start_interval") then .start_interval | ns else 0 end)} as $expected |
+         $expected.Interval>0 and $expected.Timeout>0 and $actual==$expected);
     .[0] as $x | length==1 and $x.Id==$c and $x.Name=="/gascity-factory-city-1" and
     $x.Image==$g and $x.State.Status=="exited" and
     $x.Config.Labels["com.docker.compose.project"]=="gascity-factory" and
@@ -270,9 +288,19 @@ no_live_users
     ($x.HostConfig.PortBindings // {})=={} and $x.HostConfig.Init==true and
     $x.HostConfig.Privileged==false and $x.HostConfig.CapDrop==["ALL"] and
     $x.HostConfig.SecurityOpt==["no-new-privileges:true"] and $x.HostConfig.RestartPolicy.Name=="no" and
-    $x.Config.Healthcheck.Test==$install[0].services.city.healthcheck.test and
+    ($install | length==1) and
+    ($x.Config.Healthcheck | type=="object" and matches_healthcheck($install[0].services.city.healthcheck)) and
     ([$x.Mounts[]|[.Type,.Name,.Destination,.RW]]|sort)==
        ([["volume",$d,"/factory",true],["volume",$h,"/home/factory",true]]|sort)' >/dev/null
+}
+
+[[ -r $probe_src ]] || exit 1
+[[ -r $event_audit ]] || exit 1
+# shellcheck source=infra/option-c/suspended-event-audit.sh
+source "$event_audit"
+[[ $(docker context show) == "$docker_context" ]] || exit 1
+no_live_users
+inspect_stopped_controller || { printf '%s\n' 'Stopped preflight: guarded controller does not match installation evidence' >&2; exit 1; }
 record_protected_image_drift || exit $?
 "${D[@]}" volume inspect "$data" "$home" | jq -eS 'map(del(.Status))|sort_by(.Name)' > "$root/volumes.observed.json"
 jq -eS 'map(del(.Status))|sort_by(.Name)' "$old/volumes.expected.json" > "$root/volumes.expected.json"
