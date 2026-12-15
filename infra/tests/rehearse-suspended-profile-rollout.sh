@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Uses only exact local images, new labeled volumes, and read-only fake Cursor.
-# No arguments or live target selection. Failed fixtures are stopped and retained.
+# No live target selection. Failed fixtures are stopped and retained.
 set -euo pipefail
-[[ $# == 0 ]] || exit 2
+[[ $# == 0 || ( $# == 1 && $1 == --operator-checks ) ]] || exit 2
+operator_checks=${1-}
 cd "$(dirname "$0")/../.."
 repo=$(pwd -P)
 unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROFILES
@@ -538,6 +539,13 @@ guarded_start() {
     start_controller "$guarded_baseline"; health; paused; check_refs
     route > "$log/$phase.route"; assert_guarded_route "$log/$phase.route"
 }
+
+if [[ $operator_checks == --operator-checks ]]; then
+    # shellcheck source=infra/tests/suspended-operator-fixture.sh
+    source infra/tests/suspended-operator-fixture.sh
+    operator_fixture
+    exit 0
+fi
 
 fixture paused
 stock_baseline legacy

@@ -97,13 +97,50 @@ def gc(label, *args):
     return json.loads(cli(label, 'gc', '--city', str(city), *args))
 
 
+def read_store(label, *args):
+    def unique_object(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), f'{label}: duplicate JSON member')
+        return result
+
+    def invalid_constant(_):
+        raise ValueError(f'{label}: non-finite JSON number')
+
+    output = cli(label, 'gc', '--city', str(city), *args)
+    return json.loads(output, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+
+
+def canonical_records(records, label):
+    require(isinstance(records, list), f'{label} records are not an array')
+    require(all(isinstance(r, dict) and isinstance(r.get('id'), str) and r['id'].strip()
+                and r['id'] == r['id'].strip() for r in records), f'invalid {label} id')
+    require(len({r['id'] for r in records}) == len(records), f'duplicate {label} id')
+    return sorted(records, key=lambda r: r['id'])
+
+
+def collect_store():
+    payload = read_store('session list', 'session', 'list', '--state', 'all', '--json')
+    require(isinstance(payload, dict), 'session response is not an object')
+    sessions = canonical_records(payload.get('sessions'), 'session')
+    require(all(session_is_quiescent(s) for s in sessions), 'active, sleeping or unclassified sessions')
+    beads = canonical_records(read_store('bead list', 'bd', 'list', '--all', '--limit', '0', '--json'), 'bead')
+    require(all(b.get('status') == 'closed' for b in beads), 'nonclosed bead record')
+    require(all(b.get('metadata') is None or isinstance(b['metadata'], dict) for b in beads), 'invalid bead metadata')
+    roots = [b for b in beads if (b.get('metadata') or {}).get('gc.kind') == 'workflow']
+    data = json.dumps({'sessions': sessions, 'beads': beads}, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    observation = {'sha256': hashlib.sha256(data.encode()).hexdigest(), 'sessions': len(sessions),
+                   'closed_beads': len(beads), 'roots': len(roots)}
+    return roots, observation
+
+
 def emit(check, **observations):
     print(json.dumps({'check': check, **observations}, sort_keys=True), flush=True)
 
 
-def project_journal(prior, anchor, observed_head, collect):
+def project_retained_journal(prior, anchor, collect):
     journal = city / '.gc/events.jsonl'
-    require(stat.S_ISREG(journal.lstat().st_mode), 'journal not a plain file')
+    require(journal.resolve(strict=True) == journal and stat.S_ISREG(journal.lstat().st_mode),
+            'journal not a plain file')
     prefix = hashlib.sha256()
     with journal.open('rb') as source:
         def with_prefix_hash():
@@ -114,17 +151,34 @@ def project_journal(prior, anchor, observed_head, collect):
 
         projected = collect(with_prefix_hash(), anchor)
     require(prefix.hexdigest() == prior['journal']['sha256'], 'journal prefix differs from last stopped snapshot')
+    return projected
+
+
+def project_journal(prior, anchor, observed_head, collect):
+    projected = project_retained_journal(prior, anchor, collect)
     require(len(projected) == 3 and projected[0]['seq'] == anchor and projected[1:] == prior['expected_events'],
             'journal tail differs from last verified stop')
     require(projected[-1]['seq'] == observed_head, 'journal differs from last observed API head')
     return projected
 
 
-def main():
-    prior = json.load(sys.stdin)
-    ns = {'__name__': 'preflight_projector'}
-    exec(sys.argv[1], ns)
-    anchor, previous_api_head = int(sys.argv[2]), int(sys.argv[3])
+MANAGED_PAIR_FILES = frozenset({
+    'pack.toml', 'agents/pilot-test-author/prompt.md', 'agents/pilot-implementer/prompt.md',
+    'formulas/catalog-cli.formula.toml', 'formulas/catalog-whitespace.formula.toml',
+})
+
+
+def verify_protected(prior, layout):
+    require(layout in ('guarded', 'migrated'), 'unknown protected layout')
+    for rel, expected in prior['protected'].items():
+        if layout == 'migrated' and rel in MANAGED_PAIR_FILES:
+            continue  # Caller must verify the migrated layout with the pairing backup.
+        p = city / rel
+        require(p.resolve(strict=True) == p, f'protected path contains a symlink: {rel}')
+        require(file_entry(p) == expected, f'guarded preimage differs: {rel}')
+
+
+def observe_files(prior, layout):
     for p in (Path('/factory'), city, pilot, runs, city / '.gc', city / '.gc/runtime'):
         directory(p)
     for name in ('.city-bootstrap-pending', '.pilot-bootstrap-pending'):
@@ -139,16 +193,12 @@ def main():
         directory(state)
     for name in ('hold', 'inflight', 'history'):
         require(not os.path.lexists(state / name), f'guard {name} present')
-    for rel, expected in prior['protected'].items():
-        p = city / rel
-        require(p.resolve(strict=True) == p, f'protected path contains a symlink: {rel}')
-        require(file_entry(p) == expected, f'guarded preimage differs: {rel}')
+    verify_protected(prior, layout)
     orig_cfg = file_entry(city / 'city.toml')
     require(orig_cfg == prior['installation_config'], 'city.toml differs from authorized install')
-    emit('guarded-files', count=len(prior['protected']), suspended=True, latches=0, history_present=False)
-
-    journal = city / '.gc/events.jsonl'
-    require(stat.S_ISREG(journal.lstat().st_mode), 'journal not a plain file')
+    emit('guarded-files' if layout == 'guarded' else 'migrated-unmanaged-files',
+         count=sum(layout == 'guarded' or p not in MANAGED_PAIR_FILES for p in prior['protected']),
+         suspended=True, latches=0, history_present=False)
 
     refs = {ref: cli(f'pilot {ref}', 'git', '-C', str(pilot), 'rev-parse', '--verify', f'{ref}^{{commit}}').decode().strip()
             for ref in ('HEAD', 'refs/heads/main')}
@@ -187,43 +237,63 @@ def main():
     provider_digest = hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     formula_sources = gc('formula list', 'formula', 'list', '--json')
     formulas = ('catalog-cli', 'catalog-whitespace')
+    base = city if layout == 'guarded' else Path('/opt/factory/pilot-gates')
     for formula in formulas:
-        source = f'{city}/formulas/{formula}.formula.toml'
+        source = f'{base}/formulas/{formula}.formula.toml'
         require([f['source'] for f in formula_sources['formulas'] if f['name'] == formula] == [source],
                 f'unexpected source for {formula}')
         compiled = gc('formula show', 'formula', 'show', formula, '--json')
         paths = [step['metadata'].get('gc.check_path') for step in compiled['steps']
                  if (step.get('metadata') or {}).get('gc.check_mode') == 'exec']
-        require(paths == [f'{city}/assets/pilot/check-red', f'{city}/assets/pilot/check-green'],
+        require(paths == [f'{base}/assets/pilot/check-red', f'{base}/assets/pilot/check-green'],
                 f'unexpected check path for {formula}')
-    emit('guarded-routing', provider_digest=provider_digest, formula_count=len(formulas))
+    emit(f'{layout}-routing', provider_digest=provider_digest, formula_count=len(formulas))
+    return prior_by_name
+
+
+def load_projector(source):
+    ns = {'__name__': 'preflight_projector'}
+    exec(source, ns)
+    return ns['collect']
+
+
+def main():
+    prior = json.load(sys.stdin)
+    collect = load_projector(sys.argv[1])
+    anchor, previous_api_head = int(sys.argv[2]), int(sys.argv[3])
+    prior_by_name = observe_files(prior, 'guarded')
 
     # Do not substitute filesystem evidence for an authoritative store response.
-    sessions = gc('session list', 'session', 'list', '--state', 'all', '--json')['sessions']
-    require(isinstance(sessions, list) and all(session_is_quiescent(s) for s in sessions),
-            'active, sleeping or unclassified sessions')
-    emit('session-store', records=len(sessions), nonclosed=0)
-    beads = gc('bead list', 'bd', 'list', '--all', '--limit', '0', '--json')
-    require(isinstance(beads, list) and all(b.get('status') == 'closed' for b in beads),
-            'open, queued or unclassified bead records')
-    roots = [b for b in beads if (b.get('metadata') or {}).get('gc.kind') == 'workflow']
-    require(len(roots) == len(prior_by_name) and len({r['id'] for r in roots}) == len(roots), 'ambiguous workflow inventory')
+    roots, store = collect_store()
+    emit('session-store', records=store['sessions'], nonclosed=0)
+    require(len(roots) == len(prior_by_name), 'ambiguous workflow inventory')
     for root in roots:
         md = root['metadata']
         run = prior_by_name.get(md.get('gc.var.run'))
         require(run is not None and root['id'] == run['root'] and md.get('gc.formula_name') == run['formula'],
                 'authoritative root does not match filesystem inventory')
         require(md.get('gc.outcome') == 'pass', 'outcome differs from verified prior run evidence')
-    emit('workflow-queue-store', roots=len(roots), beads=len(beads), nonclosed=0)
+    emit('workflow-queue-store', roots=store['roots'], beads=store['closed_beads'], nonclosed=0)
+    emit('full-store', **store)
 
-    projected = project_journal(prior, anchor, previous_api_head, ns['collect'])
+    projected = project_journal(prior, anchor, previous_api_head, collect)
     emit('journal', anchor=anchor, observed_head=previous_api_head, events=projected,
          journal_sha256=hashlib.sha256(json.dumps(projected, separators=(',', ':')).encode()).hexdigest())
 
 
 if __name__ == '__main__':
     try:
-        main()
+        if sys.argv[1:] == ['--store-digest']:
+            _, observation = collect_store()
+            emit('full-store', **observation)
+        elif len(sys.argv) == 3 and sys.argv[1] == '--files':
+            observe_files(json.load(sys.stdin), sys.argv[2])
+        elif len(sys.argv) == 4 and sys.argv[1] == '--journal':
+            prior = json.load(sys.stdin)
+            for event in project_retained_journal(prior, int(sys.argv[3]), load_projector(sys.argv[2])):
+                print(json.dumps(event, separators=(',', ':')))
+        else:
+            main()
     except ValueError as exc:
         if isinstance(exc, json.JSONDecodeError):
             print('preflight stopped: invalid JSON in probe evidence', file=sys.stderr)
