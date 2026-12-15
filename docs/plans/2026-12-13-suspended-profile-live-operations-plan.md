@@ -1,6 +1,8 @@
 # Suspended Composer profile: live operations plan
 
-**Proposed, not authorized. The corrected checks passed on disposable volumes and staging. Refresh the read-only live preflight before requesting the exact maintenance window.** Live is already stopped. Do not start it to obtain the running baseline in Step 1 of the [migration runbook](../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) until the initial stopped checks, backup and store verification below have passed in an approved window. The runbook governs pairing, acceptance and rollback. This plan adds the sequence for entering that procedure from a stopped city.
+**Blocked, not authorized.** The stopped checks passed on disposable volumes and staging, but the [live read-only preflight stopped at installed Compose parity](../handoffs/2026-12-15-live-preflight-healthcheck-mismatch.md). Update the plan and runbook, review the phase-specific healthchecks, and rehearse the exact create-and-rollback sequence on isolated staging before repeating the read-only live preflight. Do not request a maintenance window until those checks pass.
+
+Live is already stopped. Do not start it to obtain the running baseline in Step 1 of the [migration runbook](../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) until the initial stopped checks, backup and store verification below have passed in an approved window. The runbook governs pairing, acceptance and rollback. This plan adds the sequence for entering that procedure from a stopped city.
 
 ## Target and approvals
 
@@ -10,10 +12,10 @@
 
 ## Evidence to qualify before requesting the window
 
-- [Offline replay](../evidence/suspended-profile-rollout/README.md), [Rule 1 backup and staging Rule 3 drill](../handoffs/2026-12-14-rule1-backup-and-staging-drill-passed.md), and [full staging round trip](../handoffs/2026-12-14-suspended-profile-staging-passed.md). The old archives are not a fresh live backup. The clone drill did not restore the live tarballs; disposable restore verified the archive plumbing. Recovery after injected interruption was tested only in the disposable rehearsal.
+- [Offline replay](../evidence/suspended-profile-rollout/README.md), [Rule 1 backup and guarded staging clone startup](../handoffs/2026-12-14-rule1-backup-and-staging-drill-passed.md), and [full staging round trip](../handoffs/2026-12-14-suspended-profile-staging-passed.md). The old archives are not a fresh live backup. The clone drill did not restore the live tarballs; disposable restore verified the archive plumbing. Recovery after injected interruption was tested only in the disposable rehearsal.
 - Machine-local `~/.local/state/gascity/operator/`: use `stopped-preflight-20261213.WvFZbUQx/` for the expected guarded files, run artifacts and volume identities, `guarded-live-preflight-20261213.elvXqR9K/` for the previous API head and historical stopped journal (`12011` through `12013`), `worker-guard-20261208.qKeIxMma/` for authorized health settings, and `stopped-preflight-supervised.ZVEqNjLx/` for prior authoritative store counts. Use `suspended-profile-staging.4y9B24Hn/` for the staged phase, gate and event evidence, not its one-off scripts as a live recipe. If those baselines no longer agree with observation, stop rather than adopting new values.
 - Confirm read-only target and image identity, both live volumes unused, the expected guarded protected layer (only the runner's exact Docker-init allowance), and the guarded filesystem, suspension and unchanged journal with the runbook's read-only probe pattern. Check the approved `city.toml` bytes and metadata, pilot/Git/rig, bootstrap and guard state, and the filesystem run inventory. Say explicitly that this does **not** query the current authoritative store. Confirm the exact reviewed helper inputs, usable archive space for **two** sets of both volumes plus a third if the candidate starts and must be reversed, and available local archive image (the guarded image used for the successful Rule 1 archives). Recheck any exited helper IDs and Unix socket omissions against current evidence; do not reuse a count or bypass refusal. Keep raw artifacts and backup contents private.
-- Render and verify the live Compose inputs from the runbook before the window. Keep the approved `gascity-factory_default` network and no published ports. The clone used `network_mode: none` for isolation; do not copy that override to live. If the live render differs from the installed settings beyond the image swap, stop for review rather than treating staging as proof of a different deployment.
+- Render and verify the live Compose inputs from the runbook before the window. Keep the approved `gascity-factory_default` network and no published ports. The clone used `network_mode: none` for isolation; do not copy that override to live. Until the revised procedure is reviewed and rehearsed, the existing parity failure is a stop condition. For that revision, require the guarded baseline and rollback to match the installed service settings, including the HTTP-only healthcheck. The candidate may differ only by the pinned image and the reviewed guard-aware healthcheck. Any other difference stops preflight. Keep independent provider-digest and guard-route checks in every phase.
 
 ## Qualify the exact checks before requesting approval
 
@@ -27,7 +29,7 @@ Use the [phase-specific probe recipe and disposable evidence](../evidence/suspen
 
 The rehearsal must reject a change to a closed non-root bead that leaves the counts and roots unchanged, a journal gap or unfamiliar event, and a phase/layout mismatch. Exercise the bounded startup refusal and the resulting leave-stopped branch. A happy-path clone rollback does not qualify recovery from an unobserved startup.
 
-## Approved stopped-to-suspended sequence
+## Proposed stopped-to-suspended sequence (blocked)
 
 | Gate | Required evidence before advancing |
 | --- | --- |

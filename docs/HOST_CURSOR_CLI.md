@@ -6,6 +6,8 @@ Use these commands on the host, not in the Gas City container. They apply to the
 
 Set `WORKSPACE` to a dedicated checkout and `BRIEF` to the file containing the bounded task or review packet. Keep credentials, private operator artifacts, and unrelated files out of the checkout and packet. Use a checkout without hooks or plugins that would act outside the task. `RESULT_DIR` is private and outside the checkout. These examples use the existing signed-in subscription and clear inherited environment overrides. Do not add API keys, custom endpoints, fast service modes, or trust and approval bypass flags.
 
+The wrapper sends TERM after 180 seconds and forces termination 5 seconds later if needed. On macOS it uses `/usr/bin/timeout` when present; on older macOS, install GNU coreutils (`brew install coreutils`) and put `gtimeout` on `PATH`. On Linux, use GNU `timeout`.
+
 ```bash
 WORKSPACE=/absolute/path/to/isolated-checkout
 BRIEF="$WORKSPACE/brief.md"
@@ -13,12 +15,21 @@ umask 077
 RESULT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cursor-host.XXXXXXXX")
 
 cursor_sub() {
+  local timeout_bin=timeout
+  if [[ $(uname -s) == Darwin ]]; then
+    timeout_bin=/usr/bin/timeout
+    [[ -x $timeout_bin ]] || timeout_bin=gtimeout
+  fi
+  command -v "$timeout_bin" >/dev/null || {
+    printf 'Missing %s; install GNU coreutils.\n' "$timeout_bin" >&2
+    return 127
+  }
   env -i HOME="$HOME" PATH="$PATH" USER="$(id -un)" TMPDIR="${TMPDIR:-/tmp}" \
-    timeout -k 5s 180s cursor-agent "$@"
+    "$timeout_bin" -k 5s 180s cursor-agent "$@"
 }
 ```
 
-Use the pinned commands below on the verified launcher and account. Recheck with `cursor_sub --version`, `cursor_sub models`, and `cursor_sub usage --json` if the launcher or account changes, or if a run reports a model, authentication, or allowance problem. Stop if the route, model, or included allowance cannot be verified. Do not fall back to `default` or another model to complete a pinned job.
+Use the pinned commands below on the verified launcher and account. Recheck with `cursor_sub --help`, `cursor_sub --version`, `cursor_sub models`, and `cursor_sub usage --json` if the launcher or account changes, or if a run reports a model, authentication, or allowance problem. Stop if the route, model, or included allowance cannot be verified. Do not fall back to `default` or another model to complete a pinned job.
 
 ## Read-only reviews
 
