@@ -1,6 +1,6 @@
 # Gas City Software Factory — Charter
 
-**Version:** 0.6 · **Date:** December 7, 2026 · **Host setup:** Composer 2.5 session, GPT 6.2 Sol (High) default delegate, focused Astra escalation per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
+**Version:** 0.6 · **Date:** December 7, 2026 · **Host setup:** owner-selected session on an approved route, GPT 6.2 Sol (High) default delegate, focused Astra escalation per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
 
 **Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes the archived [v0.4 charter](docs/archive/gas_city_software_factory_setup_brief_v0_4.md) and [v0.5 charter](docs/archive/gas_city_software_factory_setup_brief_v0_5.md).
 
@@ -25,7 +25,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 
 **Checkpoint report:** (a) what was inspected and verified, (b) recommended next step, (c) alternatives and trade-offs, (d) owner decisions or approvals needed, (e) evidence that will show the step is complete.
 
-**Technical guidance & model guardrails for the Composer host session and its delegates**
+**Technical guidance and model guardrails for the owner-selected host session and its delegates**
 - **Do not invent Gas City 1.5.1 features.** Check `--help` and §2 before designing. In particular, GC 1.5.1 has **no** native stage-N replay command, **no** separate Cursor `--effort` flag, **no** built-in per-call token telemetry for interactive `builtin:cursor` sessions, and `gc suspend` alone does **not** terminate an already-running pinned session.
 - **Prefer native Gas City capabilities.** Use small deterministic scripts for mechanical gaps. Do not build parallel orchestration or bespoke experiment platforms.
 - **Never weaken safeguards silently.** If a verified limitation conflicts with an invariant or desired outcome, stop and propose options rather than pretending an approximation is complete.
@@ -324,7 +324,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - [ ] CodeRabbit free-tier limits, rate-limit signals, and comment retrieval on **factory-produced PRs** (Phase 2).
 - [ ] Which non-trivial repository / task type will be the Phase 1b multi-bead batch target?
 
-## 15. Host setup rules: Composer 2.5 session, Sol (High) delegate, focused Astra escalation
+## 15. Host setup rules: owner-selected session, Sol (High) delegate, focused Astra escalation
 
 Invariants live in §4.1. The owner-selected host session supervises the work. `AGENTS.md` governs the default Sol delegate and focused Astra escalation. These are process rules:
 - Do not add providers, API keys, subscriptions, or paid overages without owner approval.
@@ -343,6 +343,6 @@ Invariants live in §4.1. The owner-selected host session supervises the work. `
 - Cursor usage limits: `https://cursor.com/help/models-and-usage/usage-limits`
 - Repo records: `FACTORY_SETUP.md` (verified checkpoints), `PILOT_RUNBOOK.md` (operating procedures), `AGENTS.md` (operator policy)
 
-## Suggested opening message for the Composer 2.5 host session
+## Suggested opening message for the host session
 
 > Read `AGENTS.md`, `gas_city_software_factory_setup_brief.md`, `FACTORY_SETUP.md`, and `PILOT_RUNBOOK.md` before acting. Plan and supervise in the owner-selected host session. Follow `AGENTS.md` for direct execution, Sol delegation and focused Astra escalation. Treat §2 as the verified baseline—do not re-run broad discovery or invent unsupported Gas City 1.5.1 features (no native stage-N replay, no Cursor `--effort` flag, no interactive token telemetry, and `gc suspend` does not stop active pinned sessions). Start with §2.6 (closing Phase 1a): propose the exact reviewed rollout/rollback plan for `command`-layout `cursor-guard` + `gc formula cook` (without installing live until I approve), plus Option C footgun hardening and versioned profile/manifest cleanup. Default to no-model rehearsals for mechanics; state expected usage before any live model call; never touch live volumes destructively or read hidden oracle contents.
