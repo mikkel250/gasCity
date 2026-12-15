@@ -12,7 +12,7 @@ branch: "docs/rule3-archive-recovery-handoff"
 head: "6e754de22c1e5df98701ccdc1adca2668b5be601527c89f000193885ce146465"
 ---
 
-> **Superseded for session resume (2026-12-15):** [Tier C stopped at host routing](2026-12-15-tier-c-stopped-at-host-routing.md). This handoff records Rule 3 archive recovery evidence; [Tier C scope and owner template](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off) live in the read-only preflight handoff.
+> **Superseded for session resume (2026-12-15):** [Tier C stopped at host routing](2026-12-15-tier-c-stopped-at-host-routing.md). This handoff records Rule 3 archive recovery evidence; [Tier C scope and approval instructions](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off) live in the read-only preflight handoff.
 
 ## What passed
 
@@ -31,7 +31,7 @@ head: "6e754de22c1e5df98701ccdc1adca2668b5be601527c89f000193885ce146465"
 
 ## Tier C approval request — not yet authorized
 
-Approve **one supervised 60-minute window** with a named operator and explicit start/end time and timezone. Reserve the final 20 minutes for a possible reversal (including snapshot C) and the safe stop. Do not start the candidate unless that reserve remains. Scope: `desktop-linux`, `gascity-factory/city`, the exact exited controller above, and only `gascity-factory_city-data:/factory` and `gascity-factory_city-home:/home/factory`.
+A direct owner go-ahead for this exact installation is sufficient under the [Tier C chat approval policy](../OPERATOR_POLICY.md#tier-c-approval-in-chat). Unless a different window is specified or already agreed, approval opens **one supervised 60-minute window** in the receiving session. Reserve the final 20 minutes for a possible reversal (including snapshot C) and safe stop. Do not start the candidate unless acceptance can fit before the reserve. Scope: `desktop-linux`, `gascity-factory/city`, the exact exited controller above, and only `gascity-factory_city-data:/factory` and `gascity-factory_city-home:/home/factory`.
 
 | Phase | Exact local Linux arm64 image and config |
 | --- | --- |
@@ -42,4 +42,4 @@ Approve **one supervised 60-minute window** with a named operator and explicit s
 - **Conditional rollback only:** after a candidate start and failed acceptance, stop the exact candidate ID. Reverse only if `verify-migrated` proves a complete layout, suspension and exclusive mounts still hold, and the required running and stopped store, event and incident evidence proves no work drift. Verify fresh Rule 1 snapshot C before the writable stopped probe or reversal, and use the original verified pairing backup. Recreate and verify the guarded pair with its original check, still suspended. If the candidate never started, pairing is partial, suspension or work state changed, evidence is incomplete, a probe or health check timed out without the required comparisons, or the window cannot fit a safe reversal, leave stopped and escalate. No retries to fill evidence gaps.
 - **Not included:** dispatch release, model or Cursor account tests, provider changes, pulling or rebuilding images, latch clearing, interrupted-layout `recover`, restoring onto live volumes, destructive volume operations or publishing. Socket omissions, untested login/worker startup, and the as-yet unqueried current live store remain limitations. The December 14 archive pair is recovery evidence, not a fresh Rule 1 backup for this window.
 
-The owner must approve the exact pair, window, operator and scope above. Tier A/B work stopped at this checkpoint.
+Tier A/B work stopped at this checkpoint. The archive drill does not authorize the live installation.

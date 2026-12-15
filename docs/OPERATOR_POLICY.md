@@ -105,9 +105,15 @@ These tiers sit under `AGENTS.md` human-control rules. They do **not** authorize
 | **B** | Full maintenance procedure on **staging clone** after offline rehearsal + stopped preflight; restore drills on staging; write `restore-drill.json` | None; report evidence paths |
 | **C** | First live apply of a new procedure class; any live maintenance without a current snapshot; restore onto **live** volume names; dispatch release; provider/model/profile changes on live city | Explicit per window |
 
-**Tier C operator routing:** The owner must name a **verified `cursor/composer-2.5` host session** as operator in the approval. Approvals that name “this session” without a Composer pin, or that run under a Sol (or other delegate) session, stop before any live write even inside the approved window. Sol may prepare offline work; it does not supervise live container or config mutations. Use the [owner response template](handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off).
+**Reporting:** For Tier A/B, omit repetitive “not installed” disclaimers on read-only preflight. State pass/fail, evidence directory, and blockers. For Tier C, state any unresolved approval detail.
 
-**Reporting:** For Tier A/B, omit repetitive “not installed” disclaimers on read-only preflight. State pass/fail, evidence directory, and blockers. For Tier C, state what approval is missing (including operator routing when applicable).
+### Tier C approval in chat
+
+A direct instruction from the owner, such as “Go ahead with the Tier C installation,” is explicit approval when the conversation and the approved procedure identify one exact target, procedure and scope. The owner need not repeat details already established or fill out a form. A question, example, handoff or approval for an earlier window is not a go-ahead.
+
+- **Window:** Use the owner's stated window or a window already agreed in the conversation. If none is stated or agreed, the [exact suspended Option C and `composer-pilot-v1` installation](plans/2026-12-13-suspended-profile-live-operations-plan.md#target-and-approvals) has one default: 60 minutes from receipt of the go-ahead, with the final 20 minutes reserved for rollback and safe stop. Do not restart the clock after preflight or reuse an expired approval. Do not infer this default for other procedures.
+- **Operator:** A go-ahead addressed to the active host session designates it as the direct supervisor unless the owner names a different session. Verify the supervising session and record its actual provider and model. The owner may pick any available model on an approved route. A delegate or different session cannot take over on the same approval.
+- **Before live writes:** Record the approval, exact target and scope, operator, and window start, end, timezone and rollback cutoff in the private evidence. State what will run; do not ask for a second confirmation if all details are resolved. Ask only for missing or ambiguous details. Stop on a baseline mismatch, missed window, insufficient time or any failed gate. Staging, snapshots, suspension and procedure-specific acceptance and rollback checks still apply. Installation approval does not release dispatch or authorize restoration onto live volumes or other excluded actions.
 
 ## Related documents
 

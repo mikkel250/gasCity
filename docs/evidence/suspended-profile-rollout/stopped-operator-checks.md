@@ -2,7 +2,7 @@
 
 This sheet supplies the checks for the [stopped live operations plan](../../plans/2026-12-13-suspended-profile-live-operations-plan.md). It is not permission to start a controller, mount live data writable, or pair files. Use the [migration runbook](../../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) for Docker job inspection, backup, lifecycle and rollback. Keep a separately approved window and the exact pair. No part of this sheet releases dispatch.
 
-**Current rollout status:** Resume from [Tier C stopped at host routing](../../handoffs/2026-12-15-tier-c-stopped-at-host-routing.md). [Rule 3 archive recovery](../../handoffs/2026-12-15-rule3-archive-recovery-passed.md) passed. Tier C scope and owner template: [read-only live preflight](../../handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off). Live apply stays blocked until a verified Composer 2.5 session supervises an open window per [AGENTS.md](../../../AGENTS.md#host-assistant-workflow-composer-session-plans-sol-executes-by-default).
+**Current rollout status:** Resume from [Tier C stopped at host routing](../../handoffs/2026-12-15-tier-c-stopped-at-host-routing.md). [Rule 3 archive recovery](../../handoffs/2026-12-15-rule3-archive-recovery-passed.md) passed. Tier C scope: [read-only live preflight](../../handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off). Live apply stays blocked until the owner gives a new go-ahead under the [Tier C chat approval policy](../../OPERATOR_POLICY.md#tier-c-approval-in-chat).
 
 ## Freeze inputs
 

@@ -2,21 +2,21 @@
 artifact_contract: "ce-handoff/v1"
 created_at: "2026-12-15T11:08:09Z"
 title: "Tier C stopped at host routing; guarded live controller unchanged"
-summary: "The owner approved a suspended rollout for the current session, but the active Sol session cannot supervise live mutations under AGENTS.md. Read-only Docker checks passed; no maintenance step ran."
+summary: "The Composer-only rule then in force blocked the approved Sol session before snapshot A. Read-only Docker checks passed; no maintenance step ran."
 keywords: ["gascity", "tier-c", "host-routing", "option-c", "composer-pilot-v1", "rule-1"]
 cwd: "/Users/mikkel250/coding/gasCity"
-resume_focus: "Have the owner name the verified Composer 2.5 session as operator in an open Tier C window; recheck the stopped baseline before snapshot A."
+resume_focus: "Confirm a new Tier C window and its supervising host session; recheck the stopped baseline before snapshot A."
 repository: "gasCity"
 repo_root_sha: "fa01f28bd755a86020cd1d41b15c49acd936defa688bdb835fe6ca6a1455f0cd"
 branch: "docs/rule3-archive-recovery-handoff"
 head: "36e6eb7257619b6dd48cf587e44fd64a11248dd9d80e9d1e3d80150361f62a82"
 ---
 
-**Tier C scope and owner template:** [read-only preflight § Tier C approval request](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off). Re-use or edit that template for the next window; name **Composer 2.5**, not Sol, as operator.
+**Tier C scope:** [Read-only preflight § Tier C approval request](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off). The [current Tier C chat approval policy](../OPERATOR_POLICY.md#tier-c-approval-in-chat) supersedes the Composer-only rule described below. A direct go-ahead can open a new window in any eligible supervising host session.
 
 ## Decision
 
-The owner approved one supervised Tier C window on December 15, 03:06–05:06 PST, with 60 minutes allowed and the final 20 minutes reserved for reversal and safe stop. The approval named “This session” as operator and required host routing. The clock was inside that interval at the check. The runtime reported `openai-codex-account-2/gpt-6.2-sol`, not `cursor/composer-2.5`. [AGENTS.md](../../AGENTS.md#host-assistant-workflow-composer-session-plans-sol-executes-by-default) places direct supervision of live container and config mutations in the Composer session. No session switch or delegate was launched. The approval named this session and was not transferred.
+The owner approved one supervised Tier C window on December 15, 03:06–05:06 PST, with 60 minutes allowed and the final 20 minutes reserved for reversal and safe stop. The approval named “This session” as operator and required host routing. The clock was inside that interval at the check. The runtime reported `openai-codex-account-2/gpt-6.2-sol`, not `cursor/composer-2.5`. The `AGENTS.md` rule then in force required the Composer session to supervise live container and config mutations directly. No session switch or delegate was launched. The approval named this session and was not transferred.
 
 ## Live state and evidence
 
@@ -28,4 +28,4 @@ The owner approved one supervised Tier C window on December 15, 03:06–05:06 PS
 
 ## What remains
 
-The owner can name a verified Composer 2.5 session as operator and confirm the exact pair and bounded scope in an open window. The [stopped-to-suspended plan](../plans/2026-12-13-suspended-profile-live-operations-plan.md#proposed-stopped-to-suspended-sequence-blocked) starts with a fresh read-only freeze and verified snapshot A before any writable probe or start. The [migration runbook](../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) governs the guarded start/stop, snapshot B and separate five-file backup, candidate inspection and acceptance, and any conditional reversal after a started candidate fails. Dispatch release remains out of scope.
+The owner still needs to give a new go-ahead for the exact suspended installation. The [stopped-to-suspended plan](../plans/2026-12-13-suspended-profile-live-operations-plan.md#proposed-stopped-to-suspended-sequence-blocked) starts with a fresh read-only freeze and verified snapshot A before any writable probe or start. The [migration runbook](../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) governs the guarded start/stop, snapshot B and separate five-file backup, candidate inspection and acceptance, and any conditional reversal after a started candidate fails. Dispatch release remains out of scope.

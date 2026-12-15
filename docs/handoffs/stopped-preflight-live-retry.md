@@ -17,7 +17,7 @@ head: "b04802ba5b77572b9b03330332b813d069d9e7fd3ebc2d9955a863af08d071b8"
 
 The owner wants the live retry in a **new session**. No retry was run while preparing this handoff. On resume, confirm the exact window and the temporary writable `city-data` mount before creating a probe. The [live operations plan](../plans/2026-12-13-suspended-profile-live-operations-plan.md) describes Step 1 as **read-only**; this retry is a **separately approved exception** that mounts `city-data` writable only for the one-shot store probe (beads locks). Approval of Step 1 as written does not cover that writable mount. This is still not maintenance: no controller start or recreation, install, config pairing, dispatch release, model calls, commit, or publishing. Record a Rule 1 snapshot for the same stopped window before the writable probe per `docs/OPERATOR_POLICY.md`. Only the inspected store probe opens beads locks; the follow-on postcheck mounts data read-only. Neither job mounts `city-home`.
 
-**Operator choice:** live mounts, writable probes, and maintenance steps require a **verified Composer 2.5** supervising session per [AGENTS.md](../../AGENTS.md#host-assistant-workflow-composer-session-plans-sol-executes-by-default). Sol delegates may prepare fixtures and offline rehearsals only; they do not satisfy Tier C operator routing for live writes.
+**Operator choice:** See the [current Tier C chat approval policy](../OPERATOR_POLICY.md#tier-c-approval-in-chat) for direct supervision of live writes. The earlier Composer-only rule no longer applies.
 
 ## What changed and what is verified
 
