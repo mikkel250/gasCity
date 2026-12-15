@@ -9,7 +9,7 @@ resume_focus: "Have the owner name the verified Composer 2.5 session as operator
 repository: "gasCity"
 repo_root_sha: "fa01f28bd755a86020cd1d41b15c49acd936defa688bdb835fe6ca6a1455f0cd"
 branch: "docs/rule3-archive-recovery-handoff"
-head: "6e754de22c1e5df98701ccdc1adca2668b5be601527c89f000193885ce146465"
+head: "3ee2922f04a1baed6129b1dde37fbcb651d298bdc03f92f85edc2704ca14d16a"
 ---
 
 **Tier C scope and owner template:** [read-only preflight § Tier C approval request](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off). Re-use or edit that template for the next window; name **Composer 2.5**, not Sol, as operator.
@@ -24,7 +24,7 @@ The owner approved one supervised Tier C window on December 15, 03:06–05:06 PS
 - A first count of containers tagged `gascity-factory/city` stopped at five IDs, before any further checks. The saved list matched exactly the archived controller ID plus the four previously recorded helper IDs. The separate direct inspection of the approved controller matched. This session did not requalify the helpers for a fresh snapshot. The [snapshot policy](../OPERATOR_POLICY.md#rule-1--snapshot-before-any-live-maintenance-write) and `infra/tests/rehearse-volume-snapshot.sh` already cover why labels alone do not identify a controller.
 - The guarded five-file config was not changed and was not reread. The [previous live preflight](2026-12-15-read-only-live-preflight-passed.md#where-things-stand) verified persisted suspension and guarded files. This session confirms the controller remained stopped and did not release dispatch; it did not independently reread suspension, files, journal or the authoritative store.
 - **Private receipts:** `~/.local/state/gascity/operator/tier-c-routing-stop.LwTSH4Cd/` holds the routing decision, tagged ID comparison, controller/volume/image observations and named-volume user lists. `exact-controller-metadata-match.json` contains the passing comparisons. The [Rule 3 handoff](2026-12-15-rule3-archive-recovery-passed.md#evidence-and-qualification) points to the verified staging archive recovery; those archives are not snapshot A.
-- No live mount, start, stop, snapshot, writable store probe, pairing backup, install or reversal ran. Neither volume was changed by this session. No worker or Cursor account command was run, and nothing was published. The checkout still contains the pre-existing local documentation edits and the untracked Rule 3 handoff; they were left intact.
+- No live mount, start, stop, snapshot, writable store probe, pairing backup, install or reversal ran. Neither volume was changed by this session. No worker or Cursor account command was run, and nothing was published. Documentation carryover for Rule 3 and this routing stop is on branch `docs/rule3-archive-recovery-handoff` ([PR #15](https://github.com/mikkel250/gasCity/pull/15)).
 
 ## What remains
 

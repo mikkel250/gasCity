@@ -97,7 +97,7 @@ Follow `docs/OPERATOR_POLICY.md`. Summary:
 
 - **Tier A — proceed without asking:** setup-repo work, `infra/tests/*` disposable rehearsals, stopped preflight (observe-only), Rule 1 snapshots while live is already stopped.
 - **Tier B — proceed without asking:** run the full maintenance recipe on **staging clone** after offline rehearsal + stopped preflight; restore drills on staging.
-- **Tier C — owner explicit approval per window:** first live apply of a new procedure class; live maintenance without a fresh Rule 1 snapshot; restore onto **live** volume names; dispatch release; live provider/model/profile changes; `docker compose down --volumes` or other destructive volume operations.
+- **Tier C — owner explicit approval per window:** first live apply of a new procedure class; live maintenance without a fresh Rule 1 snapshot; restore onto **live** volume names; dispatch release; live provider/model/profile changes; `docker compose down --volumes` or other destructive volume operations. The approval must name a **verified `cursor/composer-2.5` operator session**; a Sol delegate or an unpinned “this session” approval is not sufficient to start live writes (see `docs/OPERATOR_POLICY.md`).
 
 Narrow runbook backups (for example `config-pair.py backup`) remain mandatory where documented, in addition to volume snapshots.
 

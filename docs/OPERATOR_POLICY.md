@@ -105,7 +105,9 @@ These tiers sit under `AGENTS.md` human-control rules. They do **not** authorize
 | **B** | Full maintenance procedure on **staging clone** after offline rehearsal + stopped preflight; restore drills on staging; write `restore-drill.json` | None; report evidence paths |
 | **C** | First live apply of a new procedure class; any live maintenance without a current snapshot; restore onto **live** volume names; dispatch release; provider/model/profile changes on live city | Explicit per window |
 
-**Reporting:** For Tier A/B, omit repetitive “not installed” disclaimers on read-only preflight. State pass/fail, evidence directory, and blockers. For Tier C, state what approval is missing.
+**Tier C operator routing:** The owner must name a **verified `cursor/composer-2.5` host session** as operator in the approval. Approvals that name “this session” without a Composer pin, or that run under a Sol (or other delegate) session, stop before any live write even inside the approved window. Sol may prepare offline work; it does not supervise live container or config mutations. Use the [owner response template](handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off).
+
+**Reporting:** For Tier A/B, omit repetitive “not installed” disclaimers on read-only preflight. State pass/fail, evidence directory, and blockers. For Tier C, state what approval is missing (including operator routing when applicable).
 
 ## Related documents
 
