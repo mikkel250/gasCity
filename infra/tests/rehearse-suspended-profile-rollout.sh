@@ -163,11 +163,11 @@ job() {
       .HostConfig.Tmpfs=={"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"} and
       ([.Mounts[] | select(.Type!="tmpfs")|[.Type,.Name,.Destination,.RW]]==[["volume",$d,"/factory",($w=="true")]]))' >/dev/null || return 125
     quiescent_volumes || return 125
-    "${D[@]}" start -ai "$admin" || rc=$?
-    state=$("${D[@]}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$admin") || return 125
-    "${D[@]}" rm "$admin" >/dev/null || return 125
-    admin=
+    timeout -k 2 "$((limit + 5))" "${D[@]}" start -ai "$admin" || rc=$?
+    state=$(timeout -k 2 15 "${D[@]}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$admin") || return 125
     [[ $state == "exited $rc" ]] || return 125
+    timeout -k 2 15 "${D[@]}" rm "$admin" >/dev/null || return 125
+    admin=
     return "$rc"
 }
 paused_probe() {

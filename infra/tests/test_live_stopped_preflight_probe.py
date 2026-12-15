@@ -1,5 +1,10 @@
 import importlib.util
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -46,6 +51,46 @@ class AllowedStderrTests(unittest.TestCase):
 
     def test_closed_state_is_quiescent(self):
         self.assertTrue(self.probe.session_is_quiescent({'closed': True, 'state': 'closed'}))
+
+
+class CliLifecycleTests(unittest.TestCase):
+    child_code = ('import os, pathlib, sys, time; '
+                  'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(60)')
+
+    def assert_child_gone(self, marker):
+        child = int(marker.read_text())
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return
+        os.kill(child, signal.SIGKILL)
+        self.fail('probe returned with its child still alive')
+
+    def test_inner_timeout_kills_and_reaps_cli(self):
+        probe = load_probe()
+        with TemporaryDirectory() as tmp:
+            marker = Path(tmp, 'pid')
+            with self.assertRaises(subprocess.TimeoutExpired):
+                probe.run_cli((sys.executable, '-c', self.child_code, str(marker)), timeout=1)
+            self.assert_child_gone(marker)
+
+    def test_term_to_probe_kills_and_reaps_cli(self):
+        with TemporaryDirectory() as tmp:
+            marker = Path(tmp, 'pid')
+            call = 'import runpy, sys; runpy.run_path(sys.argv[1])["cli"]("fixture", *sys.argv[2:])'
+            with subprocess.Popen([sys.executable, '-c', call, str(_PROBE),
+                                   sys.executable, '-c', self.child_code, str(marker)]) as probe:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not marker.exists() and probe.poll() is None and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(marker.exists(), 'probe did not spawn its CLI')
+                    probe.terminate()
+                    self.assertEqual(probe.wait(timeout=5), 128 + signal.SIGTERM)
+                    self.assert_child_gone(marker)
+                finally:
+                    if probe.poll() is None:
+                        probe.kill()
 
 
 class StoreDigestTests(unittest.TestCase):

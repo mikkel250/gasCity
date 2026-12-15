@@ -3,7 +3,7 @@
 source infra/operator/suspended-rollout-checks.sh
 
 operator_running() {
-    "${D[@]}" exec -i -w "$city" "$cid" /usr/bin/timeout -k 2 40 "$@"
+    rollout_exec desktop-linux "$cid" "$@"
 }
 
 operator_probe() {
@@ -32,17 +32,19 @@ operator_point() {
     local files=(--files "$layout")
     if [[ $layout == migrated ]]; then files+=("$operator_pair_source"); fi
     operator_probe "$image" "$mode" false "${files[@]}" < "$operator_prior" > "$first.files-before" || return 1
-    if [[ $mode == running ]]; then head=$(gc_test events --seq) || return 1; fi
+    if [[ $mode == running ]]; then head=$(operator_running gc events --seq </dev/null) || return 1; fi
     operator_probe "$image" "$mode" false --journal "$operator_projector" "$operator_anchor" \
         < "$operator_prior" > "$first.events-before" || return 1
     rollout_event_range "$mode" "$operator_anchor" "$head" "$previous_events" "$first.events-before" > "$first.head-before" || return 1
     operator_store "$image" "$mode" > "$first.store" || store_rc=$?
+    if ((store_rc == 124 || store_rc == 137)); then return "$store_rc"; fi
     if [[ $mode == stopped ]] && ! quiescent_volumes; then
         ((store_rc != 0)) && return "$store_rc"
         return 125
     fi
     operator_probe "$image" "$mode" false "${files[@]}" < "$operator_prior" > "$first.files-after" || files_rc=$?
-    if [[ $mode == running ]]; then head=$(gc_test events --seq) || journal_rc=$?; fi
+    if ((files_rc == 124 || files_rc == 137)); then return "$files_rc"; fi
+    if [[ $mode == running ]]; then head=$(operator_running gc events --seq </dev/null) || journal_rc=$?; fi
     if ((journal_rc == 0)); then
         operator_probe "$image" "$mode" false --journal "$operator_projector" "$operator_anchor" \
             < "$operator_prior" > "$first.events" || journal_rc=$?
@@ -128,7 +130,7 @@ operator_fixture() {
     bead=$(jq -er 'if type=="array" and length==1 then .[0].id else .id end | select(type=="string" and length>0)' "$log/bead-create.json")
     gc_test bd close "$bead" --json > "$log/bead-close.json"
     operator_seed_prior
-    operator_anchor=$(gc_test events --seq)
+    operator_anchor=$(operator_running gc events --seq </dev/null)
     previous_head=$operator_anchor
     [[ $operator_anchor =~ ^[0-9]+$ ]]
     operator_probe "$guarded_baseline" running false --journal "$operator_projector" "$operator_anchor" \

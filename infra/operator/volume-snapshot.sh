@@ -14,6 +14,7 @@ backup_dir=
 allowed_helpers=()
 home_worker_sockets=()
 job=
+attach_pid=
 
 usage() {
     printf '%s\n' 'usage: volume-snapshot.sh [options]' '' \
@@ -65,6 +66,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 D=(docker --context "$context")
+command -v timeout >/dev/null || die 'snapshots require host timeout'
+job_control() { timeout -k 2 15 "${D[@]}" "$@"; }
 [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "invalid source Compose project: $project"
 ((!skip_archive || !archive_home)) || die '--skip-archive conflicts with --archive-home'
 data_volume="${project}_city-data"
@@ -80,15 +83,14 @@ check_destination() {
     [[ $target =~ ^[a-z0-9][a-z0-9_-]*_city-${role}$ &&
         $target != "${project}_city-$role" && $target != "gascity-factory_city-$role" ]] ||
         die "invalid clone destination: $target (expected a distinct non-live Compose project)"
-    names=$("${D[@]}" volume ls --format '{{.Name}}') || die 'cannot list volumes to check clone destination'
+    names=$(job_control volume ls --format '{{.Name}}') || die 'cannot list volumes to check clone destination'
     [[ $'\n'$names$'\n' != *$'\n'"$target"$'\n'* ]] || die "clone destination $target already exists"
 }
 
 if ((!skip_archive)) || [[ -n $clone_data_to || -n $clone_home_to ]]; then
     [[ -n $archive_image ]] || die 'archiving or cloning requires --archive-image'
     [[ $archive_image =~ ^sha256:[0-9a-f]{64}$ ]] || die '--archive-image must be a full local image ID (sha256:...)'
-    command -v timeout >/dev/null || die 'archiving or cloning requires host timeout'
-    image_meta=$("${D[@]}" image inspect "$archive_image") || die "archive image $archive_image is not available locally"
+    image_meta=$(job_control image inspect "$archive_image") || die "archive image $archive_image is not available locally"
     jq -e --arg id "$archive_image" 'length == 1 and (.[0] | .Id == $id and ((.Config.Volumes // {}) == {}))' \
         <<<"$image_meta" >/dev/null || die 'archive image ID mismatch or image declares extra volumes'
 else
@@ -97,7 +99,7 @@ fi
 
 controller_record() {
     local ids details record writable name source mounted
-    ids=$("${D[@]}" ps -aq --no-trunc --filter "label=com.docker.compose.project=$project" \
+    ids=$(job_control ps -aq --no-trunc --filter "label=com.docker.compose.project=$project" \
         --filter label=com.docker.compose.service=city) || die 'cannot list Compose service containers'
     [[ -n $ids ]] || die "expected exactly one non-one-shot controller for $project/city"
     # Split newline-separated, validated full IDs for docker inspect (host Bash 3 compatible).
@@ -106,7 +108,7 @@ controller_record() {
         [[ $id =~ ^[0-9a-f]{64}$ ]] || die 'invalid container ID from Docker'
         candidates+=("$id")
     done <<<"$ids"
-    details=$("${D[@]}" container inspect "${candidates[@]}") || die 'cannot inspect Compose service containers'
+    details=$(job_control container inspect "${candidates[@]}") || die 'cannot inspect Compose service containers'
     record=$(jq -ceS --arg p "$project" --arg d "$data_volume" --arg h "$home_volume" --argjson helpers "$allowed_helpers_json" '
         def oneoff: (.Config.Labels["com.docker.compose.oneoff"] // "") | ascii_downcase;
         def listed: .Id as $id | ($helpers | index($id)) != null;
@@ -159,7 +161,7 @@ controller_record() {
 
 volume_record() {
     local vol=$1 details
-    details=$("${D[@]}" volume inspect "$vol") || die "cannot inspect volume $vol"
+    details=$(job_control volume inspect "$vol") || die "cannot inspect volume $vol"
     # Local named volumes have no .ID on this Engine. Refuse driver-backed or bind-backed aliases.
     jq -ceS --arg v "$vol" 'select(length == 1) | .[0] |
         select(.Name == $v and .Driver == "local" and .Scope == "local" and
@@ -170,27 +172,42 @@ volume_record() {
 }
 
 no_active_users() {
-    local vol=$1 record=$2 ids id mounts mountpoint in_use
+    local vol=$1 record=$2 ids id mounts mountpoint named_mounts name reported_source mounted
     local active=()
-    ids=$("${D[@]}" ps -q --no-trunc) || die "cannot verify users of $vol"
+    ids=$(job_control ps -q --no-trunc) || die "cannot verify users of $vol"
     [[ -n $ids ]] || return 0
     while IFS= read -r id; do
         [[ $id =~ ^[0-9a-f]{64}$ ]] || die "cannot verify users of $vol: invalid container ID"
         active+=("$id")
     done <<<"$ids"
     # Match bind sources that overlap the volume tree, not container-side destinations.
-    mounts=$("${D[@]}" container inspect --format '{"running":{{json .State.Running}},"mounts":{{json .Mounts}}}' \
+    mounts=$(job_control container inspect --format '{"running":{{json .State.Running}},"mounts":{{json .Mounts}}}' \
         "${active[@]}") || die "cannot verify users of $vol"
     mountpoint=$(jq -er '.mountpoint' <<<"$record") || die "cannot verify mountpoint of $vol"
-    in_use=$(jq -s --arg v "$vol" --arg src "$mountpoint" --argjson count "${#active[@]}" '
+    named_mounts=$(jq -rs --arg v "$vol" --arg src "$mountpoint" --argjson count "${#active[@]}" '
         def overlaps($a; $b):
-            $a == $b or $a == "/" or ($a | startswith($b + "/")) or ($b | startswith($a + "/"));
+            $a == $b or $a == "/" or $b == "/" or ($a | startswith($b + "/")) or ($b | startswith($a + "/"));
+        def absolute: type == "string" and startswith("/") and (test("[\\t\\r\\n]") | not);
         if length != $count or any(.[]; (.running | type) != "boolean" or (.mounts | type) != "array")
-        then error("invalid active container inspect response")
-        else any(.[] | select(.running) | .mounts[];
-            (.Type == "volume" and .Name == $v) or (.Type == "bind" and overlaps(.Source; $src))) end' <<<"$mounts") ||
+        then error("invalid active container inspect response") else . end |
+        [.[] | select(.running) | .mounts[]] |
+        if any(.[]; if .Type == "volume" then
+            ((.Name | type == "string" and test("^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")) and (.Source | absolute)) | not
+        elif .Type == "bind" then (.Source | absolute | not)
+        else .Type != "tmpfs" end) then error("unsupported active mount metadata")
+        elif any(.[]; (.Type == "volume" and .Name == $v) or (.Type == "bind" and overlaps(.Source; $src)))
+        then error("volume " + $v + " has active containers") else . end |
+        map(select(.Type == "volume") | [.Name, .Source]) | unique[] | @tsv' <<<"$mounts") ||
         die "cannot verify users of $vol"
-    [[ $in_use == false ]] || die "volume $vol has active containers"
+    [[ -n $named_mounts ]] || return 0
+    # Local driver mount options can hide a bind behind a distinct name and mountpoint.
+    while IFS=$'\t' read -r name reported_source; do
+        mounted=$(volume_record "$name") || die "cannot establish distinct backing for active volume $name"
+        jq -e --arg target "$mountpoint" --arg source "$reported_source" '
+            .mountpoint == $source and $source != "/" and $target != "/" and $source != $target and
+            ($source | startswith($target + "/") | not) and ($target | startswith($source + "/") | not)' \
+            <<<"$mounted" >/dev/null || die "volume $vol has overlapping or unverifiable active mounts ($name)"
+    done <<<"$named_mounts"
 }
 
 check_source() {
@@ -218,16 +235,17 @@ mkdir -- "$backup_dir" || die "cannot create a new backup directory: $backup_dir
 backup_dir=$(cd -- "$backup_dir" && pwd -P)
 work=$(mktemp -d "$backup_dir/.incomplete.XXXXXXXX")
 
-job_control() { timeout -k 2 15 "${D[@]}" "$@"; }
-
 cleanup() {
     local rc=$?
     trap - EXIT
+    trap '' INT TERM
+    if [[ -n $attach_pid ]]; then kill -TERM "$attach_pid" 2>/dev/null || true; fi
     # Never remove a volume on failure; a partial clone is not safe to reuse.
     if [[ $job =~ ^[0-9a-f]{64}$ ]] && ! job_control rm -f "$job" >/dev/null; then
         printf 'volume-snapshot: removal of job %s not verified; inspect it before retrying\n' "$job" >&2
         rc=1
     fi
+    if [[ -n $attach_pid ]]; then wait "$attach_pid" 2>/dev/null || true; fi
     if ((rc != 0)); then printf 'volume-snapshot: incomplete evidence retained in %s\n' "$backup_dir" >&2; fi
     exit "$rc"
 }
@@ -248,15 +266,19 @@ check_target() {
 }
 
 start_job() {
-    local target=$1 expected=${2:-} rc=0
+    local target=$1 expected=${2:-} rc=0 state=
     [[ $job =~ ^[0-9a-f]{64}$ ]] || die 'invalid archive job ID'
     # Created jobs pin their named mounts. Recheck identities and active users before attaching.
     check_source
     if [[ -n $target ]]; then check_target "$target" "$expected"; fi
-    timeout -k 2 1800 "${D[@]}" start -a "$job" 2>"$work/job.stderr" || rc=$?
+    # Background attach lets Bash service INT/TERM while waiting for the client.
+    timeout -k 2 1800 "${D[@]}" start -a "$job" 2>"$work/job.stderr" &
+    attach_pid=$!
+    wait "$attach_pid" || rc=$?
+    attach_pid=
     if ((rc != 0)) ||
-        [[ $(job_control container inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$job") != 'exited 0' ]] ||
-        [[ -s $work/job.stderr ]]; then
+        ! state=$(job_control container inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$job") ||
+        [[ $state != 'exited 0' || -s $work/job.stderr ]]; then
         die "archive or clone job failed or emitted warnings (attach exit $rc; see $work/job.stderr)"
     fi
     job_control rm "$job" >/dev/null || die "could not confirm normal removal of job $job"
@@ -296,7 +318,7 @@ BASH
 archive_volume() {
     local vol=$1 out=$2
     shift 2
-    job=$("${D[@]}" create "${job_options[@]}" \
+    job=$(job_control create "${job_options[@]}" \
         --mount "type=volume,source=$vol,target=/from,volume-nocopy,readonly" "$archive_image" \
         -euo pipefail -c "$copy_source" snapshot archive "$@")
     start_job '' >"$work/$out"
@@ -312,12 +334,12 @@ clone_volume() {
     shift 3
     check_destination "$to" "$role"
     target_project=${to%_city-$role}
-    "${D[@]}" volume create --driver local --label "$claim_label=${work##*/}" \
+    job_control volume create --driver local --label "$claim_label=${work##*/}" \
         --label "com.docker.compose.project=$target_project" --label "com.docker.compose.volume=city-$role" "$to" >/dev/null
     expected=$(volume_record "$to")
     jq -e --arg k "$claim_label" --arg token "${work##*/}" '.labels[$k] == $token' <<<"$expected" >/dev/null ||
         die "clone destination $to was not created by this invocation"
-    job=$("${D[@]}" create "${job_options[@]}" --cap-add CHOWN --cap-add FOWNER --cap-add FSETID \
+    job=$(job_control create "${job_options[@]}" --cap-add CHOWN --cap-add FOWNER --cap-add FSETID \
         --mount "type=volume,source=$from,target=/from,volume-nocopy,readonly" \
         --mount "type=volume,source=$to,target=/to,volume-nocopy" "$archive_image" \
         -euo pipefail -c "$copy_source" snapshot clone "$@")

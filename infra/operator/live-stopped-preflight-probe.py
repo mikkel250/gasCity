@@ -62,19 +62,50 @@ def session_is_quiescent(session: dict) -> bool:
     return session.get('closed') is True and state in (None, 'closed')
 
 
+def run_cli(args, timeout=12):
+    proc = None
+    complete = waiting = False
+    interrupted = None
+
+    def interrupt(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+        # Defer interrupts until Popen has returned the child handle, and during cleanup.
+        if waiting:
+            raise SystemExit(128 + signum)
+
+    handlers = {sig: signal.signal(sig, interrupt) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        waiting = True
+        if interrupted is not None:
+            raise SystemExit(128 + interrupted)
+        stdout, stderr = proc.communicate(timeout=timeout)
+        complete = True
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    finally:
+        waiting = False
+        try:
+            if proc is not None:
+                if not complete:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                proc.stdout.close()
+                proc.stderr.close()
+                proc.wait()
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+            if interrupted is not None:
+                raise SystemExit(128 + interrupted)
+
+
 def cli(label, *args):
     try:
-        proc = subprocess.run(
-            args, capture_output=True, check=False, timeout=12, start_new_session=True,
-        )
-    except subprocess.TimeoutExpired as exc:
-        if getattr(exc, 'pid', None):
-            try:
-                os.killpg(os.getpgid(exc.pid), signal.SIGKILL)
-            except OSError:
-                pass
-        raise ValueError(f'{label}: unavailable or timed out') from None
-    except OSError:
+        proc = run_cli(args)
+    except (OSError, subprocess.TimeoutExpired):
         raise ValueError(f'{label}: unavailable or timed out') from None
     if proc.returncode != 0:
         error = proc.stderr.lower()

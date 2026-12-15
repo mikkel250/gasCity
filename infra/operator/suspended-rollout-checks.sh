@@ -1,4 +1,4 @@
-# Source from the repository root. These checks never change controller state.
+# Source from the repository root. These helpers do not start or stop containers.
 # shellcheck source=infra/option-c/suspended-event-audit.sh
 source infra/option-c/suspended-event-audit.sh
 
@@ -41,6 +41,14 @@ rollout_timeout_budget() {
         "$((host / 1000))" "$((host % 1000))" "$((guest / 1000))" "$((guest % 1000))"
 }
 
+rollout_exec() {
+    local context=$1 cid=$2
+    shift 2
+    [[ $cid =~ ^[0-9a-f]{64}$ ]] || return 2
+    timeout -k 2 45 docker --context "$context" exec -i -w /factory/city "$cid" \
+        /usr/bin/timeout -k 2 40 "$@"
+}
+
 rollout_ready() {
     local context=$1 cid=$2 limit=$3 state http doctor host_timeout guest_timeout grace now deadline
     [[ $cid =~ ^[0-9a-f]{64}$ && $limit =~ ^[1-9][0-9]{0,2}$ ]] && ((limit <= 180)) || return 2
@@ -64,10 +72,17 @@ rollout_ready() {
                     and all(.results[]; .status=="ok"))' <<< "$doctor" >/dev/null || {
                     printf '%s\n' 'doctor did not report all four required checks passing' >&2; return 1;
                 }
+                read -r grace host_timeout guest_timeout < <(rollout_timeout_budget "$deadline" 180000 0) || return 1
+                state=$(timeout -k "$grace" "$host_timeout" docker --context "$context" inspect \
+                    --format '{{.State.Status}}/{{with index .State "Health"}}{{.Status}}{{else}}missing{{end}}' "$cid") || return 1
+                if [[ $state != running/healthy ]]; then
+                    printf 'controller lost health during readiness checks: %s\n' "$state" >&2
+                    return 1
+                fi
                 now=$(rollout_now_ms) || return 1
                 ((now < deadline)) || return 1
                 printf '{"http":200,"doctor":%s}\n' "$doctor"
-                return 0 ;;
+                return $? ;;
             running/starting|running/unhealthy)
                 read -r grace host_timeout guest_timeout < <(rollout_timeout_budget "$deadline" 1000 0) || break
                 sleep "$host_timeout" ;;

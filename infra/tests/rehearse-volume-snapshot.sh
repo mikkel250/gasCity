@@ -224,6 +224,13 @@ new_volume "$helper_alias" --opt type=none --opt o=bind --opt "device=$source_mo
 legacy_helper 3 ',readonly' 'exit 0' --mount "type=volume,source=$helper_alias,target=/alias,volume-nocopy"
 reject writable-volume-alias-helper 'unsupported volume metadata' --skip-archive --allow-exited-helper "$helper"
 remove_legacy_helper 3
+jobs[3]=$("${D[@]}" create --pull never --network none --no-healthcheck --log-driver none \
+    --mount "type=volume,source=$helper_alias,target=/alias,volume-nocopy" \
+    --entrypoint /bin/bash "$image" -c 'exec sleep 120')
+"${D[@]}" start "${jobs[3]}" >/dev/null
+reject active-volume-alias 'cannot establish distinct backing' --skip-archive
+"${D[@]}" stop -t 1 "${jobs[3]}" >/dev/null
+remove_legacy_helper 3
 legacy_helper 3 ',readonly' 'exec sleep 120'
 reject running-listed-helper 'unknown or unverified' --skip-archive --allow-exited-helper "$helper"
 "${D[@]}" stop -t 1 "$helper" >/dev/null
@@ -295,6 +302,11 @@ case "${3-}:${4-}" in
         printf '%s\n' "$id" > "$JOB_RECORD"
         printf '%s\n' "$id"
         exit 0 ;;
+    container:inspect)
+        if [[ $STALL_CALL == bad-inspect && ${5-} == -f && ${7-} == "$(<"$JOB_RECORD")" ]]; then
+            printf '%s\n' 'exited 0'
+            exit 124
+        fi ;;
     start:-a|rm:*)
         id=$(<"$JOB_RECORD")
         [[ ${5:-$4} == "$id" ]] || exit 99
@@ -302,13 +314,16 @@ case "${3-}:${4-}" in
             attach:start:-a|attach-and-cleanup:start:-a|attach-and-cleanup:rm:-f|normal-remove:rm:"$id")
                 trap '' TERM
                 exec sleep 30 ;;
+            cancel:start:-a)
+                : > "$JOB_RECORD.attaching"
+                exec sleep 30 ;;
         esac ;;
 esac
 exec "$REAL_DOCKER" "$@"
 BASH
 printf '%s\n' "$docker_shim" >timeout-bin/docker
 chmod +x timeout-bin/{timeout,docker}
-for stall_call in attach attach-and-cleanup normal-remove; do
+for stall_call in attach attach-and-cleanup normal-remove bad-inspect; do
     name=job-timeout-$stall_call
     rc=0
     PATH="$root/timeout-bin:$PATH" JOB_RECORD="$root/$name.job" STALL_CALL="$stall_call" \
@@ -318,6 +333,8 @@ for stall_call in attach attach-and-cleanup normal-remove; do
     [[ $rc == 1 && ! -e $name/manifest.json ]]
     if [[ $stall_call == normal-remove ]]; then
         grep -F 'could not confirm normal removal' "$name.stderr"
+    elif [[ $stall_call == bad-inspect ]]; then
+        grep -F 'archive or clone job failed' "$name.stderr"
     else
         grep -F 'attach exit 137' "$name.stderr"
     fi
@@ -332,6 +349,37 @@ for stall_call in attach attach-and-cleanup normal-remove; do
         unset 'jobs[3]'
     fi
 done
+
+PATH="$root/timeout-bin:$PATH" JOB_RECORD="$root/cancel.job" STALL_CALL=cancel \
+    python3 - "$repo/infra/operator/volume-snapshot.sh" "$context" "$project" "$root" "$image" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+script, context, project, root, image = sys.argv[1:]
+record = Path(os.environ['JOB_RECORD'])
+with Path(root, 'cancel.stderr').open('wb') as err:
+    child = subprocess.Popen(['bash', script, '--context', context, '--project', project,
+                              '--backup-dir', str(Path(root, 'cancel')), '--archive-image', image],
+                             stderr=err, stdout=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while not record.with_suffix('.job.attaching').exists():
+            assert child.poll() is None and time.monotonic() < deadline, 'attach did not start'
+            time.sleep(.05)
+        child.terminate()  # Signal only the snapshot shell, not its foreground process group.
+        assert child.wait(timeout=8) == 143
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+assert not Path(root, 'cancel/manifest.json').exists()
+PY
+if "${D[@]}" container inspect "$(<cancel.job)" >/dev/null 2>&1; then
+    echo 'cancelled archive job was not removed' >&2; exit 1
+fi
 
 reject source-target 'invalid clone destination' --skip-archive --archive-image "$image" --clone-data-to "$data"
 # An existing empty destination is also somebody else's resource.
