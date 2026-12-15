@@ -1,10 +1,7 @@
 # Staging factory: same service definition as live, different Compose project volumes.
-# Use only with copied data (see docs/OPERATOR_POLICY.md). Example:
-#
-#   docker --context desktop-linux compose --env-file /dev/null \
-#     -p gascity-factory-staging \
-#     -f compose.yaml -f infra/operator/compose-staging.yaml \
-#     up -d --wait --wait-timeout 180
+# Use only with copied data and the verified staging project name.
+# This file does not pin the image. Follow the create/inspect/start procedure
+# in docs/OPERATOR_POLICY.md, including the pinned-image Compose override.
 #
 name: gascity-factory-staging
 
