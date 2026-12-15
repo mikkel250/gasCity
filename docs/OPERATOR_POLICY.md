@@ -18,24 +18,26 @@ Procedure-specific **narrow** backups (for example `config-pair.py backup` on fi
 ## Rule 1 — Snapshot before any live maintenance write
 
 1. **Freeze live:** Factory controller **stopped** (`docker compose stop` with grace). Persisted native suspension must still be `true` when the city is guarded. No open workflows, ambiguous dispatch, or guard latch you have not reconciled (see `PILOT_RUNBOOK.md`).
-2. **Exclusivity:** No container may mount live `city-data` or `city-home` except the intentional one-shot jobs in an approved procedure. The helper script checks `docker ps --filter volume=…`.
+2. **Exclusivity:** During the snapshot window, do not start or recreate any live controller or other container that uses live `city-data` or `city-home`. The helper rejects active named-volume users and direct bind mounts that overlap either volume’s mountpoint. It also verifies the backing storage of other active named mounts. It refuses nonstandard or uninspectable backing, including local-driver bind volumes whose alternate name could hide a shared directory. Exited containers do not count as active users. These checks are not a Docker lock; serialize operator work throughout the window.
 3. **Record preimage** in `manifest.json` (helper writes this):
-   - UTC timestamp and operator evidence path
-   - Docker context, Compose project, service name
-   - Controller container ID (if present), **stopped** state line (`StartedAt` / `FinishedAt`)
-   - **Full image ID** the live service last used (not a tag)
-   - Data and home **volume names** and short volume IDs
-   - Optional: installation config digest if the runbook names one
-4. **Archive (recommended):** `city-data` tarball at `city-data.tar.gz`. Include `city-home.tar.gz` when maintenance might affect login or supervisor registry; otherwise note in `manifest.json` that home was excluded (Cursor re-login may be required after a data-only restore).
-5. **Stop** if manifest or archive steps fail. Do not begin maintenance writes on live.
+   - UTC timestamp and private backup directory, Docker context, Compose project and service
+   - Full container ID of the one stopped, non-one-shot `city` controller, stopped state (`StartedAt` / `FinishedAt`), and full image ID
+   - Data and home volume names, driver, scope, creation time, mountpoint and labels. The helper checks both actual controller mounts and supports only ordinary local named volumes, not driver-backed or bind-backed aliases. Docker Engine does not provide a separate ID for these named volumes.
+4. **Archive (recommended):** `city-data.tar.gz` plus `city-home.tar.gz` when maintenance might affect login or supervisor registry. The manifest records archive hashes, the archive image ID, and whether home was excluded. Cursor re-login may be required after a data-only restore.
+5. **Stop** if the helper exits nonzero or does not publish `manifest.json`. A partial archive or clone is not a backup. Keep failed evidence private and investigate before trying again with a new backup directory or clone destination.
 
-Helper (from repo root):
+Helper (from repo root, with `ARCHIVE_IMAGE_ID` set to the inspected **local** full `sha256:…` ID of the rehearsed GNU tar image):
 
 ```sh
-bash infra/operator/volume-snapshot.sh --context desktop-linux --project gascity-factory
+bash infra/operator/volume-snapshot.sh --context desktop-linux --project gascity-factory \
+  --archive-image "$ARCHIVE_IMAGE_ID"
 ```
 
-Options: `--archive-home`, `--skip-archive` (manifest only), `--backup-dir ~/.local/state/gascity/backups/<timestamp>`.
+If an exited helper has the project/service labels but no Compose one-off label, inspect it before retrying. Pass `--allow-exited-helper FULL_CONTAINER_ID` once per verified helper on both the snapshot and clone commands. The helper refuses unaccounted-for IDs, running helpers, and Compose controllers listed as helpers. A listed helper can have writable mounts only on distinct ordinary local scratch volumes with 64-hex names; writable binds and volume aliases are refused. It rechecks the listed helpers and records their IDs and stopped states in the manifest. Do not remove or relabel containers to pass the check.
+
+The helper never pulls images or starts the factory. It runs GNU tar in isolated jobs with no network, a read-only source and no host bind mount. Archive and clone preserve numeric owners, POSIX modes, modification times, symlinks, hard links, POSIX ACLs and `user.*` extended attributes; this is not a raw disk snapshot. Treat tar warnings as failures. The snapshot helper requires host `timeout`, including in manifest-only mode. Each Docker attach gets 30 minutes; other Docker requests each get 15 seconds, with a further two seconds for forced termination. On cancellation the helper interrupts the attach and attempts removal by the owned job ID. A timed-out or interrupted attach does not prove the container stopped. If removal cannot be verified, inspect the reported job ID before retrying. Set `--archive-home` to include home, or `--skip-archive` for a manifest without tarballs (no image needed unless cloning). `--backup-dir` must name a new directory under an existing private parent; the default creates a timestamped directory under `~/.local/state/gascity/backups/`.
+
+GNU tar cannot save Unix socket endpoints. If stopped `city-home` contains a stale Cursor worker socket, verify the exact path in a read-only check and pass `--omit-home-worker-socket .cursor/projects/PROJECT/worker.sock` once per verified socket. Use paths relative to `city-home`, not globs. The helper refuses nonexistent paths, symlinks (including symlinked parents), and anything that is not a Unix socket. The manifest lists the omitted paths under `omitted_home_worker_sockets`. This does not change the source or exempt unlisted sockets, other warnings, or any path in `city-data`. A restored copy leaves those paths free for a process to bind; the snapshot does not verify Cursor login or worker startup.
 
 **Restore from snapshot (disaster recovery on live volume names):** Only in an approved recovery window. Stop live controller, verify no volume users, recreate volumes or remove and restore from tarball using the same `manifest.json` volume names, then recreate container per the **image ID recorded in the manifest**, not `latest`. Run the [restore drill](#rule-3--restore-drill) before trusting production. Cross-host restore has not been project-verified; treat as same-machine recovery until tested.
 
@@ -44,17 +46,16 @@ Options: `--archive-home`, `--skip-archive` (manifest only), `--backup-dir ~/.lo
 For any **new** maintenance procedure (first time this repo procedure touches **existing** live volumes):
 
 1. Complete **Rule 1** on live (snapshot only; live still stopped).
-2. **Clone `city-data`** (and `city-home` if the procedure mounts or depends on it) into staging volumes. Default staging project `gascity-factory-staging`:
+2. **Clone `city-data`** (and `city-home` if the procedure mounts or depends on it) into new staging volumes. Set `STAGING_PROJECT` to the verified staging project name (`gascity-factory-staging` if unused). If either destination exists, choose a fresh project; do not remove it to make this command pass. Record the chosen name and clone manifest path together. The example copies both volumes without archiving again; it does not replace Rule 1 or a narrow procedure-specific backup. If the Rule 1 backup included home, repeat its verified socket omissions for the home clone and compare the lists in both manifests. After a data-only Rule 1 backup, independently verify any home socket omissions before cloning and check that the clone manifest records that list.
 
 ```sh
 bash infra/operator/volume-snapshot.sh --context desktop-linux --project gascity-factory \
-  --clone-data-to gascity-factory-staging_city-data
-# When home is required:
-bash infra/operator/volume-snapshot.sh --context desktop-linux --project gascity-factory \
-  --clone-home-to gascity-factory-staging_city-home
+  --archive-image "$ARCHIVE_IMAGE_ID" --skip-archive \
+  --clone-data-to "${STAGING_PROJECT:?set the verified staging project}_city-data" \
+  --clone-home-to "${STAGING_PROJECT}_city-home"
 ```
 
-3. **Run the full maintenance procedure on staging** using the same image IDs and runbook commands, with Compose project `gascity-factory-staging` and the [staging compose override](../infra/operator/compose-staging.yaml). Success means: runbook acceptance checks pass, city stays suspended if the procedure requires it, and no drift versus the runbook’s postcheck.
+3. **Run the full maintenance procedure on staging** using the same image IDs and runbook commands. Use `-p "$STAGING_PROJECT"` with the [staging Compose override](../infra/operator/compose-staging.yaml) and the procedure-specific overrides. Resolve the config and match both volume names and identities to the clone manifest before any write. Success means the runbook checks pass, required suspension holds, and the postcheck shows no drift.
 4. **First live apply** of that procedure: only after step 3 succeeded once. Repeat **Rule 1** immediately before live writes (new timestamp directory). Live steps must match the staging recipe; do not improvise.
 
 Repeat operations of an **already-proven** procedure still require **Rule 1** each time; clone rehearsal is required again only when the procedure, image pair, or managed file set changes materially.
@@ -65,24 +66,34 @@ Repeat operations of an **already-proven** procedure still require **Rule 1** ea
 
 **Cadence:** At least quarterly, and **mandatory** before the first live maintenance apply of a new procedure class.
 
-**Where:** Staging clone only — never use the live project as the drill victim.
+**Where:** A fresh staging project only. Keep Rule 2’s direct clone for maintenance staging; starting that clone does not test archive recovery.
 
-1. From a recent snapshot or clone, ensure staging volumes exist and live is not sharing them.
-2. Start staging controller per `compose-staging.yaml` and pinned image ID from rollout evidence (same family as live guarded image).
-3. Verify health and doctor:
+1. Select a snapshot with a data archive. Compare the SHA-256 of the data archive and any home archive listed in `manifest.json` with their `archive_sha256` values. Stop if an expected file or hash is missing or does not match. Set `STAGING_PROJECT` to an unused staging project and restore the verified archives into fresh, empty staging volumes. Preserve numeric owners, modes, timestamps, links, ACLs and `user.*` extended attributes. If the snapshot omitted home, use an empty staging home volume and record that home was not recovered. Record both staging volume identities. Verify neither volume is shared with live or has active users, and apply the procedure’s stopped checks, including persisted suspension, before starting the controller.
+2. Set `GC_WORKER_GUARD_IMAGE` to the rehearsed full local `sha256:` image ID that matches the restored config. Verify the ID with `docker --context desktop-linux image inspect`. From the repo root, resolve the config in Bash. Add any procedure-specific overrides, such as the guarded healthcheck, before rendering:
 
-```sh
-docker --context desktop-linux compose --env-file /dev/null -p gascity-factory-staging \
-  -f compose.yaml -f infra/operator/compose-staging.yaml up -d --wait --wait-timeout 180
-docker --context desktop-linux compose --env-file /dev/null -p gascity-factory-staging \
-  exec -T -w /factory/city city gc doctor --check config-valid,config-refs,config-semantics,controller
+```bash
+export GC_WORKER_GUARD_IMAGE
+staging=(docker --context desktop-linux compose --env-file /dev/null
+  -p "${STAGING_PROJECT:?set the verified staging project}"
+  -f compose.yaml -f infra/operator/compose-staging.yaml
+  -f infra/worker-guard-exact/compose.yaml)
+"${staging[@]}" config
 ```
 
-4. **Spot-check history:** `pilot-run status RUN_ID` for at least one **closed pass** run directory still present under `/factory/pilot-runs/` (pick ID from manifest census or prior evidence). Do not launch new model work unless dispatch is separately approved.
-5. Record results in `~/.local/state/gascity/backups/<timestamp>/restore-drill.json` (`ok`, staging project, image ID, doctor exit, run ID checked).
-6. Stop staging controller when finished. Live volumes were not modified if staging project and volume names were correct.
+3. Require the exact image, no `build`, `pull_policy: never`, `network_mode: none`, no published ports, and only the two verified staging mounts. Then run `"${staging[@]}" create --no-build --pull never --no-recreate city`. Do not use `up`. Require exactly one controller and record its full ID as `STAGING_CID`. Inspect it before start: require the `created` state, the exact `.Image` ID, the expected service settings, and only the verified staging data and home mounts at `/factory` and `/home/factory`. Require `.HostConfig.NetworkMode == "none"`, no `.HostConfig.PortBindings` (absent, null or empty), and `.HostConfig.PublishAllPorts == false`. If any check fails, do not start it. Recheck that both volumes have no active users.
+4. Start only the inspected ID with `docker --context desktop-linux start "$STAGING_CID"`. Require Docker health within 180 seconds before running the commands below. Check at least one **closed pass** run under `/factory/pilot-runs/` (select `RUN_ID` from the census or prior evidence). Do not launch model work.
 
-If the drill fails, fix snapshot/clone procedure or restore mechanics before any live maintenance.
+```bash
+docker --context desktop-linux exec -w /factory/city "$STAGING_CID" \
+  gc doctor --check config-valid,config-refs,config-semantics,controller
+docker --context desktop-linux exec -w /factory/city "$STAGING_CID" pilot-run status "$RUN_ID"
+```
+
+5. On success or failure, stop that same container if it started (`docker --context desktop-linux stop --timeout 45 "$STAGING_CID"`) and verify that both staging volumes have no active users. Record results in `~/.local/state/gascity/backups/<timestamp>/restore-drill.json` (`ok`, snapshot manifest path, verified archive hashes, staging project and volume identities, image ID, doctor exit, run ID checked).
+
+If the drill fails, fix the snapshot or restore procedure before any live maintenance.
+
+To rehearse the backup plumbing without any factory volumes or model work, run `bash infra/tests/rehearse-volume-snapshot.sh "$FIXTURE_IMAGE_ID"` with a full local image ID. The rehearsal image needs `/usr/bin/python3` for fixture creation and comparison, in addition to the snapshot helper’s GNU tar requirements. The rehearsal archives disposable data and home volumes, clones them, restores both archives into separate empty volumes, and compares contents and metadata. It retains the volumes and reports their ownership labels. This does not replace the staging drill above.
 
 ## Agent autonomy (standing tiers)
 

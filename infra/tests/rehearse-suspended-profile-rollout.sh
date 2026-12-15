@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Uses only exact local images, new labeled volumes, and read-only fake Cursor.
-# No arguments or live target selection. Failed fixtures are stopped and retained.
+# No live target selection. Failed fixtures are stopped and retained.
 set -euo pipefail
-[[ $# == 0 ]] || exit 2
+[[ $# == 0 || ( $# == 1 && $1 == --operator-checks ) ]] || exit 2
+operator_checks=${1-}
 cd "$(dirname "$0")/../.."
 repo=$(pwd -P)
 unset DOCKER_HOST DOCKER_CONTEXT COMPOSE_FILE COMPOSE_ENV_FILES COMPOSE_PROFILES
@@ -162,11 +163,11 @@ job() {
       .HostConfig.Tmpfs=={"/tmp":"rw,nosuid,nodev,mode=1777,size=64m"} and
       ([.Mounts[] | select(.Type!="tmpfs")|[.Type,.Name,.Destination,.RW]]==[["volume",$d,"/factory",($w=="true")]]))' >/dev/null || return 125
     quiescent_volumes || return 125
-    "${D[@]}" start -ai "$admin" || rc=$?
-    state=$("${D[@]}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$admin") || return 125
-    "${D[@]}" rm "$admin" >/dev/null || return 125
-    admin=
+    timeout -k 2 "$((limit + 5))" "${D[@]}" start -ai "$admin" || rc=$?
+    state=$(timeout -k 2 15 "${D[@]}" inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$admin") || return 125
     [[ $state == "exited $rc" ]] || return 125
+    timeout -k 2 15 "${D[@]}" rm "$admin" >/dev/null || return 125
+    admin=
     return "$rc"
 }
 paused_probe() {
@@ -538,6 +539,13 @@ guarded_start() {
     start_controller "$guarded_baseline"; health; paused; check_refs
     route > "$log/$phase.route"; assert_guarded_route "$log/$phase.route"
 }
+
+if [[ $operator_checks == --operator-checks ]]; then
+    # shellcheck source=infra/tests/suspended-operator-fixture.sh
+    source infra/tests/suspended-operator-fixture.sh
+    operator_fixture
+    exit 0
+fi
 
 fixture paused
 stock_baseline legacy
