@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 _REPO = Path(__file__).resolve().parents[2]
 _PROBE = _REPO / 'infra/operator/live-stopped-preflight-probe.py'
+_PAIR = _REPO / 'infra/option-c/config-pair.py'
 
 
 def load_probe():
@@ -82,6 +83,16 @@ class StoreDigestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'duplicate bead id'):
             self.observe()
 
+    def test_non_quiescent_session_refuses_before_reading_beads(self):
+        for state in ('sleeping', 'unrecognized'):
+            with self.subTest(state=state):
+                payload = {'sessions': [{'id': 'session-1', 'state': state, 'closed': True}]}
+                with patch.object(self.probe, 'cli', return_value=json.dumps(payload).encode()) as cli:
+                    with self.assertRaisesRegex(ValueError, 'active, sleeping or unclassified sessions'):
+                        self.probe.collect_store()
+                    cli.assert_called_once_with('session list', 'gc', '--city', str(self.probe.city),
+                                                'session', 'list', '--state', 'all', '--json')
+
     def test_open_non_root_bead_refuses(self):
         self.beads[1]['status'] = 'open'
         with self.assertRaisesRegex(ValueError, 'nonclosed bead'):
@@ -93,26 +104,86 @@ class StoreDigestTests(unittest.TestCase):
                 self.probe.collect_store()
 
 
+class RunReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.probe = load_probe()
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        runs = Path(root.name)
+        runs_patch = patch.object(self.probe, 'runs', runs)
+        emit_patch = patch.object(self.probe, 'emit')
+        runs_patch.start()
+        self.emit = emit_patch.start()
+        self.addCleanup(runs_patch.stop)
+        self.addCleanup(emit_patch.stop)
+        self.lock = runs / 'launch.lock'
+        self.lock.touch()
+        self.run = runs / 'run-fixture'
+        self.run.mkdir()
+        (self.run / 'artifacts').mkdir()
+        files = {'dispatch.json': '{"workflow_id":"fixture"}', 'manifest.json': '{}', 'artifacts/red.json': '{}'}
+        for rel, content in files.items():
+            (self.run / rel).write_text(content)
+        self.prior = {'launch_lock': self.probe.file_entry(self.lock), 'runs': [
+            {'run': self.run.name, 'kind': 'sling', 'root': 'fixture',
+             'files': {rel: self.probe.file_entry(self.run / rel) for rel in files}}
+        ]}
+
+    def test_run_receipt_reports_lock_separately_for_legacy_prior(self):
+        legacy = {'runs': self.prior['runs']}
+        self.assertEqual(set(self.probe.observe_runs(legacy)), {self.run.name})
+        self.assertEqual(self.emit.call_args.kwargs['launch_lock'], self.prior['launch_lock'])
+        self.assertEqual(self.emit.call_args.kwargs['count'], 1)
+        self.lock.unlink()
+        self.probe.observe_runs(legacy)
+        self.assertIsNone(self.emit.call_args.kwargs['launch_lock'])
+
+    def test_changed_or_missing_launch_lock_refuses_with_frozen_prior(self):
+        self.probe.observe_runs(self.prior)
+        self.lock.write_text('changed')
+        with self.assertRaisesRegex(ValueError, 'launch.lock differs'):
+            self.probe.observe_runs(self.prior)
+        self.lock.unlink()
+        with self.assertRaisesRegex(ValueError, 'launch.lock differs'):
+            self.probe.observe_runs(self.prior)
+        self.prior['launch_lock'] = None
+        self.probe.observe_runs(self.prior)
+        self.lock.touch()
+        with self.assertRaisesRegex(ValueError, 'launch.lock differs'):
+            self.probe.observe_runs(self.prior)
+
+    def test_dispatch_byte_drift_refuses_even_with_same_root(self):
+        dispatch = self.run / 'dispatch.json'
+        dispatch.write_text(dispatch.read_text() + '\n')
+        with self.assertRaisesRegex(ValueError, 'run evidence changed in run-fixture/dispatch.json'):
+            self.probe.observe_runs(self.prior)
+
+
 class LayoutAndJournalTests(unittest.TestCase):
     def setUp(self):
         self.probe = load_probe()
 
     def test_migrated_checks_unmanaged_files_and_guarded_checks_both(self):
+        managed = self.probe.load_managed_paths(_PAIR.read_text())
         with TemporaryDirectory() as root:
             city = Path(root).resolve()
-            pack = city / 'pack.toml'
-            config = city / 'city.toml'
-            pack.write_text('original pack')
-            config.write_text('original config')
-            prior = {'protected': {p.name: self.probe.file_entry(p) for p in [pack, config]}}
+            for rel in managed | {'city.toml'}:
+                path = city / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('original')
+            prior = {'protected': {rel: self.probe.file_entry(city / rel) for rel in managed | {'city.toml'}}}
             with patch.object(self.probe, 'city', city):
-                pack.write_text('migrated pack')
+                (city / 'pack.toml').write_text('migrated pack')
                 with self.assertRaisesRegex(ValueError, 'guarded preimage differs: pack.toml'):
                     self.probe.verify_protected(prior, 'guarded')
-                self.probe.verify_protected(prior, 'migrated')
-                config.write_text('changed config')
-                with self.assertRaisesRegex(ValueError, 'guarded preimage differs: city.toml'):
+                with self.assertRaisesRegex(ValueError, 'managed paths missing'):
                     self.probe.verify_protected(prior, 'migrated')
+                with self.assertRaisesRegex(ValueError, 'managed paths missing'):
+                    self.probe.verify_protected(prior, 'migrated', managed | {'new-managed.toml'})
+                self.assertEqual(self.probe.verify_protected(prior, 'migrated', managed), 1)
+                (city / 'city.toml').write_text('changed config')
+                with self.assertRaisesRegex(ValueError, 'guarded preimage differs: city.toml'):
+                    self.probe.verify_protected(prior, 'migrated', managed)
 
     def test_unknown_layout_refuses(self):
         with self.assertRaisesRegex(ValueError, 'unknown protected layout'):

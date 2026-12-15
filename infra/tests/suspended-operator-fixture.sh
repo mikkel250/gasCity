@@ -29,7 +29,9 @@ operator_store() {
 operator_point() {
     local image=$1 layout=$2 mode=$3 first=$log/$4
     local head=$previous_head store_rc=0 files_rc=0 journal_rc=0
-    operator_probe "$image" "$mode" false --files "$layout" < "$operator_prior" > "$first.files-before" || return 1
+    local files=(--files "$layout")
+    if [[ $layout == migrated ]]; then files+=("$operator_pair_source"); fi
+    operator_probe "$image" "$mode" false "${files[@]}" < "$operator_prior" > "$first.files-before" || return 1
     if [[ $mode == running ]]; then head=$(gc_test events --seq) || return 1; fi
     operator_probe "$image" "$mode" false --journal "$operator_projector" "$operator_anchor" \
         < "$operator_prior" > "$first.events-before" || return 1
@@ -39,7 +41,7 @@ operator_point() {
         ((store_rc != 0)) && return "$store_rc"
         return 125
     fi
-    operator_probe "$image" "$mode" false --files "$layout" < "$operator_prior" > "$first.files-after" || files_rc=$?
+    operator_probe "$image" "$mode" false "${files[@]}" < "$operator_prior" > "$first.files-after" || files_rc=$?
     if [[ $mode == running ]]; then head=$(gc_test events --seq) || journal_rc=$?; fi
     if ((journal_rc == 0)); then
         operator_probe "$image" "$mode" false --journal "$operator_projector" "$operator_anchor" \
@@ -54,9 +56,12 @@ operator_point() {
     if [[ $mode == stopped ]]; then cmp "$first.events-before" "$first.events" || return 1; fi
     jq -es '[.[] | .provider_digest? | select(type=="string")] | select(length==1)' \
         "$first.files-after" > "$first.provider" || return 1
+    jq -es 'map(select(.check=="filesystem-runs")) | select(length==1) | .[0] | select(has("launch_lock"))' \
+        "$first.files-after" > "$first.runs" || return 1
     if [[ -n $store_baseline ]]; then
         rollout_match_store "$store_baseline" "$first.store" || return 1
         cmp "$log/pre-start.provider" "$first.provider" || return 1
+        cmp "$log/pre-start.runs" "$first.runs" || return 1
     fi
     if [[ $mode == running && $layout == migrated ]]; then
         shasum -a 256 -c "$log/operator.guard.sha256" >/dev/null || return 1
@@ -70,16 +75,32 @@ operator_point() {
 operator_seed_prior() {
     operator_running python3 -I -c '
 import hashlib, json, sys
-from pathlib import Path
 
 ns = {"__name__": "fixture_probe"}
 exec(sys.argv[1], ns)
 file_entry = ns["file_entry"]
-city = Path("/factory/city")
-protected = ns["MANAGED_PAIR_FILES"] | {
+city, runs = ns["city"], ns["runs"]
+protected = ns["load_managed_paths"](sys.argv[2]) | {
     "city.toml", "agents/pilot-test-author/agent.toml", "agents/pilot-implementer/agent.toml",
     "assets/pilot/check-red", "assets/pilot/check-green", "packs.lock",
 }
+# Exercise file receipts without dispatching or adding a fake workflow to the store.
+name, root, formula = "run-fixture", "ff-fixture", "catalog-cli"
+run = runs / name
+(run / "artifacts").mkdir(parents=True)
+lock = runs / "launch.lock"
+with lock.open("x"):
+    pass
+files = {
+    "manifest.json": dict(run=name, formula=formula),
+    "dispatch.json": dict(ok=True, success=True, method="formula", formula=formula, workflow_id=root, bead_id=root),
+    "artifacts/red.json": dict(result="pass"),
+    "artifacts/green.json": dict(result="pass"),
+}
+for rel, content in files.items():
+    (run / rel).write_text(json.dumps(content) + "\n")
+record = dict(run=name, kind="sling", root=root, formula=formula,
+              files={rel:file_entry(run / rel) for rel in files})
 journal = (city / ".gc/events.jsonl").read_bytes()
 assert journal.endswith(b"\n")
 json.dump(dict(protected={f:file_entry(city / f) for f in sorted(protected)},
@@ -87,8 +108,9 @@ json.dump(dict(protected={f:file_entry(city / f) for f in sorted(protected)},
                bootstrap=file_entry(city / ".gc/factory-bootstrap-complete"),
                suspension=file_entry(city / ".gc/runtime/suspension-state.json"),
                journal=dict(records=len(journal.splitlines()), sha256=hashlib.sha256(journal).hexdigest()),
-               runs=[], rigs={"total":2}, refs={"HEAD":sys.argv[2], "refs/heads/main":sys.argv[3]}), sys.stdout)
-' "$operator_probe_source" "$pilot_head" "$pilot_main" </dev/null > "$operator_prior"
+               runs=[record], launch_lock=file_entry(lock), rigs={"total":2},
+               refs={"HEAD":sys.argv[3], "refs/heads/main":sys.argv[4]}), sys.stdout)
+' "$operator_probe_source" "$operator_pair_source" "$pilot_head" "$pilot_main" </dev/null > "$operator_prior"
 }
 
 operator_fixture() {
@@ -121,6 +143,7 @@ operator_fixture() {
     grep -Fq 'controller not running' "$log/not-started.err"
     controller_matches "$cid" "$guarded_baseline" "$data" "$home" >/dev/null
     operator_point "$guarded_baseline" guarded stopped pre-start
+    jq -e '.count==1 and (.launch_lock.sha256 | test("^[0-9a-f]{64}$"))' "$log/pre-start.runs" >/dev/null
     store_baseline=$log/pre-start.store
     jq -e '.sessions==0 and .closed_beads>=1 and .roots==0' "$store_baseline" > "$log/pre-start.counts-ok"
     start_controller "$guarded_baseline"
@@ -214,6 +237,13 @@ operator_fixture() {
     cmp <(jq -cS 'del(.sha256)' "$store_baseline") <(jq -cS 'del(.sha256)' "$log/drift.store")
     expect_exit 1 non-root-drift rollout_match_store "$store_baseline" "$log/drift.store"
     grep -Fq 'full store differs from frozen baseline' "$log/non-root-drift.err"
+
+    # Managed prompt drift is checked by the pairing verifier. The stopped file
+    # probe must still refuse drift in an unmanaged protected file on this volume.
+    job "$profile_candidate" true 40 bash -euc 'printf "\nfixture unmanaged drift\n" >> /factory/city/assets/pilot/check-red' </dev/null
+    expect_exit 1 stopped-unmanaged-drift operator_probe "$profile_candidate" stopped false \
+        --files migrated "$operator_pair_source" < "$operator_prior"
+    grep -Fq 'guarded preimage differs: assets/pilot/check-red' "$log/stopped-unmanaged-drift.err"
     finish_fixture
     phase=operator-checks-complete
 }

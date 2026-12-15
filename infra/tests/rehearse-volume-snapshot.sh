@@ -14,36 +14,43 @@ nonce=$(printf '%s' "${root##*.}" | tr '[:upper:]' '[:lower:]')
 project="gc-volume-test-$nonce"
 staging="$project-clone"
 restored="$project-restore"
+recheck="$project-recheck"
 data="${project}_city-data"
 home="${project}_city-home"
 cd "$root"
 printf 'Evidence: %s\n' "$root"
 
 jobs=()
-volumes=()
 archive_seed=
 labelled_image=
 fixture_label=io.gascity.snapshot.rehearsal
 claim_label=io.gascity.snapshot.clone
+report_volumes() {
+    local label=$1
+    "${D[@]}" volume ls --filter "label=$label" --format "Retained volume {{.Name}} ($label)"
+}
+report_clone_volumes() {
+    local backup=$1 claim
+    if [[ -f $backup/manifest.json ]]; then
+        claim=$(jq -er --arg k "$claim_label" '.clone_volumes.data.labels[$k] | select(startswith(".incomplete."))' \
+            "$backup/manifest.json") || return 1
+    else
+        local incomplete=("$backup"/.incomplete.*)
+        [[ -d ${incomplete[0]} ]] || return 0
+        [[ ${#incomplete[@]} == 1 ]] || return 1
+        claim=${incomplete[0]##*/}
+    fi
+    report_volumes "$claim_label=$claim"
+}
 cleanup() {
-    local rc=$? id vol role claim cleanup_rc=0
+    local rc=$? id cleanup_rc=0
     trap - EXIT
     for id in "${jobs[@]+${jobs[@]}}"; do
         "${D[@]}" rm -f "$id" >/dev/null || cleanup_rc=1
     done
-    for vol in "${volumes[@]+${volumes[@]}}"; do
-        remove_owned_volume "$vol" "$fixture_label" "$nonce" || cleanup_rc=1
-    done
-    if [[ -f clone/manifest.json ]]; then
-        for role in data home; do
-            vol="${staging}_city-$role"
-            claim=$(jq -er --arg role "$role" --arg vol "$vol" --arg k "$claim_label" '
-                .clone_volumes[$role] | select(.name == $vol) | .labels[$k] | select(startswith(".incomplete."))' \
-                clone/manifest.json) && remove_owned_volume "$vol" "$claim_label" "$claim" || cleanup_rc=1
-        done
-    elif [[ -d clone ]]; then
-        printf 'Clone did not complete; inspect retained evidence and destinations under %s\n' "$staging" >&2
-    fi
+    report_volumes "$fixture_label=$nonce" || cleanup_rc=1
+    report_clone_volumes clone || cleanup_rc=1
+    report_clone_volumes recheck || cleanup_rc=1
     if [[ $archive_seed =~ ^[0-9a-f]{64}$ ]]; then
         "${D[@]}" rm "$archive_seed" >/dev/null || cleanup_rc=1
     fi
@@ -66,13 +73,6 @@ volume_label_matches() {
     jq -e --arg vol "$vol" --arg k "$key" --arg value "$value" \
         'length == 1 and (.[0] | .Name == $vol and .Labels[$k] == $value)' <<<"$details" >/dev/null
 }
-remove_owned_volume() {
-    if ! volume_label_matches "$@"; then
-        printf 'Refusing to remove a volume without the expected ownership label: %s\n' "$1" >&2
-        return 1
-    fi
-    "${D[@]}" volume rm "$1" >/dev/null
-}
 new_volume() {
     local v=$1 found
     shift
@@ -80,7 +80,6 @@ new_volume() {
     [[ -z $found ]]
     "${D[@]}" volume create --label "$fixture_label=$nonce" "$@" "$v" >/dev/null
     volume_label_matches "$v" "$fixture_label" "$nonce"
-    volumes+=("$v")
 }
 fixture_job() {
     "${D[@]}" run --rm -i --pull never --network none --no-healthcheck --read-only --log-driver none \
@@ -141,7 +140,7 @@ reject absent-image 'not available locally' --archive-image "$missing_image"
 # Exercise an actual Docker listing failure without disrupting the daemon.
 mkdir bin
 printf '%s\n' '#!/usr/bin/env bash' \
-    'if [[ $3 == ps && $* == *--filter\ volume=* ]]; then exit 42; fi' \
+    'if [[ $3:$4 == ps:-q ]]; then exit 42; fi' \
     'exec "$REAL_DOCKER" "$@"' >bin/docker
 chmod +x bin/docker
 export REAL_DOCKER=$engine
@@ -190,6 +189,33 @@ legacy_helper 3 '' 'exit 0'
 reject writable-listed-helper 'unknown or unverified' --skip-archive --allow-exited-helper "$helper"
 remove_legacy_helper 3
 source_mountpoint=$("${D[@]}" volume inspect -f '{{.Mountpoint}}' "$data")
+# Standalone bind users have no Compose labels or named volume mounts.
+for role in unrelated data data-parent home; do
+    case $role in
+        unrelated) vol=$helper_scratch ;;
+        data|data-parent) vol=$data ;;
+        home) vol=$home ;;
+    esac
+    mountpoint=$("${D[@]}" volume inspect -f '{{.Mountpoint}}' "$vol")
+    if [[ $role == data-parent ]]; then
+        [[ $mountpoint == */"$data"/_data ]]  # Only the fixture volume's own parent.
+        mountpoint=${mountpoint%/*}
+    fi
+    jobs[3]=$("${D[@]}" create --pull never --network none --no-healthcheck --log-driver none \
+        --mount "type=bind,source=$mountpoint,target=/alias,readonly" \
+        --entrypoint /bin/bash "$image" -c 'exec sleep 120')
+    "${D[@]}" start "${jobs[3]}" >/dev/null
+    if [[ $role == unrelated ]]; then
+        snapshot unrelated-bind --skip-archive || { grep . unrelated-bind.stderr >&2; exit 1; }
+    else
+        reject "active-bind-$role" "volume $vol has active containers" --skip-archive
+    fi
+    "${D[@]}" stop -t 1 "${jobs[3]}" >/dev/null
+    if [[ $role == data ]]; then
+        snapshot exited-bind --skip-archive || { grep . exited-bind.stderr >&2; exit 1; }
+    fi
+    remove_legacy_helper 3
+done
 legacy_helper 3 ',readonly' 'exit 0' --mount "type=bind,source=$source_mountpoint,target=/alias"
 reject writable-bind-helper 'unknown or unverified' --skip-archive --allow-exited-helper "$helper"
 remove_legacy_helper 3
@@ -242,6 +268,71 @@ grep -F 'socket ignored' archive-warning/.incomplete.*/job.stderr
 fixture_job "$data" '' /usr/bin/python3 -c \
     'import os; os.unlink("/tree/ignored.sock"); os.utime("/tree", ns=(1600000000000000000, 1600000000123456789))'
 
+# Shorten only the snapshot's known timeouts and simulate stalled Docker CLI
+# calls for the specific archive job this invocation creates.
+mkdir timeout-bin
+REAL_TIMEOUT=$(command -v timeout)
+export REAL_TIMEOUT
+read -r -d '' timeout_shim <<'BASH' || true
+#!/usr/bin/env bash
+[[ $1 == -k && $2 == 2 ]] || exit 99
+case "$STALL_CALL:$3:${7-}:${8-}" in
+    attach:1800:start:-a|attach-and-cleanup:1800:start:-a|attach-and-cleanup:15:rm:-f|normal-remove:15:rm:*)
+        if [[ $STALL_CALL != normal-remove || ${8-} != -f ]]; then
+            exec "$REAL_TIMEOUT" -k 0.1 0.3 "${@:4}"
+        fi ;;
+esac
+exec "$REAL_TIMEOUT" "$@"
+BASH
+printf '%s\n' "$timeout_shim" >timeout-bin/timeout
+read -r -d '' docker_shim <<'BASH' || true
+#!/usr/bin/env bash
+set -euo pipefail
+case "${3-}:${4-}" in
+    create:*)
+        id=$("$REAL_DOCKER" "$@")
+        [[ $id =~ ^[0-9a-f]{64}$ ]]
+        printf '%s\n' "$id" > "$JOB_RECORD"
+        printf '%s\n' "$id"
+        exit 0 ;;
+    start:-a|rm:*)
+        id=$(<"$JOB_RECORD")
+        [[ ${5:-$4} == "$id" ]] || exit 99
+        case "$STALL_CALL:$3:$4" in
+            attach:start:-a|attach-and-cleanup:start:-a|attach-and-cleanup:rm:-f|normal-remove:rm:"$id")
+                trap '' TERM
+                exec sleep 30 ;;
+        esac ;;
+esac
+exec "$REAL_DOCKER" "$@"
+BASH
+printf '%s\n' "$docker_shim" >timeout-bin/docker
+chmod +x timeout-bin/{timeout,docker}
+for stall_call in attach attach-and-cleanup normal-remove; do
+    name=job-timeout-$stall_call
+    rc=0
+    PATH="$root/timeout-bin:$PATH" JOB_RECORD="$root/$name.job" STALL_CALL="$stall_call" \
+        "$REAL_TIMEOUT" -k 2 12 bash "$repo/infra/operator/volume-snapshot.sh" --context "$context" --project "$project" \
+        --backup-dir "$root/$name" --archive-image "$image" >"$name.stdout" 2>"$name.stderr" || rc=$?
+    jobs[3]=$(<"$name.job")
+    [[ $rc == 1 && ! -e $name/manifest.json ]]
+    if [[ $stall_call == normal-remove ]]; then
+        grep -F 'could not confirm normal removal' "$name.stderr"
+    else
+        grep -F 'attach exit 137' "$name.stderr"
+    fi
+    if [[ $stall_call == attach-and-cleanup ]]; then
+        grep -F "removal of job ${jobs[3]} not verified" "$name.stderr"
+        remove_legacy_helper 3
+    else
+        if "${D[@]}" container inspect "${jobs[3]}" >/dev/null 2>&1; then
+            printf 'Timed-out archive job was not removed: %s\n' "${jobs[3]}" >&2
+            exit 1
+        fi
+        unset 'jobs[3]'
+    fi
+done
+
 reject source-target 'invalid clone destination' --skip-archive --archive-image "$image" --clone-data-to "$data"
 # An existing empty destination is also somebody else's resource.
 new_volume "${project}-occupied_city-data"
@@ -254,7 +345,7 @@ archive_seed=$("${D[@]}" create --pull never --network none --no-healthcheck --l
     --entrypoint /bin/bash "$image" -c 'exit 0')
 [[ $archive_seed =~ ^[0-9a-f]{64}$ ]]
 "${D[@]}" container inspect "$archive_seed" | jq -e 'length == 1 and (.[0] | .State.Status == "created" and .Mounts == [])' >/dev/null
-labelled_image=$("${D[@]}" commit --no-pause --change "LABEL $fixture_label=$nonce" \
+labelled_image=$("${D[@]}" commit --change "LABEL $fixture_label=$nonce" \
     --change "LABEL com.docker.compose.project=$project" --change 'LABEL com.docker.compose.service=city' \
     --change 'LABEL com.docker.compose.oneoff=""' "$archive_seed")
 [[ $labelled_image =~ ^sha256:[0-9a-f]{64}$ && $labelled_image != "$image" ]]
@@ -396,13 +487,12 @@ for path in sys.argv[1:]:
     os.unlink(path)
 PY
 
-# Fail the final data target inspect, after the home copy has had time to run.
-recheck="$project-recheck"
+# Fail the final data target inspect, after both clones were copied.
 mkdir recheck-bin
 printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' \
     'if [[ $3 == volume && ${4:-} == inspect && ${5:-} == "$RECHECK_DATA" ]]; then' \
     '    n=0; if [[ -f recheck.count ]]; then read -r n <recheck.count; fi' \
-    '    echo "$((n + 1))" >recheck.count; if ((n == 2)); then exit 42; fi' \
+    '    n=$((n + 1)); echo "$n" >recheck.count; if ((n == 3)); then exit 42; fi' \
     'fi' 'exec "$REAL_DOCKER" "$@"' >recheck-bin/docker
 chmod +x recheck-bin/docker
 PATH="$root/recheck-bin:$PATH" RECHECK_DATA="${recheck}_city-data" \
@@ -411,7 +501,7 @@ PATH="$root/recheck-bin:$PATH" RECHECK_DATA="${recheck}_city-data" \
 recheck_work=(recheck/.incomplete.*)
 [[ ${#recheck_work[@]} == 1 && -d ${recheck_work[0]} ]]
 for role in data home; do
-    remove_owned_volume "${recheck}_city-$role" "$claim_label" "${recheck_work[0]##*/}"
+    volume_label_matches "${recheck}_city-$role" "$claim_label" "${recheck_work[0]##*/}"
 done
 
 controller False "$home" 'exit 0'
@@ -439,6 +529,9 @@ reject subpath 'mounts do not match' --skip-archive
 subpath=${jobs[3]}
 "${D[@]}" rm "$subpath" >/dev/null
 unset 'jobs[3]'
+controller False "$home" 'exit 0' --tmpfs /factory/private
+reject tmpfs 'mounts do not match' --skip-archive
+remove_legacy_helper 3
 controller False "$home" 'exec sleep 120'
 reject running-controller 'controller is not stopped' --skip-archive
 printf 'PASS: controller and volume guards; data/home archive, clone, and restore metadata\n'

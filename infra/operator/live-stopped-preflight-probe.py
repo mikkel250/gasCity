@@ -162,23 +162,29 @@ def project_journal(prior, anchor, observed_head, collect):
     return projected
 
 
-MANAGED_PAIR_FILES = frozenset({
-    'pack.toml', 'agents/pilot-test-author/prompt.md', 'agents/pilot-implementer/prompt.md',
-    'formulas/catalog-cli.formula.toml', 'formulas/catalog-whitespace.formula.toml',
-})
+def load_managed_paths(pair_source):
+    ns = {'__name__': 'preflight_config_pair'}
+    exec(pair_source, ns)
+    return frozenset(ns['MANAGED'])
 
 
-def verify_protected(prior, layout):
+def verify_protected(prior, layout, managed=frozenset()):
     require(layout in ('guarded', 'migrated'), 'unknown protected layout')
-    for rel, expected in prior['protected'].items():
-        if layout == 'migrated' and rel in MANAGED_PAIR_FILES:
+    protected = prior['protected']
+    if layout == 'migrated':
+        require(managed and managed <= protected.keys(), 'managed paths missing from pairing source or prior')
+    else:
+        managed = frozenset()
+    for rel, expected in protected.items():
+        if rel in managed:
             continue  # Caller must verify the migrated layout with the pairing backup.
         p = city / rel
         require(p.resolve(strict=True) == p, f'protected path contains a symlink: {rel}')
         require(file_entry(p) == expected, f'guarded preimage differs: {rel}')
+    return len(protected) - len(managed)
 
 
-def observe_files(prior, layout):
+def observe_files(prior, layout, managed=frozenset()):
     for p in (Path('/factory'), city, pilot, runs, city / '.gc', city / '.gc/runtime'):
         directory(p)
     for name in ('.city-bootstrap-pending', '.pilot-bootstrap-pending'):
@@ -193,12 +199,11 @@ def observe_files(prior, layout):
         directory(state)
     for name in ('hold', 'inflight', 'history'):
         require(not os.path.lexists(state / name), f'guard {name} present')
-    verify_protected(prior, layout)
+    protected_count = verify_protected(prior, layout, managed)
     orig_cfg = file_entry(city / 'city.toml')
     require(orig_cfg == prior['installation_config'], 'city.toml differs from authorized install')
     emit('guarded-files' if layout == 'guarded' else 'migrated-unmanaged-files',
-         count=sum(layout == 'guarded' or p not in MANAGED_PAIR_FILES for p in prior['protected']),
-         suspended=True, latches=0, history_present=False)
+         count=protected_count, suspended=True, latches=0, history_present=False)
 
     refs = {ref: cli(f'pilot {ref}', 'git', '-C', str(pilot), 'rev-parse', '--verify', f'{ref}^{{commit}}').decode().strip()
             for ref in ('HEAD', 'refs/heads/main')}
@@ -208,10 +213,35 @@ def observe_files(prior, layout):
             'pilot rig identity drift')
     emit('pilot', refs=refs, rig_path=str(pilot), rig_count=len(rigs))
 
+    prior_by_name = observe_runs(prior)
+
+    resolved = gc('provider explain', 'config', 'explain', '--provider', 'cursor', '--json')['resolved']
+    require(resolved.get('command') == '/opt/factory/pilot-workflow/cursor-guard', 'unexpected provider route')
+    provider_digest = hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    formula_sources = gc('formula list', 'formula', 'list', '--json')
+    formulas = ('catalog-cli', 'catalog-whitespace')
+    base = city if layout == 'guarded' else Path('/opt/factory/pilot-gates')
+    for formula in formulas:
+        source = f'{base}/formulas/{formula}.formula.toml'
+        require([f['source'] for f in formula_sources['formulas'] if f['name'] == formula] == [source],
+                f'unexpected source for {formula}')
+        compiled = gc('formula show', 'formula', 'show', formula, '--json')
+        paths = [step['metadata'].get('gc.check_path') for step in compiled['steps']
+                 if (step.get('metadata') or {}).get('gc.check_mode') == 'exec']
+        require(paths == [f'{base}/assets/pilot/check-red', f'{base}/assets/pilot/check-green'],
+                f'unexpected check path for {formula}')
+    emit(f'{layout}-routing', provider_digest=provider_digest, formula_count=len(formulas))
+    return prior_by_name
+
+
+def observe_runs(prior):
     prior_by_name = {r['run']: r for r in prior['runs']}
     entries = {p.name: p for p in runs.iterdir()}
-    if 'launch.lock' in entries:
-        file_entry(entries.pop('launch.lock'))
+    lock = entries.pop('launch.lock', None)
+    lock_entry = file_entry(lock) if lock is not None else None
+    # Historical priors did not record the lock. Compare its emitted receipt across new observations.
+    if 'launch_lock' in prior:
+        require(lock_entry == prior['launch_lock'], 'launch.lock differs from frozen run inventory')
     require(entries.keys() == prior_by_name.keys(), 'run inventory changed')
     for name, path in sorted(entries.items()):
         directory(path)
@@ -230,24 +260,7 @@ def observe_files(prior, layout):
             require(file_entry(path / rel) == entry, f'run evidence changed in {name}/{rel}')
         dispatch = json.loads((path / 'dispatch.json').read_bytes())
         require(dispatch.get('workflow_id') == expected['root'], f'root identity changed in {name}')
-    emit('filesystem-runs', count=len(entries), prepared_only=0, kinds=['sling'])
-
-    resolved = gc('provider explain', 'config', 'explain', '--provider', 'cursor', '--json')['resolved']
-    require(resolved.get('command') == '/opt/factory/pilot-workflow/cursor-guard', 'unexpected provider route')
-    provider_digest = hashlib.sha256(json.dumps(resolved, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    formula_sources = gc('formula list', 'formula', 'list', '--json')
-    formulas = ('catalog-cli', 'catalog-whitespace')
-    base = city if layout == 'guarded' else Path('/opt/factory/pilot-gates')
-    for formula in formulas:
-        source = f'{base}/formulas/{formula}.formula.toml'
-        require([f['source'] for f in formula_sources['formulas'] if f['name'] == formula] == [source],
-                f'unexpected source for {formula}')
-        compiled = gc('formula show', 'formula', 'show', formula, '--json')
-        paths = [step['metadata'].get('gc.check_path') for step in compiled['steps']
-                 if (step.get('metadata') or {}).get('gc.check_mode') == 'exec']
-        require(paths == [f'{base}/assets/pilot/check-red', f'{base}/assets/pilot/check-green'],
-                f'unexpected check path for {formula}')
-    emit(f'{layout}-routing', provider_digest=provider_digest, formula_count=len(formulas))
+    emit('filesystem-runs', count=len(entries), prepared_only=0, kinds=['sling'], launch_lock=lock_entry)
     return prior_by_name
 
 
@@ -286,8 +299,13 @@ if __name__ == '__main__':
         if sys.argv[1:] == ['--store-digest']:
             _, observation = collect_store()
             emit('full-store', **observation)
-        elif len(sys.argv) == 3 and sys.argv[1] == '--files':
-            observe_files(json.load(sys.stdin), sys.argv[2])
+        elif sys.argv[1:2] == ['--files']:
+            if sys.argv[2:] == ['guarded']:
+                observe_files(json.load(sys.stdin), 'guarded')
+            elif len(sys.argv) == 4 and sys.argv[2] == 'migrated':
+                observe_files(json.load(sys.stdin), 'migrated', load_managed_paths(sys.argv[3]))
+            else:
+                raise ValueError('--files requires guarded or migrated with verified config-pair.py source')
         elif len(sys.argv) == 4 and sys.argv[1] == '--journal':
             prior = json.load(sys.stdin)
             for event in project_retained_journal(prior, int(sys.argv[3]), load_projector(sys.argv[2])):

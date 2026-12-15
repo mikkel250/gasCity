@@ -87,6 +87,7 @@ check_destination() {
 if ((!skip_archive)) || [[ -n $clone_data_to || -n $clone_home_to ]]; then
     [[ -n $archive_image ]] || die 'archiving or cloning requires --archive-image'
     [[ $archive_image =~ ^sha256:[0-9a-f]{64}$ ]] || die '--archive-image must be a full local image ID (sha256:...)'
+    command -v timeout >/dev/null || die 'archiving or cloning requires host timeout'
     image_meta=$("${D[@]}" image inspect "$archive_image") || die "archive image $archive_image is not available locally"
     jq -e --arg id "$archive_image" 'length == 1 and (.[0] | .Id == $id and ((.Config.Volumes // {}) == {}))' \
         <<<"$image_meta" >/dev/null || die 'archive image ID mismatch or image declares extra volumes'
@@ -122,6 +123,7 @@ controller_record() {
         def expected_mounts:
             ([.Mounts[] | [.Type, .Name, .Destination]] | sort_by(.[2])) ==
                 [["volume", $d, "/factory"], ["volume", $h, "/home/factory"]] and
+            (.HostConfig.Tmpfs // {}) == {} and
             all(.HostConfig.Mounts[]?; (.VolumeOptions.Subpath // "") == "");
         if all(.[]; .Config.Labels["com.docker.compose.project"] == $p and
             .Config.Labels["com.docker.compose.service"] == "city" and
@@ -168,24 +170,42 @@ volume_record() {
 }
 
 no_active_users() {
-    local vol=$1 users
-    users=$("${D[@]}" ps -q --filter "volume=$vol") || die "cannot verify users of $vol"
-    [[ -z $users ]] || die "volume $vol has active containers"
+    local vol=$1 record=$2 ids id mounts mountpoint in_use
+    local active=()
+    ids=$("${D[@]}" ps -q --no-trunc) || die "cannot verify users of $vol"
+    [[ -n $ids ]] || return 0
+    while IFS= read -r id; do
+        [[ $id =~ ^[0-9a-f]{64}$ ]] || die "cannot verify users of $vol: invalid container ID"
+        active+=("$id")
+    done <<<"$ids"
+    # Match bind sources that overlap the volume tree, not container-side destinations.
+    mounts=$("${D[@]}" container inspect --format '{"running":{{json .State.Running}},"mounts":{{json .Mounts}}}' \
+        "${active[@]}") || die "cannot verify users of $vol"
+    mountpoint=$(jq -er '.mountpoint' <<<"$record") || die "cannot verify mountpoint of $vol"
+    in_use=$(jq -s --arg v "$vol" --arg src "$mountpoint" --argjson count "${#active[@]}" '
+        def overlaps($a; $b):
+            $a == $b or $a == "/" or ($a | startswith($b + "/")) or ($b | startswith($a + "/"));
+        if length != $count or any(.[]; (.running | type) != "boolean" or (.mounts | type) != "array")
+        then error("invalid active container inspect response")
+        else any(.[] | select(.running) | .mounts[];
+            (.Type == "volume" and .Name == $v) or (.Type == "bind" and overlaps(.Source; $src))) end' <<<"$mounts") ||
+        die "cannot verify users of $vol"
+    [[ $in_use == false ]] || die "volume $vol has active containers"
 }
 
 check_source() {
     [[ $(controller_record) == "$controller" ]] || die 'controller changed or could not be reverified'
     [[ $(volume_record "$data_volume") == "$data" && $(volume_record "$home_volume") == "$home" ]] ||
         die 'source volumes changed or could not be reverified'
-    no_active_users "$data_volume"
-    no_active_users "$home_volume"
+    no_active_users "$data_volume" "$data"
+    no_active_users "$home_volume" "$home"
 }
 
 data=$(volume_record "$data_volume")
 home=$(volume_record "$home_volume")
 controller=$(controller_record)
-no_active_users "$data_volume"
-no_active_users "$home_volume"
+no_active_users "$data_volume" "$data"
+no_active_users "$home_volume" "$home"
 if [[ -n $clone_data_to ]]; then check_destination "$clone_data_to" data; fi
 if [[ -n $clone_home_to ]]; then check_destination "$clone_home_to" home; fi
 
@@ -198,11 +218,16 @@ mkdir -- "$backup_dir" || die "cannot create a new backup directory: $backup_dir
 backup_dir=$(cd -- "$backup_dir" && pwd -P)
 work=$(mktemp -d "$backup_dir/.incomplete.XXXXXXXX")
 
+job_control() { timeout -k 2 15 "${D[@]}" "$@"; }
+
 cleanup() {
     local rc=$?
     trap - EXIT
     # Never remove a volume on failure; a partial clone is not safe to reuse.
-    if [[ $job =~ ^[0-9a-f]{64}$ ]]; then "${D[@]}" rm -f "$job" >/dev/null || rc=1; fi
+    if [[ $job =~ ^[0-9a-f]{64}$ ]] && ! job_control rm -f "$job" >/dev/null; then
+        printf 'volume-snapshot: removal of job %s not verified; inspect it before retrying\n' "$job" >&2
+        rc=1
+    fi
     if ((rc != 0)); then printf 'volume-snapshot: incomplete evidence retained in %s\n' "$backup_dir" >&2; fi
     exit "$rc"
 }
@@ -219,21 +244,22 @@ job_options=(--pull never --network none --read-only --no-healthcheck --log-driv
 check_target() {
     local target=$1 expected=$2
     [[ $(volume_record "$target") == "$expected" ]] || die "clone destination changed: $target"
-    no_active_users "$target"
+    no_active_users "$target" "$expected"
 }
 
 start_job() {
-    local target=$1 expected=${2:-}
+    local target=$1 expected=${2:-} rc=0
     [[ $job =~ ^[0-9a-f]{64}$ ]] || die 'invalid archive job ID'
     # Created jobs pin their named mounts. Recheck identities and active users before attaching.
     check_source
     if [[ -n $target ]]; then check_target "$target" "$expected"; fi
-    if ! "${D[@]}" start -a "$job" 2>"$work/job.stderr" ||
-        [[ $("${D[@]}" container inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$job") != 'exited 0' ]] ||
+    timeout -k 2 1800 "${D[@]}" start -a "$job" 2>"$work/job.stderr" || rc=$?
+    if ((rc != 0)) ||
+        [[ $(job_control container inspect -f '{{.State.Status}} {{.State.ExitCode}}' "$job") != 'exited 0' ]] ||
         [[ -s $work/job.stderr ]]; then
-        die "archive or clone job failed or emitted warnings (see $work/job.stderr)"
+        die "archive or clone job failed or emitted warnings (attach exit $rc; see $work/job.stderr)"
     fi
-    "${D[@]}" rm "$job" >/dev/null
+    job_control rm "$job" >/dev/null || die "could not confirm normal removal of job $job"
     job=
 }
 

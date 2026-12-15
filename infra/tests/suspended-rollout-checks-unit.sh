@@ -39,4 +39,63 @@ if PATH="$work:$PATH" rollout_ready fixture "$cid" 5 > "$work/out" 2> "$work/err
     echo 'accepted incomplete doctor report with exit 0' >&2; exit 1
 fi
 grep -Fxq 'doctor did not report all four required checks passing' "$work/err"
-printf '%s\n' 'PASS retained journal rewrite, startup deadline and incomplete doctor refusals'
+
+# Drive the clock independently of the mocked timeout and Docker processes.
+rollout_now_ms() { printf '%s\n' "$(<"$work/clock")"; }
+timeout() {
+    if [[ $7 == exec && $8 == "$cid" ]]; then printf '%s\n' "$http_end" > "$work/clock"; fi
+    if [[ $7 == exec && $8 == -w && -n ${doctor_end-} ]]; then printf '%s\n' "$doctor_end" > "$work/clock"; fi
+    printf '%s\n' "$*" >> "$work/calls"
+    "${@:4}"
+}
+printf '%s\n' '#!/usr/bin/env bash' 'case "$3:$4" in
+    inspect:--format) echo running/healthy ;;
+    exec:-w) echo '\''{"ok":true,"passed":4,"warned":0,"failed":0,"fixed":0,"results":[{"name":"config-valid","status":"ok"},{"name":"config-refs","status":"ok"},{"name":"config-semantics","status":"ok"},{"name":"controller","status":"ok"}]}'\'' ;;
+    exec:*) echo 200 ;;
+    *) exit 99 ;;
+esac' > "$work/docker"
+echo 0 > "$work/clock"
+if http_end=1000 PATH="$work:$PATH" rollout_ready fixture "$cid" 1 > "$work/out"; then
+    echo 'accepted readiness after the HTTP check exhausted its budget' >&2; exit 1
+fi
+if grep -Fq 'exec -w' "$work/calls"; then
+    echo 'started doctor after the HTTP check exhausted its budget' >&2; exit 1
+fi
+
+for http_end in 600 1700; do
+    echo 0 > "$work/clock"
+    : > "$work/calls"
+    PATH="$work:$PATH" rollout_ready fixture "$cid" 2 > "$work/out"
+    jq -e '.http == 200 and .doctor.passed == 4' "$work/out" >/dev/null
+    awk -v budget_ms="$((2000 - http_end))" '/exec -w/ {
+        seen++; if ($3 <= 0 || $14 <= 0 || (($2 + $3) * 1000) > budget_ms + .01 ||
+            (($13 + $14) * 1000) > budget_ms + .01) exit 1
+    } END { if (seen != 1) exit 1 }' "$work/calls"
+done
+
+# Even a valid doctor response must not publish readiness after the deadline.
+echo 0 > "$work/clock"
+: > "$work/calls"
+if http_end=1700 doctor_end=2100 PATH="$work:$PATH" rollout_ready fixture "$cid" 2 > "$work/out"; then
+    echo 'accepted a complete doctor report after the deadline' >&2; exit 1
+fi
+grep -Fq 'exec -w' "$work/calls"
+[[ ! -s $work/out ]]
+
+# Exercise the host timeout itself against a stalled and TERM-resistant attach.
+# The outer timeout is a test guard, not the expected failure path.
+unset -f timeout
+source infra/operator/suspended-rollout-checks.sh
+printf '%s\n' '#!/usr/bin/env bash' 'case "$3:$4" in
+    inspect:--format) echo running/healthy ;;
+    exec:-w) touch "$DOCTOR_STARTED"; trap '\'''\'' TERM; exec sleep 8 ;;
+    exec:*) echo 200 ;;
+    *) exit 99 ;;
+esac' > "$work/docker"
+rc=0
+PATH="$work:$PATH" DOCTOR_STARTED="$work/doctor-started" timeout -k 1 4 bash -c '
+    source infra/operator/suspended-rollout-checks.sh
+    rollout_ready fixture "$1" 2
+' _ "$cid" > "$work/out" 2> "$work/err" || rc=$?
+[[ $rc == 1 && -f $work/doctor-started && ! -s $work/out ]]
+printf '%s\n' 'PASS retained journal rewrite, readiness deadlines and doctor reports'
