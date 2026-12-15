@@ -9,7 +9,7 @@ resume_focus: "Have the owner name the verified Composer 2.5 session as operator
 repository: "gasCity"
 repo_root_sha: "fa01f28bd755a86020cd1d41b15c49acd936defa688bdb835fe6ca6a1455f0cd"
 branch: "docs/rule3-archive-recovery-handoff"
-head: "3ee2922f04a1baed6129b1dde37fbcb651d298bdc03f92f85edc2704ca14d16a"
+head: "36e6eb7257619b6dd48cf587e44fd64a11248dd9d80e9d1e3d80150361f62a82"
 ---
 
 **Tier C scope and owner template:** [read-only preflight § Tier C approval request](2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off). Re-use or edit that template for the next window; name **Composer 2.5**, not Sol, as operator.

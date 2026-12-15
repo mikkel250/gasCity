@@ -59,6 +59,7 @@ Please reply with explicit approval of:
 2. **This exact image/config pair** (table above)—no tags, rebuilds, pulls, or substitute digests.
 3. **Bounded writable store probes** on live `city-data` only for Beads locks in the approved runner/recipe; no `city-home` mount for probes; no authoritative store query outside the qualified recipe.
 4. **Conditional guarded rollback only** if acceptance fails after a started candidate—using verified live pairing backup and runbook `rollback` after `verify-migrated`; no volume restore, `recover`, dispatch release, model/Cursor tests, latch clears, or publishing inside this window.
+5. **A verified `cursor/composer-2.5` operator session** that will supervise live writes for the whole window. Approving “this session” or a Sol/Codex delegate without a Composer pin does not authorize maintenance (see [host routing stop](2026-12-15-tier-c-stopped-at-host-routing.md) and [AGENTS.md](../../AGENTS.md#host-assistant-workflow-composer-session-plans-sol-executes-by-default)).
 
 **Explicitly not included:** dispatch release, workload runs to test Cursor login or served-model identity, publishing/merge, destructive volume operations, or interrupt-layout recovery.
 
@@ -68,6 +69,7 @@ Please reply with explicit approval of:
 - Confirm archive disk space for **two** full volume archive sets plus a third if candidate reversal may be needed.
 - Render live Compose from the runbook; verify guarded two-file rollback matches HTTP-only healthcheck and candidate override is the only intentional delta.
 - Serialize operator access; stage runner, `params.json`, and private evidence per [stopped-preflight inputs](stopped-preflight-live-retry.md#inputs-for-the-approved-window).
+- Confirm the named operator session reports `cursor/composer-2.5` (for example via `/model` or `pi --list-models`) before snapshot A.
 
 ### Owner response template
 
@@ -79,7 +81,7 @@ Tier C approved for suspended Composer profile live maintenance:
 - Pair: guarded sha256:da1706de…acfc / candidate sha256:fa60fe64…38e9 as in docs/plans/2026-12-13-suspended-profile-live-operations-plan.md
 - Scope: Rule 1 A/B(/C if needed), bounded city-data store probes, one guarded start/stop, pairing, candidate acceptance suspended-only, conditional guarded rollback only
 - Not authorized: dispatch release, model tests, publishing, volume restore/recover
-- Operator: [name/session]
+- Operator: verified cursor/composer-2.5 session [how identified, e.g. Cursor chat URL or session id]
 ```
 
 ## Checkout and verification
