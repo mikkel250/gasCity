@@ -26,6 +26,14 @@ nonce=$(basename "$out" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')
 [[ $nonce =~ ^[a-z0-9]{8}$ ]]
 phase=preflight cid= admin= project= data= home= log= backup= cursor= observed_head=
 fail() { printf '%s: %s\n' "$phase" "$*" >&2; return 1; }
+expected_healthcheck() {
+    local test='["CMD","curl","-fsS","--max-time","2","-o","/dev/null","http://127.0.0.1:8372/v0/city/first-factory/status"]'
+    if [[ $1 == "$profile_candidate" ]]; then
+        local command='curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8372/v0/city/first-factory/status && gc --city /factory/city config explain --provider cursor --json | jq -e '\''.resolved.command=="/opt/factory/pilot-workflow/cursor-guard"'\'''
+        test=$(jq -cn --arg cmd "$command" '["CMD-SHELL",$cmd]') || return 1
+    fi
+    jq -cn --argjson test "$test" '{Test:$test,Interval:5000000000,Timeout:5000000000,Retries:12,StartPeriod:45000000000}'
+}
 owned_volume() {
     [[ $1 == "$project-data" || $1 == "$project-home" ]] &&
     "${D[@]}" volume inspect "$1" | jq -e --arg p "$project" --arg label "$owner_label" '
@@ -96,10 +104,12 @@ quiescent_volumes() {
     done
 }
 controller_matches() {
-    local expected_id=$1 image=$2 d=$3 h=$4
+    local expected_id=$1 image=$2 d=$3 h=$4 health
+    health=$(expected_healthcheck "$image") || return 1
     owned_controller "$expected_id" &&
-    "${D[@]}" inspect "$expected_id" | jq -e --arg i "$image" --arg d "$d" --arg h "$h" --arg r "$repo" --arg cli "$fake_cli" --arg script "$fake_pilot" '
+    "${D[@]}" inspect "$expected_id" | jq -e --arg i "$image" --arg d "$d" --arg h "$h" --arg r "$repo" --arg cli "$fake_cli" --arg script "$fake_pilot" --argjson health "$health" '
       length==1 and (.[0] | .State.Status=="created" and .Image==$i and .Config.User=="factory" and
+      .Config.Healthcheck==$health and
       .Config.Entrypoint==null and .Config.Cmd==["sh","/opt/factory/start-city.sh"] and
       .HostConfig.NetworkMode=="none" and .HostConfig.Init==true and .HostConfig.Privileged==false and
       .HostConfig.CapDrop==["ALL"] and .HostConfig.SecurityOpt==["no-new-privileges:true"] and
@@ -112,13 +122,14 @@ controller_matches() {
 create_controller() {
     local image=$1 files=(-f compose.yaml -f infra/worker-guard-exact/compose.yaml -f "$log/compose-isolation.json")
     [[ -z $cid ]]; quiescent_volumes
-    if [[ $image != "$stock_seed" ]]; then files+=(-f infra/worker-guard-exact/compose-guarded-health.yaml); fi
+    if [[ $image == "$profile_candidate" ]]; then files+=(-f infra/worker-guard-exact/compose-guarded-health.yaml); fi
     local C=("${D[@]}" compose --env-file /dev/null -p "$project" "${files[@]}")
     GC_WORKER_GUARD_IMAGE=$image "${C[@]}" create --no-build --pull never city > "$log/$phase.create" 2>&1
     cid=$(GC_WORKER_GUARD_IMAGE=$image "${C[@]}" ps -aq city)
     cid=$("${D[@]}" inspect -f '{{.Id}}' "$cid")
     controller_matches "$cid" "$image" "$data" "$home" > "$log/$phase.inspected"
     "${D[@]}" inspect --format '{{.Image}} {{.HostConfig.NetworkMode}} {{range .Mounts}}{{.Name}}:{{.Destination}} {{end}}' "$cid" > "$log/$phase.identity"
+    "${D[@]}" inspect --format '{{json .Config.Healthcheck}}' "$cid" > "$log/$phase.healthcheck.json"
 }
 start_controller() {
     controller_matches "$cid" "$1" "$data" "$home" >/dev/null && quiescent_volumes && "${D[@]}" start "$cid" > "$log/$phase.started"

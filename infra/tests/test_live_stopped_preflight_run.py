@@ -217,6 +217,99 @@ fake_docker() {
         self.assertIn("inspect -f '{{.State.Status}}' \"$job\"", snippet)
 
 
+class ControllerHealthcheckParityTests(unittest.TestCase):
+    def setUp(self):
+        command = ['CMD', 'curl', '-fsS', '--max-time', '2', '-o', '/dev/null',
+                   'http://127.0.0.1:8372/v0/city/first-factory/status']
+        self.render = dict(test=command, interval='5s', timeout='5s', retries=12, start_period='45s')
+        self.inspect = dict(Test=command, Interval=5_000_000_000, Timeout=5_000_000_000,
+                            Retries=12, StartPeriod=45_000_000_000)
+
+    def run_gate(self):
+        # Exercise the actual early parity gate. No Docker daemon or probes are used.
+        runner = _RUNNER.read_text()
+        start = runner.index('\ninspect_stopped_controller() {\n')
+        end = runner.index('\n[[ -r $probe_src ]]', start)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'candidate.compose.json').write_text(json.dumps({
+                'services': {'city': {'healthcheck': self.render}},
+            }))
+            (root / 'inspect.json').write_text(json.dumps([{
+                'Id': 'fixture-controller', 'Name': '/gascity-factory-city-1',
+                'Image': 'fixture-guarded', 'State': {'Status': 'exited'},
+                'Config': {
+                    'Labels': {'com.docker.compose.project': 'gascity-factory',
+                               'com.docker.compose.service': 'city', 'com.docker.compose.oneoff': 'False'},
+                    'User': 'factory', 'Entrypoint': None, 'Cmd': ['sh', '/opt/factory/start-city.sh'],
+                    'Healthcheck': self.inspect,
+                },
+                'HostConfig': {'NetworkMode': 'gascity-factory_default', 'Init': True, 'Privileged': False,
+                               'CapDrop': ['ALL'], 'SecurityOpt': ['no-new-privileges:true'],
+                               'RestartPolicy': {'Name': 'no'}},
+                'Mounts': [{'Type': 'volume', 'Name': name, 'Destination': dest, 'RW': True}
+                           for name, dest in [('fixture-data', '/factory'), ('fixture-home', '/home/factory')]],
+            }]))
+            setup = r'''
+set -euo pipefail
+install=$1
+cid=fixture-controller
+guarded=fixture-guarded
+data=fixture-data
+home=fixture-home
+D=(fake_docker)
+fake_docker() {
+    [[ $1 == inspect && $2 == "$cid" ]] || return 99
+    printf '%s\n' "$(<"$install/inspect.json")"
+}
+'''
+            return subprocess.run(
+                ['bash', '-c', setup + runner[start:end] + '\ninspect_stopped_controller\n',
+                 'healthcheck-parity-test', tmp],
+                cwd=_REPO, capture_output=True, text=True, timeout=10,
+            )
+
+    def test_accepts_matching_command_and_timings(self):
+        call = self.run_gate()
+        self.assertEqual(call.returncode, 0, call.stderr)
+        self.inspect['StartInterval'] = 0
+        call = self.run_gate()
+        self.assertEqual(call.returncode, 0, call.stderr)
+
+    def test_compares_explicit_start_interval_in_nanoseconds(self):
+        self.render['start_interval'] = '1.5s'
+        self.inspect['StartInterval'] = 1_500_000_000
+        call = self.run_gate()
+        self.assertEqual(call.returncode, 0, call.stderr)
+        self.inspect['StartInterval'] -= 1
+        self.assertNotEqual(self.run_gate().returncode, 0)
+
+    def test_rejects_drift_even_with_matching_command(self):
+        baseline = self.inspect.copy()
+        for field in ('Interval', 'Timeout', 'Retries', 'StartPeriod', 'StartInterval'):
+            with self.subTest(field=field):
+                self.inspect = {**baseline, field: baseline.get(field, 0) + 1}
+                self.assertNotEqual(self.run_gate().returncode, 0)
+
+    def test_rejects_command_drift(self):
+        self.inspect['Test'] = ['CMD-SHELL', 'true']
+        self.assertNotEqual(self.run_gate().returncode, 0)
+
+    def test_rejects_missing_or_malformed_render_fields(self):
+        baseline = self.render.copy()
+        for field in ('test', 'interval', 'timeout', 'retries', 'start_period', 'start_interval'):
+            with self.subTest(field=field):
+                self.render = {**baseline, field: None}
+                self.assertNotEqual(self.run_gate().returncode, 0)
+                if field != 'start_interval':
+                    del self.render[field]
+                    self.assertNotEqual(self.run_gate().returncode, 0)
+        for interval in (5, 'unparsed', '5s\n', '0s', '0.0000000001s', '9007199.254740992s'):
+            with self.subTest(interval=interval):
+                self.render = {**baseline, 'interval': interval}
+                self.assertNotEqual(self.run_gate().returncode, 0)
+
+
 _INIT_TRIO = [
     {'Kind': 0, 'Path': '/usr'},
     {'Kind': 0, 'Path': '/usr/sbin'},
