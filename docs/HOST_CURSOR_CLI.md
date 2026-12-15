@@ -1,6 +1,8 @@
 # Host Cursor CLI commands
 
-Use these commands on the host, not in the Gas City container. They apply to the unified `cursor-agent` launcher, which identifies itself as `grok 2.0.21 (public 1.0.112) [unified]`. On December 14, 2026, the signed-in `cursor.com` account listed `grok-4.7` and `composer-2.5`, and `usage --json` reported Cursor Pro with pay-as-you-go disabled. Grok High is `--model grok-4.7 --reasoning-effort high`, not a `grok-4.7-high` model ID. Leave effort unset for Composer 2.5.
+**Scope:** Optional **isolated** host workflows only—separate checkout, `--prompt-file`, CLI sandbox flags. **Normal host work** uses Pi's built-in Cursor provider: interactive `/login` and `/models`, headless `pi auth` / `pi models list`, and native subagents. See project [`AGENTS.md`](../AGENTS.md) (section *Host Cursor via Pi*) for verified commands. You do not need `cursor-agent` for routine session pins, Sol delegates, or Composer/Grok prompts through `pi`.
+
+Use the commands below on the host, not in the Gas City container. They apply to the unified `cursor-agent` launcher, which identifies itself as `grok 2.0.21 (public 1.0.112) [unified]`. On December 14, 2026, the signed-in `cursor.com` account listed `grok-4.7` and `composer-2.5`, and `usage --json` reported Cursor Pro with pay-as-you-go disabled. Grok High here is `--model grok-4.7 --reasoning-effort high`, not Pi's `cursor/grok-4.7:high` registry form. Leave effort unset for Composer 2.5.
 
 ## Setup
 

@@ -26,6 +26,8 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 
 | Dec 15 | Implementation review retry: Rule 1 volume snapshots and stopped rollout checks | Completed. Independently confirmed both session findings (bind-backed volume aliases and stale Docker health); added two verified findings (host-side timeout missing from the rollout probe recipe and job inspection exit status ignored). No fixes applied. | [PR #11 at `e121851`](https://github.com/mikkel250/gasCity/pull/11/commits/e121851e9ebb4e1a7970a73969338d71d2f5020bfc6f2deacc235ce20f4c09e9). Requested `gpt-6.3-astra:high`; child session resolved `openai-codex-account-2/gpt-6.3-astra`, High. Pi run `979f16e7-6458-4d71-97e5-7441ef48ab88`; child session timestamps span 1m 39s, billed cost unknown. |
 
+| Dec 15 | Contract review: phase-specific rollout healthchecks | One P1: the new check must not replace the uninterrupted exact-pair replay prerequisite. Restored it in the runbook; both disposable rehearsals passed. | [Rehearsal evidence](suspended-profile-rollout/stopped-operator-checks.md). Requested `openai-codex-account-2/gpt-6.3-astra:high`; Pi run `dcbadf54-6404-4fd2-bb4b-a394d98c2a0d`. Child assistant timestamps span about 50 seconds; billed cost unknown. |
+
 ## Record new attempts
 
 Add one dated entry for each authorized Astra attempt, including no-findings reviews, quota refusals, and other failures. Keep the log short; link to redacted evidence rather than copying raw sessions or prompts.
