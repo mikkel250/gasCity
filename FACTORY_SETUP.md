@@ -4,7 +4,7 @@ This records how `first-factory` was built and how to reproduce it. The [README]
 
 ## What was set up
 
-On December 6, 2026, the workspace contained the setup brief but no Git repo, city, or pilot. We initialized a local setup repo and put the factory in Docker Compose. Gas City runs inside the `city` service; the Mac’s `gc` alias (short for `git commit --verbose`), native CLI, and Cursor login are not dependencies.
+On December 6, 2026, the workspace contained the setup brief but no Git repo, city, or pilot. We initialized a local setup repo and put the factory in Docker Compose. Gas City runs inside the `city` service; the Mac’s `gc` alias (short for `git commit --verbose`), native CLI, and Cursor login are not dependencies. Host-side Pi may use a separate Mac Cursor login and the Pi `cursor` provider for operator subagents; that route does not supply factory workers, container credentials, or `city-home` login state.
 
 - [`compose.yaml`](compose.yaml) defines the container and volumes. The container runs as the non-root `factory` user, drops Linux capabilities, and mounts neither the host home directory nor the Docker socket. The supervisor API listens on container loopback; no host ports are published.
 - [`infra/Dockerfile`](infra/Dockerfile) pins the Go 1.27.3 Bookworm base image by digest. [`infra/install-tools.sh`](infra/install-tools.sh) downloads and checksums Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, and Cursor CLI **2026.11.11-043ef28**. The installer supports Linux arm64 and amd64; the bootstrap was verified on Linux arm64 under Docker Desktop.
