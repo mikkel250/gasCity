@@ -22,7 +22,7 @@ cleanup() {
         docker rm -f "$cid" >/dev/null || rc=1
     fi
     if [[ -n $data || -n $home ]]; then
-        printf 'Retained rehearsal volumes (verified snapshot required before deletion): %s %s\n' "$data" "$home" >&2
+        printf 'Retained rehearsal volumes: data=%s home=%s (see docs/OPERATOR_POLICY.md#back-up-retained-rehearsal-volumes before deletion)\n' "$data" "$home" >&2
     fi
     echo "Profile rehearsal exit $rc: $out"
     exit "$rc"

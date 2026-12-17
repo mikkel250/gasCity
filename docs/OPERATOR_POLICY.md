@@ -14,8 +14,8 @@ Backups live under `~/.local/state/gascity/backups/` (`umask 077`). Never commit
 2. Run the helper from the repo root. Any local factory image works as the tar image; it ships GNU tar.
 
 ```sh
-ARCHIVE_IMAGE_ID=$(docker compose config --images)
-ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' "$ARCHIVE_IMAGE_ID")
+archive_image=$(docker --context desktop-linux compose -f compose.yaml config --images) &&
+ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' "$archive_image") &&
 bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT \
   --archive-image "$ARCHIVE_IMAGE_ID" --archive-home
 ```
@@ -44,8 +44,12 @@ bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT
   for role in data home; do
     volume="${PROJECT}_city-$role"
     docker --context desktop-linux volume inspect "$volume" >/dev/null
-    test -z "$(docker --context desktop-linux ps --quiet --filter "volume=$volume")"
-    if ! docker --context desktop-linux run --rm --network none --user 0:0 \
+    users=$(docker --context desktop-linux ps --quiet --filter "volume=$volume") || exit 1
+    if [ -n "$users" ]; then
+      printf 'Volume still in use: %s\n' "$volume" >&2
+      exit 1
+    fi
+    if ! docker --context desktop-linux run --rm --pull never --network none --user 0:0 \
         --mount "type=volume,source=$volume,target=/src,readonly,volume-nocopy" \
         "$ARCHIVE_IMAGE_ID" tar --create --gzip --file=- --numeric-owner --acls --xattrs \
         '--xattrs-include=user.*' -C /src . > "city-$role.tar.gz.partial"; then
@@ -68,28 +72,94 @@ bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT
 
 Use the same restore steps below for these archives. The manifest hashes bind each archive to its role, and `controller_image` records the image to use for recreation.
 
-## Restore
+### Back up retained rehearsal volumes
 
-1. Stop any controller using the target volumes.
-2. From the backup directory, verify both archive hashes against the manifest before restoring:
-
-   ```sh
-   jq -er '.archive_sha256 | [.data, .home] | select(all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) | "\(.[0])  city-data.tar.gz\n\(.[1])  city-home.tar.gz"' manifest.json > restore-checksums.txt &&
-     shasum -a 256 -c restore-checksums.txt
-   ```
-
-   Stop if either command fails. This works for both the snapshot helper and the manual fallback.
-3. Restore into an empty volume. Use a new volume name when you can, so the damaged copy survives until the restore checks out.
+The Option C, pilot-profile and exact worker-guard rehearsals can leave anonymous volumes after removing their controllers. Back up each retained volume separately by its exact ID. Use the `data` and `home` IDs printed by the rehearsal, not the live volume names. Set `CONTEXT` to the Docker context used for that rehearsal, `ROLE` to `data` or `home`, `VOLUME` to the corresponding ID, and `ARCHIVE_IMAGE_ID` to the inspected local tar image ID from that context. Keep the rehearsal stopped until backup and cleanup are finished.
 
 ```sh
-docker --context desktop-linux volume create NEW_VOLUME
-docker --context desktop-linux run --rm -i --network none --user 0:0 \
-  -v NEW_VOLUME:/tree "$ARCHIVE_IMAGE_ID" \
-  tar --extract --gzip --file=- --directory=/tree --numeric-owner --same-owner \
-  --same-permissions --acls --xattrs '--xattrs-include=user.*' < BACKUP_DIR/city-data.tar.gz
+(
+  set -eu
+  umask 077
+  : "${CONTEXT:?Set CONTEXT to the rehearsal Docker context}"
+  : "${ARCHIVE_IMAGE_ID:?Set ARCHIVE_IMAGE_ID to the local tar image ID}"
+  case ${ROLE:-} in data|home) ;; *) echo 'Set ROLE to data or home' >&2; exit 1 ;; esac
+  : "${VOLUME:?Set VOLUME to the exact anonymous volume ID}"
+  case $VOLUME in *[!0-9a-f]*) echo 'Expected a hex volume ID' >&2; exit 1 ;; esac
+  test "${#VOLUME}" -eq 64
+  docker --context "$CONTEXT" volume inspect "$VOLUME" >/dev/null
+  users=$(docker --context "$CONTEXT" ps --quiet --filter "volume=$VOLUME") || exit 1
+  if [ -n "$users" ]; then
+    printf 'Volume still in use: %s\n' "$VOLUME" >&2
+    exit 1
+  fi
+  backup_root="$HOME/.local/state/gascity/backups"
+  mkdir -p "$backup_root"
+  cd "$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-rehearsal.XXXXXXXX")"
+  archive="city-$ROLE.tar.gz"
+  if ! docker --context "$CONTEXT" run --rm --pull never --network none --user 0:0 \
+      --mount "type=volume,source=$VOLUME,target=/src,readonly,volume-nocopy" \
+      "$ARCHIVE_IMAGE_ID" tar --create --gzip --file=- --numeric-owner --acls --xattrs \
+      '--xattrs-include=user.*' -C /src . > "$archive.partial"; then
+    rm -f "$archive.partial"
+    exit 1
+  fi
+  tar -tzf "$archive.partial" >/dev/null
+  mv "$archive.partial" "$archive"
+  hash=$(shasum -a 256 "$archive")
+  jq -n --arg role "$ROLE" --arg volume "$VOLUME" --arg hash "${hash%% *}" \
+    '{source_volumes:{($role):$volume},archive_sha256:{($role):$hash}}' > manifest.json.tmp
+  hash=$(jq -er --arg role "$ROLE" '.archive_sha256[$role]' manifest.json.tmp)
+  printf '%s  %s\n' "$hash" "$archive" | shasum -a 256 -c -
+  mv manifest.json.tmp manifest.json
+  printf 'Verified backup of %s: %s\n' "$VOLUME" "$PWD"
+)
 ```
 
-4. Start a controller on the restored volumes. Use the image recorded as `controller_image` in the manifest, unless you're deliberately moving to a newer image. Check container health and `gc doctor --check config-valid,config-refs,config-semantics,controller`.
+Delete only the volume whose ID matches `source_volumes` in its verified manifest. If the block fails, keep the volume. This is a single-volume archive: to recover it, verify its hash against the manifest and use the extraction command below for that role in an empty volume. Don't use rehearsal data to start the live factory.
+
+## Restore a factory snapshot
+
+1. Choose an unused Compose project so the original volumes survive until the restore checks out. Set `BACKUP_DIR` to the absolute path of the backup and `ARCHIVE_IMAGE_ID` to a local image with GNU tar (see the snapshot procedure above).
+2. Verify both archive hashes against the manifest and extract both archives. Stop if this block fails; use a fresh project name for any retry.
+
+   ```sh
+   PROJECT=gascity-factory-restored  # Choose an unused project name.
+   (
+     set -eu
+     : "${ARCHIVE_IMAGE_ID:?Set ARCHIVE_IMAGE_ID to the local tar image ID}"
+     cd "${BACKUP_DIR:?Set BACKUP_DIR to the snapshot directory}"
+     checksums=$(jq -er '.archive_sha256 | [.data, .home] | select(all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) | "\(.[0])  city-data.tar.gz\n\(.[1])  city-home.tar.gz"' manifest.json)
+     printf '%s\n' "$checksums" | shasum -a 256 -c -
+     volumes=$(docker --context desktop-linux volume ls --format '{{.Name}}')
+     for role in city-data city-home; do
+       volume="${PROJECT}_${role}"
+       if printf '%s\n' "$volumes" | grep -Fxq -- "$volume"; then
+         printf 'Volume already exists: %s\n' "$volume" >&2
+         exit 1
+       fi
+     done
+     for role in city-data city-home; do
+       volume="${PROJECT}_${role}"
+       docker --context desktop-linux volume create \
+         --label "com.docker.compose.project=$PROJECT" \
+         --label "com.docker.compose.volume=$role" "$volume"
+       docker --context desktop-linux run --rm -i --pull never --network none --user 0:0 \
+         --mount "type=volume,source=$volume,target=/tree,volume-nocopy" "$ARCHIVE_IMAGE_ID" \
+         tar --extract --gzip --file=- --directory=/tree --numeric-owner --same-owner \
+         --same-permissions --acls --xattrs '--xattrs-include=user.*' < "$role.tar.gz"
+     done
+   )
+   ```
+
+3. From the checkout root, start the controller with the same `PROJECT`. The base `compose.yaml` mounts `${PROJECT}_city-data` at `/factory` and `${PROJECT}_city-home` at `/home/factory`; no volume override is needed. Use the local image recorded as `controller_image` unless you're deliberately moving to a newer image.
+
+   ```sh
+   image=$(jq -er '.controller_image | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$BACKUP_DIR/manifest.json") &&
+     GASCITY_FACTORY_IMAGE="$image" \
+     docker --context desktop-linux compose -p "$PROJECT" -f compose.yaml up -d --wait
+   ```
+
+   Check container health and run `gc doctor --check config-valid,config-refs,config-semantics,controller` in the restored city.
 
 A same-host archive restore was verified on December 15 (`docs/handoffs/2026-12-15-rule3-archive-recovery-passed.md`). Cross-host restore hasn't been tested; if the factory moves hosts, test it then.
 
