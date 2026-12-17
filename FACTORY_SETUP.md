@@ -11,11 +11,11 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 - [`city/city.toml`](city/city.toml) selects `builtin:cursor` with `composer-2.5` and skips the stock `mol-dog-stale-db` order because it creates model-backed maintenance work. Deterministic maintenance stays enabled. The bootstrap cap of one became two when the pilot added the deterministic Formula v2 dispatcher: one dispatcher and one sequential model role. [`city/pack.toml`](city/pack.toml) pins the upstream `bd` and `core` imports to a Git commit.
 - [`infra/start-city.sh`](infra/start-city.sh) seeds a dependency-free Go pilot from [`pilot/`](pilot/), commits its baseline in the container, initializes `/factory/city` from the image template, and registers the `pilot` rig (`plt` prefix, `main` branch). It runs `gc supervisor run` as a child process and forwards container shutdown, so it doesn’t need a host service manager. The pilot has no Git remote; no publishing is configured.
 
-## Current factory: `gascity-factory-clean-v1`
+## Current factory
 
-The current factory runs Option C with [`composer-pilot-v1`](profiles/composer-pilot-v1.json) on a normal Compose network. It uses fresh pilot state; only Cursor's login file was copied from the original factory, volume to volume.
+On the `desktop-linux` Docker context, project `gascity-factory-clean-v1` runs service `city` with Option C and [`composer-pilot-v1`](profiles/composer-pilot-v1.json) on a normal Compose network. It uses fresh pilot state; only Cursor's login file was copied from the original factory, volume to volume.
 
-Compose defaults to the qualified local image ID `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`. It never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image.
+Compose defaults to the qualified local image `gascity-factory-option-c:composer-pilot-v1` by ID `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`. It never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
 
 ### Load the image on a new host
 
@@ -52,7 +52,7 @@ docker compose exec -T -w /factory/city city gc session list
 docker compose exec -T -w /factory/pilot city go test -count=1 ./...
 ```
 
-Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse the stock bootstrap, use `docker compose -p gascity-stock-bootstrap -f compose.yaml -f infra/compose-bootstrap.yaml up --build -d --wait`. The override defaults to a separate project even without `-p`. Keep `--build` to refresh the stock image and never pass the live project name.
+Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse the stock bootstrap, use `docker compose -p gascity-stock-bootstrap -f compose.yaml -f infra/compose-bootstrap.yaml up --build -d --wait`. Always pass `-p` with an unused disposable project name so `COMPOSE_PROJECT_NAME` cannot select the live project. Use the same project name and files for each rehearsal command.
 
 ### Connect the model
 
@@ -68,18 +68,18 @@ Open the login URL printed by the CLI in your browser. The login lives in the co
 
 ## Phase 1a acceptance
 
-On December 17, the networked replacement became healthy and passed all four `gc doctor` checks. After dispatch resumed, the real `help` pilot `run-w91FG31z` (workflow `ff-cq3`) passed red at `d009bc62aa34f125d601d6fa508b0b04c4f39674` and green at `05af3ca658df6d1a286af8acd730860b8cda9df1`. `pilot-run wait` returned pass and `pilot-run review` verified the local diff. Option C's acceptance checks confirmed unchanged `main` and configuration and matching profile identity. Nothing was published from the worker container. The guard was clear after the run.
+The clean instance passed two suspended healthy boots on December 16. On December 17, the networked replacement became healthy and passed all four `gc doctor` checks ([cutover record](https://github.com/mikkel250/gasCity/commit/2347f5c)). After dispatch resumed, the real `help` pilot `run-w91FG31z` (workflow `ff-cq3`) passed red at `d009bc62aa34f125d601d6fa508b0b04c4f39674` and green at `05af3ca658df6d1a286af8acd730860b8cda9df1`. `pilot-run wait` returned pass and `pilot-run review` verified the local diff. Option C's acceptance checks confirmed unchanged `main` and configuration and matching profile identity. Nothing was published from the worker container. The guard was clear after the run.
 
 The original factory and rehearsal volumes were removed after verifying their snapshot hashes. The original backup remains at `~/.local/state/gascity/backups/20261214T203329Z`; the rehearsal snapshot is `20261217T213811Z-retired-rehearsals` in the same directory. Phase 1b started with the [Catalog CLI batch workload](docs/plans/phase-1b-catalog-batch.md).
 
 ## Preserve state and apply config changes
 
-Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md): snapshot before destructive volume changes, then pick the simplest upgrade route.
+Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md): snapshot before destructive volume changes, then pick the simplest upgrade route. Follow the [fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) for a replacement. Update the single factory designation above only after the replacement qualifies.
 
 - `city-data` holds `/factory/city` (live config and Beads data), `/factory/pilot` (the pilot’s Git repo and working tree), and `/factory/pilot-runs` (the workflow worktrees and artifacts). `city-home` holds `/home/factory` (supervisor registry, caches, and Cursor login). A restart preserves both. `docker compose stop` pauses the factory; `docker compose up -d --wait` resumes it. `docker compose down --volumes` deletes both volumes for the selected project, including pilot history and login.
 - `city/` and `pilot/` are image inputs, not live bind mounts. First boot seeds them into the volumes. Rebuilding the image does **not** overwrite the live copies. Record config changes in the source files for future boots and apply them separately to an existing city. Review the live copy first: it may have its own rig entries or operator edits.
 - For a template-only change, stage the changed files inside the container and replace only those files under `/factory/city/agents/<template>/` as `factory`. Install prompt files before config that references them. Reload with `docker compose exec -T -w /factory/city city gc reload`, then check `gc config show` and `gc doctor` in that directory. Reload can restart sessions whose config changed. Use `gc prime --strict <template>` to check the resolved prompt without starting a session. Do not copy the seed `city.toml` wholesale onto an existing city.
-- To start fresh in the cloud, bring the source checkout and sign in again. To move the **existing** factory, use the [operator staging and backup policy](docs/OPERATOR_POLICY.md) (`infra/operator/volume-snapshot.sh`, staging project `gascity-factory-staging`). Cross-host restore has not been tested; treat backups as same-machine recovery until verified.
+- To start fresh in the cloud, bring the source checkout, load the qualified image, and sign in again. To move the existing factory, follow the [backup and restore policy](docs/OPERATOR_POLICY.md). Cross-host restore has not been tested; treat backups as same-machine recovery until verified.
 
 ## What we learned and verified
 

@@ -31,12 +31,12 @@ When you reach a hard stop, finish everything else you can first, then ask once 
 - The live factory (`gascity-factory-clean-v1`) and other factory Compose projects and volumes are disposable. You may stop, start, rebuild, recreate, replace, migrate or reset them without asking. You may also suspend or resume the city and release dispatch.
 - **Before any destructive change** to factory volumes (delete, reset, restore over, in-place migration), take a snapshot as described in [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md) and verify the archive hashes against `manifest.json`, even for disposable factory or factory-rehearsal volumes. That is the whole backup requirement. One snapshot before a batch of changes is enough.
 - Keep the container's Cursor login working where you can. Reuse the `city-home` volume, or copy the login volume-to-volume into a replacement, never through Git or logs, so the owner doesn't have to sign in again. If that isn't possible, batch the login request with any other owner questions.
-- Remove disposable rehearsal resources once you no longer need them. For other disposable resources that are not factory volumes, snapshot first only if they hold something you might want. Skip and flag any factory-volume deletion that lacks a verified snapshot.
+- Remove disposable rehearsal resources once you no longer need them. Verify a snapshot of each affected factory or factory-rehearsal volume before deleting it. Skip and flag any deletion that lacks a verified snapshot. For other disposable resources, snapshot first only if they hold something you might want.
 - Keep exactly one factory designated as current in `FACTORY_SETUP.md`, and update that record when you replace it.
 
 ## Model runs and dispatch
 
-You may release dispatch, run `pilot-run launch`, and run pilot and benchmark workloads on the included Cursor allowance. The owner keeps on-demand usage off in the Cursor account, so exhausted quota fails rather than charges, and `cursor-guard` latches on quota errors. You don't need to recheck the billing dashboard before each run. Size batches to the decision they inform, record each run ID and outcome, and stop and report when quota runs out.
+You may release dispatch, run `pilot-run launch`, and run pilot and benchmark workloads on the included Cursor allowance. The owner keeps on-demand usage off in the Cursor account, so exhausted quota fails rather than charges. `cursor-guard` latches on selected nonzero CLI exits; it does not classify quota errors. Real mid-session quota behavior is unverified. Do not rely on the latch for every quota error: pause dispatch and preserve evidence when you observe a provider failure. You don't need to recheck the billing dashboard before each run. Size batches to the decision they inform, record each run ID and outcome, and stop and report when quota runs out.
 
 ## Git and pull requests
 

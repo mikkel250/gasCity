@@ -1,6 +1,6 @@
 # Suspended Option C and Composer profile rollout
 
-**Offline only.** The [operator procedure](../../../PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) requires separate approval for a specific maintenance window and image/config pair. Dispatch release is a separate decision. See the [rollout plan](../../plans/2026-12-08-1853-feat-suspended-profile-rollout-plan.md) for the scope and stop rules.
+**Historical offline replay.** The [suspended in-place procedure](https://github.com/mikkel250/gasCity/blob/053a3441c6ecf30890adc3b4e55674159cef1de8a7a1d68da4a87f54aaf28fc9/PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) is retired. The final image below was later used on fresh volumes; see the [current runbook](../../../PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) for activation.
 
 ## Exact local images (Linux arm64)
 
@@ -41,7 +41,7 @@ The [harness](../../../infra/tests/rehearse-suspended-profile-rollout.sh) takes 
 | Historical run preservation | The sling run `run-jJ9JUHie` / `ff-sld`, native-cook run `run-GBH8Ppek` / `ff-44g`, and prepared-only `run-6oihO1FK` stayed unchanged, along with suspension, pilot refs, authoritative session and bead snapshots, guard history, and the disposable home marker. Each endpoint was observed over a 35-second reconcile interval. The paused pair was never resumed after its guarded baseline was established. |
 | Separate migrated fake workflow | Native cook `run-m3Qr2YFi` / `ff-ckx` passed red, green, `wait`, and `review`. The manifest and pre-launch snapshot agreed on the exact profile and config identity. Exactly two fake starts requested `composer-2.5`, test author first and implementer second. Injected guard-history drift then forced a stop and vetoed restoration; the layout still verified as migrated. |
 
-The [runbook's event allowlist](../../../PILOT_RUNBOOK.md#check-the-suspended-event-range) was checked independently against all 18 archived ranges from the paused cycle. Only `controller.started` and `storage.binding.not_configured` appeared in those ranges. A contiguous range with an unknown type, a gap, and a reversed range all failed the runbook check. An empty interval and the two allowed event types passed. The December 9 harness used a denylist; this audit does not extend its allowlist proof to unanalyzed runs.
+The [historical event allowlist](https://github.com/mikkel250/gasCity/blob/053a3441c6ecf30890adc3b4e55674159cef1de8a7a1d68da4a87f54aaf28fc9/PILOT_RUNBOOK.md#check-the-suspended-event-range) was checked independently against all 18 archived ranges from the paused cycle. Only `controller.started` and `storage.binding.not_configured` appeared in those ranges. A contiguous range with an unknown type, a gap, and a reversed range all failed the runbook check. An empty interval and the two allowed event types passed. The December 9 harness used a denylist; this audit does not extend its allowlist proof to unanalyzed runs.
 
 The pairing suite passed all **26** tests. Both shell scripts passed `bash -n`, and the exact guard, Option C and profile checksum sets passed. The older `package-sources.sha256` still reports its three historical mismatches (`.dockerignore`, `infra/worker-guard.sha256`, and `infra/tests/rehearse-worker-guard-package.sh`). Those inputs match `HEAD`; the historical pins were not updated.
 

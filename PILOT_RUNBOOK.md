@@ -1,6 +1,6 @@
 # Catalog CLI pilot workflows
 
-**Live factory:** Plain `docker compose` targets `gascity-factory-clean-v1` on the local Option C + `composer-pilot-v1` image. See [FACTORY_SETUP.md](FACTORY_SETUP.md) for the pinned image and startup checks. Agents may launch within included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
+**Live factory:** On the Docker context in the [current factory record](FACTORY_SETUP.md#current-factory), plain `docker compose` from the repo root defaults to `gascity-factory-clean-v1` and its qualified local image. Clear any rehearsal overrides (`COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `GASCITY_FACTORY_IMAGE`) before running the live examples. Agents may launch within the included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
 
 The original pilot task is to accept surrounding whitespace on an otherwise valid catalog code: ` AB-123 ` should print `AB-123`; malformed codes, lowercase, and internal whitespace should still be rejected. Task implementations stay on run-specific branches. Nothing is pushed, merged, or published.
 
@@ -52,7 +52,7 @@ Option C cannot retroactively verify pre-Option-C dispatches. `install-config` i
 
 The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a separate Option C derivative. `prepare` checks the active GC configuration against it before allocating worktrees. `launch` verifies the same identity before native cook; terminal `wait` and `review` require the current profile, prepared manifest, and pre-launch snapshot to agree, in addition to Option C's `main` and `config_sha256` checks. `profile_sha256` covers the exact JSON bytes; `config_sha256` covers the wider pilot inputs. Earlier manifests and dispatches lack the required profile identity, so this derivative cannot verify them. Do not edit old records to make them pass.
 
-Reproduce the offline fresh-volume profile checks with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the historical suspended migration procedure.
+Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the [historical suspended migration procedure](docs/evidence/suspended-profile-rollout/README.md).
 
 ## What the city does
 
@@ -142,9 +142,19 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 **Historical paired recreation or rollback (retired factory only):** Follow the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Do not swap in the source-built opt-in target: it changes the gate and baked template. Do not roll back to the prior live image alone: its baked launcher differs from the actual installed preimage. Use the two pinned images and the paired Compose override; stop, verify suspension, save the stock config preimage (reuse the saved stock backup if already guarded), pair and verify the config while stopped, then use **create → inspect → start**. Preserve both volumes and incident history. Verify the full provider route, health, existing completed run and absence of new worker starts while suspended. Never bypass pending work or an unresolved guard incident by restoring the unguarded launcher.
 
-## Option C and Composer profile: in-place migration (retired)
+## Option C and Composer profile: fresh volumes
 
-The suspended in-place migration procedure, its Tier C command references and the suspended event-range check were retired on December 17, 2026. Option C and `composer-pilot-v1` went into service on fresh volumes instead (charter §2.6, `docs/OPERATOR_POLICY.md#upgrades`). The old procedure is in Git history at commit `053a344`; use it only as technical reference. The pairing helper (`infra/option-c/config-pair.py`) and pinned images in `docs/evidence/suspended-profile-rollout/README.md` remain available if an in-place migration is ever useful.
+Use the [qualified local image](FACTORY_SETUP.md#load-the-image-on-a-new-host), not the stock build. To reproduce the recorded derivative, use the [pinned images and gate-path builder](docs/evidence/suspended-profile-rollout/README.md#exact-local-images-linux-arm64). If the exact parent image is unavailable, load the qualified final image or qualify a new candidate; do not substitute the intermediate image or bypass the pin. The suspended in-place migration and its Tier C checks are retired; the procedure at commit `053a344` is historical.
+
+Choose an unused project name with no containers or volumes. Keep launches frozen and do not copy Cursor login state or create model sessions during preflight. Set `NEW_PROJECT` to the name you chose and `QUALIFIED_IMAGE` to the exact local image ID. On the current factory host:
+
+```sh
+GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
+  docker --context desktop-linux compose -p "${NEW_PROJECT:?Set an unused project name}" \
+  -f compose.yaml -f infra/compose-qualified.yaml up --no-build --pull never -d --wait city
+```
+
+Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to `shasum -a 256 profiles/composer-pilot-v1.json` in the checkout. The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
 
 ## Operator-only helper rollout and rollback
 
