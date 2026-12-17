@@ -70,6 +70,21 @@ To inspect an **existing** run safely, use its recorded ID with `status`, `wait 
 
 If a gate fails, `status` shows the outcome and the worktrees are retained for diagnosis. A new run starts from `main`, not from a failed branch. For a comparison, pass the recorded base SHA to `pilot-run prepare` and compare the manifest’s config checksum too. A fresh volume creates its own rig-registration commit; its `main` is not necessarily the recorded base, even with the same Go source.
 
+### Cursor effort before a profile change
+
+Gas City workers use the container’s `cursor-agent`, not the host’s Pi extension. The [approved pilot profile](profiles/composer-pilot-v1.json) requests `composer-2.5` without an effort suffix. No change is needed for that baseline.
+
+For comparison, Pi 1.10.0 reported these **host** mappings for its `cursor` provider:
+
+| Model | Pi `minimal` requests | Pi `xhigh` requests |
+| --- | --- | --- |
+| GPT-6.2 Sol and GPT-6.3 Astra | `low` | `max` |
+| GPT-6 Luna | `none` | `max` |
+
+`/adaptive status` shows the current host mapping. The extension blocks Max aliases on adaptive routes only. It does not guard factory dispatch or establish that a CLI `-xhigh` slug means Max.
+
+Before proposing a different Cursor worker, check the installed container CLI version and its model roster for the intended account. Record the exact slug, evidence for the requested effort, and the applicable pool and pricing. If effort or cost is unclear, stop before dispatch. Keep premium acceleration disabled and get owner approval for any profile change. Record served effort and billing as unknown unless independently verified.
+
 ### Cursor model attribution (offline)
 
 After independently verifying a completed pass, use a private copy of `run-<ID>` containing `manifest.json`, `dispatch.json`, and `artifacts/{red,green}.json`. Preserve the original gate file modification times. Use a standalone SQLite backup of Cursor’s `ai-code-tracking.db`, not a copy of just the main database from an active WAL database. The backup can contain tracked file contents; keep it out of Git and PR artifacts.
