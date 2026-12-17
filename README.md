@@ -6,7 +6,7 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Do not run `docker compose up` on its paired volumes or release dispatch without approval. For an approved recreation, use the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). The following start command is for **fresh storage**.
+**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Do not run `docker compose up` on its paired volumes or release dispatch without approval. For an approved recreation, use the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Suspended Composer profile rollout: resume from the [current operator handoff](docs/handoffs/2026-12-15-tier-c-stopped-at-host-routing.md) ([Rule 3 recovery](docs/handoffs/2026-12-15-rule3-archive-recovery-passed.md) passed; Tier C scope in [read-only preflight](docs/handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off); [live operations plan](docs/plans/2026-12-13-suspended-profile-live-operations-plan.md)). The following start command is for **fresh storage**.
 
 ```sh
 docker compose up --build --wait --wait-timeout 180

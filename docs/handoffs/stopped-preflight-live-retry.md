@@ -11,11 +11,13 @@ branch: "fix/suspended-event-validation"
 head: "b04802ba5b77572b9b03330332b813d069d9e7fd3ebc2d9955a863af08d071b8"
 ---
 
+> **Historical (writable retry slice):** Read-only live preflight passed on `main` ([PR #14](https://github.com/mikkel250/gasCity/pull/14)). Resume suspended rollout from [Tier C stopped at host routing](2026-12-15-tier-c-stopped-at-host-routing.md), not this writable-retry handoff.
+
 ## Intent and boundaries
 
 The owner wants the live retry in a **new session**. No retry was run while preparing this handoff. On resume, confirm the exact window and the temporary writable `city-data` mount before creating a probe. The [live operations plan](../plans/2026-12-13-suspended-profile-live-operations-plan.md) describes Step 1 as **read-only**; this retry is a **separately approved exception** that mounts `city-data` writable only for the one-shot store probe (beads locks). Approval of Step 1 as written does not cover that writable mount. This is still not maintenance: no controller start or recreation, install, config pairing, dispatch release, model calls, commit, or publishing. Record a Rule 1 snapshot for the same stopped window before the writable probe per `docs/OPERATOR_POLICY.md`. Only the inspected store probe opens beads locks; the follow-on postcheck mounts data read-only. Neither job mounts `city-home`.
 
-**Operator choice:** use Sol/Pi to supervise the live run. Composer 2.5 was useful for the disposable reproduction and can help with offline fixtures or preparation. Do not delegate approval, live mounts, or stop decisions to it.
+**Operator choice:** See the [current Tier C chat approval policy](../OPERATOR_POLICY.md#tier-c-approval-in-chat) for direct supervision of live writes. The earlier Composer-only rule no longer applies.
 
 ## What changed and what is verified
 
