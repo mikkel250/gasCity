@@ -17,7 +17,7 @@ Over December 15–16 the host sessions spent many runs on Tier C windows, stagi
 - The factory is greenfield and disposable. Agents may rebuild, replace, reset and release dispatch without asking. The only safeguard is a snapshot before destructive volume changes ([`docs/OPERATOR_POLICY.md`](../OPERATOR_POLICY.md)).
 - Agents work until the goal is met and report once at the end. The short hard-stop list is in [`AGENTS.md`](../../AGENTS.md#hard-stops-ask-the-owner-first): spending, factory model or billing changes, merging, deleting backups, owner credentials and charter invariants.
 - Agents push branches and open PRs; the owner merges.
-- Agents consult a frontier model (Astra, or Opus via `pi-claude-cli`; both side by side for the highest-stakes calls) on their own initiative at design forks or after two failed approaches. Required independent review covers only gate, security and profile-schema contracts, once per PR, with at most one recheck.
+- Agents consult a frontier model on their own initiative: Astra by default, plus Opus via `pi-claude-cli` side by side for the highest-stakes calls (Opus bills prepaid API credits for now) at design forks or after two failed approaches. Required independent review covers only gate, security and profile-schema contracts, once per PR, with at most one recheck.
 
 ## Where things are
 
