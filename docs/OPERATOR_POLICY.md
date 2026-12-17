@@ -14,7 +14,8 @@ Backups live under `~/.local/state/gascity/backups/` (`umask 077`). Never commit
 2. Run the helper from the repo root. Any local factory image works as the tar image; it ships GNU tar.
 
 ```sh
-ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' gascity-factory-city:latest)
+# Set LOCAL_FACTORY_IMAGE to an installed factory image tag or ID.
+ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' "$LOCAL_FACTORY_IMAGE") &&
 bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT \
   --archive-image "$ARCHIVE_IMAGE_ID" --archive-home
 ```
@@ -25,31 +26,44 @@ bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT
 
 - GNU tar can't archive Unix sockets. If the helper reports a stale Cursor `worker.sock` in `city-home`, rerun with `--omit-home-worker-socket .cursor/projects/PROJECT/worker.sock`, once per socket.
 - The helper refuses exited helper containers it can't account for. Pass `--allow-exited-helper FULL_ID` for leftover one-shot jobs, or remove containers you created that you no longer need.
-- If the helper refuses for some other reason that doesn't affect backup integrity, take a plain archive of each stopped volume instead and record its hash:
-
-```sh
-docker --context desktop-linux run --rm --network none --user 0:0 \
-  -v VOLUME:/src:ro "$ARCHIVE_IMAGE_ID" \
-  tar --create --gzip --file=- --numeric-owner --acls --xattrs '--xattrs-include=user.*' -C /src . \
-  > "$BACKUP_DIR/VOLUME.tar.gz"
-shasum -a 256 "$BACKUP_DIR/VOLUME.tar.gz" > "$BACKUP_DIR/VOLUME.tar.gz.sha256"
-```
+- If the helper still refuses or Docker or tar fails, stop and resolve the error before retrying. A partial archive or a manual archive with a sidecar checksum is not a verified snapshot. Do not make destructive changes without both complete archives and a valid helper manifest containing their matching hashes and the controller image ID.
 
 ## Restore
 
 1. Stop any controller using the target volumes.
-2. Verify the archive hash against the manifest.
-3. Restore into an empty volume. Use a new volume name when you can, so the damaged copy survives until the restore checks out.
+2. From the repo root, set `BACKUP_DIR` to the verified snapshot, `RESTORE_PROJECT` to an unused Compose project name, and `ARCHIVE_IMAGE_ID` to a local GNU tar image as above. Verify both hashes, then restore both volumes and start the recorded controller image. Run the block as a unit; a failure must not start the controller. If a restore fails, retry with a different unused project name.
 
 ```sh
-docker --context desktop-linux volume create NEW_VOLUME
-docker --context desktop-linux run --rm -i --network none --user 0:0 \
-  -v NEW_VOLUME:/tree "$ARCHIVE_IMAGE_ID" \
-  tar --extract --gzip --file=- --directory=/tree --numeric-owner --same-owner \
-  --same-permissions --acls --xattrs '--xattrs-include=user.*' < BACKUP_DIR/city-data.tar.gz
+(
+  set -eu
+  : "${BACKUP_DIR:?}" "${RESTORE_PROJECT:?}" "${ARCHIVE_IMAGE_ID:?}"
+  sums=$(jq -er '.archive_sha256 | [.data, .home] |
+    select(all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) |
+    "\(.[0])  city-data.tar.gz\n\(.[1])  city-home.tar.gz"' "$BACKUP_DIR/manifest.json")
+  (cd "$BACKUP_DIR" && printf '%s\n' "$sums" | shasum -a 256 -c -)
+  image=$(jq -er '.controller_image | select(test("^sha256:[0-9a-f]{64}$"))' "$BACKUP_DIR/manifest.json")
+  docker --context desktop-linux image inspect "$image" >/dev/null
+  export GASCITY_FACTORY_IMAGE="$image"
+  compose() { docker --context desktop-linux compose -p "$RESTORE_PROJECT" -f compose.yaml -f infra/compose-qualified.yaml "$@"; }
+  existing=$(compose ps --all --quiet)
+  volumes=$(docker --context desktop-linux volume ls --format '{{.Name}}')
+  test -z "$existing"
+  for role in data home; do
+    if printf '%s\n' "$volumes" | grep -Fxq "${RESTORE_PROJECT}_city-$role"; then exit 1; fi
+  done
+  for role in data home; do
+    docker --context desktop-linux volume create \
+      --label "com.docker.compose.project=$RESTORE_PROJECT" \
+      --label "com.docker.compose.volume=city-$role" "${RESTORE_PROJECT}_city-$role"
+    docker --context desktop-linux run --rm -i --network none --user 0:0 \
+      --mount "type=volume,source=${RESTORE_PROJECT}_city-$role,target=/tree,volume-nocopy" \
+      "$ARCHIVE_IMAGE_ID" tar --extract --gzip --file=- --directory=/tree --numeric-owner --same-owner \
+      --same-permissions --acls --xattrs '--xattrs-include=user.*' < "$BACKUP_DIR/city-$role.tar.gz"
+  done
+  compose up --no-build --pull never -d --wait city
+  compose exec -T -w /factory/city city gc doctor --check config-valid,config-refs,config-semantics,controller
+)
 ```
-
-4. Start a controller on the restored volumes. Use the image recorded as `controller_image` in the manifest, unless you're deliberately moving to a newer image. Check container health and `gc doctor --check config-valid,config-refs,config-semantics,controller`.
 
 A same-host archive restore was verified on December 15 (`docs/handoffs/2026-12-15-rule3-archive-recovery-passed.md`). Cross-host restore hasn't been tested; if the factory moves hosts, test it then.
 
@@ -57,10 +71,10 @@ A same-host archive restore was verified on December 15 (`docs/handoffs/2026-12-
 
 Pick the simplest route that works:
 
-- **Fresh volumes:** build from the current source, start on new volumes, carry the Cursor login over (see `AGENTS.md`), and verify. This is usually the easiest route because pilot history doesn't need to move.
+- **Fresh volumes:** use the [qualified Option C and profile route](../PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes), including its pre-dispatch image, gate and guard checks. Carry the Cursor login over (see `AGENTS.md`); pilot history does not need to move.
 - **In place:** snapshot, then apply the change to the existing volumes.
 
-Verify with container health, the four `gc doctor` checks and a passing pilot run. No staging clone, restore drill, approval window or cutover approval is required. Update `FACTORY_SETUP.md` to name the current factory, and remove old projects and volumes you no longer need, after a snapshot if they hold anything worth keeping.
+Verify with container health, the four `gc doctor` checks and a passing pilot run. No staging clone, restore drill, approval window or cutover approval is required. Replace the current designation in `FACTORY_SETUP.md` when the replacement qualifies. Before deleting any factory volume, including unwanted rehearsal volumes, verify a snapshot of the affected volumes for each project.
 
 ## Existing backups
 

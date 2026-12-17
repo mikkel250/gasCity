@@ -1,0 +1,6 @@
+# Use with compose.yaml and an explicit project name; never build or pull here.
+services:
+  city:
+    build: !reset null
+    image: ${GASCITY_FACTORY_IMAGE:?set the verified local image ID}
+    pull_policy: never

@@ -1,6 +1,6 @@
 # Catalog CLI pilot workflows
 
-**Live status:** The worker-only guard and native-cook launcher are [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Agents may resume the city and launch runs within included Cursor allowance (`AGENTS.md`). The next step is moving to Option C and `composer-pilot-v1` on fresh volumes (charter §2.6). Until then, recreate the guarded container with the [pinned image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md), not plain `docker compose up`.
+**Live target:** Use the project and image in [the current factory record](FACTORY_SETUP.md#current-factory). Before running the Compose examples, select the recorded Docker context and set that project's `COMPOSE_PROJECT_NAME`, set `COMPOSE_FILE=compose.yaml:infra/compose-qualified.yaml`, and set `GASCITY_FACTORY_IMAGE` to the recorded image ID (export all three). Do not run live commands against the stock default project.
 
 The original pilot task is to accept surrounding whitespace on an otherwise valid catalog code: ` AB-123 ` should print `AB-123`; malformed codes, lowercase, and internal whitespace should still be rejected. Task implementations stay on run-specific branches. Nothing is pushed, merged, or published.
 
@@ -8,7 +8,7 @@ The original pilot task is to accept surrounding whitespace on an otherwise vali
 
 The CLI is a test workload, not a product choice. Three independent tasks share the original Go seed (`2aff2b21b6a5fb9d9b192013db169ab83738b9b6`): normalize surrounding whitespace, implement a standalone `--help`, and validate `--quiet CODE` without printing successful output. Each task preserves baseline behavior outside its own change. In particular, quiet validation does **not** inherit whitespace normalization or `--help`.
 
-Run `bash infra/tests/rehearse-pilot.sh catalog` to exercise the workload without a model. After installing the current image and formulas (see below), select a live task with `docker compose exec -T city pilot-run prepare --task help` (or `quiet` or `whitespace`). Preparation does not dispatch. Keep the existing `launch`/`status`/`review` sequence below. Bare `prepare` still selects whitespace from the pilot's current `main`.
+Run `bash infra/tests/rehearse-pilot.sh catalog` to exercise the workload without a model. On the current factory, select a live task with `docker compose exec -T city pilot-run prepare --task help` (or `quiet` or `whitespace`). Preparation does not dispatch. Keep the existing `launch`/`status`/`review` sequence below. Bare `prepare` still selects whitespace from the pilot's current `main`.
 
 For comparison, match the task ID, base and config checksum in each manifest. Keep the role model, attempt cap, gates and CLI oracle fixed; vary only the stage being studied. The historical whitespace run used a different base and gate revision, so it is context, not a matched comparison arm.
 
@@ -52,7 +52,7 @@ The candidate cannot retroactively verify pre-Option-C dispatches. `install-conf
 
 The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a separate Option C derivative. `prepare` checks the active GC configuration against it before allocating worktrees. `launch` verifies the same identity before native cook; terminal `wait` and `review` require the current profile, prepared manifest, and pre-launch snapshot to agree, in addition to Option C's `main` and `config_sha256` checks. `profile_sha256` covers the exact JSON bytes; `config_sha256` covers the wider pilot inputs. Earlier manifests and dispatches lack the required profile identity, so this derivative cannot verify them. Do not edit old records to make them pass.
 
-Reproduce the fresh-volume profile checks with `bash infra/tests/rehearse-pilot-profile.sh`. The [offline results](docs/evidence/2026-12-08-pilot-profile/README.md) do not cover the existing city. Its local gate wrappers require a different candidate. See [the suspended migration procedure](#suspended-option-c-and-composer-profile-migration) for that image and the exact guarded rollback. Neither derivative is installed.
+Reproduce the [offline profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The suspended in-place procedure was retired; see the [historical rollout evidence](docs/evidence/suspended-profile-rollout/README.md) for its pins and scope. Use the fresh-volume route below for a replacement.
 
 ## What the city does
 
@@ -127,9 +127,39 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 **Paired recreation or rollback:** Follow the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Do not swap in the source-built opt-in target: it changes the gate and baked template. Do not roll back to the prior live image alone: its baked launcher differs from the actual installed preimage. Use the two pinned images and the paired Compose override; stop, verify suspension, save the stock config preimage (reuse the saved stock backup if already guarded), pair and verify the config while stopped, then use **create → inspect → start**. Preserve both volumes and incident history. Verify the full provider route, health, existing completed run and absence of new worker starts while suspended. Never bypass pending work or an unresolved guard incident by restoring the unguarded launcher.
 
-## Option C and Composer profile: in-place migration (retired)
+## Option C and Composer profile: fresh volumes
 
-The suspended in-place migration procedure, its Tier C command references and the suspended event-range check were retired on December 17, 2026. The factory is greenfield, so Option C and `composer-pilot-v1` go into service on fresh volumes instead (charter §2.6, `docs/OPERATOR_POLICY.md#upgrades`). The old procedure is in Git history at commit `053a344`; use it only as technical reference. The pairing helper (`infra/option-c/config-pair.py`) and pinned images in `docs/evidence/suspended-profile-rollout/README.md` remain available if an in-place migration is ever useful.
+Use the qualified local image listed in [the image pins](docs/evidence/suspended-profile-rollout/README.md#exact-local-images-linux-arm64), not the stock Compose build. If rebuilding the recorded derivative on Docker Desktop arm64, start with the pinned guarded base (tag `gascity-worker-guard-exact:20261208-candidate`). Build the final stage of the combined Option C/profile Dockerfile, then the protected gate-path layer. The gate-path builder accepts only the exact pinned profile parent; if a rebuild does not reproduce it, load the pinned parent or qualified final image. Do not substitute the intermediate image or bypass the pin.
+
+```bash
+(
+  set -euo pipefail
+  d=(docker --context desktop-linux)
+  base=gascity-worker-guard-exact:20261208-candidate
+  test "$("${d[@]}" image inspect -f '{{.Id}}' "$base")" = \
+    sha256:da1706de4ce53edc8fc113b5e0f37d1f6b1551d4055bdcdda08d929cac31acfc
+  context=$(mktemp -d)
+  cp infra/option-c/{layout.patch,pack.toml,verification.sh} "$context/"
+  cp infra/pilot-profile/{profile.patch,validate-profile.py} profiles/composer-pilot-v1.json "$context/"
+  awk '1' infra/option-c/Dockerfile infra/pilot-profile/Dockerfile.append > "$context/Dockerfile"
+  "${d[@]}" build --builder desktop-linux --platform linux/arm64 --network none --pull=false \
+    --tag gascity-factory-option-c:profile-parent "$context"
+  image=$(bash infra/pilot-profile/build-gate-paths.sh)
+  test "$image" = sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
+  "${d[@]}" image tag "$image" gascity-factory-option-c:composer-pilot-v1
+)
+```
+
+For a replacement, choose a new project name with no containers or volumes. Keep launches frozen and do not copy the login or create model sessions during preflight. Set `GASCITY_FACTORY_IMAGE` to the exact qualified ID (rehearse and qualify any different result before use):
+
+```sh
+export COMPOSE_PROJECT_NAME=NEW_PROJECT
+export COMPOSE_FILE=compose.yaml:infra/compose-qualified.yaml
+export GASCITY_FACTORY_IMAGE=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
+docker --context desktop-linux compose up --no-build --pull never -d --wait city
+```
+
+Before copying the login or releasing dispatch, compare the created container's `.Image` (`docker inspect`) with `GASCITY_FACTORY_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to `shasum -a 256 profiles/composer-pilot-v1.json` in the reviewed checkout. This validator checks the protected pack, absolute check paths and resolved worker provider command; confirm `/opt/factory/pilot-workflow/cursor-guard` is executable and its `status` is clear. Run the four `gc doctor` checks from the [operator policy](docs/OPERATOR_POLICY.md#restore). Stop on any mismatch. Only then enable model access and run the qualifying pilot with `wait` and `review`; a passing pilot alone does not establish image, gate, profile or guard identity.
 
 ## Operator-only helper rollout and rollback
 
@@ -148,18 +178,9 @@ To roll back **only this helper**, select the recorded root-owned backup (set `B
 
 Host `infra/pilot-workflow/pilot-run` already contains the reviewed helper. The Dockerfile copies the workflow directory into the image and creates the command symlink, so a future authorized rebuild includes it without relying on the running container’s replacement. The operator-only install did not update the existing image: recreating from that old image would revert the helper. A CLI-only update needs no `install-config`; use it only when installing formula/template changes.
 
-Fresh city volumes seed the pilot config from the image. The commands below build the **stock** image; do not use them against a volume configured for the worker guard.
+Fresh volumes seed their config from the qualified image using the [fresh-volume procedure](#option-c-and-composer-profile-fresh-volumes). Do not install stock formulas on a qualified factory. Before changing an existing factory, freeze new launches, settle open workflows and unresolved dispatches, and close or durably suspend model sessions; a sleeping session can resume after restart. Follow the [operator policy](docs/OPERATOR_POLICY.md#upgrades) for upgrades.
 
-**Before a stock upgrade on an existing city, freeze new launches and verify quiescence.** Let already-dispatched workflows finish on the current image, or explicitly cancel them and verify closure. Check Gas City state and the run dispatch records: no open or in-progress workflows, no unresolved dispatches, and no workers or gates still running. Close or durably suspend idle model sessions, including smoke sessions; Gas City can resume an asleep conversation after a restart. Do not rebuild unless these checks pass, and keep new launches frozen through the upgrade. `pilot-run launch` checks `config_sha256` before dispatch, but the gates do not recheck it, so a resumed workflow could otherwise run against different gates.
-
-Then build the image and, if installing new pilot config, install those files into the live volume once:
-
-```sh
-docker compose up --build --wait --wait-timeout 180
-docker compose exec -T city pilot-run install-config
-```
-
-`install-config` adds the pilot formulas, two roles and check entrypoints and updates the bootstrap cap. It refuses to overwrite a locally edited pilot file. Gas City 1.5.1 counts the native deterministic control dispatcher as a session, so the workspace cap is two: dispatcher plus one model seat for the sequential workflow. The helper only launches one pilot workflow at a time.
+Gas City 1.5.1 counts the native deterministic control dispatcher as a session, so the workspace cap is two: dispatcher plus one model seat. The helper only launches one pilot workflow at a time.
 
 The image verifies and extracts two skills from a pinned Superpowers revision: test-driven development and verification before completion. Gas City 1.5.1 does not copy skills into Cursor’s discovery directories. The role instructions instead tell Cursor to read the pinned `SKILL.md` files directly from `/opt/factory/pilot-workflow/skills/`. The stock Superpowers formula and CE are not imported.
 
