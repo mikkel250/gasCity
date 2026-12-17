@@ -13,7 +13,7 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 **Existing guarded city:** The [suspended installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) supersedes the earlier launcher-only install. Do not use the fresh-checkout commands on the live volumes. Recreation and rollback use the [pinned image pair and paired config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md).
 
-**Option C and the Composer profile, offline only:** The original [Option C rehearsal](docs/evidence/2026-12-08-option-c/README.md) used fresh volumes. The [existing-volume candidate](docs/evidence/suspended-profile-rollout/README.md) pins compiled gate paths so they bypass the legacy wrappers and pairs the image with a narrow stopped-volume migration. The live city remains on the guarded image. Use the [suspended migration and rollback procedure](PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) only after separate maintenance approval. Installing while suspended does not release dispatch.
+**Option C and the Composer profile, offline only:** The original [Option C rehearsal](docs/evidence/2026-12-08-option-c/README.md) used fresh volumes. The [existing-volume candidate](docs/evidence/suspended-profile-rollout/README.md) pins compiled gate paths so they bypass the legacy wrappers and pairs the image with a narrow stopped-volume migration. The live city remains on the guarded image. The in-place migration is retired; Option C and the profile go into service on fresh volumes (charter §2.6).
 
 ## Reproduce from a fresh checkout
 
@@ -44,7 +44,7 @@ Open the login URL printed by the CLI in your browser. The login lives in the co
 
 ## Preserve state and apply config changes
 
-For significant upgrades, follow the [replacement-first policy](docs/OPERATOR_POLICY.md#upgrade-strategy--replacement-first). For this pilot, qualify Option C and `composer-pilot-v1` on fresh volumes with no history import; keep the original factory intact. The fresh-volume profile tests do not yet prove a clean, persistently suspended first boot and restart.
+Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md): snapshot before destructive volume changes, then pick the simplest upgrade route. Option C and `composer-pilot-v1` go into service on fresh volumes with no history import (charter §2.6). The clean instance `gascity-factory-clean-v1` passed two suspended healthy boots on December 16.
 
 - `city-data` holds `/factory/city` (live config and Beads data), `/factory/pilot` (the pilot’s Git repo and working tree), and `/factory/pilot-runs` (the workflow worktrees and artifacts). `city-home` holds `/home/factory` (supervisor registry, caches, and Cursor login). A restart preserves both. `docker compose stop` pauses the factory; `docker compose up -d --wait` resumes it. `docker compose down --volumes` deletes both volumes for the selected project, including pilot history and login.
 - `city/` and `pilot/` are image inputs, not live bind mounts. First boot seeds them into the volumes. Rebuilding the image does **not** overwrite the live copies. Record config changes in the source files for future boots and apply them separately to an existing city. Review the live copy first: it may have its own rig entries or operator edits.

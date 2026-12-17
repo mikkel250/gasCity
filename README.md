@@ -6,7 +6,7 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Do not run `docker compose up` on its paired volumes or release dispatch without approval. For an approved recreation, use the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Suspended Composer profile rollout: resume from the [current operator handoff](docs/handoffs/2026-12-15-tier-c-stopped-at-host-routing.md) ([Rule 3 recovery](docs/handoffs/2026-12-15-rule3-archive-recovery-passed.md) passed; Tier C scope in [read-only preflight](docs/handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off); [live operations plan](docs/plans/2026-12-13-suspended-profile-live-operations-plan.md)). The following start command is for **fresh storage**.
+**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Recreate it with the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md), not plain `docker compose up` on its paired volumes. The factory is greenfield and disposable: the next step is to move to Option C and `composer-pilot-v1` on fresh volumes ([charter §2.6](gas_city_software_factory_setup_brief.md), [backup policy](docs/OPERATOR_POLICY.md)). The following start command is for **fresh storage**.
 
 ```sh
 docker compose up --build --wait --wait-timeout 180
@@ -22,7 +22,7 @@ docker compose exec -w /factory/pilot city go test ./...
 
 ## Connect Composer
 
-These are fresh-account setup and approved smoke-test commands, not suspended-installation checks. Do not run either smoke test against the suspended live city without separate approval.
+These are fresh-account setup and smoke-test commands. Each smoke test sends one real model request on the included allowance.
 
 Sign in inside the container with your existing account. Open the URL printed by the CLI in your browser and finish the flow without copying your Mac's credential files into the container.
 

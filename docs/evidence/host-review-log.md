@@ -1,6 +1,6 @@
 # Host review log
 
-This log tracks whether Astra finds defects worth the cost and time of an extra host-side review. Keep Astra for eligible plan reviews under [`AGENTS.md`](../../AGENTS.md). Log those reviews separately from non-plan work, so a strong plan review cannot justify a code-review default on its own. This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
+This log tracks whether Astra finds defects worth the cost and time of an extra host-side review. Required reviews are defined in [`AGENTS.md`](../../AGENTS.md#host-routing-and-astra). This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
 
 ## Backfill through December 14, 2026
 
@@ -16,6 +16,12 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 | Dec 14 | **Plan review:** suspended staging migration | Four accepted corrections: digest check before pairing writes, stopped checks after inspecting each replacement, final stopped-store verification, and recovery after interrupted rollback. The revised plan was used for the successful staging round trip. | [Reviewed plan](../plans/2026-12-14-1242-chore-suspended-profile-staging-plan.md) and [execution handoff](../handoffs/2026-12-14-suspended-profile-staging-passed.md). Requested `openai-codex/gpt-6.2-astra:high`. Pi estimated $0.75 across the review turns; first-to-last assistant timestamps span 1m 55s, not full turnaround. The estimate is not billed cost. |
 
 ## New attempts
+
+**Isolated archive/clone rehearsal design, HOLD.** Astra `70b22cd6-a5a9-4510-b133-89a1b75f7385` found the frozen verifier pins Desktop-specific inspection values, including the `none` network ID; a separate engine needs a reviewed, disposable-only profile binding before job admission. Host checked common VM runners on PATH and common VM apps in `/Applications`; no suitable installed runner was identified. No installation, Docker operation, or rehearsal. Independent review and an approved isolated VM/engine and exact image artifact remain pending. Usage cost not recorded.
+
+**Archive/clone readback remediation, custody HOLD.** Owner approved moving the `security-reviewer` pin to `openai-codex-account-2/gpt-6.3-astra:high`. Independent review `3e42444d-3b29-4730-bd6f-3fdbefca0ea8` found ambiguous readback and incomplete failure-warning issues. Remediation `63ee674e-4125-474b-9f1c-867ab071af93`; focused independent recheck `364c04d8-4ece-4cae-8d46-f708b72366c5` closed both for `clean-archive-readbacks.BLRJVdZc/` manifest `a27875bec86e4fc2412d95ea12839ac798186df16281f95f07258372ede57272`. Host verified packet/input hashes, Bash syntax and four mock suites (156.696 s). Mocks did not qualify exclusive engine custody or continuous operator authority. No Docker, disposable execution, archive, clone, or startup. Usage cost not recorded.
+
+**Clean replacement archive/clone candidate, offline only.** Astra continuation `903f1912-cdc1-4813-828f-df9d0e751086` hit its Codex allowance limit with no partial implementation found. Owner authorized the new active account; Astra author `13634a70-3d35-40fd-b152-11ef3b359690` produced `~/.local/state/gascity/operator/clean-archive-clone.JcDccdyt/`, manifest `b7d5b623fb4ca5c3c19b158ba8ed9296465d9118c7d3d9f5840ed6a9e1a56377`. Host verified hashes and Bash syntax. Archive and clone pair mocks passed before the outer 30-second test deadline; the remaining HOLD suite passed separately in 56.835 s. No Docker used. Independent review pending verification of the pinned review account's allowance; engine custody and operator authority remain unproven. No archive, clone, or startup approved by this result.
 
 **Manual designation failure readback.** Owner confirmed in a no-action rehearsal: freeze both factories and select neither on missing receipt or interruption; reconcile and obtain fresh authorization, with no fallback or automatic reversal. Host reran two offline lock/ambiguous-settlement regressions and a benign local timeout (exit 124, 0.133 s); no Docker request was sent for the fault checks. This confirms the response to uncertainty, not a bound on daemon settlement. No designation or Tier C approval yet.
 
@@ -109,15 +115,4 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 
 ## Record new attempts
 
-Add one dated entry for each authorized Astra attempt, including no-findings reviews, quota refusals, and other failures. Keep the log short; link to redacted evidence rather than copying raw sessions or prompts.
-
-- **Input and route:** Link the plan, diff revision or diagnosis brief. Record the reason for escalation, risk, and category (`plan`, `implementation/contract`, `design consult`, or `hard diagnosis`). Record the requested provider/model and thinking level. Note the served model only if independently observable.
-- **Outcome:** Record completed, no findings, or failed and why. For completed reviews, record how many distinct findings were verified and acted on, their severity, which were already known or duplicated, and any consequential findings the operator rejected. For a design or diagnosis consult, record the verified decision change or root cause instead of counting suggestions. Link the test, diff, or check that confirms each material contribution. Add material issues later found to have escaped the review when evidence supports it.
-- **Cost and wait:** Record turnaround and usage when available. Keep a Pi estimate separate from a verified charge. Use `unknown` rather than zero for missing data. Do not inspect or share credentials or private run output to fill gaps.
-- **Comparison:** Record what the operator had already found before reading Astra's response, if captured. This measures what Astra added to that review, not whether an independent Sol reviewer would have found the same thing.
-
-## Checkpoint
-
-Review the log after five new non-plan attempts or at the next monthly check-in, whichever comes first. Compare within each use: attempts and completions, reviews that added at least one material verified finding, diagnosis/design decisions changed, and cost or turnaround where observed. Include failures and completed no-findings reviews in the summary. If the sample is thin, keep collecting rather than changing defaults on anecdote.
-
-If the evidence warrants a model comparison, propose a small, separately approved comparison on representative **pre-fix** diffs or diagnosis briefs. Give fresh Sol and Astra reviewers the same redacted inputs and judge their findings against the same tests or evidence without telling the reviewer what the other found. Compare unique actionable findings, misses on known defects, false positives, cost, and time. Do not add a second reviewer to live work or spend extra allowance just to fill the log. Any proposed routing change is for the owner to approve and does not alter plan review.
+From December 17, 2026, log only required independent reviews (see `AGENTS.md`), one line each: date, PR or diff, requested model and effort, result (findings by severity, or none), and a link. Optional Astra consultations don't need an entry. Entries above that date are history.
