@@ -23,10 +23,8 @@ cleanup() {
     fi
     [[ -z $stopped || $stopped == "$cid" ]] || docker rm -f "$stopped" >/dev/null || rc=1
     [[ -z $admin ]] || docker rm -f "$admin" >/dev/null || rc=1
-    if [[ $rc == 0 ]]; then
-        docker volume rm "$data" "$home" > "$d/removed-volumes.txt" || rc=1
-    elif [[ -n $data || -n $home ]]; then
-        printf 'Retained disposable volumes: %s %s\n' "$data" "$home" >&2
+    if [[ -n $data || -n $home ]]; then
+        printf 'Retained rehearsal volumes (verified snapshot required before deletion): %s %s\n' "$data" "$home" >&2
     fi
     echo "Exact rehearsal exit $rc ($phase): $d"; exit "$rc"
 }

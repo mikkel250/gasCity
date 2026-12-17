@@ -8,7 +8,7 @@ The original pilot task is to accept surrounding whitespace on an otherwise vali
 
 The CLI is a test workload, not a product choice. Three independent tasks share the original Go seed (`2aff2b21b6a5fb9d9b192013db169ab83738b9b6`): normalize surrounding whitespace, implement a standalone `--help`, and validate `--quiet CODE` without printing successful output. Each task preserves baseline behavior outside its own change. In particular, quiet validation does **not** inherit whitespace normalization or `--help`.
 
-Run `bash infra/tests/rehearse-pilot.sh catalog` to exercise the workload without a model. After installing the current image and formulas (see below), select a live task with `docker compose exec -T city pilot-run prepare --task help` (or `quiet` or `whitespace`). Preparation does not dispatch. Keep the existing `launch`/`status`/`review` sequence below. Bare `prepare` still selects whitespace from the pilot's current `main`.
+Run `bash infra/tests/rehearse-pilot.sh catalog` to exercise the workload without a model. On the current factory, select a live task with `docker compose exec -T city pilot-run prepare --task help` (or `quiet` or `whitespace`). Preparation does not dispatch. Keep the existing `launch`/`status`/`review` sequence below. Bare `prepare` still selects whitespace from the pilot's current `main`.
 
 For comparison, match the task ID, base and config checksum in each manifest. Keep the role model, attempt cap, gates and CLI oracle fixed; vary only the stage being studied. The historical whitespace run used a different base and gate revision, so it is context, not a matched comparison arm.
 
@@ -146,7 +146,7 @@ To roll back **only this helper**, select the recorded root-owned backup (set `B
 
 ## Restart or rehearse
 
-`docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For an upgrade, stop new launches and settle existing workflows before changing the image or configuration. Close or durably suspend idle model sessions, including smoke sessions; Gas City can resume sleeping sessions after a restart. Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
+`docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For an upgrade, [build or obtain and qualify the replacement image before selecting it](FACTORY_SETUP.md#load-the-image-on-a-new-host). Stop new launches and settle existing workflows before changing the image or configuration. Close or durably suspend idle model sessions, including smoke sessions; Gas City can resume sleeping sessions after a restart. Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
 
 Gas City counts the deterministic control dispatcher as a session, so the workspace cap is two: dispatcher plus one model seat. The helper launches one pilot workflow at a time. The current image keeps the pinned test-driven development and verification skills under `/opt/factory/skills/`; it does not import the stock Superpowers workflow or Compound Engineering.
 

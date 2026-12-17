@@ -1,4 +1,6 @@
 # Explicit stock bootstrap for offline rehearsals; do not use on live volumes.
+name: gascity-stock-bootstrap
+
 services:
   city:
     image: ${COMPOSE_PROJECT_NAME}-city:latest

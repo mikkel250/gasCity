@@ -41,7 +41,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 *Full verification history and commands: `FACTORY_SETUP.md` and `PILOT_RUNBOOK.md`.*
 
 ### 2.1 Verified environment & live city
-- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
+- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory-clean-v1`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
 - **Pilot rig:** Dependency-free Go CLI (`pilot/`, rig `pilot`, prefix `plt`, branch `main`), local-only, no Git remote or publishing credentials.
 - **Live config notes:** `city.toml` sets `max_active_sessions = 2` (1 deterministic Formula v2 control dispatcher + 1 sequential model seat), `base = "builtin:cursor"`, `option_defaults = { model = "composer-2.5" }`, and `orders.skip = ["mol-dog-stale-db"]`. Live `/factory/city/city.toml` also carries `ready_delay_ms = 0` and `[[rigs]]` (differs from image seed `city/city.toml`). Stock `dog` and `cursor` pack agents remain defined in resolved config. The prior `cursor-smoke` session (`composer-check` / `ff-wisp-bvk8`) was already closed by the package preflight; no active or sleeping sessions remained at the suspended install.
 - **Billing (Dec 6, external dashboard — not inspectable in container):** on-demand usage off; pre-smoke snapshot 0% first-party, 7% third-party.
@@ -54,7 +54,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
   - `gc analyze reliability` reports `missing_model: 28/28` for interactive worker sessions, and interactive `.jsonl` transcripts omit token counts (`store.db` blobs are encrypted).
   - **Available for free on disk:** `/home/factory/.cursor/ai-tracking/ai-code-tracking.db` (`ai_code_hashes`) records CLI-side `model`, `conversationId`, `fileName`, and `timestamp` for edit-producing sessions—verified across all 6 worker sessions of the 3 live runs (`model = "composer-2.5"`). This is CLI-reported (not server billing) and does not cover read-only roles.
   - **One-shot `--print --output-format stream-json`** returns CLI-reported model and token usage (verified on the shadow review of `326331e`), **but timed out** (`15s`–`21s`) on an invalid model slug instead of failing fast. Every `--print` invocation must therefore run under an explicit timeout.
-- **Pinned skills:** Two Superpowers skills (`test-driven-development`, `verification-before-completion`) are extracted from a checksum-verified commit into `/opt/factory/pilot-workflow/skills/` and read via worker prompt instructions (verified in live `gc session logs`).
+- **Pinned skills:** Two Superpowers skills (`test-driven-development`, `verification-before-completion`) are extracted from a checksum-verified commit and read via worker prompt instructions. The current Option C image installs them under `/opt/factory/skills/`.
 
 ### 2.3 Verified pilot runs & rehearsals
 - **Live passing runs (3/3 passed on attempt 1, `main` unchanged):**

@@ -14,7 +14,8 @@ Backups live under `~/.local/state/gascity/backups/` (`umask 077`). Never commit
 2. Run the helper from the repo root. Any local factory image works as the tar image; it ships GNU tar.
 
 ```sh
-ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' gascity-factory-option-c:composer-pilot-v1)
+ARCHIVE_IMAGE_ID=$(docker compose config --images)
+ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' "$ARCHIVE_IMAGE_ID")
 bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT \
   --archive-image "$ARCHIVE_IMAGE_ID" --archive-home
 ```
@@ -25,20 +26,59 @@ bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT
 
 - GNU tar can't archive Unix sockets. If the helper reports a stale Cursor `worker.sock` in `city-home`, rerun with `--omit-home-worker-socket .cursor/projects/PROJECT/worker.sock`, once per socket.
 - The helper refuses exited helper containers it can't account for. Pass `--allow-exited-helper FULL_ID` for leftover one-shot jobs, or remove containers you created that you no longer need.
-- If the helper refuses for some other reason that doesn't affect backup integrity, take a plain archive of each stopped volume instead and record its hash:
+- If the helper refuses for another reason that does not affect backup integrity, archive both stopped volumes directly. Set `PROJECT` to the exact stopped source and use the verified local `ARCHIVE_IMAGE_ID` from above. Run the block as a unit. If it fails or `manifest.json` is absent, reject the backup.
 
 ```sh
-docker --context desktop-linux run --rm --network none --user 0:0 \
-  -v VOLUME:/src:ro "$ARCHIVE_IMAGE_ID" \
-  tar --create --gzip --file=- --numeric-owner --acls --xattrs '--xattrs-include=user.*' -C /src . \
-  > "$BACKUP_DIR/VOLUME.tar.gz"
-shasum -a 256 "$BACKUP_DIR/VOLUME.tar.gz" > "$BACKUP_DIR/VOLUME.tar.gz.sha256"
+(
+  set -eu
+  umask 077
+  : "${PROJECT:?Set PROJECT to the stopped source project}"
+  : "${ARCHIVE_IMAGE_ID:?Set ARCHIVE_IMAGE_ID to the local tar image ID}"
+  backup_root="$HOME/.local/state/gascity/backups"
+  mkdir -p "$backup_root"
+  BACKUP_DIR=$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-manual.XXXXXXXX")
+  controller=$(docker --context desktop-linux compose -p "$PROJECT" ps --all --quiet city)
+  test "$(docker --context desktop-linux inspect --format '{{.State.Status}}' "$controller")" = exited
+  controller_image=$(docker --context desktop-linux inspect --format '{{.Image}}' "$controller")
+  cd "$BACKUP_DIR"
+  for role in data home; do
+    volume="${PROJECT}_city-$role"
+    docker --context desktop-linux volume inspect "$volume" >/dev/null
+    test -z "$(docker --context desktop-linux ps --quiet --filter "volume=$volume")"
+    if ! docker --context desktop-linux run --rm --network none --user 0:0 \
+        --mount "type=volume,source=$volume,target=/src,readonly,volume-nocopy" \
+        "$ARCHIVE_IMAGE_ID" tar --create --gzip --file=- --numeric-owner --acls --xattrs \
+        '--xattrs-include=user.*' -C /src . > "city-$role.tar.gz.partial"; then
+      rm -f "city-$role.tar.gz.partial"
+      exit 1
+    fi
+    tar -tzf "city-$role.tar.gz.partial" >/dev/null
+    mv "city-$role.tar.gz.partial" "city-$role.tar.gz"
+  done
+  shasum -a 256 city-data.tar.gz city-home.tar.gz > SHA256SUMS
+  shasum -a 256 -c SHA256SUMS
+  jq -n --arg image "$controller_image" \
+    --arg data "$(awk '$2 == "city-data.tar.gz" {print $1}' SHA256SUMS)" \
+    --arg home "$(awk '$2 == "city-home.tar.gz" {print $1}' SHA256SUMS)" \
+    '{controller_image:$image,archive_sha256:{data:$data,home:$home}}' > manifest.json.tmp
+  mv manifest.json.tmp manifest.json
+  printf 'Verified backup: %s\n' "$BACKUP_DIR"
+)
 ```
+
+Use the same restore steps below for these archives. The manifest hashes bind each archive to its role, and `controller_image` records the image to use for recreation.
 
 ## Restore
 
 1. Stop any controller using the target volumes.
-2. Verify the archive hash against the manifest.
+2. From the backup directory, verify both archive hashes against the manifest before restoring:
+
+   ```sh
+   jq -er '.archive_sha256 | [.data, .home] | select(all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) | "\(.[0])  city-data.tar.gz\n\(.[1])  city-home.tar.gz"' manifest.json > restore-checksums.txt &&
+     shasum -a 256 -c restore-checksums.txt
+   ```
+
+   Stop if either command fails. This works for both the snapshot helper and the manual fallback.
 3. Restore into an empty volume. Use a new volume name when you can, so the damaged copy survives until the restore checks out.
 
 ```sh
@@ -57,10 +97,10 @@ A same-host archive restore was verified on December 15 (`docs/handoffs/2026-12-
 
 Pick the simplest route that works:
 
-- **Fresh volumes:** build from the current source, start on new volumes, carry the Cursor login over (see `AGENTS.md`), and verify. This is usually the easiest route because pilot history doesn't need to move.
+- **Fresh volumes:** [load the qualified image](../FACTORY_SETUP.md#load-the-image-on-a-new-host) if needed, then start on new volumes with `docker compose -p NEW_PROJECT up -d --wait`. For a new image revision, first qualify it in rehearsal and select its exact local ID with `GASCITY_FACTORY_IMAGE`. Carry the Cursor login over (see `AGENTS.md`) and verify. Pilot history does not need to move.
 - **In place:** snapshot, then apply the change to the existing volumes.
 
-Verify with container health, the four `gc doctor` checks and a passing pilot run. No staging clone, restore drill, approval window or cutover approval is required. Update `FACTORY_SETUP.md` to name the current factory, and remove old projects and volumes you no longer need, after a snapshot if they hold anything worth keeping.
+Verify with container health, the four `gc doctor` checks and a passing pilot run. No staging clone, restore drill, approval window or cutover approval is required. Update `FACTORY_SETUP.md` to name the current factory, and remove old projects you no longer need. Verify a snapshot before deleting, resetting, restoring over, or migrating any factory volume in place, including a disposable rehearsal factory volume. If an older cleanup command deletes a factory volume without that snapshot, do not run its deletion step.
 
 ## Existing backups
 

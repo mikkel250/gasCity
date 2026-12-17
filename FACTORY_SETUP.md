@@ -1,6 +1,6 @@
 # First Gas City: setup record
 
-This records how `first-factory` was built and how to reproduce it. The [README](README.md) is the quick operating guide; the [setup brief](gas_city_software_factory_setup_brief.md) explains the factory’s goals and later phases.
+This records the current `first-factory` deployment and how to load its qualified image on another host. The [README](README.md) is the quick operating guide; the [setup brief](gas_city_software_factory_setup_brief.md) explains the factory’s goals and later phases.
 
 ## What was set up
 
@@ -15,9 +15,33 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 The current factory runs Option C with [`composer-pilot-v1`](profiles/composer-pilot-v1.json) on a normal Compose network. It uses fresh pilot state; only Cursor's login file was copied from the original factory, volume to volume.
 
-Compose uses the already-qualified local image, `gascity-factory-option-c:composer-pilot-v1` (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`). It does not pull or build the stock image. If the local tag is missing but the image is present, restore the tag with `docker tag fa60fe64f773 gascity-factory-option-c:composer-pilot-v1`. The stock bootstrap is separate (`-f compose.yaml -f infra/compose-bootstrap.yaml` with a disposable project name); do not use it on these volumes.
+Compose defaults to the qualified local image ID `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`. It never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image.
 
-From the repo root:
+### Load the image on a new host
+
+Export from the factory host. `docker save` does not include live volumes or Cursor login:
+
+```sh
+image=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
+docker image tag "$image" gascity-factory-option-c:composer-pilot-v1
+docker image save -o gascity-option-c-image.tar gascity-factory-option-c:composer-pilot-v1
+```
+
+Transfer the archive privately to the new Linux ARM64 Docker host. From the checkout there, load it and verify that its ID matches the Compose default:
+
+```sh
+set -e
+unset GASCITY_FACTORY_IMAGE
+docker image load -i gascity-option-c-image.tar
+image=$(docker compose config --images)
+test "$(docker image inspect --format '{{.Id}}' gascity-factory-option-c:composer-pilot-v1)" = "$image"
+```
+
+A checkout alone cannot reproduce the qualified image. If no export is available, use the [Option C/profile build evidence](docs/evidence/suspended-profile-rollout/README.md) to build and qualify a new candidate; the recorded builder requires pinned local parent images. A stock build or a passing stock rehearsal does not qualify a live image.
+
+### Start and verify
+
+From the repo root, after the pinned image is available:
 
 ```sh
 docker compose up -d --wait --wait-timeout 180
@@ -28,7 +52,7 @@ docker compose exec -T -w /factory/city city gc session list
 docker compose exec -T -w /factory/pilot city go test -count=1 ./...
 ```
 
-Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse on a machine that already has the factory, add `-p gascity-rehearsal` after `docker compose` on **every** command to use a separate set of volumes.
+Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse the stock bootstrap, use `docker compose -p gascity-stock-bootstrap -f compose.yaml -f infra/compose-bootstrap.yaml up --build -d --wait`. The override defaults to a separate project even without `-p`. Keep `--build` to refresh the stock image and never pass the live project name.
 
 ### Connect the model
 
@@ -64,11 +88,11 @@ Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_PO
 - On Gas City 1.5.1, the first smoke template used `max_active_sessions = 1`, which made it a singleton pool. With no queued work, the controller drained the session and tmux closed; the logs showed the stop came from Gas City, not Cursor’s terminal. Without a local prompt, the template also inherited worker instructions.
 - The corrected [`cursor-smoke`](city/agents/cursor-smoke/) template sets `max_active_sessions = 0` to disable automatic pool starts while still allowing an explicit `gc session new`. Its own [`prompt.md`](city/agents/cursor-smoke/prompt.md) asks for `FACTORY_SMOKE_OK`, no tools, and no work claims. An isolated run with a stub Cursor CLI verified the launch, prompt, and close command. The subsequent live Gas City-managed `composer-smoke` session returned `FACTORY_SMOKE_OK` with the template configured to request `composer-2.5`. This verified the managed session path, not routing for the workflow roles.
 - The [pilot runbook](PILOT_RUNBOOK.md) records `pilot-run wait RUN_ID --timeout 15m`, recovery and the [operator-only rollout/rollback](PILOT_RUNBOOK.md#operator-only-helper-rollout-and-rollback). The reviewed helper is installed in the running container: checksum-verified staging and atomic replacement of `/opt/factory/pilot-workflow/pilot-run`, with backups and no rebuild, restart or config change. All 82 regressions passed on macOS Bash 3.2 and Linux Bash; installed-command checks passed for two existing completed runs without starting workers. Reproduce isolated regressions with `bash infra/tests/wait-pilot-unit.sh` (Bash, jq, Python 3). Fresh event delivery, event-store rotation continuity and Pi model-turn notification remain unverified; this is not overall Phase 1 acceptance. CE and the stock Superpowers workflow remain disabled.
-- Rebuild reproducibility: host `infra/pilot-workflow/pilot-run` already contains the reviewed helper; `infra/Dockerfile` copies it into the image and creates the command symlink. A future authorized rebuild therefore includes it; the operator-only install changed the running container, not its image. Recreating from the old image would lose that replacement. No `install-config` or reload is needed for a CLI-only update; formula/template changes remain separate. Keep per-run hashes, backup paths and smoke logs in the operator’s scratch evidence, not this setup record.
+- Rebuild reproducibility: host `infra/pilot-workflow/pilot-run` already contains the reviewed helper; `infra/Dockerfile` copies it into the image and creates the command symlink. This describes the stock build; the current Compose default uses the pinned image and does not rebuild. The historical operator-only install changed the running container, not its image. No `install-config` or reload is needed for a CLI-only update; formula/template changes remain separate. Keep per-run hashes, backup paths and smoke logs in the operator’s scratch evidence, not this setup record.
 - **Phase 1 scope/isolation checkpoint (December 7, 2026):** `bash infra/tests/rehearse-pilot.sh isolation` passed a three-run, no-model sequence: reject an unauthorized test edit, separately reject a committed non-test file outside scope, then pass a fresh run from the same base/profile/config while both failed worktrees retain committed, dirty and untracked diagnostic residue. Both new worktrees are checked clean at the recorded base before dispatch; failed commits are not ancestors of the accepted result and `main` stays unchanged. This closes the explicit scope/reuse evidence gap without changing the production gates or deleting failed-run evidence. The existing five-case `gates` rehearsal also passed; independent Sol review found no defects. These tests use a network-disabled disposable container with the fixture CLI, no live volumes or login; no live install/restart or model request was needed. [Evidence](docs/evidence/2026-12-07-phase1-safety/README.md) records the checks and source identities.
 - The [offline rehearsal](infra/tests/rehearse-pilot.sh) passed the positive case, rejected all four negative cases, and recovered the original workflow after a restart between implementation claim and first edit. Before rebuilding, close or durably suspend idle model sessions: Gas City previously revived a merely sleeping smoke session during an upgrade.
 - **First live pilot (December 6, 2026):** `run-Sf0oHzTS` / workflow `ff-s9y` closed with `pass`. The red gate accepted test commit `51059e3b164eb6245f8278c9aa271ab39654f976`; the green gate accepted implementation commit `326331e32eaa89f3a403981213e42c69dd8c695f`. `pilot-run review` displayed the verified diff, and `main` stayed unchanged. The manifest and gate artifacts remain in `/factory/pilot-runs/run-Sf0oHzTS`. Both roles requested Composer 2.5; this checkpoint does not establish independent served-model or billing attribution.
-- The [green check](infra/pilot-workflow/check) now stops on a failed Go suite before building or probing the CLI. This helper is baked into the image: after the offline rehearsal, `docker compose up --build -d --wait city` updates an idle factory without reinstalling its volume-backed configuration. The upgrade preserved the first pilot’s commits and evidence.
+- The [green check](infra/pilot-workflow/check) now stops on a failed Go suite before building or probing the CLI. The historical image rebuild preserved the first pilot’s commits and evidence. The current Compose default does not build an image.
 - The [comparison workload](PILOT_RUNBOOK.md#frozen-comparison-workload) uses the disposable catalog CLI, not a product repository. Prepare `whitespace`, `help`, and `quiet` independently from the pinned seed. On an existing city, run `pilot-run install-config` after rebuilding to install the additional `catalog-cli` formula; the original bare `prepare` still runs the whitespace exercise from `main`.
 - The first live `help` (`run-oF5PgGek`) and `quiet` (`run-F0EVhmfk`) runs used the same seed and configuration; each passed both gates on its first attempt and left `main` unchanged. The run IDs locate their manifests, accepted commits, and gate evidence on `city-data`.
 

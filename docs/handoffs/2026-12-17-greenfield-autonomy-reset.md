@@ -8,7 +8,7 @@ cwd: "/Users/mikkel250/coding/gasCity"
 resume_focus: "Do charter §2.6 end to end without waiting for approval: fresh-volume factory, carry over the Cursor login, release dispatch, pass a pilot run, then start Phase 1b."
 ---
 
-**This is the current resume point.** It supersedes every earlier handoff's approval gates, holds and stop conditions. Earlier handoffs are still useful for facts such as image IDs and what was tested.
+**Historical handoff; no longer a resume point.** See [Phase 1a acceptance in FACTORY_SETUP.md](../../FACTORY_SETUP.md#phase-1a-acceptance) for the verified replacement pilot and removal of the original volumes. The login copy below already happened; do not try to copy it from the retired source volume.
 
 ## What changed
 
@@ -25,9 +25,9 @@ Over December 15–16 the host sessions spent many runs on Tier C windows, stagi
 - **Clean instance** `gascity-factory-clean-v1`: Option C + `composer-pilot-v1` on fresh volumes, stopped and suspended, with two healthy suspended boots on December 16. It has no Cursor login, its network is disabled for qualification, and no pilot has run on it yet.
 - Several disposable rehearsal and staging projects and volumes remain (`gascity-factory-rehearsal-v1`, `gascity-factory-staging-*` and `gc-disposable-*` containers). Remove them once they're no longer useful.
 
-## Next
+## Original cutover plan (historical)
 
-Follow [charter §2.6](../../gas_city_software_factory_setup_brief.md):
+These were the steps before the cutover, not current instructions. The current next step is in [charter §2.6](../../gas_city_software_factory_setup_brief.md#26-next-action).
 
 1. Bring up the Option C + profile factory on fresh volumes, using `gascity-factory-clean-v1` or a rebuild from source, with normal networking.
 2. Copy the Cursor login from the original `city-home` volume-to-volume.

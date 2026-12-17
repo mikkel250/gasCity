@@ -2,7 +2,7 @@ name: gascity-factory-clean-v1
 
 services:
   city:
-    image: ${GASCITY_FACTORY_IMAGE:-gascity-factory-option-c:composer-pilot-v1}
+    image: ${GASCITY_FACTORY_IMAGE:-sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9}
     pull_policy: never
     init: true
     stop_grace_period: 45s

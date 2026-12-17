@@ -21,9 +21,9 @@ cleanup() {
         docker logs "$cid" > "$out/city.log" 2>&1
         docker rm -f "$cid" >/dev/null || rc=1
     fi
-    for volume in "$data" "$home"; do
-        [[ -z $volume ]] || docker volume rm "$volume" >/dev/null || rc=1
-    done
+    if [[ -n $data || -n $home ]]; then
+        printf 'Retained rehearsal volumes (verified snapshot required before deletion): %s %s\n' "$data" "$home" >&2
+    fi
     echo "Profile rehearsal exit $rc: $out"
     exit "$rc"
 }

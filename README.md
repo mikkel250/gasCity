@@ -6,7 +6,7 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-The Compose default is `gascity-factory-clean-v1`, running Option C with `composer-pilot-v1`. Use the [setup record](FACTORY_SETUP.md) to identify the local image and the [backup policy](docs/OPERATOR_POLICY.md) before removing or replacing volumes.
+The Compose default is `gascity-factory-clean-v1`, running Option C with `composer-pilot-v1`. On a new Linux ARM64 Docker host, [load and verify the qualified image](FACTORY_SETUP.md#load-the-image-on-a-new-host) before running these commands. Compose does not build or pull it. Follow the [backup policy](docs/OPERATOR_POLICY.md) before removing or replacing volumes.
 
 ```sh
 docker compose up -d --wait --wait-timeout 180
