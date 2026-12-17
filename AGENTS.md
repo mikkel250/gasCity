@@ -1,6 +1,6 @@
 # Gas City Operator Instructions
 
-Follow `~/.pi/agent/AGENTS.md` for model routing, spending safeguards and reviewer pins. The rules below take precedence for this project.
+Follow `~/.pi/agent/AGENTS.md` for general working practices. This file defines this project's models, routing and boundaries, and takes precedence.
 
 ## Operating mode: greenfield and autonomous
 
@@ -8,7 +8,7 @@ This is a brand-new factory with no production workload, customers or history wo
 
 - **Work until the goal is met.** When the owner gives a goal, plan it, do it, verify it and report once at the end. Don't stop after each step to report and wait for "proceed". A short progress note is fine, but don't end your turn on one unless you're finished or blocked by a hard stop below.
 - **Decide and continue.** When several reasonable options exist, pick the simplest one that meets the goal, record the choice in the commit or final report, and keep going. Ask only when the choice hits a hard stop, or when the owner's intent is unclear and a wrong guess would waste substantial work.
-- **Fix failures; don't stop on them.** A failed check tells you what to fix. Diagnose it, fix it and rerun. After two failed approaches to the same problem, consult Astra (below) and continue with its advice. Stop only if that also fails or the fix needs a hard-stop item.
+- **Fix failures; don't stop on them.** A failed check tells you what to fix. Diagnose it, fix it and rerun. After two failed approaches to the same problem, consult a frontier model (below) and continue with its advice. Stop only if that also fails or the fix needs a hard-stop item.
 - **Own the technical calls.** The owner has a software background but is directing this project at a high level, not reviewing implementation detail. Don't ask the owner to judge low-level choices such as Docker settings, test-harness design or script internals. Make them yourself and explain outcomes in plain terms.
 - **Right-size safety.** Match safeguards to what is actually at risk. For factory state, a snapshot you can restore from is enough. Don't build custody proofs, watchdogs, approval windows, multi-stage staging rehearsals or bespoke verification harnesses to protect disposable data. If an older document demands that kind of ceremony, this section overrides it.
 
@@ -17,7 +17,7 @@ This is a brand-new factory with no production workload, customers or history wo
 Only these need owner approval:
 
 1. **Spending:** anything beyond included subscription allowance: paid overage, on-demand usage, a new provider, API key, subscription or paid dependency. Premium fast/priority modes stay off.
-2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profile (`composer-2.5` baseline). On quota, rate-limit or provider errors, never switch model or provider or tier up: pause dispatch, keep the evidence, and report.
+2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profile (`composer-2.5` baseline). On factory quota, rate-limit or provider errors, never switch model or provider or tier up: pause dispatch, keep the evidence, and report.
 3. **Publishing beyond PRs:** merging, pushing to `main`, enabling auto-merge, or publishing anywhere except feature branches and PRs on this repo's GitHub remote.
 4. **Irreversible loss:** deleting backups under `~/.local/state/gascity/backups/`, touching data outside this project and its Docker resources, or any destructive change to factory volumes without a verified snapshot first.
 5. **Credentials:** steps that need the owner's own login (such as a Cursor browser login), or that would expose credentials in Git, logs or prompts.
@@ -44,14 +44,29 @@ You may release dispatch, run `pilot-run launch`, and run pilot and benchmark wo
 - Use one PR per coherent change, and avoid stacked PRs unless a dependency forces one.
 - Preserve uncommitted work you didn't make. Commit it separately with an accurate message, or leave it alone.
 
-## Host routing and Astra
+## Models and routing (host side)
 
-- The session model does the work directly by default, including complex and cross-cutting work.
-- **Consult Astra on your own initiative**, without waiting for the owner to suggest it, when a design decision would be expensive to reverse, when two approaches to the same problem have failed, or before changing a security boundary (credentials, worker isolation, oracle access) or a factory gate contract. Give it the goal, constraints, relevant files and what you've tried. A consultation is one bounded call. Use the answer and keep working.
-- **Required review:** a PR that changes factory gate contracts gets one independent review before you mark it ready. That covers `needs`, `gc.scope_*`, `gc.on_fail` and `[steps.check]` in `city/formulas/*.formula.toml`, plus `city/assets/pilot/check-*`, `cursor-guard`, profile schemas in `profiles/*.json`, and security boundaries. Run `/ce-code-review` on the PR; its security and adversarial reviewers are pinned to Astra in `~/.pi/agent/settings.json`. Fix P0 and P1 findings, and record P2 and P3 findings in the PR unless they're trivial to fix. Allow at most one focused recheck after fixes. If the recheck still finds gaps in the same contract, rethink the design instead of patching it again.
-- Operational procedures, rollout steps, backups, test harnesses and documentation don't need Astra review.
-- Add one line per required review to [`docs/evidence/host-review-log.md`](docs/evidence/host-review-log.md).
-- Cursor on the host: use Pi's subscription provider without API-key or endpoint overrides. The standalone CLI is only for the isolated workflows in [`docs/HOST_CURSOR_CLI.md`](docs/HOST_CURSOR_CLI.md). After confirmed Composer pool exhaustion, say so and use `cursor/auto` for bounded routine host work on the same subscription. Never use Auto for pinned work or factory roles.
+These rules cover Pi sessions and their delegates on the host. Factory worker models are separate; see the hard stops.
+
+**Approach:** a cheap session model does almost all the work and raises its own thinking level when a phase gets harder. Stronger models are brought in as consultants and reviewers for the things that matter, not to do the work.
+
+- **Session model:** GPT-6.2 Sol at Low (`cursor/gpt-6.2-sol` or an `openai-codex*` account). Composer 2.5 is an option for routine sessions; it delegates substantive engineering to one Sol child at High. The `pi-adaptive-thinking` extension injects its own effort and delegation instructions into the session; follow them.
+- **Consultants:** two frontier models, both on included subscriptions:
+  - **Astra**: `gpt-6.3-astra` at High. Use the bare model ID so it follows the active OpenAI account; don't add an account prefix.
+  - **Opus**: `pi-claude-cli/claude-opus-5-5` at High (Claude subscription through the Claude Code CLI). The prefix names the provider, not an account.
+- **When to consult** (on your own initiative, without waiting for the owner): a design decision that would be expensive to reverse, two failed approaches to the same problem, or a change to a security boundary (credentials, worker isolation, oracle access) or a factory gate contract. One bounded read-only call (the `reviewer` agent works well) with the goal, constraints, files and what you've tried. Use the answer and keep working.
+- **Side by side:** for the highest-stakes calls (a security boundary, a gate contract design, or an architecture choice that's hard to undo), send the same brief to Astra and Opus independently, then reconcile. Where they disagree, decide and record why. For everything else, one consultant is enough; default to Astra.
+- If one consultant is unavailable or out of quota, use the other and mention it in your report. Both are included subscriptions, so this isn't a billing switch. Never move to a metered route such as OpenRouter.
+- Don't use Astra or Opus as the session model or to do routine work. Never use xhigh without the owner's confirmation, and never use Max.
+
+**Required review:** a PR that changes factory gate contracts gets one independent review before you mark it ready. That covers `needs`, `gc.scope_*`, `gc.on_fail` and `[steps.check]` in `city/formulas/*.formula.toml`, plus `city/assets/pilot/check-*`, `cursor-guard`, profile schemas in `profiles/*.json`, and security boundaries. Run `/ce-code-review` on the PR and make sure it includes `security-reviewer` (pinned to Astra) and `adversarial-reviewer` (pinned to Opus), so the review spans both model families. Fix P0 and P1 findings, and record P2 and P3 findings in the PR unless they're trivial to fix. Allow at most one focused recheck. Add one line per required review to [`docs/evidence/host-review-log.md`](docs/evidence/host-review-log.md). Operational procedures, rollout steps, backups, test harnesses and documentation don't need this review.
+
+**Pi and subscription details:**
+
+- Reviewer pins live in `~/.pi/agent/settings.json` (`subagents.agentOverrides`). Use the pinned agent without a conflicting model override. Bare OpenAI pins resolve to the session's active account.
+- `pi-multi-account` registers the OpenAI account slots. Check them with `/multi-account accounts refresh` or `pi --list-models <model-id>`. Standalone `pi auth check` doesn't load that extension, so `provider_not_found` there isn't an auth failure. Check routes once per session or after a routing error, not before every call.
+- Cursor: use Pi's `cursor` provider without API-key or endpoint overrides. The standalone CLI is only for the isolated workflows in [`docs/HOST_CURSOR_CLI.md`](docs/HOST_CURSOR_CLI.md). After confirmed Composer pool exhaustion, say so and use `cursor/auto` for bounded routine host work. Never use Auto for pinned work or factory roles.
+- Never use `*-fast` model variants or other premium speed modes.
 
 ## Gas City specifics
 

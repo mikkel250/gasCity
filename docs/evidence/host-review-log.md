@@ -1,6 +1,6 @@
 # Host review log
 
-This log tracks whether Astra finds defects worth the cost and time of an extra host-side review. Required reviews are defined in [`AGENTS.md`](../../AGENTS.md#host-routing-and-astra). This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
+This log tracks whether frontier reviews (Astra, and Opus from December 17) find defects worth the cost and time of an extra host-side review. Required reviews are defined in [`AGENTS.md`](../../AGENTS.md#models-and-routing-host-side). This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
 
 ## Backfill through December 14, 2026
 
