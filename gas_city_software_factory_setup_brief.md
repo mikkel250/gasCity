@@ -77,10 +77,8 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 ### 2.5 Not yet built or verified
 - Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
-### 2.6 Next action (no owner approval needed)
-1. **Put Option C and `composer-pilot-v1` into service on fresh volumes.** Both are verified offline ([Option C](docs/evidence/2026-12-08-option-c/README.md), [profile](docs/evidence/2026-12-08-pilot-profile/README.md)). A clean instance, `gascity-factory-clean-v1`, was already prepared and boots healthy while suspended; use it, or rebuild from current source if that's simpler. Carry the Cursor login over from `gascity-factory_city-home` (volume-to-volume), make it the current factory in `FACTORY_SETUP.md`, and update compose/runbook defaults that still point at the old project. Don't import pilot history. The original factory is backed up (`~/.local/state/gascity/backups/20261214T203329Z`); remove its volumes and the old rehearsal projects once the new factory passes a pilot run.
-2. **Release dispatch and run pilot workflows end to end** on the new factory to close the Phase 1a exit gates (§13). Fix whatever breaks.
-3. **Begin Phase 1b** (§13).
+### 2.6 Next action
+Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). Option C and `composer-pilot-v1` are now the [current factory](FACTORY_SETUP.md). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13).
 
 ## 3. Goal, constraints, launch scope
 
@@ -210,7 +208,7 @@ Classify at the higher tier when a bead sits between two.
 **Decision.** The test author commits failing tests before any worker starts. Mechanical gates enforce:
 1. Tests exist as a separate commit before implementation begins.
 2. **Red check:** baseline suite is green without the new tests; with them, the new tests fail (compiled-language symbol errors defined per language) and nothing else regresses.
-3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Post-run verification that `main` and `config_sha256` remain unchanged passed offline (§13) and is not installed live.
+3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Option C's post-run verification checks that `main` and `config_sha256` remain unchanged; it is installed live (§13).
 4. **Held-out oracle (external):** runs **outside the worker container** against the candidate commit SHA for benchmark/comparison evaluation (Invariant 9).
 
 **Per-bead sequence**
@@ -288,13 +286,11 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 
 **Phase 0 — Discovery: done** (§2). Remaining unknowns are tracked in §14.
 
-**Phase 1a — Single-bead loop & safety (near done).**
-- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery.
-- **Remaining exit gates:**
-  1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. Remaining: put it into service and pass a live pilot run (§2.6).
-  2. Versioned profile: [implemented and verified offline](docs/evidence/2026-12-08-pilot-profile/README.md). The derivative is not installed. The [host-side companion report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) passed synthetic tests and a metadata-only snapshot of legacy run `run-F0EVhmfk` (`ff-w2y`): 6 edit records in `tests/` and 31 in `implementation/` reported `composer-2.5`. The legacy gate binding, worker session identity, server-served model, and billing attribution remain unverified by the report.
+**Phase 1a — Single-bead loop & safety (done).**
+- Offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 legacy live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; documented `gc session suspend` and abandoned-`inflight` recovery.
+- [Option C](docs/evidence/2026-12-08-option-c/README.md) and the [versioned profile](docs/evidence/2026-12-08-pilot-profile/README.md) passed the live `help` pilot `run-w91FG31z` (`ff-cq3`) on fresh volumes. Both deterministic gates passed and `pilot-run wait` and `review` accepted the result. This establishes the configured profile and accepted artifacts, not independent server model or billing attribution.
 
-**Phase 1b — Planner, multi-bead batch, external PR queue.**
+**Phase 1b — Planner, multi-bead batch, external PR queue (started).**
 - **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
 - **Exit gates:**
   1. Pilot batch of ~5–10 non-trivial beads on a chosen target workload, with tests authored before implementation, all gates enforced mechanically, and external oracle unreachable from the worker container.

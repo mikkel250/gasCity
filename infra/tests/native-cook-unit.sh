@@ -7,7 +7,7 @@ cp infra/pilot-workflow/pilot-run "$d/pilot-run"
 patch --batch "$d/pilot-run" < infra/experimental/pilot-run-native-cook.patch
 chmod 0755 "$d/pilot-run"
 project=gascity-pilot-rehearsal
-docker compose -p "$project" build city >/dev/null
+docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city >/dev/null
 docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=bind,source=$d/pilot-run,target=/opt/factory/pilot-workflow/pilot-run,readonly" \
     "$project-city" bash -seu <<'TEST'

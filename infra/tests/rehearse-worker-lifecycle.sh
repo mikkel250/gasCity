@@ -21,7 +21,7 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 project=gascity-pilot-rehearsal
-docker compose -p "$project" build city > "$d/build.log" 2>&1
+docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city > "$d/build.log" 2>&1
 image=$(docker image inspect "$project-city" --format '{{.Id}}'); echo "$image" > "$d/image.txt"
 cid=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-lifecycle-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \

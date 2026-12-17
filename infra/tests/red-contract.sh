@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 project=gascity-pilot-rehearsal
-docker compose -p "$project" build city >/dev/null
+docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city >/dev/null
 docker run --rm -i --network none --cap-drop ALL --security-opt no-new-privileges:true \
     "$project-city" bash -seu <<'TEST'
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid

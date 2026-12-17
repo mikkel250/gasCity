@@ -6,10 +6,10 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Recreate it with the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md), not plain `docker compose up` on its paired volumes. The factory is greenfield and disposable: the next step is to move to Option C and `composer-pilot-v1` on fresh volumes ([charter §2.6](gas_city_software_factory_setup_brief.md), [backup policy](docs/OPERATOR_POLICY.md)). The following start command is for **fresh storage**.
+The Compose default is `gascity-factory-clean-v1`, running Option C with `composer-pilot-v1`. Use the [setup record](FACTORY_SETUP.md) to identify the local image and the [backup policy](docs/OPERATOR_POLICY.md) before removing or replacing volumes.
 
 ```sh
-docker compose up --build --wait --wait-timeout 180
+docker compose up -d --wait --wait-timeout 180
 docker compose exec city gc cities
 docker compose exec city gc --city /factory/city status
 docker compose exec city gc --city /factory/city rig list

@@ -1,0 +1,7 @@
+# Explicit stock bootstrap for offline rehearsals; do not use on live volumes.
+services:
+  city:
+    image: ${COMPOSE_PROJECT_NAME}-city:latest
+    build:
+      context: .
+      dockerfile: infra/Dockerfile

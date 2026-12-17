@@ -10,7 +10,7 @@ project=gascity-pilot-rehearsal
 container="gascity-pilot-rehearsal-$$"
 fixture="$PWD/infra/tests/cursor-agent-pilot-fixture"
 test -x "$fixture"
-docker compose -p "$project" build city
+docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city
 docker run --detach --name "$container" --network none \
     --security-opt no-new-privileges:true --cap-drop ALL \
     --mount "type=bind,source=$fixture,target=/opt/cursor-agent/cursor-agent,readonly" \

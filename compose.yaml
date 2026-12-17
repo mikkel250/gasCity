@@ -1,10 +1,9 @@
-name: gascity-factory
+name: gascity-factory-clean-v1
 
 services:
   city:
-    build:
-      context: .
-      dockerfile: infra/Dockerfile
+    image: ${GASCITY_FACTORY_IMAGE:-gascity-factory-option-c:composer-pilot-v1}
+    pull_policy: never
     init: true
     stop_grace_period: 45s
     security_opt:

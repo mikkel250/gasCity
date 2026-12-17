@@ -14,7 +14,7 @@ Backups live under `~/.local/state/gascity/backups/` (`umask 077`). Never commit
 2. Run the helper from the repo root. Any local factory image works as the tar image; it ships GNU tar.
 
 ```sh
-ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' gascity-factory-city:latest)
+ARCHIVE_IMAGE_ID=$(docker --context desktop-linux image inspect --format '{{.Id}}' gascity-factory-option-c:composer-pilot-v1)
 bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT \
   --archive-image "$ARCHIVE_IMAGE_ID" --archive-home
 ```
@@ -64,5 +64,5 @@ Verify with container health, the four `gc doctor` checks and a passing pilot ru
 
 ## Existing backups
 
-- `20261214T203329Z`: full data and home archives of `gascity-factory` on the guarded image `sha256:da1706de…`. This is the current restore point for the original factory.
+- `20261214T203329Z`: full data and home archives of `gascity-factory` on the guarded image `sha256:da1706de…`. This is the restore point for the retired original factory.
 - Other directories under `~/.local/state/gascity/backups/` are older or metadata-only snapshots.
