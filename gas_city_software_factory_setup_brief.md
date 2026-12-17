@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 
 ### 2.6 Proposed next action
 1. Keep the installed city suspended until the owner separately approves dispatch release. Use the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) for authorized recreation or rollback; do not use the source-built image or the prior image alone.
-2. Option C hardening (§4.1) and the [versioned Composer baseline profile](docs/evidence/2026-12-08-pilot-profile/README.md) are verified offline, not installed. Any installation requires a separate reviewed migration and approval. The [offline attribution report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) keeps Cursor CLI edit evidence separate from the prepare-time manifest.
+2. Option C hardening (§4.1) and the [versioned Composer baseline profile](docs/evidence/2026-12-08-pilot-profile/README.md) are verified offline, not installed. Qualify a clean suspended replacement on fresh volumes under the [replacement-first policy](docs/OPERATOR_POLICY.md#upgrade-strategy--replacement-first). Do not import disposable pilot history. Park the in-place migration; keep the original factory and its volumes intact. Cutover and dispatch release require separate approvals. The [offline attribution report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) keeps Cursor CLI edit evidence separate from the prepare-time manifest.
 3. Begin Phase 1b (§13).
 
 ## 3. Goal, constraints, launch scope

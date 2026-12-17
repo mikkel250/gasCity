@@ -15,6 +15,16 @@ Private backup trees live under `~/.local/state/gascity/` (`umask 077`). Never c
 
 Procedure-specific **narrow** backups (for example `config-pair.py backup` on five managed city files) remain **required** where the runbook says so, in addition to this policy.
 
+## Upgrade strategy — replacement first
+
+For significant changes to the runtime, persistent layout, verification contracts or host, prefer a clean replacement built from reviewed, pinned inputs in a separate project with fresh storage. Verify it with dispatch suspended before considering cutover. Keep the original factory and its volumes intact. Use an already rehearsed in-place procedure instead when the change is narrow and reversible and that route has lower risk and recovery cost.
+
+Decide what must survive before planning an import. Disposable pilot history need not move. Rebuild configuration from approved source, reconcile intentional local differences, and provision credentials separately. Preserve any required Git refs and objects, including local-only commits. If retaining workflow history, verify Beads records and relationships together with corresponding run manifests, dispatch records, gate artifacts and referenced Git state. Do not copy old configuration over new defaults or treat copied files alone as verified history.
+
+Keep one authoritative factory. Freeze intake, drain or explicitly resolve queued and active work, reconcile ambiguous launches and incidents, and verify the old factory stopped at a recorded boundary. Suspension alone does not stop active workers. If importing state, verify the final import at that boundary before switching over; never replay work automatically. Cutover requires explicit Tier C approval; dispatch release is separate. Keep the old factory stopped. Before new authoritative writes, reversal may use the verified old boundary under an approved procedure. After new writes, stop and reconcile divergence under an approved recovery plan before switching back.
+
+Rules 1–3, required backups and approval tiers still apply. Clean-volume qualification does not prove a change to existing volumes, an import, or archive recovery. Qualify the actual host and procedure. Retiring old storage requires separate approval.
+
 ## Rule 1 — Snapshot before any live maintenance write
 
 1. **Freeze live:** Factory controller **stopped** (`docker compose stop` with grace). Persisted native suspension must still be `true` when the city is guarded. No open workflows, ambiguous dispatch, or guard latch you have not reconciled (see `PILOT_RUNBOOK.md`).
@@ -103,7 +113,7 @@ These tiers sit under `AGENTS.md` human-control rules. They do **not** authorize
 |------|--------|----------------|
 | **A** | Repo edits, `infra/tests/*` disposable rehearsals, read-only stopped preflight, Rule 1 snapshot while live already stopped | None |
 | **B** | Full maintenance procedure on **staging clone** after offline rehearsal + stopped preflight; restore drills on staging; write `restore-drill.json` | None; report evidence paths |
-| **C** | First live apply of a new procedure class; any live maintenance without a current snapshot; restore onto **live** volume names; dispatch release; provider/model/profile changes on live city | Explicit per window |
+| **C** | First live apply of a new procedure class; replacement cutover; any live maintenance without a current snapshot; restore onto **live** volume names; dispatch release; provider/model/profile changes on live city | Explicit per window |
 
 **Reporting:** For Tier A/B, omit repetitive “not installed” disclaimers on read-only preflight. State pass/fail, evidence directory, and blockers. For Tier C, state any unresolved approval detail.
 
