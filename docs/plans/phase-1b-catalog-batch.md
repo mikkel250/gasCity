@@ -13,8 +13,8 @@ The existing `catalog-check CODE` command must continue to print a valid code an
 | ID | Needs | Files | Acceptance and relevant context |
 |---|---|---|---|
 | C1 | — | `main.go`, `code.go` | Extract a reusable validator without changing the existing command's stdout, stderr, or exit codes. Context: `run` and existing table tests. |
-| C2 | C1 | `batch.go` | Build the batch parser around the shared validator; handle empty input, CRLF, and final unterminated lines. Context: validator contract; use an `io.Reader`. |
-| C3 | C2 | `batch.go` | Continue after invalid records, emitting valid codes in input order and numbered diagnostics for invalid records. Context: batch parser from C2. |
+| C2 | — | `batch.go` | Split an `io.Reader` into records without validating them; handle empty input, CRLF, and final unterminated lines. |
+| C3 | C1, C2 | `batch.go` | Apply the shared validator from C1 to records from C2. Continue after invalid records, emitting valid codes in input order and numbered diagnostics for invalid records. |
 | C4 | C3 | `batch.go` | Propagate reader and writer failures; exit nonzero without reporting subsequent records as handled. Context: inject failing `io.Reader` and `io.Writer` in public tests. |
 | C5 | C4 | `main.go` | Wire exact `--batch` with stdin/stdout/stderr, reject extra arguments, preserve the legacy invocation. Context: existing entrypoint and batch function. |
 | C6 | C5 | `main.go` | Add standalone `--help` listing both supported forms, with no stdin reads. Context: command dispatch and the Phase 1a help behavior. |
