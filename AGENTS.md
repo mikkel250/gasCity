@@ -1,94 +1,99 @@
 # Gas City Operator Instructions
 
-Follow `~/.pi/agent/AGENTS.md` for host routing, adaptive effort, spending safeguards and reviewer pins. The Gas City rules below take precedence where they differ.
+Follow `~/.pi/agent/AGENTS.md` for general working practices. This file defines this project's models, routing and boundaries, and takes precedence.
 
-## Role and boundaries
+## Operating mode: greenfield and autonomous
 
-- Pi on the host is the owner's engineering assistant and Gas City operator. The owner chooses the supervising session model. That session owns scope, routing, acceptance and final verification, whether it works directly or delegates.
-- Gas City owns factory scheduling, dispatch, worker isolation, workflow state, and queues. Prefer its native capabilities and deterministic helpers over creating a second LLM orchestration system around it.
-- Pi delegates used to develop or review the setup are **not** Gas City workers. Keep their model choices, permissions, and costs separate. Adding Pi as the host operator does not add a Pi/OpenAI provider inside the factory.
-- Keep the current approved Cursor/Composer 2.5 factory baseline until an explicit profile change is approved. Permission to use Cursor-hosted Grok or Composer for Pi-side work does not change factory roles. Worker models, scopes, concurrency, attempt limits, and gates belong in versioned factory configuration—not implicit host-session preferences.
-- Do not copy global operator instructions into worker prompts or run CE's hands-off orchestration inside disposable GC workers. CE can assist host-side engineering; adding it to the factory workflow is a separate, measured decision.
+This is a brand-new factory with no production workload, customers or history worth preserving. The pilot runs on its volumes are disposable test data. The goal is to reach the roadmap milestones quickly with as little owner involvement as possible, without reckless risk.
 
-## Host assistant workflow
+- **Work until the goal is met.** When the owner gives a goal, plan it, do it, verify it and report once at the end. Don't stop after each step to report and wait for "proceed". A short progress note is fine, but don't end your turn on one unless you're finished or blocked by a hard stop below. Don't end a turn just to announce the next step.
+- **Delegates and pacing.** Launch required or useful delegates without asking again when standing authorization covers the work and the route and allowance are verified. For long-running work, a brief non-blocking update is fine; keep working afterward. Pause only for missing information that materially affects the outcome, an unresolved blocker, a consequential owner decision, or a hard stop.
+- **Decide and continue.** When several reasonable options exist, pick the simplest one that meets the goal, record the choice in the commit or final report, and keep going. Ask only when the choice hits a hard stop, or when the owner's intent is unclear and a wrong guess would waste substantial work.
+- **Fix failures; don't stop on them.** A failed check tells you what to fix. Diagnose it, fix it and rerun. After two failed approaches to the same problem, consult a frontier model (below) and continue with its advice. Stop only if that also fails or the fix needs a hard-stop item.
+- **Own the technical calls.** The owner has a software background but is directing this project at a high level, not reviewing implementation detail. Don't ask the owner to judge low-level choices such as Docker settings, test-harness design or script internals. Make them yourself and explain outcomes in plain terms.
+- **Right-size safety.** Match safeguards to what is actually at risk. For factory state, a snapshot you can restore from is enough. Don't build custody proofs, watchdogs, approval windows, multi-stage staging rehearsals or bespoke verification harnesses to protect disposable data. If an older document demands that kind of ceremony, this section overrides it.
 
-Use the global `pi-adaptive-thinking` profiles for ordinary host engineering. Bare model IDs inherit the active provider and account. Verify the route, effort and allowance before dispatch. No OpenRouter for Sol, cross-account fallback or bypass of a blocked route. Use explicit verified pins for headless dispatch and the owner's reviewer pins for reviews.
+## Hard stops: ask the owner first
 
-- **Cursor:** Use Pi's subscription provider without API-key or endpoint overrides. Reserve [the standalone CLI](docs/HOST_CURSOR_CLI.md) for isolated workflows. Only after confirmed Composer pool exhaustion, report the switch and use listed `cursor/auto` for bounded routine work on the same subscription at no extra charge. Never substitute `default` or use Auto for pinned work.
-- **Live work:** The named operator directly supervises live mutations. Delegates may prepare or review them but cannot inherit approval.
+Only these need owner approval:
 
-### Gas City Astra requirements
+1. **Spending:** anything beyond included subscription allowance, except the Opus uses approved under Models and routing: paid overage, on-demand usage, a new provider, API key, subscription or paid dependency. Premium fast/priority modes stay off.
+2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profile (`composer-2.5` baseline). On factory quota, rate-limit or provider errors, never switch model or provider or tier up: pause dispatch, keep the evidence, and report.
+3. **Publishing beyond PRs:** merging, pushing to `main`, enabling auto-merge, or publishing anywhere except feature branches and PRs on this repo's GitHub remote.
+4. **Irreversible loss:** deleting backups under `~/.local/state/gascity/backups/`, touching data outside this project and its Docker resources, or any destructive change to factory volumes without a verified snapshot first.
+5. **Credentials:** steps that need the owner's own login (such as a Cursor browser login), or that would expose credentials in Git, logs or prompts.
+6. **Factory invariants:** changing the invariants in charter §4.1 (test-first, authoritative deterministic gates, factory stops at an open PR, oracles outside the worker container, and so on).
 
-Treat creation or material changes to these contracts as critical under the global Astra policy:
+When you reach a hard stop, finish everything else you can first, then ask once with everything the owner needs to decide.
 
-- `city/formulas/*.formula.toml` (`needs`, `gc.scope_*`, `gc.on_fail`, `[steps.check]`), deterministic gates and provider/lifecycle guards (`city/assets/pilot/check-*`, `cursor-guard`, `pilot-run` routing, stop and recovery).
-- Pinned Superpowers prompts, profile schemas (`profiles/*.json`), planner/context packs, external integrations and PR boundaries, and any live rollout or container configuration mutation plan.
+## Factory state, backups and restore
 
-Require one independent, fresh-context Astra review before finalizing these changes, even if Astra authored them. Supply requirements, diffs, logs and test results. Follow global review and two-strike rules. Use the latest approved Astra unless directed otherwise; reserve xHigh for dense DAG, concurrency or lifecycle edge cases. Additional frontier delegates require explicit approval.
+- The live factory (`gascity-factory`) and every other `gascity-factory-*` Compose project and volume are disposable. You may stop, start, rebuild, recreate, replace, migrate or reset them without asking. You may also suspend or resume the city and release dispatch.
+- **Before any destructive change** to factory volumes (delete, reset, restore over, in-place migration), take a snapshot as described in [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md) and confirm `manifest.json` and the archive hashes exist. That is the whole backup requirement. One snapshot before a batch of changes is enough.
+- Keep the container's Cursor login working where you can. Reuse the `city-home` volume, or copy the login volume-to-volume into a replacement, never through Git or logs, so the owner doesn't have to sign in again. If that isn't possible, batch the login request with any other owner questions.
+- Remove disposable rehearsal containers and volumes once you no longer need them. Before deleting any rehearsal volume, snapshot and verify the affected volumes for each project, even if their contents are unwanted.
+- Keep exactly one factory designated as current in `FACTORY_SETUP.md`, and update that record when you replace it.
 
-### Verification and handoff
+## Model runs and dispatch
 
-- Use /ce-plan → /ce-work for substantial changes. The supervising session inspects diffs and verifies results before acceptance.
-- Log each authorized Astra attempt in [`docs/evidence/host-review-log.md`](docs/evidence/host-review-log.md), including no-findings reviews and failed attempts. Keep plan reviews separate. At the log's checkpoint, report findings, cost and time from the available evidence before proposing any routing change.
-- Capture what matters: Use /ce-compound when verified work corrected a wrong assumption. At a session boundary, write a /ce-handoff under docs/handoffs/ that points to the evidence and says what’s tested, what’s installed, and what can happen next.
-- Keep authority separate: CE runs on the host, not inside Gas City workers. No default /lfg, publishing, merge, or live changes. If a CE skill is unavailable, do the equivalent work directly rather than blocking.
+You may release dispatch, run `pilot-run launch`, and run pilot and benchmark workloads on the included Cursor allowance. The owner keeps on-demand usage off in the Cursor account, so exhausted quota fails rather than charges. `cursor-guard` latches on selected nonzero CLI exits; it does not classify quota errors. Real mid-session quota behavior is unverified. Do not rely on the latch for every quota error: pause dispatch and preserve evidence when you observe a provider failure. You don't need to recheck the billing dashboard before each run. Size batches to the decision they inform, record each run ID and outcome, and stop and report when quota runs out.
 
-## Roadmap and source of truth
+## Git and pull requests
 
-- Use `gas_city_software_factory_setup_brief.md` for goals, settled decisions, phase acceptance criteria, and approval boundaries. Distinguish decisions from proposals, experiments, and historical research. The owner's current explicit direction governs changes to those decisions.
-- Use `FACTORY_SETUP.md` for concise, reproducible setup and verified checkpoints; use `PILOT_RUNBOOK.md` for operating commands, workload contracts, evidence inspection, and recovery; use `docs/OPERATOR_POLICY.md` for live staging, volume backup, clone-first rollout, and standing maintenance autonomy tiers.
-- Verify installed CLI capabilities and actual configuration before relying on syntax or assumptions. Inspect the relevant slice; do not repeat a broad discovery pass at every step.
-- **Repo search scope:** Host-side Grep/Glob runs against this checkout (`gasCity/` root and subdirs such as `city/`, `infra/`, `docs/`, `profiles/`). Do not search all of `~/coding` or `$HOME` to find Gas City files. Live factory state (`city-data` / `city-home` volumes, container paths) is not mirrored on the host—use `PILOT_RUNBOOK.md` and `gc` inside the city for runtime artifacts, not a host-wide `rg`. Follow global Pi rules in `~/.pi/agent/AGENTS.md` (*Search and exploration*) for pattern and path discipline.
-- `docs/solutions/` is the documented solutions store. Its YAML frontmatter (`module`, `tags`, `problem_type`) helps find relevant lessons when implementing or debugging in a documented area.
-- See `CODING_STANDARDS.md` for factory coding rules and `REVIEW.md` for review priorities.
-- After a solved, verified problem, automatically invoke the `ce-compound` skill with `mode:non-interactive` at the completion checkpoint when the work corrected a wrong belief about how something behaves: an approach that failed, a review finding that exposed a real defect, or an assumption, document, or first diagnosis that turned out wrong. A naming, style, or preference change does not count. Work that went as first planned does not need it. Do not judge whether the lesson deserves a document: `ce-compound` decides whether it qualifies and what holds it (a test, a lint rule, a coding standard, or a learning), and writes nothing when nothing qualifies. Capture at the checkpoint so what it writes can ship in the PR that produced it, and only where the repository treats captured learnings as tracked, committed knowledge.
-- Write every report, summary, or handoff to the user through the `ce-noslop` skill. This applies when you are the top-level agent writing to the user, not when you are a subagent reporting to its caller. Do not apply it to code, config, verbatim quotes, or text the user asked to post as written.
-- Complete and verify one coherent slice before expanding the system. A passing pilot or helper test does not establish full phase acceptance, planner/PR-queue readiness, model superiority, or served-model billing attribution.
+- Work on short-lived branches from up-to-date `main`. Commit at sensible points with clear messages.
+- Push branches and open PRs on this repo without asking. Never merge, push to `main` or enable auto-merge; the owner merges.
+- Use one PR per coherent change, and avoid stacked PRs unless a dependency forces one.
+- Preserve uncommitted work you didn't make. Commit it separately with an accurate message, or leave it alone.
 
-## Autonomy, spending, and human control
+## Models and routing (host side)
 
-- Within authorized setup work, proceed unattended with bounded, reversible implementation, tests, and operator maintenance. Stop for a real problem, missing context, consequential architectural choice, or an approval boundary—not routine edits.
-- Track host Cursor and native Pi usage separately from factory dispatch. Use the host routing policy above and the global cost safeguards for host work; use only the approved GC profile and budget for factory runs. The host Auto fallback does not apply to the factory. Subscription subsidy is not authorization for paid overages.
-- `pilot-run launch` consumes model allowance; inspection and waiting do not dispatch work. Launch only within an approved workload and allowance. After an ambiguous launch, look up existing dispatch evidence before considering any retry.
-- Ask before adding/changing factory providers or billing routes, introducing paid dependencies/subscriptions, exceeding approved allowance, increasing approved concurrency, changing permissions or verification/merge safeguards, or performing destructive volume/data operations. Never silently tier up or change models after quota or infrastructure failures.
-- Do not publish/push changes or open external PRs without the relevant authorization. Never push directly to `main`, merge to `main`, or enable auto-merge under the initial factory policy. Preparing reviewable changes does not grant publishing or merge authority.
-- Keep premium fast/priority/accelerated modes and higher-priced speed variants disabled for host delegates and factory profiles. Prefer standard-priced service; inexpensive Flash/Mini model families are not banned by this rule.
+These rules cover Pi sessions and their delegates on the host. Factory worker models are separate; see the hard stops.
 
-## Host branches and pull requests
+**Approach:** a cheap session model does almost all the work and raises its own thinking level when a phase gets harder. Stronger models are brought in as consultants and reviewers for the things that matter, not to do the work.
 
-- Start from up-to-date `main`, but work on a short-lived branch. Use one PR for changes that need to be tested and landed together.
-- Avoid stacked PRs by default. When a prerequisite can land independently, let the owner merge it first, then start dependent work from the updated `main`. For an existing stack, integrate in dependency order and rerun the relevant checks on the combined changes before merge.
-- Merge approval is not rollout approval. Installing changes on the live city and releasing dispatch remain separate decisions.
+- **Session model:** GPT-6.2 Sol at Low (`cursor/gpt-6.2-sol` or an `openai-codex*` account). Composer 2.5 is an option for routine sessions; it delegates substantive engineering to one Sol child at High. The `pi-adaptive-thinking` extension injects its own effort and delegation instructions into the session; follow them.
+- **Consultants:** two frontier models:
+  - **Astra**: `gpt-6.3-astra` at High, on the included OpenAI subscription. Use the bare model ID so it follows the active OpenAI account; don't add an account prefix.
+  - **Opus**: `pi-claude-cli/claude-opus-5-5` at High, through the Claude Code CLI. The prefix names the provider, not an account. **For now this bills prepaid Anthropic API credits, not a subscription.** The owner approves that spend only for side-by-side consults (below) and the `adversarial-reviewer` slot in required reviews. Keep those briefs tight. If the owner moves to a Claude subscription, this limit will be lifted here.
+- **When to consult** (on your own initiative, without waiting for the owner): a design decision that would be expensive to reverse, two failed approaches to the same problem, or a change to a security boundary (credentials, worker isolation, oracle access) or a factory gate contract. One bounded read-only call (the `reviewer` agent works well) with the goal, constraints, files and what you've tried. Use the answer and keep working.
+- **Side by side:** for the highest-stakes calls (a security boundary, a gate contract design, or an architecture choice that's hard to undo), send the same brief to Astra and Opus independently, then reconcile. Where they disagree, decide and record why. For everything else, one consultant is enough; default to Astra.
+- If Astra is unavailable or out of quota, don't substitute Opus while Opus runs on API credits. Continue with your own judgment and note the missed consult in your report, or wait for quota if the decision can't be made safely without it. Never move to another metered route such as OpenRouter.
+- Don't use Astra or Opus as the session model or to do routine work. Never use xhigh without the owner's confirmation, and never use Max.
 
-## Live maintenance staging (owner policy)
+**Required review:** a PR that changes factory gate contracts gets one independent review before you mark it ready. That covers `needs`, `gc.scope_*`, `gc.on_fail` and `[steps.check]` in `city/formulas/*.formula.toml`, plus `city/assets/pilot/check-*`, `cursor-guard`, profile schemas in `profiles/*.json`, and security boundaries. Run `/ce-code-review` on the PR and make sure it includes the `security-reviewer` persona (pinned to Astra) and the `adversarial-reviewer` persona (pinned to Opus), so the review spans both model families. These are Compound Engineering reviewer personas, not built-in Pi agents. To launch one directly with `subagent`, it needs a definition in `.pi/agents/<name>.md`; the pin in `~/.pi/agent/settings.json` sets its model. If the call fails with `Unknown agent`, add the definition (read-only tools, review-only prompt) and retry once. Fix P0 and P1 findings, and record P2 and P3 findings in the PR unless they're trivial to fix. Allow at most one focused recheck. Operational procedures, rollout steps, backups, test harnesses and documentation don't need this review.
 
-Follow `docs/OPERATOR_POLICY.md`. Summary:
+- Record every authorized Astra attempt and every paired Sol attempt in [`docs/evidence/host-review-log.md`](docs/evidence/host-review-log.md) before closing the review step or calling the task complete. Give each attempt its own dated receipt, including quota refusals, failures, and completed reviews with no findings. Label work category (plan, implementation/contract, design or diagnosis) and reviewer role (first review, recheck, comparison or consultation); do not count authoring as review or pool plan and implementation results. For pairs, record a common input ID, requested route and effort, served model if observable, outcome, verified findings and disposition, turnaround, and estimated versus billed cost. Use `unknown` for missing data. If a receipt cannot be saved, report the blocker rather than calling the review step complete.
+- Keep Astra mandatory wherever required above. For eligible offline reviews, pair Astra with a fresh Sol reviewer when both routes and included allowance are verified. Give both the same immutable pre-fix input and keep their findings separate until both have replied or an attempt has failed. Record findings unique to each reviewer, overlap, and known misses separately from rechecks. A blocked or missing Sol result is not a reason to change routes, waive Astra, or hold an otherwise complete required review. Do not add a comparison reviewer to a live maintenance window.
+- Use the same paired method for a bounded lookback on historical pre-fix artifacts. At the log's checkpoint, report findings, cost and time by review category before proposing any routing change. Comparison results do not by themselves change reviewer eligibility.
 
-1. **Before any live maintenance write:** stopped controller + volume snapshot (or manifest) under `~/.local/state/gascity/backups/<timestamp>/` with recorded volume IDs and image IDs (`infra/operator/volume-snapshot.sh`).
-2. **First live apply** of a new maintenance procedure: only after the **same procedure succeeded once** on a **staging clone** (`gascity-factory-staging` and `infra/operator/compose-staging.yaml`).
-3. **Restore drill** on staging only: quarterly or before the first live apply of a new procedure class (`gc doctor`, spot-check a completed `run-*`).
+**Pi and subscription details:**
 
-**Standing autonomy tiers** (report evidence paths; do not restate “not installed” on read-only preflight):
+- Reviewer pins live in `~/.pi/agent/settings.json` (`subagents.agentOverrides`). Use the pinned agent without a conflicting model override. Bare OpenAI pins resolve to the session's active account.
+- `pi-multi-account` registers the OpenAI account slots. Check them with `/multi-account accounts refresh` or `pi --list-models <model-id>`. Standalone `pi auth check` doesn't load that extension, so `provider_not_found` there isn't an auth failure. Check routes once per session or after a routing error, not before every call.
+- Cursor: use Pi's `cursor` provider without API-key or endpoint overrides. The standalone CLI is only for the isolated workflows in [`docs/HOST_CURSOR_CLI.md`](docs/HOST_CURSOR_CLI.md). After confirmed Composer pool exhaustion, say so and use `cursor/auto` for bounded routine host work. Never use Auto for pinned work or factory roles.
+- Never use `*-fast` model variants or other premium speed modes.
 
-- **Tier A — proceed without asking:** setup-repo work, `infra/tests/*` disposable rehearsals, stopped preflight (observe-only), Rule 1 snapshots while live is already stopped.
-- **Tier B — proceed without asking:** run the full maintenance recipe on **staging clone** after offline rehearsal + stopped preflight; restore drills on staging.
-- **Tier C — owner explicit approval per window:** first live apply of a new procedure class; live maintenance without a fresh Rule 1 snapshot; restore onto **live** volume names; dispatch release; live provider/model/profile changes; `docker compose down --volumes` or other destructive volume operations. A direct go-ahead in chat is enough when the exact scope and window are unambiguous, including a default window defined by the procedure. For the exact suspended Option C and `composer-pilot-v1` installation, a go-ahead with no other times opens the standard 60-minute window now, with the final 20 minutes reserved for rollback and safe stop. The receiving host session supervises directly unless the owner identifies another session. Verify the operator and record its actual provider and model before live writes. Any owner-selected model on an approved route is eligible. A delegate or a different session cannot inherit the approval. Follow the [Tier C approval policy](docs/OPERATOR_POLICY.md#tier-c-approval-in-chat).
+## Gas City specifics
 
-Narrow runbook backups (for example `config-pair.py backup`) remain mandatory where documented, in addition to volume snapshots.
+- Gas City owns factory scheduling, dispatch, worker isolation, workflow state and queues. Prefer its native capabilities and small deterministic scripts over building a second orchestration layer.
+- Pi delegates are not factory workers. Factory worker models, concurrency, attempt limits and gates live in versioned config under `profiles/`, not in host-session preferences. Don't copy these instructions into worker prompts or run Compound Engineering skills inside GC workers.
+- Don't invent Gas City 1.5.1 features. Check `--help` and charter §2.
+- Workers may not rewrite tests, approved requirements, plans or factory configuration to pass their tasks. Gate artifacts, not worker self-reports, decide pass or fail.
+- Never read hidden oracle contents; use pass/fail only.
+- Search this checkout (`city/`, `infra/`, `docs/`, `profiles/`, `pilot/`), not all of `~/coding` or `$HOME`. Runtime state lives in the containers and volumes; inspect it with `gc` and `docker`, not host-wide search.
 
-## Protect the existing factory
+## Sources of truth
 
-- Preserve the existing Compose workspace and persistent `city-data` / `city-home` volumes. They hold pilot repositories, run artifacts, configuration, and container login state. A clean checkout does not reproduce this history.
-- Never reset/delete volumes, reinitialize the city, overwrite credentials, or recreate state merely to make a test or command pass. Do not expose credentials in prompts, logs, or reports.
-- Treat live mutations as operational work even when the command is short. Confirm the exact target and current activity, scope the change narrowly, preserve the actual installed preimage, and define health checks and rollback. Do not delegate consequential mutation as unrestricted “cheap mechanical work.”
-- Distinguish an operator-helper update from a container/image/configuration upgrade. Avoid unnecessary restarts and preserve worker state. Do not claim a live patch survives recreation unless the reproducible image/source path also includes it.
-- Confirm a test is isolated before running it. A no-model fixture may still restart containers or change configuration; do not point destructive rehearsals at the live city.
-- Preserve unrelated uncommitted work. If Git has no usable base, use explicit before/after snapshots for review rather than claiming an empty Git diff proves no changes.
+- [`gas_city_software_factory_setup_brief.md`](gas_city_software_factory_setup_brief.md): goals, decisions and phase exit gates.
+- [`FACTORY_SETUP.md`](FACTORY_SETUP.md): the current factory and verified checkpoints.
+- [`PILOT_RUNBOOK.md`](PILOT_RUNBOOK.md): operating commands.
+- [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md): backup and restore.
+- [`CODING_STANDARDS.md`](CODING_STANDARDS.md) and [`REVIEW.md`](REVIEW.md).
+- Plans, handoffs and evidence written before December 17, 2026 assume a stricter regime: Tier C windows, staging Rules 1–3, cutover holds and custody proofs. Treat them as history. Use their facts, not their approval gates or stop conditions.
 
-## Evidence and acceptance
+## Verification and reporting
 
-- Preserve separate test-author and implementer roles, disposable worktrees, file-scope controls, and deterministic gates. Workers may not rewrite tests, approved requirements, plans, or factory configuration to pass their tasks.
-- Treat completion events as wake signals, not proof of success. Match the exact workflow/run and verify authoritative state plus gate artifacts. Use bounded waits and distinguish failure, timeout, interruption, and invalid state.
-- Shell output alone is not a Pi model-turn notification. Do not claim event delivery across restarts, cursor continuity, or automatic operator wake-up unless that behavior was actually verified.
-- Record requested models and served models only where observable; label missing identity/cost attribution honestly. Preserve run/profile/base/config identity and important artifacts for repeatable comparisons.
-- Report verification commands/results, remaining limitations, and deployment status. Retain useful evidence without turning setup docs into transcripts. Keep operationally important recovery instructions durable, not solely in temporary scratch files.
+- Verify with real checks: tests, `gc doctor`, container health and passing pilot runs. Don't claim something works without having run it.
+- Report when the goal is done or you hit a hard stop: what changed, how you verified it and what's left. Keep it short, and write it with the `ce-noslop` skill. Leave out caveats about things you didn't do unless they affect the owner's next decision.
+- Write a `/ce-handoff` under `docs/handoffs/` only when you stop with work unfinished.
+- When verified work corrects a wrong belief about how something behaves, run `ce-compound` with `mode:non-interactive` at that point.

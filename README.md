@@ -6,9 +6,11 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-**Existing live city:** The guard is [installed with dispatch suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md). Do not run `docker compose up` on its paired volumes or release dispatch without approval. For an approved recreation, use the [pinned image and config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Suspended Composer profile rollout: resume from the [current operator handoff](docs/handoffs/2026-12-15-tier-c-stopped-at-host-routing.md) ([Rule 3 recovery](docs/handoffs/2026-12-15-rule3-archive-recovery-passed.md) passed; Tier C scope in [read-only preflight](docs/handoffs/2026-12-15-read-only-live-preflight-passed.md#tier-c-approval-request-owner-sign-off); [live operations plan](docs/plans/2026-12-13-suspended-profile-live-operations-plan.md)). The following start command is for **fresh storage**.
+**Existing factory host:** Do not run the stock build against existing factory volumes. See the [current factory record](FACTORY_SETUP.md#current-factory) and the [qualified fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) to set up a replacement. The commands below are for a **stock bootstrap on fresh storage**. Choose a project name with no existing containers or volumes; keep using it for the smoke commands below.
 
 ```sh
+export COMPOSE_PROJECT_NAME=gascity-stock-bootstrap
+export COMPOSE_FILE=compose.yaml
 docker compose up --build --wait --wait-timeout 180
 docker compose exec city gc cities
 docker compose exec city gc --city /factory/city status
@@ -22,7 +24,7 @@ docker compose exec -w /factory/pilot city go test ./...
 
 ## Connect Composer
 
-These are fresh-account setup and approved smoke-test commands, not suspended-installation checks. Do not run either smoke test against the suspended live city without separate approval.
+These are fresh-account setup and smoke-test commands. Each smoke test sends one real model request on the included allowance.
 
 Sign in inside the container with your existing account. Open the URL printed by the CLI in your browser and finish the flow without copying your Mac's credential files into the container.
 

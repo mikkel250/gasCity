@@ -1,6 +1,6 @@
 # Gas City Software Factory — Charter
 
-**Version:** 0.6 · **Date:** December 7, 2026 · **Host setup:** owner-selected session on an approved route, GPT 6.2 Sol (High) default delegate, focused Astra escalation per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
+**Version:** 0.7 · **Date:** December 17, 2026 (operating mode: greenfield and autonomous; see `AGENTS.md`) · **Host setup:** cheap owner-selected session model; Astra and Opus as consultants per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
 
 **Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes the archived [v0.4 charter](docs/archive/gas_city_software_factory_setup_brief_v0_4.md) and [v0.5 charter](docs/archive/gas_city_software_factory_setup_brief_v0_5.md).
 
@@ -17,22 +17,22 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Future:** out of scope for the first working version.
 
 **Working approach**
-1. **Discover first.** Inspect `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, installed CLI help, actual live config, and the pilot repo before writing code or configuration. Do not repeat broad discovery already verified in §2.
-2. **Report what is real.** Separate verified facts, assumptions, unsupported features, and workarounds. Cite exact files, commands, or help output.
-3. **Propose before committing.** Give a concise recommended design for the next slice, meaningful alternatives, and only the owner decisions genuinely needed. Prefer the simplest working option.
-4. **Implement in small slices.** Run each slice, inspect artifacts and logs, and report what worked, what failed, and what remains unverified before expanding.
+1. **Discover enough.** Inspect `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, installed CLI help, actual config, and the pilot repo as needed before writing code or configuration. Do not repeat broad discovery already verified in §2.
+2. **Decide and build.** Choose the simplest design that meets the goal and implement it. Don't wait for owner sign-off on the design unless it hits a hard stop in `AGENTS.md`. Record significant choices in the commit or PR.
+3. **Verify in small slices, without pausing.** Build in small slices and verify each one with real checks before moving on, but keep going through the slices until the goal is met. Fix failures as you find them.
+4. **Report what is real.** In the final report, separate verified facts from assumptions and cite the commands or files that prove them.
 5. **Keep documents current.** When reality contradicts a proposed mechanism, update the charter: preserve the goal, record the verified choice, and log status in `FACTORY_SETUP.md`.
 
-**Checkpoint report:** (a) what was inspected and verified, (b) recommended next step, (c) alternatives and trade-offs, (d) owner decisions or approvals needed, (e) evidence that will show the step is complete.
+**Final report** (at completion or a hard stop only): what changed, how it was verified, what's next, and any owner decision needed.
 
 **Technical guidance and model guardrails for the owner-selected host session and its delegates**
 - **Do not invent Gas City 1.5.1 features.** Check `--help` and §2 before designing. In particular, GC 1.5.1 has **no** native stage-N replay command, **no** separate Cursor `--effort` flag, **no** built-in per-call token telemetry for interactive `builtin:cursor` sessions, and `gc suspend` alone does **not** terminate an already-running pinned session.
 - **Prefer native Gas City capabilities.** Use small deterministic scripts for mechanical gaps. Do not build parallel orchestration or bespoke experiment platforms.
-- **Never weaken safeguards silently.** If a verified limitation conflicts with an invariant or desired outcome, stop and propose options rather than pretending an approximation is complete.
-- **Protect live state.** Never reset `city-data` / `city-home` volumes, reinitialize the city, overwrite credentials, or point destructive tests at the live container.
+- **Be honest about gaps.** If a verified limitation means an invariant (§4.1) can't be met, say so plainly and pick the best available approach. Don't present an approximation as complete. Changing an invariant itself needs the owner.
+- **Factory state is disposable.** Snapshot before destructive changes (`docs/OPERATOR_POLICY.md`), then proceed. Never overwrite or expose credentials.
 - **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository permissions, merge behavior, or any invariant in §4.1.
-- **Spend rule:** Spend included quota productively when it speeds up the build or buys a real decision; avoid unnecessary or uncalibrated spend. Default to no-model rehearsals for mechanics. Every real model run must state the decision it informs, expected usage, and stay within included allowance.
-- **Host operator and delegates (not factory workers):** The owner selects the supervising Pi session model. `AGENTS.md` governs when that session works directly, when to use the default **GPT 6.2 Sol (High)** delegate, and when to escalate to **Astra**. Give delegates the goal, boundaries, relevant history, files and verification. Host model choices do not change factory worker profiles or spending rules.
+- **Spend rule:** Spend included quota productively when it speeds up the build or buys a real decision; avoid unnecessary or uncalibrated spend. Default to no-model rehearsals for mechanics. Every real model run should serve a milestone or decision, stay within included allowance, and be recorded by run ID.
+- **Host operator and delegates (not factory workers):** The owner selects the supervising Pi session model. `AGENTS.md` governs when that session works directly, when it delegates, and when it consults **Astra** or **Opus**. Give delegates the goal, boundaries, relevant history, files and verification. Host model choices do not change factory worker profiles or spending rules.
 
 **Decision hierarchy:** (1) the owner's current instruction; (2) invariants (§4.1), Decisions, and Initial defaults, read in light of the owner's goals; (3) verified capabilities and limits of the installed environment (§2); (4) Proposed approaches, Experiments, and notes, which are not binding.
 
@@ -72,15 +72,15 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
   - **Passed offline suites:** `cursor-guard-unit.sh` (30 exit assertions), `native-cook-unit.sh`, `rehearse-cursor-guard.sh` (`quota`, `rate-limit`, `model-unavailable`, `fresh`, `help`, `quiet`), and `rehearse-worker-lifecycle.sh` (`lifecycle`, `settled`, `held-wake`, `rollback-only`).
   - **Verified stop semantics:** `gc suspend` inhibits new starts only and does **not** kill an already-running pinned session (`city-pause-only.log` negative control). Native `gc session suspend <id>` terminated the full 4-process tree (`wrapper`, `cli`, `child`, `grandchild`) within `1s–35s`.
   - **Real interactive CLI probe (0 quota):** `cursor-agent -f --trust --model nonexistent-model-xyz-probe` (with and without prompt arg) exited cleanly with code `1` in `1.77s–3.10s`, proving `cursor-guard`'s exit-code latch catches real interactive model-unavailable startup failures. *Remaining limit:* mid-session quota/429 behavior once a session is already running is unverified until encountered.
-- **Release boundary:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate for rollout preparation. The [exact-scope installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was approved and verified while suspended on December 8. It preserved the live gate, template, volumes and completed run; no model was invoked. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Dispatch release still requires separate approval.
+- **Installed:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate. The [installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was verified while suspended on December 8. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Agents may release dispatch within included allowance (`AGENTS.md`).
 
 ### 2.5 Not yet built or verified
 - Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
-### 2.6 Proposed next action
-1. Keep the installed city suspended until the owner separately approves dispatch release. Use the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) for authorized recreation or rollback; do not use the source-built image or the prior image alone.
-2. Option C hardening (§4.1) and the [versioned Composer baseline profile](docs/evidence/2026-12-08-pilot-profile/README.md) are verified offline, not installed. Qualify a clean suspended replacement on fresh volumes under the [replacement-first policy](docs/OPERATOR_POLICY.md#upgrade-strategy--replacement-first). Do not import disposable pilot history. Park the in-place migration; keep the original factory and its volumes intact. Cutover and dispatch release require separate approvals. The [offline attribution report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) keeps Cursor CLI edit evidence separate from the prepare-time manifest.
-3. Begin Phase 1b (§13).
+### 2.6 Next action (no owner approval needed)
+1. **Put Option C and `composer-pilot-v1` into service on fresh volumes.** Both are verified offline ([Option C](docs/evidence/2026-12-08-option-c/README.md), [profile](docs/evidence/2026-12-08-pilot-profile/README.md)). A clean instance, `gascity-factory-clean-v1`, was already prepared and boots healthy while suspended; use it, or rebuild from current source if that's simpler. Carry the Cursor login over from `gascity-factory_city-home` (volume-to-volume), make it the current factory in `FACTORY_SETUP.md`, and update compose/runbook defaults that still point at the old project. Don't import pilot history. The original factory is backed up (`~/.local/state/gascity/backups/20261214T203329Z`); remove its volumes and the old rehearsal projects once the new factory passes a pilot run.
+2. **Release dispatch and run pilot workflows end to end** on the new factory to close the Phase 1a exit gates (§13). Fix whatever breaks.
+3. **Begin Phase 1b** (§13).
 
 ## 3. Goal, constraints, launch scope
 
@@ -289,9 +289,9 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 **Phase 0 — Discovery: done** (§2). Remaining unknowns are tracked in §14.
 
 **Phase 1a — Single-bead loop & safety (near done).**
-- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery. Dispatch was not released.
+- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery.
 - **Remaining exit gates:**
-  1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. A separate approved migration/install is still required; dispatch remains suspended.
+  1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. Remaining: put it into service and pass a live pilot run (§2.6).
   2. Versioned profile: [implemented and verified offline](docs/evidence/2026-12-08-pilot-profile/README.md). The derivative is not installed. The [host-side companion report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) passed synthetic tests and a metadata-only snapshot of legacy run `run-F0EVhmfk` (`ff-w2y`): 6 edit records in `tests/` and 31 in `implementation/` reported `composer-2.5`. The legacy gate binding, worker session identity, server-served model, and billing attribution remain unverified by the report.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue.**
@@ -324,16 +324,16 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - [ ] CodeRabbit free-tier limits, rate-limit signals, and comment retrieval on **factory-produced PRs** (Phase 2).
 - [ ] Which non-trivial repository / task type will be the Phase 1b multi-bead batch target?
 
-## 15. Host setup rules: owner-selected session, Sol (High) delegate, focused Astra escalation
+## 15. Host setup rules
 
-Invariants live in §4.1. The owner-selected host session supervises the work. `AGENTS.md` governs the default Sol delegate and focused Astra escalation. These are process rules:
+Invariants live in §4.1. The owner-selected host session supervises the work. `AGENTS.md` governs host models, delegation and frontier consults (Astra, Opus). These are process rules:
 - Do not add providers, API keys, subscriptions, or paid overages without owner approval.
 - Keep `composer-2.5` as baseline across all factory LLM roles; never use `*-fast` or floating aliases; never silently substitute models on error.
 - Start with Superpowers only; do not activate CE as a launch dependency or run `/lfg` inside workers.
 - Keep model routing, caps, and concurrency in versioned profiles—never hardcoded into scripts or prompts.
 - Do not create backlog automatically; workers/reviewers propose, planner decides.
-- Inspect actual config and evidence before acting; propose before consequential mutations or live installs; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
-- Give high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, stop/lifecycle guards, pinned Superpowers prompt contracts, and profile/planner schemas) a focused Astra (`high`/`xhigh`, never `max`) design or hardening review pass before treating them as settled (§1, `AGENTS.md`).
+- Inspect actual config and evidence before acting; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
+- Consult a frontier model (Astra or Opus, both for the highest-stakes calls) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
 - Never read hidden oracle contents; pass/fail only.
 
 ## 16. References
@@ -345,4 +345,4 @@ Invariants live in §4.1. The owner-selected host session supervises the work. `
 
 ## Suggested opening message for the host session
 
-> Read `AGENTS.md`, `gas_city_software_factory_setup_brief.md`, `FACTORY_SETUP.md`, and `PILOT_RUNBOOK.md` before acting. Plan and supervise in the owner-selected host session. Follow `AGENTS.md` for direct execution, Sol delegation and focused Astra escalation. Treat §2 as the verified baseline—do not re-run broad discovery or invent unsupported Gas City 1.5.1 features (no native stage-N replay, no Cursor `--effort` flag, no interactive token telemetry, and `gc suspend` does not stop active pinned sessions). Start with §2.6 (closing Phase 1a): propose the exact reviewed rollout/rollback plan for `command`-layout `cursor-guard` + `gc formula cook` (without installing live until I approve), plus Option C footgun hardening and versioned profile/manifest cleanup. Default to no-model rehearsals for mechanics; state expected usage before any live model call; never touch live volumes destructively or read hidden oracle contents.
+> Read `AGENTS.md` and this charter. Treat §2 as the verified baseline; don't re-run broad discovery or invent unsupported Gas City 1.5.1 features. Work through §2.6 and then Phase 1b on your own until the goal is met or you hit a hard stop in `AGENTS.md`. Snapshot before destructive volume changes, stay within included allowance, push branches and open PRs but never merge, and report once at the end.

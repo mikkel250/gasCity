@@ -11,15 +11,19 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 - [`city/city.toml`](city/city.toml) selects `builtin:cursor` with `composer-2.5` and skips the stock `mol-dog-stale-db` order because it creates model-backed maintenance work. Deterministic maintenance stays enabled. The bootstrap cap of one became two when the pilot added the deterministic Formula v2 dispatcher: one dispatcher and one sequential model role. [`city/pack.toml`](city/pack.toml) pins the upstream `bd` and `core` imports to a Git commit.
 - [`infra/start-city.sh`](infra/start-city.sh) seeds a dependency-free Go pilot from [`pilot/`](pilot/), commits its baseline in the container, initializes `/factory/city` from the image template, and registers the `pilot` rig (`plt` prefix, `main` branch). It runs `gc supervisor run` as a child process and forwards container shutdown, so it doesn’t need a host service manager. The pilot has no Git remote; no publishing is configured.
 
-**Existing guarded city:** The [suspended installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) supersedes the earlier launcher-only install. Do not use the fresh-checkout commands on the live volumes. Recreation and rollback use the [pinned image pair and paired config procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md).
+## Current factory
 
-**Option C and the Composer profile, offline only:** The original [Option C rehearsal](docs/evidence/2026-12-08-option-c/README.md) used fresh volumes. The [existing-volume candidate](docs/evidence/suspended-profile-rollout/README.md) pins compiled gate paths so they bypass the legacy wrappers and pairs the image with a narrow stopped-volume migration. The live city remains on the guarded image. Use the [suspended migration and rollback procedure](PILOT_RUNBOOK.md#suspended-option-c-and-composer-profile-migration) only after separate maintenance approval. Installing while suspended does not release dispatch.
+`desktop-linux`, Compose project `gascity-factory-clean-v1`, service `city`: Option C with `composer-pilot-v1` on fresh volumes and normal networking. The qualified image is `gascity-factory-option-c:composer-pilot-v1`, ID `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`. Use the [runbook's live Compose settings](PILOT_RUNBOOK.md#catalog-cli-pilot-workflows), not the stock build on these volumes.
+
+The clean instance passed two suspended healthy boots on December 16. On December 17, the networked replacement passed all four doctor checks and pilot `run-w91FG31z` passed `wait` and `review` ([cutover record](https://github.com/mikkel250/gasCity/commit/2347f5c)). The original guarded city and its [paired rollout procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md) are historical.
 
 ## Reproduce from a fresh checkout
 
-Use Docker with the Compose plugin and access to the image and release download registries. A cloud Linux VM can use the same files over SSH; no Mac tools are required. Run these from the root of the setup repo:
+These are stock bootstrap checks only, not a qualified factory setup. Use Docker with the Compose plugin and access to the image and release download registries. Run from the repo root. Choose an unused disposable project name and use it for all commands in this section (with no qualified Compose override):
 
 ```sh
+export COMPOSE_PROJECT_NAME=gascity-stock-bootstrap
+export COMPOSE_FILE=compose.yaml
 docker compose up --build --wait --wait-timeout 180
 docker compose exec -T city sh -ec 'uname -m; go version; gc version; bd version; dolt version; cursor-agent --version'
 docker compose exec -T -w /factory/city city gc rig list
@@ -28,7 +32,7 @@ docker compose exec -T -w /factory/city city gc session list
 docker compose exec -T -w /factory/pilot city go test -count=1 ./...
 ```
 
-Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse on a machine that already has the factory, add `-p gascity-rehearsal` after `docker compose` on **every** command to use a separate set of volumes.
+Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt.
 
 ### Connect the model
 
@@ -44,7 +48,7 @@ Open the login URL printed by the CLI in your browser. The login lives in the co
 
 ## Preserve state and apply config changes
 
-For significant upgrades, follow the [replacement-first policy](docs/OPERATOR_POLICY.md#upgrade-strategy--replacement-first). For this pilot, qualify Option C and `composer-pilot-v1` on fresh volumes with no history import; keep the original factory intact. The fresh-volume profile tests do not yet prove a clean, persistently suspended first boot and restart.
+Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md): snapshot before destructive volume changes, then pick the simplest upgrade route. Use the [qualified fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) for replacements. Replace the single designation above only after the new factory qualifies.
 
 - `city-data` holds `/factory/city` (live config and Beads data), `/factory/pilot` (the pilot’s Git repo and working tree), and `/factory/pilot-runs` (the workflow worktrees and artifacts). `city-home` holds `/home/factory` (supervisor registry, caches, and Cursor login). A restart preserves both. `docker compose stop` pauses the factory; `docker compose up -d --wait` resumes it. `docker compose down --volumes` deletes both volumes for the selected project, including pilot history and login.
 - `city/` and `pilot/` are image inputs, not live bind mounts. First boot seeds them into the volumes. Rebuilding the image does **not** overwrite the live copies. Record config changes in the source files for future boots and apply them separately to an existing city. Review the live copy first: it may have its own rig entries or operator edits.
@@ -84,6 +88,6 @@ Planner/classifier/context-pack integration, broader batch acceptance, per-role 
 
 The shadow reviewer is not a factory role or an acceptance gate. Build a static packet from the task, the base-to-candidate `git diff`, and the source and tests at the recorded candidate commit. Leave out gate results, oracle cases, and author conversations.
 
-Use the running city's image in a disposable `docker run --rm --read-only` container on Docker's default bridge, **not** `docker compose exec` inside the city. Start in an empty `/review` directory; give the CLI temporary storage for `/tmp` and `/home/factory`, and cover `/opt/factory` and `/usr/local/bin` with empty read-only tmpfs mounts to hide the baked-in factory files and tools. Mount only the packet and the existing CLI login file read-only. For the default Compose project, the login mount is `type=volume,source=gascity-factory_city-home,volume-subpath=.config/cursor/auth.json,target=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy`. Do not mount `city-data`, the whole home volume, or the Docker socket.
+Use the running city's image in a disposable `docker run --rm --read-only` container on Docker's default bridge, **not** `docker compose exec` inside the city. Start in an empty `/review` directory; give the CLI temporary storage for `/tmp` and `/home/factory`, and cover `/opt/factory` and `/usr/local/bin` with empty read-only tmpfs mounts to hide the baked-in factory files and tools. Mount only the packet and the existing CLI login file read-only. For the current factory, the login mount is `type=volume,source=gascity-factory-clean-v1_city-home,volume-subpath=.config/cursor/auth.json,target=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy`. Do not mount `city-data`, the whole home volume, or the Docker socket.
 
 Bypass the city's startup command and invoke `/opt/cursor-agent/cursor-agent --print --mode ask --model composer-2.5 --output-format stream-json --trust` with the packet text as the prompt, without resuming a session. Keep the result separate from the gates. The first review of `326331e` reported no findings and emitted no tool-call events; the CLI reported Composer 2.5 and token usage, not a billed cost.
