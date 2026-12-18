@@ -83,6 +83,12 @@ class PlannerPreflightTests(unittest.TestCase):
         self.reject([bead('A', 'a.go'), bead('B', 'a.go'), bead('C', 'c.go', needs=['A', 'B'])],
                     'unordered overlap')
         self.reject([bead('A', 'README.md'), bead('B', 'readme.md')], 'unordered overlap')
+        # Decomposition before casefold is required so these canonically equivalent
+        # path spellings share one scope key (plain NFC+casefold treats them as distinct).
+        alias_a = 'pkg/\u1fb3\u0304.go'
+        alias_b = 'pkg/\u03b1\u0304\u0345.go'
+        self.reject([bead('A', alias_a), bead('B', alias_b)], 'unordered overlap')
+        self.reject([bead('A', alias_a, alias_b)], 'duplicate file path')
 
     def test_reject_invalid_scope(self):
         missing = bead('A', 'a.go')

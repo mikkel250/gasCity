@@ -42,7 +42,10 @@ def file_parts(checkout, bead_id, path):
             raise ValueError(f'{bead_id}: not a file: {path!r}')
         if index < len(parts) - 1 and not stat.S_ISDIR(mode):
             raise ValueError(f'{bead_id}: file used as directory in {path!r}')
-    return tuple(unicodedata.normalize('NFC', part.casefold()) for part in parts)
+    return tuple(
+        unicodedata.normalize('NFC', unicodedata.normalize('NFD', part).casefold())
+        for part in parts
+    )
 
 
 def string_list(bead, key):
