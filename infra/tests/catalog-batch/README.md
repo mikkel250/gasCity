@@ -2,7 +2,7 @@
 
 From the checkout root, run `infra/tests/catalog-batch/run`. It uses the local `gascity-pilot-rehearsal-city:latest` image built by `infra/tests/rehearse-pilot.sh catalog`. No pulls, host credentials, factory volumes, or live dispatch are needed. Each case gets a fresh container with networking disabled and read-only fixture mounts.
 
-The launcher turns the planner's context packs into a native formula, cooks it, and checks the exact claim and accepted-commit order. Each bead's test runs first and must fail with the expected assertion. The implementer gets a separate worktree and may change only that bead's implementation files. The next bead starts from the accepted green commit. The fixture tests those mechanics with source markers; it does not implement or verify the Catalog feature.
+The launcher turns the planner's context packs into a native formula, cooks it, and checks the exact claim and accepted-commit order. Each worker's post-close hook must acknowledge drain without claiming another bead. Each bead's test runs first and must fail with the expected assertion. The implementer gets a separate worktree and may change only that bead's implementation files. The next bead starts from the accepted green commit. The fixture tests those mechanics with source markers; it does not implement or verify the Catalog feature.
 
 | Case | Expected workflow result | Claims | Accepted stages |
 | --- | --- | ---: | ---: |

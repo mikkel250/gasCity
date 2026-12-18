@@ -117,8 +117,14 @@ esac
 # Checks launch directly from the claimed worktree; Cursor starts in a role seat.
 if [[ $(pwd -P) == /factory/catalog-rehearsals/* ]]; then check; exit; fi
 case "${GC_TEMPLATE:-${GC_AGENT:-}}" in
-    pilot-test-author*) wanted=red ;;
-    pilot-implementer*) wanted=green ;;
+    pilot-test-author*)
+        wanted=red
+        [[ $(pwd -P) == /factory/pilot-seats/test-author ]] || fail 'unexpected worker seat'
+        ;;
+    pilot-implementer*)
+        wanted=green
+        [[ $(pwd -P) == /factory/pilot-seats/implementer ]] || fail 'unexpected worker seat'
+        ;;
     *) fail 'unexpected worker route' ;;
 esac
 printf '{"hook_event_name":"sessionStart","conversation_id":"%s"}\n' "$(< /proc/sys/kernel/random/uuid)" |
@@ -139,5 +145,8 @@ printf '%s\n' "$result" > "$run/$id/$stage.worker"
 # Even a synthetic self-reported pass must not bypass the checker.
 gc_city bd update "$claim" --set-metadata gc.outcome=pass
 gc_city bd close "$claim" --reason "Offline fixture $id $stage"
-gc_city hook --claim --drain-ack --json
+# The drain hook can return more work. Publish its complete reply for the launcher.
+drain="$run/$id/$stage.drain.json"
+gc_city hook --claim --drain-ack --json > "$drain.tmp"
+mv -- "$drain.tmp" "$drain"
 while IFS= read -r line; do :; done

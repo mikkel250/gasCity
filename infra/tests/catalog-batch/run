@@ -8,8 +8,13 @@ work=$(mktemp -d)
 fixture=$PWD/infra/tests/catalog-batch
 container=
 cleanup() {
-    if [[ -n $container ]]; then docker rm -f "$container" >/dev/null; fi
-    rm -rf -- "$work"
+    local rc=$?; trap - EXIT; set +e
+    if [[ -n $container ]]; then
+        docker logs --tail 80 "$container" >&2 || true
+        docker rm -f "$container" >/dev/null || true
+    fi
+    rm -rf -- "$work" || true
+    exit "$rc"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -18,15 +23,17 @@ python3 infra/planner/preflight.py --checkout "$work" infra/planner/catalog-batc
 python3 "$fixture/formula.py" < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
 run_case() {
     local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root
+    x() { docker exec "$container" timeout -k 2 30 "$@"; }
+    gc_exec() { docker exec -w /factory/city "$container" timeout -k 2 45 gc "$@"; }
     container=$(docker run -d --pull never --network none --cap-drop ALL \
         --security-opt no-new-privileges:true \
         --mount "type=bind,source=$fixture/fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
         --mount "type=bind,source=$fixture/fixture,target=/rehearsal/fixture,readonly" \
         --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
         --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
-    docker exec "$container" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
+    x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
         --retry-delay 1 --max-time 2 http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null
-    root=$(docker exec -w /factory/city "$container" bash -euo pipefail -c '
+    root=$(docker exec -w /factory/city "$container" timeout -k 2 120 bash -euo pipefail -c '
         run=/factory/catalog-rehearsals/$1
         seed=$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)
         mkdir -p "$run"
@@ -47,14 +54,14 @@ run_case() {
             select(length == 1) | .[0] | select(.ok == true) | .root_id | select(type == "string" and length > 0)
         '\'' ' _ "$mode")
     printf 'Cooked %s: %s\n' "$mode" "$root"
-    docker exec -w /factory/city "$container" gc bd show "$root" --json |
+    gc_exec bd show "$root" --json |
         jq -e --arg id "$root" 'length == 1 and .[0].id == $id' >/dev/null
     deadline=$((SECONDS + 360))
     while ((SECONDS < deadline)); do
-        state=$(docker exec "$container" gc --city /factory/city bd list --all --limit 200 --json |
+        state=$(gc_exec --city /factory/city bd list --all --limit 200 --json |
             tee "$work/$mode.beads.json" |
             jq -r --arg id "$root" '.[] | select(.id == $id and .status == "closed") | .metadata["gc.outcome"] // empty') || {
-            docker exec -w /factory/city "$container" gc bd list >&2 || true
+            gc_exec bd list >&2 || true
             docker logs --tail 60 "$container" >&2
             return 1
         }
@@ -63,17 +70,44 @@ run_case() {
     done
     jq -r '[.[] | [.id, .status, .metadata["gc.outcome"], .title] | @tsv] | .[]' "$work/$mode.beads.json"
     [[ $state == "$expected" ]] || {
-        docker exec "$container" bash -c 'cd "/factory/catalog-rehearsals/$1"; find . -maxdepth 2 -type f -print -exec tail -n 2 {} \;' _ "$mode" >&2
+        x bash -c 'cd "/factory/catalog-rehearsals/$1"; find . -maxdepth 2 -type f -print -exec tail -n 2 {} \;' _ "$mode" >&2
         docker logs --tail 30 "$container" >&2
         return 1
     }
-    docker exec "$container" bash -eu -c '
+    x bash -eu -c '
         cd "/factory/catalog-rehearsals/$1"
         expected=$(for i in {1..6}; do printf "C%s red\nC%s green\n" "$i" "$i"; done)
-        diff -u <(head -n "$2" <<< "$expected") claims
+        expected_claims=$(head -n "$2" <<< "$expected")
+        # The root can close before the last worker finishes its post-close hook.
+        deadline=$((SECONDS + $4))
+        while read -r id stage; do
+            drain="$id/$stage.drain.json"
+            until [[ -f $drain ]]; do
+                ((SECONDS < deadline)) || { printf "missing post-close hook result: %s %s\n" "$id" "$stage" >&2; exit 1; }
+                sleep 1
+            done
+            jq -es "length == 1 and (.[0] | .action == \"drain\" and .drain_acknowledged == true and (.bead_id // \"\") == \"\")" \
+                "$drain" >/dev/null || { printf "unexpected post-close hook result: %s %s: %s\n" "$id" "$stage" "$(<"$drain")" >&2; exit 1; }
+        done <<< "$expected_claims"
+        diff -u <(printf "%s\n" "$expected_claims") claims
         diff -u <(head -n "$3" <<< "$expected") passes
-        if [[ $1 == timeout ]]; then [[ $(<C2/red.worker) == 124 ]]; fi
-    ' _ "$mode" "$count" "$passed"
+        case "$1" in
+            red)
+                diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error
+                jq -es "[.[] | select(.Action == \"pass\" and .Test == \"TestC2\") | .Package] as \$packages |
+                    any(.[]; .Action == \"pass\" and .Test == null and (.Package | IN(\$packages[]))) and
+                    all(.[]; .Action != \"fail\")" \
+                    C2/red.jsonl >/dev/null || { echo "expected TestC2 and its package to pass" >&2; exit 1; }
+                ;;
+            green)
+                diff -u <(printf "%s\n" "implementation scope violation: catalog_c2_test.go") C2/green.error
+                ;;
+            timeout)
+                [[ $(<C2/red.worker) == 124 ]]
+                diff -u <(printf "%s\n" "worker did not finish: C2 red") C2/red.error
+                ;;
+        esac
+    ' _ "$mode" "$count" "$passed" "$((deadline - SECONDS))"
     docker rm -f "$container" >/dev/null
     container=
     printf '%s: %s (%s claims, %s accepted stages)\n' "$mode" "$state" "$count" "$passed"
