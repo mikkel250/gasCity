@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Run only against a local rehearsal image; never mount factory volumes.
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+image=${CATALOG_REHEARSAL_IMAGE:-gascity-pilot-rehearsal-city:latest}
+image=$(docker image inspect --format '{{.Id}}' "$image")
+work=$(mktemp -d)
+fixture=$PWD/infra/tests/catalog-batch
+container=
+cleanup() {
+    if [[ -n $container ]]; then docker rm -f "$container" >/dev/null; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+python3 infra/planner/preflight.py --checkout "$work" infra/planner/catalog-batch.json > "$work/packs.json"
+python3 "$fixture/formula.py" < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
+run_case() {
+    local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root
+    container=$(docker run -d --pull never --network none --cap-drop ALL \
+        --security-opt no-new-privileges:true \
+        --mount "type=bind,source=$fixture/fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
+        --mount "type=bind,source=$fixture/fixture,target=/rehearsal/fixture,readonly" \
+        --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
+        --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
+    docker exec "$container" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
+        --retry-delay 1 --max-time 2 http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null
+    root=$(docker exec -w /factory/city "$container" bash -euo pipefail -c '
+        run=/factory/catalog-rehearsals/$1
+        seed=$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)
+        mkdir -p "$run"
+        printf "%s\n" "$1" > "$run/mode"
+        for i in {1..6}; do
+            mkdir "$run/C$i"
+            for stage in red green; do
+                target="$run/C$i/$stage"
+                git -C /factory/pilot worktree add -qb "rehearsal-C$i-$stage" "$target" "$seed"
+                test "$(git -C "$target" rev-parse HEAD)" = "$seed"
+                test -z "$(git -C "$target" status --porcelain)"
+            done
+        done
+        printf "%s\n" "#!/bin/sh" "exec /rehearsal/fixture" > assets/pilot/check-catalog-batch-rehearsal
+        chmod 555 assets/pilot/check-catalog-batch-rehearsal
+        cp /rehearsal-formula.toml formulas/catalog-batch-rehearsal.formula.toml
+        gc formula cook catalog-batch-rehearsal --var "run=$1" --json | jq -ers '\''
+            select(length == 1) | .[0] | select(.ok == true) | .root_id | select(type == "string" and length > 0)
+        '\'' ' _ "$mode")
+    printf 'Cooked %s: %s\n' "$mode" "$root"
+    docker exec -w /factory/city "$container" gc bd show "$root" --json |
+        jq -e --arg id "$root" 'length == 1 and .[0].id == $id' >/dev/null
+    deadline=$((SECONDS + 360))
+    while ((SECONDS < deadline)); do
+        state=$(docker exec "$container" gc --city /factory/city bd list --all --limit 200 --json |
+            tee "$work/$mode.beads.json" |
+            jq -r --arg id "$root" '.[] | select(.id == $id and .status == "closed") | .metadata["gc.outcome"] // empty') || {
+            docker exec -w /factory/city "$container" gc bd list >&2 || true
+            docker logs --tail 60 "$container" >&2
+            return 1
+        }
+        [[ -z $state ]] || break
+        sleep 2
+    done
+    jq -r '[.[] | [.id, .status, .metadata["gc.outcome"], .title] | @tsv] | .[]' "$work/$mode.beads.json"
+    [[ $state == "$expected" ]] || {
+        docker exec "$container" bash -c 'cd "/factory/catalog-rehearsals/$1"; find . -maxdepth 2 -type f -print -exec tail -n 2 {} \;' _ "$mode" >&2
+        docker logs --tail 30 "$container" >&2
+        return 1
+    }
+    docker exec "$container" bash -eu -c '
+        cd "/factory/catalog-rehearsals/$1"
+        expected=$(for i in {1..6}; do printf "C%s red\nC%s green\n" "$i" "$i"; done)
+        diff -u <(head -n "$2" <<< "$expected") claims
+        diff -u <(head -n "$3" <<< "$expected") passes
+        if [[ $1 == timeout ]]; then [[ $(<C2/red.worker) == 124 ]]; fi
+    ' _ "$mode" "$count" "$passed"
+    docker rm -f "$container" >/dev/null
+    container=
+    printf '%s: %s (%s claims, %s accepted stages)\n' "$mode" "$state" "$count" "$passed"
+}
+case "${1:-all}" in
+    all) run_case good pass 12 12; run_case red fail 3 2; run_case green fail 4 3; run_case timeout fail 3 2 ;;
+    good) run_case good pass 12 12 ;;
+    red) run_case red fail 3 2 ;;
+    green) run_case green fail 4 3 ;;
+    timeout) run_case timeout fail 3 2 ;;
+    *) echo 'usage: run [all|good|red|green|timeout]' >&2; exit 2 ;;
+esac
