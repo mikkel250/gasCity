@@ -4,7 +4,7 @@ if [[ ${1:-} != --inside ]]; then
     [[ $# == 0 ]] || { echo 'usage: cursor-guard-unit.sh' >&2; exit 2; }
     cd "$(dirname "$0")/../.."
     project=gascity-pilot-rehearsal
-    docker compose -p "$project" build city
+    docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city
     fixtures=$(mktemp -d "${TMPDIR:-/tmp}/cursor-guard-unit.XXXXXXXX")
     trap 'rm -rf -- "$fixtures"' EXIT
     chmod 0755 "$fixtures"

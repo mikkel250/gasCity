@@ -30,7 +30,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Prefer native Gas City capabilities.** Use small deterministic scripts for mechanical gaps. Do not build parallel orchestration or bespoke experiment platforms.
 - **Be honest about gaps.** If a verified limitation means an invariant (§4.1) can't be met, say so plainly and pick the best available approach. Don't present an approximation as complete. Changing an invariant itself needs the owner.
 - **Factory state is disposable.** Snapshot before destructive changes (`docs/OPERATOR_POLICY.md`), then proceed. Never overwrite or expose credentials.
-- **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository permissions, merge behavior, or any invariant in §4.1.
+- **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository access or merge settings, publishing beyond feature branches and PRs, or changing any invariant in §4.1. See [AGENTS.md](AGENTS.md#hard-stops-ask-the-owner-first) for the full approval list.
 - **Spend rule:** Spend included quota productively when it speeds up the build or buys a real decision; avoid unnecessary or uncalibrated spend. Default to no-model rehearsals for mechanics. Every real model run should serve a milestone or decision, stay within included allowance, and be recorded by run ID.
 - **Host operator and delegates (not factory workers):** The owner selects the supervising Pi session model. `AGENTS.md` governs when that session works directly, when it delegates, and when it consults **Astra** or **Opus**. Give delegates the goal, boundaries, relevant history, files and verification. Host model choices do not change factory worker profiles or spending rules.
 
@@ -41,7 +41,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 *Full verification history and commands: `FACTORY_SETUP.md` and `PILOT_RUNBOOK.md`.*
 
 ### 2.1 Verified environment & live city
-- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
+- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory-clean-v1`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
 - **Pilot rig:** Dependency-free Go CLI (`pilot/`, rig `pilot`, prefix `plt`, branch `main`), local-only, no Git remote or publishing credentials.
 - **Live config notes:** `city.toml` sets `max_active_sessions = 2` (1 deterministic Formula v2 control dispatcher + 1 sequential model seat), `base = "builtin:cursor"`, `option_defaults = { model = "composer-2.5" }`, and `orders.skip = ["mol-dog-stale-db"]`. Live `/factory/city/city.toml` also carries `ready_delay_ms = 0` and `[[rigs]]` (differs from image seed `city/city.toml`). Stock `dog` and `cursor` pack agents remain defined in resolved config. The prior `cursor-smoke` session (`composer-check` / `ff-wisp-bvk8`) was already closed by the package preflight; no active or sleeping sessions remained at the suspended install.
 - **Billing (Dec 6, external dashboard — not inspectable in container):** on-demand usage off; pre-smoke snapshot 0% first-party, 7% third-party.
@@ -50,11 +50,12 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 ### 2.2 Verified CLI, provider & telemetry contracts
 - **Local CLI execution:** `builtin:cursor` uses the **local** CLI interactively (`cursor-agent -f --trust --model composer-2.5`), not Cursor Cloud Agents and not `--print --output-format stream-json`. The live provider now routes that invocation through `cursor-guard`; its other resolved fields were verified unchanged. (`pi` is also a built-in GC 1.5.1 provider, not enabled or authorized for factory workers.)
 - **Model slugs & effort:** Cursor CLI encodes effort as **explicit model slugs** (`-low`, `-medium`, `-high`, `-xhigh`, `-max`), not a separate `--effort` flag. Verified live account roster includes `composer-2.5` (no effort variants; `composer-2.5-fast` is banned), `grok-4.7-{low,medium,high,xhigh}`, `gpt-5.6-sol-{high,xhigh}`, `claude-sonnet-5-thinking-{high,xhigh}`, and `claude-opus-5-5-{low,medium,high,xhigh,max}`.
+- **Host and worker effort labels are not interchangeable.** Pi’s Cursor provider can map `xhigh` to `max`. That observation does not establish what a factory `cursor-agent` slug requests. Before proposing a new worker profile, [verify the exact CLI slug and effort](PILOT_RUNBOOK.md#cursor-effort-before-a-profile-change). The Composer 2.5 baseline has no effort selector.
 - **Interactive vs. `--print` telemetry:**
   - `gc analyze reliability` reports `missing_model: 28/28` for interactive worker sessions, and interactive `.jsonl` transcripts omit token counts (`store.db` blobs are encrypted).
   - **Available for free on disk:** `/home/factory/.cursor/ai-tracking/ai-code-tracking.db` (`ai_code_hashes`) records CLI-side `model`, `conversationId`, `fileName`, and `timestamp` for edit-producing sessions—verified across all 6 worker sessions of the 3 live runs (`model = "composer-2.5"`). This is CLI-reported (not server billing) and does not cover read-only roles.
   - **One-shot `--print --output-format stream-json`** returns CLI-reported model and token usage (verified on the shadow review of `326331e`), **but timed out** (`15s`–`21s`) on an invalid model slug instead of failing fast. Every `--print` invocation must therefore run under an explicit timeout.
-- **Pinned skills:** Two Superpowers skills (`test-driven-development`, `verification-before-completion`) are extracted from a checksum-verified commit into `/opt/factory/pilot-workflow/skills/` and read via worker prompt instructions (verified in live `gc session logs`).
+- **Pinned skills:** Two Superpowers skills (`test-driven-development`, `verification-before-completion`) are extracted from a checksum-verified commit and read via worker prompt instructions. The current Option C image installs them under `/opt/factory/skills/`.
 
 ### 2.3 Verified pilot runs & rehearsals
 - **Live passing runs (3/3 passed on attempt 1, `main` unchanged):**
@@ -64,7 +65,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Operator wait helper:** `pilot-run wait RUN_ID --timeout DURATION` is implemented and installed in the running container (82 unit assertions passed; fresh event arrival and cursor continuity across event-store rotation remain unverified).
 - **No-model rehearsals passed:** `gates` (5 cases), `isolation` (unauthorized test edit, non-test out-of-scope file, clean successor retaining failed residue, `main` unchanged), `catalog` (3 tasks + 2 oracle rejections), and `restart` (claimed-stage restart recovery).
 
-### 2.4 Provider-error stopping: installed while suspended; dispatch not released
+### 2.4 Provider-error stopping: verified while suspended before Phase 1a cutover
 - **Observed bug:** Unguarded `probe-provider-error.sh quota` saw two automatic `composer-2.5` CLI starts ~31s apart from one workflow launch while pending. Formula `max_attempts = 1` does **not** cap provider startup retries.
 - **Root cause of slung-root recovery failure:** `pilot-run launch` used `gc sling pilot-test-author <formula>`, which sets `gc.routed_to = "pilot-test-author"` on the **workflow root**. After restart, the controller reopened the unassigned root, and the test author's post-close drain call claimed it.
 - **Mechanics verified offline before installation:**
@@ -75,12 +76,10 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Installed:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate. The [installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was verified while suspended on December 8. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Agents may release dispatch within included allowance (`AGENTS.md`).
 
 ### 2.5 Not yet built or verified
-- Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
+- Live multi-bead planner and dispatch, deterministic risk classifier, context packs, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
-### 2.6 Next action (no owner approval needed)
-1. **Put Option C and `composer-pilot-v1` into service on fresh volumes.** Both are verified offline ([Option C](docs/evidence/2026-12-08-option-c/README.md), [profile](docs/evidence/2026-12-08-pilot-profile/README.md)). A clean instance, `gascity-factory-clean-v1`, was already prepared and boots healthy while suspended; use it, or rebuild from current source if that's simpler. Carry the Cursor login over from `gascity-factory_city-home` (volume-to-volume), make it the current factory in `FACTORY_SETUP.md`, and update compose/runbook defaults that still point at the old project. Don't import pilot history. The original factory is backed up (`~/.local/state/gascity/backups/20261214T203329Z`); remove its volumes and the old rehearsal projects once the new factory passes a pilot run.
-2. **Release dispatch and run pilot workflows end to end** on the new factory to close the Phase 1a exit gates (§13). Fix whatever breaks.
-3. **Begin Phase 1b** (§13).
+### 2.6 Next action
+Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). Option C and `composer-pilot-v1` are now the [current factory](FACTORY_SETUP.md). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13).
 
 ## 3. Goal, constraints, launch scope
 
@@ -101,13 +100,13 @@ No profile may change these. Only the owner can, by explicit instruction.
 
 **Trust model (Decision — Option C):** For Phases 1–3, the factory runs in a single Docker container (`city`) for trusted owner repositories, combining **hard physical isolation for secrets and holdout tests** with **mechanical tamper checks inside the container**:
 - **Physically outside the worker container (hard boundary):** (1) hidden/held-out evaluation oracles, and (2) future GitHub/publishing credentials and PR push operations. Workers physically cannot read holdout tests or push to remotes.
-- **Inside the worker container (accident-resistant mechanical checks):** the pilot runs tests on clean Git exports and uses pinned skills. The installed city still uses `/opt/factory/pilot-workflow/skills/` and volume-backed gate wrappers. The [offline Option C candidate](docs/evidence/2026-12-08-option-c/README.md) moves skills to `/opt/factory/skills/`, invokes root-owned gate wrappers from a protected local pack, and verifies the pre-launch `main` and `config_sha256` at completion.
+- **Inside the worker container (accident-resistant mechanical checks):** the live Option C pilot runs tests on clean Git exports, uses pinned skills under `/opt/factory/skills/`, and invokes root-owned gate wrappers from a protected local pack. At completion it verifies `main` and `config_sha256` against the pre-launch record. The qualified image includes the versioned [`composer-pilot-v1` profile](profiles/composer-pilot-v1.json).
 - **Hostile-code / multi-tenant OS sandboxing** (per-worker container/UID isolation, protecting Cursor `auth.json` from untrusted third-party inputs/issues) is **Future (Phase 4 / optional)** and only required if untrusted external repos or inputs are admitted.
 
 **Invariants:**
 1. **GC owns orchestration; mechanical gates are authoritative.** Queueing, dispatch, scope checks, test execution, and gate verdicts are deterministic. *(Phase 1a note: pilot workers currently run `git commit` and `gc bd update/close` via prompt; move mechanical commit/status bookkeeping into deterministic runner hooks as Phase 1b matures.)*
 2. **Workers are disposable and isolated per bead.** One bead, fresh session (`wake_mode = "fresh"`), own worktree/branch, no conversational history. Failed beads' commits and dirty residue never reach a later bead.
-3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits. Post-run verification that `config_sha256` and `main` are unchanged is an offline-verified Phase 1a exit gate (§13); it is not installed live.
+3. **Tests are a separate artifact written before implementation.** Workers may read tests but must not edit tests, the approved spec, the plan file, or factory configuration. In-container gates enforce test/scope immutability on commits. The live Option C factory verifies that `config_sha256` and `main` are unchanged before accepting a completed run (§13).
 4. **Deterministic gates are mandatory.** The runner's recorded gate artifacts are authoritative, never worker self-report.
 5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
 6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
@@ -210,7 +209,7 @@ Classify at the higher tier when a bead sits between two.
 **Decision.** The test author commits failing tests before any worker starts. Mechanical gates enforce:
 1. Tests exist as a separate commit before implementation begins.
 2. **Red check:** baseline suite is green without the new tests; with them, the new tests fail (compiled-language symbol errors defined per language) and nothing else regresses.
-3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Post-run verification that `main` and `config_sha256` remain unchanged passed offline (§13) and is not installed live.
+3. **Green check (in-container):** tests pass on a clean export of the implementation commit; no test file was modified (diff/hash check); no new `skip`/`xfail`/`only` markers; changed files stay strictly within declared `Files`. Option C's post-run verification checks that `main` and `config_sha256` remain unchanged; it is installed live (§13).
 4. **Held-out oracle (external):** runs **outside the worker container** against the candidate commit SHA for benchmark/comparison evaluation (Invariant 9).
 
 **Per-bead sequence**
@@ -288,13 +287,11 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 
 **Phase 0 — Discovery: done** (§2). Remaining unknowns are tracked in §14.
 
-**Phase 1a — Single-bead loop & safety (near done).**
-- **Done:** offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; [backed-up live install while suspended](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) with documented `gc session suspend` and abandoned-`inflight` recovery.
-- **Remaining exit gates:**
-  1. Option C in-container hardening: [implemented and verified offline](docs/evidence/2026-12-08-option-c/README.md) on disposable volumes. Remaining: put it into service and pass a live pilot run (§2.6).
-  2. Versioned profile: [implemented and verified offline](docs/evidence/2026-12-08-pilot-profile/README.md). The derivative is not installed. The [host-side companion report](PILOT_RUNBOOK.md#cursor-model-attribution-offline) passed synthetic tests and a metadata-only snapshot of legacy run `run-F0EVhmfk` (`ff-w2y`): 6 edit records in `tests/` and 31 in `implementation/` reported `composer-2.5`. The legacy gate binding, worker session identity, server-served model, and billing attribution remain unverified by the report.
+**Phase 1a — Single-bead loop & safety (done).**
+- Offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 legacy live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; documented `gc session suspend` and abandoned-`inflight` recovery.
+- [Option C](docs/evidence/2026-12-08-option-c/README.md) and the [versioned profile](docs/evidence/2026-12-08-pilot-profile/README.md) passed the live `help` pilot `run-w91FG31z` (`ff-cq3`) on fresh volumes. Both deterministic gates passed and `pilot-run wait` and `review` accepted the result. This establishes the configured profile and accepted artifacts, not independent server model or billing attribution.
 
-**Phase 1b — Planner, multi-bead batch, external PR queue.**
+**Phase 1b — Planner, multi-bead batch, external PR queue (started).**
 - **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
 - **Exit gates:**
   1. Pilot batch of ~5–10 non-trivial beads on a chosen target workload, with tests authored before implementation, all gates enforced mechanically, and external oracle unreachable from the worker container.

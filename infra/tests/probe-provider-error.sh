@@ -36,7 +36,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-docker compose -p "$project" build city > "$evidence/build.log" 2>&1
+docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city > "$evidence/build.log" 2>&1
 docker run --detach --name "$container" --network none \
     --security-opt no-new-privileges:true --cap-drop ALL \
     --mount "type=bind,source=$fixture,target=/opt/cursor-agent/cursor-agent,readonly" \

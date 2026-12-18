@@ -6,12 +6,12 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-**Existing factory host:** Do not run the stock build against existing factory volumes. See the [current factory record](FACTORY_SETUP.md#current-factory) and the [qualified fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) to set up a replacement. The commands below are for a **stock bootstrap on fresh storage**. Choose a project name with no existing containers or volumes; keep using it for the smoke commands below.
+The Compose default is the [current factory](FACTORY_SETUP.md#current-factory), `gascity-factory-clean-v1`, running Option C with `composer-pilot-v1`. On a new Linux ARM64 Docker host, [load and verify the qualified image](FACTORY_SETUP.md#load-the-image-on-a-new-host) before running these commands. Compose does not build or pull it. Do not run the stock build against existing factory volumes. To replace the factory, follow the [fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) and the [backup policy](docs/OPERATOR_POLICY.md).
+
+On the existing factory, read the [restart precautions](PILOT_RUNBOOK.md#restart-or-rehearse) before the first `up` with this default; Compose will recreate the controller.
 
 ```sh
-export COMPOSE_PROJECT_NAME=gascity-stock-bootstrap
-export COMPOSE_FILE=compose.yaml
-docker compose up --build --wait --wait-timeout 180
+docker compose up -d --wait --wait-timeout 180
 docker compose exec city gc cities
 docker compose exec city gc --city /factory/city status
 docker compose exec city gc --city /factory/city rig list

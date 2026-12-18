@@ -1,6 +1,6 @@
 # Catalog CLI pilot workflows
 
-**Live target:** Use the project and image in [the current factory record](FACTORY_SETUP.md#current-factory). Before running the Compose examples, select the recorded Docker context and set that project's `COMPOSE_PROJECT_NAME`, set `COMPOSE_FILE=compose.yaml:infra/compose-qualified.yaml`, and set `GASCITY_FACTORY_IMAGE` to the recorded image ID (export all three). Do not run live commands against the stock default project.
+**Live factory:** On the Docker context in the [current factory record](FACTORY_SETUP.md#current-factory), plain `docker compose` from the repo root defaults to `gascity-factory-clean-v1` and its qualified local image. Clear any rehearsal overrides (`COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `GASCITY_FACTORY_IMAGE`) before running the live examples. Agents may launch within the included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
 
 The original pilot task is to accept surrounding whitespace on an otherwise valid catalog code: ` AB-123 ` should print `AB-123`; malformed codes, lowercase, and internal whitespace should still be rejected. Task implementations stay on run-specific branches. Nothing is pushed, merged, or published.
 
@@ -42,21 +42,21 @@ Exit status is `0` for pass with passing green evidence, `1` for closed non-pass
 
 The reviewed helper is installed in the running Linux container. The isolated regression suite passed all 82 assertions on macOS Bash 3.2 and Linux Bash; both scripts passed `bash -n`. Run `bash infra/tests/wait-pilot-unit.sh` with Bash, jq and Python 3; no city or model is needed. Installed-command smoke checks returned pass for two existing completed runs. These checks and historical event replay do **not** prove fresh event delivery or numeric cursor continuity across event-store rotation/restart. Cancellation coverage uses a cooperative isolated watcher, not arbitrary uncooperative descendants or hangs in synchronous API reads. Launch ordering and ambiguous-launch recovery were preserved, not newly exercised in this verification. ShellCheck was unavailable. Streaming shell output is not a Pi model-turn notification; that integration remains unverified.
 
-### Option C candidate (offline only)
+### Option C verification
 
 `bash infra/tests/rehearse-option-c.sh` tests a separate exact-image derivative on fresh, disconnected volumes with fake Cursor. Its run acceptance adds `dispatch.json.pre_launch`: `wait` and `review` return exit `3` on drift in `refs/heads/main`, `config_sha256`, or protected formula provenance, or if launch evidence is missing or invalid. `status` still shows raw GC state; a closed `pass` there does not override the verifier. Preserve the dispatch, worktrees and artifacts after a refusal; do not rewrite the snapshot or relaunch to obtain a pass.
 
-The candidate cannot retroactively verify pre-Option-C dispatches. `install-config` is not a migration for existing volumes. Neither this candidate nor its new behavior is installed in the live city. See [the isolated verification and limitations](docs/evidence/2026-12-08-option-c/README.md).
+Option C cannot retroactively verify pre-Option-C dispatches. `install-config` is not a migration for existing volumes. See [the isolated verification and limitations](docs/evidence/2026-12-08-option-c/README.md).
 
-### Versioned profile derivative (offline only)
+### Versioned profile verification
 
 The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a separate Option C derivative. `prepare` checks the active GC configuration against it before allocating worktrees. `launch` verifies the same identity before native cook; terminal `wait` and `review` require the current profile, prepared manifest, and pre-launch snapshot to agree, in addition to Option C's `main` and `config_sha256` checks. `profile_sha256` covers the exact JSON bytes; `config_sha256` covers the wider pilot inputs. Earlier manifests and dispatches lack the required profile identity, so this derivative cannot verify them. Do not edit old records to make them pass.
 
-Reproduce the [offline profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The suspended in-place procedure was retired; see the [historical rollout evidence](docs/evidence/suspended-profile-rollout/README.md) for its pins and scope. Use the fresh-volume route below for a replacement.
+Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the [historical suspended migration procedure](docs/evidence/suspended-profile-rollout/README.md).
 
 ## What the city does
 
-1. The test author commits only `main_test.go` in the `tests` worktree. The source red check requires the committed baseline file to be an exact byte prefix, rejects additional paths, and expects exactly the named flat test (no subtests) to fail with the selected task’s marker. The existing live image predates the exact-prefix and flatness checks. A passing test, build error, or unrelated test failure is not a valid red result.
+1. The test author commits only `main_test.go` in the `tests` worktree. The source red check requires the committed baseline file to be an exact byte prefix, rejects additional paths, and expects exactly the named flat test (no subtests) to fail with the selected task’s marker. A passing test, build error, or unrelated test failure is not a valid red result.
 2. The red check fast-forwards the separate `implementation` worktree to the accepted test commit. Only then can the implementer claim its bead. The implementer commits a `main.go`-only change on top of that exact test commit.
 3. The green check tests a clean export of the commit, builds the CLI, and runs an independent set of inputs and exit-code checks. It rejects edits to the accepted tests, any other committed path, and unexpected worktree changes. A failed gate does not generate another model attempt or advance to review.
 
@@ -69,6 +69,21 @@ Each run’s worktrees, `manifest.json`, `dispatch.json`, and `artifacts/` live 
 To inspect an **existing** run safely, use its recorded ID with `status`, `wait RUN_ID --timeout 10s` and, after pass, `review` as above. An already-completed run settles from authoritative state and green evidence without watching. These observation commands do not prepare, dispatch or cancel work; do not run `prepare` or `launch` just to inspect it.
 
 If a gate fails, `status` shows the outcome and the worktrees are retained for diagnosis. A new run starts from `main`, not from a failed branch. For a comparison, pass the recorded base SHA to `pilot-run prepare` and compare the manifest’s config checksum too. A fresh volume creates its own rig-registration commit; its `main` is not necessarily the recorded base, even with the same Go source.
+
+### Cursor effort before a profile change
+
+Gas City workers use the container’s `cursor-agent`, not the host’s Pi extension. The [approved pilot profile](profiles/composer-pilot-v1.json) requests `composer-2.5` without an effort suffix. No change is needed for that baseline.
+
+For comparison, Pi 1.10.0 reported these **host** mappings for its `cursor` provider:
+
+| Model | Pi `minimal` requests | Pi `xhigh` requests |
+| --- | --- | --- |
+| GPT-6.2 Sol and GPT-6.3 Astra | `low` | `max` |
+| GPT-6 Luna | `none` | `max` |
+
+`/adaptive status` shows the current host mapping. The extension blocks Max aliases on adaptive routes only. It does not guard factory dispatch or establish that a CLI `-xhigh` slug means Max.
+
+Before proposing a different Cursor worker, check the installed container CLI version and its model roster for the intended account. Record the exact slug, evidence for the requested effort, and the applicable pool and pricing. If effort or cost is unclear, stop before dispatch. Keep premium acceleration disabled and get owner approval for any profile change. Record served effort and billing as unknown unless independently verified.
 
 ### Cursor model attribution (offline)
 
@@ -125,41 +140,23 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 - **Complete `hold/incident.json`:** preserve the incident, `last-cli`, native-suspend log, run manifest/dispatch, gate results and worktree state. Verify the original workflow ID, claimed leaf and whether it already committed; check the provider condition and allowance without a paid probe. With work reconciled and authority to recover, `cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` (use the absolute guard path above) archives the incident under `history/`. Verify history and native suspension. Clearing the incident does not release session holds. Before resuming, use `gc session list --state all --json` and the recorded workflow/leaf to identify any held sessions needed for recovery; verify unrelated smoke sessions remain suspended. If a required held session cannot be identified unambiguously, stay paused rather than waking by role or alias. Once the incident is reconciled, run `gc resume --json`. City resume does not clear individual holds: recheck session state, then run `gc session wake EXACT_SESSION_ID --json` only for required sessions that are still held. Leave unrelated sessions suspended. Observe the **original** run with a bounded wait. Never re-sling to get around a hold. Child exit 129 is held conservatively; wrapper HUP is not proof of child success.
 - **`inflight/` or incomplete `hold/`:** could be an active CLI or a crash before its result was recorded. Stop as above. An empty marker, an available lock, and the absence of `incident.json` are not proof of failure or success. Do not use `clear`, manufacture an incident, or delete the marker. Preserve the entire guard state and work evidence with restricted permissions. If there is unaccounted-for work, ambiguous spend, or a live descendant, leave the latch in place. Manual repair requires an explicit operator decision. In an exclusive maintenance window, hold the launcher's `launch.lock` and the guard's existing `lock` with nonblocking `flock` (never unlink a lock); recheck native suspension, stopped runtimes and unchanged state **under the locks**. Archive the original marker by same-filesystem rename to a unique, never-overwritten history directory together with `last-cli` and a record of the evidence, operator, reason, and unresolved outcome. If verification or archival fails, retain the deny state and stop. Verify the archive and that native suspension remains set before releasing the locks. Do not resume as part of repair. This exceptional manual repair has not been rehearsed on production.
 
-**Paired recreation or rollback:** Follow the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Do not swap in the source-built opt-in target: it changes the gate and baked template. Do not roll back to the prior live image alone: its baked launcher differs from the actual installed preimage. Use the two pinned images and the paired Compose override; stop, verify suspension, save the stock config preimage (reuse the saved stock backup if already guarded), pair and verify the config while stopped, then use **create → inspect → start**. Preserve both volumes and incident history. Verify the full provider route, health, existing completed run and absence of new worker starts while suspended. Never bypass pending work or an unresolved guard incident by restoring the unguarded launcher.
+**Historical paired recreation or rollback (retired factory only):** Follow the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Do not swap in the source-built opt-in target: it changes the gate and baked template. Do not roll back to the prior live image alone: its baked launcher differs from the actual installed preimage. Use the two pinned images and the paired Compose override; stop, verify suspension, save the stock config preimage (reuse the saved stock backup if already guarded), pair and verify the config while stopped, then use **create → inspect → start**. Preserve both volumes and incident history. Verify the full provider route, health, existing completed run and absence of new worker starts while suspended. Never bypass pending work or an unresolved guard incident by restoring the unguarded launcher.
 
 ## Option C and Composer profile: fresh volumes
 
-Use the qualified local image listed in [the image pins](docs/evidence/suspended-profile-rollout/README.md#exact-local-images-linux-arm64), not the stock Compose build. If rebuilding the recorded derivative on Docker Desktop arm64, start with the pinned guarded base (tag `gascity-worker-guard-exact:20261208-candidate`). Build the final stage of the combined Option C/profile Dockerfile, then the protected gate-path layer. The gate-path builder accepts only the exact pinned profile parent; if a rebuild does not reproduce it, load the pinned parent or qualified final image. Do not substitute the intermediate image or bypass the pin.
+Use the [qualified local image](FACTORY_SETUP.md#load-the-image-on-a-new-host), not the stock build. To reproduce the recorded derivative, use the [pinned images and gate-path builder](docs/evidence/suspended-profile-rollout/README.md#exact-local-images-linux-arm64). If the exact parent image is unavailable, load the qualified final image or qualify a new candidate; do not substitute the intermediate image or bypass the pin. The suspended in-place migration and its Tier C checks are retired; the procedure at commit `053a344` is historical.
 
-```bash
-(
-  set -euo pipefail
-  d=(docker --context desktop-linux)
-  base=gascity-worker-guard-exact:20261208-candidate
-  test "$("${d[@]}" image inspect -f '{{.Id}}' "$base")" = \
-    sha256:da1706de4ce53edc8fc113b5e0f37d1f6b1551d4055bdcdda08d929cac31acfc
-  context=$(mktemp -d)
-  cp infra/option-c/{layout.patch,pack.toml,verification.sh} "$context/"
-  cp infra/pilot-profile/{profile.patch,validate-profile.py} profiles/composer-pilot-v1.json "$context/"
-  awk '1' infra/option-c/Dockerfile infra/pilot-profile/Dockerfile.append > "$context/Dockerfile"
-  "${d[@]}" build --builder desktop-linux --platform linux/arm64 --network none --pull=false \
-    --tag gascity-factory-option-c:profile-parent "$context"
-  image=$(bash infra/pilot-profile/build-gate-paths.sh)
-  test "$image" = sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
-  "${d[@]}" image tag "$image" gascity-factory-option-c:composer-pilot-v1
-)
-```
-
-For a replacement, choose a new project name with no containers or volumes. Keep launches frozen and do not copy the login or create model sessions during preflight. Set `GASCITY_FACTORY_IMAGE` to the exact qualified ID (rehearse and qualify any different result before use):
+Choose an unused project name with no containers or volumes. Keep launches frozen and do not copy Cursor login state or create model sessions during preflight. Set `NEW_PROJECT` to the name you chose and `QUALIFIED_IMAGE` to the exact local image ID. Pass `-p "$NEW_PROJECT"` on every Compose command for the replacement through qualification. On the current factory host:
 
 ```sh
-export COMPOSE_PROJECT_NAME=NEW_PROJECT
-export COMPOSE_FILE=compose.yaml:infra/compose-qualified.yaml
-export GASCITY_FACTORY_IMAGE=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
-docker --context desktop-linux compose up --no-build --pull never -d --wait city
+GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
+  docker --context desktop-linux compose -p "${NEW_PROJECT:?Set an unused project name}" \
+  -f compose.yaml -f infra/compose-qualified.yaml up --no-build --pull never -d --wait city
 ```
 
-Before copying the login or releasing dispatch, compare the created container's `.Image` (`docker inspect`) with `GASCITY_FACTORY_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to `shasum -a 256 profiles/composer-pilot-v1.json` in the reviewed checkout. This validator checks the protected pack, absolute check paths and resolved worker provider command; confirm `/opt/factory/pilot-workflow/cursor-guard` is executable and its `status` is clear. Run the four `gc doctor` checks from the [operator policy](docs/OPERATOR_POLICY.md#restore). Stop on any mismatch. Only then enable model access and run the qualifying pilot with `wait` and `review`; a passing pilot alone does not establish image, gate, profile or guard identity.
+Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to `shasum -a 256 profiles/composer-pilot-v1.json` in the checkout. The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
+
+After qualification, set the top-level `name:` in [`compose.yaml`](compose.yaml) to the value of `NEW_PROJECT` and update the [current factory designation](FACTORY_SETUP.md#current-factory). If the image changed, update the default `city.image` pin in `compose.yaml` to `QUALIFIED_IMAGE` too. Clear any rehearsal overrides from the shell and `.env`, then verify that `docker compose config` shows the new project name and qualified image ID before using plain Compose commands.
 
 ## Operator-only helper rollout and rollback
 
@@ -174,14 +171,12 @@ For a future reviewed CLI-only replacement (run from the repo root; do not overw
 
 To roll back **only this helper**, select the recorded root-owned backup (set `BACKUP` to its exact path inside the container). Require an unused rollback staging path. As root, `cp -p "$BACKUP" /tmp/pilot-run.rollback`, verify the staged checksum against the recorded pre-install hash, run `bash -n /tmp/pilot-run.rollback`, and check owner/mode and same-filesystem placement as above. Then `mv /tmp/pilot-run.rollback /opt/factory/pilot-workflow/pilot-run`; verify the restored hash, symlink, health and existing-run `status`. Do not restore the whole workflow directory or change live config/state. The root backup, like the replacement, is in the container’s writable layer; preserve it separately before recreation. Rollback is available by this file-replacement method; an actual rollback/reinstall cycle was not part of the completed verification.
 
-## Reproduce the setup
+## Restart or rehearse
 
-Host `infra/pilot-workflow/pilot-run` already contains the reviewed helper. The Dockerfile copies the workflow directory into the image and creates the command symlink, so a future authorized rebuild includes it without relying on the running container’s replacement. The operator-only install did not update the existing image: recreating from that old image would revert the helper. A CLI-only update needs no `install-config`; use it only when installing formula/template changes.
+**First `up` on the existing factory:** The new default selects the qualified image by ID instead of by tag. Compose will recreate the controller even though the image and volumes are unchanged. Stop new launches, settle active workflows, and close or durably suspend idle model sessions before running `up`. Gas City can resume sleeping sessions after a restart.
 
-Fresh volumes seed their config from the qualified image using the [fresh-volume procedure](#option-c-and-composer-profile-fresh-volumes). Do not install stock formulas on a qualified factory. Before changing an existing factory, freeze new launches, settle open workflows and unresolved dispatches, and close or durably suspend model sessions; a sleeping session can resume after restart. Follow the [operator policy](docs/OPERATOR_POLICY.md#upgrades) for upgrades.
+`docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For upgrades, settle work before changing the image or configuration and [qualify the replacement image before selecting it](FACTORY_SETUP.md#load-the-image-on-a-new-host). Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
 
-Gas City 1.5.1 counts the native deterministic control dispatcher as a session, so the workspace cap is two: dispatcher plus one model seat. The helper only launches one pilot workflow at a time.
-
-The image verifies and extracts two skills from a pinned Superpowers revision: test-driven development and verification before completion. Gas City 1.5.1 does not copy skills into Cursor’s discovery directories. The role instructions instead tell Cursor to read the pinned `SKILL.md` files directly from `/opt/factory/pilot-workflow/skills/`. The stock Superpowers formula and CE are not imported.
+Gas City counts the deterministic control dispatcher as a session, so the workspace cap is two: dispatcher plus one model seat. The helper launches one pilot workflow at a time. The current image keeps the pinned test-driven development and verification skills under `/opt/factory/skills/`; it does not import the stock Superpowers workflow or Compound Engineering.
 
 Run `bash infra/tests/rehearse-pilot.sh` for the gates, `bash infra/tests/rehearse-pilot.sh isolation` for scope and failed-run isolation, or `bash infra/tests/rehearse-pilot.sh restart` for the restart drill. These replace Cursor with a fixture in a disposable container with no network or access to live volumes. The isolation suite rejects a test edit and a separate non-test out-of-scope file, retains failed commits plus injected dirty/untracked residue, then checks that a successor starts clean at the same base/profile/config and passes without inheriting either failed commit. Failed runs remain unreviewable and `main` remains unchanged. This is engineering isolation for the disposable pilot, not a hostile-worker sandbox. The restart drill restarts after the implementer claims its bead but before it writes anything; it checks that a second launch is refused and the original workflow reaches a reviewable commit. It does not establish recovery from partial edits or an unreported commit.

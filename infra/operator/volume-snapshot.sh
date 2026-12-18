@@ -4,7 +4,7 @@ set -euo pipefail
 umask 077
 
 context=${DOCKER_CONTEXT:-desktop-linux}
-project=${COMPOSE_PROJECT:-gascity-factory}
+project=${COMPOSE_PROJECT:-gascity-factory-clean-v1}
 archive_image=
 archive_home=0
 skip_archive=0
@@ -19,7 +19,7 @@ attach_pid=
 usage() {
     printf '%s\n' 'usage: volume-snapshot.sh [options]' '' \
         '  --context NAME          Docker context (default: desktop-linux)' \
-        '  --project NAME          Source Compose project (default: gascity-factory)' \
+        '  --project NAME          Source Compose project (default: gascity-factory-clean-v1)' \
         '  --backup-dir PATH       New output directory (default: ~/.local/state/gascity/backups/<utc-ts>)' \
         '  --archive-image ID      Inspected local GNU tar image, full sha256 ID; required for tar operations' \
         '  --archive-home          Also archive city-home' \
@@ -81,7 +81,8 @@ home_worker_sockets_json=$(jq -nc --args '$ARGS.positional' "${home_worker_socke
 check_destination() {
     local target=$1 role=$2 names
     [[ $target =~ ^[a-z0-9][a-z0-9_-]*_city-${role}$ &&
-        $target != "${project}_city-$role" && $target != "gascity-factory_city-$role" ]] ||
+        $target != "${project}_city-$role" && $target != "gascity-factory_city-$role" &&
+        $target != "gascity-factory-clean-v1_city-$role" ]] ||
         die "invalid clone destination: $target (expected a distinct non-live Compose project)"
     names=$(job_control volume ls --format '{{.Name}}') || die 'cannot list volumes to check clone destination'
     [[ $'\n'$names$'\n' != *$'\n'"$target"$'\n'* ]] || die "clone destination $target already exists"

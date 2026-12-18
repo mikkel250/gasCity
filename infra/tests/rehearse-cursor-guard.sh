@@ -50,7 +50,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-docker compose -p "$project" build city > "$evidence/build.log" 2>&1
+docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city > "$evidence/build.log" 2>&1
 image=$(docker image inspect "$project-city" --format '{{.Id}}')
 printf '%s %s %s %s %s %s\n' "$image" "$layout" "$mode" "$cycle" "$construction" "$task" > "$evidence/control.txt"
 # Shadow the builtin executable name without replacing the fake underlying CLI.

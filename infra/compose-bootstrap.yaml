@@ -1,0 +1,10 @@
+# Stock bootstrap for offline rehearsals. Always pass -p with a non-live project name:
+# COMPOSE_PROJECT_NAME overrides the default name below.
+name: gascity-stock-bootstrap
+
+services:
+  city:
+    image: ${COMPOSE_PROJECT_NAME}-city:latest
+    build:
+      context: .
+      dockerfile: infra/Dockerfile
