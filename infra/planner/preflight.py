@@ -150,7 +150,7 @@ def main():
             raise ValueError('checkout must be a directory')
         draft = json.loads(args.plan.read_text(encoding='utf-8'), object_pairs_hook=unique_json_object)
         packs = preflight(draft, checkout)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         parser.exit(2, f'preflight: {exc}\n')
     print(json.dumps(packs, indent=2, sort_keys=True))
 

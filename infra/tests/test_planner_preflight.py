@@ -118,6 +118,14 @@ class PlannerPreflightTests(unittest.TestCase):
     def test_reject_missing_context(self):
         self.reject([{**bead('A', 'a.go'), 'context': ' '}], 'context')
 
+    def test_reject_deeply_nested_json(self):
+        depth = 300_000
+        self.plan.write_text('[' * depth + ']' * depth, encoding='utf-8')
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertTrue(result.stderr.startswith('preflight:'), result.stderr)
+        self.assertEqual(result.stdout, '')
+
 
 if __name__ == '__main__':
     unittest.main()
