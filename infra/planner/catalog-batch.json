@@ -1,0 +1,8 @@
+[
+  {"id": "C1", "needs": [], "files": ["main.go", "code.go"], "acceptance": "Extract a reusable validator without changing legacy stdout, stderr or exit codes.", "context": "Use run and the existing table tests."},
+  {"id": "C2", "needs": [], "files": ["batch.go"], "acceptance": "Split an io.Reader into records without validation. Handle empty input, CRLF and final unterminated lines.", "context": "Keep record splitting separate from code validation."},
+  {"id": "C3", "needs": ["C1", "C2"], "files": ["batch.go"], "acceptance": "Continue after invalid records. Emit valid codes in input order and numbered diagnostics for invalid records.", "context": "Use the shared validator from C1 and record splitting from C2."},
+  {"id": "C4", "needs": ["C3"], "files": ["batch.go"], "acceptance": "Propagate reader and writer failures. Exit nonzero without reporting subsequent records as handled.", "context": "Inject failing io.Reader and io.Writer in public tests."},
+  {"id": "C5", "needs": ["C4"], "files": ["main.go"], "acceptance": "Wire exact --batch with stdin/stdout/stderr, reject extra arguments and preserve legacy invocation.", "context": "Use the existing entrypoint and batch function."},
+  {"id": "C6", "needs": ["C5"], "files": ["main.go"], "acceptance": "Add standalone --help listing both supported forms without reading stdin.", "context": "Use command dispatch and the Phase 1a help behavior."}
+]
