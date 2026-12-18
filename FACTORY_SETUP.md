@@ -54,7 +54,7 @@ docker compose exec -T -w /factory/city city gc session list
 docker compose exec -T -w /factory/pilot city go test -count=1 ./...
 ```
 
-Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse the stock bootstrap, use `docker compose -p gascity-stock-bootstrap -f compose.yaml -f infra/compose-bootstrap.yaml up --build -d --wait`. Always pass `-p` with an unused disposable project name so `COMPOSE_PROJECT_NAME` cannot select the live project. Use the same project name and files for each rehearsal command.
+Expect a healthy `city` service, `first-factory` HQ and the `pilot` rig at `/factory/pilot`, passing config and Go checks, and no chat sessions before you open one. These checks do not require a Cursor login or send a model prompt. To rehearse the stock bootstrap, use `docker compose -p gascity-stock-bootstrap -f compose.yaml -f infra/compose-bootstrap.yaml up --build -d --wait`. Always pass `-p` with an unused disposable project name on every stock command, including cleanup, so `COMPOSE_PROJECT_NAME` (including one in `.env`) cannot select the live project. Use the same project name and files for each rehearsal command. Keep `--build` to refresh the stock image.
 
 ### Connect the model
 

@@ -26,11 +26,11 @@ bash infra/operator/volume-snapshot.sh --context desktop-linux --project PROJECT
 
 - GNU tar can't archive Unix sockets. If the helper reports a stale Cursor `worker.sock` in `city-home`, rerun with `--omit-home-worker-socket .cursor/projects/PROJECT/worker.sock`, once per socket.
 - The helper refuses exited helper containers it can't account for. Pass `--allow-exited-helper FULL_ID` for leftover one-shot jobs, or remove containers you created that you no longer need.
-- If the helper still refuses or Docker or tar fails, resolve the error before retrying. Do not change or delete the project's volumes without complete archives and a valid helper manifest containing matching hashes and the controller image ID.
+- If the helper still refuses or Docker or tar fails, resolve its reported blocker and retry. Don't bypass its active-mount or tar warning checks. Do not change or delete the project's volumes without complete archives and a valid helper manifest containing matching hashes and the controller image ID.
 
 ### Back up retained rehearsal volumes
 
-The Option C, pilot-profile and exact worker-guard rehearsals can leave anonymous volumes after removing their controllers. Back up each retained volume separately by its exact ID. Use the `data` and `home` IDs printed by the rehearsal, not the live volume names. Set `CONTEXT` to the Docker context used for that rehearsal, `ROLE` to `data` or `home`, `VOLUME` to the corresponding ID, and `ARCHIVE_IMAGE_ID` to the inspected local tar image ID from that context. Use this procedure only for anonymous volumes without a controller. Run it on a quiescent Docker context and keep other containers stopped until backup and cleanup are finished, including containers that might bind-mount part of the volume tree. If you cannot quiesce the context, keep the volumes.
+The Option C, pilot-profile and exact worker-guard rehearsals can leave anonymous volumes after removing their controllers. Back up each retained volume separately by its exact ID. Use the `data` and `home` IDs printed by the rehearsal, not the live volume names. Set `CONTEXT` to the Docker context used for that rehearsal, `ROLE` to `data` or `home`, `VOLUME` to the corresponding ID, and `ARCHIVE_IMAGE_ID` to the inspected local tar image ID from that context. Use this procedure only for anonymous volumes without a controller. Run it on a quiescent Docker context: stop all containers and keep them stopped until backup and cleanup are finished. This rules out active bind mounts into the volume tree as well as named volume mounts. If you cannot quiesce the context, keep the volumes.
 
 ```sh
 (
@@ -43,9 +43,9 @@ The Option C, pilot-profile and exact worker-guard rehearsals can leave anonymou
   case $VOLUME in *[!0-9a-f]*) echo 'Expected a hex volume ID' >&2; exit 1 ;; esac
   test "${#VOLUME}" -eq 64
   docker --context "$CONTEXT" volume inspect "$VOLUME" >/dev/null
-  users=$(docker --context "$CONTEXT" ps --quiet)
+  users=$(docker --context "$CONTEXT" ps --quiet) || exit 1
   if [ -n "$users" ]; then
-    printf 'Docker context still has running containers: %s\n' "$CONTEXT" >&2
+    printf 'Docker context still has active containers: %s\n' "$CONTEXT" >&2
     exit 1
   fi
   backup_root="$HOME/.local/state/gascity/backups"
@@ -78,34 +78,38 @@ Delete only the volume whose ID matches `source_volumes` in its verified manifes
 
 ## Restore
 
-From the repo root, set `BACKUP_DIR` to the verified full snapshot, `RESTORE_PROJECT` to an unused Compose project name, and `ARCHIVE_IMAGE_ID` to a local GNU tar image as above. Keep the original volumes intact. Run this block as a unit: the controller starts only after both archives have been verified and extracted. If the restore fails, use a different unused project name for any retry.
+From the repo root, set `BACKUP_DIR` to the verified snapshot, `RESTORE_PROJECT` to an unused Compose project name, and `ARCHIVE_IMAGE_ID` to a local GNU tar image as above. Keep the original volumes intact. Verify every recorded archive hash before creating any volumes, then extract the archived roles. A data-only snapshot restores `city-data` only; it does not restore the Cursor login. Run the block below as a unit: the controller starts only after archives have been verified and extracted. If the restore fails, use a different unused project name for any retry.
 
 ```sh
 (
   set -eu
   : "${BACKUP_DIR:?}" "${RESTORE_PROJECT:?}" "${ARCHIVE_IMAGE_ID:?}"
-  sums=$(jq -er '.archive_sha256 | [.data, .home] |
+  cd "$BACKUP_DIR"
+  checksums=$(jq -er '.archive_sha256 | objects |
+    select(keys == ["data"] or keys == ["data", "home"]) |
     select(all(.[]; type == "string" and test("^[0-9a-f]{64}$"))) |
-    "\(.[0])  city-data.tar.gz\n\(.[1])  city-home.tar.gz"' "$BACKUP_DIR/manifest.json")
-  (cd "$BACKUP_DIR" && printf '%s\n' "$sums" | shasum -a 256 -c -)
-  image=$(jq -er '.controller_image | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' "$BACKUP_DIR/manifest.json")
+    to_entries[] | "\(.value)  city-\(.key).tar.gz"' manifest.json)
+  printf '%s\n' "$checksums" | shasum -a 256 -c -
+  roles=$(printf '%s\n' "$checksums" | awk '{sub(/\.tar\.gz$/, "", $2); print $2}')
+  image=$(jq -er '.controller_image | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' manifest.json)
   docker --context desktop-linux image inspect "$image" >/dev/null
   export GASCITY_FACTORY_IMAGE="$image"
   compose() { docker --context desktop-linux compose -p "$RESTORE_PROJECT" -f compose.yaml -f infra/compose-qualified.yaml "$@"; }
   existing=$(compose ps --all --quiet)
   volumes=$(docker --context desktop-linux volume ls --format '{{.Name}}')
   test -z "$existing"
-  for role in data home; do
-    if printf '%s\n' "$volumes" | grep -Fxq -- "${RESTORE_PROJECT}_city-$role"; then exit 1; fi
+  for role in city-data city-home; do
+    if printf '%s\n' "$volumes" | grep -Fxq -- "${RESTORE_PROJECT}_${role}"; then exit 1; fi
   done
-  for role in data home; do
+  for role in $roles; do
+    volume="${RESTORE_PROJECT}_${role}"
     docker --context desktop-linux volume create \
       --label "com.docker.compose.project=$RESTORE_PROJECT" \
-      --label "com.docker.compose.volume=city-$role" "${RESTORE_PROJECT}_city-$role"
+      --label "com.docker.compose.volume=$role" "$volume"
     docker --context desktop-linux run --rm -i --pull never --network none --user 0:0 \
-      --mount "type=volume,source=${RESTORE_PROJECT}_city-$role,target=/tree,volume-nocopy" \
+      --mount "type=volume,source=$volume,target=/tree,volume-nocopy" \
       "$ARCHIVE_IMAGE_ID" tar --extract --gzip --file=- --directory=/tree --numeric-owner --same-owner \
-      --same-permissions --acls --xattrs '--xattrs-include=user.*' < "$BACKUP_DIR/city-$role.tar.gz"
+      --same-permissions --acls --xattrs '--xattrs-include=user.*' < "${role}.tar.gz"
   done
   compose up --no-build --pull never -d --wait city
   compose exec -T -w /factory/city city gc doctor --check config-valid,config-refs,config-semantics,controller

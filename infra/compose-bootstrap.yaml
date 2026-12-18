@@ -1,4 +1,5 @@
-# Explicit stock bootstrap for offline rehearsals; do not use on live volumes.
+# Stock bootstrap for offline rehearsals. Always pass -p with a non-live project name:
+# COMPOSE_PROJECT_NAME overrides the default name below.
 name: gascity-stock-bootstrap
 
 services:

@@ -30,7 +30,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Prefer native Gas City capabilities.** Use small deterministic scripts for mechanical gaps. Do not build parallel orchestration or bespoke experiment platforms.
 - **Be honest about gaps.** If a verified limitation means an invariant (§4.1) can't be met, say so plainly and pick the best available approach. Don't present an approximation as complete. Changing an invariant itself needs the owner.
 - **Factory state is disposable.** Snapshot before destructive changes (`docs/OPERATOR_POLICY.md`), then proceed. Never overwrite or expose credentials.
-- **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository permissions, merge behavior, or any invariant in §4.1.
+- **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository access or merge settings, publishing beyond feature branches and PRs, or changing any invariant in §4.1. See [AGENTS.md](AGENTS.md#hard-stops-ask-the-owner-first) for the full approval list.
 - **Spend rule:** Spend included quota productively when it speeds up the build or buys a real decision; avoid unnecessary or uncalibrated spend. Default to no-model rehearsals for mechanics. Every real model run should serve a milestone or decision, stay within included allowance, and be recorded by run ID.
 - **Host operator and delegates (not factory workers):** The owner selects the supervising Pi session model. `AGENTS.md` governs when that session works directly, when it delegates, and when it consults **Astra** or **Opus**. Give delegates the goal, boundaries, relevant history, files and verification. Host model choices do not change factory worker profiles or spending rules.
 
@@ -65,7 +65,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Operator wait helper:** `pilot-run wait RUN_ID --timeout DURATION` is implemented and installed in the running container (82 unit assertions passed; fresh event arrival and cursor continuity across event-store rotation remain unverified).
 - **No-model rehearsals passed:** `gates` (5 cases), `isolation` (unauthorized test edit, non-test out-of-scope file, clean successor retaining failed residue, `main` unchanged), `catalog` (3 tasks + 2 oracle rejections), and `restart` (claimed-stage restart recovery).
 
-### 2.4 Provider-error stopping: installed while suspended; dispatch not released
+### 2.4 Provider-error stopping: verified while suspended before Phase 1a cutover
 - **Observed bug:** Unguarded `probe-provider-error.sh quota` saw two automatic `composer-2.5` CLI starts ~31s apart from one workflow launch while pending. Formula `max_attempts = 1` does **not** cap provider startup retries.
 - **Root cause of slung-root recovery failure:** `pilot-run launch` used `gc sling pilot-test-author <formula>`, which sets `gc.routed_to = "pilot-test-author"` on the **workflow root**. After restart, the controller reopened the unassigned root, and the test author's post-close drain call claimed it.
 - **Mechanics verified offline before installation:**
@@ -76,7 +76,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Installed:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate. The [installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was verified while suspended on December 8. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Agents may release dispatch within included allowance (`AGENTS.md`).
 
 ### 2.5 Not yet built or verified
-- Planner, deterministic risk classifier, context packs, multi-bead batch, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
+- Live multi-bead planner and dispatch, deterministic risk classifier, context packs, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
 ### 2.6 Next action
 Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). Option C and `composer-pilot-v1` are now the [current factory](FACTORY_SETUP.md). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13).
