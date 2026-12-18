@@ -17,7 +17,7 @@ The [volume pairing helper](../../../infra/option-c/config-pair.py) adds the pro
 
 ## Reproduce offline
 
-From the repository root on the Docker Desktop Linux ARM64 context with the pinned images already present:
+Run these commands from a separate checkout at [`94060bc`](https://github.com/mikkel250/gasCity/tree/94060bcba3dd00cafada429967f2f4bd2240654f0f0923b8ac74e21cdbd2ba6b), where all three historical source manifests still match. Later changes to Compose and rehearsal cleanup are not part of this replay. Use the Docker Desktop Linux ARM64 context with the pinned images already present.
 
 ```bash
 python3 -B -m unittest discover -s infra/tests -p test_option_c_config_pair.py -v

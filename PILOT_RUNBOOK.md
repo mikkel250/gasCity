@@ -171,7 +171,9 @@ To roll back **only this helper**, select the recorded root-owned backup (set `B
 
 ## Restart or rehearse
 
-`docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For an upgrade, [build or obtain and qualify the replacement image before selecting it](FACTORY_SETUP.md#load-the-image-on-a-new-host). Stop new launches and settle existing workflows before changing the image or configuration. Close or durably suspend idle model sessions, including smoke sessions; Gas City can resume sleeping sessions after a restart. Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
+**First `up` on the existing factory:** The new default selects the qualified image by ID instead of by tag. Compose will recreate the controller even though the image and volumes are unchanged. Stop new launches, settle active workflows, and close or durably suspend idle model sessions before running `up`. Gas City can resume sleeping sessions after a restart.
+
+`docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For upgrades, settle work before changing the image or configuration and [qualify the replacement image before selecting it](FACTORY_SETUP.md#load-the-image-on-a-new-host). Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
 
 Gas City counts the deterministic control dispatcher as a session, so the workspace cap is two: dispatcher plus one model seat. The helper launches one pilot workflow at a time. The current image keeps the pinned test-driven development and verification skills under `/opt/factory/skills/`; it does not import the stock Superpowers workflow or Compound Engineering.
 

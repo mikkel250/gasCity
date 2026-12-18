@@ -50,7 +50,8 @@ The Option C, pilot-profile and exact worker-guard rehearsals can leave anonymou
   fi
   backup_root="$HOME/.local/state/gascity/backups"
   mkdir -p "$backup_root"
-  cd "$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-rehearsal.XXXXXXXX")"
+  backup_dir=$(mktemp -d "$backup_root/$(date -u +%Y%m%dT%H%M%SZ)-rehearsal.XXXXXXXX")
+  cd "$backup_dir"
   archive="city-$ROLE.tar.gz"
   if ! docker --context "$CONTEXT" run --rm --pull never --network none --user 0:0 \
       --mount "type=volume,source=$VOLUME,target=/src,readonly,volume-nocopy" \

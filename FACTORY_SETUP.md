@@ -41,6 +41,8 @@ A checkout alone cannot reproduce the qualified image. If no export is available
 
 ### Start and verify
 
+On the existing factory, the first `up` with this default recreates the controller. Follow the [restart precautions](PILOT_RUNBOOK.md#restart-or-rehearse) first.
+
 From the repo root, after the pinned image is available:
 
 ```sh
