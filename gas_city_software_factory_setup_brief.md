@@ -330,7 +330,7 @@ Invariants live in §4.1. The owner-selected host session supervises the work. `
 - Keep model routing, caps, and concurrency in versioned profiles—never hardcoded into scripts or prompts.
 - Do not create backlog automatically; workers/reviewers propose, planner decides.
 - Inspect actual config and evidence before acting; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
-- Consult a frontier model (Astra or Opus, both for the highest-stakes calls) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
+- Consult a frontier model (currently Opus; `AGENTS.md` sets which one) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
 - Never read hidden oracle contents; pass/fail only.
 
 ## 16. References
