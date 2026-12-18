@@ -1,0 +1,159 @@
+#!/bin/bash
+# Synthetic worker and deterministic check for the network-none rehearsal only.
+set -euo pipefail
+
+city=/factory/city
+repo=/factory/pilot
+seed=2aff2b21b6a5fb9d9b192013db169ab83738b9b6
+self=/rehearsal/fixture
+export PATH="/usr/local/go/bin:$PATH"
+export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
+
+gc_city() { gc --city "$city" "$@"; }
+fail() {
+    printf 'Catalog rehearsal: %s\n' "$*" >&2
+    if [[ -n ${run:-} && -n ${stage:-} ]]; then printf '%s\n' "$*" > "$run/$id/$stage.error"; fi
+    exit 1
+}
+
+locate() {
+    [[ $(pwd -P) =~ ^(/factory/catalog-rehearsals/[a-z-]+)/C([1-6])/(red|green)$ ]] || fail 'unexpected work directory'
+    run=${BASH_REMATCH[1]}
+    n=${BASH_REMATCH[2]}
+    stage=${BASH_REMATCH[3]}
+    id=C$n
+    test_file="catalog_c${n}_test.go"
+    marker="REHEARSAL_C${n}"
+    mode=$(<"$run/mode")
+}
+
+edit_fixture() {
+    locate
+    mapfile -t files < <(jq -r '.[]' <<< "$CATALOG_FILES")
+    if [[ $mode == timeout && $id == C2 && $stage == red ]]; then
+        exec sleep 60
+    fi
+    if [[ $stage == red ]]; then
+        if [[ $mode == red && $id == C2 ]]; then
+            printf 'package main\nimport "testing"\nfunc Test%s(t *testing.T) {}\n' "$id" > "$test_file"
+        else
+            {
+                printf 'package main\nimport ("os"; "bytes"; "testing")\nfunc Test%s(t *testing.T) {\n' "$id"
+                printf 'for _, path := range []string{%s} {\n' "$(printf '"%s",' "${files[@]}")"
+                printf 'b, err := os.ReadFile(path); if err != nil || !bytes.Contains(b, []byte("%s")) { t.Fatal("%s", path) }\n}}\n' "$marker" "$marker"
+            } > "$test_file"
+        fi
+        git add -- "$test_file"
+    else
+        for file in "${files[@]}"; do
+            [[ -e $file ]] || printf 'package main\n' > "$file"
+            printf '\n// %s\n' "$marker" >> "$file"
+        done
+        git add -- "${files[@]}"
+        if [[ $mode == green && $id == C2 ]]; then
+            printf '\n// Unauthorized test change\n' >> "$test_file"
+            git add -- "$test_file"
+        fi
+    fi
+    git commit -qm "Fixture $id $stage"
+}
+
+check() {
+    locate
+    mapfile -t files < <(jq -r --arg id "$id" '.[] | select(.id == $id) | .files[]' /rehearsal-packs.json)
+    ((${#files[@]})) || fail 'no implementation scope'
+    case "$stage" in
+        red) if ((n == 1)); then parent=$seed; else parent=$(<"$run/C$((n - 1))/green.sha"); fi ;;
+        green) parent=$(<"$run/$id/red.sha") ;;
+    esac
+    [[ $(<"$run/$id/$stage.worker") == ok ]] || fail "worker did not finish: $id $stage"
+    local sha file scratch rc=0
+    sha=$(git rev-parse HEAD)
+    [[ $(git rev-list --parents -1 "$sha") == "$sha $parent" ]] || fail "wrong parent: $id $stage"
+    mapfile -d '' -t changes < <(git diff --no-renames --name-only -z "$parent" "$sha")
+    ((${#changes[@]})) || fail 'empty commit'
+    if [[ $stage == red ]]; then
+        [[ ${#changes[@]} == 1 && ${changes[0]} == "$test_file" ]] || fail 'test scope violation'
+        ! git cat-file -e "$parent:$test_file" 2>/dev/null || fail 'test file already exists'
+    fi
+    for file in "${changes[@]}"; do
+        if [[ $stage == green ]]; then
+            printf '%s\n' "${files[@]}" | grep -Fxq -- "$file" || fail "implementation scope violation: $file"
+        fi
+        [[ $(git ls-tree "$sha" -- "$file") == '100644 blob '* ]] || fail "not a regular source file: $file"
+    done
+    scratch=$(mktemp -d)
+    trap 'rm -rf -- "$scratch"' EXIT
+    git archive "$sha" | tar -xf - -C "$scratch"
+    (cd "$scratch" && go test -count=1 -json ./...) > "$run/$id/$stage.jsonl" || rc=$?
+    if [[ $stage == red ]]; then
+        [[ $rc == 1 ]] && jq -es --arg test "Test$id" --arg marker "$marker" '
+            ([.[] | select(.Action == "fail" and .Test != null) | .Test] == [$test]) and
+            any(.[]; .Test == $test and .Action == "output" and (.Output | contains($marker)))
+        ' "$run/$id/$stage.jsonl" >/dev/null || fail "expected one red assertion: $id"
+        advance "$run/$id/green" "$parent" "$sha"
+    else
+        [[ $rc == 0 ]] && jq -es --arg test "Test$id" 'any(.[]; .Test == $test and .Action == "pass")' \
+            "$run/$id/$stage.jsonl" >/dev/null || fail "expected green suite: $id"
+        if ((n < 6)); then
+            for next in red green; do advance "$run/C$((n + 1))/$next" "$seed" "$sha"; done
+        fi
+    fi
+    printf '%s\n' "$sha" > "$run/$id/$stage.sha"
+    printf '%s %s\n' "$id" "$stage" >> "$run/passes"
+    rm -rf -- "$scratch"
+    trap - EXIT
+}
+
+advance() {
+    [[ $(git -C "$1" rev-parse HEAD) == "$2" && -z $(git -C "$1" status --porcelain) ]] || fail "unexpected next worktree: $1"
+    git -C "$1" merge -q --ff-only "$3"
+}
+
+case "${1:-}" in
+    --help) exit 0 ;;
+    --version) echo catalog-batch-fake-cursor; exit 0 ;;
+    --edit) edit_fixture; exit ;;
+esac
+# Checks launch directly from the claimed worktree; Cursor starts in a role seat.
+if [[ $(pwd -P) == /factory/catalog-rehearsals/* ]]; then check; exit; fi
+case "${GC_TEMPLATE:-${GC_AGENT:-}}" in
+    pilot-test-author*)
+        wanted=red
+        [[ $(pwd -P) == /factory/pilot-seats/test-author ]] || fail 'unexpected worker seat'
+        ;;
+    pilot-implementer*)
+        wanted=green
+        [[ $(pwd -P) == /factory/pilot-seats/implementer ]] || fail 'unexpected worker seat'
+        ;;
+    *) fail 'unexpected worker route' ;;
+esac
+printf '{"hook_event_name":"sessionStart","conversation_id":"%s"}\n' "$(< /proc/sys/kernel/random/uuid)" |
+    gc_city prime --hook >/dev/null
+printf '❯ \n'
+claim=$(gc_city hook --claim --drain-ack --json | jq -er .bead_id)
+bead=$(gc_city bd show "$claim" --json)
+dir=$(jq -er '.[0].metadata["gc.work_dir"]' <<< "$bead")
+cd "$dir"
+locate
+[[ $stage == "$wanted" ]] || fail 'mismatched worker route'
+mkdir "$run/$id/$stage.claim" || fail 'duplicate fixture attempt'
+printf '%s %s\n' "$id" "$stage" >> "$run/claims"
+printf '%s\n' "$claim" >> "$run/claim-ids"
+CATALOG_FILES=$(jq -cer '
+    .[0].metadata["catalog.files"] | fromjson |
+    select(type == "array" and length > 0 and all(.[]; type == "string"))
+' <<< "$bead") || fail "missing or invalid catalog.files scope on claimed bead $claim"
+seconds=45s
+[[ $mode != timeout ]] || seconds=2s
+result=ok
+CATALOG_FILES="$CATALOG_FILES" timeout --kill-after=1s "$seconds" "$self" --edit || result=$?
+printf '%s\n' "$result" > "$run/$id/$stage.worker"
+# Even a synthetic self-reported pass must not bypass the checker.
+gc_city bd update "$claim" --set-metadata gc.outcome=pass
+gc_city bd close "$claim" --reason "Offline fixture $id $stage"
+# The drain hook can return more work. Publish its complete reply for the launcher.
+drain="$run/$id/$stage.drain.json"
+gc_city hook --claim --drain-ack --json > "$drain.tmp"
+mv -- "$drain.tmp" "$drain"
+while IFS= read -r line; do :; done

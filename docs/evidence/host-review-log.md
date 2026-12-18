@@ -115,4 +115,13 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 
 ## Record new attempts
 
-From December 17, 2026, log only required independent reviews (see `AGENTS.md`), one line each: date, PR or diff, requested model and effort, result (findings by severity, or none), and a link. Optional Astra consultations don't need an entry. Entries above that date are history.
+Use the receipt requirements in [`AGENTS.md`](../../AGENTS.md#models-and-routing-host-side) for new reviews and consultations. Entries above are history.
+
+**2026-12-18 — Catalog Phase 1b design consultation retry.** Owner confirmed restored prepaid credit. Same design input at `ea6b015`; requested `pi-claude-cli/claude-opus-5-5:high`, served model, turnaround and cost unknown. Run `65a8d489-92bf-4f63-87c3-3e8d01e0e124` completed. Both consultants favor one aborting scope, a serial accepted-SHA chain and separate worker/checker bounds. Opus identified missing-API red assertions, fixed file scopes and fixed parent/result paths in the live Phase 1a checks; inspection confirms those limits. These are deferred to the real Catalog gate design, not solved by this synthetic fixture. Retain one attempt for the first rehearsal to isolate abort behavior; retry policy and scaffolding are separate. This was a consultation, not independent implementation review.
+
+**2026-12-18 — Catalog rehearsal diagnosis / consultation.** Input: local launcher draft after cook-root observation failed. Requested `gpt-6.3-astra:high`; run `3fffca66-65ec-4d30-8ab9-c3650f3c4aac` completed. Found the launcher retained JSON quotes around the ID; the CLI and list filter were both given the wrong ID. Changed extraction to raw output and added a readback of the exact ID. Served model, turnaround and cost unknown.
+
+| Date | Category / role | Input | Requested → served | Outcome and disposition | Time and cost |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | Design / consultation | Catalog Phase 1b plan and Phase 1a gates at `ea6b015` | `gpt-6.3-astra:high` → `openai-codex/gpt-6.3-astra` | Completed, run `eab5129c-bec7-4f04-ab7c-32c36b9941b1`. Existing profile confirms one check attempt and no worker wall-time cap; existing red check expects a test assertion, not a missing API. Recommended one native aborting scope and a serial chain of accepted SHAs. Draft only; not independent review. | 1m 24s child transcript span; no nonzero estimate reported; billed unknown. |
+| 2026-12-18 | Design / consultation | Same Catalog Phase 1b input at `ea6b015` | `pi-claude-cli/claude-opus-5-5:high` → `pi-claude-cli/claude-opus-5-5` | Incomplete, run `7325f2c2-49f1-43ff-8267-dbe2f8ca4698`; provider reported insufficient credit. No final findings or reconciliation; no substitute route used. | 3m 32s child transcript span; Pi estimated $0.79 before refusal; billed unknown. |
