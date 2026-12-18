@@ -4,7 +4,6 @@ set -euo pipefail
 
 city=/factory/city
 repo=/factory/pilot
-seed=2aff2b21b6a5fb9d9b192013db169ab83738b9b6
 self=/rehearsal/fixture
 export PATH="/usr/local/go/bin:$PATH"
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
@@ -60,6 +59,8 @@ edit_fixture() {
 
 check() {
     locate
+    local seed
+    seed=$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)
     mapfile -t files < <(jq -r --arg id "$id" '.[] | select(.id == $id) | .files[]' /rehearsal-packs.json)
     ((${#files[@]})) || fail 'no implementation scope'
     case "$stage" in
