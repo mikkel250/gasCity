@@ -76,7 +76,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Installed:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate. The [installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was verified while suspended on December 8. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Agents may release dispatch within included allowance (`AGENTS.md`).
 
 ### 2.5 Not yet built or verified
-- Planner, deterministic risk classifier, context packs, multi-bead batch, versioned profile file (currently hardcoded literals in `pilot-run`), stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
+- Planner, deterministic risk classifier, context packs, multi-bead batch, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
 ### 2.6 Next action
 Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). Option C and `composer-pilot-v1` are now the [current factory](FACTORY_SETUP.md). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13).
@@ -100,7 +100,7 @@ No profile may change these. Only the owner can, by explicit instruction.
 
 **Trust model (Decision — Option C):** For Phases 1–3, the factory runs in a single Docker container (`city`) for trusted owner repositories, combining **hard physical isolation for secrets and holdout tests** with **mechanical tamper checks inside the container**:
 - **Physically outside the worker container (hard boundary):** (1) hidden/held-out evaluation oracles, and (2) future GitHub/publishing credentials and PR push operations. Workers physically cannot read holdout tests or push to remotes.
-- **Inside the worker container (accident-resistant mechanical checks):** the pilot runs tests on clean Git exports and uses pinned skills. The installed city still uses `/opt/factory/pilot-workflow/skills/` and volume-backed gate wrappers. The [offline Option C candidate](docs/evidence/2026-12-08-option-c/README.md) moves skills to `/opt/factory/skills/`, invokes root-owned gate wrappers from a protected local pack, and verifies the pre-launch `main` and `config_sha256` at completion.
+- **Inside the worker container (accident-resistant mechanical checks):** the live Option C pilot runs tests on clean Git exports, uses pinned skills under `/opt/factory/skills/`, and invokes root-owned gate wrappers from a protected local pack. At completion it verifies `main` and `config_sha256` against the pre-launch record. The qualified image includes the versioned [`composer-pilot-v1` profile](profiles/composer-pilot-v1.json).
 - **Hostile-code / multi-tenant OS sandboxing** (per-worker container/UID isolation, protecting Cursor `auth.json` from untrusted third-party inputs/issues) is **Future (Phase 4 / optional)** and only required if untrusted external repos or inputs are admitted.
 
 **Invariants:**
