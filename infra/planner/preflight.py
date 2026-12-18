@@ -127,6 +127,15 @@ def preflight(draft, checkout):
     return [{**beads[id_], 'risk': risk(beads[id_]['files'], id_ in shared)} for id_ in ancestors]
 
 
+def unique_json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f'duplicate JSON key: {key!r}')
+        obj[key] = value
+    return obj
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkout', type=Path, required=True, help='root of the target checkout')
@@ -136,7 +145,7 @@ def main():
         checkout = args.checkout.resolve(strict=True)
         if not checkout.is_dir():
             raise ValueError('checkout must be a directory')
-        draft = json.loads(args.plan.read_text(encoding='utf-8'))
+        draft = json.loads(args.plan.read_text(encoding='utf-8'), object_pairs_hook=unique_json_object)
         packs = preflight(draft, checkout)
     except (OSError, ValueError) as exc:
         parser.exit(2, f'preflight: {exc}\n')

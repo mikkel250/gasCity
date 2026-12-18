@@ -23,6 +23,9 @@ class PlannerPreflightTests(unittest.TestCase):
 
     def run_plan(self, plan):
         self.plan.write_text(json.dumps(plan), encoding='utf-8')
+        return self.run_preflight()
+
+    def run_preflight(self):
         return subprocess.run(
             [sys.executable, str(PLANNER / 'preflight.py'), '--checkout', str(self.checkout), str(self.plan)],
             capture_output=True, text=True, check=False,
@@ -94,6 +97,17 @@ class PlannerPreflightTests(unittest.TestCase):
         (self.checkout / 'directory').mkdir()
         self.reject([bead('A', 'directory')], 'not a file')
         self.reject([bead('A', 'future', 'future/a.go')], 'file and directory')
+
+    def test_reject_duplicate_json_keys(self):
+        for key, original, replacement in [('files', ['a.go'], ['b.go']), ('needs', ['X'], [])]:
+            with self.subTest(key=key):
+                draft = json.dumps({**bead('A', 'a.go'), key: original})
+                self.plan.write_text(f'[{draft[:-1]}, "{key}": {json.dumps(replacement)}}}]',
+                                     encoding='utf-8')
+                result = self.run_preflight()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(f'duplicate JSON key: {key!r}', result.stderr)
+                self.assertEqual(result.stdout, '')
 
     def test_reject_missing_context(self):
         self.reject([{**bead('A', 'a.go'), 'context': ' '}], 'context')
