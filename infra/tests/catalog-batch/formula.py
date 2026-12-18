@@ -25,6 +25,8 @@ def render(packs):
             raise ValueError(f'invalid Catalog context pack: {name}')
         previous = ids[index - 1:index] if index else []
         prereqs = sorted(set(pack['needs']) | set(previous))
+        description = '\n'.join(f'{key.title()}: {q(pack[key])}'
+                                for key in ('acceptance', 'context', 'files'))
         for stage, role, needs in (
             ('red', 'test-author', [f'{n.lower()}-green' for n in prereqs]),
             ('green', 'implementer', [f'{name.lower()}-red']),
@@ -32,10 +34,11 @@ def render(packs):
             work_dir = '/factory/catalog-rehearsals/{{run}}/' + f'{name}/{stage}'
             lines.extend([
                 '[[steps]]', f'id = "{name.lower()}-{stage}"', f'title = "{name} {stage} fixture"',
-                f'needs = {q(needs)}',
+                f'description = {q(description)}', f'needs = {q(needs)}',
                 'metadata = { ' + ', '.join(f'{q(k)} = {q(v)}' for k, v in {
                     'gc.run_target': f'pilot-{role}', 'gc.work_dir': work_dir,
                     'gc.scope_ref': 'batch', 'gc.scope_role': 'member', 'gc.on_fail': 'abort_scope',
+                    'catalog.files': q(pack['files']),
                 }.items()) + ' }',
                 '[steps.check]', 'max_attempts = 1', '[steps.check.check]',
                 'mode = "exec"', f'path = {q(GATE)}', 'timeout = "2m"',

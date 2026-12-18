@@ -22,8 +22,8 @@ trap 'exit 143' TERM
 python3 infra/planner/preflight.py --checkout "$work" infra/planner/catalog-batch.json > "$work/packs.json"
 python3 "$fixture/formula.py" < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
 run_case() {
-    local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root
-    x() { docker exec "$container" timeout -k 2 30 "$@"; }
+    local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root drain_budget claims
+    x() { local t=$1; shift; docker exec "$container" timeout -k 2 "$t" "$@"; }
     gc_exec() { docker exec -w /factory/city "$container" timeout -k 2 45 gc "$@"; }
     container=$(docker run -d --pull never --network none --cap-drop ALL \
         --security-opt no-new-privileges:true \
@@ -31,7 +31,7 @@ run_case() {
         --mount "type=bind,source=$fixture/fixture,target=/rehearsal/fixture,readonly" \
         --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
         --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
-    x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
+    x 130 curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
         --retry-delay 1 --max-time 2 http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null
     root=$(docker exec -w /factory/city "$container" timeout -k 2 120 bash -euo pipefail -c '
         run=/factory/catalog-rehearsals/$1
@@ -70,16 +70,34 @@ run_case() {
     done
     jq -r '[.[] | [.id, .status, .metadata["gc.outcome"], .title] | @tsv] | .[]' "$work/$mode.beads.json"
     [[ $state == "$expected" ]] || {
-        x bash -c 'cd "/factory/catalog-rehearsals/$1"; find . -maxdepth 2 -type f -print -exec tail -n 2 {} \;' _ "$mode" >&2
+        x 30 bash -c 'cd "/factory/catalog-rehearsals/$1"; find . -maxdepth 2 -type f -print -exec tail -n 2 {} \;' _ "$mode" >&2
         docker logs --tail 30 "$container" >&2
         return 1
     }
-    x bash -eu -c '
+    claims=$(x 30 jq -Rn '[inputs]' "/factory/catalog-rehearsals/$mode/claim-ids")
+    jq -e --argjson claims "$claims" --argjson count "$count" --slurpfile packs "$work/packs.json" '
+        . as $beads | ($packs[0] | INDEX(.id)) as $packs_by_id |
+        if ($claims | length) != $count or ($claims | unique | length) != $count then
+            error("expected \($count) distinct claimed bead IDs, got \($claims)")
+        else all($claims[]; . as $claim |
+            (first($beads[] | select(.id == $claim)) // error("claimed bead \($claim) missing from snapshot")) |
+            .metadata as $meta | ($meta["gc.work_dir"] // "") as $dir |
+            ([$dir | capture("/(?<pack>C[1-6])/(red|green)$") | .pack][0]) as $pack |
+            if $pack != null and ($meta["catalog.files"] | try fromjson catch null) == $packs_by_id[$pack].files
+            then true
+            else error("catalog.files scope mismatch on claimed bead \($claim) (\($dir)): got \($meta["catalog.files"] | tojson)") end)
+        end
+    ' "$work/$mode.beads.json" >/dev/null
+    drain_budget=$((deadline - SECONDS))
+    if ((drain_budget > 60)); then drain_budget=60; fi
+    if ((drain_budget < 10)); then drain_budget=10; fi
+    x "$drain_budget" bash -eu -c '
         cd "/factory/catalog-rehearsals/$1"
         expected=$(for i in {1..6}; do printf "C%s red\nC%s green\n" "$i" "$i"; done)
         expected_claims=$(head -n "$2" <<< "$expected")
         # The root can close before the last worker finishes its post-close hook.
-        deadline=$((SECONDS + $4))
+        # Leave two seconds for the error to reach the host before timeout kills us.
+        deadline=$((SECONDS + $4 - 2))
         while read -r id stage; do
             drain="$id/$stage.drain.json"
             until [[ -f $drain ]]; do
@@ -107,7 +125,7 @@ run_case() {
                 diff -u <(printf "%s\n" "worker did not finish: C2 red") C2/red.error
                 ;;
         esac
-    ' _ "$mode" "$count" "$passed" "$((deadline - SECONDS))"
+    ' _ "$mode" "$count" "$passed" "$drain_budget"
     docker rm -f "$container" >/dev/null
     container=
     printf '%s: %s (%s claims, %s accepted stages)\n' "$mode" "$state" "$count" "$passed"

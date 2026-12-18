@@ -25,12 +25,11 @@ locate() {
     test_file="catalog_c${n}_test.go"
     marker="REHEARSAL_C${n}"
     mode=$(<"$run/mode")
-    mapfile -t files < <(jq -r --arg id "$id" '.[] | select(.id == $id) | .files[]' /rehearsal-packs.json)
-    ((${#files[@]})) || fail 'no implementation scope'
 }
 
 edit_fixture() {
     locate
+    mapfile -t files < <(jq -r '.[]' <<< "$CATALOG_FILES")
     if [[ $mode == timeout && $id == C2 && $stage == red ]]; then
         exec sleep 60
     fi
@@ -61,6 +60,8 @@ edit_fixture() {
 
 check() {
     locate
+    mapfile -t files < <(jq -r --arg id "$id" '.[] | select(.id == $id) | .files[]' /rehearsal-packs.json)
+    ((${#files[@]})) || fail 'no implementation scope'
     case "$stage" in
         red) if ((n == 1)); then parent=$seed; else parent=$(<"$run/C$((n - 1))/green.sha"); fi ;;
         green) parent=$(<"$run/$id/red.sha") ;;
@@ -131,16 +132,22 @@ printf '{"hook_event_name":"sessionStart","conversation_id":"%s"}\n' "$(< /proc/
     gc_city prime --hook >/dev/null
 printf '❯ \n'
 claim=$(gc_city hook --claim --drain-ack --json | jq -er .bead_id)
-dir=$(gc_city bd show "$claim" --json | jq -er '.[0].metadata["gc.work_dir"]')
+bead=$(gc_city bd show "$claim" --json)
+dir=$(jq -er '.[0].metadata["gc.work_dir"]' <<< "$bead")
 cd "$dir"
 locate
 [[ $stage == "$wanted" ]] || fail 'mismatched worker route'
 mkdir "$run/$id/$stage.claim" || fail 'duplicate fixture attempt'
 printf '%s %s\n' "$id" "$stage" >> "$run/claims"
+printf '%s\n' "$claim" >> "$run/claim-ids"
+CATALOG_FILES=$(jq -cer '
+    .[0].metadata["catalog.files"] | fromjson |
+    select(type == "array" and length > 0 and all(.[]; type == "string"))
+' <<< "$bead") || fail "missing or invalid catalog.files scope on claimed bead $claim"
 seconds=45s
 [[ $mode != timeout ]] || seconds=2s
 result=ok
-timeout --kill-after=1s "$seconds" "$self" --edit || result=$?
+CATALOG_FILES="$CATALOG_FILES" timeout --kill-after=1s "$seconds" "$self" --edit || result=$?
 printf '%s\n' "$result" > "$run/$id/$stage.worker"
 # Even a synthetic self-reported pass must not bypass the checker.
 gc_city bd update "$claim" --set-metadata gc.outcome=pass
