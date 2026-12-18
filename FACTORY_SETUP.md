@@ -100,6 +100,8 @@ Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_PO
 
 **Source-only review fixes (not installed):** Docker build inputs now exclude `.env`, `.env.*` and `.config/cursor/` at any depth. Fresh bootstrap preserves the frozen seed commit and verifies `.beads/config.yaml` is trackable after rig registration. `bash infra/tests/red-contract.sh` verifies the append-only, flat-test contract; `bash infra/tests/rehearse-pilot.sh gates` passed all five cases. The paired cook candidate also recovered the original `help` workflow `ff-1d3` across a synthetic quota failure and restart with the revised check and prompt (`bash infra/tests/rehearse-cursor-guard.sh quota command restart cook help`).
 
+<a name="current-phase-1-blocker-provider-error-stopping"></a>
+
 ## Historical guard development: provider-error stopping
 
 On December 7, the bounded, no-model `bash infra/tests/probe-provider-error.sh quota` diagnostic exposed automatic retry after a synthetic Cursor quota startup error: one workflow launch produced two CLI starts about 31 seconds apart, both explicitly requesting `composer-2.5`, while the workflow stayed pending. It exited 1 on the second start and removed only its disposable container. The native provider-health reader treats missing/stale health entries as healthy; it does not classify CLI errors itself. The formula's one-attempt gate limit therefore must not be mistaken for a stop-on-provider-error guarantee.

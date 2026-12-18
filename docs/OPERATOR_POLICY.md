@@ -84,6 +84,7 @@ From the repo root, set `BACKUP_DIR` to the verified snapshot, `RESTORE_PROJECT`
 (
   set -eu
   : "${BACKUP_DIR:?}" "${RESTORE_PROJECT:?}" "${ARCHIVE_IMAGE_ID:?}"
+  repo_root=$(pwd -P)
   cd "$BACKUP_DIR"
   checksums=$(jq -er '.archive_sha256 | objects |
     select(keys == ["data"] or keys == ["data", "home"]) |
@@ -94,7 +95,7 @@ From the repo root, set `BACKUP_DIR` to the verified snapshot, `RESTORE_PROJECT`
   image=$(jq -er '.controller_image | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))' manifest.json)
   docker --context desktop-linux image inspect "$image" >/dev/null
   export GASCITY_FACTORY_IMAGE="$image"
-  compose() { docker --context desktop-linux compose -p "$RESTORE_PROJECT" -f compose.yaml -f infra/compose-qualified.yaml "$@"; }
+  compose() { docker --context desktop-linux compose -p "$RESTORE_PROJECT" -f "$repo_root/compose.yaml" -f "$repo_root/infra/compose-qualified.yaml" "$@"; }
   existing=$(compose ps --all --quiet)
   volumes=$(docker --context desktop-linux volume ls --format '{{.Name}}')
   test -z "$existing"

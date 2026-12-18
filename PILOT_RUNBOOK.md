@@ -146,7 +146,7 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 Use the [qualified local image](FACTORY_SETUP.md#load-the-image-on-a-new-host), not the stock build. To reproduce the recorded derivative, use the [pinned images and gate-path builder](docs/evidence/suspended-profile-rollout/README.md#exact-local-images-linux-arm64). If the exact parent image is unavailable, load the qualified final image or qualify a new candidate; do not substitute the intermediate image or bypass the pin. The suspended in-place migration and its Tier C checks are retired; the procedure at commit `053a344` is historical.
 
-Choose an unused project name with no containers or volumes. Keep launches frozen and do not copy Cursor login state or create model sessions during preflight. Set `NEW_PROJECT` to the name you chose and `QUALIFIED_IMAGE` to the exact local image ID. On the current factory host:
+Choose an unused project name with no containers or volumes. Keep launches frozen and do not copy Cursor login state or create model sessions during preflight. Set `NEW_PROJECT` to the name you chose and `QUALIFIED_IMAGE` to the exact local image ID. Pass `-p "$NEW_PROJECT"` on every Compose command for the replacement through qualification. On the current factory host:
 
 ```sh
 GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
@@ -155,6 +155,8 @@ GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
 ```
 
 Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to `shasum -a 256 profiles/composer-pilot-v1.json` in the checkout. The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
+
+After qualification, set the top-level `name:` in [`compose.yaml`](compose.yaml) to the value of `NEW_PROJECT` and update the [current factory designation](FACTORY_SETUP.md#current-factory). If the image changed, update the default `city.image` pin in `compose.yaml` to `QUALIFIED_IMAGE` too. Clear any rehearsal overrides from the shell and `.env`, then verify that `docker compose config` shows the new project name and qualified image ID before using plain Compose commands.
 
 ## Operator-only helper rollout and rollback
 
