@@ -11,6 +11,6 @@ The launcher turns the planner's context packs into a native formula, cooks it, 
 | `green` | Stop at C2 green: implementer changes the test | 4 | 3 |
 | `timeout` | Stop at C2 red: fake edit exits 124 | 3 | 2 |
 
-Pass a case name to run just that case. The timeout test bounds the fake edit after claim, not Cursor startup, retries, or session lifetime. The 360-second host wait is separate. The formula uses a city-relative check path: Gas City 1.5.1 can compile an out-of-root path but refuse it at execution time (see [Option C evidence](../../../docs/evidence/2026-12-08-option-c/README.md)).
+Pass a case name to run just that case. The timeout test bounds the fake edit after claim, not Cursor startup, retries, or session lifetime. The 360-second host wait is separate. The formula uses a city-relative check path: Gas City 1.5.1 can compile an out-of-root path but refuse it at execution time (see [Option C evidence](/docs/evidence/2026-12-08-option-c/README.md)).
 
 Verified all four cases on 2026-12-18: `good` (`ff-9oe`) passed with 12/12 claims/accepted stages; `red` (`ff-ysw`), `green` (`ff-9uh`), and `timeout` (`ff-987`) failed as expected with 3/2, 4/3, and 3/2. Removing scope from the formula caused `good` (`ff-6ax`) to fail with a missing-scope error from the worker. These results do not qualify the live gate contracts or the external oracle.
