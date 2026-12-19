@@ -130,6 +130,10 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 
 ### December 18 consultations
 
+**2026-12-18 — Catalog C1 replay design consultation (Astra).** Input `catalog-c1-design/fcd2683`; requested `gpt-6.3-astra:high`; served model, turnaround, estimated and billed cost unknown. Run `cab4e8f6-4c2d-49f3-b43d-48ab2e534c44` completed. Recommended a single offline C1 slice, a narrowly matched missing-symbol diagnostic, clean Git snapshots, and separate acceptance and publishing. The replay checks the diagnostic and preserves the commit chain; the native gate and SHA transport are deferred. This was a consultation, not a code review.
+
+**2026-12-18 — Catalog C1 replay design consultation (Opus).** Same input `catalog-c1-design/fcd2683`; requested `pi-claude-cli/claude-opus-5-5:high`; served model, turnaround, estimated and billed cost unknown. Run `9fb68b7f-d255-4b8b-b702-0264b587089c` completed. Recommended trusted scope, baseline validation, a public reference solution, and keeping the external runner separate. Both consultants agreed the marker rehearsal does not qualify real Catalog behavior. Astra favored starting with C1; that is the chosen scope because it exercises compile-red without settling C2–C6 semantics. This was a consultation, not a code review.
+
 **2026-12-18 — Catalog Phase 1b design consultation retry.** Owner confirmed restored prepaid credit. Same design input at `ea6b015`; requested `pi-claude-cli/claude-opus-5-5:high`, served model, turnaround and cost unknown. Run `65a8d489-92bf-4f63-87c3-3e8d01e0e124` completed. Both consultants favor one aborting scope, a serial accepted-SHA chain and separate worker/checker bounds. Opus identified missing-API red assertions, fixed file scopes and fixed parent/result paths in the live Phase 1a checks; inspection confirms those limits. These are deferred to the real Catalog gate design, not solved by this synthetic fixture. Retain one attempt for the first rehearsal to isolate abort behavior; retry policy and scaffolding are separate. This was a consultation, not independent implementation review.
 
 **2026-12-18 — Catalog rehearsal diagnosis / consultation.** Input: local launcher draft after cook-root observation failed. Requested `gpt-6.3-astra:high`; run `3fffca66-65ec-4d30-8ab9-c3650f3c4aac` completed. Found the launcher retained JSON quotes around the ID; the CLI and list filter were both given the wrong ID. Changed extraction to raw output and added a readback of the exact ID. Served model, turnaround and cost unknown.
@@ -138,3 +142,11 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-18 | Design / consultation | Catalog Phase 1b plan and Phase 1a gates at `ea6b015` | `gpt-6.3-astra:high` → `openai-codex/gpt-6.3-astra` | Completed, run `eab5129c-bec7-4f04-ab7c-32c36b9941b1`. Existing profile confirms one check attempt and no worker wall-time cap; existing red check expects a test assertion, not a missing API. Recommended one native aborting scope and a serial chain of accepted SHAs. Draft only; not independent review. | 1m 24s child transcript span; no nonzero estimate reported; billed unknown. |
 | 2026-12-18 | Design / consultation | Same Catalog Phase 1b input at `ea6b015` | `pi-claude-cli/claude-opus-5-5:high` → `pi-claude-cli/claude-opus-5-5` | Incomplete, run `7325f2c2-49f1-43ff-8267-dbe2f8ca4698`; provider reported insufficient credit. No final findings or reconciliation; no substitute route used. | 3m 32s child transcript span; Pi estimated $0.79 before refusal; billed unknown. |
+
+## PR #20 review follow-up
+
+Findings are counted as P0/P1/P2/P3 for each reviewer.
+
+| Date | PR | Author | Frontier model | Depth | Findings (frontier / CodeRabbit / Grok) | Fixed | Time | Output | Missed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/1 (dropped subprocess stderr) / 0/0/0/0 / 0/0/2/0 (loose regex accepts `A1-123`; CLI can leave the helper unwired) | 3 of 3; no P0/P1 recheck | 7m 23s (frontier 2m 35s, CodeRabbit 2m 53s, Grok 7m 23s) | `~/.local/state/pi-reviews/gasCity-pr20-20261218T201955/` | |
