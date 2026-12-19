@@ -52,7 +52,7 @@ You may release dispatch, run `pilot-run launch`, and run pilot and benchmark wo
   - factory gate contracts and the other `--full` paths except live volumes and Compose project names: `needs`, `gc.scope_*`, `gc.on_fail` and `[steps.check]` in `city/formulas/*.formula.toml`, `city/assets/pilot/check-*`, `cursor-guard`, profile schemas in `profiles/*.json`, and security boundaries (credentials, worker isolation, oracle access);
   - factory worker models, providers or billing, and the charter §4.1 invariants;
   - the agents' own operating rules: this file, `REVIEW.md` and `docs/OPERATOR_POLICY.md`;
-  - loosening the security scans: removing a scanner or check, raising a severity threshold, or adding an exception in `.gitleaks.toml`, `.trivyignore.yaml`, `.semgrepignore` or the exclusions in `infra/tests/security-scan.sh`. Adding scanners, rules or self-test cases, and Dependabot version bumps, are ordinary PRs;
+  - loosening the security scans: removing a scanner or check, raising a severity threshold, or adding an exception in `.gitleaks.toml`, `.trivyignore.yaml`, `.semgrepignore` or the exclusions in `infra/tests/security-scan.sh`; also any change to `infra/tests/compose-policy.py` or the Compose snapshot `infra/tests/compose-rendered.json`, since a snapshot change is a container isolation change. Adding scanners, rules or self-test cases, and Dependabot version bumps, are ordinary PRs;
   - any other change to the factory's own verification, permissions or merge mechanisms (charter §4.1 item 8), such as the oracle runner, the publisher or integration queue, or worker credentials;
   - PRs the factory itself produced. Those are the pilot's output, and the owner's merge decision is part of what the pilot measures.
 
