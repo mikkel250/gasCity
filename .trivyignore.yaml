@@ -1,0 +1,9 @@
+# Trivy exceptions for infra/tests/security-scan.sh. Each entry needs a reason.
+misconfigurations:
+  - id: DS-0002
+    paths:
+      - infra/worker-guard-exact/Dockerfile
+    statement: >-
+      The final stage inherits USER factory from the local gascity-factory-city
+      base (infra/Dockerfile), which Trivy cannot see. Verified 2026-12-19:
+      the built image's Config.User is "factory".

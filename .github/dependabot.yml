@@ -1,0 +1,22 @@
+# Security updates for all ecosystems are on in repo settings. These version
+# updates keep the pinned workflow action and scanner images current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7
+  - package-ecosystem: docker
+    directory: /infra/tests # scanners.Dockerfile
+    schedule:
+      interval: monthly
+    groups:
+      scanners:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7

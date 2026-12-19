@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Source from the repository root. The audit index retains each original
 # gate invocation so stopped evidence cannot be rechecked as a running range.
 suspended_event_range() (

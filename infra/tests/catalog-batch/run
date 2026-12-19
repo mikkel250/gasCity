@@ -29,7 +29,7 @@ case ${1:-all} in
 esac
 python3 "$fixture/formula.py" ${args[@]+"${args[@]}"} < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
 run_case() {
-    local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root drain_budget claims
+    local mode=$1 expected=$2 count=$3 passed=$4 deadline state='' root drain_budget claims
     x() { local t=$1; shift; docker exec "$container" timeout -k 2 "$t" "$@"; }
     gc_exec() {
         # Let the in-container timeout and its kill grace expire first.

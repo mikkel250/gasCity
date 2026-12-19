@@ -195,7 +195,8 @@ def project_journal(prior, anchor, observed_head, collect):
 
 def load_managed_paths(pair_source):
     ns = {'__name__': 'preflight_config_pair'}
-    exec(pair_source, ns)
+    # Runs helper source passed by live-stopped-preflight-run.sh from this repo, not external input.
+    exec(pair_source, ns)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected
     return frozenset(ns['MANAGED'])
 
 
@@ -297,7 +298,8 @@ def observe_runs(prior):
 
 def load_projector(source):
     ns = {'__name__': 'preflight_projector'}
-    exec(source, ns)
+    # Runs helper source passed by live-stopped-preflight-run.sh from this repo, not external input.
+    exec(source, ns)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected
     return ns['collect']
 
 

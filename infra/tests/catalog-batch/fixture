@@ -3,7 +3,6 @@
 set -euo pipefail
 
 city=/factory/city
-repo=/factory/pilot
 self=/rehearsal/fixture
 export PATH="/usr/local/go/bin:$PATH"
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
@@ -89,7 +88,7 @@ check() {
     fi
     for file in "${changes[@]}"; do
         if [[ $stage == green ]]; then
-            printf '%s\n' "${files[@]}" | grep -Fxq -- "$file" || fail "implementation scope violation: $file"
+            grep -Fxq -- "$file" < <(printf '%s\n' "${files[@]}") || fail "implementation scope violation: $file"
         fi
         [[ $(git ls-tree "$sha" -- "$file") == '100644 blob '* ]] || fail "not a regular source file: $file"
     done
@@ -206,4 +205,4 @@ gc_city bd close "$claim" --reason "Offline fixture $id $stage"
 drain="$run/$id/$stage.drain.json"
 gc_city hook --claim --drain-ack --json > "$drain.tmp"
 mv -- "$drain.tmp" "$drain"
-while IFS= read -r line; do :; done
+while IFS= read -r _; do :; done
