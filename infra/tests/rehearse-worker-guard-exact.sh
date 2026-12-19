@@ -31,7 +31,7 @@ cleanup() {
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 images=$(bash "$p/build-images.sh")
 printf '%s\n' "$images" > "$d/images-dir"
-base=$(<"$images/base.iid"); rollback=$(<"$images/rollback.iid"); candidate=$(<"$images/candidate.iid")
+rollback=$(<"$images/rollback.iid"); candidate=$(<"$images/candidate.iid")
 options=(--init --network none --cap-drop ALL --security-opt no-new-privileges:true)
 # Static readout: no controller/CLI entrypoint and no volumes or credentials.
 for kind in base rollback candidate; do
@@ -236,11 +236,11 @@ tar --no-xattrs -C "$(dirname "$incident_dir")" -cf - "$(basename "$incident_dir
     docker exec -i "$cid" tar -xf - -C "$state/history"
 history > "$d/preimage.history"; test -s "$d/preimage.history"
 route > "$d/preimage.route"; jq -e '.command=="cursor-agent"' "$d/preimage.route" >/dev/null
-phase=running-controller
+phase='running-controller'
 if config_job "$rollback" backup </dev/null > "$d/running.backup.json"; then exit 1; fi
 GUARDED_HEALTH=1 EXPECT_HEALTH=unhealthy start_city unpaired-candidate "$candidate"
 stop_city
-GUARDED_HEALTH= EXPECT_HEALTH=healthy
+GUARDED_HEALTH='' EXPECT_HEALTH=healthy
 
 phase=volume-lookup-refusal
 # Refuse before creating an admin container if Docker cannot list volume users.

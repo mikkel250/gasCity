@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared by the disposable rehearsal and its process-snapshot tests.
 pilot_worker_pattern='(^|[ /])(cursor-agent|cursor-guard|claude|codex|opencode)([[:space:]]|$)'
 pilot_poll_pattern='gc nudge poll .*pilot-(implementer|test-author)'

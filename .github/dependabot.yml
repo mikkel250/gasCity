@@ -1,0 +1,13 @@
+# Security updates for all ecosystems are on in repo settings. These version
+# updates keep pinned workflow actions current, grouped to limit PR noise.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7

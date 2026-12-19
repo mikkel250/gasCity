@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 umask 077
 d=$(mktemp -d "${TMPDIR:-/tmp}/gc-guard-package.XXXXXXXX")
 printf 'Package evidence: %s\n' "$d"
-cid= phase= data= home=
+cid='' phase='' data='' home=''
 remove_city() {
     [[ -n $cid ]] || return 0
     docker logs "$cid" > "$d/$phase.log" 2>&1 || true

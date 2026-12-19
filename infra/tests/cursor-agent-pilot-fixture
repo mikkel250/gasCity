@@ -111,4 +111,4 @@ git commit -m "Rehearsal $role"
 gc_city bd update "$id" --set-metadata gc.outcome=pass
 gc_city bd close "$id" --reason "Offline fixture $(git rev-parse HEAD)"
 gc_city hook --claim --drain-ack --json
-while IFS= read -r line; do :; done
+while IFS= read -r _; do :; done

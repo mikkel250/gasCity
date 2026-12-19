@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Source from the repository root. These helpers do not start or stop containers.
 # shellcheck source=infra/option-c/suspended-event-audit.sh
 source infra/option-c/suspended-event-audit.sh
@@ -82,7 +83,7 @@ rollout_ready() {
                 now=$(rollout_now_ms) || return 1
                 ((now < deadline)) || return 1
                 printf '{"http":200,"doctor":%s}\n' "$doctor"
-                return $? ;;
+                return ;;
             running/starting|running/unhealthy)
                 read -r grace host_timeout guest_timeout < <(rollout_timeout_budget "$deadline" 1000 0) || break
                 sleep "$host_timeout" ;;
