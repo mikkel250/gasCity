@@ -158,7 +158,7 @@ run_case() {
                 ;;
             c4-green)
                 diff -u <(printf "%s\n" "C4 behavior check failed: green") C4/green.error
-                grep -Fq "stderr failure: failed=true" C4/green.log
+                grep -Fq "stderr failure after \"\": failed=true" C4/green.log
                 ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error

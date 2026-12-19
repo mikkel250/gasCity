@@ -18,19 +18,23 @@ def replace(code, old, new):
     return code.replace(old, new)
 
 
-def install(source, *, ignore=()):
+def install(source, *, ignore=(), late=None):
     path = source / 'batch.go'
     code = path.read_text()
     if 'reader' in ignore:
         code = replace(code, 'records, err := readRecords(input)\n\tif err != nil {\n\t\treturn 1\n\t}',
                        'records, _ := readRecords(input)')
+    if late == 'reader':
+        code = replace(code, '\tif err != nil {\n\t\treturn 1\n\t}',
+                       '\tif err != nil && len(records) <= 1 {\n\t\treturn 1\n\t}')
     for name, write in (
         ('stdout', 'fmt.Fprintln(stdout, record)'),
         ('stderr', 'fmt.Fprintf(stderr, "line %d: invalid catalog code %q\\n", i+1, record)'),
     ):
         if name not in ignore:
             indent = '\t\t\t' if name == 'stdout' else '\t\t'
-            code = replace(code, write, f'if _, err := {write}; err != nil {{\n'
+            first_only = ' && i == 0' if late == name else ''
+            code = replace(code, write, f'if _, err := {write}; err != nil{first_only} {{\n'
                            f'{indent}\treturn 1\n{indent}}}')
     path.write_text(code)
 
@@ -54,9 +58,10 @@ def check_red(source):
     batch = source / 'batch.go'
     accepted = batch.read_text()
     for case in CASES:
-        batch.write_text(accepted)
-        install(source, ignore=(case,))
-        verify(source, (case,))
+        for fault in ({'ignore': (case,)}, {'late': case}):
+            batch.write_text(accepted)
+            install(source, **fault)
+            verify(source, (case,))
     batch.write_text(accepted)
     install(source)
     verify(source, ())
@@ -74,9 +79,10 @@ def main():
             if args.stage == 'red':
                 test = (HERE / f'{TEST}.fixture').read_text()
                 if args.value == 'c4-red':
+                    test = replace(test, '\t\t\trest := strings.TrimPrefix(stderr.String(), want)\n', '')
                     test = replace(test, '!stderr.failed || status != 1 || stdout.Len() != 0 || '
-                                   'strings.Contains(stderr.String(), "invalid catalog code")',
-                                   '!stderr.failed || status != 1')
+                                   '!strings.HasPrefix(stderr.String(), want) || strings.Contains(rest, "invalid catalog code")',
+                                   '!stderr.failed || status != 1 || !strings.HasPrefix(stderr.String(), want)')
                 (repo / TEST).write_text(test)
             else:
                 install(repo, ignore=('stderr',) if args.value == 'c4-green' else ())
