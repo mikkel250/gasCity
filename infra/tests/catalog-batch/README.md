@@ -45,13 +45,13 @@ This rehearsal does not exercise C3–C6 or the held-out oracle.
 
 Run `infra/tests/catalog-batch/run c3` to cook C1 through C3. C3 starts from the accepted C2 commit, which includes the accepted C1 validator. C3 green changes only `batch.go`; the accepted C1, C2, and C3 tests all run on the candidate.
 
-The C3 test checks exact output and diagnostic text, original line numbers, status, and continued processing after invalid records. Red checks the missing `runBatch` diagnostic and requires the test to pass against the reference and reject faults in continuation, output contents, numbering, status, blank records, and CRLF handling. Green also substitutes the C1 validator in a scratch copy and checks that `runBatch` follows the substituted rule, rather than a duplicate matcher.
+The C3 test checks exact output and diagnostic text, original line numbers, status, and continued processing after invalid records. Red checks the missing `runBatch` diagnostic and requires the test to pass against the reference and reject faults in continuation, output contents and order, numbering, status, blank records, and newline handling. Green also substitutes the C1 validator in a scratch copy and checks that `runBatch` follows the substituted rule, rather than a duplicate matcher.
 
 | Case | Verified result | Run | Claims | Accepted stages |
 | --- | --- | --- | ---: | ---: |
-| `c3-good` | Accepted C1, C2, and C3 reference changes | `ff-vts` | 6 | 6 |
-| `c3-red` | Rejected a test that counted lines without checking their contents | `ff-c4j` | 5 | 4 |
-| `c3-green` | Rejected a processor that stopped at the first invalid record | `ff-5ml` | 6 | 5 |
+| `c3-good` | Accepted C1, C2, and C3 reference changes | `ff-4fa` | 6 | 6 |
+| `c3-red` | Rejected a test that counted lines without checking their contents | `ff-dqq` | 5 | 4 |
+| `c3-green` | Rejected a processor that stopped at the first invalid record | `ff-x7u` | 6 | 5 |
 
 This rehearsal does not exercise C4–C6, live dispatch, or the held-out oracle.
 

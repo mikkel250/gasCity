@@ -19,6 +19,10 @@ def replace(text, before, after):
 
 def batch_body(variant):
     body = (HERE / 'run_batch.go.fixture').read_text()
+    if variant == 'reverse-output':
+        body = replace(body, 'status := 0', 'status := 0; var output string')
+        body = replace(body, 'fmt.Fprintln(stdout, record)', 'output = record + "\\n" + output')
+        return replace(body, 'return status', 'fmt.Fprint(stdout, output); return status')
     changes = {
         'stop': ('status = 1', 'return 1'),
         'wrong-output': ('fmt.Fprintln(stdout, record)', 'fmt.Fprintln(stdout, strings.ToLower(record))'),
@@ -30,6 +34,9 @@ def batch_body(variant):
         'keep-cr': ('records, err := readRecords(input)',
                     'raw, _ := io.ReadAll(input); records, err := readRecords(strings.NewReader('
                     'strings.ReplaceAll(string(raw), "\\r\\n", "\\r\\r\\n")))'),
+        'extra-final-blank': ('records, err := readRecords(input)',
+                              'raw, _ := io.ReadAll(input); records, err := readRecords(strings.NewReader(string(raw))); '
+                              'if strings.HasSuffix(string(raw), "\\n") { records = append(records, "") }'),
     }
     return replace(body, *changes[variant]) if variant != 'reference' else body
 
@@ -46,11 +53,13 @@ def passes(result):
     return status == 0 and not stderr and expected <= set(test_outcomes(result, 'pass'))
 
 
-def fails(result, cases):
+def fails(result, cases, *, allow_extra=False):
     status, _, stderr = result
+    expected = {TEST_NAME, *(f'{TEST_NAME}/{case}' for case in cases)}
+    failures = {name for name in test_outcomes(result, 'fail') if name}
     return (status == 1 and not stderr and not test_outcomes(result, 'build-fail')
-            and [name for name in test_outcomes(result, 'fail') if name]
-            == [*(f'{TEST_NAME}/{case}' for case in cases), TEST_NAME])
+            and (failures == expected or (allow_extra and expected <= failures
+                 and all(name.startswith(f'{TEST_NAME}/') for name in failures - expected))))
 
 
 def check_red(source):
@@ -70,12 +79,15 @@ def check_red(source):
                            ('wrong-diagnostic', ('mixed', 'invalid')),
                            ('wrong-status', ('mixed', 'invalid')), ('wrong-empty-status', ('empty',)),
                            ('skip-blank', ('mixed',)), ('keep-cr', ('valid', 'mixed')),
+                           ('reverse-output', ('valid', 'mixed')), ('extra-final-blank', ('valid',)),
                            ('reference', ())):
-        imports = '"fmt"; "io"' + ('; "strings"' if variant in ('wrong-output', 'keep-cr') else '')
+        imports = '"fmt"; "io"'
+        if variant in ('wrong-output', 'keep-cr', 'extra-final-blank'):
+            imports += '; "strings"'
         stub.write_text(f'package main\nimport ({imports})\n\n' + batch_body(variant))
         result = go_test(source)
         if cases:
-            require(fails(result, cases), f'C3 test must reject {variant}: {result}')
+            require(fails(result, cases, allow_extra=True), f'C3 test must reject {variant}: {result}')
         else:
             require(passes(result), f'C3 test must pass against the reference batch processor: {result}')
 
