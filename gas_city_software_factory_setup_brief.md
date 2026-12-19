@@ -342,4 +342,4 @@ Invariants live in §4.1. The owner-selected host session supervises the work. `
 
 ## Suggested opening message for the host session
 
-> Read `AGENTS.md` and this charter. Treat §2 as the verified baseline; don't re-run broad discovery or invent unsupported Gas City 1.5.1 features. Work through §2.6 and then Phase 1b on your own until the goal is met or you hit a hard stop in `AGENTS.md`. Snapshot before destructive volume changes, stay within included allowance, open a PR for each change, merge your own ready PRs and leave owner-merge PRs for the owner (see `AGENTS.md`, Git and pull requests), and report once at the end.
+> Read `AGENTS.md` and this charter. Treat §2 as the verified baseline; don't re-run broad discovery or invent unsupported Gas City 1.5.1 features. Work through §2.6 and then Phase 1b on your own until the goal is met or you hit a hard stop in `AGENTS.md`. Snapshot before destructive volume changes, stay within included allowance, open a PR for each change, follow the procedure in [AGENTS.md](AGENTS.md#git-and-pull-requests) for ordinary PRs, ask the owner before merging any owner-merge PR, and report once at the end.
