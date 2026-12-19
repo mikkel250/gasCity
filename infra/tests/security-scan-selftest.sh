@@ -8,19 +8,21 @@ set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/security-selftest.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp" || true' EXIT
 repo=$tmp/repo
 git clone -q --no-local "$root" "$repo"
 cd "$repo"
 git config user.name selftest; git config user.email selftest@invalid; git config commit.gpgsign false
+git config gc.auto 0; git config maintenance.auto false
+# CI checks out a detached HEAD; work on a branch so the merge below has one.
+git switch -q -c zz-selftest
 
 rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1" || true; }
 
 # Gitleaks: a token added only while resolving a merge conflict.
-base=$(git rev-parse --abbrev-ref HEAD)
 git switch -q -c zz-side
 echo side > infra/zz-merge.txt; git add infra/zz-merge.txt; git commit -qm side
-git switch -q "$base"
+git switch -q zz-selftest
 echo main > infra/zz-merge.txt; git add infra/zz-merge.txt; git commit -qm main
 git merge -q zz-side >/dev/null 2>&1 || true
 printf 'GITHUB_TOKEN=ghp_%s\n' "$(rand 36)" > infra/zz-merge.txt
