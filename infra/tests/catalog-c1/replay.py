@@ -47,8 +47,8 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
-def go_test(source):
-    result = run(source, 'go', 'test', '-count=1', '-json', './...', check=False)
+def go_test(source, *flags):
+    result = run(source, 'go', 'test', '-count=1', '-json', *flags, './...', check=False)
     return result.returncode, [json.loads(line) for line in result.stdout.splitlines()], result.stderr
 
 

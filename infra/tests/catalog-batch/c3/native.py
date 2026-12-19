@@ -23,6 +23,13 @@ def batch_body(variant):
         'stop': ('status = 1', 'return 1'),
         'wrong-output': ('fmt.Fprintln(stdout, record)', 'fmt.Fprintln(stdout, strings.ToLower(record))'),
         'wrong-diagnostic': ('i+1, record)', 'i, record)'),
+        'wrong-status': ('status = 1', 'status = 0'),
+        'wrong-empty-status': ('status := 0', 'if len(records) == 0 { return 1 }; status := 0'),
+        'skip-blank': ('if validCatalogCode(record) {',
+                       'if record == "" { continue }; if validCatalogCode(record) {'),
+        'keep-cr': ('records, err := readRecords(input)',
+                    'raw, _ := io.ReadAll(input); records, err := readRecords(strings.NewReader('
+                    'strings.ReplaceAll(string(raw), "\\r\\n", "\\r\\r\\n")))'),
     }
     return replace(body, *changes[variant]) if variant != 'reference' else body
 
@@ -60,14 +67,33 @@ def check_red(source):
     stub = source / 'catalog_c3_rehearsal_stub.go'
     require(not stub.exists(), 'C3 stub would overwrite candidate source')
     for variant, cases in (('stop', ('mixed',)), ('wrong-output', ('valid', 'mixed')),
-                           ('wrong-diagnostic', ('mixed', 'invalid')), ('reference', ())):
-        imports = '"fmt"; "io"' + ('; "strings"' if variant == 'wrong-output' else '')
+                           ('wrong-diagnostic', ('mixed', 'invalid')),
+                           ('wrong-status', ('mixed', 'invalid')), ('wrong-empty-status', ('empty',)),
+                           ('skip-blank', ('mixed',)), ('keep-cr', ('valid', 'mixed')),
+                           ('reference', ())):
+        imports = '"fmt"; "io"' + ('; "strings"' if variant in ('wrong-output', 'keep-cr') else '')
         stub.write_text(f'package main\nimport ({imports})\n\n' + batch_body(variant))
         result = go_test(source)
         if cases:
             require(fails(result, cases), f'C3 test must reject {variant}: {result}')
         else:
             require(passes(result), f'C3 test must pass against the reference batch processor: {result}')
+
+
+def check_shared_validator(source):
+    # The public tests use the unchanged validator above. This scratch-only
+    # substitution distinguishes reuse from a duplicate or weaker matcher.
+    code = source / 'code.go'
+    renamed, count = re.subn(r'(?m)^func\s+validCatalogCode\s*\(',
+                            'func originalCatalogCode(', code.read_text())
+    require(count == 1, 'expected one shared validator declaration')
+    code.write_text(renamed + '\nfunc validCatalogCode(code string) bool { return code == "probe-only" }\n')
+    probe = source / 'catalog_c3_shared_validator_test.go'
+    require(not probe.exists(), 'C3 validator probe would overwrite candidate source')
+    probe.write_text((HERE / 'shared_validator_test.go.fixture').read_text())
+    result = go_test(source, '-run', '^TestC3SharedValidator$')
+    require(result[0] == 0 and not result[2] and 'TestC3SharedValidator' in test_outcomes(result, 'pass'),
+            f'C3 batch must apply the shared validator: {result}')
 
 
 def main():
@@ -96,6 +122,7 @@ def main():
                 result = go_test(candidate)
                 require(not fails(result, ('mixed',)), f'C3 candidate failed the mixed record case: {result}')
                 require(passes(result), f'expected C3 green suite: {result}')
+                check_shared_validator(candidate)
     except ValueError as exc:
         parser.exit(1, f'{exc}\n')
 

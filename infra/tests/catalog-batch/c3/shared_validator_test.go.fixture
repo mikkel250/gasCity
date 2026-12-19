@@ -1,0 +1,14 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestC3SharedValidator(t *testing.T) {
+	var stdout, stderr strings.Builder
+	status := runBatch(strings.NewReader("AB-123\nprobe-only"), &stdout, &stderr)
+	if status != 1 || stdout.String() != "probe-only\n" || stderr.String() != "line 1: invalid catalog code \"AB-123\"\n" {
+		t.Fatalf("batch did not follow the substituted validator: (%d, %q, %q)", status, stdout.String(), stderr.String())
+	}
+}
