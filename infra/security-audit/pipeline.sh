@@ -151,14 +151,36 @@ fi
 
 final_report || { say "final report failed"; exit 1; }
 
-# The baseline may advance only when the report's gaps are the passes this
-# pipeline skips on purpose. Anything else (units not reviewed, findings without
-# a second check, prompts without a reply) marks the run incomplete.
+# Completeness comes from the merge outputs themselves, before the final report
+# deduplicates: no unit failed, and every second-check prompt and verdict
+# arrived. The final report's gaps are informational (this pipeline skips some
+# passes on purpose). An incomplete run writes INCOMPLETE and keeps the old baseline.
 if ! node -e '
-const r = require(process.argv[1]);
-const bad = r.gaps.filter((g) => !/^The variant search did not run: /.test(g));
+const fs = require("fs");
+const read = (f) => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null);
+const bad = [];
+const check = (c, step) => {
+  if (!c) return;
+  if (c.checked === undefined) {
+    if (c.to_check || c.findings) bad.push(`${step}: the second check did not run`);
+    return;
+  }
+  if (c.missing) bad.push(`${step}: ${c.missing} findings without a verdict`);
+  if ((c.outputs_missing || []).length) bad.push(`${step}: ${c.outputs_missing.length} check prompts without a usable reply`);
+};
+const unit = read(process.argv[1] + "/report/findings.json");
+if (!unit) bad.push("no report/findings.json");
+else {
+  if (unit.summary.units.failed) bad.push(`${unit.summary.units.failed} units not reviewed`);
+  check(unit.summary.second_check, "unit review");
+}
+const cross = read(process.argv[1] + "/report/cross-unit.json");
+if (cross) {
+  if (cross.summary.missing) bad.push(`cross-unit: ${cross.summary.missing} prompts without a reply`);
+  check(cross.second_check, "cross-unit");
+}
 if (bad.length) { console.log(bad.join("\n")); process.exit(1); }
-' "$OUT/final.json" > "$OUT/INCOMPLETE" 2>&1; then
+' "$OUT" > "$OUT/INCOMPLETE" 2>&1; then
     say "INCOMPLETE: $(head -c 300 "$OUT/INCOMPLETE")"
     exit 76
 fi

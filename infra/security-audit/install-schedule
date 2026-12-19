@@ -33,7 +33,10 @@ cat > "$plist" <<EOF
   <key>EnvironmentVariables</key>
   <dict>
     <key>GASCITY_CHECKOUT</key><string>$(xml "$checkout")</string>
-    <key>SECURITY_AUDIT_STATE</key><string>$(xml "$state")</string>
+    <key>SECURITY_AUDIT_STATE</key><string>$(xml "$state")</string>$(
+    for name in SECURITY_AUDIT_MODEL SECURITY_AUDIT_DOCKER_CONTEXT SECURITY_AUDIT_EFFORT; do
+        [[ -z ${!name:-} ]] || printf '\n    <key>%s</key><string>%s</string>' "$name" "$(xml "${!name}")"
+    done)
   </dict>
   <key>StartCalendarInterval</key>
   <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>

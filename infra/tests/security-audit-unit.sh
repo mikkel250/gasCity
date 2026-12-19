@@ -33,12 +33,19 @@ case $script in
     fi
     exit "${FAKE_PLAN_RC:-0}" ;;
   merge-units.cjs)
-    out=$(arg --out "$@"); mkdir -p "$out"; echo '{}' > "$out/findings.json"
+    out=$(arg --out "$@"); mkdir -p "$out"
+    if [[ -n $(arg --verdicts "$@") ]]; then sc=${FAKE_UNIT_CHECK:-'{"checked":1,"missing":0,"outputs_missing":[]}'}
+    else sc='{"to_check":1,"packets":1}'; fi
+    printf '{"summary":{"units":{"failed":%s},"second_check":%s}}\n' "${FAKE_UNITS_FAILED:-0}" "$sc" > "$out/findings.json"
     check=$(arg --check-packets "$@")
     if [[ -n $check ]]; then mkdir -p "$check"; echo x > "$check/check-001.md"; fi
     exit 0 ;;
   cross-unit.cjs)
     out=$(arg --out "$@"); check=$(arg --check-packets "$@")
+    if [[ -n $(arg --verdicts "$@") ]]; then
+        xc='{"checked":1,"missing":0,"outputs_missing":[]}'
+        printf '{"summary":{"missing":0},"second_check":%s}\n' "${FAKE_X_CHECK:-$xc}" > "$out/cross-unit.json"
+    fi
     if [[ -z $(arg --packets "$@") ]]; then mkdir -p "$out"; echo x > "$out/x001.md"; fi
     if [[ -n $check ]]; then mkdir -p "$check"; echo x > "$check/check-001.md"; fi
     exit 0 ;;
@@ -69,10 +76,14 @@ grep -q 'run-agents.cjs .*--retries 0' "$out/calls" || fail "agents may retry"
 grep -q 'cross-unit.cjs .*--check-packets' "$out/calls" || fail "cross-unit check not requested"
 grep -q 'cross-unit.cjs .*--verdicts .*/x-check-results' "$out/calls" || fail "cross-unit verdicts not merged"
 
-pipeline gaps full FAKE_FINAL_RC=3 FAKE_GAPS='["The variant search did not run: 2 findings need it: U-1, U-2."]'
-[[ $rc == 0 && ! -e $out/INCOMPLETE ]] || fail "skipped variant search should pass, rc=$rc"
-pipeline unchecked full FAKE_FINAL_RC=3 FAKE_GAPS='["3 findings have no second check (unit 3): run it."]'
-[[ $rc == 76 ]] && grep -q 'no second check' "$out/INCOMPLETE" || fail "incomplete check should fail, rc=$rc"
+pipeline gaps full FAKE_FINAL_RC=3 FAKE_GAPS='["The variant search did not run: 2 findings need it."]'
+[[ $rc == 0 && ! -e $out/INCOMPLETE ]] || fail "report gaps alone should not fail the run, rc=$rc"
+pipeline unchecked full FAKE_UNIT_CHECK='{"checked":9,"missing":1,"outputs_missing":[]}'
+[[ $rc == 76 ]] && grep -q 'unit review: 1 findings without a verdict' "$out/INCOMPLETE" || fail "missing verdict should fail, rc=$rc"
+pipeline xunchecked full FAKE_X_CHECK='{"checked":0,"missing":0,"outputs_missing":[{"name":"check-001"}]}'
+[[ $rc == 76 ]] && grep -q 'cross-unit: 1 check prompts' "$out/INCOMPLETE" || fail "cross-unit check without reply should fail, rc=$rc"
+pipeline failedunit full FAKE_UNITS_FAILED=2
+[[ $rc == 76 ]] && grep -q '2 units not reviewed' "$out/INCOMPLETE" || fail "failed units should fail, rc=$rc"
 pipeline badreport full FAKE_FINAL_RC=2
 [[ $rc == 1 ]] || fail "final report failure should fail the run, rc=$rc"
 
@@ -118,11 +129,14 @@ exit "${FAKE_RUN_RC:-0}"
 EOF
 chmod +x "$work/skill/containers/run.sh"
 cat > "$work/fakes/docker" <<'EOF'
-#!/bin/sh
-[ "$DOCKER_CONTEXT" = desktop-linux ] || exit 98
-[ "$1 $2" = "image inspect" ] || exit 99
-[ "$3" = --format ] && echo sha256:feedface
-exit 0
+#!/bin/bash
+[[ $DOCKER_CONTEXT == desktop-linux ]] || exit 98
+echo "$*" >> "$(dirname "$0")/docker.calls"
+if [[ $1 == build ]]; then
+    while (($#)); do [[ $1 == --iidfile ]] && echo sha256:feedface > "$2"; shift; done; exit 0
+fi
+[[ "$1 $2 $3" == "image inspect sha256:feedface" ]] && exit 0
+exit 1
 EOF
 printf '#!/bin/sh\n[ -n "${FAKE_TOKEN:-}" ] || exit 44\necho "$FAKE_TOKEN"\n' > "$work/fakes/security"
 chmod +x "$work/fakes/docker" "$work/fakes/security"
@@ -141,6 +155,7 @@ audit "$work/s1" --full
 [[ $rc == 2 ]] && grep -q "no Keychain item" "$work/audit.out" || fail "Keychain miss not refused (rc=$rc)"
 [[ ! -e $work/s1/baseline.json ]] || fail "baseline written without a run"
 
+rm -f "$work/fakes/docker.calls"
 FAKE_TOKEN=sentinel-7f3a TRACE=1 audit "$work/s2" --full
 [[ $rc == 0 ]] || fail "full run rc=$rc: $(cat "$work/audit.out")"
 grep -q sentinel-7f3a "$work/audit.out" && fail "token printed under xtrace"
@@ -150,34 +165,42 @@ env_seen=$(cat "$work"/s2/runs/*/env-seen)
 [[ $env_seen == *env=CLAUDE_CODE_OAUTH_TOKEN ]] || fail "container env list: $env_seen"
 [[ -f $work/s2/baseline.json && -f $work/s2/last-full-month ]] || fail "baseline not kept after a full run"
 [[ ! -e $(echo "$work"/s2/runs/*/repo) ]] || fail "clone not removed"
+[[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "image not built once"
 FAKE_TOKEN=tok audit "$work/s2" --scheduled
+[[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "recorded image not reused"
 grep -q -- '-incremental-' <<< "$(ls "$work/s2/runs")" || fail "scheduled run after a full run this month is not incremental"
 
 mkdir -p "$work/s3"; echo old > "$work/s3/baseline.json"
 FAKE_TOKEN=tok FAKE_STOPPED=1 FAKE_RUN_RC=75 audit "$work/s3" --incremental
 [[ $rc == 75 && $(cat "$work/s3/baseline.json") == old ]] || fail "stopped run changed the baseline (rc=$rc)"
 
-mkdir -p "$work/s4"; ln -s 999999 "$work/s4/.lock"
-FAKE_TOKEN=tok audit "$work/s4" --full
-[[ $rc == 0 ]] && grep -q 'stale lock' "$work/audit.out" || fail "stale lock not taken over (rc=$rc)"
-[[ ! -L $work/s4/.lock ]] || fail "lock not released"
-mkdir -p "$work/s5"; ln -s $$ "$work/s5/.lock"
+mkdir -p "$work/s5"
+lockf -k -t 0 "$work/s5/.lock" sleep 5 &
+sleep 0.5
 FAKE_TOKEN=tok audit "$work/s5" --full
-[[ $rc == 2 ]] && grep -q 'holds' "$work/audit.out" || fail "live lock ignored (rc=$rc)"
-[[ $(readlink "$work/s5/.lock") == "$$" ]] || fail "another run's lock was removed"
+[[ $rc == 75 ]] && grep -q 'already locked' "$work/audit.out" || fail "concurrent run not refused (rc=$rc)"
+wait
+FAKE_TOKEN=tok audit "$work/s5" --full
+[[ $rc == 0 ]] || fail "lock not free after the holder exited (rc=$rc)"
+mkdir -p "$work/s6/baseline.json"
+FAKE_TOKEN=tok audit "$work/s6" --full
+[[ $rc == 1 && ! -e $work/s6/last-full-month ]] || fail "directory at the baseline path accepted (rc=$rc)"
 
 # --- install-schedule -----------------------------------------------------------
 mkdir -p "$work/home" "$work/lbin"
 printf '#!/bin/sh\necho "$@" >> "%s/launchctl.calls"\n' "$work" > "$work/lbin/launchctl"
 printf '#!/bin/sh\nexit 0\n' > "$work/lbin/plutil"
 chmod +x "$work/lbin/launchctl" "$work/lbin/plutil"
-HOME="$work/home" PATH="$work/lbin:$PATH" GASCITY_CHECKOUT="$work/a&b" infra/security-audit/install-schedule > /dev/null
+HOME="$work/home" PATH="$work/lbin:$PATH" GASCITY_CHECKOUT="$work/a&b" SECURITY_AUDIT_MODEL=m1 \
+    infra/security-audit/install-schedule > /dev/null
 plist="$work/home/Library/LaunchAgents/com.gascity.security-audit.plist"
 grep -q "$work/home/.local/state/security-audit/bin/run-audit" "$plist" || fail "plist does not point at the installed copy"
 [[ -x $work/home/.local/state/security-audit/bin/run-audit ]] || fail "run-audit not installed"
 grep -q bootstrap "$work/launchctl.calls" || fail "job not loaded"
 grep -q "<key>GASCITY_CHECKOUT</key><string>$work/a&amp;b</string>" "$plist" || fail "checkout path not persisted"
 grep -q "<key>SECURITY_AUDIT_STATE</key>" "$plist" || fail "state path not persisted"
+grep -q "<key>SECURITY_AUDIT_MODEL</key><string>m1</string>" "$plist" || fail "model override not persisted"
+grep -q "SECURITY_AUDIT_DOCKER_CONTEXT" "$plist" && fail "unset override persisted"
 HOME="$work/home" PATH="$work/lbin:$PATH" infra/security-audit/install-schedule --uninstall > /dev/null
 [[ ! -e $plist ]] || fail "uninstall left the plist"
 

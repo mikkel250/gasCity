@@ -36,19 +36,11 @@ for arg in "$@"; do
 done
 
 mkdir -p "$STATE"
-# The lock is a symlink whose target is the owner's pid, created atomically.
-# A lock left by a crashed or killed run is taken over once its process is gone.
-lock="$STATE/.lock"
-if ! ln -s "$$" "$lock" 2>/dev/null; then
-    holder=$(readlink "$lock" 2>/dev/null || true)
-    if [[ $holder =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
-        die "another audit (pid $holder) holds $lock"
-    fi
-    echo "run-audit: taking over a stale lock (pid ${holder:-unknown})" >&2
-    rm -rf "$lock"
-    ln -s "$$" "$lock" 2>/dev/null || die "lost the race for $lock"
+# One audit at a time: re-run this script under a kernel lock (lockf(1)). The
+# kernel drops the lock when the process ends, so a crash leaves nothing stale.
+if [[ -z ${SECURITY_AUDIT_LOCKED:-} ]]; then
+    SECURITY_AUDIT_LOCKED=1 exec lockf -k -t 0 "$STATE/.lock" "$0" "$@"
 fi
-trap '[[ $(readlink "$lock" 2>/dev/null) == "$$" ]] && rm -f "$lock"' EXIT
 
 baseline="$STATE/baseline.json"
 if [[ $mode == scheduled ]]; then
@@ -99,12 +91,16 @@ fi
 
 # The local Docker Desktop engine only: the token must not reach a remote context or another engine.
 export DOCKER_CONTEXT=${SECURITY_AUDIT_DOCKER_CONTEXT:-desktop-linux} CONTAINER_ENGINE=docker
-if ! docker image inspect "$image" >/dev/null 2>&1; then
-    docker build --quiet -f "$skill/containers/Dockerfile" -t "$image" \
+# The image ID comes from our own build and is recorded; a tag alone is not trusted.
+id_file="$STATE/image-id-${image#*:}"
+image_id=$(cat "$id_file" 2>/dev/null || true)
+if [[ ! $image_id == sha256:* ]] || ! docker image inspect "$image_id" >/dev/null 2>&1; then
+    docker build --quiet -f "$skill/containers/Dockerfile" -t "$image" --iidfile "$id_file.tmp" \
         --build-arg HARNESS_NPM="@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "$skill" >/dev/null
+    mv "$id_file.tmp" "$id_file"
+    image_id=$(cat "$id_file")
 fi
-image_id=$(docker image inspect --format '{{.Id}}' "$image")
-[[ $image_id == sha256:* ]] || die "cannot resolve the image ID of $image"
+[[ $image_id == sha256:* ]] || die "no image ID recorded in $id_file"
 
 # Subscription token only. Metered API keys never reach the container.
 set +x
@@ -126,7 +122,10 @@ if [[ $rc == 0 && ! -e $out/STOPPED ]]; then
     if [[ ! -s $out/report/baseline.json ]]; then
         echo "run-audit: pipeline succeeded without a baseline" >&2
         rc=1
-    elif cp "$out/report/baseline.json" "$baseline.tmp" && mv "$baseline.tmp" "$baseline"; then
+    elif [[ -e $baseline && ! -f $baseline ]]; then
+        echo "run-audit: $baseline is not a regular file" >&2
+        rc=1
+    elif cp "$out/report/baseline.json" "$baseline.tmp" && mv -f "$baseline.tmp" "$baseline" && [[ -s $baseline ]]; then
         [[ $mode != full ]] || date +%Y-%m > "$STATE/last-full-month"
         ln -sfn "$run" "$STATE/latest"
     else
