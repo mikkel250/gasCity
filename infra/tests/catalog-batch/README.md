@@ -59,13 +59,13 @@ This rehearsal does not exercise C4–C6, live dispatch, or the held-out oracle.
 
 Run `infra/tests/catalog-batch/run c4` to cook C1 through C4. C4 starts from the accepted C3 commit. The reference keeps C2's buffered reader: a non-EOF read failure returns status 1 without treating an incomplete record as a final line. The first write failure on either output stream returns status 1 and stops record processing. The tests allow a stream-error diagnostic on stderr but reject later record output or record diagnostics.
 
-Red requires the test to catch both writer failures in the C3 baseline, then checks the reader, stdout, and stderr faults separately against the reference. Green runs the accepted C1–C4 suite and repeats C3's shared-validator probe. C4 green may change only `batch.go`.
+Red requires the test to catch both writer failures in the C3 baseline. It then checks faults on each stream separately, including after a complete input line or a successful write. Green runs the accepted C1–C4 suite and repeats C3's shared-validator probe. C4 green may change only `batch.go`.
 
-| Case | Expected result | Claims | Accepted stages |
-| --- | --- | ---: | ---: |
-| `c4-good` | Accept the stream-error test and reference | 8 | 8 |
-| `c4-red` | Reject a test that misses continued processing after stderr fails | 7 | 6 |
-| `c4-green` | Reject a processor that ignores stderr write errors | 8 | 7 |
+| Case | Verified result | Run | Claims | Accepted stages |
+| --- | --- | --- | ---: | ---: |
+| `c4-good` | Accepted the stream-error test and reference | `ff-30k` | 8 | 8 |
+| `c4-red` | Rejected a test that misses continued processing after stderr fails | `ff-j3z` | 7 | 6 |
+| `c4-green` | Rejected a processor that ignores stderr write errors | `ff-x5b` | 8 | 7 |
 
 This rehearsal does not exercise C5–C6, live dispatch, or the held-out oracle.
 
