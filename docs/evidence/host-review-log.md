@@ -4,12 +4,14 @@ This log tracks whether frontier reviews (Astra, Opus from December 17, and the 
 
 ## Reviews from December 18, 2026
 
-One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2/P3). "Missed" records bugs found after merge that the review should have caught.
+One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2/P3); "—" means that reviewer did not run. The first three rows are separate trial runs before the reviewers were combined; the fourth is the first combined run. "Missed" records bugs found after merge that the review should have caught.
 
-| Date | PR | Author | Reviewer model | Depth | Findings | Fixed | Time | Receipt | Missed |
+| Date | PR | Author | Frontier model | Depth | Findings (frontier / CodeRabbit / Grok) | Fixed | Time | Output | Missed |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto → lite | 0/0/0/0; 1 residual risk (inherited `GIT_*` env in `replay.py`), 1 testing gap (replay not run by any suite) | — | 2m 45s | `~/.local/state/pi-reviews/gasCity-pr20-20261218T191102/` | |
 | 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full (correctness, testing, project-standards) | 0/0/1/0: CLI replay misses line-ending regressions (`replay.py:23`); 1 testing gap (no negative fixture with a different undefined symbol) | posted on PR #20 | 13m 11s | `~/.local/state/pi-reviews/gasCity-pr20-20261218T191614/` | |
+| 2026-12-18 | #20 | Sol session | — | CodeRabbit (committed diff); Grok tiered → focused | — / 0 / 0/0/1/0: a loosened validator regex still prints "C1 replay passed" (`replay.py:60`) | posted on PR #20 | CodeRabbit ~4m; Grok 7m 49s | trial, not retained | |
+| 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/2 (red matcher requires exactly one call line; failed git/go commands drop stderr) / 0 / 0/0/1/0 (lookup-table validator passes the replay while the CLI rejects `AA-000`) | posted on PR #20 | 7m 5s wall (frontier 2m 58s, CodeRabbit 2m 58s, Grok 7m 5s) | `~/.local/state/pi-reviews/gasCity-pr20-20261218T194514/` | |
 
 ## History before December 18, 2026
 
