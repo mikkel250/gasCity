@@ -134,11 +134,11 @@ run_case() {
                 ;;
             c2-red)
                 diff -u <(printf "%s\n" "C2 behavior check failed: red") C2/red.error
-                grep -q "^C2 test must reject the dropped final record:" C2/red.log
+                grep -q "^C2 test must reject wrong records in every case:" C2/red.log
                 ;;
             c2-green)
                 diff -u <(printf "%s\n" "C2 behavior check failed: green") C2/green.error
-                grep -q "^C2 candidate dropped the final record:" C2/green.log
+                grep -q "^C2 candidate failed the final record case:" C2/green.log
                 ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error

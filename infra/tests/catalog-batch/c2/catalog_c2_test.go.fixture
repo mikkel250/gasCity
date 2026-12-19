@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -19,10 +20,15 @@ func TestCatalogC2(t *testing.T) {
 		{"unvalidated", "\n not a code \n", []string{"", " not a code "}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := iotest.DataErrReader(iotest.OneByteReader(strings.NewReader(tc.input)))
-			got, err := readRecords(input)
-			if err != nil || !slices.Equal(got, tc.want) {
-				t.Fatalf("readRecords(%q) = %q, %v; want %q, nil", tc.input, got, err, tc.want)
+			readers := []io.Reader{
+				strings.NewReader(tc.input),
+				iotest.DataErrReader(iotest.OneByteReader(strings.NewReader(tc.input))),
+			}
+			for _, input := range readers {
+				got, err := readRecords(input)
+				if err != nil || !slices.Equal(got, tc.want) {
+					t.Errorf("readRecords(%q) with %T = %q, %v; want %q, nil", tc.input, input, got, err, tc.want)
+				}
 			}
 		})
 	}

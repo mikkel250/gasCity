@@ -14,6 +14,8 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/2 (red matcher requires exactly one call line; failed git/go commands drop stderr) / 0 / 0/0/1/0 (lookup-table validator passes the replay while the CLI rejects `AA-000`) | posted on PR #20 | 7m 5s wall (frontier 2m 58s, CodeRabbit 2m 58s, Grok 7m 5s) | `~/.local/state/pi-reviews/gasCity-pr20-20261218T194514/` | |
 | 2026-12-18 | #22 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full | 0/0/0/0 / 0 / incomplete (no final review) | 0 | 15m frontier; 4m CodeRabbit; Grok ended without a final report | `~/.local/state/pi-reviews/gasCity-pr22-20261218T205832/` | |
 
+| 2026-12-18 | #23 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full | 0/1/1/1 / 0 / incomplete (no final JSON) | 3 of 3: probe every red assertion, cover both EOF timings, allow repeated missing-reader diagnostics | 21m 59s (frontier 16m 41s) | `~/.local/state/pi-reviews/gasCity-pr23-20261218T215044/` | |
+
 ## History before December 18, 2026
 
 The entries below used the earlier per-attempt receipt format. They are kept as history.
