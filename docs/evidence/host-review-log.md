@@ -1,8 +1,21 @@
 # Host review log
 
-This log tracks whether frontier reviews (Astra, Opus from December 17, and primary/secondary roles from `~/.pi/agent/frontier.json` from December 18) find defects worth the cost and time of an extra host-side review. Required reviews are defined in [`AGENTS.md`](../../AGENTS.md#models-and-routing-host-side). This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
+This log tracks whether frontier reviews (Astra, Opus from December 17, and the reviewer role from `~/.pi/agent/frontier.json` from December 18) find defects worth the cost and time of an extra host-side review. Required reviews are defined in [`AGENTS.md`](../../AGENTS.md#models-and-routing-host-side). This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
 
-## Backfill through December 14, 2026
+## Reviews from December 18, 2026
+
+One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2/P3). "Missed" records bugs found after merge that the review should have caught.
+
+| Date | PR | Author | Reviewer model | Depth | Findings | Fixed | Time | Receipt | Missed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto → lite | 0/0/0/0; 1 residual risk (inherited `GIT_*` env in `replay.py`), 1 testing gap (replay not run by any suite) | — | 2m 45s | `~/.local/state/pi-reviews/gasCity-pr20-20261218T191102/` | |
+| 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full (correctness, testing, project-standards) | 0/0/1/0: CLI replay misses line-ending regressions (`replay.py:23`); 1 testing gap (no negative fixture with a different undefined symbol) | posted on PR #20 | 13m 11s | `~/.local/state/pi-reviews/gasCity-pr20-20261218T191614/` | |
+
+## History before December 18, 2026
+
+The entries below used the earlier per-attempt receipt format. They are kept as history.
+
+### Backfill through December 14, 2026
 
 These are identifiable reviews, not an inventory of every past attempt. A finding count is not a recall estimate. Where the record does not say how many findings were accepted or what the review cost, leave it unknown.
 
@@ -15,7 +28,7 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 | Dec 14 | Implementation review: volume snapshot helper and policy | Three accepted corrections: Bash `nounset` compatibility, a newline-bearing symlink target, and ambiguous policy after a data-only backup. Disposable rehearsal and stopped-preflight tests passed after the fixes. | [Socket-fix handoff](../handoffs/2026-12-14-staging-drill-home-sockets.md). |
 | Dec 14 | **Plan review:** suspended staging migration | Four accepted corrections: digest check before pairing writes, stopped checks after inspecting each replacement, final stopped-store verification, and recovery after interrupted rollback. The revised plan was used for the successful staging round trip. | [Reviewed plan](../plans/2026-12-14-1242-chore-suspended-profile-staging-plan.md) and [execution handoff](../handoffs/2026-12-14-suspended-profile-staging-passed.md). Requested `openai-codex/gpt-6.2-astra:high`. Pi estimated $0.75 across the review turns; first-to-last assistant timestamps span 1m 55s, not full turnaround. The estimate is not billed cost. |
 
-## New attempts
+### Attempts, December 14–18
 
 **Isolated archive/clone rehearsal design, HOLD.** Astra `70b22cd6-a5a9-4510-b133-89a1b75f7385` found the frozen verifier pins Desktop-specific inspection values, including the `none` network ID; a separate engine needs a reviewed, disposable-only profile binding before job admission. Host checked common VM runners on PATH and common VM apps in `/Applications`; no suitable installed runner was identified. No installation, Docker operation, or rehearsal. Independent review and an approved isolated VM/engine and exact image artifact remain pending. Usage cost not recorded.
 
@@ -113,9 +126,7 @@ These are identifiable reviews, not an inventory of every past attempt. A findin
 
 | Dec 15 | Contract review: phase-specific rollout healthchecks | One P1: the new check must not replace the uninterrupted exact-pair replay prerequisite. Restored it in the runbook; both disposable rehearsals passed. | [Rehearsal evidence](suspended-profile-rollout/stopped-operator-checks.md). Requested `openai-codex-account-2/gpt-6.3-astra:high`; Pi run `dcbadf54-6404-4fd2-bb4b-a394d98c2a0d`. Child assistant timestamps span about 50 seconds; billed cost unknown. |
 
-## Record new attempts
-
-Use the receipt requirements in [`AGENTS.md`](../../AGENTS.md#models-and-routing-host-side) for new reviews and consultations. Entries above are history.
+### December 18 consultations
 
 **2026-12-18 — Catalog Phase 1b design consultation retry.** Owner confirmed restored prepaid credit. Same design input at `ea6b015`; requested `pi-claude-cli/claude-opus-5-5:high`, served model, turnaround and cost unknown. Run `65a8d489-92bf-4f63-87c3-3e8d01e0e124` completed. Both consultants favor one aborting scope, a serial accepted-SHA chain and separate worker/checker bounds. Opus identified missing-API red assertions, fixed file scopes and fixed parent/result paths in the live Phase 1a checks; inspection confirms those limits. These are deferred to the real Catalog gate design, not solved by this synthetic fixture. Retain one attempt for the first rehearsal to isolate abort behavior; retry policy and scaffolding are separate. This was a consultation, not independent implementation review.
 
