@@ -12,6 +12,7 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full (correctness, testing, project-standards) | 0/0/1/0: CLI replay misses line-ending regressions (`replay.py:23`); 1 testing gap (no negative fixture with a different undefined symbol) | posted on PR #20 | 13m 11s | `~/.local/state/pi-reviews/gasCity-pr20-20261218T191614/` | |
 | 2026-12-18 | #20 | Sol session | — | CodeRabbit (committed diff); Grok tiered → focused | — / 0 / 0/0/1/0: a loosened validator regex still prints "C1 replay passed" (`replay.py:60`) | posted on PR #20 | CodeRabbit ~4m; Grok 7m 49s | trial, not retained | |
 | 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/2 (red matcher requires exactly one call line; failed git/go commands drop stderr) / 0 / 0/0/1/0 (lookup-table validator passes the replay while the CLI rejects `AA-000`) | posted on PR #20 | 7m 5s wall (frontier 2m 58s, CodeRabbit 2m 58s, Grok 7m 5s) | `~/.local/state/pi-reviews/gasCity-pr20-20261218T194514/` | |
+| 2026-12-18 | #22 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full | 0/0/0/0 / 0 / incomplete (no final review) | 0 | 15m frontier; 4m CodeRabbit; Grok ended without a final report | `~/.local/state/pi-reviews/gasCity-pr22-20261218T205832/` | |
 
 ## History before December 18, 2026
 

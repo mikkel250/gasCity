@@ -23,6 +23,8 @@ Run `infra/tests/catalog-batch/run c1` to cook just C1 from the same planner fix
 | `c1-red` | Reject a test that calls the missing validator but does not assert its result | 1 | 0 |
 | `c1-green` | Reject a passing suite whose CLI still uses its original regex | 2 | 1 |
 
+Verified on December 18: `ff-0on` passed; `ff-cjy` and `ff-n4r` stopped at the expected gates.
+
 The controls check the specific gate error, not just that the scope closed in failure. This is an offline fake-worker rehearsal, not a live gate or a held-out oracle.
 
 ## Earlier marker rehearsal evidence
