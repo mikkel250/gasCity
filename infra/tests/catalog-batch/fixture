@@ -16,7 +16,7 @@ fail() {
 }
 
 locate() {
-    [[ $(pwd -P) =~ ^(/factory/catalog-rehearsals/[a-z-]+)/C([1-6])/(red|green)$ ]] || fail 'unexpected work directory'
+    [[ $(pwd -P) =~ ^(/factory/catalog-rehearsals/[a-z0-9-]+)/C([1-6])/(red|green)$ ]] || fail 'unexpected work directory'
     run=${BASH_REMATCH[1]}
     n=${BASH_REMATCH[2]}
     stage=${BASH_REMATCH[3]}
@@ -32,7 +32,15 @@ edit_fixture() {
     if [[ $mode == timeout && $id == C2 && $stage == red ]]; then
         exec sleep 60
     fi
-    if [[ $stage == red ]]; then
+    if [[ $mode == c1-* ]]; then
+        [[ $id == C1 ]] || fail 'unexpected pack in C1 rehearsal'
+        python3 /rehearsal-c1/native.py edit "$stage" "$mode"
+        if [[ $stage == red ]]; then
+            git add -- "$test_file"
+        else
+            git add -- "${files[@]}"
+        fi
+    elif [[ $stage == red ]]; then
         if [[ $mode == red && $id == C2 ]]; then
             printf 'package main\nimport "testing"\nfunc Test%s(t *testing.T) {}\n' "$id" > "$test_file"
         else
@@ -68,7 +76,7 @@ check() {
         green) parent=$(<"$run/$id/red.sha") ;;
     esac
     [[ $(<"$run/$id/$stage.worker") == ok ]] || fail "worker did not finish: $id $stage"
-    local sha file scratch rc=0
+    local sha file
     sha=$(git rev-parse HEAD)
     [[ $(git rev-list --parents -1 "$sha") == "$sha $parent" ]] || fail "wrong parent: $id $stage"
     mapfile -d '' -t changes < <(git diff --no-renames --name-only -z "$parent" "$sha")
@@ -83,6 +91,21 @@ check() {
         fi
         [[ $(git ls-tree "$sha" -- "$file") == '100644 blob '* ]] || fail "not a regular source file: $file"
     done
+    if [[ $mode == c1-* ]]; then
+        [[ $id == C1 ]] || fail 'unexpected pack in C1 rehearsal'
+        if ! python3 /rehearsal-c1/native.py check "$stage" "$sha" "$seed" > "$run/$id/$stage.log" 2>&1; then
+            fail "C1 behavior check failed: $stage"
+        fi
+        if [[ $stage == red ]]; then advance "$run/$id/green" "$parent" "$sha"; fi
+    else
+        check_markers "$seed" "$parent" "$sha"
+    fi
+    printf '%s\n' "$sha" > "$run/$id/$stage.sha"
+    printf '%s %s\n' "$id" "$stage" >> "$run/passes"
+}
+
+check_markers() {
+    local seed=$1 parent=$2 sha=$3 scratch rc=0
     scratch=$(mktemp -d)
     trap 'rm -rf -- "$scratch"' EXIT
     git archive "$sha" | tar -xf - -C "$scratch"
@@ -100,8 +123,6 @@ check() {
             for next in red green; do advance "$run/C$((n + 1))/$next" "$seed" "$sha"; done
         fi
     fi
-    printf '%s\n' "$sha" > "$run/$id/$stage.sha"
-    printf '%s %s\n' "$id" "$stage" >> "$run/passes"
     rm -rf -- "$scratch"
     trap - EXIT
 }

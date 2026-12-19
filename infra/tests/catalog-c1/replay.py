@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Replay the public C1 reference changes in a disposable Git repository."""
 import argparse
+from contextlib import contextmanager
+import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 import tempfile
 
 FIXTURES = Path(__file__).resolve().parent
@@ -79,6 +82,100 @@ def cli_results(source, binary):
     return results
 
 
+@contextmanager
+def snapshot(repo, sha):
+    with tempfile.TemporaryDirectory(prefix='catalog-c1-tree-') as temp:
+        source = Path(temp)
+        archive = run(repo, 'git', 'archive', sha, text=False).stdout
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
+            for member in tree:
+                require(member.isfile() and Path(member.name).name == member.name,
+                        f'unexpected file in C1 snapshot: {member.name!r}')
+                (source / member.name).write_bytes(tree.extractfile(member).read())
+        yield source
+
+
+def test_outcomes(result, action):
+    return [event.get('Test') for event in result[1] if event['Action'] == action]
+
+
+def suite_passes(result):
+    return (result[0] == 0 and not result[2]
+            and 'TestCatalogC1' in test_outcomes(result, 'pass'))
+
+
+def put_validator(source, body):
+    (source / 'catalog_rehearsal_stub.go').write_text(
+        f'package main\nfunc validCatalogCode(code string) bool {{ return {body} }}\n')
+
+
+def require_rejected(check, reason):
+    try:
+        check()
+    except ValueError as exc:
+        require(str(exc).startswith(reason), f'expected rejection for {reason!r}, got {exc}')
+    else:
+        raise ValueError(f'expected rejection for {reason!r}')
+
+
+def check_red(source):
+    result = go_test(source)
+    require(expected_red(result), f'expected only missing validator diagnostics: {result}')
+    stub = source / 'catalog_rehearsal_stub.go'
+    try:
+        for constant in ('true', 'false'):
+            put_validator(source, constant)
+            result = go_test(source)
+            require(result[0] == 1 and not result[2]
+                    and not test_outcomes(result, 'build-fail')
+                    and [name for name in test_outcomes(result, 'fail') if name] == ['TestCatalogC1'],
+                    f'C1 test must fail against always-{constant} validator: {result}')
+        stub.write_text('package main\nimport "regexp"\n'
+                        'var rehearsalPattern = regexp.MustCompile(`^[A-Z]{2}-[0-9]{3}$`)\n'
+                        'func validCatalogCode(code string) bool { return rehearsalPattern.MatchString(code) }\n')
+        result = go_test(source)
+        require(suite_passes(result), f'C1 test must pass against reference validator: {result}')
+    finally:
+        stub.unlink(missing_ok=True)
+
+
+def check_green(candidate, baseline):
+    result = go_test(candidate)
+    require(suite_passes(result), f'C1 suite did not pass: {result}')
+    with tempfile.TemporaryDirectory(prefix='catalog-c1-build-') as temp:
+        binary = Path(temp) / 'catalog-check'
+        expected = cli_results(baseline, binary)
+        actual = cli_results(candidate, binary)
+        for args in expected:
+            require(actual[args] == expected[args],
+                    f'legacy CLI changed for {args!r}: expected {expected[args]!r}, got {actual[args]!r}')
+        validator = candidate / 'code.go'
+        require(validator.is_file(), 'C1 validator must be in code.go')
+        renamed, count = re.subn(r'(?m)^func\s+validCatalogCode\s*\(',
+                                 'func rehearsalOriginalValidator(', validator.read_text())
+        require(count == 1, 'C1 validator must be declared once in code.go')
+        validator.write_text(renamed)
+        for constant, arg, status in [('true', 'ab-123', 0), ('false', 'AB-123', 1)]:
+            put_validator(candidate, constant)
+            run(candidate, 'go', 'build', '-o', str(binary), '.')
+            result = run(candidate, str(binary), arg, check=False)
+            require(result.returncode == status, f'CLI did not use always-{constant} validator')
+
+
+def write_reference_implementation(source):
+    (source / 'code.go').write_bytes((FIXTURES / 'code.go.fixture').read_bytes())
+    main = source / 'main.go'
+    main.write_text(main.read_text().replace('\t"regexp"\n', '').replace(
+        'var catalogCode = regexp.MustCompile(`^[A-Z]{2}-[0-9]{3}$`)\n\n', '').replace(
+        'catalogCode.MatchString(args[0])', 'validCatalogCode(args[0])'))
+
+
+def write_bypassing_implementation(source):
+    # Keep the seed CLI and add an equivalent helper used only by the tests.
+    code = (FIXTURES / 'code.go.fixture').read_text().replace('catalogCode', 'rehearsalPattern')
+    (source / 'code.go').write_text(code)
+
+
 def replay(root, seed_source, seed_sha):
     repo = root / 'repo'
     repo.mkdir()
@@ -91,7 +188,6 @@ def replay(root, seed_source, seed_sha):
     seed_result = go_test(repo)
     require(seed_result[0] == 0, f'frozen seed suite failed: {seed_result}')
     require(not expected_red(seed_result), 'accepted a passing suite as red')
-    baseline = cli_results(repo, root / 'catalog-check')
 
     author = root / 'author'
     impl = root / 'implementation'
@@ -101,8 +197,8 @@ def replay(root, seed_source, seed_sha):
     fixture = (FIXTURES / f'{TEST}.fixture').read_bytes()
     test.write_bytes(fixture)
     red = commit(author, 'Test reusable catalog validator', TEST)
-    red_result = go_test(author)
-    require(expected_red(red_result), f'expected only missing validator diagnostics: {red_result}')
+    with snapshot(repo, red) as candidate:
+        check_red(candidate)
 
     # Check the matcher with uncommitted variants; green still uses the exact red commit.
     test.write_bytes(fixture + b'\nvar _ = validCatalogCode("AA-000")\n')
@@ -117,12 +213,16 @@ def replay(root, seed_source, seed_sha):
                 f'negative fixture did not produce the unrelated diagnostic: {bad_red}')
         require(not expected_red(bad_red), 'accepted an unrelated compiler failure')
 
+    with snapshot(repo, red) as candidate:
+        for body in ('_ = validCatalogCode("AB-123")', 't.Skip(); _ = validCatalogCode("AB-123")'):
+            (candidate / TEST).write_text('package main\nimport "testing"\n'
+                                          f'func TestCatalogC1(t *testing.T) {{ {body} }}\n')
+            require_rejected(lambda: check_red(candidate), 'C1 test must fail against always-true')
+        (candidate / TEST).write_bytes(fixture.replace(b'{"AB-123", true}', b'{"AB-123", false}'))
+        require_rejected(lambda: check_red(candidate), 'C1 test must pass against reference')
+
     git(impl, 'merge', '--ff-only', red)
-    (impl / 'code.go').write_bytes((FIXTURES / 'code.go.fixture').read_bytes())
-    main = impl / 'main.go'
-    main.write_text(main.read_text().replace('\t"regexp"\n', '').replace(
-        'var catalogCode = regexp.MustCompile(`^[A-Z]{2}-[0-9]{3}$`)\n\n', '').replace(
-        'catalogCode.MatchString(args[0])', 'validCatalogCode(args[0])'))
+    write_reference_implementation(impl)
     green = commit(impl, 'Extract reusable catalog validator', 'main.go', 'code.go')
     require(git(repo, 'rev-list', '--parents', '-n', '1', red) == f'{red} {seed}'
             and git(repo, 'rev-list', '--parents', '-n', '1', green) == f'{green} {red}',
@@ -130,23 +230,12 @@ def replay(root, seed_source, seed_sha):
     require(git(repo, 'diff', '--name-only', seed, red) == TEST
             and git(repo, 'diff', '--name-only', red, green) == 'code.go\nmain.go',
             'unexpected changed files')
-    candidate = root / 'candidate'
-    git(repo, 'worktree', 'add', '--detach', str(candidate), green)
-    # The frozen reference patch must change the CLI guard, not just add a tested helper.
-    main_source = (candidate / 'main.go').read_text()
-    validator_source = (candidate / 'code.go').read_text()
-    require('\n\tif !validCatalogCode(args[0]) {\n' in main_source
-            and '"regexp"' not in main_source and 'catalogCode' not in main_source
-            and re.search(r'^func validCatalogCode\(', validator_source, re.MULTILINE),
-            'green CLI did not extract the validator to code.go and call it from main.go')
-    green_result = go_test(candidate)
-    status, events, stderr = green_result
-    require(status == 0 and not stderr and any(e.get('Test') == 'TestCatalogC1'
-            and e['Action'] == 'pass' for e in events), f'C1 suite did not pass: {green_result}')
-    actual = cli_results(candidate, root / 'catalog-check')
-    for args, expected in baseline.items():
-        require(actual[args] == expected,
-                f'legacy CLI changed for {args!r}: expected {expected!r}, got {actual[args]!r}')
+    with snapshot(repo, green) as candidate, snapshot(repo, seed) as baseline:
+        check_green(candidate, baseline)
+    with snapshot(repo, green) as candidate, snapshot(repo, seed) as baseline:
+        (candidate / 'main.go').write_bytes((baseline / 'main.go').read_bytes())
+        write_bypassing_implementation(candidate)
+        require_rejected(lambda: check_green(candidate, baseline), 'CLI did not use always-true')
     require(git(repo, 'rev-parse', 'main') == seed, 'seed branch moved')
     print(f'C1 replay passed: seed {seed}, red {red}, green {green}')
 
