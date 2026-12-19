@@ -9,13 +9,13 @@ FORMULA = 'catalog-batch-rehearsal'
 GATE = '../assets/pilot/check-catalog-batch-rehearsal'
 
 
-def render(packs, c1_only=False):
+def render(packs, bead=None):
     q = json.dumps
     ids = [pack['id'] for pack in packs]
     if ids != [f'C{i}' for i in range(1, 7)]:
         raise ValueError('expected the ordered six-bead Catalog fixture')
-    if c1_only:
-        packs, ids = packs[:1], ids[:1]
+    if bead is not None:
+        packs, ids = [packs[ids.index(bead)]], [bead]
     lines = [f'formula = {q(FORMULA)}', '[requires]', 'formula_compiler = ">=2.0.0"',
              '[vars.run]', 'required = true', '[[steps]]', 'id = "batch"',
              'title = "Catalog batch rehearsal"',
@@ -51,5 +51,5 @@ def render(packs, c1_only=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--c1-only', action='store_true')
-    print(render(json.load(sys.stdin), parser.parse_args().c1_only), end='')
+    parser.add_argument('--bead', choices=('C1', 'C2'))
+    print(render(json.load(sys.stdin), parser.parse_args().bead), end='')

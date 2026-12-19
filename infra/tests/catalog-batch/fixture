@@ -32,9 +32,8 @@ edit_fixture() {
     if [[ $mode == timeout && $id == C2 && $stage == red ]]; then
         exec sleep 60
     fi
-    if [[ $mode == c1-* ]]; then
-        [[ $id == C1 ]] || fail 'unexpected pack in C1 rehearsal'
-        python3 /rehearsal-c1/native.py edit "$stage" "$mode"
+    if [[ $mode == c1-* || $mode == c2-* ]]; then
+        behavior edit "$mode"
         if [[ $stage == red ]]; then
             git add -- "$test_file"
         else
@@ -72,7 +71,10 @@ check() {
     mapfile -t files < <(jq -r --arg id "$id" '.[] | select(.id == $id) | .files[]' /rehearsal-packs.json)
     ((${#files[@]})) || fail 'no implementation scope'
     case "$stage" in
-        red) if ((n == 1)); then parent=$seed; else parent=$(<"$run/C$((n - 1))/green.sha"); fi ;;
+        red)
+            if ((n == 1)) || [[ $mode == c2-* ]]; then parent=$seed
+            else parent=$(<"$run/C$((n - 1))/green.sha"); fi
+            ;;
         green) parent=$(<"$run/$id/red.sha") ;;
     esac
     [[ $(<"$run/$id/$stage.worker") == ok ]] || fail "worker did not finish: $id $stage"
@@ -91,10 +93,9 @@ check() {
         fi
         [[ $(git ls-tree "$sha" -- "$file") == '100644 blob '* ]] || fail "not a regular source file: $file"
     done
-    if [[ $mode == c1-* ]]; then
-        [[ $id == C1 ]] || fail 'unexpected pack in C1 rehearsal'
-        if ! python3 /rehearsal-c1/native.py check "$stage" "$sha" "$seed" > "$run/$id/$stage.log" 2>&1; then
-            fail "C1 behavior check failed: $stage"
+    if [[ $mode == c1-* || $mode == c2-* ]]; then
+        if ! behavior check "$sha" > "$run/$id/$stage.log" 2>&1; then
+            fail "$id behavior check failed: $stage"
         fi
         if [[ $stage == red ]]; then advance "$run/$id/green" "$parent" "$sha"; fi
     else
@@ -102,6 +103,23 @@ check() {
     fi
     printf '%s\n' "$sha" > "$run/$id/$stage.sha"
     printf '%s %s\n' "$id" "$stage" >> "$run/passes"
+}
+
+behavior() {
+    local action=$1 value=$2
+    case "$mode:$id" in
+        c1-*:C1)
+            if [[ $action == check ]]; then
+                python3 /rehearsal-c1/native.py "$action" "$stage" "$value" "$seed"
+            else
+                python3 /rehearsal-c1/native.py "$action" "$stage" "$value"
+            fi
+            ;;
+        c2-*:C2)
+            PYTHONPATH=/rehearsal-c1 python3 /rehearsal-c2/native.py "$action" "$stage" "$value"
+            ;;
+        *) fail 'unexpected pack in behavioral rehearsal' ;;
+    esac
 }
 
 check_markers() {
