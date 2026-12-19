@@ -19,7 +19,9 @@ def trivy(d):
     for r in targets:
         for kind in ('Vulnerabilities', 'Misconfigurations', 'Secrets'):
             for x in r.get(kind) or []:
-                if x.get('Status', 'FAIL') == 'FAIL':
+                # Misconfigurations report PASS checks too; vulnerabilities and
+                # secrets are findings whatever their status field says.
+                if kind != 'Misconfigurations' or x.get('Status') == 'FAIL':
                     rule = x.get('VulnerabilityID') or x.get('ID') or x.get('RuleID')
                     bad.append(f"{x.get('Severity')} {r['Target']} {rule} {x.get('Title', '')}")
     print(f'trivy: {len(targets)} targets, {len(bad)} HIGH/CRITICAL findings')

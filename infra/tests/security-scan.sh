@@ -122,41 +122,53 @@ scan_zizmor() {
   fi
 }
 
-# Multi-overlay stacks the scripts run, beyond compose.yaml plus one overlay.
+# Stacks the scripts run beyond compose.yaml plus one overlay, as full file
+# lists. "-" stands for an overlay generated at run time; the scan supplies a
+# stub that only declares the volumes as external.
 COMPOSE_STACKS=(
-  "infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
+  "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
+  "infra/option-c/rehearsal-compose.yaml -"
 )
+COMPOSE_STUB='volumes: {city-data: {external: true}, city-home: {external: true}}'
 
 scan_compose() {
   # Render each supported stack with the pinned Docker CLI, offline and with
   # no ambient environment, then check the effective configuration. Every
-  # Compose file other than compose.yaml is an overlay on it. Required
-  # variables (${VAR:?...}) get a placeholder; a placeholder in a typed field
-  # makes rendering fail, which fails the scan.
-  local tmp files=() stacks=() f stack i=0 rc=0 DOCKER_ARGS=(--network none)
+  # other Compose file is also rendered as an overlay on compose.yaml.
+  # Required variables (${VAR:?...}) get a placeholder; a placeholder in a
+  # typed field makes rendering fail, which fails the scan.
+  local tmp files=() stacks=() env=() f stack args i=0 rc=0
   while IFS= read -r f; do files+=("$f"); done < <(git ls-files | grep -E '(^|/)[^/]*compose[^/]*\.ya?ml$')
   [[ " ${files[*]} " == *" compose.yaml "* ]] || { echo "compose: compose.yaml not found" >&2; return 1; }
   for f in $(grep -ho '\${[A-Za-z_][A-Za-z0-9_]*:?' "${files[@]}" | sed 's/[${:?]//g' | sort -u); do
-    DOCKER_ARGS+=(-e "$f=policy-placeholder")
+    env+=(-e "$f=policy-placeholder")
   done
-  stacks=("")
-  for f in "${files[@]}"; do [[ $f == compose.yaml ]] || stacks+=("$f"); done
+  stacks=("compose.yaml")
+  for f in "${files[@]}"; do [[ $f == compose.yaml ]] || stacks+=("compose.yaml $f"); done
   stacks+=("${COMPOSE_STACKS[@]}")
   tmp=$(mktemp -d)
   for stack in "${stacks[@]}"; do
-    local args=(-f compose.yaml)
+    args=()
     for f in $stack; do args+=(-f "$f"); done
     i=$((i + 1))
-    if run docker docker compose --env-file /dev/null -p policy "${args[@]}" config --format json > "$tmp/$i.raw"; then
+    if printf '%s\n' "$COMPOSE_STUB" | compose_render "${env[@]}" -- "${args[@]}" > "$tmp/$i.raw"; then
       python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
-        "$tmp/$i.raw" "compose.yaml${stack:+ + ${stack// / + }}" > "$tmp/$i.json" || rc=1
+        "$tmp/$i.raw" "${stack// / + }" > "$tmp/$i.json" || rc=1
     else
-      echo "compose: failed to render compose.yaml${stack:+ + $stack}" >&2; rc=1
+      echo "compose: failed to render ${stack// / + }" >&2; rc=1
     fi
   done
   python3 -I infra/tests/compose-policy.py "$tmp"/*.json || rc=1
   rm -rf "$tmp"
   return "$rc"
+}
+
+# compose_render [-e VAR=value ...] -- <compose -f args>; reads a stub on stdin.
+compose_render() {
+  local DOCKER_ARGS=(-i --network none)
+  while [[ $1 != -- ]]; do DOCKER_ARGS+=("$1"); shift; done
+  shift
+  run docker docker compose --env-file /dev/null -p policy "$@" config --format json
 }
 
 target=${1:-all}

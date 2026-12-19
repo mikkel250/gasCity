@@ -46,6 +46,8 @@ printf 'services:\n  city:\n    privileged: true\n    network_mode: host\n' > in
 printf 'services:\n  city:\n    cap_drop: !reset []\n    security_opt: !reset []\n' > infra/zz-selftest/compose.reset.yaml
 printf 'services:\n  city:\n    network_mode: ${ZZ_NET:-host}\n' > infra/zz-selftest/compose.interp.yaml
 printf 'volumes:\n  city-data:\n    driver_opts: {type: none, o: bind, device: /}\n' > infra/zz-selftest/compose.bindvol.yaml
+printf '%s\n' 'services:' '  city:' '    volumes_from: ["container:donor"]' '    security_opt: ["seccomp=/x.json"]' \
+  '    ports: ["8372:8372"]' '    secrets: [s]' 'secrets:' '  s: {file: ./x}' > infra/zz-selftest/compose.extra.yaml
 
 git add -A
 git commit -qm 'planted problems'
@@ -53,7 +55,11 @@ git commit -qm 'planted problems'
 rc=0
 bash infra/tests/security-scan.sh all > "$tmp/log" 2>&1 || rc=$?
 fail() { echo "selftest: $*" >&2; sed 's/^/  | /' "$tmp/log" >&2; exit 1; }
-expect() { grep -Eq -- "$2" "$tmp/log" || fail "$1 did not report: $2"; }
+# expect <scanner> <regex>: the regex must appear in that scanner's section.
+expect() {
+  grep -Eq -- "$2" < <(awk -v s="== $1" '$0 == s {f=1; next} /^== / {f=0} f' "$tmp/log") ||
+    fail "$1 did not report: $2"
+}
 
 ((rc != 0)) || fail "scan passed on planted problems"
 scanners=$(sed -n 's/^SCANNERS=(\(.*\))$/\1/p' infra/tests/security-scan.sh)
@@ -66,11 +72,17 @@ expect gitleaks 'File: +infra/tests/zz-selftest\.json'
 expect gitleaks 'File: +infra/zz-merge\.txt'
 expect trivy 'HIGH infra/zz-selftest\.Dockerfile DS-0002'
 expect semgrep 'infra/tests/zz_selftest\.py:2 .*exec-detected'
-expect zizmor 'zz-selftest\.yml'
-expect compose 'compose\.priv\.yaml service city: privileged: True'
+expect zizmor 'template-injection'
+expect zizmor 'dangerous-triggers'
+expect compose 'compose\.priv\.yaml service city: unreviewed key privileged'
 expect compose 'compose\.priv\.yaml service city: network_mode: host'
 expect compose 'compose\.reset\.yaml service city: missing cap_drop'
 expect compose 'compose\.reset\.yaml service city: missing security_opt no-new-privileges'
 expect compose 'compose\.interp\.yaml service city: network_mode: host'
-expect compose 'compose\.bindvol\.yaml volume city-data: volume driver_opts'
+expect compose 'compose\.bindvol\.yaml volume city-data: unreviewed key driver_opts'
+expect compose 'compose\.extra\.yaml service city: unreviewed key volumes_from'
+expect compose 'compose\.extra\.yaml service city: security_opt seccomp:/x\.json not allowed'
+expect compose 'compose\.extra\.yaml service city: unreviewed key ports'
+expect compose 'compose\.extra\.yaml service city: unreviewed key secrets'
+expect compose 'compose\.extra\.yaml: unreviewed key secrets'
 echo "selftest: every scanner failed on its planted problem"
