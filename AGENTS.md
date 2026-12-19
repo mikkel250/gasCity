@@ -19,7 +19,7 @@ Only these need owner approval:
 
 1. **Spending:** anything beyond included subscription allowance: paid overage, on-demand usage, a new provider, API key, subscription or paid dependency. Premium fast/priority modes stay off.
 2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profile (`composer-2.5` baseline). On factory quota, rate-limit or provider errors, never switch model or provider or tier up: pause dispatch, keep the evidence, and report.
-3. **Repository permissions and publishing beyond PRs:** changing repository access or merge settings, merging, pushing to `main`, enabling auto-merge, or publishing anywhere except feature branches and PRs on this repo's GitHub remote.
+3. **Repository permissions, owner-merge PRs and publishing:** changing repository access, branch protection or merge settings; pushing directly to `main`; enabling auto-merge; merging an owner-merge PR (see Git and pull requests); or publishing anywhere except branches and PRs on this repo's GitHub remote.
 4. **Irreversible loss:** deleting backups under `~/.local/state/gascity/backups/`, touching data outside this project and its Docker resources, or any destructive change to factory volumes without a verified snapshot first.
 5. **Credentials:** steps that need the owner's own login (such as a Cursor browser login), or that would expose credentials in Git, logs or prompts.
 6. **Factory invariants:** changing the invariants in charter §4.1 (test-first, authoritative deterministic gates, factory stops at an open PR, oracles outside the worker container, and so on).
@@ -41,7 +41,21 @@ You may release dispatch, run `pilot-run launch`, and run pilot and benchmark wo
 ## Git and pull requests
 
 - Work on short-lived branches from up-to-date `main`. Commit at sensible points with clear messages.
-- Push branches and open PRs on this repo without asking. Never merge, push to `main` or enable auto-merge; the owner merges.
+- Push branches and open PRs on this repo without asking.
+- **Merge your own PRs** once they're ready, then update `main` and carry on with the next step of the goal. A merge is not a reason to end the turn or report. A PR is ready when:
+  - its review is done per Reviews below (docs-only PRs skip review): every finding fixed or declined with a recorded reason, and the recheck passed if one was needed;
+  - the checks it affects pass on the final head, and any GitHub checks on the PR are green;
+  - it merges cleanly onto current `main`. If `main` moved, rebase or merge it in and rerun the affected checks; rerun the review only if resolving the conflict changed behavior.
+
+  Merge with `gh pr merge <N> --merge --match-head-commit <reviewed head SHA>`, so only the reviewed commit lands. Don't delete branches another session may have checked out. If a merged PR breaks `main`, open a revert PR and merge it the same way.
+- **Owner-merge PRs.** Open these, mark them ready, say so in the PR and the final report, and keep working on anything that doesn't depend on them. Don't merge them:
+  - factory gate contracts and the other `--full` paths except live volumes and Compose project names: `needs`, `gc.scope_*`, `gc.on_fail` and `[steps.check]` in `city/formulas/*.formula.toml`, `city/assets/pilot/check-*`, `cursor-guard`, profile schemas in `profiles/*.json`, and security boundaries (credentials, worker isolation, oracle access);
+  - factory worker models, providers or billing, and the charter §4.1 invariants;
+  - the agents' own operating rules: this file, `REVIEW.md` and `docs/OPERATOR_POLICY.md`;
+  - PRs the factory itself produced. Those are the pilot's output, and the owner's merge decision is part of what the pilot measures.
+
+  If a PR mixes owner-merge and ordinary changes, split it when that's cheap so the ordinary part can merge.
+- Charter §4.1 items 7 and 8 (the factory stops at an open PR; human review before merge) govern the factory's own output. Host-session PRs follow this section.
 - Use one PR per coherent change, and avoid stacked PRs unless a dependency forces one.
 - Preserve uncommitted work you didn't make. Commit it separately with an accurate message, or leave it alone.
 
