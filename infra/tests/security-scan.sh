@@ -124,9 +124,11 @@ scan_zizmor() {
 
 # Stacks the scripts run beyond compose.yaml plus one overlay, as full file
 # lists. "-" stands for an overlay generated at run time; the scan supplies a
-# stub that only declares the volumes as external. The generated Option C
-# overlay's bind mounts are checked by rehearse-option-c.sh itself (docker
-# inspect of the exact mount set before the container starts).
+# stub that only declares the volumes as external. Overlays generated at run
+# time are not rendered: the Option C one (rehearse-option-c.sh asserts its
+# exact mount set with docker inspect before the container starts), and the
+# isolation overlays in rehearse-worker-guard-exact.sh and
+# rehearse-suspended-profile-rollout.sh (disposable rehearsals).
 COMPOSE_STACKS=(
   "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
   "infra/option-c/rehearsal-compose.yaml -"
@@ -182,7 +184,8 @@ compose_render() {
   local DOCKER_ARGS=(-i --network none)
   while [[ $1 != -- ]]; do DOCKER_ARGS+=("$1"); shift; done
   shift
-  run docker docker compose --env-file /dev/null -p policy "$@" config --format json
+  # --profile '*' renders services behind a profile too, which config omits by default.
+  run docker docker compose --env-file /dev/null -p policy --profile '*' "$@" config --format json
 }
 
 target=${1:-all}
