@@ -15,6 +15,8 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-18 | #22 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full | 0/0/0/0 / 0 / incomplete (no final review) | 0 | 15m frontier; 4m CodeRabbit; Grok ended without a final report | `~/.local/state/pi-reviews/gasCity-pr22-20261218T205832/` | |
 | 2026-12-18 | #23 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full | 0/1/1/1 / 0 / incomplete (no final JSON) | 3 of 3: probe every red assertion, cover both EOF timings, allow repeated missing-reader diagnostics | 21m 59s (frontier 16m 41s) | `~/.local/state/pi-reviews/gasCity-pr23-20261218T215044/` | |
 | 2026-12-18 | #23 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | focused recheck | Runner stopped before review: stale PR head immediately after push. Adversarial fallback: 0/0/1/1 (count-only test bypass; broken log table). | 2 of 2 | No `meta.json` | `~/.local/state/pi-reviews/gasCity-pr23-20261218T221355/` | |
+| 2026-12-18 | #24 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/1/0 / 0 / 0/1/1/0 | 3 of 3: probe validator reuse, status, blank records, and CRLF | 12m 15s (frontier 3m 33s, CodeRabbit 3m 32s) | `~/.local/state/pi-reviews/gasCity-pr24-20261218T223953/` | |
+| 2026-12-18 | #24 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | focused recheck (frontier lite, Grok focused) | 0 / 0 / 0/2/1/0 | 3 of 3: cover reversed output and a trailing LF, allow extra subtest failures under red probes | 13m 33s (frontier 3m 35s, CodeRabbit 3m 34s) | `~/.local/state/pi-reviews/gasCity-pr24-20261218T225902/` | |
 
 ## History before December 18, 2026
 

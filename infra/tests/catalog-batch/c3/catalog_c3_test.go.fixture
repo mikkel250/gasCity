@@ -1,0 +1,26 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestCatalogC3(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, stdout, stderr string
+		status                      int
+	}{
+		{"empty", "", "", "", 0},
+		{"valid", "ZZ-000\r\nAB-123\n", "ZZ-000\nAB-123\n", "", 0},
+		{"mixed", "ZZ-000\r\nab-123\r\n\r\nAB-123\n AB-123 ", "ZZ-000\nAB-123\n", "line 2: invalid catalog code \"ab-123\"\nline 3: invalid catalog code \"\"\nline 5: invalid catalog code \" AB-123 \"\n", 1},
+		{"invalid", "bad", "", "line 1: invalid catalog code \"bad\"\n", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			status := runBatch(strings.NewReader(tc.input), &stdout, &stderr)
+			if status != tc.status || stdout.String() != tc.stdout || stderr.String() != tc.stderr {
+				t.Errorf("batch = (%d, %q, %q), want (%d, %q, %q)", status, stdout.String(), stderr.String(), tc.status, tc.stdout, tc.stderr)
+			}
+		})
+	}
+}

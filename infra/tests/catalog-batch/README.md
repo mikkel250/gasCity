@@ -41,6 +41,20 @@ Red requires the missing reader diagnostic, then runs the authored test against 
 
 This rehearsal does not exercise C3–C6 or the held-out oracle.
 
+## Native C3 behavior
+
+Run `infra/tests/catalog-batch/run c3` to cook C1 through C3. C3 starts from the accepted C2 commit, which includes the accepted C1 validator. C3 green changes only `batch.go`; the accepted C1, C2, and C3 tests all run on the candidate.
+
+The C3 test checks exact output and diagnostic text, original line numbers, status, and continued processing after invalid records. Red checks the missing `runBatch` diagnostic and requires the test to pass against the reference and reject faults in continuation, output contents and order, numbering, status, blank records, and newline handling. Green also substitutes the C1 validator in a scratch copy and checks that `runBatch` follows the substituted rule, rather than a duplicate matcher.
+
+| Case | Verified result | Run | Claims | Accepted stages |
+| --- | --- | --- | ---: | ---: |
+| `c3-good` | Accepted C1, C2, and C3 reference changes | `ff-4fa` | 6 | 6 |
+| `c3-red` | Rejected a test that counted lines without checking their contents | `ff-dqq` | 5 | 4 |
+| `c3-green` | Rejected a processor that stopped at the first invalid record | `ff-x7u` | 6 | 5 |
+
+This rehearsal does not exercise C4–C6, live dispatch, or the held-out oracle.
+
 ## Earlier marker rehearsal evidence
 
 Verified all four cases on 2026-12-18: `good` (`ff-9oe`) passed with 12/12 claims/accepted stages; `red` (`ff-ysw`), `green` (`ff-9uh`), and `timeout` (`ff-987`) failed as expected with 3/2, 4/3, and 3/2. Removing scope from the formula caused `good` (`ff-6ax`) to fail with a missing-scope error from the worker. These results do not qualify the live gate contracts or the external oracle.

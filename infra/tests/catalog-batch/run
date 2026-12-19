@@ -25,6 +25,7 @@ beads=(C1 C2 C3 C4 C5 C6)
 case ${1:-all} in
     c1) args=(--bead C1); beads=(C1) ;;
     c2) args=(--bead C2); beads=(C2) ;;
+    c3) args=(--through C3); beads=(C1 C2 C3) ;;
 esac
 python3 "$fixture/formula.py" ${args[@]+"${args[@]}"} < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
 run_case() {
@@ -40,6 +41,7 @@ run_case() {
         --mount "type=bind,source=$fixture/fixture,target=/rehearsal/fixture,readonly" \
         --mount "type=bind,source=$PWD/infra/tests/catalog-c1,target=/rehearsal-c1,readonly" \
         --mount "type=bind,source=$fixture/c2,target=/rehearsal-c2,readonly" \
+        --mount "type=bind,source=$fixture/c3,target=/rehearsal-c3,readonly" \
         --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
         --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
     x 130 curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
@@ -140,6 +142,14 @@ run_case() {
                 diff -u <(printf "%s\n" "C2 behavior check failed: green") C2/green.error
                 grep -q "^C2 candidate failed the final record case:" C2/green.log
                 ;;
+            c3-red)
+                diff -u <(printf "%s\n" "C3 behavior check failed: red") C3/red.error
+                grep -q "^C3 test must reject wrong-output:" C3/red.log
+                ;;
+            c3-green)
+                diff -u <(printf "%s\n" "C3 behavior check failed: green") C3/green.error
+                grep -q "^C3 candidate failed the mixed record case:" C3/green.log
+                ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error
                 jq -es "[.[] | select(.Action == \"pass\" and .Test == \"TestC2\") | .Package] as \$packages |
@@ -168,5 +178,6 @@ case "${1:-all}" in
     timeout) run_case timeout fail 3 2 ;;
     c1) run_case c1-good pass 2 2; run_case c1-red fail 1 0; run_case c1-green fail 2 1 ;;
     c2) run_case c2-good pass 2 2; run_case c2-red fail 1 0; run_case c2-green fail 2 1 ;;
-    *) echo 'usage: run [all|good|red|green|timeout|c1|c2]' >&2; exit 2 ;;
+    c3) run_case c3-good pass 6 6; run_case c3-red fail 5 4; run_case c3-green fail 6 5 ;;
+    *) echo 'usage: run [all|good|red|green|timeout|c1|c2|c3]' >&2; exit 2 ;;
 esac
