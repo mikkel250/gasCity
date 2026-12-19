@@ -1,0 +1,80 @@
+package main
+
+import (
+	"errors"
+	"strings"
+	"testing"
+)
+
+var c4StreamError = errors.New("injected stream failure")
+
+type c4Reader struct {
+	data string
+}
+
+func (r *c4Reader) Read(p []byte) (int, error) {
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if r.data != "" {
+		return n, nil
+	}
+	return n, c4StreamError
+}
+
+type c4Writer struct {
+	strings.Builder
+	failed bool
+	after  int
+}
+
+func (w *c4Writer) Write(p []byte) (int, error) {
+	if !w.failed && w.after == 0 {
+		w.failed = true
+		return 0, c4StreamError
+	}
+	w.after--
+	return w.Builder.Write(p)
+}
+
+func (w *c4Writer) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
+
+func TestCatalogC4(t *testing.T) {
+	t.Run("reader", func(t *testing.T) {
+		// A partial line at a read error is not a final record. Exercise
+		// the error both before and after a complete line is available.
+		for _, input := range []string{"AB-123", "CD-456\nAB-123"} {
+			var stdout, stderr strings.Builder
+			status := runBatch(&c4Reader{data: input}, &stdout, &stderr)
+			if status != 1 || strings.Contains(stdout.String(), "AB-123") {
+				t.Errorf("reader failure with %q: status %d, stdout %q; want 1 and no partial record", input, status, stdout.String())
+			}
+		}
+	})
+	t.Run("stdout", func(t *testing.T) {
+		for after, prefix := range []string{"", "CD-456\n"} {
+			stdout := c4Writer{after: after}
+			var stderr strings.Builder
+			status := runBatch(strings.NewReader(prefix+"AB-123\nbad\nZZ-000\n"), &stdout, &stderr)
+			if !stdout.failed || status != 1 || stdout.String() != prefix || strings.Contains(stderr.String(), "invalid catalog code") {
+				t.Errorf("stdout failure after %q: failed=%t, status %d, stdout %q, stderr %q; want 1 and no later records", prefix, stdout.failed, status, stdout.String(), stderr.String())
+			}
+		}
+	})
+	t.Run("stderr", func(t *testing.T) {
+		for after, prefix := range []string{"", "first\n"} {
+			var stdout strings.Builder
+			stderr := c4Writer{after: after}
+			want := ""
+			if prefix != "" {
+				want = "line 1: invalid catalog code \"first\"\n"
+			}
+			status := runBatch(strings.NewReader(prefix+"bad\nZZ-000\nwrong\n"), &stdout, &stderr)
+			rest := strings.TrimPrefix(stderr.String(), want)
+			if !stderr.failed || status != 1 || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), want) || strings.Contains(rest, "invalid catalog code") {
+				t.Errorf("stderr failure after %q: failed=%t, status %d, stdout %q, stderr %q; want 1 and no later records", prefix, stderr.failed, status, stdout.String(), stderr.String())
+			}
+		}
+	})
+}
