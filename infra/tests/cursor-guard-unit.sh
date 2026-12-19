@@ -125,7 +125,7 @@ expect 0 script -q -e -c "$guard --model composer-2.5 prompt" /dev/null
 mode slow
 "$guard" --model composer-2.5 >/tmp/slow.out 2>&1 &
 pid=$!
-for n in {1..50}; do [[ ! -e /tmp/cli-started ]] || break; sleep 0.1; done
+for _ in {1..50}; do [[ ! -e /tmp/cli-started ]] || break; sleep 0.1; done
 test -e /tmp/cli-started
 test -d "$state/inflight"
 before=$(wc -l < /tmp/cli-calls)

@@ -56,7 +56,8 @@ def main():
     anchor = int(prior['journal_anchor'])
     observed_head = int(prior['journal_observed_head'])
     ns = {'__name__': 'preflight_projector'}
-    exec(sys.argv[1], ns)
+    # Runs helper source passed by live-stopped-preflight-run.sh from this repo, not external input.
+    exec(sys.argv[1], ns)  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected
     drift = []
     for rel, expected in prior['protected'].items():
         path = city / rel

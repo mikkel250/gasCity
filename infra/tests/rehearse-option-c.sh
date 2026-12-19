@@ -16,7 +16,7 @@ runs=/factory/pilot-runs
 wf=/opt/factory/pilot-workflow
 probe=/factory/provider-error-probe
 # Volume names are assigned by Docker; no external arguments can select them.
-cid= data= home=
+cid='' data='' home=''
 cleanup() {
     local rc=$?; trap - EXIT; set +e
     if [[ -n ${option_c_project:-} && -n ${image:-} ]]; then

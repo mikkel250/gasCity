@@ -1,0 +1,3 @@
+# Replaces Semgrep default ignores, which skip test directories.
+# docs/ holds captured evidence, not code.
+docs/
