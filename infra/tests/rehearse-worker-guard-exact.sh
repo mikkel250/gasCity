@@ -31,7 +31,9 @@ cleanup() {
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 images=$(bash "$p/build-images.sh")
 printf '%s\n' "$images" > "$d/images-dir"
-rollback=$(<"$images/rollback.iid"); candidate=$(<"$images/candidate.iid")
+# base, rollback and candidate are read indirectly below via ${!kind}.
+# shellcheck disable=SC2034
+base=$(<"$images/base.iid"); rollback=$(<"$images/rollback.iid"); candidate=$(<"$images/candidate.iid")
 options=(--init --network none --cap-drop ALL --security-opt no-new-privileges:true)
 # Static readout: no controller/CLI entrypoint and no volumes or credentials.
 for kind in base rollback candidate; do

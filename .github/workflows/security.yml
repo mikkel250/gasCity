@@ -24,13 +24,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scanner: [shellcheck, gitleaks, trivy, semgrep, zizmor]
+        scanner: [shellcheck, gitleaks, trivy, semgrep, zizmor, compose, selftest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # gitleaks scans full history
           persist-credentials: false
       - name: Run ${{ matrix.scanner }}
-        run: bash infra/tests/security-scan.sh "${MATRIX_SCANNER}"
         env:
           MATRIX_SCANNER: ${{ matrix.scanner }}
+          GH_TOKEN: ${{ github.token }} # read-only; zizmor online audits
+        run: |
+          if [[ $MATRIX_SCANNER == selftest ]]; then
+            bash infra/tests/security-scan-selftest.sh
+          else
+            bash infra/tests/security-scan.sh "$MATRIX_SCANNER"
+          fi

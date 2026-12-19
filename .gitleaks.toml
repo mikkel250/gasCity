@@ -5,5 +5,7 @@ useDefault = true
 
 [[allowlists]]
 description = "Gas City session_key values are session UUIDs, not credentials (Dec 7 evidence and rehearsal fixtures)"
+condition = "AND"
+paths = ['''^docs/evidence/''', '''^infra/tests/''']
 regexTarget = "match"
 regexes = ['''session_key"?\s*(==|:)\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"''']
