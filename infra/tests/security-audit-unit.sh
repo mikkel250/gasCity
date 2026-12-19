@@ -2,7 +2,6 @@
 # Offline tests for infra/security-audit: fake node, docker, Keychain and launchctl. No model runs.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-root=$(pwd -P)
 work=$(mktemp -d "${TMPDIR:-/tmp}/gc-security-audit.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
