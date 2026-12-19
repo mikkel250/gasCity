@@ -1,6 +1,6 @@
 # Gas City Software Factory — Charter
 
-**Version:** 0.7 · **Date:** December 17, 2026 (operating mode: greenfield and autonomous; see `AGENTS.md`) · **Host setup:** cheap owner-selected session model; Astra and Opus as consultants per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
+**Version:** 0.7 · **Date:** December 17, 2026 (operating mode: greenfield and autonomous; see `AGENTS.md`) · **Host setup:** cheap owner-selected session model; frontier author and reviewer roles per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
 
 **Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes the archived [v0.4 charter](docs/archive/gas_city_software_factory_setup_brief_v0_4.md) and [v0.5 charter](docs/archive/gas_city_software_factory_setup_brief_v0_5.md).
 
@@ -32,7 +32,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Factory state is disposable.** Snapshot before destructive changes (`docs/OPERATOR_POLICY.md`), then proceed. Never overwrite or expose credentials.
 - **Ask before:** adding a provider, API key, subscription, or paid dependency; changing billing; spending outside the included allowance; changing repository access or merge settings, publishing beyond feature branches and PRs, or changing any invariant in §4.1. See [AGENTS.md](AGENTS.md#hard-stops-ask-the-owner-first) for the full approval list.
 - **Spend rule:** Spend included quota productively when it speeds up the build or buys a real decision; avoid unnecessary or uncalibrated spend. Default to no-model rehearsals for mechanics. Every real model run should serve a milestone or decision, stay within included allowance, and be recorded by run ID.
-- **Host operator and delegates (not factory workers):** The owner selects the supervising Pi session model. `AGENTS.md` governs when that session works directly, when it delegates, and when it consults **Astra** or **Opus**. Give delegates the goal, boundaries, relevant history, files and verification. Host model choices do not change factory worker profiles or spending rules.
+- **Host operator and delegates (not factory workers):** The owner selects the supervising Pi session model. `AGENTS.md` governs when that session works directly, when it delegates, and when it hands code to the frontier author role, and when it consults the frontier reviewer. Give delegates the goal, boundaries, relevant history, files and verification. Host model choices do not change factory worker profiles or spending rules.
 
 **Decision hierarchy:** (1) the owner's current instruction; (2) invariants (§4.1), Decisions, and Initial defaults, read in light of the owner's goals; (3) verified capabilities and limits of the installed environment (§2); (4) Proposed approaches, Experiments, and notes, which are not binding.
 
@@ -323,14 +323,14 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 
 ## 15. Host setup rules
 
-Invariants live in §4.1. The owner-selected host session supervises the work. `AGENTS.md` governs host models, delegation and frontier consults (Astra, Opus). These are process rules:
+Invariants live in §4.1. The owner-selected host session supervises the work. `AGENTS.md` governs host models, delegation and frontier consults. These are process rules:
 - Do not add providers, API keys, subscriptions, or paid overages without owner approval.
 - Keep `composer-2.5` as baseline across all factory LLM roles; never use `*-fast` or floating aliases; never silently substitute models on error.
 - Start with Superpowers only; do not activate CE as a launch dependency or run `/lfg` inside workers.
 - Keep model routing, caps, and concurrency in versioned profiles—never hardcoded into scripts or prompts.
 - Do not create backlog automatically; workers/reviewers propose, planner decides.
 - Inspect actual config and evidence before acting; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
-- Consult a frontier model (Astra or Opus, both for the highest-stakes calls) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
+- Consult the frontier reviewer (`AGENTS.md`) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
 - Never read hidden oracle contents; pass/fail only.
 
 ## 16. References

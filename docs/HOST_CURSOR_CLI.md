@@ -59,6 +59,10 @@ cursor_sub --cwd "$WORKSPACE" --sandbox enabled --permission-mode default \
   --prompt-file "$BRIEF" > "$RESULT_DIR/composer-2.5-review.jsonl"
 ```
 
+## Automated PR review
+
+`~/.pi/agent/bin/review-pr` runs the owner's `/ce-code-review-tiered` Cursor command headless as one of its three reviewers (see `AGENTS.md`). It is a deliberate exception to the read-only command set above: the tiered review needs shell commands and subagents, so it runs with a clean environment (`env` limited to `HOME`, `PATH`, `USER`, `TMPDIR`), `--sandbox enabled`, `--always-approve`, `--no-memory` and `--disable-web-search`, in a disposable detached worktree at the PR head, with a 35-minute limit. Headless runs can't answer approval prompts, so without `--always-approve` the review stops at its first shell command. A small PR used about 2.2 million tokens (mostly cache reads) on the included Cursor allowance; skip it with `--skip grok` while a factory pilot run needs the pool.
+
 ## Composer 2.5 implementation
 
 For an authorized bounded edit, use the writer's isolated checkout and a brief that names the files, checks, and stop condition. This command keeps normal approvals; it does not auto-approve edits or shell commands. If the CLI refuses a tool call because headless mode cannot ask for permission, stop rather than bypassing the safeguard.
