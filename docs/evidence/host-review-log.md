@@ -129,3 +129,11 @@ Use the receipt requirements in [`AGENTS.md`](../../AGENTS.md#models-and-routing
 | --- | --- | --- | --- | --- | --- |
 | 2026-12-18 | Design / consultation | Catalog Phase 1b plan and Phase 1a gates at `ea6b015` | `gpt-6.3-astra:high` → `openai-codex/gpt-6.3-astra` | Completed, run `eab5129c-bec7-4f04-ab7c-32c36b9941b1`. Existing profile confirms one check attempt and no worker wall-time cap; existing red check expects a test assertion, not a missing API. Recommended one native aborting scope and a serial chain of accepted SHAs. Draft only; not independent review. | 1m 24s child transcript span; no nonzero estimate reported; billed unknown. |
 | 2026-12-18 | Design / consultation | Same Catalog Phase 1b input at `ea6b015` | `pi-claude-cli/claude-opus-5-5:high` → `pi-claude-cli/claude-opus-5-5` | Incomplete, run `7325f2c2-49f1-43ff-8267-dbe2f8ca4698`; provider reported insufficient credit. No final findings or reconciliation; no substitute route used. | 3m 32s child transcript span; Pi estimated $0.79 before refusal; billed unknown. |
+
+## PR #20 review follow-up
+
+Findings are counted as P0/P1/P2/P3 for each reviewer.
+
+| Date | PR | Author | Frontier model | Depth | Findings (frontier / CodeRabbit / Grok) | Fixed | Time | Output | Missed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | #20 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/1 (dropped subprocess stderr) / 0/0/0/0 / 0/0/2/0 (loose regex accepts `A1-123`; CLI can leave the helper unwired) | 3 of 3; no P0/P1 recheck | 7m 23s (frontier 2m 35s, CodeRabbit 2m 53s, Grok 7m 23s) | `~/.local/state/pi-reviews/gasCity-pr20-20261218T201955/` | |
