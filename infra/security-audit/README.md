@@ -12,7 +12,7 @@ A host-side, scheduled audit of this repository with [cloudflare/security-audit-
 
 The upstream planner never reviews files under test directories, so `infra/tests/` (including the merge-gate scripts `security-scan.sh` and `compose-policy.py`) is outside this audit. Those files are owner-merge and get a `review-pr --full` on every change.
 
-A run that crashes leaves `~/.local/state/security-audit/.lock`; the next run takes it over once the recorded process is gone.
+Only one audit runs at a time: `run-audit` holds a kernel lock (`lockf`) on `~/.local/state/security-audit/.lock`, which the system releases when the process ends, even after a crash.
 
 Offline tests: `bash infra/tests/security-audit-unit.sh`.
 
@@ -32,9 +32,9 @@ security add-generic-password -a "$USER" -s gascity-security-audit-claude -w
 # paste the token at the prompt (it does not enter shell history)
 ```
 
-The container has open network egress (upstream default). It holds the token but no repository write access and no host home or Docker socket. While it runs, anyone who can run `docker inspect` on the local Docker Desktop engine can read the token from the container's environment; on this single-user Mac that is the owner. `run-audit` pins the `desktop-linux` context, the `docker` engine and the image ID, so the token can't reach a remote engine or a substituted image.
+The container has open network egress (upstream default). It holds the token but no repository write access and no host home or Docker socket. While it runs, anyone who can run `docker inspect` on the local Docker Desktop engine can read the token from the container's environment; on this single-user Mac that is the owner. `run-audit` pins the `desktop-linux` context, the `docker` engine, and the image ID recorded from its own build, so the token can't reach a remote engine or a substituted image.
 
-Agents run in batches of 4, each batch a separate `run-agents.cjs` call: upstream drains its whole queue before it reports a failure, so batching caps how many agents start after a provider error. A run whose final report names any gap other than the skipped variant search (units not reviewed, findings without a second check, prompts without a reply) writes `out/INCOMPLETE` and keeps the old baseline.
+Agents run in batches of 4, each batch a separate `run-agents.cjs` call: upstream drains its whole queue before it reports a failure, so batching caps how many agents start after a provider error. Completeness is read from the merge outputs (`report/findings.json`, `report/cross-unit.json`), not from the final report's gap list: a unit not reviewed, a finding without a verdict, or a check prompt without a usable reply writes `out/INCOMPLETE` and keeps the old baseline. The final report's gaps are informational, since this pipeline skips some passes on purpose.
 
 ## Commands
 
