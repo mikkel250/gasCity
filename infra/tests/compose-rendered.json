@@ -542,6 +542,295 @@
       }
     }
   },
+  "live with inputs: compose.yaml + infra/compose-qualified.yaml": {
+    "name": "gascity-factory-clean-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-clean-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-clean-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-clean-v1_city-home"
+      }
+    }
+  },
+  "live with inputs: compose.yaml + infra/option-c/rehearsal-compose.yaml": {
+    "name": "gascity-factory-clean-v1",
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "network_mode": "none",
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume"
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume"
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-clean-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-clean-v1_city-home"
+      }
+    }
+  },
+  "live with inputs: compose.yaml + infra/worker-guard-exact/compose.yaml": {
+    "name": "gascity-factory-clean-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-clean-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-clean-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-clean-v1_city-home"
+      }
+    }
+  },
+  "live with inputs: compose.yaml + infra/worker-guard-exact/compose.yaml + infra/worker-guard-exact/compose-guarded-health.yaml": {
+    "name": "gascity-factory-clean-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-clean-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD-SHELL",
+            "curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8372/v0/city/first-factory/status && gc --city /factory/city config explain --provider cursor --json | jq -e '.resolved.command==\"/opt/factory/pilot-workflow/cursor-guard\"'"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-clean-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-clean-v1_city-home"
+      }
+    }
+  },
+  "live with inputs: infra/option-c/rehearsal-compose.yaml + -": {
+    "name": "option-c",
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "image": "policy-sentinel",
+        "init": true,
+        "network_mode": "none",
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume"
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume"
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "external": true,
+        "name": "city-data"
+      },
+      "city-home": {
+        "external": true,
+        "name": "city-home"
+      }
+    }
+  },
   "live: compose.yaml": {
     "name": "gascity-factory-clean-v1",
     "networks": {

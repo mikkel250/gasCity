@@ -15,9 +15,6 @@ SCANNERS=(shellcheck gitleaks trivy semgrep zizmor compose)
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-# Mount the repo and the Git common dir at their own paths, so Git works in
-# linked worktrees too.
-common=$(cd "$(git rev-parse --git-common-dir)" && pwd)
 
 image() {
   local ref
@@ -29,9 +26,16 @@ image() {
 limit=()
 command -v timeout >/dev/null && limit=(timeout -k 10 900)
 run() {
-  local img
-  img=$(image "$1"); shift
-  ${limit[@]+"${limit[@]}"} docker run --rm -v "$root:$root:ro" -v "$common:$common:ro" -w "$root" \
+  local img source=$scan_tree mounts=() common
+  img=$(image "$1") || return 1
+  if [[ $1 == gitleaks ]]; then
+    # Git in a linked worktree needs the common dir at its original path.
+    source=$root
+    common=$(cd "$(git rev-parse --git-common-dir)" && pwd) || return 1
+    mounts=(-v "$common:$common:ro")
+  fi
+  shift
+  ${limit[@]+"${limit[@]}"} docker run --rm -v "$source:$root:ro" ${mounts[@]+"${mounts[@]}"} -w "$root" \
     ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} "$img" "$@"
 }
 DOCKER_ARGS=()
@@ -141,7 +145,7 @@ COMPOSE_SNAPSHOT=infra/tests/compose-rendered.json
 scan_compose() {
   # Render each supported stack with the pinned Docker CLI, offline and with
   # no ambient environment. Every other Compose file is also rendered as an
-  # overlay on compose.yaml. Each stack is rendered twice:
+  # overlay on compose.yaml. Each stack is rendered in these modes:
   #   - policy: project "policy" and every variable the files reference set to
   #     a sentinel, so a default such as ${NET:-none} can't hide what a
   #     caller's environment could set; a sentinel in a typed field fails to
@@ -150,10 +154,12 @@ scan_compose() {
   #     would run it, so the project name, default image and volume names are
   #     pinned too. A stack that needs a ${VAR:?} variable records that error
   #     instead, so dropping the requirement also shows up.
-  # compose-policy.py then checks the allowlist and compares both renders with
+  #   - live with inputs: for stacks that recorded the error, supply sentinel
+  #     values only for required inputs. Keep defaults and project names visible.
+  # compose-policy.py then checks the allowlist and compares the renders with
   # the committed snapshot, so any change to the effective config fails until
   # the snapshot is regenerated (COMPOSE_SNAPSHOT_UPDATE=1) and reviewed.
-  local tmp files=() stacks=() env=() penv=() f stack args pass label out i=0 rc=0 update=()
+  local tmp files=() stacks=() env=() penv=() f stack args pass label missing i=0 rc=0 update=()
   while IFS= read -r f; do files+=("$f"); done < <(git ls-files | grep -E '(^|/)[^/]*compose[^/]*\.ya?ml$')
   [[ " ${files[*]} " == *" compose.yaml "* ]] || { echo "compose: compose.yaml not found" >&2; return 1; }
   for f in $(grep -hoE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "${files[@]}" | sed 's/[${]//g' | sort -u); do
@@ -172,21 +178,29 @@ scan_compose() {
         label="live: $label"
       fi
       for f in $stack; do args+=(-f "$f"); done
-      i=$((i + 1))
-      out=error
-      printf '%s\n' "$COMPOSE_STUB" | compose_render ${penv[@]+"${penv[@]}"} -- "${args[@]}" \
-        > "$tmp/$i.raw" 2> "$tmp/$i.err" && out=render
-      if [[ $out == error && $pass == live ]] && grep -Eqx '[Ee]rror while interpolating [^ ]+: required variable [A-Za-z_][A-Za-z0-9_]* is missing a value.*' "$tmp/$i.err"; then
-        python3 -I -c 'import json,sys; print(json.dumps({"__render_error__": open(sys.argv[1]).read().strip()}))' \
-          "$tmp/$i.err" > "$tmp/$i.raw" && out=render
-      fi
-      if [[ $out == render ]]; then
-        python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
-          "$tmp/$i.raw" "$label" > "$tmp/$i.json" || rc=1
-      else
-        cat "$tmp/$i.err" >&2
-        echo "compose: failed to render $label" >&2; rc=1
-      fi
+      while :; do
+        i=$((i + 1))
+        if printf '%s\n' "$COMPOSE_STUB" | compose_render ${penv[@]+"${penv[@]}"} -- "${args[@]}" \
+          > "$tmp/$i.raw" 2> "$tmp/$i.err"; then
+          python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
+            "$tmp/$i.raw" "$label" > "$tmp/$i.json" || rc=1
+          break
+        fi
+        missing=$(sed -nE 's/^[Ee]rror while interpolating [^ ]+: required variable ([A-Za-z_][A-Za-z0-9_]*) is missing a value.*$/\1/p' "$tmp/$i.err")
+        # Only retry for known inputs, and never supply the same one twice.
+        if [[ $pass != live || ! $missing =~ ^[A-Za-z_][A-Za-z0-9_]*$ ||
+          " ${env[*]-} " != *" $missing=policy-sentinel "* || " ${penv[*]-} " == *" $missing=policy-sentinel "* ]]; then
+          cat "$tmp/$i.err" >&2
+          echo "compose: failed to render $label" >&2; rc=1
+          break
+        fi
+        if [[ $label == 'live: '* ]]; then
+          python3 -I -c 'import json,sys; print(json.dumps({"__stack__": sys.argv[2], "__render_error__": open(sys.argv[1]).read().strip()}))' \
+            "$tmp/$i.err" "$label" > "$tmp/$i.json" || rc=1
+          label="live with inputs: ${label#live: }"
+        fi
+        penv+=(-e "$missing=policy-sentinel")
+      done
     done
   done
   # Check whatever rendered even if a stack failed, but never update the
@@ -212,6 +226,18 @@ compose_render() {
 }
 
 target=${1:-all}
+[[ $target == all || " ${SCANNERS[*]} " == *" $target "* ]] || {
+  echo "usage: $0 [${SCANNERS[*]// /|}|all]" >&2; exit 2; }
+
+scan_tree=
+if [[ $target != gitleaks ]]; then
+  # Mount a file-only copy at the original path. Mounting the checkout itself
+  # would expose .git even without a separate Git common-directory mount.
+  scan_tree=$(mktemp -d)
+  trap 'rm -rf -- "$scan_tree"' EXIT
+  tar -C "$root" --exclude=.git -cf - . | tar -C "$scan_tree" -xf -
+fi
+
 case $target in
   all)
     failed=()
@@ -220,8 +246,5 @@ case $target in
     done
     ((${#failed[@]} == 0)) || { echo "failed: ${failed[*]}" >&2; exit 1; }
     echo "all security scans passed" ;;
-  *)
-    [[ " ${SCANNERS[*]} " == *" $target "* ]] || {
-      echo "usage: $0 [${SCANNERS[*]// /|}|all]" >&2; exit 2; }
-    "scan_$target" ;;
+  *) "scan_$target" ;;
 esac

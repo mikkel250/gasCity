@@ -63,8 +63,11 @@ zeros=$(printf '0%.0s' {1..64})
 sed -e 's/^name: .*/name: zz-selftest-renamed/' \
   -e "s/GASCITY_FACTORY_IMAGE:-sha256:[0-9a-f]*/GASCITY_FACTORY_IMAGE:-sha256:$zeros/" compose.yaml > "$tmp/compose"
 cp "$tmp/compose" compose.yaml
-sed 's/GASCITY_FACTORY_IMAGE:?[^}]*/GASCITY_FACTORY_IMAGE:-zz-unpinned/' infra/compose-qualified.yaml > "$tmp/qualified"
-cp "$tmp/qualified" infra/compose-qualified.yaml
+# The qualified overlay still requires its image. Only a render with the
+# input supplied and no -p can see this project rename.
+printf '\nname: changed-project\n' >> infra/compose-qualified.yaml
+sed 's/OPTION_C_IMAGE:?[^}]*/OPTION_C_IMAGE:-zz-unpinned/' infra/option-c/rehearsal-compose.yaml > "$tmp/option-c"
+cp "$tmp/option-c" infra/option-c/rehearsal-compose.yaml
 printf 'volumes:\n  city-data:\n    driver_opts: {type: none, o: bind, device: /}\n' > infra/zz-selftest/compose.bindvol.yaml
 printf '%s\n' 'services:' '  city:' '    volumes_from: ["container:donor"]' '    security_opt: ["seccomp=/x.json"]' \
   '    ports: ["8372:8372"]' '    secrets: [s]' 'secrets:' '  s: {file: ./x}' > infra/zz-selftest/compose.extra.yaml
@@ -116,7 +119,10 @@ expect compose 'compose\.extra\.yaml service city: unreviewed key secrets'
 expect compose 'compose\.extra\.yaml: unreviewed key secrets'
 expect compose '^\+ +"name": "zz-selftest-renamed"'
 expect compose "^\\+ +\"image\": \"sha256:$zeros\""
-expect compose '^- +"__render_error__": ".*required variable GASCITY_FACTORY_IMAGE is missing'
+expect compose '^\+ +"name": "changed-project"'
+expect compose '^\+ +"name": "changed-project_city-data"'
+expect compose '^\+ +"name": "changed-project_city-home"'
+expect compose '^- +"__render_error__": ".*required variable OPTION_C_IMAGE is missing'
 echo "selftest: every scanner failed on its planted problem"
 
 # Coverage floors: a scan that covers too little must fail even when it finds
