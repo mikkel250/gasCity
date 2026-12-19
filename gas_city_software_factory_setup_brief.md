@@ -1,6 +1,6 @@
 # Gas City Software Factory — Charter
 
-**Version:** 0.7 · **Date:** December 17, 2026 (operating mode: greenfield and autonomous; see `AGENTS.md`) · **Host setup:** cheap owner-selected session model; frontier author and reviewer roles per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
+**Version:** 0.8 · **Date:** December 19, 2026 (operating mode: greenfield and autonomous; see `AGENTS.md`; v0.8 folds in [host-side lessons](docs/handoffs/2026-12-19-host-lessons-for-gas-city.md)) · **Host setup:** cheap owner-selected session model; frontier author and reviewer roles per `AGENTS.md` · **Status log:** `FACTORY_SETUP.md` · **Runbook:** `PILOT_RUNBOOK.md`
 
 **Purpose:** A stable charter for designing, setting up, and continuously comparing a configurable, measurable Gas City software factory. Composer 2.5 is the initial baseline, not a permanent commitment. This document records the owner's goals, constraints, settled decisions, verified environment contracts, and hypotheses. It supersedes the archived [v0.4 charter](docs/archive/gas_city_software_factory_setup_brief_v0_4.md) and [v0.5 charter](docs/archive/gas_city_software_factory_setup_brief_v0_5.md).
 
@@ -121,7 +121,7 @@ No profile may change these. Only the owner can, by explicit instruction.
 A profile is a versioned configuration file (e.g., `profiles/composer-pilot-v1.json`). The profile digest covers its exact bytes; the run's aggregate `config_sha256` also covers the protected pilot inputs, including prompts/briefs, formulas, gates, and pinned skills. Profile axes:
 - per-role `{harness, model}` (for Cursor, effort is expressed in the pinned model slug; add an explicit `effort` field only for harnesses that accept one separately)
 - stage implementation / method pack
-- review stages, count, personas, depth
+- review stages, count, personas, depth (a Phase 2 schema extension may add an opt-in `reviewer_family_differs` rule with a defined slug-to-family map; absent for the Composer baseline, and today's validator rejects it as an unknown field)
 - concurrency and WIP
 - attempt and wall-time limits
 - escalation policy (schema may express it; build mechanism only when a profile needs it)
@@ -218,11 +218,15 @@ Classify at the higher tier when a bead sits between two.
 3. Commit the implementation in its worktree. Run the green gate (lint, typecheck, bead tests and full suite as applicable) on a clean export of that commit; verify scope and test immutability.
 4. Only after all required gates pass, queue that exact commit for integration. On exhaustion of attempt cap, retain failed worktree for diagnosis (never merge/reuse) and mark the bead and dependents blocked.
 
+**Gate canaries (Decision).** Every deterministic gate (`check-red`, `check-green`, the `Files` scope gate, the external oracle runner, and the publish-time secret scan) ships with canaries: one known-good control that must pass, and known-bad inputs that must fail with the expected failure reason. Phase 1b covers each gate's critical contracts; Phase 2 makes coverage exhaustive per check. Matching the reason matters, because a gate that always exits nonzero would otherwise pass every negative canary. A gate that inspected nothing (no tests found, empty diff, missing artifact) fails closed. The suites run without a model, before each pilot batch, and extend the `gates` rehearsal. Oracle canaries use synthetic fixtures outside the worker container. Reason: host reviews from December 8 to 15 repeatedly found checks that passed on failure (ignored exit codes, malformed hashes accepted, stale health), and the host security-scan self-test caught a masked ShellCheck failure on its first run.
+
 **Integration conflicts.** Schedule beads with overlapping `Files` serially. If independently passing beads conflict at integration, the planner decides whether to create an integration bead.
 
 ## 9. Failure handling and limits
 
 - **Quality failure:** retry within the profile's attempt cap using gate output and error class. Never mutate tests or expand scope. After the cap, mark blocked and state what decision or information is needed.
+- **Repeated failure stop (Proposed approach):** gate records carry a stable check identifier (for example `check-green:test:TestListQuiet`, not only the gate name). A bead stops at the earlier of the profile's attempt cap or two consecutive quality failures with the same check identifier, then is marked blocked with its dependents (§8) for the planner to redesign or escalate. Infrastructure failures don't count. A replacement bead inherits its predecessor's lineage and count, so re-creating a bead can't reset the budget. This is an early stop inside the §4.3 cap, never a larger cap or a model escalation.
+- **Escalation policy (Phase 1b, written before unattended batches):** list what a worker may decide (implementation choices inside its bead's `Files`, always subject to invariants 3 and 6: never edit accepted tests, the spec, the plan or factory config, and never create beads), what the planner may decide (bead splits, integration beads, fix beads, deduplication), and what blocks for the owner (the `AGENTS.md` hard stops, scope changes to an approved spec, edits to accepted tests, and changes to gates or profiles). New tests from the test-author step are normal work, not an escalation. Keep it as short and explicit as the `AGENTS.md` hard-stop list.
 - **Quota, rate-limit, unavailable model:** never tier up or switch providers. Back off/hold via deterministic guard + native `gc suspend`, require explicit incident acknowledgement and separate `gc resume`. Real mid-session quota/429 behavior remains to be verified when encountered.
 - **Infrastructure failure (Proposed approach):** bounded retry with backoff, logged, not counted against the quality attempt cap.
 - **Controls required before any unattended batch:**
@@ -237,12 +241,16 @@ Classify at the higher tier when a bead sits between two.
 - Baseline reviewer: read-only `composer-2.5` via `--print --output-format stream-json` (with explicit timeout) in an isolated disposable container (same pattern as the shadow reviewer in `FACTORY_SETUP.md`), given only the task, tests, and diff—never gate results, oracle cases, or worker reasoning.
 - Deterministic risk signals raise review depth (out-of-scope attempts, large diffs, multi-area changes, never-low paths).
 - CE personas, adversarial frontier review, and CodeRabbit on factory PRs are optional comparison arms.
+- **Cross-family reviewer (Experiment, Phase 2).** On the host, reviewers from different model families found largely different issues (PR #20), and a second family found three P1s the author missed (PR #26). Compare the baseline Composer reviewer with one reviewer from a different family on the same Cursor allowance (for example a pinned `grok-4.7-*` slug, once its pool is verified per §14) on the same diffs. The paired comparison is Composer versus that one pinned alternative, nothing else changed (§11.6). Adopt `reviewer_family_differs` (§4.2) as a default only if it shows more unique real catches per unit of quota. Evaluate CodeRabbit separately, after verifying its limits.
+- **Bounded review rechecks (Phase 2).** Every validated finding gets a recorded disposition (fixed, or declined with a reason). After fixes to P0/P1 findings, allow at most one focused recheck. If the recheck finds new gaps in the same contract, the planner redesigns the work rather than creating another round of fix beads.
 
 **Never-low list (human review required before merge):** auth/sessions; security-sensitive behavior/headers; rate limiting; secrets/env config; database schema/migrations; major dependency upgrades; deployment/CI/infra changes; multi-area large changes; any change to factory verification, permissions, or merge mechanisms.
 
 **Findings format.** Severity P0–P3; confidence 50/75/100; verbatim evidence from diff/tests/plan; `fix_complexity`; `specific_fix`. Drop findings without evidence; raise Routine findings lacking a specific fix to Complex; request changes on any P0 regardless of confidence, or on a P1 with confidence ≥75%. Planner deduplicates and creates bounded fix beads.
 
 **PRs & integration queue (deterministic, outside worker container).** Collect passing bead commits, integrate onto a branch, run integration checks, and push/open/update one PR per plan (preserving bead-to-commit traceability) using host-side or publisher-only credentials—never inside the worker container, never merging to `main`.
+
+**Secret scan before publishing (Decision).** In Phase 1b the integration queue runs a fail-closed secret scan (for example Gitleaks) over every commit it is about to publish and refuses to publish on a finding. Once publishing credentials exist, secrets in worker output are the main leak path. It uses no model quota and gets canaries like every other gate (§8). **Broader scans (Proposed approach, Phase 2):** add the static-analysis and dependency scanners that apply to the target repository. The host's `infra/tests/security-scan.sh` policy (shell, workflow and Compose checks) is a starting point, not something to copy, since it doesn't fit a dependency-free Go CLI.
 
 **CodeRabbit clarification.** `.coderabbit.yaml` is active (Free tier, `auto_review: true`) for reviewing this **setup repository** itself. Using CodeRabbit's free tier on **factory-produced PRs** remains an optional Phase 2 shadow arm: verify rate-limit/comment behavior first, poll deterministically, and never treat a green status check alone as a completed review.
 
@@ -263,13 +271,15 @@ Comparison is a core requirement, kept lightweight. No bespoke dashboard, A/B se
 - **Per stage/call:** role, requested explicit model slug, attempt, timestamps/wall time, outcome, plus:
   - **Interactive editing workers:** the offline companion `model-attribution.json` records unambiguous CLI-reported `model` and `conversationId` from `ai-code-tracking.db` (`ai_code_hashes`) as `cli_tracked` for a worktree and time window, not as proof of a worker session or a server-billed model. Keep `manifest.json` unchanged. Mark token usage `unavailable_interactive` and record periodic account-level % pool snapshots for coarse quota sizing.
   - **One-shot `--print --output-format stream-json` stages (e.g., reviewer):** record CLI-reported model and token usage directly from the JSON stream.
-- **Results:** gate outcomes & failure category, changed files & scope result, deterministic tier/flags, external oracle pass/fail, findings & triage, final outcome, human PR decision, and post-merge reverts/escapes traced to originating bead.
+- **Results:** gate outcomes & failure category, changed files & scope result, deterministic tier/flags, external oracle pass/fail, findings & triage, final outcome, human PR decision, and post-merge reverts/escapes traced to originating bead. Each escape also names the gate or reviewer that should have caught it; that attribution is what tunes the gates and decides whether review is worth its cost. The host review log's "Missed" column is the model.
 
 ### 11.4 Evaluation & scorecard
 Track **correctness** (gates, external oracle, seeded faults, escaped defects), **reliability** (first-pass success, attempts, blocked outcomes), **efficiency** (wall time, quota/usage), **review value** (severity-weighted unique real catches per unit cost/time), and **hygiene** (scope, test immutability, unchanged `main`). Never trade correctness or safety for speed or cost. Primary evaluation is always downstream end-to-end outcome against the external oracle; artifact scoring is diagnostic only.
 
+**Mutation score (Experiment, diagnostic).** Mutation testing checks that test-author tests actually constrain behavior: mutate the accepted implementation and require the bead's tests to fail. For Go, [Gremlins](https://github.com/go-gremlins/gremlins) with `--diff` mutates only changed code. It runs outside the worker container, like the oracle, and uses no model quota. First measure how many mutants survive the accepted Catalog beads. Only if survivors are common, add a minimum kill rate as an optional verification gate in a profile (§4.2).
+
 ### 11.5 Task set & external oracle
-Build a small benchmark on a real/non-trivial workload (tasks hard enough to actually fail sometimes—avoid 100%-passing toy ceiling effects). Split into a **dev set** (used while tuning the factory) and a **held-out set** (used only for comparisons). Keep held-out oracles **outside the worker container** (Invariant 9); setup assistants see pass/fail only.
+Build a small benchmark on a real/non-trivial workload (tasks hard enough to actually fail sometimes—avoid 100%-passing toy ceiling effects). Split into a **dev set** (used while tuning the factory) and a **held-out set** (used only for comparisons). Keep held-out oracles **outside the worker container** (Invariant 9); setup assistants see pass/fail only. Include **seeded-fault tasks**: tasks with a planted bug and a known correct fix, so the score does not depend on judging open-ended output.
 
 ### 11.6 Statistics & quota-calibrated sizing (Decision)
 - Change one major variable at a time (models with workflow fixed; workflow/pack with models fixed). Pin explicit model slugs; never use `auto` or `*-fast` in comparisons.
@@ -292,22 +302,23 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - [Option C](docs/evidence/2026-12-08-option-c/README.md) and the [versioned profile](docs/evidence/2026-12-08-pilot-profile/README.md) passed the live `help` pilot `run-w91FG31z` (`ff-cq3`) on fresh volumes. Both deterministic gates passed and `pilot-run wait` and `review` accepted the result. This establishes the configured profile and accepted artifacts, not independent server model or billing attribution.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue (started).**
-- **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps; external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
+- **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps with the same-contract stop (§9); written escalation policy (§9); gate canaries for critical contracts (§8); external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container) with the secret scan (§10); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
 - **Exit gates:**
   1. Pilot batch of ~5–10 non-trivial beads on a chosen target workload, with tests authored before implementation, all gates enforced mechanically, and external oracle unreachable from the worker container.
   2. Factory stops at an open PR prepared outside the worker container and never merges to `main`.
   3. Measured `% quota per bead` and baseline failure variance recorded from the batch (plus small A/A check).
   4. Second profile (§4.4) written on paper and validated against the profile schema.
+  5. Each gate passes its control, fails each critical-contract canary with the expected reason, and fails closed when it inspects nothing (§8).
 
 **Phase 2 — Reviewer & first controlled comparisons.**
-- Add one read-only `composer-2.5` reviewer (`--print --output-format stream-json` + timeout, isolated container). Run quota-calibrated shadow/paired comparisons one variable at a time on the held-out set against the external oracle. Optionally evaluate CodeRabbit's free tier on factory PRs. Start weekly observational digest.
+- Add one read-only `composer-2.5` reviewer (`--print --output-format stream-json` + timeout, isolated container). Run quota-calibrated shadow/paired comparisons one variable at a time on the held-out set against the external oracle. Optionally evaluate CodeRabbit's free tier on factory PRs. Run the cross-family reviewer comparison and bounded rechecks (§10), extend canaries to every check and add the broader security scans, and measure mutation survival on accepted beads (§11.4). Add a scheduled CI job that builds the factory image and runs the no-model rehearsals (`gates`, `isolation`, `catalog`) and canary suites. Start weekly observational digest.
 - **Exit gate:** Written comparison report separating artifact quality from downstream oracle outcomes + owner-reviewed decision on defaults.
 
 **Phase 3 — Architecture comparisons & operating profiles.**
 - Compare Superpowers vs. one defined CE capability variant (e.g., CE review) holding model, tasks, base commits, and gates constant. Add at least one alternate selectable profile without changing core orchestration.
 
 **Phase 4 — Hardening & measured autonomy.**
-- Circuit breaker, daily cap, daily digest, bounded recovery, optional per-worker OS sandboxing if untrusted repos/inputs are introduced. Re-evaluate low-risk auto-merge only with explicit owner approval of a documented policy.
+- Circuit breaker, daily cap, daily digest, bounded recovery, optional per-worker OS sandboxing if untrusted repos/inputs are introduced. Optional per-bead attempt-budget classifier feeding §7 risk tiers, set only through a versioned profile (the host's per-turn effort judge is the model; low priority, and it never authorizes a model tier-up). Re-evaluate low-risk auto-merge only with explicit owner approval of a documented policy.
 
 ## 14. Open verification checklist
 
