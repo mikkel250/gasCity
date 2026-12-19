@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Fail-closed policy for this repo's Docker Compose files.
+"""Fail-closed policy for the effective Docker Compose configuration.
 
-  compose-policy.py <file.json> [...]
+  compose-policy.py <rendered.json> [...]
 
-Each argument is one Compose file already converted to JSON (security-scan.sh
-does that with a pinned yq image). The file name is recorded in the JSON as
-"__file__". Trivy and Semgrep don't scan Compose, so this is the only check on
-the files that actually start the factory containers.
+Each argument is the output of `docker compose config --format json` for one
+supported stack (compose.yaml plus overlays), with "__stack__" naming the
+files. security-scan.sh renders them with a pinned Docker CLI, so overlay tags
+(!reset, !override), variable defaults, anchors and YAML truthy values are
+already resolved the way Compose resolves them when it starts a container.
+Trivy and Semgrep don't scan Compose, so this is the only check on the files
+that start the factory containers.
 
-Every service in every file must not:
-  - run privileged, add capabilities or pass through devices;
-  - share the host's network, PID, IPC, UTS, user or cgroup namespace;
-  - weaken seccomp/AppArmor or turn no-new-privileges off;
-  - bind-mount a host path (factory state lives in named volumes only);
-  - publish a port on anything but 127.0.0.1.
-Services in the base compose.yaml must also keep cap_drop: [ALL] and
-no-new-privileges:true, since every overlay inherits them.
+Every service in every stack must:
+  - keep cap_drop: [ALL] and no-new-privileges:true;
+  - not run privileged, add capabilities or pass through devices;
+  - not share the host's network, PID, IPC, UTS, user or cgroup namespace;
+  - not weaken seccomp or AppArmor;
+  - mount only named volumes (no bind or tmpfs mounts), and every
+    top-level volume must use the default local driver with no driver_opts;
+  - publish ports only on 127.0.0.1.
 """
 import json
 import sys
@@ -23,63 +26,64 @@ import sys
 HOST_NS = ('network_mode', 'pid', 'ipc', 'uts', 'userns_mode', 'cgroup')
 
 
-def check_service(where, svc, base):
+def check_service(where, svc):
     errs = []
-    if svc.get('privileged') is True:
-        errs.append('privileged: true')
+    if svc.get('privileged') not in (None, False):
+        errs.append(f"privileged: {svc.get('privileged')}")
     if svc.get('cap_add'):
         errs.append(f"cap_add: {svc['cap_add']}")
     if svc.get('devices'):
         errs.append('devices passed through')
     for key in HOST_NS:
-        if str(svc.get(key, '')).lower() == 'host':
+        if str(svc.get(key) or '').lower() == 'host':
             errs.append(f'{key}: host')
     opts = [str(o).lower().replace('=', ':') for o in svc.get('security_opt') or []]
     for o in opts:
-        if 'unconfined' in o or o in ('no-new-privileges:false', 'no-new-privileges=false'):
+        if 'unconfined' in o or o.startswith('no-new-privileges:') and o != 'no-new-privileges:true':
             errs.append(f'security_opt: {o}')
+    if 'no-new-privileges:true' not in opts:
+        errs.append('missing security_opt no-new-privileges:true')
+    if 'ALL' not in [str(c).upper() for c in svc.get('cap_drop') or []]:
+        errs.append('missing cap_drop: [ALL]')
     for vol in svc.get('volumes') or []:
-        if isinstance(vol, dict):
-            if vol.get('type') == 'bind' or str(vol.get('source', '')).startswith(('/', '.', '~', '$')):
-                errs.append(f"bind mount: {vol.get('source')}")
-        elif str(vol).startswith(('/', '.', '~', '$')):
-            errs.append(f'bind mount: {vol}')
+        if not isinstance(vol, dict) or vol.get('type') != 'volume':
+            errs.append(f'non-volume mount: {vol}')
     for port in svc.get('ports') or []:
-        if isinstance(port, dict):
-            ip = port.get('host_ip')
-        else:
-            parts = str(port).split(':')
-            ip = parts[0] if len(parts) == 3 else None
+        ip = port.get('host_ip') if isinstance(port, dict) else None
         if ip != '127.0.0.1':
             errs.append(f'port not bound to 127.0.0.1: {port}')
-    if base:
-        if 'ALL' not in [str(c).upper() for c in svc.get('cap_drop') or []]:
-            errs.append('base service must keep cap_drop: [ALL]')
-        if 'no-new-privileges:true' not in opts:
-            errs.append('base service must keep no-new-privileges:true')
+    return [f'{where}: {e}' for e in errs]
+
+
+def check_volume(where, vol):
+    vol = vol or {}
+    errs = []
+    if vol.get('driver') not in (None, 'local'):
+        errs.append(f"volume driver: {vol.get('driver')}")
+    if vol.get('driver_opts'):
+        errs.append(f"volume driver_opts: {vol.get('driver_opts')}")
     return [f'{where}: {e}' for e in errs]
 
 
 def main(paths):
     if not paths:
-        sys.exit('compose-policy: no files given')
-    errs, services, saw_base = [], 0, False
+        sys.exit('compose-policy: no rendered stacks given')
+    errs, services = [], 0
     for path in paths:
         with open(path) as fh:
             doc = json.load(fh)
-        name = doc.get('__file__', path)
-        base = name == 'compose.yaml'
-        saw_base |= base
-        for svc_name, svc in (doc.get('services') or {}).items():
+        stack = doc.get('__stack__', path)
+        svcs = doc.get('services') or {}
+        if not svcs:
+            errs.append(f'{stack}: no services rendered')
+        for name, svc in svcs.items():
             services += 1
-            errs += check_service(f'{name} service {svc_name}', svc or {}, base)
-    if not saw_base:
-        errs.append('compose.yaml was not checked')
-    if services == 0:
-        errs.append('no services found')
+            errs += check_service(f'{stack} service {name}', svc or {})
+        for name, vol in (doc.get('volumes') or {}).items():
+            errs += check_volume(f'{stack} volume {name}', vol)
     for e in errs:
         print(f'compose-policy: {e}', file=sys.stderr)
-    print(f'compose-policy: {len(paths)} files, {services} services, {len(errs)} violations')
+    print(f'compose-policy: {len(paths)} stacks, {services} services, {len(errs)} violations')
     return 1 if errs else 0
 
 

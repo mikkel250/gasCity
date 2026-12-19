@@ -1,5 +1,3 @@
-# Variables such as city, tools and repo come from the sourcing launcher.
-# shellcheck shell=bash disable=SC2154
 # Sourced only by the Option C launcher.
 gate_pack=/opt/factory/pilot-gates
 

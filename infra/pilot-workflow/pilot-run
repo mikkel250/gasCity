@@ -5,7 +5,7 @@ city=${PILOT_CITY:-/factory/city}
 repo=${PILOT_REPO:-/factory/pilot}
 runs=${PILOT_RUNS:-/factory/pilot-runs}
 tools=${PILOT_TOOLS:-/opt/factory/pilot-workflow}
-formula='catalog-whitespace'
+formula=catalog-whitespace
 catalog="$tools/catalog-v1.json"
 
 fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
@@ -69,7 +69,7 @@ prepare() {
         shift 2
         case "$task" in
             whitespace) ;;
-            help|quiet) formula='catalog-cli' ;;
+            help|quiet) formula=catalog-cli ;;
             *) fail "unknown catalog task: $task" ;;
         esac
         ref=$(jq -er .base "$catalog")
@@ -269,7 +269,7 @@ cleanup_wait() {
 }
 
 wait_run() {
-    local timeout=30m cursor state watch_status watch_out err watch_dir='' watch_pid=''
+    local timeout=30m cursor state watch_status watch_out err watch_dir= watch_pid=
     id=
     while [[ $# -gt 0 ]]; do
         case "$1" in
