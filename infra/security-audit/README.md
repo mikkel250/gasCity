@@ -1,0 +1,37 @@
+# Weekly security audit
+
+A host-side, scheduled audit of this repository with [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill), pinned at `ff8913ca9000`. It is not a merge check: results vary between runs and about half of the medium and low findings are noise. Treat findings as leads and verify each against the source, like any review input.
+
+## What runs
+
+- `run-audit` (host): clones `origin/main` into `~/.local/state/security-audit/runs/<time>-<mode>-<commit>/`, builds the upstream container image with a pinned Claude Code, and runs `pipeline.sh` inside it through the upstream `containers/run.sh`. The repository is mounted read-only; output stays in that run directory and never in Git.
+- `pipeline.sh` (container): a deterministic driver, not an agent. It runs the self-test of the agent limits, the unit review, the second check of every finding, cross-unit round 1, and the final report (`out/FINAL-REPORT.md`). The dependency check, history lens, variant search and chain step do not run; the final report lists them as gaps.
+- `install-schedule`: a launchd job, Sundays 03:30. `--scheduled` runs a full audit when there is no baseline or on the first run of a month, else an incremental audit of changed units against `~/.local/state/security-audit/baseline.json`. The baseline updates only after a run that finished every step.
+
+`THREAT-MODEL.md` at the repository root is read by every unit packet.
+
+## Cost and stopping
+
+Model: `claude-opus-5-5` at effort `high`, on the Claude subscription. `advise.cjs` estimated a full audit of this repository at about 26 agents and 0.6 hours; this pipeline runs fewer. There is no way to read the weekly meter ahead of time, so the job relies on stopping: any agent without a reply (provider, quota, rate-limit or auth error included) stops the run with `out/STOPPED`, keeps partial output, and never retries with another model or route.
+
+The other frontier family (OpenAI) does not alternate in yet: the upstream kit's `codex` harness does not work in Docker, and the OpenCode route with a subscription login is untested.
+
+## Credentials
+
+The container gets one variable, `CLAUDE_CODE_OAUTH_TOKEN`, by name only. `run-audit` reads it from the macOS Keychain and unsets `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` first, so metered keys never reach the container. One-time owner setup:
+
+```sh
+claude setup-token          # browser login; prints a long-lived subscription token
+security add-generic-password -a "$USER" -s gascity-security-audit-claude -w
+# paste the token at the prompt (it does not enter shell history)
+```
+
+The container has open network egress (upstream default). It holds the token but no repository write access and no host home or Docker socket.
+
+## Commands
+
+```sh
+infra/security-audit/run-audit --dry-run      # clone and stage only
+infra/security-audit/run-audit --full         # baseline run
+infra/security-audit/install-schedule         # weekly job; --uninstall removes it
+```

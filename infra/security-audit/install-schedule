@@ -1,0 +1,42 @@
+#!/bin/bash
+# Install (or remove with --uninstall) the weekly launchd job for the security audit.
+# Copies run-audit and pipeline.sh to ~/.local/state/security-audit/bin so the job
+# does not depend on whichever branch the main checkout has out.
+set -euo pipefail
+label=com.gascity.security-audit
+plist="$HOME/Library/LaunchAgents/$label.plist"
+state=${SECURITY_AUDIT_STATE:-$HOME/.local/state/security-audit}
+here=$(cd "$(dirname "$0")" && pwd -P)
+
+if [[ ${1:-} == --uninstall ]]; then
+    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    rm -f "$plist"
+    echo "removed $label"
+    exit 0
+fi
+
+mkdir -p "$state/bin" "$HOME/Library/LaunchAgents"
+install -m 0755 "$here/run-audit" "$state/bin/run-audit"
+install -m 0644 "$here/pipeline.sh" "$state/bin/pipeline.sh"
+
+# Sunday 03:30 local time. launchd runs a missed slot at next wake.
+cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array><string>$state/bin/run-audit</string><string>--scheduled</string></array>
+  <key>StartCalendarInterval</key>
+  <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
+  <key>StandardOutPath</key><string>$state/launchd.log</string>
+  <key>StandardErrorPath</key><string>$state/launchd.log</string>
+  <key>ProcessType</key><string>Background</string>
+</dict>
+</plist>
+EOF
+plutil -lint "$plist" >/dev/null
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$plist"
+echo "installed $label: Sundays 03:30, log $state/launchd.log"
