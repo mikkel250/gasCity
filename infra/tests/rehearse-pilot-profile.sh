@@ -14,7 +14,7 @@ repo=/factory/pilot
 runs=/factory/pilot-runs
 profile=/opt/factory/profiles/composer-pilot-v1.json
 probe=/factory/provider-error-probe
-cid= data= home=
+cid='' data='' home=''
 cleanup() {
     local rc=$?; trap - EXIT; set +e
     if [[ -n $cid ]]; then

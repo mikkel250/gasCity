@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Deterministic security scans for this repo, run locally and in CI
+# (.github/workflows/security.yml). Each scanner runs from an image pinned in
+# infra/tests/scanners.Dockerfile.
+#
+#   infra/tests/security-scan.sh [shellcheck|gitleaks|trivy|semgrep|zizmor|compose|all]
+#
+# Exits nonzero if any selected scanner fails or finds something. A scanner
+# that scanned nothing counts as a failure, not a pass. With GH_TOKEN set,
+# zizmor also runs its online audits. infra/tests/security-scan-selftest.sh
+# proves each scanner fails on a planted problem.
+set -euo pipefail
+
+SCANNERS=(shellcheck gitleaks trivy semgrep zizmor compose)
+
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+# Mount the repo and the Git common dir at their own paths, so Git works in
+# linked worktrees too.
+common=$(cd "$(git rev-parse --git-common-dir)" && pwd)
+
+image() {
+  local ref
+  ref=$(sed -n "s/^FROM \([^ ]*@sha256:[0-9a-f]\{64\}\) AS $1\$/\1/p" infra/tests/scanners.Dockerfile)
+  [[ -n $ref ]] || { echo "no pinned image for $1 in infra/tests/scanners.Dockerfile" >&2; return 1; }
+  printf '%s\n' "$ref"
+}
+
+limit=()
+command -v timeout >/dev/null && limit=(timeout -k 10 900)
+run() {
+  local img
+  img=$(image "$1"); shift
+  ${limit[@]+"${limit[@]}"} docker run --rm -v "$root:$root:ro" -v "$common:$common:ro" -w "$root" \
+    ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} "$img" "$@"
+}
+DOCKER_ARGS=()
+
+# Shell scripts: *.sh plus extensionless files with a sh/bash shebang.
+# docs/ holds captured evidence, not code.
+shell_files() {
+  git ls-files -z | while IFS= read -r -d '' f; do
+    [[ $f == docs/* || ! -f $f ]] && continue
+    if [[ $f == *.sh ]] || grep -Eq '^#!.*[/ ](ba)?sh([[:space:]]|$)' < <(head -n1 -- "$f"); then
+      printf '%s\n' "$f"
+    fi
+  done
+}
+
+# Files other builds or evidence pin by hash, so lint fixes would break them.
+# Each gets file-specific exclusions instead of edits; new findings still fail.
+pinned_shellcheck_opts() {
+  case $1 in
+    # Gate contract: expands each signal name into its trap on purpose.
+    infra/experimental/cursor-guard) echo '-e SC2064' ;;
+    # Pinned by infra/worker-guard.sha256.
+    infra/pilot-workflow/pilot-run) echo '-e SC2100,SC1007' ;;
+    # Sourced, no shebang; pinned by infra/pilot-profile/Dockerfile.append.
+    infra/option-c/verification.sh) echo '-s bash -e SC2154' ;;
+    # Pinned by December evidence manifests.
+    infra/tests/cursor-agent-pilot-fixture) echo '-e SC2034' ;;
+    *) return 1 ;;
+  esac
+}
+
+scan_shellcheck() {
+  # `all` calls this under ||, which disables set -e, so track each status.
+  local files=() pinned=() f opts rc=0
+  while IFS= read -r f; do
+    if pinned_shellcheck_opts "$f" >/dev/null; then pinned+=("$f"); else files+=("$f"); fi
+  done < <(shell_files)
+  ((${#files[@]} > 20)) || { echo "shellcheck: only ${#files[@]} files found" >&2; return 1; }
+  echo "shellcheck: ${#files[@]} files + ${#pinned[@]} hash-pinned"
+  run shellcheck -S warning -x -f gcc "${files[@]}" || rc=1
+  for f in "${pinned[@]}"; do
+    read -r -a opts <<<"$(pinned_shellcheck_opts "$f")"
+    run shellcheck -S warning "${opts[@]}" -f gcc "$f" || rc=1
+  done
+  return "$rc"
+}
+
+scan_gitleaks() {
+  # --diff-merges=first-parent also scans what each merge changed, so a secret
+  # added while resolving a conflict is caught. --verbose lists each
+  # (redacted) finding with its file and commit.
+  local log n
+  [[ $(git rev-parse --is-shallow-repository) == false ]] || {
+    echo "gitleaks: shallow clone; fetch full history first" >&2; return 1; }
+  log=$(run gitleaks git "$root" --log-opts="--all --diff-merges=first-parent" --redact --verbose \
+    --no-banner --no-color --config "$root/.gitleaks.toml" 2>&1) || { printf '%s\n' "$log" >&2; return 1; }
+  printf '%s\n' "$log"
+  n=$(sed -n 's/.* \([0-9][0-9]*\) commits scanned.*/\1/p' <<<"$log")
+  ((${n:-0} > 0)) || { echo "gitleaks: scanned no commits" >&2; return 1; }
+}
+
+scan_trivy() {
+  local out rc=0
+  out=$(run trivy fs --quiet --scanners vuln,misconfig,secret --severity HIGH,CRITICAL \
+    --ignorefile .trivyignore.yaml --exit-code 1 --format json "$root") || rc=$?
+  python3 -I infra/tests/scan-report.py trivy <<<"$out" || return 1
+  return "$rc"
+}
+
+scan_semgrep() {
+  # --config auto picks registry rules for the languages present and requires
+  # metrics. .semgrepignore replaces Semgrep's default ignores, which skip
+  # test directories.
+  local out rc=0 DOCKER_ARGS=(-e SEMGREP_SEND_METRICS=on)
+  out=$(run semgrep semgrep scan --config auto --metrics on --json --quiet "$root") || rc=$?
+  python3 -I infra/tests/scan-report.py semgrep <<<"$out" || return 1
+  return "$rc"
+}
+
+scan_zizmor() {
+  [[ -d .github/workflows ]] || { echo "zizmor: no workflows" >&2; return 1; }
+  if [[ -n ${GH_TOKEN:-} ]]; then
+    local DOCKER_ARGS=(-e GH_TOKEN)
+    run zizmor .github
+  else
+    echo "zizmor: GH_TOKEN unset, online audits skipped"
+    run zizmor --offline .github
+  fi
+}
+
+# Stacks the scripts run beyond compose.yaml plus one overlay, as full file
+# lists. "-" stands for an overlay generated at run time; the scan supplies a
+# stub that only declares the volumes as external.
+COMPOSE_STACKS=(
+  "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
+  "infra/option-c/rehearsal-compose.yaml -"
+)
+COMPOSE_STUB='volumes: {city-data: {external: true}, city-home: {external: true}}'
+
+scan_compose() {
+  # Render each supported stack with the pinned Docker CLI, offline and with
+  # no ambient environment, then check the effective configuration. Every
+  # other Compose file is also rendered as an overlay on compose.yaml.
+  # Required variables (${VAR:?...}) get a placeholder; a placeholder in a
+  # typed field makes rendering fail, which fails the scan.
+  local tmp files=() stacks=() env=() f stack args i=0 rc=0
+  while IFS= read -r f; do files+=("$f"); done < <(git ls-files | grep -E '(^|/)[^/]*compose[^/]*\.ya?ml$')
+  [[ " ${files[*]} " == *" compose.yaml "* ]] || { echo "compose: compose.yaml not found" >&2; return 1; }
+  for f in $(grep -ho '\${[A-Za-z_][A-Za-z0-9_]*:?' "${files[@]}" | sed 's/[${:?]//g' | sort -u); do
+    env+=(-e "$f=policy-placeholder")
+  done
+  stacks=("compose.yaml")
+  for f in "${files[@]}"; do [[ $f == compose.yaml ]] || stacks+=("compose.yaml $f"); done
+  stacks+=("${COMPOSE_STACKS[@]}")
+  tmp=$(mktemp -d)
+  for stack in "${stacks[@]}"; do
+    args=()
+    for f in $stack; do args+=(-f "$f"); done
+    i=$((i + 1))
+    if printf '%s\n' "$COMPOSE_STUB" | compose_render "${env[@]}" -- "${args[@]}" > "$tmp/$i.raw"; then
+      python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
+        "$tmp/$i.raw" "${stack// / + }" > "$tmp/$i.json" || rc=1
+    else
+      echo "compose: failed to render ${stack// / + }" >&2; rc=1
+    fi
+  done
+  python3 -I infra/tests/compose-policy.py "$tmp"/*.json || rc=1
+  rm -rf "$tmp"
+  return "$rc"
+}
+
+# compose_render [-e VAR=value ...] -- <compose -f args>; reads a stub on stdin.
+compose_render() {
+  local DOCKER_ARGS=(-i --network none)
+  while [[ $1 != -- ]]; do DOCKER_ARGS+=("$1"); shift; done
+  shift
+  run docker docker compose --env-file /dev/null -p policy "$@" config --format json
+}
+
+target=${1:-all}
+case $target in
+  all)
+    failed=()
+    for s in "${SCANNERS[@]}"; do
+      echo "== $s"; "scan_$s" || failed+=("$s")
+    done
+    ((${#failed[@]} == 0)) || { echo "failed: ${failed[*]}" >&2; exit 1; }
+    echo "all security scans passed" ;;
+  *)
+    [[ " ${SCANNERS[*]} " == *" $target "* ]] || {
+      echo "usage: $0 [${SCANNERS[*]// /|}|all]" >&2; exit 2; }
+    "scan_$target" ;;
+esac
