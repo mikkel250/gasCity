@@ -1,0 +1,16 @@
+func runBatch(input io.Reader, stdout, stderr io.Writer) int {
+	records, err := readRecords(input)
+	if err != nil {
+		return 1
+	}
+	status := 0
+	for i, record := range records {
+		if validCatalogCode(record) {
+			fmt.Fprintln(stdout, record)
+			continue
+		}
+		fmt.Fprintf(stderr, "line %d: invalid catalog code %q\n", i+1, record)
+		status = 1
+	}
+	return status
+}
