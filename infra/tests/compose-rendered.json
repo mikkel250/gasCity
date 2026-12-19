@@ -541,5 +541,274 @@
         "name": "city-home"
       }
     }
+  },
+  "live: compose.yaml": {
+    "name": "gascity-factory-clean-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-clean-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-clean-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-clean-v1_city-home"
+      }
+    }
+  },
+  "live: compose.yaml + infra/compose-bootstrap.yaml": {
+    "name": "gascity-stock-bootstrap",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-stock-bootstrap_default"
+      }
+    },
+    "services": {
+      "city": {
+        "build": {
+          "context": "<repo>",
+          "dockerfile": "infra/Dockerfile"
+        },
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "gascity-stock-bootstrap-city:latest",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-stock-bootstrap_city-data"
+      },
+      "city-home": {
+        "name": "gascity-stock-bootstrap_city-home"
+      }
+    }
+  },
+  "live: compose.yaml + infra/compose-qualified.yaml": {
+    "__render_error__": "error while interpolating services.city.image: required variable GASCITY_FACTORY_IMAGE is missing a value: set the verified local image ID"
+  },
+  "live: compose.yaml + infra/operator/compose-staging.yaml": {
+    "name": "gascity-factory-staging",
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9",
+        "init": true,
+        "network_mode": "none",
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-staging_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-staging_city-home"
+      }
+    }
+  },
+  "live: compose.yaml + infra/option-c/rehearsal-compose.yaml": {
+    "__render_error__": "error while interpolating services.city.image: required variable OPTION_C_IMAGE is missing a value: set the rehearsed candidate image ID"
+  },
+  "live: compose.yaml + infra/worker-guard-exact/compose-guarded-health.yaml": {
+    "name": "gascity-factory-clean-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-clean-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": null,
+        "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD-SHELL",
+            "curl -fsS --max-time 2 -o /dev/null http://127.0.0.1:8372/v0/city/first-factory/status && gc --city /factory/city config explain --provider cursor --json | jq -e '.resolved.command==\"/opt/factory/pilot-workflow/cursor-guard\"'"
+          ],
+          "timeout": "5s"
+        },
+        "image": "sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-clean-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-clean-v1_city-home"
+      }
+    }
+  },
+  "live: compose.yaml + infra/worker-guard-exact/compose.yaml": {
+    "__render_error__": "error while interpolating services.city.image: required variable GC_WORKER_GUARD_IMAGE is missing a value: set the rehearsed local image ID"
+  },
+  "live: compose.yaml + infra/worker-guard-exact/compose.yaml + infra/worker-guard-exact/compose-guarded-health.yaml": {
+    "__render_error__": "error while interpolating services.city.image: required variable GC_WORKER_GUARD_IMAGE is missing a value: set the rehearsed local image ID"
+  },
+  "live: infra/option-c/rehearsal-compose.yaml + -": {
+    "__render_error__": "error while interpolating services.city.image: required variable OPTION_C_IMAGE is missing a value: set the rehearsed candidate image ID"
   }
 }

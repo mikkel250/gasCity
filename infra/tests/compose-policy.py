@@ -4,7 +4,9 @@
   compose-policy.py --root <repo> --snapshot <file> [--update] <rendered.json> [...]
 
 Each argument is the output of `docker compose config --format json` for one
-supported stack, with "__stack__" naming the files. security-scan.sh renders
+supported stack, with "__stack__" naming the files. A stack rendered the
+way the host runs it ("live: ...") may instead hold "__render_error__", the
+missing ${VAR:?} error Compose printed; that is snapshotted, not checked. security-scan.sh renders
 them with a pinned Docker CLI, so overlay tags (!reset, !override), variable
 defaults, anchors and YAML truthy values are already resolved the way Compose
 resolves them when it starts a container. Trivy and Semgrep don't scan
@@ -62,6 +64,10 @@ def check_service(where, svc):
 
 def check_stack(doc):
     stack = doc.pop('__stack__', '?')
+    if '__render_error__' in doc:
+        if set(doc) != {'__render_error__'} or not stack.startswith('live: '):
+            return [f'{stack}: unexpected render error record'], 0
+        return [], 0
     errs = unknown(stack, doc, TOP_KEYS)
     services = doc.get('services') or {}
     if not services:

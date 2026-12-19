@@ -72,7 +72,7 @@ scan_shellcheck() {
   ((${#files[@]} > 20)) || { echo "shellcheck: only ${#files[@]} files found" >&2; return 1; }
   echo "shellcheck: ${#files[@]} files + ${#pinned[@]} hash-pinned"
   run shellcheck -S warning -x -f gcc "${files[@]}" || rc=1
-  for f in "${pinned[@]}"; do
+  for f in ${pinned[@]+"${pinned[@]}"}; do
     read -r -a opts <<<"$(pinned_shellcheck_opts "$f")"
     run shellcheck -S warning "${opts[@]}" -f gcc "$f" || rc=1
   done
@@ -125,10 +125,12 @@ scan_zizmor() {
 # Stacks the scripts run beyond compose.yaml plus one overlay, as full file
 # lists. "-" stands for an overlay generated at run time; the scan supplies a
 # stub that only declares the volumes as external. Overlays generated at run
-# time are not rendered: the Option C one (rehearse-option-c.sh asserts its
-# exact mount set with docker inspect before the container starts), and the
-# isolation overlays in rehearse-worker-guard-exact.sh and
-# rehearse-suspended-profile-rollout.sh (disposable rehearsals).
+# time are out of scope: they are written by scripts that run Docker directly
+# and are reviewed as code. The Option C one comes from rehearse-option-c.sh,
+# which is hash-pinned by docs/evidence/2026-12-08-option-c/sources.sha256 and
+# asserts its exact mount set with docker inspect before the container starts;
+# the isolation overlays in rehearse-worker-guard-exact.sh and
+# rehearse-suspended-profile-rollout.sh belong to disposable rehearsals.
 COMPOSE_STACKS=(
   "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
   "infra/option-c/rehearsal-compose.yaml -"
@@ -139,13 +141,19 @@ COMPOSE_SNAPSHOT=infra/tests/compose-rendered.json
 scan_compose() {
   # Render each supported stack with the pinned Docker CLI, offline and with
   # no ambient environment. Every other Compose file is also rendered as an
-  # overlay on compose.yaml. Every variable the files reference is set to a
-  # sentinel, so a default such as ${NET:-none} can't hide what a caller's
-  # environment could set; a sentinel in a typed field fails to render.
-  # compose-policy.py then checks the allowlist and compares the result with
+  # overlay on compose.yaml. Each stack is rendered twice:
+  #   - policy: project "policy" and every variable the files reference set to
+  #     a sentinel, so a default such as ${NET:-none} can't hide what a
+  #     caller's environment could set; a sentinel in a typed field fails to
+  #     render.
+  #   - live: no -p and no variables, as a plain `docker compose` on the host
+  #     would run it, so the project name, default image and volume names are
+  #     pinned too. A stack that needs a ${VAR:?} variable records that error
+  #     instead, so dropping the requirement also shows up.
+  # compose-policy.py then checks the allowlist and compares both renders with
   # the committed snapshot, so any change to the effective config fails until
   # the snapshot is regenerated (COMPOSE_SNAPSHOT_UPDATE=1) and reviewed.
-  local tmp files=() stacks=() env=() f stack args i=0 rc=0 update=()
+  local tmp files=() stacks=() env=() penv=() f stack args pass label out i=0 rc=0 update=()
   while IFS= read -r f; do files+=("$f"); done < <(git ls-files | grep -E '(^|/)[^/]*compose[^/]*\.ya?ml$')
   [[ " ${files[*]} " == *" compose.yaml "* ]] || { echo "compose: compose.yaml not found" >&2; return 1; }
   for f in $(grep -hoE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "${files[@]}" | sed 's/[${]//g' | sort -u); do
@@ -155,16 +163,31 @@ scan_compose() {
   for f in "${files[@]}"; do [[ $f == compose.yaml ]] || stacks+=("compose.yaml $f"); done
   stacks+=("${COMPOSE_STACKS[@]}")
   tmp=$(mktemp -d)
-  for stack in "${stacks[@]}"; do
-    args=()
-    for f in $stack; do args+=(-f "$f"); done
-    i=$((i + 1))
-    if printf '%s\n' "$COMPOSE_STUB" | compose_render ${env[@]+"${env[@]}"} -- "${args[@]}" > "$tmp/$i.raw"; then
-      python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
-        "$tmp/$i.raw" "${stack// / + }" > "$tmp/$i.json" || rc=1
-    else
-      echo "compose: failed to render ${stack// / + }" >&2; rc=1
-    fi
+  for pass in policy live; do
+    for stack in "${stacks[@]}"; do
+      args=() penv=() label=${stack// / + }
+      if [[ $pass == policy ]]; then
+        args=(-p policy) penv=(${env[@]+"${env[@]}"})
+      else
+        label="live: $label"
+      fi
+      for f in $stack; do args+=(-f "$f"); done
+      i=$((i + 1))
+      out=error
+      printf '%s\n' "$COMPOSE_STUB" | compose_render ${penv[@]+"${penv[@]}"} -- "${args[@]}" \
+        > "$tmp/$i.raw" 2> "$tmp/$i.err" && out=render
+      if [[ $out == error && $pass == live ]] && grep -Eqx '[Ee]rror while interpolating [^ ]+: required variable [A-Za-z_][A-Za-z0-9_]* is missing a value.*' "$tmp/$i.err"; then
+        python3 -I -c 'import json,sys; print(json.dumps({"__render_error__": open(sys.argv[1]).read().strip()}))' \
+          "$tmp/$i.err" > "$tmp/$i.raw" && out=render
+      fi
+      if [[ $out == render ]]; then
+        python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
+          "$tmp/$i.raw" "$label" > "$tmp/$i.json" || rc=1
+      else
+        cat "$tmp/$i.err" >&2
+        echo "compose: failed to render $label" >&2; rc=1
+      fi
+    done
   done
   # Check whatever rendered even if a stack failed, but never update the
   # snapshot from a partial set.
@@ -179,13 +202,13 @@ scan_compose() {
   return "$rc"
 }
 
-# compose_render [-e VAR=value ...] -- <compose -f args>; reads a stub on stdin.
+# compose_render [-e VAR=value ...] -- <compose args>; reads a stub on stdin.
 compose_render() {
   local DOCKER_ARGS=(-i --network none)
   while [[ $1 != -- ]]; do DOCKER_ARGS+=("$1"); shift; done
   shift
   # --profile '*' renders services behind a profile too, which config omits by default.
-  run docker docker compose --env-file /dev/null -p policy --profile '*' "$@" config --format json
+  run docker docker compose --env-file /dev/null --profile '*' "$@" config --format json
 }
 
 target=${1:-all}

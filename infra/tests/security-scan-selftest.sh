@@ -30,6 +30,13 @@ git add infra/zz-merge.txt; git commit -q --no-edit
 
 # ShellCheck problem: unquoted variable in rm -rf (SC2115).
 printf '#!/usr/bin/env bash\nx=$1\nrm -rf $x/*\n' > infra/tests/zz-selftest.sh
+# The same problem in each hash-pinned file, which its exclusions don't cover.
+pinned=(infra/experimental/cursor-guard infra/pilot-workflow/pilot-run infra/option-c/verification.sh
+  infra/tests/cursor-agent-pilot-fixture)
+for f in "${pinned[@]}"; do
+  # shellcheck disable=SC2016 # planted code, not expanded here
+  printf 'zz_selftest() { local d=$1; rm -rf $d/*; }\n' >> "$f"
+done
 # Gitleaks: a GitHub token, and a non-UUID session_key the allowlist must not hide.
 printf 'GITHUB_TOKEN=ghp_%s\n' "$(rand 36)" > infra/zz-selftest.env
 printf '{"session_key": "%s"}\n' "$(rand 40)" > infra/tests/zz-selftest.json
@@ -50,6 +57,14 @@ printf 'services:\n  dbg:\n    image: x\n    profiles: [debug]\n    privileged: 
 # Changes to existing stacks that only the rendered-config snapshot can see.
 printf '      network: host\n' >> infra/compose-bootstrap.yaml
 grep -v 'network_mode: none' infra/operator/compose-staging.yaml > "$tmp/staging" && cp "$tmp/staging" infra/operator/compose-staging.yaml
+# Changes only the live render (no -p, no variables) can see: the project
+# name, the default image, and a dropped ${VAR:?} requirement.
+zeros=$(printf '0%.0s' {1..64})
+sed -e 's/^name: .*/name: zz-selftest-renamed/' \
+  -e "s/GASCITY_FACTORY_IMAGE:-sha256:[0-9a-f]*/GASCITY_FACTORY_IMAGE:-sha256:$zeros/" compose.yaml > "$tmp/compose"
+cp "$tmp/compose" compose.yaml
+sed 's/GASCITY_FACTORY_IMAGE:?[^}]*/GASCITY_FACTORY_IMAGE:-zz-unpinned/' infra/compose-qualified.yaml > "$tmp/qualified"
+cp "$tmp/qualified" infra/compose-qualified.yaml
 printf 'volumes:\n  city-data:\n    driver_opts: {type: none, o: bind, device: /}\n' > infra/zz-selftest/compose.bindvol.yaml
 printf '%s\n' 'services:' '  city:' '    volumes_from: ["container:donor"]' '    security_opt: ["seccomp=/x.json"]' \
   '    ports: ["8372:8372"]' '    secrets: [s]' 'secrets:' '  s: {file: ./x}' > infra/zz-selftest/compose.extra.yaml
@@ -72,6 +87,10 @@ scanners=$(sed -n 's/^SCANNERS=(\(.*\))$/\1/p' infra/tests/security-scan.sh)
 grep -Fxq "failed: $scanners" "$tmp/log" || fail "not every scanner failed ($scanners)"
 
 expect shellcheck 'infra/tests/zz-selftest\.sh:3:[0-9]+: warning: .*\[SC2115\]'
+expect shellcheck '^shellcheck: [0-9]+ files \+ 4 hash-pinned$'
+for f in "${pinned[@]}"; do
+  expect shellcheck "^${f//./\\.}:[0-9]+:[0-9]+: warning: .*\\[SC2115\\]"
+done
 expect gitleaks 'File: +infra/zz-selftest\.env'
 expect gitleaks 'File: +infra/tests/zz-selftest\.json'
 expect gitleaks 'File: +infra/zz-merge\.txt'
@@ -95,4 +114,45 @@ expect compose 'compose\.extra\.yaml service city: security_opt seccomp:/x\.json
 expect compose 'compose\.extra\.yaml service city: unreviewed key ports'
 expect compose 'compose\.extra\.yaml service city: unreviewed key secrets'
 expect compose 'compose\.extra\.yaml: unreviewed key secrets'
+expect compose '^\+ +"name": "zz-selftest-renamed"'
+expect compose "^\\+ +\"image\": \"sha256:$zeros\""
+expect compose '^- +"__render_error__": ".*required variable GASCITY_FACTORY_IMAGE is missing'
 echo "selftest: every scanner failed on its planted problem"
+
+# Coverage floors: a scan that covers too little must fail even when it finds
+# nothing. Each check below feeds one floor an undersized input.
+# floor <name> <regex> <command...>: the command must exit nonzero and print the regex.
+floor() {
+  local name=$1 re=$2 rc=0; shift 2
+  "$@" > "$tmp/log" 2>&1 || rc=$?
+  ((rc != 0)) || fail "$name floor passed an undersized scan"
+  grep -Eq -- "$re" "$tmp/log" || fail "$name floor did not report: $re"
+}
+report() { python3 -I infra/tests/scan-report.py "$1" <<<"$2"; }
+semgrep_json() {
+  python3 -I -c 'import json,sys; n,d=int(sys.argv[1]),sys.argv[2]
+print(json.dumps({"paths":{"scanned":[f"/r/{d}/f{i}.py" for i in range(n)]},"results":[],"errors":[]}))' "$@"
+}
+floor trivy 'expected at least [0-9]+ targets' report trivy '{"Results":[{"Target":"go.mod"}]}'
+floor semgrep 'expected at least [0-9]+ files' report semgrep "$(semgrep_json 3 infra/tests)"
+floor semgrep 'infra/tests was not scanned' report semgrep "$(semgrep_json 200 infra)"
+
+# ShellCheck: delete every shell file but the scanner itself from the work tree.
+git reset -q --hard
+while IFS= read -r -d '' f; do
+  [[ $f == infra/tests/security-scan.sh ]] && continue
+  if [[ $f == *.sh ]] || grep -Eq '^#!.*[/ ](ba)?sh([[:space:]]|$)' < <(head -n1 -- "$f"); then rm -f -- "$f"; fi
+done < <(git ls-files -z)
+floor shellcheck '^shellcheck: only [0-9]+ files found' bash infra/tests/security-scan.sh shellcheck
+git checkout -q -- .
+
+# Gitleaks: a repository with no commits, and a shallow clone.
+empty=$tmp/empty
+git init -q "$empty"
+mkdir -p "$empty/infra/tests"
+cp infra/tests/security-scan.sh infra/tests/scanners.Dockerfile "$empty/infra/tests/"
+cp .gitleaks.toml "$empty/"
+floor gitleaks '^gitleaks: scanned no commits$' bash -c 'cd "$1" && bash infra/tests/security-scan.sh gitleaks' _ "$empty"
+git clone -q --depth 1 "file://$repo" "$tmp/shallow"
+floor gitleaks '^gitleaks: shallow clone' bash -c 'cd "$1" && bash infra/tests/security-scan.sh gitleaks' _ "$tmp/shallow"
+echo "selftest: every coverage floor failed on an undersized scan"
