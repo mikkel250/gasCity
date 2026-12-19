@@ -1,0 +1,43 @@
+name: security
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1" # weekly, so new CVEs and rules surface without a PR
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: scan (${{ matrix.scanner }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: [shellcheck, gitleaks, trivy, semgrep, zizmor, compose, selftest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The self-test also runs gitleaks from a clone of this checkout.
+          fetch-depth: ${{ (matrix.scanner == 'gitleaks' || matrix.scanner == 'selftest') && '0' || '1' }}
+          persist-credentials: false
+      - name: Run ${{ matrix.scanner }}
+        env:
+          MATRIX_SCANNER: ${{ matrix.scanner }}
+          GH_TOKEN: ${{ github.token }} # read-only; zizmor online audits
+        run: |
+          if [[ $MATRIX_SCANNER == selftest ]]; then
+            bash infra/tests/security-scan-selftest.sh
+          else
+            bash infra/tests/security-scan.sh "$MATRIX_SCANNER"
+          fi
