@@ -57,7 +57,7 @@ This rehearsal does not exercise C4–C6, live dispatch, or the held-out oracle.
 
 ## Native C4 behavior
 
-Run `infra/tests/catalog-batch/run c4` to cook C1 through C4. C4 starts from the accepted C3 commit. The reference keeps C2's buffered reader: a non-EOF read failure returns status 1 without treating an incomplete record as a final line. The first write failure on either output stream returns status 1 and stops record processing. The tests do not prescribe a stream-error diagnostic.
+Run `infra/tests/catalog-batch/run c4` to cook C1 through C4. C4 starts from the accepted C3 commit. The reference keeps C2's buffered reader: a non-EOF read failure returns status 1 without treating an incomplete record as a final line. The first write failure on either output stream returns status 1 and stops record processing. The tests allow a stream-error diagnostic on stderr but reject later record output or record diagnostics.
 
 Red requires the test to catch both writer failures in the C3 baseline, then checks the reader, stdout, and stderr faults separately against the reference. Green runs the accepted C1–C4 suite and repeats C3's shared-validator probe. C4 green may change only `batch.go`.
 

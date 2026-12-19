@@ -74,7 +74,8 @@ def main():
             if args.stage == 'red':
                 test = (HERE / f'{TEST}.fixture').read_text()
                 if args.value == 'c4-red':
-                    test = replace(test, '!stderr.failed || status != 1 || stdout.Len() != 0 || stderr.Len() != 0',
+                    test = replace(test, '!stderr.failed || status != 1 || stdout.Len() != 0 || '
+                                   'strings.Contains(stderr.String(), "invalid catalog code")',
                                    '!stderr.failed || status != 1')
                 (repo / TEST).write_text(test)
             else:
