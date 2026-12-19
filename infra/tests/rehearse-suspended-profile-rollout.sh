@@ -18,13 +18,12 @@ guarded_baseline=sha256:da1706de4ce53edc8fc113b5e0f37d1f6b1551d4055bdcdda08d929c
 profile_candidate=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
 city=/factory/city pilot=/factory/pilot runs=/factory/pilot-runs
 wf=/opt/factory/pilot-workflow gate_pack=/opt/factory/pilot-gates
-profile=/opt/factory/profiles/composer-pilot-v1.json
 state=$city/.gc/runtime/cursor-guard probe=/factory/provider-error-probe
 fake_cli=/opt/cursor-agent/cursor-agent fake_pilot=/opt/guard-fixtures/cursor-agent-pilot-fixture
 owner_label=io.gascity.suspended-rehearsal
 nonce=$(basename "$out" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')
 [[ $nonce =~ ^[a-z0-9]{8}$ ]]
-phase=preflight cid= admin= project= data= home= log= backup= cursor= observed_head=
+phase=preflight cid='' admin='' project='' data='' home='' log='' backup='' cursor='' observed_head=''
 fail() { printf '%s: %s\n' "$phase" "$*" >&2; return 1; }
 expected_healthcheck() {
     local test='["CMD","curl","-fsS","--max-time","2","-o","/dev/null","http://127.0.0.1:8372/v0/city/first-factory/status"]'
@@ -150,13 +149,13 @@ finish_fixture() {
     done
     printf 'Retained disposable volumes %s and %s\n' "$data" "$home" | tee "$log/retained-volumes.txt" >&2
     rm -f -- "$log/seed.private.json" "$backup"
-    project= data= home= backup= cursor= observed_head=
+    project='' data='' home='' backup='' cursor='' observed_head=''
 }
 
 # A stopped job gets only the data volume. GC can populate its home cache only
 # on the ephemeral tmpfs; never mount city-home or let the job start a controller.
 job() {
-    local image=$1 rw=$2 limit=$3 mount_mode= rc=0 state
+    local image=$1 rw=$2 limit=$3 mount_mode='' rc=0 state
     shift 3
     quiescent_volumes || return 125
     [[ -z $admin ]] || return 125

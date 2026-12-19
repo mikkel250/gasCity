@@ -1,3 +1,5 @@
+# Variables such as log, data, home and phase are shared with the sourcing harness.
+# shellcheck shell=bash disable=SC2034,SC2154
 # Sourced only by the disposable suspended rollout harness. No target arguments.
 # shellcheck source=infra/operator/suspended-rollout-checks.sh
 source infra/operator/suspended-rollout-checks.sh
@@ -117,7 +119,7 @@ json.dump(dict(protected={f:file_entry(city / f) for f in sorted(protected)},
 
 operator_fixture() {
     local operator_probe_source operator_projector operator_pair_source operator_prior operator_anchor previous_head previous_events
-    local store_baseline= bead ref accepted_events rejected_id
+    local store_baseline='' bead ref accepted_events rejected_id
     operator_probe_source=$(<infra/operator/live-stopped-preflight-probe.py)
     operator_projector=$(<infra/option-c/suspended-event-project.py)
     operator_pair_source=$(<infra/option-c/config-pair.py)
