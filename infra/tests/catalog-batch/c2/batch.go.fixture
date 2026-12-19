@@ -1,0 +1,27 @@
+package main
+
+import (
+	"bufio"
+	"io"
+	"strings"
+)
+
+func readRecords(input io.Reader) ([]string, error) {
+	reader := bufio.NewReader(input)
+	var records []string
+	for {
+		line, err := reader.ReadString('\n')
+		if line != "" {
+			if strings.HasSuffix(line, "\n") {
+				line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+			}
+			records = append(records, line)
+		}
+		if err == io.EOF {
+			return records, nil
+		}
+		if err != nil {
+			return records, err
+		}
+	}
+}

@@ -27,6 +27,20 @@ Verified on December 18: `ff-0on` passed; `ff-cjy` and `ff-n4r` stopped at the e
 
 The controls check the specific gate error, not just that the scope closed in failure. This is an offline fake-worker rehearsal, not a live gate or a held-out oracle.
 
+## Native C2 behavior
+
+Run `infra/tests/catalog-batch/run c2` to cook C2 alone from the frozen seed. Its public tests cover empty input, LF, CRLF, a final unterminated record, blank records, and invalid codes passed through unchanged. Each case runs with ordinary EOF and with one-byte reads that can return data and EOF together.
+
+Red requires the missing reader diagnostic, then runs the authored test against a reference reader, a reader that drops the final record, and a reader that changes record contents without changing the count for nonempty inputs. Passing subtests and checking counts alone don't prove that the test checks the results. Green runs the unchanged accepted suite on a candidate limited to `batch.go`.
+
+| Case | Verified result | Run | Claims | Accepted stages |
+| --- | --- | --- | ---: | ---: |
+| `c2-good` | Accepted the test and reference reader | `ff-cv7` | 2 | 2 |
+| `c2-red` | Rejected a test that checks only record counts | `ff-7v4` | 1 | 0 |
+| `c2-green` | Rejected a reader that drops the final record | `ff-k0l` | 2 | 1 |
+
+This rehearsal does not exercise C3–C6 or the held-out oracle.
+
 ## Earlier marker rehearsal evidence
 
 Verified all four cases on 2026-12-18: `good` (`ff-9oe`) passed with 12/12 claims/accepted stages; `red` (`ff-ysw`), `green` (`ff-9uh`), and `timeout` (`ff-987`) failed as expected with 3/2, 4/3, and 3/2. Removing scope from the formula caused `good` (`ff-6ax`) to fail with a missing-scope error from the worker. These results do not qualify the live gate contracts or the external oracle.

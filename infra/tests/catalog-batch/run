@@ -21,11 +21,14 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 python3 infra/planner/preflight.py --checkout "$work" infra/planner/catalog-batch.json > "$work/packs.json"
 args=()
-[[ ${1:-all} != c1 ]] || args=(--c1-only)
+beads=(C1 C2 C3 C4 C5 C6)
+case ${1:-all} in
+    c1) args=(--bead C1); beads=(C1) ;;
+    c2) args=(--bead C2); beads=(C2) ;;
+esac
 python3 "$fixture/formula.py" ${args[@]+"${args[@]}"} < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
 run_case() {
-    local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root drain_budget claims last=6
-    [[ $mode != c1-* ]] || last=1
+    local mode=$1 expected=$2 count=$3 passed=$4 deadline state= root drain_budget claims
     x() { local t=$1; shift; docker exec "$container" timeout -k 2 "$t" "$@"; }
     gc_exec() {
         # Let the in-container timeout and its kill grace expire first.
@@ -36,21 +39,24 @@ run_case() {
         --mount "type=bind,source=$fixture/fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
         --mount "type=bind,source=$fixture/fixture,target=/rehearsal/fixture,readonly" \
         --mount "type=bind,source=$PWD/infra/tests/catalog-c1,target=/rehearsal-c1,readonly" \
+        --mount "type=bind,source=$fixture/c2,target=/rehearsal-c2,readonly" \
         --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
         --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
     x 130 curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
         --retry-delay 1 --max-time 2 http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null
     root=$(docker exec -w /factory/city "$container" timeout -k 2 120 bash -euo pipefail -c '
-        run=/factory/catalog-rehearsals/$1
+        mode=$1
+        run=/factory/catalog-rehearsals/$mode
         seed=$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)
         mkdir -p "$run"
-        printf "%s\n" "$1" > "$run/mode"
+        printf "%s\n" "$mode" > "$run/mode"
         : > "$run/passes"
-        for ((i=1; i<=$2; i++)); do
-            mkdir "$run/C$i"
+        shift
+        for bead in "$@"; do
+            mkdir "$run/$bead"
             for stage in red green; do
-                target="$run/C$i/$stage"
-                git -C /factory/pilot worktree add -qb "rehearsal-C$i-$stage" "$target" "$seed"
+                target="$run/$bead/$stage"
+                git -C /factory/pilot worktree add -qb "rehearsal-$bead-$stage" "$target" "$seed"
                 test "$(git -C "$target" rev-parse HEAD)" = "$seed"
                 test -z "$(git -C "$target" status --porcelain)"
             done
@@ -58,9 +64,9 @@ run_case() {
         printf "%s\n" "#!/bin/sh" "exec /rehearsal/fixture" > assets/pilot/check-catalog-batch-rehearsal
         chmod 555 assets/pilot/check-catalog-batch-rehearsal
         cp /rehearsal-formula.toml formulas/catalog-batch-rehearsal.formula.toml
-        gc formula cook catalog-batch-rehearsal --var "run=$1" --json | jq -ers '\''
+        gc formula cook catalog-batch-rehearsal --var "run=$mode" --json | jq -ers '\''
             select(length == 1) | .[0] | select(.ok == true) | .root_id | select(type == "string" and length > 0)
-        '\'' ' _ "$mode" "$last")
+        '\'' ' _ "$mode" "${beads[@]}")
     printf 'Cooked %s: %s\n' "$mode" "$root"
     gc_exec bd show "$root" --json |
         jq -e --arg id "$root" 'length == 1 and .[0].id == $id' >/dev/null
@@ -101,7 +107,7 @@ run_case() {
     if ((drain_budget < 10)); then drain_budget=10; fi
     x "$drain_budget" bash -eu -c '
         cd "/factory/catalog-rehearsals/$1"
-        expected=$(for ((i=1; i<=$5; i++)); do printf "C%s red\nC%s green\n" "$i" "$i"; done)
+        expected=$(for bead in "${@:5}"; do printf "%s red\n%s green\n" "$bead" "$bead"; done)
         expected_claims=$(head -n "$2" <<< "$expected")
         # The root can close before the last worker finishes its post-close hook.
         # Leave two seconds for the error to reach the host before timeout kills us.
@@ -126,6 +132,14 @@ run_case() {
                 diff -u <(printf "%s\n" "C1 behavior check failed: green") C1/green.error
                 grep -qx "CLI did not use always-true validator" C1/green.log
                 ;;
+            c2-red)
+                diff -u <(printf "%s\n" "C2 behavior check failed: red") C2/red.error
+                grep -q "^C2 test must reject wrong records in every case:" C2/red.log
+                ;;
+            c2-green)
+                diff -u <(printf "%s\n" "C2 behavior check failed: green") C2/green.error
+                grep -q "^C2 candidate failed the final record case:" C2/green.log
+                ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error
                 jq -es "[.[] | select(.Action == \"pass\" and .Test == \"TestC2\") | .Package] as \$packages |
@@ -141,7 +155,7 @@ run_case() {
                 diff -u <(printf "%s\n" "worker did not finish: C2 red") C2/red.error
                 ;;
         esac
-    ' _ "$mode" "$count" "$passed" "$drain_budget" "$last"
+    ' _ "$mode" "$count" "$passed" "$drain_budget" "${beads[@]}"
     docker rm -f "$container" >/dev/null
     container=
     printf '%s: %s (%s claims, %s accepted stages)\n' "$mode" "$state" "$count" "$passed"
@@ -153,5 +167,6 @@ case "${1:-all}" in
     green) run_case green fail 4 3 ;;
     timeout) run_case timeout fail 3 2 ;;
     c1) run_case c1-good pass 2 2; run_case c1-red fail 1 0; run_case c1-green fail 2 1 ;;
-    *) echo 'usage: run [all|good|red|green|timeout|c1]' >&2; exit 2 ;;
+    c2) run_case c2-good pass 2 2; run_case c2-red fail 1 0; run_case c2-green fail 2 1 ;;
+    *) echo 'usage: run [all|good|red|green|timeout|c1|c2]' >&2; exit 2 ;;
 esac
