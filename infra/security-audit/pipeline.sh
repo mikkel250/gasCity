@@ -12,19 +12,23 @@ set -eu
 
 mode=${1:?full or incremental}
 model=${2:?model}
-SKILL_DIR=/opt/security-audit
-REPO=/audit/repo
-OUT=/audit/out
+SKILL_DIR=${SECURITY_AUDIT_SKILL_DIR:-/opt/security-audit}
+REPO=${SECURITY_AUDIT_REPO:-/audit/repo}
+OUT=${SECURITY_AUDIT_OUT:-/audit/out}
 BASELINE=$OUT/baseline-in.json
 EFFORT=${SECURITY_AUDIT_EFFORT:-high}
 log=$OUT/pipeline.log
 
 say() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$log"; }
 
+# Exit 3 means the report names gaps (expected: this pipeline skips some passes).
 final_report() {
     set +e
     node "$SKILL_DIR/unit-review/final-report.cjs" --out "$OUT" --repo "$REPO" >>"$log" 2>&1
-    say "final report exit $?"
+    report_rc=$?
+    set -e
+    say "final report exit $report_rc"
+    [ "$report_rc" -eq 0 ] || [ "$report_rc" -eq 3 ]
 }
 
 stop() {
@@ -36,7 +40,7 @@ stop() {
         printf 'A provider, quota or auth error appears in the agent logs. No retry or fallback was attempted.\n' >> "$OUT/STOPPED"
     fi
     say "STOPPED: $*"
-    [ -f "$OUT/report/findings.json" ] && final_report
+    if [ -f "$OUT/report/findings.json" ]; then final_report || true; fi
     exit 75
 }
 
@@ -112,11 +116,23 @@ if ls "$OUT/cross-unit"/*.md >/dev/null 2>&1; then
     agents "$OUT/cross-unit" "$OUT/cross-unit-replies" "=== CROSS-UNIT DATA ==="
     set +e
     node "$SKILL_DIR/unit-review/cross-unit.cjs" --report "$OUT/report/findings.json" --packets "$OUT/cross-unit" \
-        --replies "$OUT/cross-unit-replies" --out "$OUT/report" --repo "$REPO" >>"$log" 2>&1
+        --replies "$OUT/cross-unit-replies" --out "$OUT/report" --repo "$REPO" \
+        --check-packets "$OUT/x-check" --check-severity low >>"$log" 2>&1
     rc=$?
     set -e
     [ "$rc" -eq 0 ] || stop "cross-unit merge exit $rc"
+    # Second check of the new cross-unit findings.
+    if [ -d "$OUT/x-check" ]; then
+        agents "$OUT/x-check" "$OUT/x-check-results" "=== FINDINGS TO CHECK ==="
+        set +e
+        node "$SKILL_DIR/unit-review/cross-unit.cjs" --report "$OUT/report/findings.json" --packets "$OUT/cross-unit" \
+            --replies "$OUT/cross-unit-replies" --out "$OUT/report" --repo "$REPO" \
+            --verdicts "$OUT/x-check-results" --check-severity low >>"$log" 2>&1
+        rc=$?
+        set -e
+        [ "$rc" -eq 0 ] || stop "cross-unit merge with verdicts exit $rc"
+    fi
 fi
 
-final_report
+final_report || { say "final report failed"; exit 1; }
 say "done"

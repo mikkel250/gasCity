@@ -19,7 +19,7 @@ KEYCHAIN_SERVICE=gascity-security-audit-claude
 CHECKOUT=${GASCITY_CHECKOUT:-$HOME/coding/gasCity}
 STATE=${SECURITY_AUDIT_STATE:-$HOME/.local/state/security-audit}
 here=$(cd "$(dirname "$0")" && pwd -P)
-export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="${SECURITY_AUDIT_TEST_PATH:+$SECURITY_AUDIT_TEST_PATH:}/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 die() { printf 'run-audit: %s\n' "$*" >&2; exit 2; }
 
@@ -35,9 +35,19 @@ for arg in "$@"; do
 done
 
 mkdir -p "$STATE"
+# A lock left by a crashed or killed run is taken over once its process is gone.
 lock="$STATE/.lock"
-mkdir "$lock" 2>/dev/null || die "another audit holds $lock"
-trap 'rmdir "$lock"' EXIT
+if ! mkdir "$lock" 2>/dev/null; then
+    holder=$(cat "$lock/pid" 2>/dev/null || true)
+    if [[ $holder =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
+        die "another audit (pid $holder) holds $lock"
+    fi
+    echo "run-audit: taking over a stale lock (pid ${holder:-unknown})" >&2
+    rm -rf "$lock"
+    mkdir "$lock" || die "cannot take $lock"
+fi
+echo $$ > "$lock/pid"
+trap 'rm -rf "$lock"' EXIT
 
 baseline="$STATE/baseline.json"
 if [[ $mode == scheduled ]]; then
@@ -46,17 +56,22 @@ if [[ $mode == scheduled ]]; then
 fi
 [[ $mode == full || -f $baseline ]] || die "no baseline at $baseline: run --full first"
 
-# Pinned skill copy, verified by commit.
+# Pinned skill copy, verified by commit. SECURITY_AUDIT_TEST_SKILL_DIR replaces it
+# in infra/tests/security-audit-unit.sh only.
 skill="$STATE/skill-$SKILL_SHA"
-if [[ ! -d $skill ]]; then
+if [[ -n ${SECURITY_AUDIT_TEST_SKILL_DIR:-} ]]; then
+    skill=$SECURITY_AUDIT_TEST_SKILL_DIR
+elif [[ ! -d $skill ]]; then
     tmp="$STATE/.skill-tmp"
     rm -rf "$tmp"
     git clone --quiet "$SKILL_REPO" "$tmp"
     git -C "$tmp" checkout --quiet --detach "$SKILL_SHA"
     mv "$tmp" "$skill"
 fi
-[[ $(git -C "$skill" rev-parse HEAD) == "$SKILL_SHA" ]] || die "skill copy is not at $SKILL_SHA"
-[[ -z $(git -C "$skill" status --porcelain) ]] || die "skill copy has local changes: $skill"
+if [[ -z ${SECURITY_AUDIT_TEST_SKILL_DIR:-} ]]; then
+    [[ $(git -C "$skill" rev-parse HEAD) == "$SKILL_SHA" ]] || die "skill copy is not at $SKILL_SHA"
+    [[ -z $(git -C "$skill" status --porcelain) ]] || die "skill copy has local changes: $skill"
+fi
 
 image="gascity-security-audit:${SKILL_SHA:0:12}-claude-$CLAUDE_CODE_VERSION"
 

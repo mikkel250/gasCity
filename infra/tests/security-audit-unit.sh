@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Offline tests for infra/security-audit: fake node, docker, Keychain and launchctl. No model runs.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+root=$(pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/gc-security-audit.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+# --- pipeline.sh ------------------------------------------------------------
+mkdir -p "$work/bin"
+cat > "$work/bin/node" <<'EOF'
+#!/usr/bin/env bash
+# Fake upstream scripts. Behaviour comes from FAKE_* variables.
+script=$(basename "$1"); shift
+echo "$script $*" >> "$SECURITY_AUDIT_OUT/calls"
+arg() { local want=$1; shift; while (($#)); do [[ $1 == "$want" ]] && { echo "$2"; return; }; shift; done; }
+case $script in
+  run-agents.cjs)
+    if [[ " $* " == *" --self-test "* ]]; then exit "${FAKE_SELFTEST_RC:-0}"; fi
+    replies=$(arg --replies "$@"); mkdir -p "$replies"
+    [[ -z ${FAKE_AGENT_LOG:-} ]] || echo "$FAKE_AGENT_LOG" > "$replies/run-agents.log"
+    exit "${FAKE_AGENTS_RC:-0}" ;;
+  plan-units.cjs)
+    out=$(arg --out "$@")
+    if [[ ${FAKE_PLAN_RC:-0} == 0 ]]; then mkdir -p "$out/packets"; echo x > "$out/packets/u001.md"; fi
+    exit "${FAKE_PLAN_RC:-0}" ;;
+  merge-units.cjs)
+    out=$(arg --out "$@"); mkdir -p "$out"; echo '{}' > "$out/findings.json"
+    check=$(arg --check-packets "$@")
+    if [[ -n $check ]]; then mkdir -p "$check"; echo x > "$check/check-001.md"; fi
+    exit 0 ;;
+  cross-unit.cjs)
+    out=$(arg --out "$@"); check=$(arg --check-packets "$@")
+    if [[ -z $(arg --packets "$@") ]]; then mkdir -p "$out"; echo x > "$out/x001.md"; fi
+    if [[ -n $check ]]; then mkdir -p "$check"; echo x > "$check/check-001.md"; fi
+    exit 0 ;;
+  final-report.cjs) exit "${FAKE_FINAL_RC:-0}" ;;
+  *) exit 99 ;;
+esac
+EOF
+chmod +x "$work/bin/node"
+
+pipeline() {  # pipeline <case> <mode> [VAR=value ...]
+    local case=$1 mode=$2; shift 2
+    out="$work/p-$case"; mkdir -p "$out" "$work/repo-$case"
+    git -C "$work/repo-$case" init -q && git -C "$work/repo-$case" commit -q --allow-empty -m init
+    set +e
+    env "$@" PATH="$work/bin:$PATH" SECURITY_AUDIT_OUT="$out" SECURITY_AUDIT_REPO="$work/repo-$case" \
+        SECURITY_AUDIT_SKILL_DIR=/skill sh infra/security-audit/pipeline.sh "$mode" test-model > /dev/null 2>&1
+    rc=$?
+    set -e
+}
+
+pipeline ok full
+[[ $rc == 0 && ! -e $out/STOPPED ]] || fail "full run rc=$rc"
+grep -q 'run-agents.cjs .*--packets .*/plan/packets' "$out/calls" || fail "unit agents not started"
+grep -q 'run-agents.cjs .*--packets .*/check ' "$out/calls" || fail "second check not started"
+grep -q 'run-agents.cjs .*--retries 0' "$out/calls" || fail "agents may retry"
+grep -q 'cross-unit.cjs .*--check-packets' "$out/calls" || fail "cross-unit check not requested"
+grep -q 'cross-unit.cjs .*--verdicts .*/x-check-results' "$out/calls" || fail "cross-unit verdicts not merged"
+
+pipeline gaps full FAKE_FINAL_RC=3
+[[ $rc == 0 ]] || fail "report with gaps should pass, rc=$rc"
+pipeline badreport full FAKE_FINAL_RC=2
+[[ $rc == 1 ]] || fail "final report failure should fail the run, rc=$rc"
+
+pipeline selftest full FAKE_SELFTEST_RC=5
+[[ $rc == 75 ]] && grep -q 'self-test exit 5' "$out/STOPPED" || fail "self-test failure not stopped"
+grep -q plan-units "$out/calls" && fail "planned after a failed self-test"
+
+pipeline quota full FAKE_AGENTS_RC=3 FAKE_AGENT_LOG='run-agents: u001: API Error: rate limit reached'
+[[ $rc == 75 ]] || fail "agent failure rc=$rc"
+grep -q 'run-agents exit 3' "$out/STOPPED" || fail "STOPPED lacks the step"
+grep -q 'No retry or fallback' "$out/STOPPED" || fail "provider error note missing"
+[[ $(grep -c 'run-agents.cjs' "$out/calls") == 2 ]] || fail "continued after a failed step"
+
+pipeline current incremental FAKE_PLAN_RC=10
+[[ $rc == 0 ]] || fail "incremental with no stale units rc=$rc"
+grep -q 'plan-units.cjs .*--stale-only' "$out/calls" || fail "incremental plan lacks --stale-only"
+grep -q 'merge-units.cjs .*--baseline' "$out/calls" || fail "incremental merge lacks --baseline"
+grep -q 'run-agents.cjs .*plan/packets' "$out/calls" && fail "reviewed units when every unit is current"
+
+# --- run-audit ----------------------------------------------------------------
+git init -q --bare "$work/origin.git"
+git clone -q "$work/origin.git" "$work/checkout" 2> /dev/null
+git -C "$work/checkout" commit -q --allow-empty -m init
+git -C "$work/checkout" push -q origin HEAD:main 2> /dev/null
+mkdir -p "$work/skill/containers" "$work/fakes"
+cat > "$work/skill/containers/run.sh" <<'EOF'
+#!/bin/sh
+# Records which credentials arrive (never the value) and fakes the pipeline result.
+out=$2
+{ [ -n "${ANTHROPIC_API_KEY:-}" ] && echo api-key; [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo oauth
+  echo "env=$SECURITY_AUDIT_ENV"; } > "$out/../env-seen"
+mkdir -p "$out/report"; echo '{"commit":"x"}' > "$out/report/baseline.json"
+[ -z "${FAKE_STOPPED:-}" ] || echo stopped > "$out/STOPPED"
+exit "${FAKE_RUN_RC:-0}"
+EOF
+chmod +x "$work/skill/containers/run.sh"
+printf '#!/bin/sh\n[ "$1 $2" = "image inspect" ] && exit 0\nexit 99\n' > "$work/fakes/docker"
+printf '#!/bin/sh\n[ -n "${FAKE_TOKEN:-}" ] || exit 44\necho "$FAKE_TOKEN"\n' > "$work/fakes/security"
+chmod +x "$work/fakes/docker" "$work/fakes/security"
+
+audit() {  # audit <state> [args] -- env vars come from the caller
+    set +e
+    SECURITY_AUDIT_TEST_PATH="$work/fakes" SECURITY_AUDIT_TEST_SKILL_DIR="$work/skill" \
+        GASCITY_CHECKOUT="$work/checkout" SECURITY_AUDIT_STATE="$1" ANTHROPIC_API_KEY=metered \
+        infra/security-audit/run-audit "${@:2}" > "$work/audit.out" 2>&1
+    rc=$?
+    set -e
+}
+
+audit "$work/s1" --full
+[[ $rc == 2 ]] && grep -q "no Keychain item" "$work/audit.out" || fail "Keychain miss not refused (rc=$rc)"
+[[ ! -e $work/s1/baseline.json ]] || fail "baseline written without a run"
+
+FAKE_TOKEN=tok audit "$work/s2" --full
+[[ $rc == 0 ]] || fail "full run rc=$rc: $(cat "$work/audit.out")"
+env_seen=$(cat "$work"/s2/runs/*/env-seen)
+[[ $env_seen == *oauth* && $env_seen != *api-key* ]] || fail "credential handling: $env_seen"
+[[ $env_seen == *env=CLAUDE_CODE_OAUTH_TOKEN ]] || fail "container env list: $env_seen"
+[[ -f $work/s2/baseline.json && -f $work/s2/last-full-month ]] || fail "baseline not kept after a full run"
+[[ ! -e $(echo "$work"/s2/runs/*/repo) ]] || fail "clone not removed"
+FAKE_TOKEN=tok audit "$work/s2" --scheduled
+grep -q -- '-incremental-' <<< "$(ls "$work/s2/runs")" || fail "scheduled run after a full run this month is not incremental"
+
+mkdir -p "$work/s3"; echo old > "$work/s3/baseline.json"
+FAKE_TOKEN=tok FAKE_STOPPED=1 FAKE_RUN_RC=75 audit "$work/s3" --incremental
+[[ $rc == 75 && $(cat "$work/s3/baseline.json") == old ]] || fail "stopped run changed the baseline (rc=$rc)"
+
+mkdir -p "$work/s4/.lock"; echo 999999 > "$work/s4/.lock/pid"
+FAKE_TOKEN=tok audit "$work/s4" --full
+[[ $rc == 0 ]] && grep -q 'stale lock' "$work/audit.out" || fail "stale lock not taken over (rc=$rc)"
+mkdir -p "$work/s5/.lock"; echo $$ > "$work/s5/.lock/pid"
+FAKE_TOKEN=tok audit "$work/s5" --full
+[[ $rc == 2 ]] && grep -q 'holds' "$work/audit.out" || fail "live lock ignored (rc=$rc)"
+
+# --- install-schedule -----------------------------------------------------------
+mkdir -p "$work/home" "$work/lbin"
+printf '#!/bin/sh\necho "$@" >> "%s/launchctl.calls"\n' "$work" > "$work/lbin/launchctl"
+printf '#!/bin/sh\nexit 0\n' > "$work/lbin/plutil"
+chmod +x "$work/lbin/launchctl" "$work/lbin/plutil"
+HOME="$work/home" PATH="$work/lbin:$PATH" infra/security-audit/install-schedule > /dev/null
+plist="$work/home/Library/LaunchAgents/com.gascity.security-audit.plist"
+grep -q "$work/home/.local/state/security-audit/bin/run-audit" "$plist" || fail "plist does not point at the installed copy"
+[[ -x $work/home/.local/state/security-audit/bin/run-audit ]] || fail "run-audit not installed"
+grep -q bootstrap "$work/launchctl.calls" || fail "job not loaded"
+HOME="$work/home" PATH="$work/lbin:$PATH" infra/security-audit/install-schedule --uninstall > /dev/null
+[[ ! -e $plist ]] || fail "uninstall left the plist"
+
+echo "security-audit-unit: ok"
