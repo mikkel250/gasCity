@@ -44,7 +44,11 @@ printf '%s\n' 'on: pull_request_target' 'permissions: {}' 'jobs:' '  x:' '    ru
 mkdir -p infra/zz-selftest
 printf 'services:\n  city:\n    privileged: true\n    network_mode: host\n' > infra/zz-selftest/compose.priv.yaml
 printf 'services:\n  city:\n    cap_drop: !reset []\n    security_opt: !reset []\n' > infra/zz-selftest/compose.reset.yaml
-printf 'services:\n  city:\n    network_mode: ${ZZ_NET:-host}\n' > infra/zz-selftest/compose.interp.yaml
+printf 'services:\n  city:\n    network_mode: ${ZZ_NET:-none}\n' > infra/zz-selftest/compose.interp.yaml
+printf 'services:\n  city:\n    privileged: ${ZZ_PRIV:-false}\n' > infra/zz-selftest/compose.privinterp.yaml
+# Changes to existing stacks that only the rendered-config snapshot can see.
+printf '      network: host\n' >> infra/compose-bootstrap.yaml
+grep -v 'network_mode: none' infra/operator/compose-staging.yaml > "$tmp/staging" && cp "$tmp/staging" infra/operator/compose-staging.yaml
 printf 'volumes:\n  city-data:\n    driver_opts: {type: none, o: bind, device: /}\n' > infra/zz-selftest/compose.bindvol.yaml
 printf '%s\n' 'services:' '  city:' '    volumes_from: ["container:donor"]' '    security_opt: ["seccomp=/x.json"]' \
   '    ports: ["8372:8372"]' '    secrets: [s]' 'secrets:' '  s: {file: ./x}' > infra/zz-selftest/compose.extra.yaml
@@ -78,7 +82,11 @@ expect compose 'compose\.priv\.yaml service city: unreviewed key privileged'
 expect compose 'compose\.priv\.yaml service city: network_mode: host'
 expect compose 'compose\.reset\.yaml service city: missing cap_drop'
 expect compose 'compose\.reset\.yaml service city: missing security_opt no-new-privileges'
-expect compose 'compose\.interp\.yaml service city: network_mode: host'
+expect compose 'compose\.interp\.yaml service city: network_mode: policy-sentinel'
+expect compose 'failed to render compose\.yaml \+ infra/zz-selftest/compose\.privinterp\.yaml'
+expect compose 'rendered config differs'
+expect compose '^-.*"network_mode": "none"'
+expect compose '^\+.*"network": "host"'
 expect compose 'compose\.bindvol\.yaml volume city-data: unreviewed key driver_opts'
 expect compose 'compose\.extra\.yaml service city: unreviewed key volumes_from'
 expect compose 'compose\.extra\.yaml service city: security_opt seccomp:/x\.json not allowed'

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed allowlist policy for the effective Docker Compose configuration.
 
-  compose-policy.py <rendered.json> [...]
+  compose-policy.py --root <repo> --snapshot <file> [--update] <rendered.json> [...]
 
 Each argument is the output of `docker compose config --format json` for one
 supported stack, with "__stack__" naming the files. security-scan.sh renders
@@ -10,11 +10,19 @@ defaults, anchors and YAML truthy values are already resolved the way Compose
 resolves them when it starts a container. Trivy and Semgrep don't scan
 Compose, so this is the only check on the files that start the factory.
 
-It is an allowlist: any top-level, service, volume or network key not listed
-below fails, so a new capability (ports, secrets, devices, volumes_from, extra
-security options, ...) needs a deliberate policy change. Loosening this file
-is an owner-merge change (AGENTS.md).
+Two checks, both fail closed:
+  - An allowlist of keys and values. Any top-level, service, mount, volume or
+    network key not listed below fails, so a new capability (ports, secrets,
+    devices, volumes_from, extra security options, ...) needs a policy change.
+  - A snapshot. The rendered stacks, with the repo path replaced by <repo>,
+    must equal the committed snapshot exactly. This catches every change the
+    allowlist can't express (nested build options, a dropped network_mode:
+    none, an extra network) and shows it as a diff. --update rewrites the
+    snapshot after the allowlist passes.
+Changing this file or the snapshot is an owner-merge change (AGENTS.md).
 """
+import argparse
+import difflib
 import json
 import sys
 
@@ -72,18 +80,55 @@ def check_stack(doc):
     return errs, len(services)
 
 
-def main(paths):
-    if not paths:
-        sys.exit('compose-policy: no rendered stacks given')
-    errs, services = [], 0
-    for path in paths:
+def normalize(doc, root):
+    text = json.dumps(doc, sort_keys=True).replace(json.dumps(root)[1:-1], '<repo>')
+    return json.loads(text)
+
+
+def check_snapshot(stacks, path, update):
+    current = json.dumps(stacks, indent=2, sort_keys=True) + '\n'
+    if update:
+        with open(path, 'w') as fh:
+            fh.write(current)
+        print(f'compose-policy: wrote {path}')
+        return []
+    try:
         with open(path) as fh:
-            e, n = check_stack(json.load(fh))
+            committed = fh.read()
+    except FileNotFoundError:
+        return [f'snapshot {path} missing; run with COMPOSE_SNAPSHOT_UPDATE=1 and review it']
+    if committed == current:
+        return []
+    diff = difflib.unified_diff(committed.splitlines(), current.splitlines(), path, 'rendered', lineterm='', n=2)
+    print('\n'.join(diff), file=sys.stderr)
+    return [f'rendered config differs from {path}; review the diff, then regenerate with COMPOSE_SNAPSHOT_UPDATE=1']
+
+
+def main(argv):
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--root', required=True)
+    ap.add_argument('--snapshot', required=True)
+    ap.add_argument('--update', action='store_true')
+    ap.add_argument('rendered', nargs='+')
+    a = ap.parse_args(argv)
+    errs, services, stacks = [], 0, {}
+    for path in a.rendered:
+        with open(path) as fh:
+            doc = normalize(json.load(fh), a.root)
+        name = doc.get('__stack__', path)
+        if name in stacks:
+            errs.append(f'{name}: rendered twice')
+        e, n = check_stack(dict(doc))
+        stacks[name] = {k: v for k, v in doc.items() if k != '__stack__'}
         errs += e
         services += n
+    if a.update and errs:
+        errs.append('snapshot not updated: fix the policy violations first')
+    else:
+        errs += check_snapshot(stacks, a.snapshot, a.update)
     for e in errs:
         print(f'compose-policy: {e}', file=sys.stderr)
-    print(f'compose-policy: {len(paths)} stacks, {services} services, {len(errs)} violations')
+    print(f'compose-policy: {len(a.rendered)} stacks, {services} services, {len(errs)} violations')
     return 1 if errs else 0
 
 

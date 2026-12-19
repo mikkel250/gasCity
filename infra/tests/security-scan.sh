@@ -124,24 +124,30 @@ scan_zizmor() {
 
 # Stacks the scripts run beyond compose.yaml plus one overlay, as full file
 # lists. "-" stands for an overlay generated at run time; the scan supplies a
-# stub that only declares the volumes as external.
+# stub that only declares the volumes as external. The generated Option C
+# overlay's bind mounts are checked by rehearse-option-c.sh itself (docker
+# inspect of the exact mount set before the container starts).
 COMPOSE_STACKS=(
   "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
   "infra/option-c/rehearsal-compose.yaml -"
 )
 COMPOSE_STUB='volumes: {city-data: {external: true}, city-home: {external: true}}'
+COMPOSE_SNAPSHOT=infra/tests/compose-rendered.json
 
 scan_compose() {
   # Render each supported stack with the pinned Docker CLI, offline and with
-  # no ambient environment, then check the effective configuration. Every
-  # other Compose file is also rendered as an overlay on compose.yaml.
-  # Required variables (${VAR:?...}) get a placeholder; a placeholder in a
-  # typed field makes rendering fail, which fails the scan.
-  local tmp files=() stacks=() env=() f stack args i=0 rc=0
+  # no ambient environment. Every other Compose file is also rendered as an
+  # overlay on compose.yaml. Every variable the files reference is set to a
+  # sentinel, so a default such as ${NET:-none} can't hide what a caller's
+  # environment could set; a sentinel in a typed field fails to render.
+  # compose-policy.py then checks the allowlist and compares the result with
+  # the committed snapshot, so any change to the effective config fails until
+  # the snapshot is regenerated (COMPOSE_SNAPSHOT_UPDATE=1) and reviewed.
+  local tmp files=() stacks=() env=() f stack args i=0 rc=0 update=()
   while IFS= read -r f; do files+=("$f"); done < <(git ls-files | grep -E '(^|/)[^/]*compose[^/]*\.ya?ml$')
   [[ " ${files[*]} " == *" compose.yaml "* ]] || { echo "compose: compose.yaml not found" >&2; return 1; }
-  for f in $(grep -ho '\${[A-Za-z_][A-Za-z0-9_]*:?' "${files[@]}" | sed 's/[${:?]//g' | sort -u); do
-    env+=(-e "$f=policy-placeholder")
+  for f in $(grep -hoE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "${files[@]}" | sed 's/[${]//g' | sort -u); do
+    env+=(-e "$f=policy-sentinel")
   done
   stacks=("compose.yaml")
   for f in "${files[@]}"; do [[ $f == compose.yaml ]] || stacks+=("compose.yaml $f"); done
@@ -151,14 +157,22 @@ scan_compose() {
     args=()
     for f in $stack; do args+=(-f "$f"); done
     i=$((i + 1))
-    if printf '%s\n' "$COMPOSE_STUB" | compose_render "${env[@]}" -- "${args[@]}" > "$tmp/$i.raw"; then
+    if printf '%s\n' "$COMPOSE_STUB" | compose_render ${env[@]+"${env[@]}"} -- "${args[@]}" > "$tmp/$i.raw"; then
       python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["__stack__"]=sys.argv[2]; print(json.dumps(d))' \
         "$tmp/$i.raw" "${stack// / + }" > "$tmp/$i.json" || rc=1
     else
       echo "compose: failed to render ${stack// / + }" >&2; rc=1
     fi
   done
-  python3 -I infra/tests/compose-policy.py "$tmp"/*.json || rc=1
+  # Check whatever rendered even if a stack failed, but never update the
+  # snapshot from a partial set.
+  [[ ${COMPOSE_SNAPSHOT_UPDATE:-} == 1 && $rc == 0 ]] && update=(--update)
+  if compgen -G "$tmp/*.json" >/dev/null; then
+    python3 -I infra/tests/compose-policy.py --root "$root" --snapshot "$COMPOSE_SNAPSHOT" \
+      ${update[@]+"${update[@]}"} "$tmp"/*.json || rc=1
+  else
+    rc=1
+  fi
   rm -rf "$tmp"
   return "$rc"
 }
