@@ -44,18 +44,33 @@ stop() {
     exit 75
 }
 
-# agents <prompt-dir> <reply-dir> <marker>: one read-only Claude Code agent per prompt.
+# agents <prompt-dir> <reply-dir> <marker>: one read-only Claude Code agent per prompt,
+# in batches of 4. run-agents.cjs drains its whole queue before it reports a
+# failure, so each batch is a separate call and the first failed batch stops the run.
 agents() {
     [ -d "$1" ] && ls "$1"/*.md >/dev/null 2>&1 || { say "no prompts in $1"; return 0; }
     mkdir -p "$2"
     say "agents: $1 -> $2"
+    batch=""
+    n=0
+    for prompt in "$1"/*.md; do
+        name=$(basename "$prompt" .md)
+        batch="$batch --only $name"
+        n=$((n + 1))
+        if [ "$n" -eq 4 ]; then run_batch "$1" "$2" "$3" "$batch"; batch="" n=0; fi
+    done
+    [ -z "$batch" ] || run_batch "$1" "$2" "$3" "$batch"
+}
+
+run_batch() {
     set +e
+    # shellcheck disable=SC2086 # $4 is a list of --only options; prompt names come from upstream scripts
     node "$SKILL_DIR/delegate/run-agents.cjs" --harness claude --packets "$1" --replies "$2" \
         --repo "$REPO" --marker "$3" --model "$model" --effort "$EFFORT" \
-        --parallel 4 --retries 0 --yes >>"$log" 2>&1
+        --parallel 4 --retries 0 --yes $4 >>"$log" 2>&1
     rc=$?
     set -e
-    [ "$rc" -eq 0 ] || stop "run-agents exit $rc for $1"
+    [ "$rc" -eq 0 ] || stop "run-agents exit $rc for $1 ($4)"
 }
 
 : > "$log"
@@ -135,4 +150,17 @@ if ls "$OUT/cross-unit"/*.md >/dev/null 2>&1; then
 fi
 
 final_report || { say "final report failed"; exit 1; }
+
+# The baseline may advance only when the report's gaps are the passes this
+# pipeline skips on purpose. Anything else (units not reviewed, findings without
+# a second check, prompts without a reply) marks the run incomplete.
+if ! node -e '
+const r = require(process.argv[1]);
+const bad = r.gaps.filter((g) => !/^The variant search did not run: /.test(g));
+if (bad.length) { console.log(bad.join("\n")); process.exit(1); }
+' "$OUT/final.json" > "$OUT/INCOMPLETE" 2>&1; then
+    say "INCOMPLETE: $(head -c 300 "$OUT/INCOMPLETE")"
+    exit 76
+fi
+rm -f "$OUT/INCOMPLETE"
 say "done"

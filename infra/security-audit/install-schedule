@@ -6,6 +6,8 @@ set -euo pipefail
 label=com.gascity.security-audit
 plist="$HOME/Library/LaunchAgents/$label.plist"
 state=${SECURITY_AUDIT_STATE:-$HOME/.local/state/security-audit}
+checkout=${GASCITY_CHECKOUT:-$HOME/coding/gasCity}
+xml() { local s=${1//&/&amp;}; s=${s//</&lt;}; printf '%s' "${s//>/&gt;}"; }
 here=$(cd "$(dirname "$0")" && pwd -P)
 
 if [[ ${1:-} == --uninstall ]]; then
@@ -27,11 +29,16 @@ cat > "$plist" <<EOF
 <dict>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
-  <array><string>$state/bin/run-audit</string><string>--scheduled</string></array>
+  <array><string>$(xml "$state/bin/run-audit")</string><string>--scheduled</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>GASCITY_CHECKOUT</key><string>$(xml "$checkout")</string>
+    <key>SECURITY_AUDIT_STATE</key><string>$(xml "$state")</string>
+  </dict>
   <key>StartCalendarInterval</key>
   <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
-  <key>StandardOutPath</key><string>$state/launchd.log</string>
-  <key>StandardErrorPath</key><string>$state/launchd.log</string>
+  <key>StandardOutPath</key><string>$(xml "$state/launchd.log")</string>
+  <key>StandardErrorPath</key><string>$(xml "$state/launchd.log")</string>
   <key>ProcessType</key><string>Background</string>
 </dict>
 </plist>

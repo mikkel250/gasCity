@@ -32,7 +32,9 @@ security add-generic-password -a "$USER" -s gascity-security-audit-claude -w
 # paste the token at the prompt (it does not enter shell history)
 ```
 
-The container has open network egress (upstream default). It holds the token but no repository write access and no host home or Docker socket.
+The container has open network egress (upstream default). It holds the token but no repository write access and no host home or Docker socket. While it runs, anyone who can run `docker inspect` on the local Docker Desktop engine can read the token from the container's environment; on this single-user Mac that is the owner. `run-audit` pins the `desktop-linux` context, the `docker` engine and the image ID, so the token can't reach a remote engine or a substituted image.
+
+Agents run in batches of 4, each batch a separate `run-agents.cjs` call: upstream drains its whole queue before it reports a failure, so batching caps how many agents start after a provider error. A run whose final report names any gap other than the skipped variant search (units not reviewed, findings without a second check, prompts without a reply) writes `out/INCOMPLETE` and keeps the old baseline.
 
 ## Commands
 

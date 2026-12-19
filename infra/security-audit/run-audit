@@ -9,6 +9,7 @@
 # variable name. Any provider, quota or rate-limit error stops the run; there is
 # no retry with another model or route.
 set -euo pipefail
+set +x  # never trace: the Keychain token is read below
 umask 077
 
 SKILL_REPO=https://github.com/cloudflare/security-audit-skill.git
@@ -35,19 +36,19 @@ for arg in "$@"; do
 done
 
 mkdir -p "$STATE"
+# The lock is a symlink whose target is the owner's pid, created atomically.
 # A lock left by a crashed or killed run is taken over once its process is gone.
 lock="$STATE/.lock"
-if ! mkdir "$lock" 2>/dev/null; then
-    holder=$(cat "$lock/pid" 2>/dev/null || true)
+if ! ln -s "$$" "$lock" 2>/dev/null; then
+    holder=$(readlink "$lock" 2>/dev/null || true)
     if [[ $holder =~ ^[0-9]+$ ]] && kill -0 "$holder" 2>/dev/null; then
         die "another audit (pid $holder) holds $lock"
     fi
     echo "run-audit: taking over a stale lock (pid ${holder:-unknown})" >&2
     rm -rf "$lock"
-    mkdir "$lock" || die "cannot take $lock"
+    ln -s "$$" "$lock" 2>/dev/null || die "lost the race for $lock"
 fi
-echo $$ > "$lock/pid"
-trap 'rm -rf "$lock"' EXIT
+trap '[[ $(readlink "$lock" 2>/dev/null) == "$$" ]] && rm -f "$lock"' EXIT
 
 baseline="$STATE/baseline.json"
 if [[ $mode == scheduled ]]; then
@@ -96,19 +97,24 @@ if (( dry )); then
     exit 0
 fi
 
+# The local Docker Desktop engine only: the token must not reach a remote context or another engine.
+export DOCKER_CONTEXT=${SECURITY_AUDIT_DOCKER_CONTEXT:-desktop-linux} CONTAINER_ENGINE=docker
 if ! docker image inspect "$image" >/dev/null 2>&1; then
     docker build --quiet -f "$skill/containers/Dockerfile" -t "$image" \
         --build-arg HARNESS_NPM="@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "$skill" >/dev/null
 fi
+image_id=$(docker image inspect --format '{{.Id}}' "$image")
+[[ $image_id == sha256:* ]] || die "cannot resolve the image ID of $image"
 
 # Subscription token only. Metered API keys never reach the container.
+set +x
 unset ANTHROPIC_API_KEY OPENAI_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
 CLAUDE_CODE_OAUTH_TOKEN=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null) ||
     die "no Keychain item '$KEYCHAIN_SERVICE': see infra/security-audit/README.md"
 export CLAUDE_CODE_OAUTH_TOKEN
 
 set +e
-SECURITY_AUDIT_IMAGE=$image SECURITY_AUDIT_ENV=CLAUDE_CODE_OAUTH_TOKEN SECURITY_AUDIT_USER=1000:1000 \
+SECURITY_AUDIT_IMAGE=$image_id SECURITY_AUDIT_ENV=CLAUDE_CODE_OAUTH_TOKEN SECURITY_AUDIT_USER=1000:1000 \
     "$skill/containers/run.sh" "$run/repo" "$out" -- sh /audit/out/pipeline.sh "$mode" "$MODEL" </dev/null
 rc=$?
 set -e
@@ -116,10 +122,17 @@ unset CLAUDE_CODE_OAUTH_TOKEN
 echo "pipeline exit $rc"
 
 # Keep the baseline only from a run that finished every step.
-if [[ $rc == 0 && ! -e $out/STOPPED && -f $out/report/baseline.json ]]; then
-    cp "$out/report/baseline.json" "$baseline.tmp" && mv "$baseline.tmp" "$baseline"
-    [[ $mode != full ]] || date +%Y-%m > "$STATE/last-full-month"
-    ln -sfn "$run" "$STATE/latest"
+if [[ $rc == 0 && ! -e $out/STOPPED ]]; then
+    if [[ ! -s $out/report/baseline.json ]]; then
+        echo "run-audit: pipeline succeeded without a baseline" >&2
+        rc=1
+    elif cp "$out/report/baseline.json" "$baseline.tmp" && mv "$baseline.tmp" "$baseline"; then
+        [[ $mode != full ]] || date +%Y-%m > "$STATE/last-full-month"
+        ln -sfn "$run" "$STATE/latest"
+    else
+        echo "run-audit: could not save the baseline" >&2
+        rc=1
+    fi
 fi
 rm -rf "$run/repo"
 exit "$rc"
