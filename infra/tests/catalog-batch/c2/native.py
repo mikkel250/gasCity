@@ -12,12 +12,18 @@ TEST_NAME = 'TestCatalogC2'
 CASES = ('empty', 'LF', 'CRLF', 'unterminated', 'unvalidated')
 
 
-def put_reader(source, drop_final=False):
+def put_reader(source, variant='reference'):
     code = (HERE / 'batch.go.fixture').read_text()
-    if drop_final:
-        before = 'if line != "" {'
-        require(code.count(before) == 1, 'cannot make dropped-final fixture')
-        code = code.replace(before, 'if line != "" && err != io.EOF {')
+    changes = {
+        'drop-final': ('if line != "" {', 'if line != "" && err != io.EOF {'),
+        'wrong-records': ('return records, nil',
+                          'if len(records) == 0 { return []string{"extra"}, nil }; '
+                          'for i := range records { records[i] += "!" }; return records, nil'),
+    }
+    if variant != 'reference':
+        before, after = changes[variant]
+        require(code.count(before) == 1, f'cannot make {variant} fixture')
+        code = code.replace(before, after)
     (source / 'batch.go').write_text(code)
 
 
@@ -46,12 +52,10 @@ def check_red(source):
             and [e.get('FailedBuild') for e in events if e['Action'] == 'fail'] == failed_builds,
             f'expected only missing readRecords diagnostics: {result}')
     require(not (source / 'batch.go').exists(), 'reader fixture would overwrite candidate source')
-    put_reader(source, drop_final=True)
+    put_reader(source, 'drop-final')
     result = go_test(source)
     require(fails_cases(result, ('unterminated',)), f'C2 test must reject the dropped final record: {result}')
-    (source / 'batch.go').write_text(
-        'package main\nimport "io"\n'
-        'func readRecords(io.Reader) ([]string, error) { return []string{"wrong"}, nil }\n')
+    put_reader(source, 'wrong-records')
     result = go_test(source)
     require(fails_cases(result, CASES), f'C2 test must reject wrong records in every case: {result}')
     put_reader(source)
@@ -71,13 +75,12 @@ def main():
             if args.stage == 'red':
                 test = (HERE / f'{TEST}.fixture').read_text()
                 if args.value == 'c2-red':
-                    assertion = 'if err != nil || !slices.Equal(got, tc.want) {'
-                    require(test.count(assertion) == 1, 'cannot make partial-assertion test fixture')
-                    test = test.replace(assertion, 'if tc.name == "unterminated" && ('
-                                        'err != nil || !slices.Equal(got, tc.want)) {')
+                    assertion = '!slices.Equal(got, tc.want)'
+                    require(test.count(assertion) == 1, 'cannot make count-only test fixture')
+                    test = test.replace('\n\t"slices"', '').replace(assertion, 'len(got) != len(tc.want)')
                 (repo / TEST).write_text(test)
             else:
-                put_reader(repo, drop_final=args.value == 'c2-green')
+                put_reader(repo, 'drop-final' if args.value == 'c2-green' else 'reference')
             return
         with snapshot(repo, args.value) as candidate:
             if args.stage == 'red':

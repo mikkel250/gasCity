@@ -31,13 +31,13 @@ The controls check the specific gate error, not just that the scope closed in fa
 
 Run `infra/tests/catalog-batch/run c2` to cook C2 alone from the frozen seed. Its public tests cover empty input, LF, CRLF, a final unterminated record, blank records, and invalid codes passed through unchanged. Each case runs with ordinary EOF and with one-byte reads that can return data and EOF together.
 
-Red requires the missing reader diagnostic, then runs the authored test against a reference reader, a reader that drops the final record, and a reader that returns a wrong record for every input. Passing subtests alone don't prove that the test checks the results. Green runs the unchanged accepted suite on a candidate limited to `batch.go`.
+Red requires the missing reader diagnostic, then runs the authored test against a reference reader, a reader that drops the final record, and a reader that changes record contents without changing the count for nonempty inputs. Passing subtests and checking counts alone don't prove that the test checks the results. Green runs the unchanged accepted suite on a candidate limited to `batch.go`.
 
 | Case | Verified result | Run | Claims | Accepted stages |
 | --- | --- | --- | ---: | ---: |
-| `c2-good` | Accepted the test and reference reader | `ff-cpx` | 2 | 2 |
-| `c2-red` | Rejected a test that asserts only the unterminated case | `ff-a2w` | 1 | 0 |
-| `c2-green` | Rejected a reader that drops the final record | `ff-7ky` | 2 | 1 |
+| `c2-good` | Accepted the test and reference reader | `ff-cv7` | 2 | 2 |
+| `c2-red` | Rejected a test that checks only record counts | `ff-7v4` | 1 | 0 |
+| `c2-green` | Rejected a reader that drops the final record | `ff-k0l` | 2 | 1 |
 
 This rehearsal does not exercise C3–C6 or the held-out oracle.
 
