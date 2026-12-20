@@ -27,6 +27,7 @@ case ${1:-all} in
     c2) args=(--bead C2); beads=(C2) ;;
     c3) args=(--through C3); beads=(C1 C2 C3) ;;
     c4) args=(--through C4); beads=(C1 C2 C3 C4) ;;
+    c5) args=(--through C5); beads=(C1 C2 C3 C4 C5) ;;
 esac
 python3 "$fixture/formula.py" ${args[@]+"${args[@]}"} < "$work/packs.json" > "$work/catalog-batch-rehearsal.formula.toml"
 run_case() {
@@ -44,6 +45,7 @@ run_case() {
         --mount "type=bind,source=$fixture/c2,target=/rehearsal-c2,readonly" \
         --mount "type=bind,source=$fixture/c3,target=/rehearsal-c3,readonly" \
         --mount "type=bind,source=$fixture/c4,target=/rehearsal-c4,readonly" \
+        --mount "type=bind,source=$fixture/c5,target=/rehearsal-c5,readonly" \
         --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
         --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
     x 130 curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
@@ -160,6 +162,14 @@ run_case() {
                 diff -u <(printf "%s\n" "C4 behavior check failed: green") C4/green.error
                 grep -Fq "stderr failure after \"\": failed=true" C4/green.log
                 ;;
+            c5-red)
+                diff -u <(printf "%s\n" "C5 behavior check failed: red") C5/red.error
+                grep -Fq "C5 expected failures ('\''mixed-batch'\'',), got:" C5/red.log
+                ;;
+            c5-green)
+                diff -u <(printf "%s\n" "C5 behavior check failed: green") C5/green.error
+                grep -Fxq "C5 changed legacy CLI for ('\''--batch'\'', '\''AA-123'\''): (2, b'\''AA-123\n'\'', b'\''usage: catalog-check CODE\n'\''), want (2, b'\'''\'', b'\''usage: catalog-check CODE\n'\'')" C5/green.log
+                ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error
                 jq -es "[.[] | select(.Action == \"pass\" and .Test == \"TestC2\") | .Package] as \$packages |
@@ -190,5 +200,6 @@ case "${1:-all}" in
     c2) run_case c2-good pass 2 2; run_case c2-red fail 1 0; run_case c2-green fail 2 1 ;;
     c3) run_case c3-good pass 6 6; run_case c3-red fail 5 4; run_case c3-green fail 6 5 ;;
     c4) run_case c4-good pass 8 8; run_case c4-red fail 7 6; run_case c4-green fail 8 7 ;;
-    *) echo 'usage: run [all|good|red|green|timeout|c1|c2|c3|c4]' >&2; exit 2 ;;
+    c5) run_case c5-good pass 10 10; run_case c5-red fail 9 8; run_case c5-green fail 10 9 ;;
+    *) echo 'usage: run [all|good|red|green|timeout|c1|c2|c3|c4|c5]' >&2; exit 2 ;;
 esac
