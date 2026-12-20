@@ -343,7 +343,7 @@ Invariants live in §4.1. The owner-selected host session supervises the work. `
 - Inspect actual config and evidence before acting; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
 - Consult the frontier reviewer (`AGENTS.md`) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
 - Never read hidden oracle contents; pass/fail only.
-- At the start of each goal, check [parallel work lanes](docs/plans/parallel-lanes.md). When two or more lanes are open, run them as worktree-isolated subagents under that document's rules, or recommend separate sessions to the owner. Keep live factory work, quota measurement and the publisher identity serial.
+- At the start of each goal, check [parallel work lanes](docs/plans/parallel-lanes.md). When two or more lanes are open, launch them as worktree-isolated subagents under that document's rules without asking; the owner prefers subagents to separate sessions. Keep live factory work, quota measurement and the publisher identity serial.
 
 ## 16. References
 
