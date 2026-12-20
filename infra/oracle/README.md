@@ -3,9 +3,9 @@
 This is a host-side evaluator, not a factory gate installation. It takes a Git
 bundle containing the candidate and its trusted base. It does not access any
 factory volume, choose a candidate, run a model, or publish. The operator must
-obtain the bundle separately and use the base SHA from the approved plan, not
-from the bundle or a worker report. Live snapshot/export and publisher wiring
-are not part of this slice.
+use the base SHA from the approved plan, not from the bundle or a worker
+report. The separate exporter below can obtain the bundle. Neither tool
+installs a gate or publishes.
 
 ```sh
 python3 -I infra/oracle/catalog.py "$bundle" "$suite" "$trusted_base_sha" "$candidate_sha"
@@ -47,12 +47,42 @@ failure. A pass records behavior for the supplied cases in this environment;
 it does not establish behavior outside the sandbox, prove worker gate provenance,
 or authorize publishing.
 
+## Export from the factory
+
+After the run is terminal and you have confirmed its deterministic gate result,
+use the exact checked candidate SHA, not a mutable branch or worktree. Use the
+base SHA from the approved plan. Create a private (`0700`) output directory
+outside this checkout and choose a new bundle filename:
+
+```sh
+python3 -I infra/oracle/export_candidate.py \
+  --context desktop-linux --project gascity-factory-clean-v1 \
+  "$bundle" "$trusted_base_sha" "$candidate_sha"
+```
+
+This uses Docker's `volume-subpath` support and the same locally available pinned
+image as the evaluator. It mounts only `pilot/.git/objects` from the project's
+local `city-data` volume, read-only, as the factory UID in a networkless
+container. It ignores source Git configuration, branches and worktrees, and
+rejects an object store with an `alternates` file. The full reachable history
+of the selected candidate is included; treat the bundle as private. It does
+not mount Cursor login data, stop the controller, or read oracle cases. A
+concurrent object repack can cause an export refusal; it cannot change the
+exact content the oracle verifies.
+
+Exit `0` emits a JSON receipt with `reason: exported`, the source volume,
+expected commit SHAs, bundle size and SHA-256. Exit `3` is a refusal or
+infrastructure failure. The receipt is an export record, not evidence of gate
+provenance, oracle acceptance, or authorization to publish. Run the evaluator
+separately against the emitted bundle and the same two SHAs.
+
 ## Synthetic canaries
 
 ```sh
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_oracle.py -v
+CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_export.py -v
 ```
 
-This creates only temporary Git repos and runner containers; it does not use
-live factory resources or hidden cases. The cleanup canary filters by the
+These create only temporary Git repos, runner containers and synthetic volumes;
+they do not use live factory state or hidden cases. The cleanup canary filters by the
 runner's process label, so another local run does not affect its result.
