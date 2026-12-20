@@ -45,7 +45,8 @@ run_case() {
         --mount "type=bind,source=$fixture/c2,target=/rehearsal-c2,readonly" \
         --mount "type=bind,source=$fixture/c3,target=/rehearsal-c3,readonly" \
         --mount "type=bind,source=$fixture/c4,target=/rehearsal-c4,readonly" \
-        --mount "type=bind,source=$fixture/c5,target=/rehearsal-c5,readonly" \
+        --mount "type=bind,source=$fixture/c5,target=/rehearsal-batch/c5,readonly" \
+        --mount "type=bind,source=$fixture/c6,target=/rehearsal-batch/c6,readonly" \
         --mount "type=bind,source=$work/packs.json,target=/rehearsal-packs.json,readonly" \
         --mount "type=bind,source=$work/catalog-batch-rehearsal.formula.toml,target=/rehearsal-formula.toml,readonly" "$image")
     x 130 curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
@@ -178,6 +179,20 @@ run_case() {
                 diff -u <(printf "%s\n" "C5 behavior check failed: green") C5/green.error
                 grep -Fxq "C5 shared dispatch mismatch for ('\''--batch'\'',): (24, b'\'''\'', b'\'''\''), want (23, b'\''AA-123\r\n'\'', b'\''batch probe'\'')" C5/green.log
                 ;;
+            c6-red)
+                diff -u <(printf "%s\n" "C6 behavior check failed: red") C6/red.error
+                grep -Fq "C6 expected failures {'\''empty-pipe'\'': '\''help blocked with open stdin'\'', '\''buffered-pipe'\'': '\''help consumed stdin'\''}, got:" C6/red.log
+                ;;
+            c6-green)
+                diff -u <(printf "%s\n" "C6 behavior check failed: green") C6/green.error
+                grep -Fq "C6 expected failures {}, got:" C6/green.log
+                grep -Fq "help blocked with open stdin" C6/green.log
+                grep -Fq "help consumed stdin" C6/green.log
+                ;;
+            c6-green-extra)
+                diff -u <(printf "%s\n" "C6 behavior check failed: green") C6/green.error
+                grep -Fq "C6 changed C5 CLI for ('\''--help'\'', '\''AA-123'\''):" C6/green.log
+                ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error
                 jq -es "[.[] | select(.Action == \"pass\" and .Test == \"TestC2\") | .Package] as \$packages |
@@ -215,5 +230,11 @@ case "${1:-all}" in
         run_case c5-green fail 10 9
         run_case c5-green-streams fail 10 9
         ;;
-    *) echo 'usage: run [all|good|red|green|timeout|c1|c2|c3|c4|c5]' >&2; exit 2 ;;
+    c6)
+        run_case c6-good pass 12 12
+        run_case c6-red fail 11 10
+        run_case c6-green fail 12 11
+        run_case c6-green-extra fail 12 11
+        ;;
+    *) echo 'usage: run [all|good|red|green|timeout|c1|c2|c3|c4|c5|c6]' >&2; exit 2 ;;
 esac

@@ -89,7 +89,24 @@ Follow-up native queue runs: `ff-p4i` passed (10/10); `ff-9sm` and `ff-lg6` reje
 
 Follow-up host replay from the frozen seed: all ten C1–C5 reference stages passed, including with a C1 implementation that does not import `fmt` in `main.go`. The checker rejected both original controls, both new controls, candidates that accepted `--BATCH`, `--Batch`, `--batch=true`, or `--batch=false`, and separate stdin and stderr wrappers. This replay ran the behavioral checkers directly, not the native queue.
 
-C6 (`--help`), live dispatch, and the held-out oracle are not exercised.
+The `c5` mode does not exercise C6, live dispatch, or the held-out oracle.
+
+## Native C6 behavior
+
+Run `infra/tests/catalog-batch/run c6` to cook C1 through C6. The reference changes only `main.go`: standalone `--help` lists `catalog-check CODE` and `catalog-check --batch` on stdout, leaves stderr empty, and exits 0. Green compares other invocations against accepted C5, runs the C1–C6 suite, and reuses the C5 shared-dispatch probe.
+
+The help test passes a real pipe as stdin and keeps its writer open until the child exits. An empty pipe catches a blocking read by deadline. A pipe prefilled with a record catches a read that returns before the deadline by checking that every byte remains. The red check requires the test to fail on accepted C5, reject either missing form, unexpected stderr, wrong exit status, and stdin reads, and pass on the reference. Negative queue cases drop the byte assertion, introduce a stdin read, or accept `--help` with extra arguments.
+
+Native queue results:
+
+| Run | Result | Accepted stages |
+| --- | --- | --- |
+| `ff-5qp`, `ff-dqu` | Reference passed; `ff-dqu` includes both single-form faults and the stderr-only fault in the red check | 12/12 each |
+| `ff-73j` | Rejected a red test that did not fail when help consumed stdin | 10/11 |
+| `ff-4eb` | Rejected a green candidate that read stdin | 11/12 |
+| `ff-dte` | Rejected a green candidate that accepted help with extra arguments | 11/12 |
+
+This mode does not use live dispatch or the held-out oracle.
 
 ## Earlier marker rehearsal evidence
 

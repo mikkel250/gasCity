@@ -15,6 +15,13 @@ LEGACY = ('legacy-valid', 'legacy-invalid', 'legacy-no-args', 'legacy-extra-args
 CASES = (*BATCH, 'extra-args', *LEGACY)
 PRIOR = {f'TestCatalogC{i}' for i in range(1, 5)}
 ENTRY = '\tos.Exit(run(os.Args[1:], os.Stdout, os.Stderr))'
+NEAR_BATCH = (
+    ('--batchx',), ('--Batch',), ('--BATCH',), ('-batch',), ('---batch',),
+    (' --batch',), ('--batch ',), ('--batch\n',), ('--batch\t',), ('--batch\r',),
+    ('--batch=',), ('--batch=true',), ('--batch=false',),
+    ('--batch', 'AA-123'), ('AA-123', '--batch'), ('--batch', '--help'),
+    ('--batch', '--batch'), ('--batch', ''), ('', '--batch'),
+)
 
 
 def install(path, original, *, allow_extra=False, ignore_status=False, extra_output=False):
@@ -90,14 +97,7 @@ def check_legacy(source, baseline, temp):
     before, after = temp / 'catalog-c4', temp / 'catalog-c5'
     build(baseline, before)
     build(source, after)
-    near_batch = (
-        ('--batchx',), ('--Batch',), ('--BATCH',), ('-batch',), ('---batch',),
-        (' --batch',), ('--batch ',), ('--batch\n',), ('--batch\t',), ('--batch\r',),
-        ('--batch=',), ('--batch=true',), ('--batch=false',),
-        ('--batch', 'AA-123'), ('AA-123', '--batch'), ('--batch', '--help'),
-        ('--batch', '--batch'), ('--batch', ''), ('', '--batch'),
-    )
-    for args in (*cli_args(), *near_batch):
+    for args in (*cli_args(), *NEAR_BATCH):
         if args == ('--batch',):
             continue
         expected, actual = invoke(before, args), invoke(after, args)
