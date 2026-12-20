@@ -68,21 +68,24 @@ rejects an object store with an `alternates` file. The full reachable history
 of the selected candidate is included; treat the bundle as private. It does
 not mount Cursor login data, stop the controller, or read oracle cases. A
 concurrent object repack can cause an export refusal; it cannot change the
-exact content the oracle verifies. Do not export during volume removal,
-replacement, or restore. If the source is removed between inspection and
-helper creation, Docker can recreate the name as an empty volume before
-refusing to start the helper. The exporter does not remove that volume. After
-an interrupted or failed export during a storage change, confirm the volume
-identity and state with the operator before retrying.
+exact content the oracle verifies. Keep the existing controller container
+(running or stopped) attached to its source volume until export finishes. Do
+not export during controller or volume removal, replacement, or restore.
+Docker can recreate a missing volume at helper creation. The exporter rechecks
+source identity before starting the helper and before writing the bundle. It
+does not remove replacement volumes. After a failure during a storage change,
+confirm the volume identity and state before retrying.
 
 Exit `0` emits a JSON receipt with `reason: exported`, the source volume,
 expected commit SHAs, bundle size and SHA-256. Exit `3` is a refusal or
 infrastructure failure. A receipt with `staging_cleanup_failed: true` is still a successful
 export; inspect the private output directory for a leftover `.gascity-export-*`
 staging directory. If the process is killed without a receipt, inspect the
-output before retrying with a fresh filename. Also list export helpers on the
-same Docker context (`docker ps -a --filter label=org.gascity.export.pid`).
-Inspect the candidate helper's creation time, PID label, and exact source
+output before retrying with a fresh filename. A `cleanup_failed` receipt names
+the exact `helper` and Docker `context` to check after Docker recovers. Without
+such a receipt, list export helpers on the same context
+(`docker ps -a --filter label=org.gascity.export.pid`). Inspect the candidate
+helper's creation time, PID label, and exact source
 volume mount. Remove it by container ID only after confirming that it belongs
 to the failed invocation and is no longer in use. An abandoned helper can
 block volume maintenance. The receipt is an export record,

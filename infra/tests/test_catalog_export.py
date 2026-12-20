@@ -1,5 +1,7 @@
 """Synthetic canaries for the host-side candidate export."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -59,10 +61,13 @@ class ExportReceipt(unittest.TestCase):
     def setUp(self):
         with mock.patch.object(sys, 'path', sys.path.copy()):
             self.exporter = runpy.run_path(str(EXPORT))
-        mocks = mock.patch.dict(self.exporter['export'].__globals__, {
-            'volume_identity': mock.Mock(return_value={'CreatedAt': 'synthetic'}),
+        self.export_globals = self.exporter['export'].__globals__
+        self.volume_identity = mock.Mock(return_value={'CreatedAt': 'synthetic'})
+        self.export_bundle = mock.Mock(return_value=b'synthetic bundle')
+        mocks = mock.patch.dict(self.export_globals, {
+            'volume_identity': self.volume_identity,
             'docker_json': mock.Mock(return_value={}),
-            'export_bundle': mock.Mock(return_value=b'synthetic bundle'),
+            'export_bundle': self.export_bundle,
         })
         mocks.start()
         self.addCleanup(mocks.stop)
@@ -82,23 +87,80 @@ class ExportReceipt(unittest.TestCase):
         self.assertTrue(receipt['staging_cleanup_failed'])
         self.assertEqual(receipt['bundle_bytes'], len(b'synthetic bundle'))
 
-    def test_stop_signal_at_successful_link_keeps_success_receipt(self):
-        import contextlib
-        import io
+    def run_cli(self):
+        for sig in self.exporter['STOP_SIGNALS']:
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        argv = [str(EXPORT), '--context', CONTEXT, str(self.output), self.args.base, self.args.candidate]
+        with mock.patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            status = self.exporter['main']()
+        return status, json.loads(stdout.getvalue())
 
+    def test_source_identity_change_after_export_refuses_without_output(self):
+        original = {'CreatedAt': 'original'}
+        self.volume_identity.side_effect = [original, original, {'CreatedAt': 'changed'}]
+
+        def export_snapshot(_docker, _volume, _base, _candidate, check, _receipt):
+            check()
+            return b'synthetic bundle'
+
+        self.export_bundle.side_effect = export_snapshot
+        status, receipt = self.run_cli()
+        self.assertEqual((status, receipt['reason']), (3, 'source_changed'))
+        self.assertEqual(self.volume_identity.call_count, 3)
+        self.assertFalse(self.output.exists())
+
+    def test_legacy_symlink_resolution_error_is_a_refusal(self):
+        resolve = Path.resolve
+
+        def resolve_or_loop(path, **kwargs):
+            if path == self.directory:
+                raise RuntimeError('synthetic legacy symlink loop')
+            return resolve(path, **kwargs)
+
+        with mock.patch.object(Path, 'resolve', resolve_or_loop):
+            status, receipt = self.run_cli()
+        self.assertEqual((status, receipt['reason']), (3, 'invalid_output'))
+        self.volume_identity.assert_not_called()
+
+    def test_uncertain_helper_cleanup_names_exact_target(self):
+        timeout = subprocess.TimeoutExpired('docker', 15)
+        for create, remove in (
+            (subprocess.CompletedProcess([], 0), timeout),
+            (timeout, subprocess.CompletedProcess([], 1, stderr=b'No such container')),
+        ):
+            with self.subTest(create=create, remove=remove), mock.patch.dict(self.export_globals, {
+                'export_bundle': self.exporter['export_bundle'],
+                'bounded_output': mock.Mock(side_effect=timeout),
+            }), mock.patch.object(subprocess, 'run', side_effect=[create, remove]) as docker:
+                status, receipt = self.run_cli()
+            self.assertEqual((status, receipt['reason'], receipt['context']), (3, 'cleanup_failed', CONTEXT))
+            create_args = docker.call_args_list[0].args[0]
+            self.assertEqual(receipt['helper'], create_args[create_args.index('--name') + 1])
+            self.assertEqual(receipt['helper'], docker.call_args.args[0][-1])
+            self.assertFalse(self.output.exists())
+
+    def test_source_identity_rechecked_before_starting_helper(self):
+        self.volume_identity.side_effect = [{'CreatedAt': 'original'}, {'CreatedAt': 'changed'}]
+        attach = mock.Mock()
+        with mock.patch.dict(self.export_globals, {
+            'export_bundle': self.exporter['export_bundle'], 'bounded_output': attach,
+        }), mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)) as docker:
+            status, receipt = self.run_cli()
+        self.assertEqual((status, receipt['reason']), (3, 'source_changed'))
+        self.assertEqual(docker.call_count, 2)  # create and remove, never start
+        attach.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_stop_signal_at_successful_link_keeps_success_receipt(self):
         link = os.link
 
         def link_and_stop(source, destination):
             link(source, destination)
             os.kill(os.getpid(), signal.SIGTERM)
 
-        for sig in self.exporter['STOP_SIGNALS']:
-            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
-        with mock.patch.object(os, 'link', side_effect=link_and_stop), mock.patch.object(
-            sys, 'argv', [str(EXPORT), str(self.output), self.args.base, self.args.candidate]
-        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
-            self.assertEqual(self.exporter['main'](), 0)
-        self.assertEqual(json.loads(stdout.getvalue())['reason'], 'exported')
+        with mock.patch.object(os, 'link', side_effect=link_and_stop):
+            status, receipt = self.run_cli()
+        self.assertEqual((status, receipt['reason']), (0, 'exported'))
         self.assertEqual(self.output.read_bytes(), b'synthetic bundle')
 
 

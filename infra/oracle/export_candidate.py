@@ -73,7 +73,11 @@ def volume_identity(docker, name, project):
 
 def output_location(path):
     try:
-        parent = path.parent.resolve(strict=True)
+        try:
+            parent = path.parent.resolve(strict=True)
+        except RuntimeError:
+            # Older pathlib versions raise RuntimeError for a symlink cycle.
+            raise Refused('invalid_output') from None
         info = parent.stat()
         checkout = Path(__file__).resolve().parents[2]
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
@@ -85,7 +89,7 @@ def output_location(path):
         raise Refused('invalid_output') from None
 
 
-def export_bundle(docker, volume, base, candidate):
+def export_bundle(docker, volume, base, candidate, check_source, receipt):
     name = f'gascity-export-{uuid.uuid4().hex}'
     command = [*docker, 'create', '--name', name, '--pull', 'never',
                '--label', f'org.gascity.export.pid={os.getpid()}',
@@ -99,10 +103,17 @@ def export_bundle(docker, volume, base, candidate):
     for key in PROXIES:
         command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
     command.extend([IMAGE, '-c', EXPORT, 'export', base, candidate])
+    create_uncertain = True
     try:
         with defer_interrupts():
-            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=15, check=True, start_new_session=True)
+            try:
+                subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=15, check=True, start_new_session=True)
+            except subprocess.CalledProcessError:
+                create_uncertain = False
+                raise
+            create_uncertain = False
+        check_source()
         rc, bundle, _ = bounded_output([*docker, 'start', '-a', name], subprocess.DEVNULL, 45, LIMIT,
                                        ('export_timeout', 3), ('export_output_limit', 3))
         state = docker_json(docker, 'container', 'inspect', name, '--format', '{{json .State}}')
@@ -117,9 +128,16 @@ def export_bundle(docker, volume, base, candidate):
         return bundle
     finally:
         with defer_interrupts():
-            cleanup = subprocess.run([*docker, 'rm', '-f', name], capture_output=True,
-                                     timeout=15, start_new_session=True)
-            if cleanup.returncode and b'No such container' not in cleanup.stderr:
+            try:
+                cleanup = subprocess.run([*docker, 'rm', '-f', name], capture_output=True,
+                                         timeout=15, start_new_session=True)
+                removed = not cleanup.returncode or (
+                    not create_uncertain and b'No such container' in cleanup.stderr
+                )
+            except (OSError, subprocess.SubprocessError):
+                removed = False
+            if not removed:
+                receipt['helper'] = name
                 raise Refused('cleanup_failed')
 
 
@@ -137,9 +155,13 @@ def export(args, receipt):
     config = docker_json(docker, 'image', 'inspect', IMAGE, '--format', '{{json .Config}}')
     if config.get('Volumes'):
         raise Refused('invalid_source')
-    bundle = export_bundle(docker, volume, args.base, args.candidate)
-    if volume_identity(docker, volume, args.project) != source:
-        raise Refused('source_changed')
+    def check_source():
+        if volume_identity(docker, volume, args.project) != source:
+            raise Refused('source_changed')
+
+    receipt.update(context=args.context, volume=volume)
+    bundle = export_bundle(docker, volume, args.base, args.candidate, check_source, receipt)
+    check_source()
     metadata = dict(base=args.base, candidate=args.candidate, context=args.context,
                     project=args.project, volume=volume, volume_created_at=source['CreatedAt'],
                     bundle_bytes=len(bundle), bundle_sha256=hashlib.sha256(bundle).hexdigest())
