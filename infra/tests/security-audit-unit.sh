@@ -113,6 +113,10 @@ git init -q --bare "$work/origin.git"
 git clone -q "$work/origin.git" "$work/checkout" 2> /dev/null
 git -C "$work/checkout" commit -q --allow-empty -m init
 git -C "$work/checkout" push -q origin HEAD:main 2> /dev/null
+git -C "$work/checkout" switch -q -c side
+git -C "$work/checkout" commit -q --allow-empty -m side
+git -C "$work/checkout" tag local-tag
+side=$(git -C "$work/checkout" rev-parse side)
 mkdir -p "$work/skill/containers" "$work/fakes"
 cat > "$work/skill/containers/run.sh" <<'EOF'
 #!/bin/sh
@@ -121,7 +125,8 @@ out=$2
 { [ -n "${ANTHROPIC_API_KEY:-}" ] && echo api-key; [ -n "${OPENAI_API_KEY:-}" ] && echo openai-key
   [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && echo oauth
   echo "engine=$CONTAINER_ENGINE image=$SECURITY_AUDIT_IMAGE"
-  echo "env=$SECURITY_AUDIT_ENV"; } > "$out/../env-seen"
+  echo "env=$SECURITY_AUDIT_ENV"; echo "effort=${SECURITY_AUDIT_EFFORT-unset}"; } > "$out/../env-seen"
+git -C "$1" rev-list --all > "$out/../commits-seen"; git -C "$1" for-each-ref > "$out/../refs-seen"
 mkdir -p "$out/report"; echo '{"commit":"x"}' > "$out/report/baseline.json"
 [ -z "${FAKE_STOPPED:-}" ] || echo stopped > "$out/STOPPED"
 exit "${FAKE_RUN_RC:-0}"
@@ -129,6 +134,10 @@ EOF
 chmod +x "$work/skill/containers/run.sh"
 cat > "$work/fakes/docker" <<'EOF'
 #!/bin/bash
+if [[ "$1 $2" == "context inspect" ]]; then
+    [[ $3 == desktop-linux ]] && echo "unix://$HOME/.docker/run/docker.sock" || echo tcp://10.0.0.5:2376
+    exit 0
+fi
 [[ $DOCKER_CONTEXT == desktop-linux ]] || exit 98
 echo "$*" >> "$(dirname "$0")/docker.calls"
 if [[ $1 == build ]]; then
@@ -161,11 +170,18 @@ grep -q sentinel-7f3a "$work/audit.out" && fail "token printed under xtrace"
 env_seen=$(cat "$work"/s2/runs/*/env-seen)
 [[ $env_seen == *oauth* && $env_seen != *api-key* && $env_seen != *openai-key* ]] || fail "credential handling: $env_seen"
 [[ $env_seen == *"engine=docker image=sha256:feedface"* ]] || fail "engine or image not pinned: $env_seen"
-[[ $env_seen == *env=CLAUDE_CODE_OAUTH_TOKEN ]] || fail "container env list: $env_seen"
+[[ $env_seen == *"env=CLAUDE_CODE_OAUTH_TOKEN SECURITY_AUDIT_EFFORT"* ]] || fail "container env list: $env_seen"
+[[ $env_seen == *effort=unset* ]] || fail "unset effort reached the container: $env_seen"
+grep -q "$side" "$work"/s2/runs/*/commits-seen && fail "a local-only branch reached the container"
+[[ ! -s $(echo "$work"/s2/runs/*/refs-seen) ]] || fail "refs reached the container: $(cat "$work"/s2/runs/*/refs-seen)"
 [[ -f $work/s2/baseline.json && -f $work/s2/last-full-month ]] || fail "baseline not kept after a full run"
 [[ ! -e $(echo "$work"/s2/runs/*/repo) ]] || fail "clone not removed"
 [[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "image not built once"
-FAKE_TOKEN=tok audit "$work/s2" --scheduled
+FAKE_TOKEN=tok SECURITY_AUDIT_EFFORT=medium audit "$work/s2" --scheduled
+grep -q effort=medium "$(ls -d "$work"/s2/runs/*-incremental-* | tail -1)/env-seen" || fail "effort override not forwarded"
+SECURITY_AUDIT_DOCKER_CONTEXT=remote FAKE_TOKEN=tok audit "$work/s4" --full
+[[ $rc == 2 ]] && grep -q "not the local Docker Desktop engine" "$work/audit.out" || fail "remote context accepted (rc=$rc)"
+[[ -z $(ls "$work"/s4/runs/*/env-seen 2>/dev/null) ]] || fail "audit ran on a remote context"
 [[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "recorded image not reused"
 grep -q -- '-incremental-' <<< "$(ls "$work/s2/runs")" || fail "scheduled run after a full run this month is not incremental"
 

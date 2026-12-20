@@ -57,7 +57,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - input: worker process exit codes and output, profile JSON, agent prompts
 - invariants:
   - I4 Workers run `composer-2.5` from the versioned profile; no fallback model. Enforced: `profiles/composer-pilot-v1.json`, `infra/pilot-profile/validate-profile.py`.
-  - I5 A nonzero CLI exit latches a hold and suspends the city before GC can retry. Enforced: `infra/experimental/cursor-guard` (not installed yet).
+  - I5 A nonzero CLI exit latches a hold and suspends the city before GC can retry. Exit statuses 130, 137 and 143 (process termination) are not latched: the guard removes `inflight` and returns the status. Enforced: `infra/experimental/cursor-guard` (not installed yet).
 - sinks: `cursor-agent` invocation, `gc suspend`, files under `/factory/city/.gc/runtime/`.
 
 ### S3 Container and image boundary
@@ -74,7 +74,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - reached by: P5 directly; P1 indirectly through volume contents these scripts read
 - input: Docker volume contents, container output, event streams, JSON written inside the container
 - invariants:
-  - I8 Snapshots are written with `umask 077` and verified against `manifest.json` before any destructive step. Enforced: `infra/operator/volume-snapshot.sh`.
+  - I8 Snapshots are written with `umask 077`, and their archive hashes are recorded in `manifest.json`. Enforced: `infra/operator/volume-snapshot.sh`. Comparing the archives against that manifest before any destructive step is an operator procedure, not enforced by the helper: `docs/OPERATOR_POLICY.md`.
 - sinks: `docker` commands against volumes, archive extraction, host file writes.
 
 ### S5 Repository merge gates
@@ -86,5 +86,5 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - sinks: CI runner execution, merge to `main`.
 
 ## Global invariants
-- G1 No credential appears in Git, logs, prompts or image layers. Enforced: `.gitleaks.toml` with `infra/tests/security-scan.sh`.
+- G1 No credential appears in Git, logs, prompts or image layers. Enforced for Git history only: `scan_gitleaks` in `infra/tests/security-scan.sh` with `.gitleaks.toml` (the `trivy fs` secret scanner there also covers files in the working tree). Logs, prompts and image layers: unverified, no control identified.
 - G2 Workers never hold push credentials; publishing runs outside the worker container (charter §4.1 item 7).
