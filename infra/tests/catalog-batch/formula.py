@@ -56,6 +56,6 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--bead', choices=('C1', 'C2'))
-    selection.add_argument('--through', choices=('C3',))
+    selection.add_argument('--through', choices=('C3', 'C4'))
     args = parser.parse_args()
     print(render(json.load(sys.stdin), args.bead, args.through), end='')

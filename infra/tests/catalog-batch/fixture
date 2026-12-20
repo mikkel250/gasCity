@@ -31,7 +31,7 @@ edit_fixture() {
     if [[ $mode == timeout && $id == C2 && $stage == red ]]; then
         exec sleep 60
     fi
-    if [[ $mode == c[123]-* ]]; then
+    if [[ $mode == c[1-4]-* ]]; then
         behavior edit "$mode"
         if [[ $stage == red ]]; then
             git add -- "$test_file"
@@ -92,13 +92,13 @@ check() {
         fi
         [[ $(git ls-tree "$sha" -- "$file") == '100644 blob '* ]] || fail "not a regular source file: $file"
     done
-    if [[ $mode == c[123]-* ]]; then
+    if [[ $mode == c[1-4]-* ]]; then
         if ! behavior check "$sha" > "$run/$id/$stage.log" 2>&1; then
             fail "$id behavior check failed: $stage"
         fi
         if [[ $stage == red ]]; then
             advance "$run/$id/green" "$parent" "$sha"
-        elif [[ $mode == c3-* ]] && ((n < 3)); then
+        elif [[ $mode == c[34]-* ]] && ((n < ${mode:1:1})); then
             for next in red green; do advance "$run/C$((n + 1))/$next" "$seed" "$sha"; done
         fi
     else
@@ -110,22 +110,25 @@ check() {
 
 behavior() {
     local action=$1 value=$2
-    if [[ $action == edit && $mode == c3-* && $id != C3 ]]; then
+    if [[ $action == edit && $mode == c[34]-* && $id != C${mode:1:1} ]]; then
         value="c$n-good"
     fi
     case "$mode:$id" in
-        c[13]-*:C1)
+        c[134]-*:C1)
             if [[ $action == check ]]; then
                 python3 /rehearsal-c1/native.py "$action" "$stage" "$value" "$seed"
             else
                 python3 /rehearsal-c1/native.py "$action" "$stage" "$value"
             fi
             ;;
-        c[23]-*:C2)
+        c[234]-*:C2)
             PYTHONPATH=/rehearsal-c1 python3 /rehearsal-c2/native.py "$action" "$stage" "$value"
             ;;
-        c3-*:C3)
+        c[34]-*:C3)
             PYTHONPATH=/rehearsal-c1 python3 /rehearsal-c3/native.py "$action" "$stage" "$value"
+            ;;
+        c4-*:C4)
+            PYTHONPATH=/rehearsal-c1 python3 /rehearsal-c4/native.py "$action" "$stage" "$value"
             ;;
         *) fail 'unexpected pack in behavioral rehearsal' ;;
     esac
