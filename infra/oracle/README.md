@@ -47,36 +47,32 @@ failure. A pass records behavior for the supplied cases in this environment;
 it does not establish behavior outside the sandbox, prove worker gate provenance,
 or authorize publishing.
 
-## Export from the factory
+## Export from an existing snapshot
 
 After the run is terminal and you have confirmed its deterministic gate result,
-use the exact checked candidate SHA, not a mutable branch or worktree. Use the
-base SHA from the approved plan. Create a private (`0700`) output directory
-outside this checkout and choose a new bundle filename:
+use the exact checked candidate SHA and the base SHA from the approved plan.
+Use a verified `city-data.tar.gz` snapshot of that project taken after the
+run, and take `data_sha256` from `manifest.json` at `archive_sha256.data`.
+Follow the [operator snapshot policy](../../docs/OPERATOR_POLICY.md); a data-only
+snapshot is sufficient for export. Keep the archive private. Choose a new
+bundle filename in a private (`0700`) output directory outside this checkout:
 
 ```sh
 python3 -I infra/oracle/export_candidate.py \
-  --context desktop-linux --project gascity-factory-clean-v1 \
-  "$bundle" "$trusted_base_sha" "$candidate_sha"
+  --context desktop-linux --snapshot-sha256 "$data_sha256" \
+  "$backup_dir/city-data.tar.gz" "$bundle" "$trusted_base_sha" "$candidate_sha"
 ```
 
-This uses Docker's `volume-subpath` support and the same locally available pinned
-image as the evaluator. It mounts only `pilot/.git/objects` from the project's
-local `city-data` volume, read-only, as the factory UID in a networkless
-container. It ignores source Git configuration, branches and worktrees, and
-rejects an object store with an `alternates` file. The full reachable history
-of the selected candidate is included; treat the bundle as private. It does
-not mount Cursor login data, stop the controller, or read oracle cases. A
-concurrent object repack can cause an export refusal; it cannot change the
-exact content the oracle verifies. Keep the existing controller container
-(running or stopped) attached to its source volume until export finishes. Do
-not export during controller or volume removal, replacement, or restore.
-Docker can recreate a missing volume at helper creation. The exporter rechecks
-source identity before starting the helper and before writing the bundle. It
-does not remove replacement volumes. After a failure during a storage change,
-confirm the volume identity and state before retrying.
+The exporter never attaches to a factory container or volume. It checks the
+archive digest against the supplied value and copies only regular Git object
+files to a networkless, mount-free helper using the evaluator's pinned image.
+It refuses linked object store paths and Git alternates. Compressed input,
+expanded input, selected objects and bundle output are capped at 128, 512, 24
+and 16 MiB respectively. The bundle includes the candidate's full reachable
+history; keep it private. The snapshot digest identifies the input bytes; it
+is not proof of their origin or of the run's gate result.
 
-Exit `0` emits a JSON receipt with `reason: exported`, the source volume,
+Exit `0` emits a JSON receipt with `reason: exported`, the snapshot digest,
 expected commit SHAs, bundle size and SHA-256. Exit `3` is a refusal or
 infrastructure failure. A receipt with `staging_cleanup_failed: true` is still a successful
 export; inspect the private output directory for a leftover `.gascity-export-*`
@@ -85,10 +81,9 @@ output before retrying with a fresh filename. A `cleanup_failed` receipt names
 the exact `helper` and Docker `context` to check after Docker recovers. Without
 such a receipt, list export helpers on the same context
 (`docker ps -a --filter label=org.gascity.export.pid`). Inspect the candidate
-helper's creation time, PID label, and exact source
-volume mount. Remove it by container ID only after confirming that it belongs
-to the failed invocation and is no longer in use. An abandoned helper can
-block volume maintenance. The receipt is an export record,
+helper's creation time and PID label. Remove it by container ID only after
+confirming that it belongs to the failed invocation and is no longer in use.
+The receipt is an export record,
 not evidence of gate provenance, oracle acceptance, or authorization to
 publish. Run the evaluator separately against the bundle and the same two SHAs.
 
@@ -99,10 +94,7 @@ CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_c
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_export.py -v
 ```
 
-These create only temporary Git repos, runner containers and synthetic volumes;
-they do not use live factory state or hidden cases. The oracle cleanup canary
+These use temporary Git repos, runner containers and synthetic archives;
+they do not use factory volumes or hidden cases. The oracle cleanup canary
 filters by the runner's process label, so another local run does not affect its
-result. The exporter canaries leave their synthetic volumes in place. To find
-completed fixtures for manual cleanup, list volumes on the test's Docker
-context with the label `org.gascity.fixture=catalog-export` and remove only the
-exact fixture volumes from runs that have finished.
+result.
