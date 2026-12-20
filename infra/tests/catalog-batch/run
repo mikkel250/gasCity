@@ -166,9 +166,17 @@ run_case() {
                 diff -u <(printf "%s\n" "C5 behavior check failed: red") C5/red.error
                 grep -Fq "C5 expected failures ('\''mixed-batch'\'',), got:" C5/red.log
                 ;;
+            c5-red-stderr)
+                diff -u <(printf "%s\n" "C5 behavior check failed: red") C5/red.error
+                grep -Fq "C5 expected failures ('\''legacy-no-args'\'',), got:" C5/red.log
+                ;;
             c5-green)
                 diff -u <(printf "%s\n" "C5 behavior check failed: green") C5/green.error
                 grep -Fxq "C5 changed legacy CLI for ('\''--batch'\'', '\''AA-123'\''): (2, b'\''AA-123\n'\'', b'\''usage: catalog-check CODE\n'\''), want (2, b'\'''\'', b'\''usage: catalog-check CODE\n'\'')" C5/green.log
+                ;;
+            c5-green-streams)
+                diff -u <(printf "%s\n" "C5 behavior check failed: green") C5/green.error
+                grep -Fxq "C5 shared dispatch mismatch for ('\''--batch'\'',): (24, b'\'''\'', b'\'''\''), want (23, b'\''AA-123\r\n'\'', b'\''batch probe'\'')" C5/green.log
                 ;;
             red)
                 diff -u <(printf "%s\n" "expected one red assertion: C2") C2/red.error
@@ -200,6 +208,12 @@ case "${1:-all}" in
     c2) run_case c2-good pass 2 2; run_case c2-red fail 1 0; run_case c2-green fail 2 1 ;;
     c3) run_case c3-good pass 6 6; run_case c3-red fail 5 4; run_case c3-green fail 6 5 ;;
     c4) run_case c4-good pass 8 8; run_case c4-red fail 7 6; run_case c4-green fail 8 7 ;;
-    c5) run_case c5-good pass 10 10; run_case c5-red fail 9 8; run_case c5-green fail 10 9 ;;
+    c5)
+        run_case c5-good pass 10 10
+        run_case c5-red fail 9 8
+        run_case c5-red-stderr fail 9 8
+        run_case c5-green fail 10 9
+        run_case c5-green-streams fail 10 9
+        ;;
     *) echo 'usage: run [all|good|red|green|timeout|c1|c2|c3|c4|c5]' >&2; exit 2 ;;
 esac
