@@ -22,24 +22,30 @@ cases) of objects with exactly these keys:
 [{"args":["AA-123"],"stdin":"","exit":0,"stdout":"AA-123\n","stderr":""}]
 ```
 
-Args and streams are UTF-8; comparison of exit status (0, 1 or 2) and output is
-exact. Cases have finite stdin (closed on EOF), so they do not test behavior
-with an open pipe. The existing public C6 gate continues to cover that case.
+The suite is at most 128 KiB. Each case accepts at most 16 UTF-8 arguments
+(up to 1 KiB each, without NUL) and 64 KiB per UTF-8 stream. Comparison of exit
+status (0, 1 or 2) and output is exact. Cases have finite stdin (closed on EOF),
+so they do not test behavior with an open pipe. The existing public C6 gate
+continues to cover that case.
 
 The runner imports and verifies Git objects and compiles the checked tree in a
 networkless, resource-limited, unprivileged container. It rejects an unchanged
-tree, non-descendants, symlinks, submodules and archive attributes. A fresh
+tree, non-descendants, symlinks, submodules and any `.gitattributes` file. A fresh
 container per case receives only the read-only executable and that case's
 arguments and input over stdin. Expected outputs stay in the host process. The
-runner disables Docker logging and discards actual case output and diagnostics;
-no runner container has access to the suite, credentials or factory state.
+runner disables Docker logging, clears Docker client proxy variables, and
+discards actual case output and diagnostics. No runner container is given the
+suite file, credentials or factory state. Each case gets a three-second program
+budget; a separate runner deadline covers Docker startup and attachment.
 
-The runner returns one JSON verdict on stdout. Save it outside the checkout if
-needed. It identifies the candidate and verified tree, suite digest and image,
-and includes a fixed reason and counts without case content. It exits 0 only
-if at least one case ran and every case passed, 1 for a candidate failure, and
-3 for invalid inputs or infrastructure failure. An oracle pass is not proof of
-worker gate provenance or authorization to publish.
+Except for `--help`, the runner returns one JSON verdict on stdout. Save it
+outside the checkout if needed. It includes the image, fixed reason and counts
+without case content, plus the base, candidate, tree and suite digest as those
+values become available. Evaluation exits 0 only if at least one case ran and
+all passed, 1 for a candidate failure, and 3 for invalid inputs or infrastructure
+failure. A pass records behavior for the supplied cases in this environment;
+it does not establish behavior outside the sandbox, prove worker gate provenance,
+or authorize publishing.
 
 ## Synthetic canaries
 

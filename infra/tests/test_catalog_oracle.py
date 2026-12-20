@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -12,9 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / 'infra/oracle/catalog.py'
 
 
-def run_oracle(bundle, suite, base, candidate):
+def run_oracle(*args, env=None):
     with subprocess.Popen(
-        ['python3', str(RUNNER), str(bundle), str(suite), base, candidate],
+        ['python3', str(RUNNER), *map(str, args)], env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ) as result:
         try:
@@ -33,6 +35,12 @@ def run_oracle(bundle, suite, base, candidate):
 
 
 class OracleInputs(unittest.TestCase):
+    def test_invalid_command_line_has_a_verdict(self):
+        for args in ((), ('--unknown',)):
+            with self.subTest(args=args):
+                rc, verdict, stderr = run_oracle(*args)
+                self.assertEqual((rc, verdict['reason'], stderr), (3, 'invalid_arguments', b''))
+
     def test_invalid_shas_are_refused_before_opening_inputs(self):
         for candidate in ('HEAD', 'a' * 39, 'A' * 40):
             with self.subTest(candidate=candidate):
@@ -48,6 +56,16 @@ class OracleInputs(unittest.TestCase):
                     suite.write_text(body)
                     rc, verdict, stderr = run_oracle('missing', suite, 'b' * 40, 'a' * 40)
                     self.assertEqual((rc, verdict['reason'], stderr), (3, 'invalid_suite', b''))
+
+    def test_private_suite_in_checkout_is_refused(self):
+        with tempfile.NamedTemporaryFile(dir=ROOT / 'infra/oracle') as suite:
+            suite.write(b'[{"args":[],"stdin":"","exit":0,"stdout":"","stderr":""}]')
+            suite.flush()
+            path = Path(suite.name)
+            alias = ROOT.with_name(ROOT.name.swapcase()) / path.relative_to(ROOT)
+            for location in (path, alias) if alias.exists() else (path,):
+                rc, verdict, stderr = run_oracle('missing', location, 'b' * 40, 'a' * 40)
+                self.assertEqual((rc, verdict['reason'], stderr), (3, 'invalid_suite', b''))
 
     def test_suite_permission_check_precedes_bundle_access(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,12 +105,12 @@ class DockerCanaries(unittest.TestCase):
         self.git('commit', '-qm', message)
         return self.git('rev-parse', 'HEAD')
 
-    def evaluate(self, code, status, reason, *, identity=None, tree=True):
+    def evaluate(self, code, status, reason, *, identity=None, tree=True, env=None):
         (self.repo / 'main.go').write_text(code)
         candidate = self.commit('candidate')
         self.git('bundle', 'create', str(self.bundle), 'HEAD')
         sha = candidate if identity is None else identity
-        rc, verdict, stderr = run_oracle(self.bundle, self.suite, self.base, sha)
+        rc, verdict, stderr = run_oracle(self.bundle, self.suite, self.base, sha, env=env)
         self.assertEqual((rc, verdict['reason'], stderr), (status, reason, b''), verdict)
         self.assertEqual(verdict['candidate'], sha)
         if tree:
@@ -118,11 +136,45 @@ class DockerCanaries(unittest.TestCase):
         self.evaluate('package main\nimport ("os"; "fmt")\n'
                       'func main(){fmt.Fprintln(os.Stderr, "invalid"); os.Exit(1)}\n', 0, 'pass')
 
+    def test_docker_client_proxies_are_not_inherited(self):
+        # Preserve the current daemon endpoint without copying the host's Docker config.
+        context = subprocess.check_output(['docker', 'context', 'show'], text=True, timeout=15).strip()
+        endpoint = os.environ.get('DOCKER_HOST') or subprocess.check_output(
+            ['docker', 'context', 'inspect', context, '--format', '{{.Endpoints.docker.Host}}'],
+            text=True, timeout=15,
+        ).strip()
+        config = self.repo / 'docker-config'
+        config.mkdir()
+        proxies = {name: 'http://proxy.example.invalid:8080' for name in
+                   ('httpProxy', 'httpsProxy', 'ftpProxy', 'allProxy', 'noProxy')}
+        (config / 'config.json').write_text(json.dumps({'proxies': {'default': proxies}}))
+        env = dict(os.environ, DOCKER_CONFIG=str(config), DOCKER_HOST=endpoint)
+        env.pop('DOCKER_CONTEXT', None)
+        self.suite.write_text(json.dumps([
+            {'args': [], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''},
+        ]))
+        self.evaluate('package main\nimport ("os"; "strings")\n'
+                      'func main(){for _, s := range os.Environ(){'
+                      'if strings.Contains(s, "proxy.example.invalid") {os.Exit(1)}}}\n',
+                      0, 'pass', env=env)
+
     def test_compile_error_is_not_a_pass(self):
         self.evaluate('package main\nfunc main(){missing()}\n', 1, 'build_failed')
 
     def test_non_terminating_program_is_stopped(self):
         self.evaluate('package main\nfunc main(){for {}}\n', 1, 'case_timeout')
+
+    def test_sighup_during_removal_preserves_cleanup(self):
+        wrapper = self.repo / 'docker'
+        wrapper.write_text(f'#!{sys.executable}\nimport os, signal, sys, time\n'
+                           'if sys.argv[1] == "rm":\n'
+                           '    os.kill(os.getppid(), signal.SIGHUP)\n'
+                           '    time.sleep(0.3)\n'
+                           f'real = {shutil.which("docker")!r}\n'
+                           'os.execv(real, [real, *sys.argv[1:]])\n')
+        wrapper.chmod(0o700)
+        env = dict(os.environ, PATH=f'{self.repo}{os.pathsep}{os.environ["PATH"]}')
+        self.evaluate('package main\nfunc main(){}\n', 3, 'interrupted', tree=False, env=env)
 
     def test_case_output_is_bounded(self):
         self.evaluate('package main\nimport ("os"; "strings")\n'
@@ -142,6 +194,11 @@ class DockerCanaries(unittest.TestCase):
         self.git('bundle', 'create', str(self.bundle), '--all')
         rc, verdict, stderr = run_oracle(self.bundle, self.suite, self.base, candidate)
         self.assertEqual((rc, verdict['reason'], stderr), (3, 'not_descendant', b''))
+
+    def test_candidate_symlink_is_refused(self):
+        (self.repo / 'link').symlink_to('go.mod')
+        self.git('add', 'link')
+        self.evaluate('package main\nfunc main(){}\n', 3, 'unsupported_tree', tree=False)
 
     def test_base_is_not_a_candidate(self):
         self.evaluate('package main\nfunc main(){}\n', 3, 'no_change', identity=self.base,

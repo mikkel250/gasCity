@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Evaluate an exported Catalog Git bundle outside the factory."""
 import argparse
+from contextlib import contextmanager
 import csv
 import hashlib
 import io
@@ -19,6 +20,8 @@ import uuid
 IMAGE = 'golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0'
 SHA = re.compile(r'[0-9a-f]{40}')
 SUITE_LIMIT = 128 * 1024
+PROXIES = ('HTTP_PROXY', 'HTTPS_PROXY', 'FTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 # No Git configuration, checkout, hooks or attributes from the bundle are used.
 # An archive is only made after checking the commit and every tree entry.
@@ -77,7 +80,7 @@ for ((i = 0; i < count; i++)); do
     IFS= read -r -d '' arg
     args+=("$arg")
 done
-exec /catalog "${args[@]}"
+exec timeout --kill-after=1s 3s /catalog "${args[@]}"
 '''
 BUILD_FAILURES = {
     20: ('invalid_bundle', 3), 21: ('sha_mismatch', 3),
@@ -90,6 +93,20 @@ class Refused(Exception):
     def __init__(self, reason, status=3):
         self.reason = reason
         self.status = status
+
+
+class VerdictParser(argparse.ArgumentParser):
+    def error(self, _message):
+        raise Refused('invalid_arguments')
+
+
+@contextmanager
+def defer_interrupts():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def open_regular(path):
@@ -111,7 +128,9 @@ def unique_object(pairs):
 
 def suite_cases(path):
     try:
-        if path.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
+        checkout = Path(__file__).resolve().parents[2]
+        # Compare directory identity, not spelling (e.g. case-folded APFS).
+        if any(parent.samefile(checkout) for parent in path.resolve(strict=True).parents):
             raise ValueError('suite belongs outside the repository')
         with open_regular(path) as handle:
             metadata = os.fstat(handle.fileno())
@@ -187,6 +206,9 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
         '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777', '--log-driver', 'none',
         '--entrypoint', entrypoint,
     ]
+    # Docker otherwise injects proxies from the operator's client config.
+    for key in PROXIES:
+        command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
     if binary is not None:
         mount = io.StringIO()
         csv.writer(mount, lineterminator='').writerow(
@@ -195,10 +217,14 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
         command.extend(['--mount', mount.getvalue()])
     command.extend([IMAGE, *args])
     try:
-        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
-        output = bounded_output(['docker', 'start', '-ai', name], stdin, 90 if binary is None else 3,
+        # Finish the create request before handling a stop signal, so cleanup
+        # can see the resulting container even if the operator interrupted us.
+        with defer_interrupts():
+            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           check=True, timeout=15, start_new_session=True)
+        output = bounded_output(['docker', 'start', '-ai', name], stdin, 90 if binary is None else 20,
                                 16 * 1024 * 1024 if binary is None else 65536,
-                                ('build_timeout', 3) if binary is None else ('case_timeout', 1),
+                                ('build_timeout', 3) if binary is None else ('docker_timeout', 3),
                                 ('build_output_limit', 3) if binary is None else ('case_output_limit', 1))
         # Do not count a Docker client failure as a candidate exit code.
         state = subprocess.check_output(
@@ -207,13 +233,22 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
         state = json.loads(state)
         if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != output[0]:
             raise Refused('infra_error')
+        if binary is not None:
+            if state['OOMKilled']:
+                raise Refused('case_out_of_memory', 1)
+            if output[0] == 124:
+                raise Refused('case_timeout', 1)
+            if output[0] == 137:
+                raise Refused('case_killed', 1)
         return output
     finally:
         # A timeout terminates only the attached Docker client. Explicitly
-        # remove the named container, including on malformed input or signals.
-        cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=15)
-        if cleanup.returncode and b'No such container' not in cleanup.stderr:
-            raise Refused('cleanup_failed')
+        # remove the container before honoring another stop signal.
+        with defer_interrupts():
+            cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                     timeout=15, start_new_session=True)
+            if cleanup.returncode and b'No such container' not in cleanup.stderr:
+                raise Refused('cleanup_failed')
 
 
 def evaluate(args, result):
@@ -260,18 +295,17 @@ def interrupted(_signum, _frame):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = VerdictParser(description=__doc__)
     parser.add_argument('bundle', type=Path)
     parser.add_argument('suite', type=Path)
     parser.add_argument('base', help='trusted base commit SHA')
     parser.add_argument('candidate', help='candidate commit SHA')
-    args = parser.parse_args()
-    signal.signal(signal.SIGTERM, interrupted)
-    signal.signal(signal.SIGINT, interrupted)
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, interrupted)
     result = {'schema': 1, 'image': IMAGE, 'passed': 0, 'total': 0}
     status, reason = 0, 'pass'
     try:
-        evaluate(args, result)
+        evaluate(parser.parse_args(), result)
     except Refused as exc:
         status, reason = exc.status, exc.reason
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
