@@ -72,9 +72,12 @@ exact content the oracle verifies.
 
 Exit `0` emits a JSON receipt with `reason: exported`, the source volume,
 expected commit SHAs, bundle size and SHA-256. Exit `3` is a refusal or
-infrastructure failure. The receipt is an export record, not evidence of gate
-provenance, oracle acceptance, or authorization to publish. Run the evaluator
-separately against the emitted bundle and the same two SHAs.
+infrastructure failure. A receipt with `staging_cleanup_failed: true` is still a successful
+export; inspect the private output directory for a leftover `.gascity-export-*`
+staging directory. If the process is killed without a receipt, inspect the
+output before retrying with a fresh filename. The receipt is an export record,
+not evidence of gate provenance, oracle acceptance, or authorization to
+publish. Run the evaluator separately against the bundle and the same two SHAs.
 
 ## Synthetic canaries
 
@@ -84,5 +87,9 @@ CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_c
 ```
 
 These create only temporary Git repos, runner containers and synthetic volumes;
-they do not use live factory state or hidden cases. The cleanup canary filters by the
-runner's process label, so another local run does not affect its result.
+they do not use live factory state or hidden cases. The oracle cleanup canary
+filters by the runner's process label, so another local run does not affect its
+result. The exporter canaries leave their synthetic volumes in place. To find
+completed fixtures for manual cleanup, list volumes on the test's Docker
+context with the label `org.gascity.fixture=catalog-export` and remove only the
+exact fixture volumes from runs that have finished.

@@ -140,19 +140,23 @@ def export(args, receipt):
     bundle = export_bundle(docker, volume, args.base, args.candidate)
     if volume_identity(docker, volume, args.project) != source:
         raise Refused('source_changed')
-    # Write privately then link atomically without replacing a concurrently created destination.
+    metadata = dict(base=args.base, candidate=args.candidate, context=args.context,
+                    project=args.project, volume=volume, volume_created_at=source['CreatedAt'],
+                    bundle_bytes=len(bundle), bundle_sha256=hashlib.sha256(bundle).hexdigest())
+    # Once linked, the destination belongs to the operator, even if staging cleanup fails.
     try:
         with tempfile.TemporaryDirectory(prefix='.gascity-export-', dir=path.parent) as tmp:
             staged = Path(tmp) / 'bundle'
             fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, 'wb') as handle:
                 handle.write(bundle)
-            os.link(staged, path)
+            with defer_interrupts():
+                os.link(staged, path)
+                receipt.update(metadata)
     except OSError:
-        raise Refused('invalid_output') from None
-    receipt.update(base=args.base, candidate=args.candidate, context=args.context, project=args.project,
-                   volume=volume, volume_created_at=source['CreatedAt'], bundle_bytes=len(bundle),
-                   bundle_sha256=hashlib.sha256(bundle).hexdigest())
+        if 'bundle_sha256' not in receipt:
+            raise Refused('invalid_output') from None
+        receipt['staging_cleanup_failed'] = True
 
 
 def main():
@@ -162,9 +166,14 @@ def main():
     parser.add_argument('output', type=Path, help='new bundle path outside the checkout')
     parser.add_argument('base', help='trusted base commit SHA')
     parser.add_argument('candidate', help='terminal candidate commit SHA')
-    for sig in STOP_SIGNALS:
-        signal.signal(sig, interrupted)
     receipt = {'schema': 1, 'image': IMAGE}
+
+    def stop_before_commit(signum, frame):
+        if 'bundle_sha256' not in receipt:
+            interrupted(signum, frame)
+
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, stop_before_commit)
     status, reason = 0, 'exported'
     try:
         export(parser.parse_args(), receipt)

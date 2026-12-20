@@ -3,9 +3,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
+import signal
 import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 import uuid
 
 from test_catalog_oracle import ROOT, run_oracle
@@ -32,14 +37,69 @@ class ExportInputs(unittest.TestCase):
             rc, receipt, stderr = run_export('unused', base, candidate, options=options)
             self.assertEqual((rc, receipt['reason'], stderr), (3, reason, b''))
 
-    def test_refuse_existing_or_in_checkout(self):
+    def test_refuse_existing_symlink(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / 'existing'
             path.symlink_to('missing')
-            for output in (path, ROOT / 'infra/oracle/uncreated.bundle'):
-                rc, receipt, stderr = run_export(output)
-                self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
+            rc, receipt, stderr = run_export(path)
+            self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
             self.assertTrue(path.is_symlink())
+
+    def test_refuse_new_output_in_private_checkout_directory(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / 'infra/oracle') as root:
+            directory = Path(root)
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            path = directory / 'uncreated.bundle'
+            rc, receipt, stderr = run_export(path)
+            self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
+            self.assertFalse(path.exists())
+
+
+class ExportReceipt(unittest.TestCase):
+    def setUp(self):
+        with mock.patch.object(sys, 'path', sys.path.copy()):
+            self.exporter = runpy.run_path(str(EXPORT))
+        mocks = mock.patch.dict(self.exporter['export'].__globals__, {
+            'volume_identity': mock.Mock(return_value={'CreatedAt': 'synthetic'}),
+            'docker_json': mock.Mock(return_value={}),
+            'export_bundle': mock.Mock(return_value=b'synthetic bundle'),
+        })
+        mocks.start()
+        self.addCleanup(mocks.stop)
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.output = self.directory / 'candidate.bundle'
+        self.args = SimpleNamespace(base='b' * 40, candidate='c' * 40, context=CONTEXT,
+                                    project='synthetic', output=self.output)
+
+    def test_cleanup_error_after_link_keeps_success_receipt(self):
+        stage = mock.MagicMock()
+        stage.__enter__.return_value = self.enterContext(tempfile.TemporaryDirectory(dir=self.directory))
+        stage.__exit__.side_effect = OSError('synthetic cleanup failure')
+        receipt = {}
+        with mock.patch.object(tempfile, 'TemporaryDirectory', return_value=stage):
+            self.exporter['export'](self.args, receipt)
+        self.assertEqual(self.output.read_bytes(), b'synthetic bundle')
+        self.assertTrue(receipt['staging_cleanup_failed'])
+        self.assertEqual(receipt['bundle_bytes'], len(b'synthetic bundle'))
+
+    def test_stop_signal_at_successful_link_keeps_success_receipt(self):
+        import contextlib
+        import io
+
+        link = os.link
+
+        def link_and_stop(source, destination):
+            link(source, destination)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        for sig in self.exporter['STOP_SIGNALS']:
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        with mock.patch.object(os, 'link', side_effect=link_and_stop), mock.patch.object(
+            sys, 'argv', [str(EXPORT), str(self.output), self.args.base, self.args.candidate]
+        ), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(self.exporter['main'](), 0)
+        self.assertEqual(json.loads(stdout.getvalue())['reason'], 'exported')
+        self.assertEqual(self.output.read_bytes(), b'synthetic bundle')
 
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')
@@ -51,8 +111,9 @@ class DockerExport(unittest.TestCase):
         self.output = self.directory / 'candidate.bundle'
         self.project = 'gascity-export-test-' + uuid.uuid4().hex
         self.volume = self.project + '_city-data'
-        self.docker('volume', 'create', self.volume)
-        self.addCleanup(self.docker, 'volume', 'rm', self.volume)
+        self.docker('volume', 'create', '--label', f'com.docker.compose.project={self.project}',
+                    '--label', 'com.docker.compose.volume=city-data',
+                    '--label', 'org.gascity.fixture=catalog-export', self.volume)
         self.base, self.candidate, self.unrelated = self.helper(r'''
 set -eu
 export GIT_AUTHOR_NAME=Canary GIT_AUTHOR_EMAIL=canary@example.invalid
@@ -109,6 +170,12 @@ chown -R 10001:10001 /factory/pilot
         rc, verdict, stderr = run_oracle(self.output, suite, self.base, self.candidate,
                                          env=dict(os.environ, DOCKER_CONTEXT=CONTEXT))
         self.assertEqual((rc, verdict['reason'], stderr), (0, 'pass', b''), verdict)
+
+    def test_alternates_leave_no_output(self):
+        self.helper("printf '/nonexistent\\n' > /factory/pilot/.git/objects/info/alternates")
+        rc, receipt, stderr = self.export()
+        self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_source', b''), receipt)
+        self.assertFalse(self.output.exists())
 
     def test_missing_and_unrelated_candidates_leave_no_output(self):
         for candidate, reason in (('a' * 40, 'missing_commit'), (self.unrelated, 'not_descendant')):
