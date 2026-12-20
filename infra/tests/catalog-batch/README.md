@@ -85,7 +85,7 @@ Original native queue runs (before the stderr and stream controls):
 | `ff-z4h` | Rejected a red test that ignored mixed-batch exit status | 8/9 |
 | `ff-e6r` | Rejected a green candidate that processed batch input despite exiting 2 on extra arguments | 9/10 |
 
-Follow-up host replay from the frozen seed: all ten C1–C5 reference stages passed. The checker rejected both original controls, both new controls, a candidate that accepted `--BATCH`, and separate stdin and stderr wrappers. This replay ran the behavioral checkers directly, not the native queue.
+Follow-up host replay from the frozen seed: all ten C1–C5 reference stages passed, including with a C1 implementation that does not import `fmt` in `main.go`. The checker rejected both original controls, both new controls, candidates that accepted `--BATCH`, `--Batch`, `--batch=true`, or `--batch=false`, and separate stdin and stderr wrappers. This replay ran the behavioral checkers directly, not the native queue.
 
 C6 (`--help`), live dispatch, and the held-out oracle are not exercised.
 

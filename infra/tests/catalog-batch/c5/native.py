@@ -67,7 +67,7 @@ def check_red(source):
         verify(source, (case,))
     # Keep the exit code and stdout unchanged so only a stderr assertion catches this.
     path.write_text(reference.replace(ENTRY, '\tif len(os.Args) == 1 {\n'
-                                      '\t\tfmt.Fprintln(os.Stderr, "usage changed")\n'
+                                      '\t\tos.Stderr.WriteString("usage changed\\n")\n'
                                       f'\t\tos.Exit(2)\n\t}}\n{ENTRY}'))
     verify(source, ('legacy-no-args',))
     path.write_text(reference)
@@ -91,9 +91,11 @@ def check_legacy(source, baseline, temp):
     build(baseline, before)
     build(source, after)
     near_batch = (
-        ('--batchx',), ('--BATCH',), ('-batch',), (' --batch',), ('--batch ',),
-        ('--batch\n',), ('--batch=',), ('--batch', 'AA-123'), ('AA-123', '--batch'),
-        ('--batch', ''), ('', '--batch'),
+        ('--batchx',), ('--Batch',), ('--BATCH',), ('-batch',), ('---batch',),
+        (' --batch',), ('--batch ',), ('--batch\n',), ('--batch\t',), ('--batch\r',),
+        ('--batch=',), ('--batch=true',), ('--batch=false',),
+        ('--batch', 'AA-123'), ('AA-123', '--batch'), ('--batch', '--help'),
+        ('--batch', '--batch'), ('--batch', ''), ('', '--batch'),
     )
     for args in (*cli_args(), *near_batch):
         if args == ('--batch',):
@@ -160,7 +162,7 @@ def main():
                 if args.value == 'c5-green-streams':
                     path.write_text(path.read_text().replace(
                         'runBatch(os.Stdin, os.Stdout, os.Stderr)',
-                        'runBatch(os.Stdin, struct{ io.Writer }{os.Stdout}, os.Stderr)'))
+                        'runBatch(os.Stdin, struct{ *os.File }{os.Stdout}, os.Stderr)'))
         else:
             with snapshot(repo, args.value) as candidate:
                 if args.stage == 'red':
