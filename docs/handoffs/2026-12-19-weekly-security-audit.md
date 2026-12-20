@@ -14,6 +14,8 @@ head: "3bd805288d4d015b103f85add09667cf9eeeb1978350737d136bc15737f08df0"
 
 # Handoff: build a weekly security audit
 
+> **Status, December 19, 2026 (later):** built in PR #31 (owner-merge). Left: the owner merges #31, runs `claude setup-token` and stores it in the Keychain (`infra/security-audit/README.md`, Credentials), then the host session runs `infra/security-audit/run-audit --full` for the baseline and `infra/security-audit/install-schedule`. The OpenAI-family alternation and egress restriction stay open (README). The sections below are the original brief.
+
 Written December 19, 2026. PRs #25–#29 are merged, so the seven `security` CI scans (PR #26) are live on `main`. This is new work. Nothing for it exists yet.
 
 ## What the owner asked for

@@ -1,0 +1,158 @@
+#!/bin/bash
+# Host launcher for the weekly security audit. See infra/security-audit/README.md.
+#
+#   run-audit [--full | --incremental | --scheduled] [--dry-run]
+#
+# --scheduled (the launchd job): full when there is no baseline or on the first
+# run of a calendar month, else incremental. Runs on the Claude subscription
+# only: the token comes from the macOS Keychain and enters the container by
+# variable name. Any provider, quota or rate-limit error stops the run; there is
+# no retry with another model or route.
+set -euo pipefail
+set +x  # never trace: the Keychain token is read below
+umask 077
+
+SKILL_REPO=https://github.com/cloudflare/security-audit-skill.git
+SKILL_SHA=ff8913ca900023b4b50b7d0db54fb9c321d7d29f
+CLAUDE_CODE_VERSION=2.1.351
+MODEL=${SECURITY_AUDIT_MODEL:-claude-opus-5-5}
+KEYCHAIN_SERVICE=gascity-security-audit-claude
+CHECKOUT=${GASCITY_CHECKOUT:-$HOME/coding/gasCity}
+STATE=${SECURITY_AUDIT_STATE:-$HOME/.local/state/security-audit}
+here=$(cd "$(dirname "$0")" && pwd -P)
+export PATH="${SECURITY_AUDIT_TEST_PATH:+$SECURITY_AUDIT_TEST_PATH:}/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+die() { printf 'run-audit: %s\n' "$*" >&2; exit 2; }
+# Network Git runs while the audit lock is held: no prompts, and a time limit so a
+# stalled clone or fetch can't block later runs.
+export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false SSH_ASKPASS=/usr/bin/false GCM_INTERACTIVE=never
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=30"
+netgit() { timeout -k "${SECURITY_AUDIT_TEST_GIT_KILL:-30}" "${SECURITY_AUDIT_TEST_GIT_TIMEOUT:-600}" git "$@" || die "git $* failed or timed out"; }
+
+mode=scheduled dry=0
+for arg in "$@"; do
+    case $arg in
+        --full) mode=full ;;
+        --incremental) mode=incremental ;;
+        --scheduled) mode=scheduled ;;
+        --dry-run) dry=1 ;;
+        *) die "unknown argument: $arg" ;;
+    esac
+done
+
+mkdir -p "$STATE"
+# One audit at a time: re-run this script under a kernel lock (lockf(1)). The
+# kernel drops the lock when the process ends, so a crash leaves nothing stale.
+if [[ -z ${SECURITY_AUDIT_LOCKED:-} ]]; then
+    SECURITY_AUDIT_LOCKED=1 exec lockf -k -t 0 "$STATE/.lock" "$0" "$@"
+fi
+
+baseline="$STATE/baseline.json"
+if [[ $mode == scheduled ]]; then
+    last_full=$(cat "$STATE/last-full-month" 2>/dev/null || true)
+    if [[ ! -f $baseline || $last_full != "$(date +%Y-%m)" ]]; then mode=full; else mode=incremental; fi
+fi
+[[ $mode == full || -f $baseline ]] || die "no baseline at $baseline: run --full first"
+
+# Pinned skill copy, verified by commit. SECURITY_AUDIT_TEST_SKILL_DIR replaces it
+# in infra/tests/security-audit-unit.sh only.
+skill="$STATE/skill-$SKILL_SHA"
+if [[ -n ${SECURITY_AUDIT_TEST_SKILL_DIR:-} ]]; then
+    skill=$SECURITY_AUDIT_TEST_SKILL_DIR
+elif [[ ! -d $skill ]]; then
+    tmp="$STATE/.skill-tmp"
+    rm -rf "$tmp"
+    netgit clone --quiet "$SKILL_REPO" "$tmp"
+    git -C "$tmp" checkout --quiet --detach "$SKILL_SHA"
+    mv "$tmp" "$skill"
+fi
+if [[ -z ${SECURITY_AUDIT_TEST_SKILL_DIR:-} ]]; then
+    [[ $(git -C "$skill" rev-parse HEAD) == "$SKILL_SHA" ]] || die "skill copy is not at $SKILL_SHA"
+    skill_status=$(git -C "$skill" status --porcelain) || die "cannot read the skill copy status: $skill"
+    [[ -z $skill_status ]] || die "skill copy has local changes: $skill"
+fi
+
+image="gascity-security-audit:${SKILL_SHA:0:12}-claude-$CLAUDE_CODE_VERSION"
+
+# A fresh repository holding only origin/main and its history (a worktree's .git
+# points outside the mount): no other local branches, tags or remotes reach the container.
+netgit -C "$CHECKOUT" fetch --quiet origin main
+commit=$(git -C "$CHECKOUT" rev-parse origin/main)
+mkdir -p "$STATE/runs"
+run=$(mktemp -d "$STATE/runs/$(date +%Y%m%d-%H%M%S)-$mode-${commit:0:8}-XXXX")
+out="$run/out"
+mkdir "$out"
+git init --quiet "$run/repo"
+git -C "$run/repo" fetch --quiet --no-tags "$CHECKOUT" "$commit"
+rm -f "$run/repo/.git/FETCH_HEAD"
+git -C "$run/repo" checkout --quiet --detach "$commit"
+cp "$here/pipeline.sh" "$out/pipeline.sh"
+[[ $mode == full ]] || cp "$baseline" "$out/baseline-in.json"
+printf '{"mode":"%s","model":"%s","commit":"%s","skill":"%s","image":"%s"}\n' \
+    "$mode" "$MODEL" "$commit" "$SKILL_SHA" "$image" > "$run/run.json"
+echo "run: $run"
+
+if (( dry )); then
+    rm -rf "$run/repo"
+    echo "dry run: would build $image if missing and run pipeline.sh $mode $MODEL"
+    exit 0
+fi
+
+# The local Docker Desktop engine only: the token must not reach a remote context or another engine.
+# The selected context must point at Docker Desktop's local socket; checked before the build and the Keychain read.
+unset DOCKER_HOST
+export DOCKER_CONTEXT=${SECURITY_AUDIT_DOCKER_CONTEXT:-desktop-linux} CONTAINER_ENGINE=docker
+endpoint=$(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || endpoint=
+[[ $endpoint == "unix://$HOME/.docker/run/docker.sock" ]] ||
+    die "Docker context '$DOCKER_CONTEXT' is not the local Docker Desktop engine (endpoint: ${endpoint:-unknown})"
+# The image ID comes from our own build and is recorded; a tag alone is not trusted.
+id_file="$STATE/image-id-${image#*:}"
+image_id=$(cat "$id_file" 2>/dev/null || true)
+if [[ ! $image_id == sha256:* ]] || ! docker image inspect "$image_id" >/dev/null 2>&1; then
+    docker build --quiet -f "$skill/containers/Dockerfile" -t "$image" --iidfile "$id_file.tmp" --label gascity.security-audit=1 \
+        --build-arg HARNESS_NPM="@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "$skill" >/dev/null
+    mv "$id_file.tmp" "$id_file"
+    image_id=$(cat "$id_file")
+fi
+[[ $image_id == sha256:* ]] || die "no image ID recorded in $id_file"
+# The lock covers this launcher, not the daemon: a container left running after a
+# lost client would overlap this run on the same subscription. The label also
+# finds containers of earlier builds (other skill or Claude Code pins).
+running=$( { docker ps -q --filter "label=gascity.security-audit" && docker ps -q --filter "ancestor=$image_id"; } | sort -u) ||
+    die "cannot list running containers"
+[[ -z $running ]] || die "an audit container is still running ($running): inspect it before starting another"
+
+# Subscription token only. Metered API keys never reach the container.
+set +x
+unset ANTHROPIC_API_KEY OPENAI_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+CLAUDE_CODE_OAUTH_TOKEN=$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null) ||
+    die "no Keychain item '$KEYCHAIN_SERVICE': see infra/security-audit/README.md"
+export CLAUDE_CODE_OAUTH_TOKEN
+
+set +e
+# run.sh passes only the named variables that are set, so an unset effort keeps pipeline.sh's default.
+SECURITY_AUDIT_IMAGE=$image_id SECURITY_AUDIT_ENV="CLAUDE_CODE_OAUTH_TOKEN SECURITY_AUDIT_EFFORT" SECURITY_AUDIT_USER=1000:1000 \
+    "$skill/containers/run.sh" "$run/repo" "$out" -- sh /audit/out/pipeline.sh "$mode" "$MODEL" </dev/null
+rc=$?
+set -e
+unset CLAUDE_CODE_OAUTH_TOKEN
+echo "pipeline exit $rc"
+
+# Keep the baseline only from a run that finished every step.
+if [[ $rc == 0 && ! -e $out/STOPPED ]]; then
+    if [[ ! -s $out/report/baseline.json ]]; then
+        echo "run-audit: pipeline succeeded without a baseline" >&2
+        rc=1
+    elif [[ -e $baseline && ! -f $baseline ]]; then
+        echo "run-audit: $baseline is not a regular file" >&2
+        rc=1
+    elif cp "$out/report/baseline.json" "$baseline.tmp" && mv -f "$baseline.tmp" "$baseline" && [[ -s $baseline ]]; then
+        [[ $mode != full ]] || date +%Y-%m > "$STATE/last-full-month"
+        ln -sfn "$run" "$STATE/latest"
+    else
+        echo "run-audit: could not save the baseline" >&2
+        rc=1
+    fi
+fi
+rm -rf "$run/repo"
+exit "$rc"
