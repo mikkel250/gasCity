@@ -19,11 +19,14 @@ from test_catalog_oracle import ROOT, run_oracle
 EXPORT = ROOT / 'infra/oracle/export_candidate.py'
 CONTEXT = os.environ.get('DOCKER_CONTEXT', 'desktop-linux')
 OBJECTS = 'pilot/.git/objects'
+IMAGE = 'golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0'
 
 
 class ExportFixture(unittest.TestCase):
     def setUp(self):
-        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.directory = Path(temp.name)
         self.snapshot = self.directory / 'city-data.tar.gz'
         self.output = self.directory / 'candidate.bundle'
 
@@ -79,7 +82,8 @@ class ExportTests(ExportFixture):
             (f'{OBJECTS}/factory-log.txt', tarfile.REGTYPE),
         ):
             with self.subTest(name=name, kind=kind):
-                self.archive_entry(name, kind)
+                body = b'synthetic non-object content\n' if kind == tarfile.REGTYPE else b''
+                self.archive_entry(name, kind, body)
                 self.refuses('invalid_snapshot')
 
     def test_invalid_output_refused(self):
@@ -101,6 +105,17 @@ class ExportTests(ExportFixture):
         shared.chmod(0o777)
         rc, receipt, stderr = self.export(digest='1' * 64, output=private / 'new.bundle')
         self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
+
+    def test_compressed_snapshot_limit_precedes_parsing(self):
+        self.archive_entry(f'{OBJECTS}/ab/{"c" * 38}', body=b'object')
+        exporter = self.load_exporter()
+        digest = hashlib.sha256(self.snapshot.read_bytes()).hexdigest()
+        with (mock.patch.dict(exporter['objects_from_snapshot'].__globals__, {
+                  'SNAPSHOT_LIMIT': self.snapshot.stat().st_size - 1,
+                  'filter_objects': mock.Mock(side_effect=AssertionError('parsed oversized archive')),
+              }), tempfile.TemporaryFile() as selected):
+            with self.assertRaisesRegex(exporter['Refused'], 'snapshot_limit'):
+                exporter['objects_from_snapshot'](self.snapshot, digest, selected, self.directory)
 
     def test_oversize_object_store_is_refused(self):
         self.archive_entry(f'{OBJECTS}/ab/{"c" * 38}', body=b'x' * (24 * 1024 * 1024))
@@ -146,6 +161,25 @@ class ExportTests(ExportFixture):
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')
 class DockerExport(ExportFixture):
+    def archive_like_operator(self, repo):
+        # Feed synthetic bytes into tmpfs so GNU tar sees a Linux source.
+        # A host bind mount on Docker Desktop does not support tar's xattr reads.
+        fixture = self.directory / 'fixture.tar'
+        (self.directory / 'factory-log.txt').write_text('synthetic private log')
+        with tarfile.open(fixture, 'w') as archive:
+            archive.add(repo, arcname='./pilot')
+            archive.add(self.directory / 'factory-log.txt', arcname='./factory-log.txt')
+        command = ['docker', '--context', CONTEXT, 'run', '--rm', '-i', '--pull', 'never',
+                   '--network', 'none', '--read-only', '--tmpfs', '/from:rw,nosuid,nodev,noexec,size=16m',
+                   '--entrypoint', '/bin/bash', IMAGE, '-ec',
+                   'cd /from; tar -xf -; exec tar --create --file=- --format=pax --sparse '
+                   '--numeric-owner --acls --xattrs "--xattrs-include=user.*" --gzip .']
+        fd = os.open(self.snapshot, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600)
+        with fixture.open('rb') as stdin, os.fdopen(fd, 'wb') as stdout:
+            result = subprocess.run(command, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE,
+                                    check=True, timeout=25)
+        self.assertEqual(result.stderr, b'')
+
     def test_exact_sha_reaches_oracle_without_accessing_docker_volumes(self):
         repo = self.directory / 'pilot'
         repo.mkdir()
@@ -162,6 +196,7 @@ class DockerExport(ExportFixture):
         git('add', 'go.mod')
         git('commit', '-qm', 'base')
         base = git('rev-parse', 'HEAD')
+        git('gc', '--prune=now')
         (repo / 'main.go').write_text('package main\nfunc main(){}\n')
         git('add', 'main.go')
         git('commit', '-qm', 'candidate')
@@ -171,12 +206,7 @@ class DockerExport(ExportFixture):
         git('switch', '-q', '--orphan', 'unrelated')
         git('commit', '--allow-empty', '-qm', 'unrelated')
         unrelated = git('rev-parse', 'HEAD')
-        git('gc', '--prune=now')
-        (self.directory / 'factory-log.txt').write_text('synthetic private log')
-        with tarfile.open(self.snapshot, 'w:gz') as archive:
-            archive.add(repo, arcname='./pilot')
-            archive.add(self.directory / 'factory-log.txt', arcname='./factory-log.txt')
-        self.snapshot.chmod(0o600)
+        self.archive_like_operator(repo)
         digest = hashlib.sha256(self.snapshot.read_bytes()).hexdigest()
 
         def volumes():

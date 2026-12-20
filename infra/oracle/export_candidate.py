@@ -2,7 +2,6 @@
 """Export an exact Catalog candidate from a verified, private city-data snapshot."""
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -24,8 +23,8 @@ from catalog import (  # noqa: E402
 )
 
 BUNDLE_LIMIT = 16 * 1024 * 1024
-SNAPSHOT_LIMIT = 128 * 1024 * 1024
-EXPANDED_LIMIT = 512 * 1024 * 1024
+SNAPSHOT_LIMIT = 256 * 1024 * 1024
+EXPANDED_LIMIT = 1024 * 1024 * 1024
 OBJECT_LIMIT = 24 * 1024 * 1024
 NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*')
 DIGEST = re.compile(r'[0-9a-f]{64}')
@@ -72,63 +71,72 @@ class ExpandedSnapshot:
         return data
 
 
-def objects_from_snapshot(path, digest, destination):
+def objects_from_snapshot(path, digest, destination, destination_dir):
     try:
-        with open_regular(path) as handle:
+        with open_regular(path) as handle, tempfile.TemporaryFile(dir=destination_dir) as verified:
             info = os.fstat(handle.fileno())
             if info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise Refused('invalid_snapshot')
             if info.st_size > SNAPSHOT_LIMIT:
                 raise Refused('snapshot_limit')
-            raw = handle.read(SNAPSHOT_LIMIT + 1)
-        if len(raw) > SNAPSHOT_LIMIT:
-            raise Refused('snapshot_limit')
-        if hashlib.sha256(raw).hexdigest() != digest:
-            raise Refused('snapshot_hash_mismatch')
-        seen = set()
-        size = 0
-        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as expanded, tarfile.open(fileobj=destination, mode='w|') as out:
-            source = ExpandedSnapshot(expanded)
-            with tarfile.open(fileobj=source, mode='r|') as archive:
-                for entry in archive:
-                    name = entry.name.removeprefix('./')
-                    if name == '.':
-                        continue
-                    if any(part in ('', '.', '..') for part in name.split('/')):
-                        raise Refused('invalid_snapshot')
-                    if name not in PARENTS and not name.startswith(OBJECTS + '/'):
-                        continue
-                    if name in seen:
-                        raise Refused('invalid_snapshot')
-                    seen.add(name)
-                    if name in PARENTS:
-                        if not entry.isdir():
-                            raise Refused('invalid_snapshot')
-                        continue
-                    relative = name[len(OBJECTS) + 1:]
-                    if (entry.isdir() and OBJECT_DIR.fullmatch(relative)
-                            or entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
-                            and IGNORED_METADATA.fullmatch(relative)):
-                        continue
-                    if (entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
-                            or entry.sparse is not None or not OBJECT_FILE.fullmatch(relative)
-                            or entry.size <= 0):
-                        raise Refused('invalid_snapshot')
-                    size += entry.size + 512
-                    if size > OBJECT_LIMIT:
-                        raise Refused('snapshot_limit')
-                    clean = tarfile.TarInfo(relative)
-                    clean.size = entry.size
-                    clean.mode = 0o600
-                    with archive.extractfile(entry) as data:
-                        out.addfile(clean, data)
-            while source.read(65536):
-                pass  # Check the gzip trailer within the same expanded-size bound.
-        if not size:
-            raise Refused('invalid_snapshot')
+            remaining = SNAPSHOT_LIMIT
+            checksum = hashlib.sha256()
+            while chunk := handle.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise Refused('snapshot_limit')
+                checksum.update(chunk)
+                verified.write(chunk)
+            if checksum.hexdigest() != digest:
+                raise Refused('snapshot_hash_mismatch')
+            verified.seek(0)
+            filter_objects(verified, destination)
         destination.seek(0)
     except (OSError, EOFError, ValueError, OverflowError, tarfile.TarError, zlib.error):
         raise Refused('invalid_snapshot') from None
+
+
+def filter_objects(verified, destination):
+    seen = set()
+    size = 0
+    with gzip.GzipFile(fileobj=verified) as expanded, tarfile.open(fileobj=destination, mode='w|') as out:
+        source = ExpandedSnapshot(expanded)
+        with tarfile.open(fileobj=source, mode='r|') as archive:
+            for entry in archive:
+                name = entry.name.removeprefix('./')
+                if name == '.':
+                    continue
+                if any(part in ('', '.', '..') for part in name.split('/')):
+                    raise Refused('invalid_snapshot')
+                if name not in PARENTS and not name.startswith(OBJECTS + '/'):
+                    continue
+                if name in seen:
+                    raise Refused('invalid_snapshot')
+                seen.add(name)
+                if name in PARENTS:
+                    if not entry.isdir():
+                        raise Refused('invalid_snapshot')
+                    continue
+                relative = name[len(OBJECTS) + 1:]
+                if entry.isdir() and OBJECT_DIR.fullmatch(relative):
+                    continue
+                regular = entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and entry.sparse is None
+                if regular and IGNORED_METADATA.fullmatch(relative):
+                    continue
+                if not regular or not OBJECT_FILE.fullmatch(relative) or entry.size <= 0:
+                    raise Refused('invalid_snapshot')
+                size += entry.size + 512
+                if size > OBJECT_LIMIT:
+                    raise Refused('snapshot_limit')
+                clean = tarfile.TarInfo(relative)
+                clean.size = entry.size
+                clean.mode = 0o600
+                with archive.extractfile(entry) as data:
+                    out.addfile(clean, data)
+        while source.read(65536):
+            pass  # Check the gzip trailer within the same expanded-size bound.
+    if not size:
+        raise Refused('invalid_snapshot')
 
 
 def docker_json(docker, *args):
@@ -221,7 +229,7 @@ def export(args, receipt):
     docker = ['docker', '--context', args.context]
     receipt.update(context=args.context, snapshot_sha256=args.snapshot_sha256)
     with tempfile.TemporaryFile(dir=path.parent) as source:
-        objects_from_snapshot(args.snapshot, args.snapshot_sha256, source)
+        objects_from_snapshot(args.snapshot, args.snapshot_sha256, source, path.parent)
         config = docker_json(docker, 'image', 'inspect', IMAGE, '--format', '{{json .Config}}')
         if config.get('Volumes'):
             raise Refused('invalid_sandbox')

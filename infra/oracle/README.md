@@ -69,8 +69,10 @@ The exporter never attaches to a factory container or volume. It checks the
 archive digest against the supplied value and copies only regular Git object
 files to a networkless, mount-free helper using the evaluator's pinned image.
 It refuses linked object store paths and Git alternates. Compressed input,
-expanded input, selected objects and bundle output are capped at 128, 512, 24
-and 16 MiB respectively. The bundle includes the candidate's full reachable
+expanded input, selected objects and bundle output are capped at 256 MiB,
+1 GiB, 24 MiB and 16 MiB respectively. Hash verification uses a private
+scratch file in the output directory, so allow room for the archive copy.
+The bundle includes the candidate's full reachable
 history; keep it private. The snapshot digest identifies the input bytes; it
 is not proof of their origin or of the run's gate result.
 
@@ -82,12 +84,13 @@ staging directory. If the process is killed without a receipt, inspect the
 output before retrying with a fresh filename. A `cleanup_failed` receipt names
 the exact `helper` and Docker `context` to check after Docker recovers. Without
 such a receipt, list export helpers on the same context
-(`docker ps -a --filter label=org.gascity.export.pid`). Inspect the candidate
+(`docker --context "$context" ps -a --filter label=org.gascity.export.pid`). Inspect the candidate
 helper's creation time and PID label. Remove it by container ID only after
 confirming that it belongs to the failed invocation and is no longer in use.
 The receipt is an export record,
 not evidence of gate provenance, oracle acceptance, or authorization to
 publish. Run the evaluator separately against the bundle and the same two SHAs.
+Set `DOCKER_CONTEXT` to the export context if it differs from your default.
 
 ## Synthetic canaries
 
