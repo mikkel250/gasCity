@@ -2,7 +2,7 @@
 
 **Date:** December 20, 2026 · **Applies to:** the rest of Phase 1b and offline Phase 2 preparation (charter §13)
 
-Some roadmap items depend on each other or on the live factory and must run one at a time. Others are offline, touch separate files and can run at the same time without getting in each other's way on this Mac. At the start of each goal, check this table. If two or more parallel lanes are open, either run them as worktree-isolated subagents yourself (within [`AGENTS.md`](../../AGENTS.md) routing and the rules below) or recommend that the owner start separate sessions for them. Update the table when a lane lands or the roadmap changes.
+Some roadmap items depend on each other or on the live factory and must run one at a time. Others are offline, touch separate files and can run at the same time without getting in each other's way on this Mac. At the start of each goal, check this table. If two or more parallel lanes are open, launch them yourself as worktree-isolated subagents, within [`AGENTS.md`](../../AGENTS.md) routing and the rules below. This is the owner's standing preference and needs no further approval. Recommend separate owner-started sessions only when subagents can't do the work, for example when a lane needs the owner's own login. Update the table when a lane lands or the roadmap changes.
 
 ## Serial spine
 
