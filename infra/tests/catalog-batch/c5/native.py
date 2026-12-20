@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Check CLI dispatch on the accepted Catalog C1–C4 prefix."""
+import argparse
+from pathlib import Path
+
+from replay import go_test, require, snapshot, test_outcomes
+
+HERE = Path(__file__).resolve().parent
+TEST = 'catalog_c5_test.go'
+NAME = 'TestCatalogC5'
+BATCH = ('valid-batch', 'mixed-batch', 'empty-batch')
+LEGACY = ('legacy-valid', 'legacy-invalid', 'legacy-no-args')
+CASES = (*BATCH, 'extra-args', *LEGACY)
+PRIOR = {f'TestCatalogC{i}' for i in range(1, 5)}
+ENTRY = '\tos.Exit(run(os.Args[1:], os.Stdout, os.Stderr))'
+
+
+def install(path, original, *, allow_extra=False, ignore_status=False):
+    require(original.count(ENTRY) == 1, 'expected one legacy entrypoint')
+    condition = 'len(os.Args) > 1' if allow_extra else 'len(os.Args) == 2'
+    dispatch = 'os.Exit(runBatch(os.Stdin, os.Stdout, os.Stderr))'
+    if ignore_status:
+        dispatch = 'runBatch(os.Stdin, os.Stdout, os.Stderr)\n\t\treturn'
+    path.write_text(original.replace(ENTRY, f'\tif {condition} && os.Args[1] == "--batch" {{\n'
+                                     f'\t\t{dispatch}\n\t}}\n{ENTRY}'))
+
+
+def verify(source, failing):
+    result = go_test(source)
+    status, _, stderr = result
+    passed = set(test_outcomes(result, 'pass'))
+    failed = set(test_outcomes(result, 'fail')) - {None}
+    expected_fail = {NAME, *(f'{NAME}/{case}' for case in failing)} if failing else set()
+    expected_pass = PRIOR | {f'{NAME}/{case}' for case in CASES if case not in failing}
+    if not failing:
+        expected_pass.add(NAME)
+    require(status == bool(failing) and not stderr and not test_outcomes(result, 'build-fail')
+            and expected_pass <= passed and failed == expected_fail,
+            f'C5 expected failures {failing}, got: {result}')
+
+
+def check_red(source):
+    verify(source, BATCH)
+    path = source / 'main.go'
+    original = path.read_text()
+    install(path, original, ignore_status=True)
+    verify(source, ('mixed-batch',))
+    install(path, original, allow_extra=True)
+    verify(source, ('extra-args',))
+    install(path, original)
+    verify(source, ())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('edit', 'check'))
+    parser.add_argument('stage', choices=('red', 'green'))
+    parser.add_argument('value', help='edit case or candidate SHA')
+    args = parser.parse_args()
+    repo = Path.cwd()
+    try:
+        if args.action == 'edit':
+            if args.stage == 'red':
+                test = (HERE / f'{TEST}.fixture').read_text()
+                if args.value == 'c5-red':
+                    test = test.replace('status != tc.status', '(tc.name != "mixed-batch" && status != tc.status)')
+                (repo / TEST).write_text(test)
+            else:
+                path = repo / 'main.go'
+                install(path, path.read_text(), allow_extra=args.value == 'c5-green')
+        else:
+            with snapshot(repo, args.value) as candidate:
+                if args.stage == 'red':
+                    check_red(candidate)
+                else:
+                    verify(candidate, ())
+    except ValueError as exc:
+        parser.exit(1, f'{exc}\n')
+
+
+if __name__ == '__main__':
+    main()
