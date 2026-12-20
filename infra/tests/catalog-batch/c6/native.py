@@ -72,7 +72,8 @@ def check_green(source, baseline, temp):
     build(source, after)
     near_help = (
         ('--HELP',), ('--Help',), ('-h',), ('-help',), ('---help',),
-        (' --help',), ('--help ',), ('--help\n',), ('--help=',), ('--help=true',), ('--helpx',),
+        (' --help',), ('--help ',), ('\t--help',), ('--help\t',), ('--help\n',), ('--help\r',),
+        ('--help=',), ('--help=true',), ('--helpx',),
         ('--help', 'AA-123'), ('AA-123', '--help'), ('--help', '--batch'),
         ('--help', '--help'), ('--help', ''), ('', '--help'),
     )

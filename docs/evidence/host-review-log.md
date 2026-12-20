@@ -22,6 +22,8 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-19 | #33 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | recheck (frontier → lite, Grok → focused) | 0/0/0/2 / 0 / 0/1/2/0 | 5 of 5: compare legacy CLI with C4, exercise extra-arg side effects at status 2, isolate probe imports, pin build environment, fix this table. Recheck did not clear the PR. | 9m 28s (frontier and CodeRabbit CLI 3m 02s) | `~/.local/state/pi-reviews/gasCity-pr33-20261219T201709/` | Post-merge Opus audit (`36345d3e-587b-453c-b098-ea88818f4a6e`): 0/0/1/3. Direct stream identity, near-miss flags, a stderr-only red fault, and a negative control that reaches the wiring probe. Grok had noted near-miss flags and weak diagnostic assertions but did not retain them as separate findings. None of the original reviewers reported the stream-identity or probe-control gaps. Fixed in #34. |
 | 2026-12-19 | #34 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/0 / 0 (GitHub app; partial coverage) / 0/0/2/0 | 2 of 2: remove the stderr fault's `fmt` dependency and add case and assignment flag variants | 8m 15s (frontier 2m 15s) | `~/.local/state/pi-reviews/gasCity-pr34-20261219T233908/` | |
 
+| 2026-12-20 | #35 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/0 / 0 (GitHub app) / 0/0/1/0 | 1 of 1: cover tab and CR near-matches for `--help` | 10m 20s (frontier 2m 50s) | `~/.local/state/pi-reviews/gasCity-pr35-20261220T013238/` | |
+
 ## History before December 18, 2026
 
 The entries below used the earlier per-attempt receipt format. They are kept as history.
