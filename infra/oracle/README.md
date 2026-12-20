@@ -47,5 +47,6 @@ worker gate provenance or authorization to publish.
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_oracle.py -v
 ```
 
-Run on an idle local Docker daemon. This creates only temporary Git repos and
-runner containers; it does not use live factory resources or hidden cases.
+This creates only temporary Git repos and runner containers; it does not use
+live factory resources or hidden cases. The cleanup canary filters by the
+runner's process label, so another local run does not affect its result.

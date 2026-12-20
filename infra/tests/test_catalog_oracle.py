@@ -13,11 +13,23 @@ RUNNER = ROOT / 'infra/oracle/catalog.py'
 
 
 def run_oracle(bundle, suite, base, candidate):
-    result = subprocess.run(
+    with subprocess.Popen(
         ['python3', str(RUNNER), str(bundle), str(suite), base, candidate],
-        capture_output=True, timeout=150,
-    )
-    return result.returncode, json.loads(result.stdout), result.stderr
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as result:
+        try:
+            stdout, stderr = result.communicate(timeout=150)
+        except subprocess.TimeoutExpired:
+            result.terminate()
+            result.communicate(timeout=20)
+            raise
+    if os.getenv('CATALOG_ORACLE_DOCKER') == '1':
+        containers = subprocess.check_output(
+            ['docker', 'ps', '-aq', '--filter', f'label=org.gascity.oracle.pid={result.pid}'], timeout=15,
+        )
+        if containers:
+            raise AssertionError(f'runner left Docker containers: {containers!r}')
+    return result.returncode, json.loads(stdout), stderr
 
 
 class OracleInputs(unittest.TestCase):
@@ -63,14 +75,6 @@ class DockerCanaries(unittest.TestCase):
              'stdout': self.marker + '\n', 'stderr': ''},
         ]))
         self.suite.chmod(0o600)
-        before = self.containers()
-        self.addCleanup(lambda: self.assertEqual(self.containers() - before, set()))
-
-    @staticmethod
-    def containers():
-        return set(subprocess.check_output(
-            ['docker', 'ps', '-aq', '--filter', 'name=gascity-oracle-'], text=True, timeout=15,
-        ).split())
 
     def git(self, *args):
         return subprocess.check_output(

@@ -180,6 +180,7 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
     name = f'gascity-oracle-{uuid.uuid4().hex}'
     command = [
         'docker', 'create', '-i', '--name', name, '--pull', 'never',
+        '--label', f'org.gascity.oracle.pid={os.getpid()}',
         '--network', 'none', '--read-only', '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges', '--user', '65534:65534',
         '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
