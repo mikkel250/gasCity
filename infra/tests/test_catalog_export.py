@@ -1,5 +1,6 @@
 """Synthetic canaries for the snapshot-only Catalog exporter."""
 import contextlib
+import gzip
 import hashlib
 import io
 import json
@@ -125,6 +126,14 @@ class ExportTests(ExportFixture):
             with self.assertRaisesRegex(exporter['Refused'], 'snapshot_limit'):
                 exporter['objects_from_snapshot'](self.snapshot, digest, selected, self.directory)
 
+    def test_archive_requires_complete_tar_terminator(self):
+        self.archive_entry(f'{OBJECTS}/ab/{"c" * 38}', body=b'object')
+        member = gzip.decompress(self.snapshot.read_bytes())[:1024]
+        for suffix in (b'', b'incomplete', b'x' * 512, bytes(512), bytes(1024) + b'trailing'):
+            with self.subTest(suffix_length=len(suffix)):
+                self.snapshot.write_bytes(gzip.compress(member + suffix))
+                self.refuses('invalid_snapshot')
+
     def test_oversize_object_store_is_refused(self):
         self.archive_entry(f'{OBJECTS}/ab/{"c" * 38}', body=b'x' * (24 * 1024 * 1024))
         self.refuses('snapshot_limit')
@@ -146,7 +155,7 @@ class ExportTests(ExportFixture):
                 self.assertEqual(remove, [*docker, 'rm', '-f', receipt['helper']])
                 self.assertFalse({'--mount', '-v', '--volume', '--volumes-from'}.intersection(create))
 
-    def run_mocked_export(self, **overrides):
+    def run_mocked_export(self, *, real_helper=False, **overrides):
         exporter = self.load_exporter()
         for sig in exporter['STOP_SIGNALS']:
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
@@ -154,11 +163,60 @@ class ExportTests(ExportFixture):
                 str(self.snapshot), str(self.output), 'b' * 40, 'c' * 40]
         with (mock.patch.dict(exporter['export'].__globals__, {
                   'objects_from_snapshot': mock.Mock(), 'docker_json': mock.Mock(return_value={}),
-                  'export_bundle': mock.Mock(return_value=b'synthetic bundle'), **overrides,
+                  'export_bundle': (exporter['export_bundle'] if real_helper else
+                                    mock.Mock(return_value=b'synthetic bundle')), **overrides,
               }), mock.patch.object(sys, 'argv', argv),
               contextlib.redirect_stdout(io.StringIO()) as stdout):
             status = exporter['main']()
         return status, json.loads(stdout.getvalue())
+
+    def test_symlink_loop_is_an_output_refusal(self):
+        resolve = Path.resolve
+
+        def resolve_loop(path, **kwargs):
+            if path == self.directory:
+                raise RuntimeError('synthetic symlink loop')
+            return resolve(path, **kwargs)
+
+        with mock.patch.object(Path, 'resolve', resolve_loop):
+            status, receipt = self.run_mocked_export()
+        self.assertEqual((status, receipt['reason']), (3, 'invalid_output'))
+        self.assertFalse(self.output.exists())
+
+    def test_image_with_declared_volume_is_refused(self):
+        start = mock.Mock()
+        status, receipt = self.run_mocked_export(docker_json=mock.Mock(return_value={'Volumes': {'/data': {}}}),
+                                                 export_bundle=start)
+        self.assertEqual((status, receipt['reason']), (3, 'invalid_sandbox'))
+        start.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_helper_mount_or_wrong_bundle_header_is_refused(self):
+        exporter = self.load_exporter()
+        state = {'Status': 'exited', 'Error': '', 'OOMKilled': False, 'ExitCode': 0}
+        for mounts, reason in (([{'Type': 'volume'}], 'invalid_sandbox'), ([], 'invalid_bundle')):
+            attach = mock.Mock(return_value=(0, b'# wrong bundle header\n', b''))
+            with (self.subTest(reason=reason), tempfile.TemporaryFile() as source,
+                  mock.patch.dict(exporter['export_bundle'].__globals__, {
+                      'docker_json': mock.Mock(side_effect=[mounts, state]), 'bounded_output': attach,
+                  }), mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0))):
+                with self.assertRaisesRegex(exporter['Refused'], reason):
+                    exporter['export_bundle'](['docker'], source, 'b' * 40, 'c' * 40, {})
+            self.assertEqual(attach.call_count, 0 if mounts else 1)
+
+    def test_stop_signal_preserves_cleanup_failure_and_helper(self):
+        def fail_cleanup(command, **_):
+            if 'create' in command:
+                return subprocess.CompletedProcess([], 0)
+            os.kill(os.getpid(), signal.SIGHUP)
+            return subprocess.CompletedProcess([], 1, stderr=b'synthetic Docker failure')
+
+        inspect = mock.Mock(side_effect=[{}, [{'Type': 'volume'}]])
+        with mock.patch.object(subprocess, 'run', side_effect=fail_cleanup) as run:
+            status, receipt = self.run_mocked_export(real_helper=True, docker_json=inspect)
+        self.assertEqual((status, receipt['reason'], receipt['context']), (3, 'cleanup_failed', CONTEXT))
+        self.assertEqual(receipt['helper'], run.call_args.args[0][-1])
+        self.assertFalse(self.output.exists())
 
     def test_stop_signal_at_successful_link_keeps_success_receipt(self):
         link = os.link

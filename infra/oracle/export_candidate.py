@@ -79,6 +79,16 @@ class ExpandedSnapshot:
         return data
 
 
+class StrictTarInfo(tarfile.TarInfo):
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            return super().fromtarfile(archive)
+        except (tarfile.InvalidHeaderError, tarfile.EmptyHeaderError, tarfile.TruncatedHeaderError) as exc:
+            # TarFile.next otherwise treats a bad header after the first member as EOF.
+            raise tarfile.ReadError('invalid snapshot tar header') from exc
+
+
 def objects_from_snapshot(path, digest, destination, destination_dir):
     try:
         with open_regular(path) as handle, tempfile.TemporaryFile(dir=destination_dir) as verified:
@@ -100,7 +110,7 @@ def objects_from_snapshot(path, digest, destination, destination_dir):
             verified.seek(0)
             filter_objects(verified, destination)
         destination.seek(0)
-    except (OSError, EOFError, ValueError, OverflowError, tarfile.TarError, zlib.error):
+    except (OSError, EOFError, ValueError, OverflowError, RecursionError, tarfile.TarError, zlib.error):
         raise Refused('invalid_snapshot') from None
 
 
@@ -109,8 +119,10 @@ def filter_objects(verified, destination):
     size = 0
     with gzip.GzipFile(fileobj=verified) as expanded, tarfile.open(fileobj=destination, mode='w|') as out:
         source = ExpandedSnapshot(expanded)
-        with tarfile.open(fileobj=source, mode='r|') as archive:
+        with tarfile.open(fileobj=source, mode='r|', tarinfo=StrictTarInfo) as archive:
             for entry in archive:
+                if entry.size < 0:
+                    raise Refused('invalid_snapshot')
                 name = entry.name.removeprefix('./')
                 if name == '.':
                     continue
@@ -141,8 +153,14 @@ def filter_objects(verified, destination):
                 clean.mode = 0o600
                 with archive.extractfile(entry) as data:
                     out.addfile(clean, data)
-        while source.read(65536):
-            pass  # Check the gzip trailer within the same expanded-size bound.
+            # TarFile stops at the first zero block. Require the second one,
+            # then consume only zero padding through the checked gzip trailer.
+            end = bytes(tarfile.BLOCKSIZE)
+            if archive.fileobj.read(len(end)) != end:
+                raise Refused('invalid_snapshot')
+            while padding := archive.fileobj.read(65536):
+                if padding.strip(b'\0'):
+                    raise Refused('invalid_snapshot')
     if not size:
         raise Refused('invalid_snapshot')
 
@@ -268,7 +286,7 @@ def main():
     receipt = {'schema': 2, 'image': IMAGE}
 
     def stop_before_commit(signum, frame):
-        if 'bundle_sha256' not in receipt:
+        if not {'bundle_sha256', 'helper'} & receipt.keys():
             interrupted(signum, frame)
 
     for sig in STOP_SIGNALS:
