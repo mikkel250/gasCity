@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Check a synthetic Catalog bundle; optionally open one disposable cross-fork PR."""
+import base64
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from oracle.catalog import (  # noqa: E402
+    IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
+    bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
+)
+
+BASE = '4fd72401957fad4bdd7677ab994d378e644ce267'
+ACTOR, ACTOR_ID = 'mikkel250-alt', 371598472
+REPO = 'gascity-bootstrap-rehearsal-20261220212555-477a79'
+UPSTREAM, UPSTREAM_ID = f'mikkel250/{REPO}', 1504844954
+FORK, FORK_ID = f'{ACTOR}/{REPO}', 1504879255
+FORK_URL = f'https://github.com/{FORK}.git'
+FILES = {'README.md', 'go.mod', 'main.go', 'main_test.go'}
+HISTORY_FILES = FILES | {'synthetic-canary.txt'}
+MAX_COMMITS = 16
+BUNDLE_LIMIT = 16 * 1024 * 1024
+TEXT_LIMIT = 8192
+SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
+
+
+def git_env(home):
+    return dict(PATH=os.environ['PATH'], HOME=str(home), LC_ALL='C', GIT_CONFIG_NOSYSTEM='1',
+                GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0')
+
+
+def git(repo, *args, reason='invalid_bundle', env=None):
+    result = subprocess.run(['git', *args], cwd=repo, env=env or git_env(repo.parent),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=45)
+    if result.returncode:
+        raise Refused(reason)
+    return result.stdout
+
+
+def stage_bundle(args, bundle):
+    try:
+        with open_regular(args.bundle) as source:
+            data = source.read(BUNDLE_LIMIT + 1)
+    except (ValueError, OSError):
+        raise Refused('invalid_bundle') from None
+    if not 0 < len(data) <= BUNDLE_LIMIT:
+        raise Refused('invalid_bundle')
+    if hashlib.sha256(data).hexdigest() != args.bundle_sha256:
+        raise Refused('bundle_hash_mismatch')
+    bundle.write_bytes(data)
+
+
+def text_object(repo, kind, oid):
+    if not 0 < int(git(repo, 'cat-file', '-s', oid)) <= TEXT_LIMIT:
+        raise Refused('unsupported_text')
+    raw = git(repo, 'cat-file', kind, oid)
+    if re.search(rb'[^\t\n\r -~]', raw):
+        raise Refused('unsupported_text')
+    return raw
+
+
+def read_tree(repo, tree):
+    # Flat allowlist: even an empty directory, executable bit or Git metadata
+    # in an intermediate tree is outside this exercise.
+    if int(git(repo, 'cat-file', '-s', tree)) > 512:
+        raise Refused('unsupported_tree')
+    files = {}
+    for entry in git(repo, 'ls-tree', '-z', tree).split(b'\0')[:-1]:
+        match = re.fullmatch(rb'100644 blob ([0-9a-f]{40})\t([a-zA-Z_.-]+)', entry)
+        if not match or (name := match[2].decode()) not in HISTORY_FILES:
+            raise Refused('unsupported_tree')
+        files[name] = text_object(repo, 'blob', match[1].decode())
+    return files
+
+
+def import_history(args, bundle, repo):
+    repo.mkdir()
+    git(repo, 'init', '--bare', '--template=', '--object-format=sha1', '-q')
+    git(repo, 'bundle', 'unbundle', str(bundle))
+    for sha in (BASE, *args.approved):
+        if git(repo, 'cat-file', '-t', sha, reason='sha_mismatch') != b'commit\n':
+            raise Refused('sha_mismatch')
+    history = git(repo, 'rev-list', '--reverse', '--parents', f'--max-count={MAX_COMMITS + 1}',
+                  f'{BASE}..{args.candidate}').decode().splitlines()
+    parents = [BASE, *args.approved[:-1]]
+    if history != [f'{sha} {parent}' for sha, parent in zip(args.approved, parents)]:
+        raise Refused('unapproved_history')
+    if git(repo, 'fsck', '--strict', '--no-reflogs', '--unreachable', args.candidate):
+        raise Refused('invalid_bundle')
+    seed = read_tree(repo, BASE + '^{tree}')
+    if set(seed) != {'README.md'}:
+        raise Refused('wrong_base')
+    inputs = []
+    for sha in args.approved:
+        inputs.append(text_object(repo, 'commit', sha))
+        tree = git(repo, 'rev-parse', sha + '^{tree}').decode().strip()
+        files = read_tree(repo, tree)
+        if files.get('README.md') != seed['README.md']:
+            raise Refused('unsupported_tree')
+        for name, data in files.items():
+            inputs.extend((name.encode(), data))
+    if files.keys() != FILES:
+        raise Refused('incomplete_fixture')
+    return tree, files, inputs
+
+
+SCAN = r'''
+set -eu
+cd /tmp
+tar -xf -
+for file in input-*; do
+    gitleaks stdin --no-banner --no-color --redact --ignore-gitleaks-allow \
+        --report-format json --report-path - --exit-code 23 < "$file"
+done
+'''
+INTEGRATE = r'''
+set -eu
+mkdir /tmp/src
+cd /tmp/src
+tar -xf -
+export HOME=/tmp GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
+export GOTMPDIR=/exec
+gofmt -l main.go main_test.go > /tmp/unformatted
+[ ! -s /tmp/unformatted ]
+exec go test -json -count=1 -timeout=10s -mod=readonly -buildvcs=false .
+'''
+
+
+def sandbox(files, image, script, gate):
+    name = f'gascity-publisher-{uuid.uuid4().hex}'
+    command = ['docker', 'create', '-i', '--name', name, '--pull', 'never',
+               '--label', f'org.gascity.publisher.pid={os.getpid()}',
+               '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+               '--security-opt', 'no-new-privileges', '--user', '65534:65534',
+               '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+               '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777', '--log-driver', 'none']
+    if gate == 'integration':
+        command.extend(['--tmpfs', '/exec:rw,nosuid,nodev,exec,size=128m,mode=1777'])
+    for key in PROXIES:
+        command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
+    command.extend(['--entrypoint', '/bin/sh', image, '-c', script])
+    with tempfile.TemporaryFile() as source:
+        with tarfile.open(fileobj=source, mode='w') as archive:
+            for path, data in files.items():
+                entry = tarfile.TarInfo(path)
+                entry.size = len(data)
+                archive.addfile(entry, io.BytesIO(data))
+        source.seek(0)
+        try:
+            with defer_interrupts():
+                subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               check=True, timeout=15, start_new_session=True)
+            output = bounded_output(['docker', 'start', '-ai', name], source, 100, 256 * 1024,
+                                    (gate + '_timeout', 3), (gate + '_failed', 3))
+            state = json.loads(subprocess.check_output(
+                ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15))
+            if (state['Status'] != 'exited' or state['Error'] or state['OOMKilled']
+                    or state['ExitCode'] != output[0]):
+                raise Refused(gate + '_failed')
+            return output
+        finally:
+            with defer_interrupts():
+                cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                         timeout=15, start_new_session=True)
+                if cleanup.returncode and b'No such container' not in cleanup.stderr:
+                    raise Refused('cleanup_failed')
+
+
+def scan(inputs):
+    # One stdin invocation per input: no diff filtering, filenames, config or
+    # ignore files from the candidate. Check the pinned scanner's byte counts.
+    sources = {f'input-{i:04}': data for i, data in enumerate(inputs)}
+    status, out, log = sandbox(sources, SCANNER, SCAN, 'scanner')
+    if status == 23:
+        raise Refused('secret_found')
+    lines = log.splitlines()
+    if (status or not inputs or out.splitlines() != [b'[]'] * len(inputs)
+            or len(lines) != 2 * len(inputs)):
+        raise Refused('scanner_failed')
+    for data, summary, verdict in zip(inputs, lines[::2], lines[1::2]):
+        count = re.fullmatch(rb'\S+ INF scanned ~(\d+) bytes \(.+\) in \S+', summary)
+        if (not count or int(count[1]) != len(data)
+                or not re.fullmatch(rb'\S+ INF no leaks found', verdict)):
+            raise Refused('scanner_failed')
+
+
+def integrate(files):
+    status, out, _ = sandbox(files, IMAGE, INTEGRATE, 'integration')
+    if status:
+        raise Refused('integration_failed')
+    try:
+        events = [json.loads(line) for line in out.splitlines()]
+        if (not events or events[-1]['Action'] != 'pass' or 'Test' in events[-1]
+                or not any(event['Action'] == 'pass' and event.get('Test') for event in events)):
+            raise Refused('integration_failed')
+    except (ValueError, KeyError, TypeError):
+        raise Refused('integration_failed') from None
+
+
+def oracle_verdict(bundle, suite, base, candidate):
+    runner = Path(__file__).resolve().parents[1] / 'oracle/catalog.py'
+    checked = subprocess.run([sys.executable, '-I', runner, bundle, suite, base, candidate],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    if checked.returncode:
+        raise Refused('oracle_failed')
+    return json.loads(checked.stdout, object_pairs_hook=unique_object)
+
+
+def check(args, bundle, repo, result):
+    if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate, *args.approved)):
+        raise Refused('invalid_sha')
+    if args.base != BASE:
+        raise Refused('wrong_base')
+    if (len(args.approved) > MAX_COMMITS or args.approved[-1] != args.candidate
+            or len(set([BASE, *args.approved])) != len(args.approved) + 1):
+        raise Refused('invalid_approval')
+    result.update(base=BASE, candidate=args.candidate, approved=args.approved)
+    stage_bundle(args, bundle)
+    tree, files, inputs = import_history(args, bundle, repo)
+    result.update(bundle_sha256=args.bundle_sha256, tree=tree)
+    scan(inputs)
+    result.update(scanner=SCANNER, scanned=len(inputs))
+    integrate(files)
+    result.update(integration=IMAGE)
+    verdict = oracle_verdict(bundle, args.suite, BASE, args.candidate)
+    if (not isinstance(verdict, dict) or verdict.get('reason') != 'pass' or verdict.get('base') != BASE
+            or verdict.get('candidate') != args.candidate or verdict.get('tree') != tree
+            or type(verdict.get('total')) is not int or not 0 < verdict['total'] <= 24
+            or type(verdict.get('passed')) is not int or verdict['passed'] != verdict['total']
+            or not re.fullmatch(r'[0-9a-f]{64}', verdict.get('suite_sha256', ''))):
+        raise Refused('oracle_failed')
+    result.update(oracle_passed=verdict['total'], suite_sha256=verdict['suite_sha256'])
+
+
+def publisher_token():
+    # Never use an ambient GH_TOKEN, the active account or a Git credential helper.
+    token = subprocess.check_output(
+        ['gh', 'auth', 'token', '--hostname', 'github.com', '--user', ACTOR],
+        env=dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], GH_PROMPT_DISABLED='1'),
+        stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).decode('ascii').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_]+', token):
+        raise Refused('credential_error')
+    return token
+
+
+def api(token, path, body=None):
+    connection = http.client.HTTPSConnection('api.github.com', timeout=20)
+    try:
+        connection.request('GET' if body is None else 'POST', path, None if body is None else json.dumps(body),
+                           headers={'User-Agent': 'gascity-synthetic-publisher', 'Authorization': 'Bearer ' + token,
+                                    'Content-Type': 'application/json', 'Accept': 'application/vnd.github+json'})
+        response = connection.getresponse()
+        if response.status == 404 and body is None:
+            return None
+        if response.status != (200 if body is None else 201):
+            raise Refused('transport_error')
+        return json.loads(response.read(1024 * 1024), object_pairs_hook=unique_object)
+    finally:
+        connection.close()
+
+
+def verify_actor(user):
+    if not user or user.get('login') != ACTOR or user.get('id') != ACTOR_ID:
+        raise Refused('wrong_actor')
+
+
+def verify_ref(token, repository, branch, sha):
+    ref = api(token, f'/repos/{repository}/git/ref/heads/{branch}')
+    if (not ref or ref['ref'] != f'refs/heads/{branch}' or ref['object']['type'] != 'commit'
+            or ref['object']['sha'] != sha):
+        raise Refused('base_drift' if branch == 'main' else 'head_mismatch')
+
+
+def push(repo, token, branch, candidate):
+    # Use exactly the token just verified against /user. Git reads this scoped
+    # header from its private environment, not argv, a helper or a config file.
+    basic = base64.b64encode(f'{ACTOR}:{token}'.encode()).decode()
+    env = dict(git_env(repo.parent), GIT_CONFIG_COUNT='1',
+               GIT_CONFIG_KEY_0=f'http.{FORK_URL}.extraHeader',
+               GIT_CONFIG_VALUE_0='Authorization: Basic ' + basic)
+    ref = 'refs/heads/' + branch
+    out = git(repo, '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
+              'push', '--porcelain', '--no-follow-tags', '--no-recurse-submodules',
+              f'--force-with-lease={ref}:', FORK_URL, f'{candidate}:{ref}',
+              env=env, reason='push_failed')
+    if f'*\t{candidate}:{ref}\t[new branch]'.encode() not in out.splitlines():
+        raise Refused('creation_unconfirmed')
+
+
+def publish(repo, result):
+    token = publisher_token()
+    verify_actor(api(token, '/user'))
+    for name, repo_id, fork in ((UPSTREAM, UPSTREAM_ID, False), (FORK, FORK_ID, True)):
+        metadata = api(token, f'/repos/{name}')
+        if (not metadata or metadata['id'] != repo_id or metadata['full_name'] != name
+                or metadata['default_branch'] != 'main' or metadata['fork'] is not fork
+                or metadata['permissions']['push'] is not fork
+                or fork and metadata['parent']['id'] != UPSTREAM_ID):
+            raise Refused('wrong_repository')
+    branch = 'synthetic-' + uuid.uuid4().hex
+    if api(token, f'/repos/{FORK}/git/ref/heads/{branch}') is not None:
+        raise Refused('branch_exists')
+    verify_ref(token, FORK, 'main', BASE)
+    verify_ref(token, UPSTREAM, 'main', BASE)
+    verify_actor(api(token, '/user'))
+    result.update(actor=ACTOR, fork=FORK, upstream=UPSTREAM, branch=branch, state='push_unconfirmed')
+    candidate = result['candidate']
+    push(repo, token, branch, candidate)
+    result['state'] = 'branch_created'
+    verify_ref(token, FORK, branch, candidate)
+    verify_ref(token, UPSTREAM, 'main', BASE)
+    result['state'] = 'pr_unconfirmed'
+    created = api(token, f'/repos/{UPSTREAM}/pulls', {
+        'head': f'{ACTOR}:{branch}', 'base': 'main', 'maintainer_can_modify': False,
+        'title': 'Synthetic Catalog publisher rehearsal',
+        'body': 'Disposable integration check. Leave this PR open and unmerged.',
+    })
+    number = created['number']
+    if type(number) is not int or number <= 0:
+        raise Refused('pr_mismatch')
+    result['number'] = number
+    verify_ref(token, UPSTREAM, 'main', BASE)
+    verify_ref(token, FORK, 'main', BASE)
+    pr = api(token, f'/repos/{UPSTREAM}/pulls/{number}')
+    verify_actor(pr['user'])
+    base, head = pr['base'], pr['head']
+    if (pr['number'] != number or pr['state'] != 'open' or pr['merged'] is not False
+            or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False
+            or base['repo']['id'] != UPSTREAM_ID or base['ref'] != 'main' or base['sha'] != BASE
+            or head['repo']['id'] != FORK_ID or head['ref'] != branch or head['sha'] != candidate):
+        raise Refused('pr_mismatch')
+    result.update(state='open_pr', url=f'https://github.com/{UPSTREAM}/pull/{number}')
+
+
+def run(argv):
+    parser = VerdictParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--bundle-sha256', required=True)
+    parser.add_argument('--approved', action='append', required=True, help='one trusted SHA per commit, oldest first')
+    parser.add_argument('--publish', action='store_true', help='create a fork branch and open one PR')
+    parser.add_argument('bundle', type=Path)
+    parser.add_argument('suite', type=Path, help='private file with public synthetic cases only')
+    parser.add_argument('base')
+    parser.add_argument('candidate')
+    result = dict(schema=1, state='not_published')
+    failure = 'infra_error'
+    try:
+        args = parser.parse_args(argv)
+        with tempfile.TemporaryDirectory(prefix='gascity-publisher-') as scratch:
+            root = Path(scratch).resolve()
+            repo = root / 'repo'
+            check(args, root / 'input.bundle', repo, result)
+            if args.publish:
+                failure = 'transport_error'
+                publish(repo, result)
+            else:
+                result['state'] = 'checked'
+        result['reason'] = 'pass'
+    except Refused as exc:
+        result['reason'] = exc.reason
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,
+            subprocess.SubprocessError, http.client.HTTPException):
+        result['reason'] = failure
+    return result
+
+
+if __name__ == '__main__':
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, interrupted)
+    receipt = run(sys.argv[1:])
+    print(json.dumps(receipt, sort_keys=True))
+    raise SystemExit(0 if receipt['reason'] == 'pass' else 3)
