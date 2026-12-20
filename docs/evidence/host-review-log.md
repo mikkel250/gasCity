@@ -25,6 +25,7 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-20 | #35 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/0 / 0 (GitHub app) / 0/0/1/0 | 1 of 1: cover tab and CR near-matches for `--help` | 10m 20s (frontier 2m 50s) | `~/.local/state/pi-reviews/gasCity-pr35-20261220T013238/` | |
 
 | 2026-12-20 | #36 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full | 0/0/4/0 / 0 (CLI) / 0/2/5/0 | 10 of 11 addressed: verdict contract, proxy isolation, separate deadlines, bounded cleanup, checkout identity, and docs. Declined the sandbox-equivalence requirement; the oracle certifies only observed cases. | 26m 36s (frontier 22m 28s) | `~/.local/state/pi-reviews/gasCity-pr36-20261220T022235/` | |
+| 2026-12-20 | #36 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | full, frontier only | 0/0/4/1 / skipped / skipped | Reviewed `3d02bb9`, before `75d7a90`: four fixed (proxies, deadlines, cleanup, and JSON on invalid CLI use). The fifth, the differing executable name, falls under the PR's recorded decision to certify observed behavior in the oracle environment rather than sandbox equivalence. Not a final-head recheck. | 24m 10s | `~/.local/state/pi-reviews/gasCity-pr36-20261220T024359/` | |
 
 ## History before December 18, 2026
 
