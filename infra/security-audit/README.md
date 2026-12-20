@@ -12,7 +12,7 @@ A host-side, scheduled audit of this repository with [cloudflare/security-audit-
 
 The upstream planner never reviews files under test directories, so `infra/tests/` (including the merge-gate scripts `security-scan.sh` and `compose-policy.py`) is outside this audit. Changes there follow the PR policy in `AGENTS.md`: loosening a scan or touching `compose-policy.py` or its Compose snapshot is owner-merge, while adding scanners, rules or self-test cases is an ordinary PR. `review-pr --full` applies only to its own scope in `AGENTS.md`.
 
-Only one audit runs at a time: `run-audit` holds a kernel lock (`lockf`) on `~/.local/state/security-audit/.lock`, which the system releases when the process ends, even after a crash.
+Only one audit runs at a time: `run-audit` holds a kernel lock (`lockf`) on `~/.local/state/security-audit/.lock`, which the system releases when the process ends, even after a crash. The lock doesn't cover the Docker daemon, so `run-audit` also refuses to start while a container from the audit image is still running, for example after the launcher was killed. Git network steps (skill clone, `origin` fetch) are non-interactive and time out after 10 minutes, so a stalled fetch can't hold the lock. Each run gets its own directory, even when two start in the same second.
 
 Offline tests: `bash infra/tests/security-audit-unit.sh`.
 
@@ -34,7 +34,7 @@ security add-generic-password -a "$USER" -s gascity-security-audit-claude -w
 
 The container has open network egress (upstream default). It holds the token but no repository write access and no host home or Docker socket. While it runs, anyone who can run `docker inspect` on the local Docker Desktop engine can read the token from the container's environment; on this single-user Mac that is the owner. `run-audit` uses the `docker` engine and the image ID recorded from its own build, and refuses to run unless the selected context (`desktop-linux`, or `SECURITY_AUDIT_DOCKER_CONTEXT`) points at Docker Desktop's local socket; it checks this before the build and before reading the Keychain. The staged repository holds only `origin/main` and its history, with no other branches, tags or remotes from the checkout.
 
-Agents run in batches of 4, each batch a separate `run-agents.cjs` call: upstream drains its whole queue before it reports a failure, so batching caps how many agents start after a provider error. Completeness is read from the merge outputs (`report/findings.json`, `report/cross-unit.json`), not from the final report's gap list: a unit not reviewed, a finding without a verdict, or a check prompt without a usable reply writes `out/INCOMPLETE` and keeps the old baseline. The final report's gaps are informational, since this pipeline skips some passes on purpose.
+Agents run in batches of 4, each batch a separate `run-agents.cjs` call: upstream drains its whole queue before it reports a failure, so batching caps how many agents start after a provider error. Completeness is read from the merge outputs (`report/findings.json`, `report/cross-unit.json`), not from the final report's gap list: a unit not reviewed, a finding without a verdict, a check prompt without a usable reply, or a cross-unit item left unanswered writes `out/INCOMPLETE` and keeps the old baseline. The unit-review part is checked before the cross-unit pass, so an incomplete unit review stops before spending more agents. The final report's gaps are informational, since this pipeline skips some passes on purpose.
 
 ## Commands
 

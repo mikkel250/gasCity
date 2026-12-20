@@ -23,6 +23,10 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 export PATH="${SECURITY_AUDIT_TEST_PATH:+$SECURITY_AUDIT_TEST_PATH:}/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 die() { printf 'run-audit: %s\n' "$*" >&2; exit 2; }
+# Network Git runs while the audit lock is held: no prompts, and a time limit so a
+# stalled clone or fetch can't block later runs.
+export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=30"
+netgit() { timeout "${SECURITY_AUDIT_TEST_GIT_TIMEOUT:-600}" git "$@" || die "git $* failed or timed out"; }
 
 mode=scheduled dry=0
 for arg in "$@"; do
@@ -57,24 +61,26 @@ if [[ -n ${SECURITY_AUDIT_TEST_SKILL_DIR:-} ]]; then
 elif [[ ! -d $skill ]]; then
     tmp="$STATE/.skill-tmp"
     rm -rf "$tmp"
-    git clone --quiet "$SKILL_REPO" "$tmp"
+    netgit clone --quiet "$SKILL_REPO" "$tmp"
     git -C "$tmp" checkout --quiet --detach "$SKILL_SHA"
     mv "$tmp" "$skill"
 fi
 if [[ -z ${SECURITY_AUDIT_TEST_SKILL_DIR:-} ]]; then
     [[ $(git -C "$skill" rev-parse HEAD) == "$SKILL_SHA" ]] || die "skill copy is not at $SKILL_SHA"
-    [[ -z $(git -C "$skill" status --porcelain) ]] || die "skill copy has local changes: $skill"
+    skill_status=$(git -C "$skill" status --porcelain) || die "cannot read the skill copy status: $skill"
+    [[ -z $skill_status ]] || die "skill copy has local changes: $skill"
 fi
 
 image="gascity-security-audit:${SKILL_SHA:0:12}-claude-$CLAUDE_CODE_VERSION"
 
 # A fresh repository holding only origin/main and its history (a worktree's .git
 # points outside the mount): no other local branches, tags or remotes reach the container.
-git -C "$CHECKOUT" fetch --quiet origin main
+netgit -C "$CHECKOUT" fetch --quiet origin main
 commit=$(git -C "$CHECKOUT" rev-parse origin/main)
-run="$STATE/runs/$(date +%Y%m%d-%H%M%S)-$mode-${commit:0:8}"
+mkdir -p "$STATE/runs"
+run=$(mktemp -d "$STATE/runs/$(date +%Y%m%d-%H%M%S)-$mode-${commit:0:8}-XXXX")
 out="$run/out"
-mkdir -p "$out"
+mkdir "$out"
 git init --quiet "$run/repo"
 git -C "$run/repo" fetch --quiet --no-tags "$CHECKOUT" "$commit"
 rm -f "$run/repo/.git/FETCH_HEAD"
@@ -108,6 +114,10 @@ if [[ ! $image_id == sha256:* ]] || ! docker image inspect "$image_id" >/dev/nul
     image_id=$(cat "$id_file")
 fi
 [[ $image_id == sha256:* ]] || die "no image ID recorded in $id_file"
+# The lock covers this launcher, not the daemon: a container left running after a
+# lost client would overlap this run on the same subscription.
+running=$(docker ps -q --filter "ancestor=$image_id") || die "cannot list running containers"
+[[ -z $running ]] || die "an audit container is still running ($running): inspect it before starting another"
 
 # Subscription token only. Metered API keys never reach the container.
 set +x

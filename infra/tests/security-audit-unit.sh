@@ -38,12 +38,12 @@ case $script in
     printf '{"summary":{"units":{"failed":%s},"second_check":%s}}\n' "${FAKE_UNITS_FAILED:-0}" "$sc" > "$out/findings.json"
     check=$(arg --check-packets "$@")
     if [[ -n $check ]]; then mkdir -p "$check"; echo x > "$check/check-001.md"; fi
-    exit 0 ;;
+    exit "${FAKE_MERGE_RC:-0}" ;;
   cross-unit.cjs)
     out=$(arg --out "$@"); check=$(arg --check-packets "$@")
     if [[ -n $(arg --verdicts "$@") ]]; then
         xc='{"checked":1,"missing":0,"outputs_missing":[]}'
-        printf '{"summary":{"missing":0},"second_check":%s}\n' "${FAKE_X_CHECK:-$xc}" > "$out/cross-unit.json"
+        printf '{"summary":{"missing":0,"unanswered":%s},"second_check":%s}\n' "${FAKE_X_UNANSWERED:-0}" "${FAKE_X_CHECK:-$xc}" > "$out/cross-unit.json"
     fi
     if [[ -z $(arg --packets "$@") ]]; then mkdir -p "$out"; echo x > "$out/x001.md"; fi
     if [[ -n $check ]]; then mkdir -p "$check"; echo x > "$check/check-001.md"; fi
@@ -79,6 +79,14 @@ pipeline gaps full FAKE_FINAL_RC=3 FAKE_GAPS='["The variant search did not run: 
 [[ $rc == 0 && ! -e $out/INCOMPLETE ]] || fail "report gaps alone should not fail the run, rc=$rc"
 pipeline unchecked full FAKE_UNIT_CHECK='{"checked":9,"missing":1,"outputs_missing":[]}'
 [[ $rc == 76 ]] && grep -q 'unit review: 1 findings without a verdict' "$out/INCOMPLETE" || fail "missing verdict should fail, rc=$rc"
+grep -q 'cross-unit.cjs' "$out/calls" && fail "cross-unit dispatched after missing unit verdicts"
+pipeline xunanswered full FAKE_X_UNANSWERED=2
+[[ $rc == 76 ]] && grep -q 'cross-unit: 2 items not answered' "$out/INCOMPLETE" || fail "unanswered cross-unit items should fail, rc=$rc"
+pipeline mergefail full FAKE_MERGE_RC=3
+[[ $rc == 75 ]] && grep -q 'merge exit 3' "$out/STOPPED" || fail "merge failure not stopped, rc=$rc"
+[[ $(grep -c 'merge-units.cjs' "$out/calls") == 1 ]] || fail "merged again after a failed merge"
+grep -q 'run-agents.cjs .*/check ' "$out/calls" && fail "second check dispatched after a failed merge"
+grep -q 'cross-unit.cjs' "$out/calls" && fail "cross-unit dispatched after a failed merge"
 pipeline xunchecked full FAKE_X_CHECK='{"checked":0,"missing":0,"outputs_missing":[{"name":"check-001"}]}'
 [[ $rc == 76 ]] && grep -q 'cross-unit: 1 check prompts' "$out/INCOMPLETE" || fail "cross-unit check without reply should fail, rc=$rc"
 pipeline failedunit full FAKE_UNITS_FAILED=2
@@ -144,14 +152,15 @@ if [[ $1 == build ]]; then
     while (($#)); do [[ $1 == --iidfile ]] && echo sha256:feedface > "$2"; shift; done; exit 0
 fi
 [[ "$1 $2 $3" == "image inspect sha256:feedface" ]] && exit 0
+[[ $1 == ps ]] && { echo "${FAKE_RUNNING:-}"; exit 0; }
 exit 1
 EOF
-printf '#!/bin/sh\n[ -n "${FAKE_TOKEN:-}" ] || exit 44\necho "$FAKE_TOKEN"\n' > "$work/fakes/security"
+printf '#!/bin/sh\necho read >> "$(dirname "$0")/security.calls"\n[ -n "${FAKE_TOKEN:-}" ] || exit 44\necho "$FAKE_TOKEN"\n' > "$work/fakes/security"
 chmod +x "$work/fakes/docker" "$work/fakes/security"
 
 audit() {  # audit <state> [args] -- env vars come from the caller
     set +e
-    SECURITY_AUDIT_TEST_PATH="$work/fakes" SECURITY_AUDIT_TEST_SKILL_DIR="$work/skill" \
+    SECURITY_AUDIT_TEST_PATH="${TEST_PATH:-$work/fakes}" SECURITY_AUDIT_TEST_SKILL_DIR="${TEST_SKILL-$work/skill}" \
         GASCITY_CHECKOUT="$work/checkout" SECURITY_AUDIT_STATE="$1" ANTHROPIC_API_KEY=metered OPENAI_API_KEY=metered \
         CONTAINER_ENGINE=podman DOCKER_CONTEXT=remote \
         bash ${TRACE:+-x} infra/security-audit/run-audit "${@:2}" > "$work/audit.out" 2>&1
@@ -179,11 +188,40 @@ grep -q "$side" "$work"/s2/runs/*/commits-seen && fail "a local-only branch reac
 [[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "image not built once"
 FAKE_TOKEN=tok SECURITY_AUDIT_EFFORT=medium audit "$work/s2" --scheduled
 grep -q effort=medium "$(ls -d "$work"/s2/runs/*-incremental-* | tail -1)/env-seen" || fail "effort override not forwarded"
+[[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "recorded image not reused"
+grep -q -- '-incremental-' <<< "$(ls "$work/s2/runs")" || fail "scheduled run after a full run this month is not incremental"
+rm -f "$work/fakes/security.calls"
 SECURITY_AUDIT_DOCKER_CONTEXT=remote FAKE_TOKEN=tok audit "$work/s4" --full
 [[ $rc == 2 ]] && grep -q "not the local Docker Desktop engine" "$work/audit.out" || fail "remote context accepted (rc=$rc)"
 [[ -z $(ls "$work"/s4/runs/*/env-seen 2>/dev/null) ]] || fail "audit ran on a remote context"
-[[ $(grep -c '^build' "$work/fakes/docker.calls") == 1 ]] || fail "recorded image not reused"
-grep -q -- '-incremental-' <<< "$(ls "$work/s2/runs")" || fail "scheduled run after a full run this month is not incremental"
+[[ ! -e $work/fakes/security.calls ]] || fail "Keychain read for a remote context"
+FAKE_RUNNING=c0ffee FAKE_TOKEN=tok audit "$work/s4" --full
+[[ $rc == 2 ]] && grep -q "still running (c0ffee)" "$work/audit.out" || fail "started beside a running audit container (rc=$rc)"
+[[ ! -e $work/fakes/security.calls ]] || fail "Keychain read while an audit container runs"
+
+# Two runs in the same second get separate directories.
+audit "$work/s7" --full --dry-run; audit "$work/s7" --full --dry-run
+[[ $(find "$work/s7/runs" -mindepth 1 -maxdepth 1 -type d | wc -l) -eq 2 ]] || fail "run directories collide"
+
+# The pinned skill copy: a failed status check is not a clean copy. A stalled fetch times out.
+sha=$(sed -n 's/^SKILL_SHA=//p' infra/security-audit/run-audit)
+mkdir -p "$work/s8/skill-$sha/containers" "$work/gitfake"
+cp "$work/skill/containers/run.sh" "$work/s8/skill-$sha/containers/"
+cat > "$work/gitfake/git" <<EOF
+#!/bin/bash
+if [[ \$2 == "$work/s8/skill-$sha" ]]; then
+    [[ \$3 == rev-parse ]] && { echo $sha; exit 0; }
+    [[ \$3 == status ]] && exit 128
+fi
+[[ -n \${FAKE_STALL:-} && " \$* " == *" fetch "* ]] && exec sleep 30
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$work/gitfake/git"
+TEST_PATH="$work/gitfake:$work/fakes" TEST_SKILL='' FAKE_TOKEN=tok audit "$work/s8" --full
+[[ $rc == 2 ]] && grep -q "cannot read the skill copy status" "$work/audit.out" || fail "failed skill status accepted (rc=$rc)"
+[[ ! -e $work/fakes/security.calls ]] || fail "Keychain read with an unchecked skill copy"
+SECURITY_AUDIT_TEST_GIT_TIMEOUT=2 TEST_PATH="$work/gitfake:$work/fakes" FAKE_STALL=1 FAKE_TOKEN=tok audit "$work/s9" --full
+[[ $rc == 2 ]] && grep -q "failed or timed out" "$work/audit.out" || fail "stalled fetch not bounded (rc=$rc)"
 
 mkdir -p "$work/s3"; echo old > "$work/s3/baseline.json"
 FAKE_TOKEN=tok FAKE_STOPPED=1 FAKE_RUN_RC=75 audit "$work/s3" --incremental
