@@ -248,21 +248,60 @@ FAKE_TOKEN=tok audit "$work/s6" --full
 [[ $rc == 1 && ! -e $work/s6/last-full-month ]] || fail "directory at the baseline path accepted (rc=$rc)"
 
 # --- install-schedule -----------------------------------------------------------
-mkdir -p "$work/home" "$work/lbin"
-printf '#!/bin/sh\necho "$@" >> "%s/launchctl.calls"\n' "$work" > "$work/lbin/launchctl"
-printf '#!/bin/sh\nexit 0\n' > "$work/lbin/plutil"
-chmod +x "$work/lbin/launchctl" "$work/lbin/plutil"
-HOME="$work/home" PATH="$work/lbin:$PATH" GASCITY_CHECKOUT="$work/a&b" SECURITY_AUDIT_MODEL=m1 \
-    infra/security-audit/install-schedule > /dev/null
-plist="$work/home/Library/LaunchAgents/com.gascity.security-audit.plist"
-grep -q "$work/home/.local/state/security-audit/bin/run-audit" "$plist" || fail "plist does not point at the installed copy"
-[[ -x $work/home/.local/state/security-audit/bin/run-audit ]] || fail "run-audit not installed"
-grep -q bootstrap "$work/launchctl.calls" || fail "job not loaded"
+home="$work/test home"
+mkdir -p "$home" "$work/lbin" "$work/src"
+cat > "$work/lbin/launchctl" <<'EOF'
+#!/bin/sh
+echo "$@" >> "$HOME/launchctl.calls"
+case $1 in
+    print) test -f "$HOME/loaded" ;;
+    bootstrap) test -z "${FAIL_BOOTSTRAP:-}" && touch "$HOME/loaded" ;;
+    bootout) rm -f "$HOME/loaded" ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$work/lbin/launchctl"
+cp infra/security-audit/install-schedule "$work/src/"
+schedule() {
+    HOME="$home" PATH="$work/lbin:$PATH" GASCITY_CHECKOUT="$work/a&b" SECURITY_AUDIT_MODEL=m1 \
+        "$work/src/install-schedule" "$@" > /dev/null
+}
+# A launcher reads its sibling pipeline late, just as run-audit does after fetching Git.
+printf '#!/bin/bash\necho "v1 $1 $(cat "$(dirname "$0")/pipeline.sh")"\n' > "$work/src/run-audit"
+echo v1 > "$work/src/pipeline.sh"
+schedule
+plist="$home/Library/LaunchAgents/com.gascity.security-audit.plist"
+launcher="$home/.local/state/security-audit/bin/run-audit"
+grep -Fq "$launcher" "$plist" || fail "plist does not point at the installed copy"
+[[ -f $home/loaded && $("$launcher" --scheduled) == 'v1 --scheduled v1' ]] || fail "job not installed"
 grep -q "<key>GASCITY_CHECKOUT</key><string>$work/a&amp;b</string>" "$plist" || fail "checkout path not persisted"
 grep -q "<key>SECURITY_AUDIT_STATE</key>" "$plist" || fail "state path not persisted"
 grep -q "<key>SECURITY_AUDIT_MODEL</key><string>m1</string>" "$plist" || fail "model override not persisted"
 grep -q "SECURITY_AUDIT_DOCKER_CONTEXT" "$plist" && fail "unset override persisted"
-HOME="$work/home" PATH="$work/lbin:$PATH" infra/security-audit/install-schedule --uninstall > /dev/null
-[[ ! -e $plist ]] || fail "uninstall left the plist"
+cp "$launcher" "$work/previous"
+cp "$plist" "$work/previous.plist"
+: > "$home/launchctl.calls"
+printf '#!/bin/bash\necho "v2 $1 $(cat "$(dirname "$0")/pipeline.sh")"\n' > "$work/src/run-audit"
+rm "$work/src/pipeline.sh"
+if schedule 2>/dev/null; then fail "incomplete release installed"; fi
+[[ $("$launcher" --scheduled) == 'v1 --scheduled v1' ]] || fail "failed refresh exposed mixed scripts"
+echo v2 > "$work/src/pipeline.sh"
+FAIL_BOOTSTRAP=1 schedule || fail "refresh tried to bootstrap a loaded job"
+[[ $("$launcher" --scheduled) == 'v2 --scheduled v2' ]] || fail "refresh did not publish both scripts"
+[[ $("$work/previous" --scheduled) == 'v1 --scheduled v1' ]] || fail "refresh changed a previous release"
+if SECURITY_AUDIT_EFFORT=medium schedule 2>/dev/null; then fail "silently changed a loaded job"; fi
+cmp -s "$plist" "$work/previous.plist" || fail "refresh changed the loaded plist"
+grep -Eq '^(bootout|bootstrap) ' "$home/launchctl.calls" && fail "refresh interrupted registration"
+[[ -f $home/loaded ]] || fail "refresh left the job unloaded"
+lockf -k -t 0 "$home/Library/LaunchAgents/.com.gascity.security-audit.lock" \
+    env HOME="$home" PATH="$work/lbin:$PATH" "$work/src/install-schedule" --uninstall 2>/dev/null \
+    && fail "uninstall raced an installer"
+[[ -f $home/loaded ]] || fail "concurrent uninstall removed the job"
+rm "$home/loaded"
+if FAIL_BOOTSTRAP=1 schedule 2>/dev/null; then fail "failed registration reported success"; fi
+schedule
+[[ -f $home/loaded ]] || fail "unloaded job not restored"
+schedule --uninstall
+[[ ! -e $plist && ! -e $home/loaded ]] || fail "uninstall left the job installed"
 
 echo "security-audit-unit: ok"

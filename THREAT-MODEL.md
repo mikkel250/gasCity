@@ -31,7 +31,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 
 ## Not wanted
 - N1 Hardening gaps that need hostile multi-tenant isolation (per-worker UID or container, protecting Cursor `auth.json` from the worker itself). Reason: accepted for trusted owner repositories in Phases 1–3. Source: charter §4.1 "Trust model (Decision — Option C)".
-- N2 Defects in `docs/`, plans, handoffs and evidence records. Reason: do not ship and execute nothing. Source: owner instruction to treat pre-2026-12-17 documents as history (`AGENTS.md`).
+- N2 Defects confined to historical plans, handoffs and evidence written before 2026-12-17. Reason: `AGENTS.md` treats those documents as history. Current security procedures remain in scope, including the required snapshot and hash verification in `docs/OPERATOR_POLICY.md`.
 - N3 Denial of service by the host operator (P5) against their own factory. Reason: trusted principal; factory state is disposable. Source: `AGENTS.md`, "Operating mode".
 
 ## Validation
@@ -57,7 +57,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - input: worker process exit codes and output, profile JSON, agent prompts
 - invariants:
   - I4 Workers run `composer-2.5` from the versioned profile; no fallback model. Enforced: `profiles/composer-pilot-v1.json`, `infra/pilot-profile/validate-profile.py`.
-  - I5 A nonzero CLI exit latches a hold and suspends the city before GC can retry. Exit statuses 130, 137 and 143 (process termination) are not latched: the guard removes `inflight` and returns the status. Enforced by `/opt/factory/pilot-workflow/cursor-guard`, the provider command required by `infra/pilot-profile/validate-profile.py`. The opt-in `worker-guard` target in `infra/Dockerfile` installs it from `infra/experimental/cursor-guard`. The `candidate` target in `infra/worker-guard-exact/Dockerfile` installs the same guard, and the Option C image inherits that copy.
+  - I5 On a nonzero CLI exit, `cursor-guard` latches a hold that blocks later guarded invocations. City suspension is best effort: if `gc suspend` fails, the hold remains but the city may still be running. Exit statuses 130, 137 and 143 (process termination) are exceptions: the guard removes `inflight` and returns the status without latching a hold. Enforced by `/opt/factory/pilot-workflow/cursor-guard`, the provider command required by `infra/pilot-profile/validate-profile.py`. The opt-in `worker-guard` target in `infra/Dockerfile` installs it from `infra/experimental/cursor-guard`. The `candidate` target in `infra/worker-guard-exact/Dockerfile` installs the same guard, and the Option C image inherits that copy.
 - sinks: `cursor-agent` invocation, `gc suspend`, files under `/factory/city/.gc/runtime/`.
 
 ### S3 Container and image boundary

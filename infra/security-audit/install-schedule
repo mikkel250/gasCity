@@ -10,19 +10,23 @@ checkout=${GASCITY_CHECKOUT:-$HOME/coding/gasCity}
 xml() { local s=${1//&/&amp;}; s=${s//</&lt;}; printf '%s' "${s//>/&gt;}"; }
 here=$(cd "$(dirname "$0")" && pwd -P)
 
+# Serialize changes to this label even if two installs use different state paths.
+mkdir -p "$HOME/Library/LaunchAgents"
+if [[ -z ${SECURITY_AUDIT_INSTALL_LOCKED:-} ]]; then
+    SECURITY_AUDIT_INSTALL_LOCKED=1 exec lockf -k -t 0 "$HOME/Library/LaunchAgents/.$label.lock" "$0" "$@"
+fi
+domain="gui/$(id -u)"
 if [[ ${1:-} == --uninstall ]]; then
-    launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    launchctl bootout "$domain/$label" 2>/dev/null || true
     rm -f "$plist"
     echo "removed $label"
     exit 0
 fi
 
-mkdir -p "$state/bin" "$HOME/Library/LaunchAgents"
-install -m 0755 "$here/run-audit" "$state/bin/run-audit"
-install -m 0644 "$here/pipeline.sh" "$state/bin/pipeline.sh"
-
 # Sunday 03:30 local time. launchd runs a missed slot at next wake.
-cat > "$plist" <<EOF
+candidate=$(mktemp "$HOME/Library/LaunchAgents/.$label.XXXXXXXX")
+trap 'rm -f "$candidate"' EXIT
+cat > "$candidate" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -46,7 +50,28 @@ cat > "$plist" <<EOF
 </dict>
 </plist>
 EOF
-plutil -lint "$plist" >/dev/null
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$plist"
+plutil -lint "$candidate" >/dev/null
+loaded=0
+if launchctl print "$domain/$label" >/dev/null 2>&1; then
+    loaded=1
+    if ! cmp -s "$candidate" "$plist"; then
+        echo 'Job settings differ. When idle, run install-schedule --uninstall before changing settings.' >&2
+        exit 1
+    fi
+fi
+
+# Publish one entry point. Its absolute exec path pins the lockf re-exec and
+# the later pipeline copy to the same release, even during another refresh.
+mkdir -p "$state/bin"
+release=$(mktemp -d "$state/bin/release.XXXXXXXX")
+install -m 0755 "$here/run-audit" "$release/run-audit"
+install -m 0644 "$here/pipeline.sh" "$release/pipeline.sh"
+printf '#!/bin/bash\nexec %q "$@"\n' "$release/run-audit" > "$release/entry"
+chmod 0755 "$release/entry"
+mv -f "$release/entry" "$state/bin/run-audit"
+
+if (( ! loaded )); then
+    mv -f "$candidate" "$plist"
+    launchctl bootstrap "$domain" "$plist"
+fi
 echo "installed $label: Sundays 03:30, log $state/launchd.log"

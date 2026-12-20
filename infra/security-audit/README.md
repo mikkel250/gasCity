@@ -6,7 +6,7 @@ A host-side, scheduled audit of this repository with [cloudflare/security-audit-
 
 - `run-audit` (host): clones `origin/main` into `~/.local/state/security-audit/runs/<time>-<mode>-<commit>/`, builds the upstream container image with a pinned Claude Code, and runs `pipeline.sh` inside it through the upstream `containers/run.sh`. The repository is mounted read-only; output stays in that run directory and never in Git.
 - `pipeline.sh` (container): a deterministic driver, not an agent. It runs the self-test of the agent limits, the unit review, the second check of every finding, cross-unit round 1 with the second check of its new findings, and the final report (`out/FINAL-REPORT.md`). The dependency check, history lens, variant search and chain step do not run; the final report lists them as gaps.
-- `install-schedule`: a launchd job, Sundays 03:30. It copies `run-audit` and `pipeline.sh` to `~/.local/state/security-audit/bin/` and runs that copy, so the job doesn't depend on the branch the main checkout has out. Rerun it after changing either script. `--scheduled` runs a full audit when there is no baseline or on the first run of a month, else an incremental audit of changed units against `~/.local/state/security-audit/baseline.json`. The baseline updates only after a run that finished every step.
+- `install-schedule`: a launchd job, Sundays 03:30. Rerun it after changing either script. It installs `run-audit` and `pipeline.sh` together under `~/.local/state/security-audit/bin/` and switches the launcher in one rename without unloading the job. Runs already in progress keep their original copy. The job doesn't depend on the branch the main checkout has out. `--scheduled` runs a full audit when there is no baseline or on the first run of a month, else an incremental audit of changed units against `~/.local/state/security-audit/baseline.json`. The baseline updates only after a run that finished every step.
 
 `THREAT-MODEL.md` at the repository root is read by every unit packet.
 
@@ -43,3 +43,5 @@ infra/security-audit/run-audit --dry-run      # clone and stage only
 infra/security-audit/run-audit --full         # baseline run
 infra/security-audit/install-schedule         # weekly job; --uninstall removes it
 ```
+
+Use the same settings when refreshing the scripts. To change launchd settings, wait until the audit is idle, run `install-schedule --uninstall`, then reinstall with the new settings. If registration fails, fix the error and rerun the installer. Launchd won't replay a slot missed while the job was unloaded. Run `infra/security-audit/run-audit --scheduled` once to catch up.
