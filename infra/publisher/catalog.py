@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 
 sys.dont_write_bytecode = True
@@ -256,20 +258,31 @@ def publisher_token():
     return token
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
 def api(token, path, body=None):
-    connection = http.client.HTTPSConnection('api.github.com', timeout=20)
+    request = Request('https://api.github.com' + path,
+                      data=None if body is None else json.dumps(body).encode(),
+                      headers={'User-Agent': 'gascity-synthetic-publisher', 'Authorization': 'Bearer ' + token,
+                               'Content-Type': 'application/json', 'Accept': 'application/vnd.github+json'})
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    limit = 1024 * 1024
     try:
-        connection.request('GET' if body is None else 'POST', path, None if body is None else json.dumps(body),
-                           headers={'User-Agent': 'gascity-synthetic-publisher', 'Authorization': 'Bearer ' + token,
-                                    'Content-Type': 'application/json', 'Accept': 'application/vnd.github+json'})
-        response = connection.getresponse()
-        if response.status == 404 and body is None:
+        with opener.open(request, timeout=20) as response:
+            if response.status != (200 if body is None else 201):
+                raise Refused('transport_error')
+            data = response.read(limit + 1)
+    except HTTPError as exc:
+        exc.close()
+        if exc.code == 404 and body is None:
             return None
-        if response.status != (200 if body is None else 201):
-            raise Refused('transport_error')
-        return json.loads(response.read(1024 * 1024), object_pairs_hook=unique_object)
-    finally:
-        connection.close()
+        raise Refused('transport_error') from None
+    if len(data) > limit:
+        raise Refused('transport_error')
+    return json.loads(data, object_pairs_hook=unique_object)
 
 
 def verify_actor(user):

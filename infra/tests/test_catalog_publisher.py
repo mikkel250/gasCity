@@ -254,6 +254,21 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(fake, str(git.call_args.args))
             self.assertNotIn(basic, str(git.call_args.args))
 
+    def test_github_api_does_not_proxy_or_follow_redirects(self):
+        response = mock.MagicMock()
+        response.status = 200
+        response.read.return_value = b'{"id": 123}'
+        opener = mock.MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+        with mock.patch.object(pub, 'build_opener', return_value=opener) as build:
+            self.assertEqual(pub.api('test_token', '/user'), {'id': 123})
+        proxy, redirect = build.call_args.args
+        self.assertEqual(proxy.proxies, {})
+        self.assertIsNone(redirect.redirect_request(None, None, 302, '', {}, 'https://example.invalid'))
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, 'https://api.github.com/user')
+        self.assertEqual(request.get_header('Authorization'), 'Bearer test_token')
+
     def test_scanner_must_report_every_byte(self):
         log = b'10:00AM INF scanned ~2 bytes (2 bytes) in 1ms\n10:00AM INF no leaks found\n'
         with mock.patch.object(pub, 'sandbox', return_value=(0, b'[]\n', log)):
