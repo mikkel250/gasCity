@@ -73,13 +73,21 @@ This mode does not exercise C5–C6, live dispatch, or the held-out oracle.
 
 Run `infra/tests/catalog-batch/run c5` to cook C1 through C5. Each case starts C5 from its accepted C4 commit. The reference changes only `main.go`: standalone `--batch` forwards all three standard streams to `runBatch` and exits with its status. Other argument lists go through the unchanged legacy command, which rejects extra arguments with status 2.
 
-The CLI tests build and run the binary with explicit stdin, checking stdout, stderr, and exit status for valid, mixed, and empty batches, extra arguments, and legacy invocations. Red checks that the test fails on C4 and catches faulty batch and legacy dispatch. Green compares the legacy CLI against the accepted C4 binary, runs the C1–C5 suite, then substitutes probe functions in a scratch copy to check that the CLI calls the shared validator and passes raw stdin, both output streams, and the exit status through `runBatch`.
+The CLI tests build and run the binary with explicit stdin, checking stdout, stderr, and exit status for valid, mixed, and empty batches, extra arguments, and legacy invocations. Red checks that the test fails on C4 and catches faulty dispatch, including a legacy invocation whose only change is to stderr. Green compares non-batch invocations, including near-matches for `--batch`, against the accepted C4 binary. It then runs the C1–C5 suite and substitutes probe functions in a scratch copy to verify that the CLI calls the shared validator, passes `os.Stdin`, `os.Stdout`, and `os.Stderr` directly to `runBatch`, and exits with its status.
+
+The `c5` run includes two controls for these checks: `c5-red-stderr` drops the diagnostic assertion, and `c5-green-streams` wraps stdout without changing ordinary CLI output. The latter must pass the legacy comparison and C1–C5 suite before the wiring probe rejects it.
+
+Original native queue runs (before the stderr and stream controls):
 
 | Run | Result | Accepted stages |
 | --- | --- | --- |
 | `ff-cm3` | Reference passed | 10/10 |
 | `ff-z4h` | Rejected a red test that ignored mixed-batch exit status | 8/9 |
 | `ff-e6r` | Rejected a green candidate that processed batch input despite exiting 2 on extra arguments | 9/10 |
+
+Follow-up native queue runs: `ff-p4i` passed (10/10); `ff-9sm` and `ff-lg6` rejected the status and stderr test controls (8/9 each); `ff-nek` and `ff-w2v` rejected the extra-argument and wrapped-stdout implementation controls (9/10 each). Each rejection matched the runner's expected checker output.
+
+Follow-up host replay from the frozen seed: all ten C1–C5 reference stages passed, including with a C1 implementation that does not import `fmt` in `main.go`. The checker rejected both original controls, both new controls, candidates that accepted `--BATCH`, `--Batch`, `--batch=true`, or `--batch=false`, and separate stdin and stderr wrappers. This replay ran the behavioral checkers directly, not the native queue.
 
 C6 (`--help`), live dispatch, and the held-out oracle are not exercised.
 

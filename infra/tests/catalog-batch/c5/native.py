@@ -65,6 +65,11 @@ def check_red(source):
     ):
         path.write_text(reference.replace(ENTRY, f'\tif {condition} {{ os.Exit(42) }}\n{ENTRY}'))
         verify(source, (case,))
+    # Keep the exit code and stdout unchanged so only a stderr assertion catches this.
+    path.write_text(reference.replace(ENTRY, '\tif len(os.Args) == 1 {\n'
+                                      '\t\tos.Stderr.WriteString("usage changed\\n")\n'
+                                      f'\t\tos.Exit(2)\n\t}}\n{ENTRY}'))
+    verify(source, ('legacy-no-args',))
     path.write_text(reference)
     verify(source, ())
 
@@ -85,7 +90,14 @@ def check_legacy(source, baseline, temp):
     before, after = temp / 'catalog-c4', temp / 'catalog-c5'
     build(baseline, before)
     build(source, after)
-    for args in (*cli_args(), ('--batch', 'AA-123'), ('AA-123', '--batch')):
+    near_batch = (
+        ('--batchx',), ('--Batch',), ('--BATCH',), ('-batch',), ('---batch',),
+        (' --batch',), ('--batch ',), ('--batch\n',), ('--batch\t',), ('--batch\r',),
+        ('--batch=',), ('--batch=true',), ('--batch=false',),
+        ('--batch', 'AA-123'), ('AA-123', '--batch'), ('--batch', '--help'),
+        ('--batch', '--batch'), ('--batch', ''), ('', '--batch'),
+    )
+    for args in (*cli_args(), *near_batch):
         if args == ('--batch',):
             continue
         expected, actual = invoke(before, args), invoke(after, args)
@@ -104,11 +116,15 @@ def check_wiring(source, binary):
     require(not probe.exists(), 'C5 probe would overwrite source')
     probe.write_text('''package main
 
-import "io"
+import (
+    "io"
+    "os"
+)
 
 func validCatalogCode(code string) bool { return code == "probe-only" }
 
 func runBatch(input io.Reader, stdout, stderr io.Writer) int {
+    if input != os.Stdin || stdout != os.Stdout || stderr != os.Stderr { return 24 }
     if _, err := io.Copy(stdout, input); err != nil { return 1 }
     io.WriteString(stderr, "batch probe")
     return 23
@@ -137,10 +153,16 @@ def main():
                 test = (HERE / f'{TEST}.fixture').read_text()
                 if args.value == 'c5-red':
                     test = test.replace('status != tc.status', '(tc.name != "mixed-batch" && status != tc.status)')
+                elif args.value == 'c5-red-stderr':
+                    test = test.replace(' || diagnostic.String() != tc.diagnostic', '')
                 (repo / TEST).write_text(test)
             else:
                 path = repo / 'main.go'
                 install(path, path.read_text(), extra_output=args.value == 'c5-green')
+                if args.value == 'c5-green-streams':
+                    path.write_text(path.read_text().replace(
+                        'runBatch(os.Stdin, os.Stdout, os.Stderr)',
+                        'runBatch(os.Stdin, struct{ *os.File }{os.Stdout}, os.Stderr)'))
         else:
             with snapshot(repo, args.value) as candidate:
                 if args.stage == 'red':
