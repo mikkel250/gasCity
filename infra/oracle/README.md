@@ -55,7 +55,9 @@ Use a verified `city-data.tar.gz` snapshot of that project taken after the
 run, and take `data_sha256` from `manifest.json` at `archive_sha256.data`.
 Follow the [operator snapshot policy](../../docs/OPERATOR_POLICY.md); a data-only
 snapshot is sufficient for export. Keep the archive private. Choose a new
-bundle filename in a private (`0700`) output directory outside this checkout:
+bundle filename in a private (`0700`) output directory outside this checkout.
+Use a directory whose ancestors other users cannot replace, such as one
+created by `mktemp -d` in the system temporary directory:
 
 ```sh
 python3 -I infra/oracle/export_candidate.py \

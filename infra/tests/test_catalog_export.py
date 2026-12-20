@@ -1,10 +1,12 @@
 """Synthetic canaries for the snapshot-only Catalog exporter."""
+import contextlib
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import tarfile
@@ -51,6 +53,10 @@ class ExportFixture(unittest.TestCase):
 
 
 class ExportTests(ExportFixture):
+    def load_exporter(self):
+        with mock.patch.object(sys, 'path', sys.path.copy()):
+            return runpy.run_path(str(EXPORT))
+
     def test_invalid_shas_refuse_before_opening_snapshot(self):
         self.refuses('invalid_sha', base='HEAD', digest='1' * 64)
         self.refuses('no_change', candidate='b' * 40, digest='1' * 64)
@@ -87,13 +93,21 @@ class ExportTests(ExportFixture):
             self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
             self.assertFalse(output.exists())
 
+    def test_refuse_output_below_a_replaceable_ancestor(self):
+        shared = self.directory / 'shared'
+        shared.mkdir()
+        private = shared / 'private'
+        private.mkdir(mode=0o700)
+        shared.chmod(0o777)
+        rc, receipt, stderr = self.export(digest='1' * 64, output=private / 'new.bundle')
+        self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
+
     def test_oversize_object_store_is_refused(self):
         self.archive_entry(f'{OBJECTS}/ab/{"c" * 38}', body=b'x' * (24 * 1024 * 1024))
         self.refuses('snapshot_limit')
 
     def test_failed_helper_cleanup_names_the_context_and_helper(self):
-        with mock.patch.object(sys, 'path', sys.path.copy()):
-            exporter = runpy.run_path(str(EXPORT))
+        exporter = self.load_exporter()
         docker = ['docker', '--context', CONTEXT]
         with tempfile.TemporaryFile() as source, mock.patch.object(subprocess, 'run', side_effect=[
             subprocess.TimeoutExpired('docker create', 15),
@@ -107,19 +121,43 @@ class ExportTests(ExportFixture):
         self.assertEqual(remove, [*docker, 'rm', '-f', receipt['helper']])
         self.assertFalse({'--mount', '-v', '--volume', '--volumes-from'}.intersection(create))
 
+    def test_stop_signal_at_successful_link_keeps_success_receipt(self):
+        exporter = self.load_exporter()
+        for sig in exporter['STOP_SIGNALS']:
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        link = os.link
+
+        def link_and_stop(source, destination):
+            link(source, destination)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        argv = [str(EXPORT), '--context', CONTEXT, '--snapshot-sha256', '1' * 64,
+                str(self.snapshot), str(self.output), 'b' * 40, 'c' * 40]
+        with (mock.patch.dict(exporter['export'].__globals__, {
+                  'objects_from_snapshot': mock.Mock(), 'docker_json': mock.Mock(return_value={}),
+                  'export_bundle': mock.Mock(return_value=b'synthetic bundle'),
+              }), mock.patch.object(sys, 'argv', argv),
+              mock.patch.object(os, 'link', side_effect=link_and_stop),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            status = exporter['main']()
+        self.assertEqual((status, json.loads(stdout.getvalue())['reason']), (0, 'exported'))
+        self.assertEqual(self.output.read_bytes(), b'synthetic bundle')
+
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')
 class DockerExport(ExportFixture):
     def test_exact_sha_reaches_oracle_without_accessing_docker_volumes(self):
         repo = self.directory / 'pilot'
         repo.mkdir()
-        env = dict(os.environ, GIT_AUTHOR_NAME='Canary', GIT_COMMITTER_NAME='Canary',
-                   GIT_AUTHOR_EMAIL='canary@example.invalid', GIT_COMMITTER_EMAIL='canary@example.invalid')
+        env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+        env.update(GIT_AUTHOR_NAME='Canary', GIT_COMMITTER_NAME='Canary',
+                   GIT_AUTHOR_EMAIL='canary@example.invalid', GIT_COMMITTER_EMAIL='canary@example.invalid',
+                   GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
 
         def git(*args):
             return subprocess.check_output(['git', '-C', str(repo), *args], env=env, timeout=10).decode().strip()
 
-        git('init', '-q', '--object-format=sha1')
+        git('init', '-q', '--object-format=sha1', '--template=')
         (repo / 'go.mod').write_text('module catalog\n\ngo 1.23\n')
         git('add', 'go.mod')
         git('commit', '-qm', 'base')
@@ -159,12 +197,12 @@ class DockerExport(ExportFixture):
         self.assertEqual(receipt['bundle_bytes'], len(bundle))
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o600)
         exported = self.directory / 'exported'
-        git('init', '--bare', '--object-format=sha1', '-q', str(exported))
+        git('init', '--bare', '--object-format=sha1', '--template=', '-q', str(exported))
         git('-C', str(exported), 'bundle', 'unbundle', str(self.output))
         for absent in (moved_tip, unrelated):
             self.assertNotEqual(subprocess.run(
                 ['git', '-C', str(exported), 'cat-file', '-e', absent],
-                capture_output=True, timeout=10,
+                capture_output=True, env=env, timeout=10,
             ).returncode, 0)
         suite = self.directory / 'synthetic.json'
         suite.write_text('[{"args":[],"stdin":"","exit":0,"stdout":"","stderr":""}]')

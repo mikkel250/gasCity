@@ -148,6 +148,12 @@ def output_location(path):
                 or os.path.lexists(parent / path.name)
                 or any(part.samefile(checkout) for part in (parent, *parent.parents))):
             raise Refused('invalid_output')
+        # A private leaf is insufficient if another user can swap an ancestor.
+        for ancestor in parent.parents:
+            entry = ancestor.stat()
+            if (entry.st_uid not in (0, os.getuid())
+                    or entry.st_mode & 0o022 and not entry.st_mode & stat.S_ISVTX):
+                raise Refused('invalid_output')
         return parent / path.name
     except (OSError, RuntimeError):
         raise Refused('invalid_output') from None
