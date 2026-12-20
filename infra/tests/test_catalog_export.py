@@ -30,10 +30,10 @@ class ExportFixture(unittest.TestCase):
         self.snapshot = self.directory / 'city-data.tar.gz'
         self.output = self.directory / 'candidate.bundle'
 
-    def export(self, base='b' * 40, candidate='c' * 40, *, digest=None, output=None):
+    def export(self, base='b' * 40, candidate='c' * 40, *, digest=None, output=None, context=CONTEXT):
         if digest is None:
             digest = hashlib.sha256(self.snapshot.read_bytes()).hexdigest()
-        result = subprocess.run(['python3', '-I', str(EXPORT), '--context', CONTEXT,
+        result = subprocess.run(['python3', '-I', str(EXPORT), '--context', context,
                                  '--snapshot-sha256', digest, str(self.snapshot),
                                  str(output or self.output), base, candidate],
                                 capture_output=True, timeout=100)
@@ -63,6 +63,10 @@ class ExportTests(ExportFixture):
     def test_invalid_shas_refuse_before_opening_snapshot(self):
         self.refuses('invalid_sha', base='HEAD', digest='1' * 64)
         self.refuses('no_change', candidate='b' * 40, digest='1' * 64)
+
+    def test_invalid_arguments_refuse_before_opening_snapshot(self):
+        self.refuses('invalid_arguments', digest='not-a-sha256')
+        self.refuses('invalid_arguments', digest='1' * 64, context='../invalid')
 
     def test_missing_or_modified_snapshot(self):
         self.refuses('invalid_snapshot', digest='1' * 64)
@@ -97,6 +101,10 @@ class ExportTests(ExportFixture):
             self.assertEqual((rc, receipt['reason'], stderr), (3, 'invalid_output', b''))
             self.assertFalse(output.exists())
 
+    def test_refuse_output_in_public_directory(self):
+        self.directory.chmod(0o755)
+        self.refuses('invalid_output', digest='1' * 64)
+
     def test_refuse_output_below_a_replaceable_ancestor(self):
         shared = self.directory / 'shared'
         shared.mkdir()
@@ -124,39 +132,66 @@ class ExportTests(ExportFixture):
     def test_failed_helper_cleanup_names_the_context_and_helper(self):
         exporter = self.load_exporter()
         docker = ['docker', '--context', CONTEXT]
-        with tempfile.TemporaryFile() as source, mock.patch.object(subprocess, 'run', side_effect=[
-            subprocess.TimeoutExpired('docker create', 15),
-            subprocess.CompletedProcess([], 1, stderr=b'No such container'),
-        ]) as run:
-            receipt = {'context': CONTEXT}
-            with self.assertRaisesRegex(exporter['Refused'], 'cleanup_failed'):
-                exporter['export_bundle'](docker, source, 'b' * 40, 'c' * 40, receipt)
-            create, remove = (call.args[0] for call in run.call_args_list)
-        self.assertEqual(receipt['helper'], create[create.index('--name') + 1])
-        self.assertEqual(remove, [*docker, 'rm', '-f', receipt['helper']])
-        self.assertFalse({'--mount', '-v', '--volume', '--volumes-from'}.intersection(create))
+        for failure in (subprocess.TimeoutExpired('docker create', 15),
+                        subprocess.CalledProcessError(1, 'docker create')):
+            with (self.subTest(failure=failure), tempfile.TemporaryFile() as source,
+                  mock.patch.object(subprocess, 'run', side_effect=[
+                      failure, subprocess.CompletedProcess([], 1, stderr=b'No such container'),
+                  ]) as run):
+                receipt = {'context': CONTEXT}
+                with self.assertRaisesRegex(exporter['Refused'], 'cleanup_failed'):
+                    exporter['export_bundle'](docker, source, 'b' * 40, 'c' * 40, receipt)
+                create, remove = (call.args[0] for call in run.call_args_list)
+                self.assertEqual(receipt['helper'], create[create.index('--name') + 1])
+                self.assertEqual(remove, [*docker, 'rm', '-f', receipt['helper']])
+                self.assertFalse({'--mount', '-v', '--volume', '--volumes-from'}.intersection(create))
 
-    def test_stop_signal_at_successful_link_keeps_success_receipt(self):
+    def run_mocked_export(self, **overrides):
         exporter = self.load_exporter()
         for sig in exporter['STOP_SIGNALS']:
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        argv = [str(EXPORT), '--context', CONTEXT, '--snapshot-sha256', '1' * 64,
+                str(self.snapshot), str(self.output), 'b' * 40, 'c' * 40]
+        with (mock.patch.dict(exporter['export'].__globals__, {
+                  'objects_from_snapshot': mock.Mock(), 'docker_json': mock.Mock(return_value={}),
+                  'export_bundle': mock.Mock(return_value=b'synthetic bundle'), **overrides,
+              }), mock.patch.object(sys, 'argv', argv),
+              contextlib.redirect_stdout(io.StringIO()) as stdout):
+            status = exporter['main']()
+        return status, json.loads(stdout.getvalue())
+
+    def test_stop_signal_at_successful_link_keeps_success_receipt(self):
         link = os.link
 
         def link_and_stop(source, destination):
             link(source, destination)
             os.kill(os.getpid(), signal.SIGTERM)
 
-        argv = [str(EXPORT), '--context', CONTEXT, '--snapshot-sha256', '1' * 64,
-                str(self.snapshot), str(self.output), 'b' * 40, 'c' * 40]
-        with (mock.patch.dict(exporter['export'].__globals__, {
-                  'objects_from_snapshot': mock.Mock(), 'docker_json': mock.Mock(return_value={}),
-                  'export_bundle': mock.Mock(return_value=b'synthetic bundle'),
-              }), mock.patch.object(sys, 'argv', argv),
-              mock.patch.object(os, 'link', side_effect=link_and_stop),
-              contextlib.redirect_stdout(io.StringIO()) as stdout):
-            status = exporter['main']()
-        self.assertEqual((status, json.loads(stdout.getvalue())['reason']), (0, 'exported'))
+        with mock.patch.object(os, 'link', side_effect=link_and_stop):
+            status, receipt = self.run_mocked_export()
+        self.assertEqual((status, receipt['reason']), (0, 'exported'))
         self.assertEqual(self.output.read_bytes(), b'synthetic bundle')
+
+    def test_stop_signal_before_link_refuses_without_output(self):
+        def stop(*_):
+            os.kill(os.getpid(), signal.SIGHUP)
+
+        status, receipt = self.run_mocked_export(export_bundle=stop)
+        self.assertEqual((status, receipt['reason']), (3, 'interrupted'))
+        self.assertFalse(self.output.exists())
+
+    def test_failed_staging_cleanup_after_link_keeps_success_receipt(self):
+        with tempfile.TemporaryDirectory(dir=self.directory) as staged:
+            cleanup = mock.MagicMock()
+            cleanup.__enter__.return_value = staged
+            cleanup.__exit__.side_effect = OSError('synthetic staging cleanup failure')
+            with mock.patch.object(tempfile, 'TemporaryDirectory', return_value=cleanup):
+                status, receipt = self.run_mocked_export()
+        self.assertEqual((status, receipt['reason']), (0, 'exported'))
+        self.assertTrue(receipt['staging_cleanup_failed'])
+        data = self.output.read_bytes()
+        self.assertEqual(data, b'synthetic bundle')
+        self.assertEqual(receipt['bundle_sha256'], hashlib.sha256(data).hexdigest())
 
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')
@@ -196,7 +231,12 @@ class DockerExport(ExportFixture):
         git('add', 'go.mod')
         git('commit', '-qm', 'base')
         base = git('rev-parse', 'HEAD')
-        git('gc', '--prune=now')
+        unused = repo / 'not-committed'
+        unused.write_text('synthetic unreachable blob')
+        git('hash-object', '-w', unused.name)
+        unused.unlink()
+        git('gc', '--cruft')
+        self.assertTrue(list((repo / '.git/objects/pack').glob('*.mtimes')))
         (repo / 'main.go').write_text('package main\nfunc main(){}\n')
         git('add', 'main.go')
         git('commit', '-qm', 'candidate')
@@ -240,3 +280,11 @@ class DockerExport(ExportFixture):
         rc, verdict, stderr = run_oracle(self.output, suite, base, candidate,
                                          env=dict(os.environ, DOCKER_CONTEXT=CONTEXT))
         self.assertEqual((rc, verdict['reason'], stderr), (0, 'pass', b''), verdict)
+
+        # A candidate with a missing reachable blob is not a complete export.
+        self.output.unlink()
+        blob = git('rev-parse', f'{candidate}:main.go')
+        (repo / '.git/objects' / blob[:2] / blob[2:]).unlink()
+        self.snapshot.unlink()
+        self.archive_like_operator(repo)
+        self.refuses('corrupt_objects', base=base, candidate=candidate)

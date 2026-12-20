@@ -72,8 +72,9 @@ It refuses linked object store paths and Git alternates. Compressed input,
 expanded input, selected objects and bundle output are capped at 256 MiB,
 1 GiB, 24 MiB and 16 MiB respectively. Hash verification uses a private
 scratch file in the output directory, so allow room for the archive copy.
-The bundle includes the candidate's full reachable
-history; keep it private. The snapshot digest identifies the input bytes; it
+The helper imports the completed bundle into an empty Git repository and
+checks its reachable objects before returning it. The bundle includes the
+candidate's full reachable history; keep it private. The snapshot digest identifies the input bytes; it
 is not proof of their origin or of the run's gate result.
 
 Exit `0` emits a JSON receipt with `reason: exported`, the snapshot digest,

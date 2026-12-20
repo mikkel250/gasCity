@@ -32,7 +32,7 @@ OBJECTS = 'pilot/.git/objects'
 PARENTS = {'pilot', 'pilot/.git', OBJECTS}
 OBJECT_FILE = re.compile(r'(?:[0-9a-f]{2}/[0-9a-f]{38}|pack/pack-[0-9a-f]{40}\.(?:pack|idx))')
 OBJECT_DIR = re.compile(r'(?:[0-9a-f]{2}|pack|info)')
-IGNORED_METADATA = re.compile(r'(?:info/(?:packs|commit-graph)|pack/pack-[0-9a-f]{40}\.(?:rev|bitmap|keep))')
+IGNORED_METADATA = re.compile(r'(?:info/(?:packs|commit-graph)|pack/pack-[0-9a-f]{40}\.(?:rev|bitmap|keep|mtimes))')
 EXPORT = r'''
 set -eu
 export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
@@ -54,7 +54,15 @@ else
     exit 20
 fi
 git update-ref refs/heads/candidate "$candidate"
-exec git bundle create --quiet --version=2 - refs/heads/candidate
+bundle=/tmp/candidate.bundle
+git bundle create --quiet --version=2 "$bundle" refs/heads/candidate || exit 23
+[ "$(stat -c %s "$bundle")" -le "$3" ] || exit 24
+# Check the exact outgoing pack without source alternates or unreachable objects.
+git init --bare --object-format=sha1 -q /tmp/verify
+cd /tmp/verify
+git bundle unbundle "$bundle" >/dev/null 2>&1 || exit 23
+git fsck --strict --no-reflogs --no-dangling "$candidate" >/dev/null 2>&1 || exit 23
+exec /bin/cat "$bundle"
 '''
 
 
@@ -174,20 +182,16 @@ def export_bundle(docker, source, base, candidate, receipt):
                '--network', 'none', '--read-only', '--cap-drop', 'ALL',
                '--security-opt', 'no-new-privileges', '--user', '10001:10001',
                '--pids-limit', '64', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
-               '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=64m,mode=1777', '--log-driver', 'none',
+               '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=96m,mode=1777', '--log-driver', 'none',
                '--entrypoint', '/bin/bash']
     for key in PROXIES:
         command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
-    command.extend([IMAGE, '-c', EXPORT, 'export', base, candidate])
+    command.extend([IMAGE, '-c', EXPORT, 'export', base, candidate, str(BUNDLE_LIMIT)])
     create_uncertain = True
     try:
         with defer_interrupts():
-            try:
-                subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=15, check=True, start_new_session=True)
-            except subprocess.CalledProcessError:
-                create_uncertain = False
-                raise
+            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=15, check=True, start_new_session=True)
             create_uncertain = False
         if docker_json(docker, 'container', 'inspect', name, '--format', '{{json .Mounts}}') != []:
             raise Refused('invalid_sandbox')
@@ -198,7 +202,8 @@ def export_bundle(docker, source, base, candidate, receipt):
                 or state['ExitCode'] != rc):
             raise Refused('infra_error')
         if rc:
-            raise Refused({21: 'missing_commit', 22: 'not_descendant'}.get(rc, 'infra_error'))
+            raise Refused({21: 'missing_commit', 22: 'not_descendant', 23: 'corrupt_objects',
+                           24: 'export_output_limit'}.get(rc, 'infra_error'))
         header = f'# v2 git bundle\n{candidate} refs/heads/candidate\n\nPACK'.encode('ascii')
         if not bundle.startswith(header):
             raise Refused('invalid_bundle')
