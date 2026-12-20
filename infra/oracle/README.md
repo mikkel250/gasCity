@@ -3,9 +3,9 @@
 This is a host-side evaluator, not a factory gate installation. It takes a Git
 bundle containing the candidate and its trusted base. It does not access any
 factory volume, choose a candidate, run a model, or publish. The operator must
-obtain the bundle separately and use the base SHA from the approved plan, not
-from the bundle or a worker report. Live snapshot/export and publisher wiring
-are not part of this slice.
+use the base SHA from the approved plan, not from the bundle or a worker
+report. The separate exporter below can obtain the bundle. Neither tool
+installs a gate or publishes.
 
 ```sh
 python3 -I infra/oracle/catalog.py "$bundle" "$suite" "$trusted_base_sha" "$candidate_sha"
@@ -47,12 +47,60 @@ failure. A pass records behavior for the supplied cases in this environment;
 it does not establish behavior outside the sandbox, prove worker gate provenance,
 or authorize publishing.
 
+## Export from an existing snapshot
+
+After the run is terminal and you have confirmed its deterministic gate result,
+use the exact checked candidate SHA and the base SHA from the approved plan.
+Use a verified `city-data.tar.gz` snapshot of that project taken after the
+run, and take `data_sha256` from `manifest.json` at `archive_sha256.data`.
+Follow the [operator snapshot policy](../../docs/OPERATOR_POLICY.md); a data-only
+snapshot is sufficient for export. Keep the archive private. Choose a new
+bundle filename in a private (`0700`) output directory outside this checkout.
+Use a directory whose ancestors other users cannot replace, such as one
+created by `mktemp -d` in the system temporary directory:
+
+```sh
+python3 -I infra/oracle/export_candidate.py \
+  --context desktop-linux --snapshot-sha256 "$data_sha256" \
+  "$backup_dir/city-data.tar.gz" "$bundle" "$trusted_base_sha" "$candidate_sha"
+```
+
+The exporter never attaches to a factory container or volume. It checks the
+archive digest against the supplied value and copies only regular Git object
+files to a networkless, mount-free helper using the evaluator's pinned image.
+It refuses linked object store paths and Git alternates. Compressed input,
+expanded input, selected objects and bundle output are capped at 256 MiB,
+1 GiB, 24 MiB and 16 MiB respectively. Hash verification uses a private
+scratch file in the output directory, so allow room for the archive copy.
+The helper imports the completed bundle into an empty Git repository and
+checks its reachable objects before returning it. The bundle includes the
+candidate's full reachable history; keep it private. The snapshot digest identifies the input bytes; it
+is not proof of their origin or of the run's gate result.
+
+Exit `0` emits a JSON receipt with `reason: exported`, the snapshot digest,
+expected commit SHAs, bundle size and SHA-256. Exit `3` is a refusal or
+infrastructure failure. A receipt with `staging_cleanup_failed: true` is still a successful
+export; inspect the private output directory for a leftover `.gascity-export-*`
+staging directory. If the process is killed without a receipt, inspect the
+output before retrying with a fresh filename. A `cleanup_failed` receipt names
+the exact `helper` and Docker `context` to check after Docker recovers. Without
+such a receipt, list export helpers on the same context
+(`docker --context "$context" ps -a --filter label=org.gascity.export.pid`). Inspect the candidate
+helper's creation time and PID label. Remove it by container ID only after
+confirming that it belongs to the failed invocation and is no longer in use.
+The receipt is an export record,
+not evidence of gate provenance, oracle acceptance, or authorization to
+publish. Run the evaluator separately against the bundle and the same two SHAs.
+Set `DOCKER_CONTEXT` to the export context if it differs from your default.
+
 ## Synthetic canaries
 
 ```sh
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_oracle.py -v
+CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_export.py -v
 ```
 
-This creates only temporary Git repos and runner containers; it does not use
-live factory resources or hidden cases. The cleanup canary filters by the
-runner's process label, so another local run does not affect its result.
+These use temporary Git repos, runner containers and synthetic archives;
+they do not use factory volumes or hidden cases. The oracle cleanup canary
+filters by the runner's process label, so another local run does not affect its
+result.

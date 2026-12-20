@@ -27,7 +27,8 @@ def run_oracle(*args, env=None):
             raise
     if os.getenv('CATALOG_ORACLE_DOCKER') == '1':
         containers = subprocess.check_output(
-            ['docker', 'ps', '-aq', '--filter', f'label=org.gascity.oracle.pid={result.pid}'], timeout=15,
+            ['docker', 'ps', '-aq', '--filter', f'label=org.gascity.oracle.pid={result.pid}'],
+            env=env, timeout=15,
         )
         if containers:
             raise AssertionError(f'runner left Docker containers: {containers!r}')
