@@ -19,6 +19,7 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-18 | #24 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | focused recheck (frontier lite, Grok focused) | 0 / 0 / 0/2/1/0 | 3 of 3: cover reversed output and a trailing LF, allow extra subtest failures under red probes | 13m 33s (frontier 3m 35s, CodeRabbit 3m 34s) | `~/.local/state/pi-reviews/gasCity-pr24-20261218T225902/` | |
 
 | 2026-12-19 | #32 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/0/1 / 0 (CLI; app reported one overlapping minor) / 0/0/2/0 | 3 of 3: allow stream diagnostics, cover read errors after a complete line and write errors after a successful write | 9m 15s (frontier 3m 15s, CodeRabbit CLI 3m 15s) | `~/.local/state/pi-reviews/gasCity-c4-pr32-20261219T152640/` | |
+| 2026-12-20 | #33 | Sol session | `pi-claude-cli/claude-opus-5-5:high` | auto (frontier → lite, Grok → focused) | 0/0/1/0 / 0/1/0/0 / 0/3/0/0 | 5 of 5: check exact green rejection, shared dispatch, CRLF, legacy arity and red coverage | 7m 23s (frontier 2m 54s, CodeRabbit CLI 3m 16s) | `~/.local/state/pi-reviews/gasCity-pr33-20261219T195204/` | |
 
 ## History before December 18, 2026
 

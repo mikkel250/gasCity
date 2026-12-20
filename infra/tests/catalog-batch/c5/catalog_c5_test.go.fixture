@@ -21,13 +21,14 @@ func TestCatalogC5(t *testing.T) {
 		input, out, diagnostic string
 		status                 int
 	}{
-		{"valid-batch", []string{"--batch"}, "AA-123\nZX-999", "AA-123\nZX-999\n", "", 0},
+		{"valid-batch", []string{"--batch"}, "AA-123\r\nZX-999", "AA-123\nZX-999\n", "", 0},
 		{"mixed-batch", []string{"--batch"}, "AA-123\nbad\nZX-999\n", "AA-123\nZX-999\n", "line 2: invalid catalog code \"bad\"\n", 1},
 		{"empty-batch", []string{"--batch"}, "", "", "", 0},
 		{"extra-args", []string{"--batch", "AA-123"}, "AA-123\n", "", "usage: catalog-check CODE\n", 2},
 		{"legacy-valid", []string{"AA-123"}, "bad\n", "AA-123\n", "", 0},
 		{"legacy-invalid", []string{"--batchx"}, "AA-123\n", "", "invalid catalog code: expected AA-123\n", 1},
 		{"legacy-no-args", nil, "AA-123\n", "", "usage: catalog-check CODE\n", 2},
+		{"legacy-extra-args", []string{"AA-123", "ZX-999"}, "", "", "usage: catalog-check CODE\n", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

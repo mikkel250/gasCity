@@ -2,6 +2,8 @@
 """Check CLI dispatch on the accepted Catalog C1–C4 prefix."""
 import argparse
 from pathlib import Path
+import subprocess
+import tempfile
 
 from replay import go_test, require, snapshot, test_outcomes
 
@@ -9,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 TEST = 'catalog_c5_test.go'
 NAME = 'TestCatalogC5'
 BATCH = ('valid-batch', 'mixed-batch', 'empty-batch')
-LEGACY = ('legacy-valid', 'legacy-invalid', 'legacy-no-args')
+LEGACY = ('legacy-valid', 'legacy-invalid', 'legacy-no-args', 'legacy-extra-args')
 CASES = (*BATCH, 'extra-args', *LEGACY)
 PRIOR = {f'TestCatalogC{i}' for i in range(1, 5)}
 ENTRY = '\tos.Exit(run(os.Args[1:], os.Stdout, os.Stderr))'
@@ -36,7 +38,7 @@ def verify(source, failing):
         expected_pass.add(NAME)
     require(status == bool(failing) and not stderr and not test_outcomes(result, 'build-fail')
             and expected_pass <= passed and failed == expected_fail,
-            f'C5 expected failures {failing}, got: {result}')
+            f'C5 expected failures {failing}, got: {result}; failed tests: {sorted(failed)}')
 
 
 def check_red(source):
@@ -48,7 +50,48 @@ def check_red(source):
     install(path, original, allow_extra=True)
     verify(source, ('extra-args',))
     install(path, original)
+    reference = path.read_text()
+    for condition, case in (
+        ('len(os.Args) == 2 && os.Args[1] == "AA-123"', 'legacy-valid'),
+        ('len(os.Args) == 2 && os.Args[1] == "--batchx"', 'legacy-invalid'),
+        ('len(os.Args) == 1', 'legacy-no-args'),
+        ('len(os.Args) == 3 && os.Args[1] == "AA-123"', 'legacy-extra-args'),
+    ):
+        path.write_text(reference.replace(ENTRY, f'\tif {condition} {{ os.Exit(42) }}\n{ENTRY}'))
+        verify(source, (case,))
+    path.write_text(reference)
     verify(source, ())
+
+
+def check_wiring(source):
+    # Replace the two shared entrypoints only in the archived scratch tree.
+    for filename, name, stub in (
+        ('code.go', 'validCatalogCode', 'func validCatalogCode(code string) bool { return code == "probe-only" }'),
+        ('batch.go', 'runBatch', '''func runBatch(input io.Reader, stdout, stderr io.Writer) int {
+    data, err := io.ReadAll(input)
+    if err != nil { return 1 }
+    fmt.Fprintf(stdout, "%q", data)
+    fmt.Fprint(stderr, "batch probe")
+    return 23
+}'''),
+    ):
+        path = source / filename
+        code = path.read_text()
+        anchor = f'func {name}('
+        require(code.count(anchor) == 1, f'expected one {name} declaration')
+        path.write_text(code.replace(anchor, f'func rehearsalOriginal_{name}(') + '\n' + stub + '\n')
+    with tempfile.TemporaryDirectory(prefix='catalog-c5-build-') as temp:
+        binary = Path(temp) / 'catalog-check'
+        build = subprocess.run(['go', 'build', '-o', binary, '.'], cwd=source, capture_output=True, timeout=30)
+        require(build.returncode == 0, f'C5 probe build failed: {build.stderr!r}')
+        for args, expected in (
+            (('--batch',), (23, b'"AA-123\\r\\n"', b'batch probe')),
+            (('probe-only',), (0, b'probe-only\n', b'')),
+            (('AA-123',), (1, b'', b'invalid catalog code: expected AA-123\n')),
+        ):
+            result = subprocess.run([binary, *args], input=b'AA-123\r\n', capture_output=True, timeout=5)
+            require((result.returncode, result.stdout, result.stderr) == expected,
+                    f'C5 shared dispatch mismatch for {args!r}: {result!r}')
 
 
 def main():
@@ -74,7 +117,8 @@ def main():
                     check_red(candidate)
                 else:
                     verify(candidate, ())
-    except ValueError as exc:
+                    check_wiring(candidate)
+    except (ValueError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f'{exc}\n')
 
 
