@@ -57,7 +57,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - input: worker process exit codes and output, profile JSON, agent prompts
 - invariants:
   - I4 Workers run `composer-2.5` from the versioned profile; no fallback model. Enforced: `profiles/composer-pilot-v1.json`, `infra/pilot-profile/validate-profile.py`.
-  - I5 A nonzero CLI exit latches a hold and suspends the city before GC can retry. Exit statuses 130, 137 and 143 (process termination) are not latched: the guard removes `inflight` and returns the status. Enforced: `infra/experimental/cursor-guard` (not installed yet).
+  - I5 A nonzero CLI exit latches a hold and suspends the city before GC can retry. Exit statuses 130, 137 and 143 (process termination) are not latched: the guard removes `inflight` and returns the status. Enforced by `/opt/factory/pilot-workflow/cursor-guard`, the provider command required by `infra/pilot-profile/validate-profile.py`. The opt-in `worker-guard` target in `infra/Dockerfile` installs it from `infra/experimental/cursor-guard`. The `candidate` target in `infra/worker-guard-exact/Dockerfile` installs the same guard, and the Option C image inherits that copy.
 - sinks: `cursor-agent` invocation, `gc suspend`, files under `/factory/city/.gc/runtime/`.
 
 ### S3 Container and image boundary
