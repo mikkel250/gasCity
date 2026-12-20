@@ -54,6 +54,18 @@ The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a s
 
 Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the [historical suspended migration procedure](docs/evidence/suspended-profile-rollout/README.md).
 
+## Phase 1b batch dispatch
+
+The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above still operate single-bead pilots. Do not use the rehearsal launcher against the live factory.
+
+Before an unattended batch, verify the approved manifest and base, native red and green gates, per-bead attempt and worker wall-time limits, the one-seat and workflow limits, and the stop/recovery steps below. The fake-edit timeout and `pilot-run wait --timeout` do not enforce worker wall time. Run the critical gate canaries with synthetic inputs before live dispatch. Live acceptance also needs the external oracle and a host-side integration and publishing path that stops at an open PR.
+
+Follow [charter §9](gas_city_software_factory_setup_brief.md#9-failure-handling-and-limits) and the [operator hard stops](AGENTS.md#hard-stops-ask-the-owner-first):
+
+- The test author can add public tests in the test stage. The implementer chooses how to implement within the bead's `Files`; neither role changes accepted tests, the spec, the plan, factory configuration, or the bead queue.
+- The planner can split, deduplicate, or propose fix and integration beads within the approved scope. Keep replacement lineage and the existing attempt budget. Stop the bead and its dependents when the qualified gate policy says to stop; do not create a new bead to repeat the same work with a fresh budget.
+- Escalate changes to an approved spec, accepted tests, gates or profiles to the owner, along with any operator hard stop. On a provider or quota error, stop dispatch and preserve the evidence; do not switch models or providers. Follow the separate acknowledgement and recovery steps below before any resume.
+
 ## What the city does
 
 1. The test author commits only `main_test.go` in the `tests` worktree. The source red check requires the committed baseline file to be an exact byte prefix, rejects additional paths, and expects exactly the named flat test (no subtests) to fail with the selected task’s marker. A passing test, build error, or unrelated test failure is not a valid red result.
