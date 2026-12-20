@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - Live multi-bead planner and dispatch, deterministic risk classifier, context packs, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
 ### 2.6 Next action
-Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). Option C and `composer-pilot-v1` are now the [current factory](FACTORY_SETUP.md). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13).
+Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). Option C and `composer-pilot-v1` are now the [current factory](FACTORY_SETUP.md). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13). Several of the remaining items are offline and independent. [Parallel work lanes](docs/plans/parallel-lanes.md) lists which ones can run at the same time and which must stay serial.
 
 ## 3. Goal, constraints, launch scope
 
@@ -343,6 +343,7 @@ Invariants live in §4.1. The owner-selected host session supervises the work. `
 - Inspect actual config and evidence before acting; keep `FACTORY_SETUP.md`, `PILOT_RUNBOOK.md`, and this charter synchronized.
 - Consult the frontier reviewer (`AGENTS.md`) on design forks for high-leverage factory contracts (Formula v2 DAGs, `[steps.check]` gates, pinned Superpowers prompt contracts, profile/planner schemas). PRs that change gate contracts get one independent review per `AGENTS.md`.
 - Never read hidden oracle contents; pass/fail only.
+- At the start of each goal, check [parallel work lanes](docs/plans/parallel-lanes.md). When two or more lanes are open, run them as worktree-isolated subagents under that document's rules, or recommend separate sessions to the owner. Keep live factory work, quota measurement and the publisher identity serial.
 
 ## 16. References
 
