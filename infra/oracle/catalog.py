@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Evaluate an exported Catalog Git bundle outside the factory."""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+
+IMAGE = 'golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0'
+SHA = re.compile(r'[0-9a-f]{40}')
+SUITE_LIMIT = 128 * 1024
+
+# No Git configuration, checkout, hooks or attributes from the bundle are used.
+# An archive is only made after checking the commit and every tree entry.
+BUILD = r'''
+set -eu
+export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+base=$1
+candidate=$2
+mkdir /tmp/repo /tmp/src
+git init --bare --object-format=sha1 -q /tmp/repo
+cd /tmp/repo
+head -c 16777217 > /tmp/candidate.bundle
+[ "$(wc -c < /tmp/candidate.bundle)" -le 16777216 ] || exit 20
+git bundle unbundle /tmp/candidate.bundle >/dev/null 2>&1 || exit 20
+for sha in "$base" "$candidate"; do
+    [ "$(git rev-parse --verify "$sha^{commit}" 2>/dev/null)" = "$sha" ] || exit 21
+done
+git fsck --strict --no-reflogs --no-dangling "$candidate" >/dev/null 2>&1 || exit 20
+if git merge-base --is-ancestor "$base" "$candidate"; then
+    :
+else
+    [ "$?" = 1 ] && exit 22
+    exit 20
+fi
+tree=$(git rev-parse "$candidate^{tree}")
+[ "$tree" != "$(git rev-parse "$base^{tree}")" ] || exit 23
+# ls-tree quotes unfamiliar bytes unless asked for NULs. Use the NUL form
+# and examine raw names in bash so even names with newlines are checked.
+git ls-tree -r -z "$tree" > /tmp/paths
+while IFS= read -r -d '' entry; do
+    meta=${entry%%$'\t'*}
+    path=${entry#*$'\t'}
+    case "$meta" in
+        '100644 blob '*|'100755 blob '*) ;;
+        *) exit 24 ;;
+    esac
+    case "/$path" in
+        */.gitattributes) exit 24 ;;
+    esac
+done < /tmp/paths
+git archive --format=tar "$tree" > /tmp/source.tar
+tar -xf /tmp/source.tar -C /tmp/src
+cd /tmp/src
+printf '%s\n' "$tree" >&2
+export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
+go build -mod=readonly -trimpath -buildvcs=false -o /tmp/catalog . >/dev/null 2>&1 || exit 25
+exec head -c 16777217 /tmp/catalog
+'''
+# Keep case arguments out of Docker's persisted container configuration.
+# Read exactly the framed fields; the remaining bytes are the program's stdin.
+PROBE = r'''
+set -eu
+IFS= read -r -d '' count
+args=()
+for ((i = 0; i < count; i++)); do
+    IFS= read -r -d '' arg
+    args+=("$arg")
+done
+exec /catalog "${args[@]}"
+'''
+BUILD_FAILURES = {
+    20: ('invalid_bundle', 3), 21: ('sha_mismatch', 3),
+    22: ('not_descendant', 3), 23: ('no_change', 3),
+    24: ('unsupported_tree', 3), 25: ('build_failed', 1),
+}
+
+
+class Refused(Exception):
+    def __init__(self, reason, status=3):
+        self.reason = reason
+        self.status = status
+
+
+def open_regular(path):
+    # Avoid hanging on a FIFO or following a final-component symlink.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    handle = os.fdopen(fd, 'rb')
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        handle.close()
+        raise ValueError('not a regular file')
+    return handle
+
+
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('duplicate field')
+    return result
+
+
+def suite_cases(path):
+    try:
+        if path.resolve().is_relative_to(Path(__file__).resolve().parents[2]):
+            raise ValueError('suite belongs outside the repository')
+        with open_regular(path) as handle:
+            metadata = os.fstat(handle.fileno())
+            if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                raise ValueError('suite must be private to the operator')
+            raw = handle.read(SUITE_LIMIT + 1)
+        if len(raw) > SUITE_LIMIT:
+            raise ValueError('suite too large')
+        cases = json.loads(raw.decode(), object_pairs_hook=unique_object)
+        if not isinstance(cases, list) or not 1 <= len(cases) <= 24:
+            raise ValueError('wrong case count')
+        for case in cases:
+            if not isinstance(case, dict) or set(case) != {'args', 'stdin', 'exit', 'stdout', 'stderr'}:
+                raise ValueError('wrong fields')
+            args = case['args']
+            if (not isinstance(args, list) or len(args) > 16
+                    or any(not isinstance(arg, str) or '\0' in arg or len(arg.encode()) > 1024 for arg in args)):
+                raise ValueError('invalid arguments')
+            if type(case['exit']) is not int or case['exit'] not in (0, 1, 2):
+                raise ValueError('invalid exit')
+            for stream in ('stdin', 'stdout', 'stderr'):
+                if not isinstance(case[stream], str):
+                    raise ValueError('invalid stream')
+                case[stream] = case[stream].encode()
+                if len(case[stream]) > 65536:
+                    raise ValueError('stream too large')
+    except (ValueError, OSError, RecursionError):
+        raise Refused('invalid_suite') from None
+    return cases, hashlib.sha256(raw).hexdigest()
+
+
+def bounded_output(command, stdin, seconds, limit, timeout_reason, limit_reason):
+    # Read both streams concurrently; communicate() would buffer without a bound.
+    with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + seconds
+            buffers = {child.stdout: bytearray(), child.stderr: bytearray()}
+            with selectors.DefaultSelector() as selector:
+                for stream in buffers:
+                    selector.register(stream, selectors.EVENT_READ)
+                while selector.get_map():
+                    wait = deadline - time.monotonic()
+                    if wait <= 0 or not (ready := selector.select(wait)):
+                        raise Refused(*timeout_reason)
+                    for key, _ in ready:
+                        stream = key.fileobj
+                        chunk = os.read(stream.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(stream)
+                            continue
+                        data = buffers[stream]
+                        if len(data) + len(chunk) > limit:
+                            raise Refused(*limit_reason)
+                        data.extend(chunk)
+            try:
+                status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise Refused(*timeout_reason) from None
+            return status, bytes(buffers[child.stdout]), bytes(buffers[child.stderr])
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def sandbox(stdin, entrypoint, args, *, binary=None):
+    name = f'gascity-oracle-{uuid.uuid4().hex}'
+    command = [
+        'docker', 'create', '-i', '--name', name, '--pull', 'never',
+        '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges', '--user', '65534:65534',
+        '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+        '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777', '--log-driver', 'none',
+        '--entrypoint', entrypoint,
+    ]
+    if binary is not None:
+        mount = io.StringIO()
+        csv.writer(mount, lineterminator='').writerow(
+            ['type=bind', f'src={binary}', 'dst=/catalog', 'readonly'],
+        )
+        command.extend(['--mount', mount.getvalue()])
+    command.extend([IMAGE, *args])
+    try:
+        subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
+        output = bounded_output(['docker', 'start', '-ai', name], stdin, 90 if binary is None else 3,
+                                16 * 1024 * 1024 if binary is None else 65536,
+                                ('build_timeout', 3) if binary is None else ('case_timeout', 1),
+                                ('build_output_limit', 3) if binary is None else ('case_output_limit', 1))
+        # Do not count a Docker client failure as a candidate exit code.
+        state = subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15,
+        )
+        state = json.loads(state)
+        if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != output[0]:
+            raise Refused('infra_error')
+        return output
+    finally:
+        # A timeout terminates only the attached Docker client. Explicitly
+        # remove the named container, including on malformed input or signals.
+        cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=15)
+        if cleanup.returncode and b'No such container' not in cleanup.stderr:
+            raise Refused('cleanup_failed')
+
+
+def evaluate(args, result):
+    if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate)):
+        raise Refused('invalid_sha')
+    result.update(base=args.base, candidate=args.candidate)
+    if args.base == args.candidate:
+        raise Refused('no_change')
+    cases, result['suite_sha256'] = suite_cases(args.suite)
+    result['total'] = len(cases)
+    try:
+        bundle = open_regular(args.bundle)
+    except (OSError, ValueError):
+        raise Refused('invalid_bundle') from None
+    with bundle:
+        status, program, metadata = sandbox(bundle, '/bin/bash', ['-c', BUILD, 'build', args.base, args.candidate])
+    tree = metadata.decode('ascii', errors='replace').rstrip('\n')
+    if SHA.fullmatch(tree):
+        result['tree'] = tree
+    if status in BUILD_FAILURES:
+        raise Refused(*BUILD_FAILURES[status])
+    if status or not program or 'tree' not in result:
+        raise Refused('infra_error')
+    with tempfile.TemporaryDirectory(prefix='gascity-oracle-') as scratch:
+        binary = Path(scratch).resolve() / 'catalog'
+        binary.write_bytes(program)
+        # The parent dir remains private; the container's unprivileged user
+        # gets only this executable through the exact read-only bind mount.
+        binary.chmod(0o555)
+        for case in cases:
+            with tempfile.TemporaryFile() as stdin:
+                fields = [str(len(case['args'])), *case['args']]
+                stdin.write(b''.join(field.encode() + b'\0' for field in fields))
+                stdin.write(case['stdin'])
+                stdin.seek(0)
+                actual = sandbox(stdin, '/bin/bash', ['-c', PROBE], binary=binary)
+            if actual != (case['exit'], case['stdout'], case['stderr']):
+                raise Refused('case_mismatch', 1)
+            result['passed'] += 1
+
+
+def interrupted(_signum, _frame):
+    raise Refused('interrupted')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('bundle', type=Path)
+    parser.add_argument('suite', type=Path)
+    parser.add_argument('base', help='trusted base commit SHA')
+    parser.add_argument('candidate', help='candidate commit SHA')
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, interrupted)
+    signal.signal(signal.SIGINT, interrupted)
+    result = {'schema': 1, 'image': IMAGE, 'passed': 0, 'total': 0}
+    status, reason = 0, 'pass'
+    try:
+        evaluate(args, result)
+    except Refused as exc:
+        status, reason = exc.status, exc.reason
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        status, reason = 3, 'infra_error'
+    print(json.dumps(dict(result, reason=reason), sort_keys=True))
+    return status
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
