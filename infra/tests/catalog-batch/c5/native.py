@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from replay import go_test, require, snapshot, test_outcomes
+from replay import ENV, cli_args, go_test, require, snapshot, test_outcomes
 
 HERE = Path(__file__).resolve().parent
 TEST = 'catalog_c5_test.go'
@@ -17,14 +17,18 @@ PRIOR = {f'TestCatalogC{i}' for i in range(1, 5)}
 ENTRY = '\tos.Exit(run(os.Args[1:], os.Stdout, os.Stderr))'
 
 
-def install(path, original, *, allow_extra=False, ignore_status=False):
+def install(path, original, *, allow_extra=False, ignore_status=False, extra_output=False):
     require(original.count(ENTRY) == 1, 'expected one legacy entrypoint')
     condition = 'len(os.Args) > 1' if allow_extra else 'len(os.Args) == 2'
     dispatch = 'os.Exit(runBatch(os.Stdin, os.Stdout, os.Stderr))'
     if ignore_status:
         dispatch = 'runBatch(os.Stdin, os.Stdout, os.Stderr)\n\t\treturn'
+    fallthrough = ENTRY
+    if extra_output:
+        fallthrough = ('\tif len(os.Args) == 3 && os.Args[1] == "--batch" {\n'
+                       '\t\trunBatch(os.Stdin, os.Stdout, os.Stderr)\n\t}\n' + ENTRY)
     path.write_text(original.replace(ENTRY, f'\tif {condition} && os.Args[1] == "--batch" {{\n'
-                                     f'\t\t{dispatch}\n\t}}\n{ENTRY}'))
+                                     f'\t\t{dispatch}\n\t}}\n{fallthrough}'))
 
 
 def verify(source, failing):
@@ -49,6 +53,8 @@ def check_red(source):
     verify(source, ('mixed-batch',))
     install(path, original, allow_extra=True)
     verify(source, ('extra-args',))
+    install(path, original, extra_output=True)
+    verify(source, ('extra-args',))
     install(path, original)
     reference = path.read_text()
     for condition, case in (
@@ -63,35 +69,59 @@ def check_red(source):
     verify(source, ())
 
 
-def check_wiring(source):
+def build(source, binary):
+    result = subprocess.run(['go', 'build', '-o', binary, '.'], cwd=source,
+                            capture_output=True, timeout=30, env=ENV)
+    require(result.returncode == 0, f'C5 CLI build failed: {result.stderr!r}')
+
+
+def invoke(binary, args):
+    result = subprocess.run([binary, *args], input=b'AA-123\r\n',
+                            capture_output=True, timeout=5, env=ENV)
+    return result.returncode, result.stdout, result.stderr
+
+
+def check_legacy(source, baseline, temp):
+    before, after = temp / 'catalog-c4', temp / 'catalog-c5'
+    build(baseline, before)
+    build(source, after)
+    for args in (*cli_args(), ('--batch', 'AA-123'), ('AA-123', '--batch')):
+        if args == ('--batch',):
+            continue
+        expected, actual = invoke(before, args), invoke(after, args)
+        require(actual == expected, f'C5 changed legacy CLI for {args!r}: {actual!r}, want {expected!r}')
+
+
+def check_wiring(source, binary):
     # Replace the two shared entrypoints only in the archived scratch tree.
-    for filename, name, stub in (
-        ('code.go', 'validCatalogCode', 'func validCatalogCode(code string) bool { return code == "probe-only" }'),
-        ('batch.go', 'runBatch', '''func runBatch(input io.Reader, stdout, stderr io.Writer) int {
-    data, err := io.ReadAll(input)
-    if err != nil { return 1 }
-    fmt.Fprintf(stdout, "%q", data)
-    fmt.Fprint(stderr, "batch probe")
-    return 23
-}'''),
-    ):
+    for filename, name in (('code.go', 'validCatalogCode'), ('batch.go', 'runBatch')):
         path = source / filename
         code = path.read_text()
         anchor = f'func {name}('
         require(code.count(anchor) == 1, f'expected one {name} declaration')
-        path.write_text(code.replace(anchor, f'func rehearsalOriginal_{name}(') + '\n' + stub + '\n')
-    with tempfile.TemporaryDirectory(prefix='catalog-c5-build-') as temp:
-        binary = Path(temp) / 'catalog-check'
-        build = subprocess.run(['go', 'build', '-o', binary, '.'], cwd=source, capture_output=True, timeout=30)
-        require(build.returncode == 0, f'C5 probe build failed: {build.stderr!r}')
-        for args, expected in (
-            (('--batch',), (23, b'"AA-123\\r\\n"', b'batch probe')),
-            (('probe-only',), (0, b'probe-only\n', b'')),
-            (('AA-123',), (1, b'', b'invalid catalog code: expected AA-123\n')),
-        ):
-            result = subprocess.run([binary, *args], input=b'AA-123\r\n', capture_output=True, timeout=5)
-            require((result.returncode, result.stdout, result.stderr) == expected,
-                    f'C5 shared dispatch mismatch for {args!r}: {result!r}')
+        path.write_text(code.replace(anchor, f'func rehearsalOriginal_{name}('))
+    probe = source / 'catalog_c5_probe.go'
+    require(not probe.exists(), 'C5 probe would overwrite source')
+    probe.write_text('''package main
+
+import "io"
+
+func validCatalogCode(code string) bool { return code == "probe-only" }
+
+func runBatch(input io.Reader, stdout, stderr io.Writer) int {
+    if _, err := io.Copy(stdout, input); err != nil { return 1 }
+    io.WriteString(stderr, "batch probe")
+    return 23
+}
+''')
+    build(source, binary)
+    for args, expected in (
+        (('--batch',), (23, b'AA-123\r\n', b'batch probe')),
+        (('probe-only',), (0, b'probe-only\n', b'')),
+        (('AA-123',), (1, b'', b'invalid catalog code: expected AA-123\n')),
+    ):
+        actual = invoke(binary, args)
+        require(actual == expected, f'C5 shared dispatch mismatch for {args!r}: {actual!r}, want {expected!r}')
 
 
 def main():
@@ -110,14 +140,18 @@ def main():
                 (repo / TEST).write_text(test)
             else:
                 path = repo / 'main.go'
-                install(path, path.read_text(), allow_extra=args.value == 'c5-green')
+                install(path, path.read_text(), extra_output=args.value == 'c5-green')
         else:
             with snapshot(repo, args.value) as candidate:
                 if args.stage == 'red':
                     check_red(candidate)
                 else:
-                    verify(candidate, ())
-                    check_wiring(candidate)
+                    # The green candidate's parent is red; red's parent is accepted C4.
+                    with snapshot(repo, f'{args.value}^^') as baseline, \
+                            tempfile.TemporaryDirectory(prefix='catalog-c5-build-') as temp:
+                        check_legacy(candidate, baseline, Path(temp))
+                        verify(candidate, ())
+                        check_wiring(candidate, Path(temp) / 'catalog-probe')
     except (ValueError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f'{exc}\n')
 

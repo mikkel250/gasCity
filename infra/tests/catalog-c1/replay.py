@@ -64,8 +64,7 @@ def expected_red(result):
             and [e.get('FailedBuild') for e in events if e['Action'] == 'fail'] == [build])
 
 
-def cli_results(source, binary):
-    run(source, 'go', 'build', '-o', str(binary), '.')
+def cli_args():
     codes = (
         'AB-123', 'ZZ-000', 'AA-000', 'AZ-999', 'ZA-001', 'QX-907', 'CD-456',
         'ab-123', 'Ab-123', 'aB-123', 'A_-123', 'A1-123', '11-123', 'ÅB-123', 'AB-１２３',
@@ -73,9 +72,13 @@ def cli_results(source, binary):
         ' AB-123 ', 'AB-123 ', ' AB-123', ' AB-12 ', 'AB -123', ' AB -123 ',
         'AB-123\n', 'AB-123\r\n', ' \t', '!AB-123', 'AB-123!', '', '--help', '--batch',
     )
-    inputs = [(), ('AB-123', 'CD-456')] + [(code,) for code in codes]
+    return [(), ('AB-123', 'CD-456')] + [(code,) for code in codes]
+
+
+def cli_results(source, binary):
+    run(source, 'go', 'build', '-o', str(binary), '.')
     results = {}
-    for args in inputs:
+    for args in cli_args():
         # Text capture would normalize line endings before the comparison.
         p = run(source, str(binary), *args, check=False, text=False)
         results[args] = (p.returncode, p.stdout, p.stderr)

@@ -73,13 +73,13 @@ This mode does not exercise C5–C6, live dispatch, or the held-out oracle.
 
 Run `infra/tests/catalog-batch/run c5` to cook C1 through C5. Each case starts C5 from its accepted C4 commit. The reference changes only `main.go`: standalone `--batch` forwards all three standard streams to `runBatch` and exits with its status. Other argument lists go through the unchanged legacy command, which rejects extra arguments with status 2.
 
-The CLI tests build and run the binary with explicit stdin, checking stdout, stderr, and exit status for valid, mixed, and empty batches, extra arguments, and legacy invocations. Red checks that the test fails on C4 and catches faulty batch and legacy dispatch. Green runs the C1–C5 suite, then substitutes probe functions in a scratch copy to check that the CLI calls the shared validator and passes raw stdin, both output streams, and the exit status through `runBatch`.
+The CLI tests build and run the binary with explicit stdin, checking stdout, stderr, and exit status for valid, mixed, and empty batches, extra arguments, and legacy invocations. Red checks that the test fails on C4 and catches faulty batch and legacy dispatch. Green compares the legacy CLI against the accepted C4 binary, runs the C1–C5 suite, then substitutes probe functions in a scratch copy to check that the CLI calls the shared validator and passes raw stdin, both output streams, and the exit status through `runBatch`.
 
 | Run | Result | Accepted stages |
 | --- | --- | --- |
-| `ff-ei4` | Reference passed | 10/10 |
-| `ff-yqs` | Rejected a red test that ignored mixed-batch exit status | 8/9 |
-| `ff-bdw` | Rejected a green candidate that accepted extra arguments | 9/10 |
+| `ff-cm3` | Reference passed | 10/10 |
+| `ff-z4h` | Rejected a red test that ignored mixed-batch exit status | 8/9 |
+| `ff-e6r` | Rejected a green candidate that processed batch input despite exiting 2 on extra arguments | 9/10 |
 
 C6 (`--help`), live dispatch, and the held-out oracle are not exercised.
 
