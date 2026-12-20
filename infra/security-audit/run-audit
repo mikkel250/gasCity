@@ -25,8 +25,9 @@ export PATH="${SECURITY_AUDIT_TEST_PATH:+$SECURITY_AUDIT_TEST_PATH:}/usr/local/b
 die() { printf 'run-audit: %s\n' "$*" >&2; exit 2; }
 # Network Git runs while the audit lock is held: no prompts, and a time limit so a
 # stalled clone or fetch can't block later runs.
-export GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=30"
-netgit() { timeout "${SECURITY_AUDIT_TEST_GIT_TIMEOUT:-600}" git "$@" || die "git $* failed or timed out"; }
+export GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/usr/bin/false SSH_ASKPASS=/usr/bin/false GCM_INTERACTIVE=never
+export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=30"
+netgit() { timeout -k "${SECURITY_AUDIT_TEST_GIT_KILL:-30}" "${SECURITY_AUDIT_TEST_GIT_TIMEOUT:-600}" git "$@" || die "git $* failed or timed out"; }
 
 mode=scheduled dry=0
 for arg in "$@"; do
@@ -108,15 +109,17 @@ endpoint=$(docker context inspect "$DOCKER_CONTEXT" --format '{{.Endpoints.docke
 id_file="$STATE/image-id-${image#*:}"
 image_id=$(cat "$id_file" 2>/dev/null || true)
 if [[ ! $image_id == sha256:* ]] || ! docker image inspect "$image_id" >/dev/null 2>&1; then
-    docker build --quiet -f "$skill/containers/Dockerfile" -t "$image" --iidfile "$id_file.tmp" \
+    docker build --quiet -f "$skill/containers/Dockerfile" -t "$image" --iidfile "$id_file.tmp" --label gascity.security-audit=1 \
         --build-arg HARNESS_NPM="@anthropic-ai/claude-code@$CLAUDE_CODE_VERSION" "$skill" >/dev/null
     mv "$id_file.tmp" "$id_file"
     image_id=$(cat "$id_file")
 fi
 [[ $image_id == sha256:* ]] || die "no image ID recorded in $id_file"
 # The lock covers this launcher, not the daemon: a container left running after a
-# lost client would overlap this run on the same subscription.
-running=$(docker ps -q --filter "ancestor=$image_id") || die "cannot list running containers"
+# lost client would overlap this run on the same subscription. The label also
+# finds containers of earlier builds (other skill or Claude Code pins).
+running=$( { docker ps -q --filter "label=gascity.security-audit" && docker ps -q --filter "ancestor=$image_id"; } | sort -u) ||
+    die "cannot list running containers"
 [[ -z $running ]] || die "an audit container is still running ($running): inspect it before starting another"
 
 # Subscription token only. Metered API keys never reach the container.

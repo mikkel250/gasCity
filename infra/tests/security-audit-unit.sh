@@ -93,6 +93,7 @@ pipeline failedunit full FAKE_UNITS_FAILED=2
 [[ $rc == 76 ]] && grep -q '2 units not reviewed' "$out/INCOMPLETE" || fail "failed units should fail, rc=$rc"
 pipeline badreport full FAKE_FINAL_RC=2
 [[ $rc == 1 ]] || fail "final report failure should fail the run, rc=$rc"
+[[ ! -e $out/INCOMPLETE ]] || fail "INCOMPLETE written when every check passed"
 
 pipeline batches full FAKE_PACKETS=6
 [[ $(grep -c 'run-agents.cjs .*plan/packets' "$out/calls") == 2 ]] || fail "6 packets should run in 2 batches"
@@ -152,7 +153,7 @@ if [[ $1 == build ]]; then
     while (($#)); do [[ $1 == --iidfile ]] && echo sha256:feedface > "$2"; shift; done; exit 0
 fi
 [[ "$1 $2 $3" == "image inspect sha256:feedface" ]] && exit 0
-[[ $1 == ps ]] && { echo "${FAKE_RUNNING:-}"; exit 0; }
+if [[ $1 == ps ]]; then [[ $* == *label=gascity.security-audit* ]] && echo "${FAKE_RUNNING:-}"; exit 0; fi
 exit 1
 EOF
 printf '#!/bin/sh\necho read >> "$(dirname "$0")/security.calls"\n[ -n "${FAKE_TOKEN:-}" ] || exit 44\necho "$FAKE_TOKEN"\n' > "$work/fakes/security"
@@ -199,8 +200,13 @@ FAKE_RUNNING=c0ffee FAKE_TOKEN=tok audit "$work/s4" --full
 [[ $rc == 2 ]] && grep -q "still running (c0ffee)" "$work/audit.out" || fail "started beside a running audit container (rc=$rc)"
 [[ ! -e $work/fakes/security.calls ]] || fail "Keychain read while an audit container runs"
 
-# Two runs in the same second get separate directories.
-audit "$work/s7" --full --dry-run; audit "$work/s7" --full --dry-run
+# Two runs in the same second get separate directories (the clock is frozen).
+mkdir -p "$work/datefake"
+printf '#!/bin/sh\n[ "$1" = +%%Y%%m%%d-%%H%%M%%S ] && { echo 20261219-120000; exit 0; }\nexec /bin/date "$@"\n' > "$work/datefake/date"
+chmod +x "$work/datefake/date"
+TEST_PATH="$work/datefake:$work/fakes" audit "$work/s7" --full --dry-run; [[ $rc == 0 ]] || fail "dry run rc=$rc"
+TEST_PATH="$work/datefake:$work/fakes" audit "$work/s7" --full --dry-run; [[ $rc == 0 ]] || fail "second dry run rc=$rc"
+[[ $(find "$work/s7/runs" -maxdepth 1 -name '20261219-120000-*' | wc -l) -eq 2 ]] || fail "clock not frozen"
 [[ $(find "$work/s7/runs" -mindepth 1 -maxdepth 1 -type d | wc -l) -eq 2 ]] || fail "run directories collide"
 
 # The pinned skill copy: a failed status check is not a clean copy. A stalled fetch times out.
@@ -213,14 +219,16 @@ if [[ \$2 == "$work/s8/skill-$sha" ]]; then
     [[ \$3 == rev-parse ]] && { echo $sha; exit 0; }
     [[ \$3 == status ]] && exit 128
 fi
-[[ -n \${FAKE_STALL:-} && " \$* " == *" fetch "* ]] && exec sleep 30
+if [[ -n \${FAKE_STALL:-} && " \$* " == *" fetch "* ]]; then trap '' TERM; sleep 60; fi
 exec "$(command -v git)" "\$@"
 EOF
 chmod +x "$work/gitfake/git"
 TEST_PATH="$work/gitfake:$work/fakes" TEST_SKILL='' FAKE_TOKEN=tok audit "$work/s8" --full
 [[ $rc == 2 ]] && grep -q "cannot read the skill copy status" "$work/audit.out" || fail "failed skill status accepted (rc=$rc)"
 [[ ! -e $work/fakes/security.calls ]] || fail "Keychain read with an unchecked skill copy"
-SECURITY_AUDIT_TEST_GIT_TIMEOUT=2 TEST_PATH="$work/gitfake:$work/fakes" FAKE_STALL=1 FAKE_TOKEN=tok audit "$work/s9" --full
+SECONDS=0
+SECURITY_AUDIT_TEST_GIT_TIMEOUT=2 SECURITY_AUDIT_TEST_GIT_KILL=2 TEST_PATH="$work/gitfake:$work/fakes" FAKE_STALL=1 FAKE_TOKEN=tok audit "$work/s9" --full
+((SECONDS < 20)) || fail "a fetch that ignores TERM was not killed (${SECONDS}s)"
 [[ $rc == 2 ]] && grep -q "failed or timed out" "$work/audit.out" || fail "stalled fetch not bounded (rc=$rc)"
 
 mkdir -p "$work/s3"; echo old > "$work/s3/baseline.json"

@@ -77,7 +77,7 @@ run_batch() {
 # final report deduplicates: no unit failed, every second-check prompt and verdict
 # arrived, and (all) every cross-unit prompt and required item got an answer.
 # The final report's gaps are informational (this pipeline skips some passes on
-# purpose). Writes the reasons to INCOMPLETE and fails when anything is missing.
+# purpose). Writes the reasons to INCOMPLETE only when something is missing.
 units_complete() {
     node -e '
 const fs = require("fs");
@@ -105,7 +105,9 @@ if (cross) {
   check(cross.second_check, "cross-unit");
 }
 if (bad.length) { console.log(bad.join("\n")); process.exit(1); }
-' "$OUT" "$1" > "$OUT/INCOMPLETE" 2>&1
+' "$OUT" "$1" > "$OUT/.incomplete" 2>&1 && return 0
+    mv -f "$OUT/.incomplete" "$OUT/INCOMPLETE"
+    return 1
 }
 
 incomplete() {
@@ -195,5 +197,5 @@ fi
 final_report || { say "final report failed"; exit 1; }
 
 if ! units_complete all; then incomplete; fi
-rm -f "$OUT/INCOMPLETE"
+rm -f "$OUT/.incomplete"
 say "done"
