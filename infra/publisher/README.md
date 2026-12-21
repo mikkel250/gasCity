@@ -68,6 +68,19 @@ that ref, and opens one PR against upstream `main` with maintainer edits off.
 It checks both main refs and reads back the open, unmerged PR and exact head.
 There is no merge, update, delete or retry operation.
 
+GitHub opens the PR by branch name, not by commit SHA. A separate fork writer
+could move the branch before GitHub opens the PR or after the publisher checks
+it. This does not change upstream `main` or merge the PR. The disposable
+rehearsal accepts this risk; readback rejects a mismatch it sees but does not
+lock the branch or prevent the PR from opening.
+
+If the factory starts provisioning forks for live publication, fork setup must
+apply an active branch ruleset to the generated publication branches. Allow
+creation, restrict updates and deletions, and allow neither bypasses nor fork
+sync updates. The live publisher must verify that protection before pushing
+and again before opening a PR, and refuse publication if it cannot confirm it.
+Fork provisioning owns the ruleset; the publisher must not change it.
+
 Except for help, stdout is a JSON receipt. Exit `0` means `checked` or
 `open_pr`; exit `3` means refusal or failure. **Do not retry blindly.**
 `not_published` precedes any push. On timeout or interruption the publisher
