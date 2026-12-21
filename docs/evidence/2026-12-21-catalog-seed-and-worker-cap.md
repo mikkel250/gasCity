@@ -1,0 +1,23 @@
+# Catalog seed preflight and native worker cap probe
+
+December 21, 2026. Gas City setup `main` at `dd37daa` contains the owner-merged [disposable publisher #46](https://github.com/mikkel250/gasCity/pull/46). No live factory or Catalog target was modified.
+
+## Proposed public seed
+
+`mikkel250/gascity-catalog-pilot` is public, and `git ls-remote --symref` returned no refs. GitHub's matching-ref endpoints reported an empty repository for both heads and tags. The active ruleset `30069459` targets `refs/heads/main`, protects against deletion and non-fast-forward updates, and requires a pull request. The owner-scoped ruleset API reported an empty bypass list and `current_user_can_bypass: never`. The effective branch rules contained the same three rules.
+
+The proposed write, using the owner’s existing repository access, is the single root commit `2aff2b21b6a5fb9d9b192013db169ab83738b9b6` (tree `734dc0b488fab9088cd5adfe8a86beccbb33c83d`). It was recreated in an isolated SHA-1 Git repository from the three files selected by [`infra/start-city.sh`](../../infra/start-city.sh). The outgoing history is exactly one commit, one tree and three blobs: `go.mod`, `main.go` and `main_test.go`. The pinned [publisher scanner](../../infra/publisher/catalog.py) checked seven inputs: the full raw commit including its message and headers, each path and each blob. The scanner passed, as did `git fsck --full` and the seed's Go tests with module network access disabled. No rig metadata, setup history, model logs, credentials or held-out files are in the tree.
+
+The empty target has no base ref for a seed PR. GitHub [does not accept REST ref creation on an empty repo](https://docs.github.com/en/rest/git/refs#create-a-reference). Whether its Git receive path allows this exact first branch creation under the active PR rule is unverified. After separate owner authorization, recheck the empty refs and effective rules, rebuild and rescan the seed, and attempt only first creation of `refs/heads/main` with an expected-absent ref. If GitHub refuses, stop and bring the refusal to the owner. Do not change protection, add a bypass, or create an alternate public branch under this authorization. If it succeeds, read back the exact SHA and rules. This is bootstrap only; it does not authorize live candidate publishing or dispatch.
+
+## Native worker cap
+
+Gas City **1.5.1** was run in a disposable, network-disabled container with no factory volumes or credentials. One synthetic checked step used `max_attempts = 3`, a five-second check timeout and `max_session_age = "5s"` on the worker agent. Resolved config confirmed the age setting. A fake worker claimed and closed `ff-d11`; the deterministic checker ran from `/factory/native-probe/assigned` and exited 1. The controller issued `ff-adw` as attempt 2 with the same `gc.work_dir`. A different fake-worker process claimed it. The retry stayed in progress and the process kept the same PID and start ticks over a further 25 seconds of active output. No fake process imposed its own time limit.
+
+This confirms that a native check failure can materialize a fresh attempt, but the work directory is reused unless explicitly prepared. `max_session_age` is [idle-gated in 1.5.1](https://github.com/gastownhall/gascity/blob/v1.5.1/docs/reference/config.md), not a hard deadline for claimed work. The check timeout bounds only the checker. Neither can qualify as the charter's active worker wall-time cap. A holder-stall timer detects lack of progress, not elapsed work regardless of progress.
+
+An independent frontier consult recommended qualifying native retries and clean accepted-parent worktrees before changing any live contract. A later probe still needs attempt exhaustion, same-contract failure and infra controls, and restart continuity. The [1.5.1 dispatcher](https://github.com/gastownhall/gascity/blob/v1.5.1/internal/dispatch/ralph.go) reads subject metadata before running the checker, then handles an explicitly hard failed subject. Do not assume that writing `gc.failure_class` from the running checker makes that invocation terminal. A hard-cap design must prove that the exact claimed session and descendants stop, never start another attempt on that overrun, and leave an actionable, non-provider failure record. Keep qualification offline and bring the gate-change PR to the owner.
+
+## Checks on the landed gates
+
+The real red-contract script passed with its expected refusal reasons. With Docker canaries enabled, the external oracle suite passed 17 tests using synthetic fixtures, and the disposable publisher suite passed 41 tests. The landed native `c6-good` control `ff-lql` passed with 12 claims and 12 accepted stages. This is not evidence of a live batch or §9 qualification.
