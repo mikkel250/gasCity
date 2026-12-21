@@ -186,6 +186,12 @@ exec go test -json -count=1 -timeout=10s -mod=readonly -buildvcs=false .
 '''
 
 
+class CleanupFailed(Refused):
+    def __init__(self, helper):
+        super().__init__('cleanup_failed')
+        self.helper = helper
+
+
 def sandbox(files, image, script, gate):
     name = f'gascity-publisher-{uuid.uuid4().hex}'
     command = ['docker', 'create', '-i', '--name', name, '--pull', 'never',
@@ -206,10 +212,12 @@ def sandbox(files, image, script, gate):
                 entry.size = len(data)
                 archive.addfile(entry, io.BytesIO(data))
         source.seek(0)
+        created = False
         try:
             with defer_interrupts():
                 subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                check=True, timeout=15, start_new_session=True)
+                created = True
             limit = OBJECT_STREAM_LIMIT if gate == 'bundle' else 256 * 1024
             output = bounded_output(['docker', 'start', '-ai', name], source, 100, limit,
                                     (gate + '_timeout', 3), (gate + '_failed', 3))
@@ -221,10 +229,14 @@ def sandbox(files, image, script, gate):
             return output
         finally:
             with defer_interrupts():
-                cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                         timeout=15, start_new_session=True)
-                if cleanup.returncode and b'No such container' not in cleanup.stderr:
-                    raise Refused('cleanup_failed')
+                try:
+                    cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                             timeout=15, start_new_session=True)
+                    removed = not cleanup.returncode or (created and b'No such container' in cleanup.stderr)
+                except (OSError, subprocess.SubprocessError):
+                    removed = False
+                if not removed:
+                    raise CleanupFailed(name)
 
 
 def scan(inputs):
@@ -529,6 +541,8 @@ def run(argv):
             else:
                 result['state'] = 'checked'
         result['reason'] = 'pass'
+    except CleanupFailed as exc:
+        result.update(reason=exc.reason, helper=exc.helper)
     except Refused as exc:
         result['reason'] = exc.reason
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,

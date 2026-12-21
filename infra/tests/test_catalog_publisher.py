@@ -22,6 +22,7 @@ with mock.patch.object(sys, 'path', [str(ROOT / 'infra'), *sys.path]):
 MAIN = 'package main\n\nimport "fmt"\n\nfunc main() { fmt.Println("synthetic") }\n'
 TEST = 'package main\n\nimport "testing"\n\nfunc TestSynthetic(t *testing.T) {}\n'
 FAKE = 'ghp_' + 'Y8xuVk2a9fZ0' * 3
+REAL_SANDBOX = pub.sandbox
 
 
 class Fixture(unittest.TestCase):
@@ -55,6 +56,7 @@ class Fixture(unittest.TestCase):
         self.pr_error = False
         self.drift_during_post = False
         self.wrong_head = False
+        self.pr_readback = {}
         self.existing = False
         self.race = False
         self.wrong_ref = False
@@ -106,7 +108,7 @@ class Fixture(unittest.TestCase):
             head = self.git('--git-dir', self.fork, 'rev-parse', 'refs/heads/' + branch)
             return dict(number=42, state='open', merged=False, auto_merge=None, maintainer_can_modify=False,
                         user=self.account, base=dict(ref='main', sha=self.base, repo=dict(id=pub.UPSTREAM_ID)),
-                        head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=pub.FORK_ID)))
+                        head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=pub.FORK_ID))) | self.pr_readback
         self.fail('unexpected API request')
 
     def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None, exit_code=None):
@@ -324,6 +326,45 @@ class PublisherTests(Fixture):
             self.assertEqual((result['state'], result['reason']), ('pr_unconfirmed', reason))
             self.assertIn(f"{sha} refs/heads/{result['branch']}", self.fork_refs())
             self.assertEqual(len(self.posts), 1)
+
+    def test_pr_lifecycle_readback_refuses_certification(self):
+        sha = self.commit('fixture')
+        for field, value in [('state', 'closed'), ('merged', True),
+                             ('auto_merge', {}), ('maintainer_can_modify', True)]:
+            with self.subTest(field=field), mock.patch.object(self, 'pr_readback', {field: value}):
+                self.posts.clear()
+                result = self.run_publisher(sha)
+                self.assertEqual((result['state'], result['reason'], result['number']),
+                                 ('pr_unconfirmed', 'pr_mismatch', 42))
+                self.assertEqual(len(self.posts), 1)
+
+    def test_uncertain_sandbox_cleanup_reports_exact_helper_without_publication(self):
+        sha = self.commit('fixture')
+        real_run = subprocess.run
+        absent = subprocess.CompletedProcess([], 1, stderr=b'No such container')
+        for create, cleanup in [('timeout', absent), ('ok', 'timeout')]:
+            with self.subTest(create=create, cleanup=cleanup):
+                calls = []
+
+                def docker_or_run(command, *args, **kwargs):
+                    if command[0] != 'docker':
+                        return real_run(command, *args, **kwargs)
+                    calls.append(command)
+                    outcome = create if command[1] == 'create' else cleanup
+                    if outcome == 'timeout':
+                        raise subprocess.TimeoutExpired(command, 15)
+                    return subprocess.CompletedProcess(command, 0) if outcome == 'ok' else outcome
+
+                with (mock.patch.object(subprocess, 'run', side_effect=docker_or_run),
+                      mock.patch.object(pub, 'sandbox', new=REAL_SANDBOX),
+                      mock.patch.object(pub, 'bounded_output', side_effect=pub.Refused('bundle_failed'))):
+                    result = self.run_publisher(sha)
+                name = calls[0][calls[0].index('--name') + 1]
+                self.assertEqual(calls[-1], ['docker', 'rm', '-f', name])
+                self.assertEqual((result['reason'], result['state'], result.get('helper')),
+                                 ('cleanup_failed', 'not_published', name))
+                self.token.assert_not_called()
+                self.api.assert_not_called()
 
 
 class BoundaryTests(unittest.TestCase):

@@ -81,8 +81,9 @@ If `main` moved during creation, the publisher refuses to certify the PR but
 cannot prevent it from opening. The rehearsal owner must close any such PR
 without merging and account for the fork branch before authorizing a retry.
 If killed without a receipt, inspect recent `synthetic-*` branches and PRs
-first. Check for leftover containers by label
-`org.gascity.publisher.pid` or `org.gascity.oracle.pid` after Docker failure.
+first. If a receipt reports `cleanup_failed`, check the named `helper` after
+the Docker daemon responds. After Docker failure, check for leftover containers
+by label `org.gascity.publisher.pid` or `org.gascity.oracle.pid`.
 
 ## Local canaries
 
