@@ -10,7 +10,7 @@ These steps need the live factory, the Cursor pool or an owner decision. Run the
 
 1. Done: the owner merged [PR #39](https://github.com/mikkel250/gasCity/pull/39), the candidate exporter.
 2. Done: the [disposable publisher rehearsal](../evidence/2026-12-20-publisher-rehearsal.md) used synthetic bundles, and the owner merged [PR #46](https://github.com/mikkel250/gasCity/pull/46). This does not qualify publishing to the live target.
-3. The owner approves seeding `mikkel250/gascity-catalog-pilot`. See the [exact seed preflight and empty-repository constraint](../evidence/2026-12-21-catalog-seed-and-worker-cap.md#proposed-public-seed).
+3. Done: the owner authorized seeding `mikkel250/gascity-catalog-pilot`. GitHub accepted the initial `main` at the [exact seed](../evidence/2026-12-21-catalog-seed-and-worker-cap.md#public-seed) with protection unchanged.
 4. Install the qualified native batch wiring (lane B) on `gascity-factory-clean-v1`.
 5. Run the live C1–C6 batch, record `% quota per bead` and failure variance, and run the small A/A check.
 6. Record Phase 1b acceptance in the charter and `FACTORY_SETUP.md`.
