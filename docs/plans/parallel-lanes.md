@@ -8,9 +8,9 @@ Some roadmap items depend on each other or on the live factory and must run one 
 
 These steps need the live factory, the Cursor pool or an owner decision. Run them one at a time, in this order:
 
-1. The owner merges [PR #39](https://github.com/mikkel250/gasCity/pull/39), the candidate exporter.
-2. Rehearse the host-side publisher end to end on the disposable GitHub target, using synthetic exported bundles ([preflight notes](../evidence/2026-12-20-publisher-preflight.md)). Lane A below covers this step.
-3. The owner approves seeding the live target `mikkel250/gascity-catalog-pilot`.
+1. Done: the owner merged [PR #39](https://github.com/mikkel250/gasCity/pull/39), the candidate exporter.
+2. Done: the [disposable publisher rehearsal](../evidence/2026-12-20-publisher-rehearsal.md) used synthetic bundles, and the owner merged [PR #46](https://github.com/mikkel250/gasCity/pull/46). This does not qualify publishing to the live target.
+3. The owner approves seeding `mikkel250/gascity-catalog-pilot`. See the [exact seed preflight and empty-repository constraint](../evidence/2026-12-21-catalog-seed-and-worker-cap.md#proposed-public-seed).
 4. Install the qualified native batch wiring (lane B) on `gascity-factory-clean-v1`.
 5. Run the live C1–C6 batch, record `% quota per bead` and failure variance, and run the small A/A check.
 6. Record Phase 1b acceptance in the charter and `FACTORY_SETUP.md`.
@@ -21,8 +21,8 @@ All of these work offline: they need no model quota, don't touch live volumes an
 
 | Lane | Work | Main files | Merge | Notes |
 |---|---|---|---|---|
-| A | Publisher: exact-commit check, fail-closed secret scan with synthetic canaries, push to the fork, stop at an open PR | new host-side publisher under `infra/`, its tests | Owner-merge, `--full` review (credentials, security boundary) | Serial-spine step 2. Starts after PR #39 merges. Only lane that uses the publisher's GitHub identity. |
-| B | Native C1–C6 dispatch with per-bead attempt caps, worker wall-time caps and the same-contract stop (§9), rehearsed with fake Cursor | `city/formulas/`, batch launcher, `infra/tests/catalog-batch/` | Owner-merge, `--full` review (gate contract) | First answer the §14 question about native wall-time caps in a disposable container, not the live city. Consult the reviewer before changing gate contracts. |
+| A (done) | Publisher: exact-commit check, fail-closed secret scan with synthetic canaries, push to the fork, stop at an open PR | host-side publisher under `infra/`, its tests | Owner merged #46 | Disposable target only. Only lane that uses the publisher's GitHub identity. |
+| B | Native C1–C6 dispatch with per-bead attempt caps, worker wall-time caps and the same-contract stop (§9), rehearsed with fake Cursor | `city/formulas/`, batch launcher, `infra/tests/catalog-batch/` | Owner-merge, `--full` review (gate contract) | C1–C6 behavioral rehearsal landed. The [native probe](../evidence/2026-12-21-catalog-seed-and-worker-cap.md#native-worker-cap) confirmed retries can reuse the work directory and `max_session_age` does not bound claimed work. Qualify clean retries and a hard cap before changing live contracts. |
 | C | Gate canaries for `check-red`, `check-green`, the `Files` scope gate, the oracle runner and the secret scan: one control, critical bad inputs with the expected reason, fail-closed on empty input (§8, exit gate 5) | new files under `infra/tests/` only | Ordinary, if it adds tests only | Don't edit a gate here. If a canary exposes a gate bug, record it and fix it in lane B or a follow-up PR. |
 | D | Compare script: paired per-task table across two profiles from run manifests (§11.2 item 5) | new script under `infra/pilot-telemetry/`, fixture manifests | Ordinary | Fully independent. Use fixture manifests; don't read live volumes. |
 | E | Minimal replay, `pilot-run prepare --from-test-commit` (§11.2 item 4) | `infra/pilot-workflow/pilot-run`, its unit tests | Ordinary unless it changes a gate | Start after lane B lands if B also edits `pilot-run`; otherwise run it alongside B. |
