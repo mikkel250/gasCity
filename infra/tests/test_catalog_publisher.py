@@ -342,7 +342,9 @@ class PublisherTests(Fixture):
         sha = self.commit('fixture')
         real_run = subprocess.run
         absent = subprocess.CompletedProcess([], 1, stderr=b'No such container')
-        for create, cleanup in [('timeout', absent), ('ok', 'timeout')]:
+        previous = signal.signal(signal.SIGTERM, pub.interrupted)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        for create, cleanup in [('timeout', absent), ('ok', 'timeout'), ('ok', 'stop')]:
             with self.subTest(create=create, cleanup=cleanup):
                 calls = []
 
@@ -351,7 +353,9 @@ class PublisherTests(Fixture):
                         return real_run(command, *args, **kwargs)
                     calls.append(command)
                     outcome = create if command[1] == 'create' else cleanup
-                    if outcome == 'timeout':
+                    if outcome == 'stop':
+                        signal.raise_signal(signal.SIGTERM)
+                    if outcome in ('timeout', 'stop'):
                         raise subprocess.TimeoutExpired(command, 15)
                     return subprocess.CompletedProcess(command, 0) if outcome == 'ok' else outcome
 

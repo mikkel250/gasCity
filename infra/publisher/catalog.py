@@ -228,13 +228,16 @@ def sandbox(files, image, script, gate):
                 raise Refused(gate + '_failed')
             return output
         finally:
-            with defer_interrupts():
-                try:
+            removed = False
+            try:
+                with defer_interrupts():
                     cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
                                              timeout=15, start_new_session=True)
                     removed = not cleanup.returncode or (created and b'No such container' in cleanup.stderr)
-                except (OSError, subprocess.SubprocessError):
-                    removed = False
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                # A stop delivered while restoring the mask must not hide uncertain cleanup.
                 if not removed:
                     raise CleanupFailed(name)
 
