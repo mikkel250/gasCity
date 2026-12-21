@@ -35,6 +35,9 @@ HISTORY_FILES = FILES | {'synthetic-canary.txt'}
 MAX_COMMITS = 16
 BUNDLE_LIMIT = 16 * 1024 * 1024
 TEXT_LIMIT = 8192
+# At most a commit, a flat tree and one blob per allowed path per revision.
+MAX_OBJECTS = (MAX_COMMITS + 1) * (2 + len(HISTORY_FILES))
+OBJECT_STREAM_LIMIT = MAX_OBJECTS * (TEXT_LIMIT + 64)  # batch header and trailing LF
 SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
 
 
@@ -43,9 +46,9 @@ def git_env(home):
                 GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0')
 
 
-def git(repo, *args, reason='invalid_bundle', env=None):
+def git(repo, *args, reason='invalid_bundle', env=None, data=None):
     result = subprocess.run(['git', *args], cwd=repo, env=env or git_env(repo.parent),
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL if data is None else None, input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=45)
     if result.returncode:
         raise Refused(reason)
@@ -63,6 +66,41 @@ def stage_bundle(args, bundle):
     if hashlib.sha256(data).hexdigest() != args.bundle_sha256:
         raise Refused('bundle_hash_mismatch')
     bundle.write_bytes(data)
+    return data
+
+
+EXPORT_OBJECTS = r'''
+set -eu
+export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+cd /tmp
+tar -xf -
+git init --bare --template= --object-format=sha1 -q repo
+cd repo
+git bundle unbundle ../input.bundle >/dev/null
+exec git cat-file --batch-all-objects --batch
+'''
+
+
+def bundle_objects(data):
+    # Export even unreachable objects for the host's strict fsck. Never pass
+    # bundle headers, compressed bytes or deltas back to host Git.
+    status, batch, _ = sandbox({'input.bundle': data}, IMAGE, EXPORT_OBJECTS, 'bundle')
+    if status or not batch:
+        raise Refused('invalid_bundle')
+    stream = io.BytesIO(batch)
+    objects = {}
+    while header := stream.readline(64):
+        match = re.fullmatch(rb'([0-9a-f]{40}) (commit|tree|blob) ([0-9]{1,4})\n', header)
+        if not match or len(objects) >= MAX_OBJECTS or match[1] in objects:
+            raise Refused('invalid_bundle')
+        size = int(match[3])
+        if size > TEXT_LIMIT:
+            raise Refused('invalid_bundle')
+        content = stream.read(size)
+        if stream.read(1) != b'\n':
+            raise Refused('invalid_bundle')
+        objects[match[1]] = (match[2].decode(), content)
+    return objects
 
 
 def text_object(repo, kind, oid):
@@ -88,10 +126,13 @@ def read_tree(repo, tree):
     return files
 
 
-def import_history(args, bundle, repo):
+def import_history(args, data, repo):
+    objects = bundle_objects(data)
     repo.mkdir()
     git(repo, 'init', '--bare', '--template=', '--object-format=sha1', '-q')
-    git(repo, 'bundle', 'unbundle', str(bundle))
+    for oid, (kind, content) in objects.items():
+        if git(repo, 'hash-object', '-w', '-t', kind, '--stdin', data=content) != oid + b'\n':
+            raise Refused('invalid_bundle')
     for sha in (BASE, *args.approved):
         if git(repo, 'cat-file', '-t', sha, reason='sha_mismatch') != b'commit\n':
             raise Refused('sha_mismatch')
@@ -165,7 +206,8 @@ def sandbox(files, image, script, gate):
             with defer_interrupts():
                 subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                check=True, timeout=15, start_new_session=True)
-            output = bounded_output(['docker', 'start', '-ai', name], source, 100, 256 * 1024,
+            limit = OBJECT_STREAM_LIMIT if gate == 'bundle' else 256 * 1024
+            output = bounded_output(['docker', 'start', '-ai', name], source, 100, limit,
                                     (gate + '_timeout', 3), (gate + '_failed', 3))
             state = json.loads(subprocess.check_output(
                 ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15))
@@ -204,8 +246,9 @@ def integrate(files):
     if status:
         raise Refused('integration_failed')
     try:
-        events = [json.loads(line) for line in out.splitlines()]
-        if (not events or events[-1]['Action'] != 'pass' or 'Test' in events[-1]
+        events = [json.loads(line, object_pairs_hook=unique_object) for line in out.splitlines()]
+        if (not events or any(event['Action'] in ('fail', 'build-fail') for event in events)
+                or events[-1]['Action'] != 'pass' or 'Test' in events[-1]
                 or not any(event['Action'] == 'pass' and event.get('Test') for event in events)):
             raise Refused('integration_failed')
     except (ValueError, KeyError, TypeError):
@@ -214,11 +257,50 @@ def integrate(files):
 
 def oracle_verdict(bundle, suite, base, candidate):
     runner = Path(__file__).resolve().parents[1] / 'oracle/catalog.py'
-    checked = subprocess.run([sys.executable, '-I', runner, bundle, suite, base, candidate],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
-    if checked.returncode:
+    waiting = cancelled = False
+
+    def stop(_signum, _frame):
+        # Remember stops during spawn without blocking SIGTERM in the child.
+        # A second stop must not interrupt the oracle's Docker cleanup.
+        nonlocal cancelled
+        if cancelled:
+            return
+        cancelled = True
+        if waiting:
+            raise Refused('interrupted')
+
+    with tempfile.TemporaryFile() as output:
+        handlers = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
+        try:
+            child = subprocess.Popen([sys.executable, '-I', runner, bundle, suite, base, candidate],
+                                     stdout=output, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                     start_new_session=True)
+            try:
+                waiting = True
+                if cancelled:
+                    raise Refused('interrupted')
+                status = child.wait(timeout=1800)
+            except subprocess.TimeoutExpired:
+                raise Refused('oracle_timeout') from None
+            finally:
+                waiting = False
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+        finally:
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+        if cancelled:
+            raise Refused('interrupted')
+        output.seek(0)
+        raw = output.read(65537)
+    if status or len(raw) > 65536:
         raise Refused('oracle_failed')
-    return json.loads(checked.stdout, object_pairs_hook=unique_object)
+    return json.loads(raw, object_pairs_hook=unique_object)
 
 
 def check(args, bundle, repo, result):
@@ -230,8 +312,8 @@ def check(args, bundle, repo, result):
             or len(set([BASE, *args.approved])) != len(args.approved) + 1):
         raise Refused('invalid_approval')
     result.update(base=BASE, candidate=args.candidate, approved=args.approved)
-    stage_bundle(args, bundle)
-    tree, files, inputs = import_history(args, bundle, repo)
+    data = stage_bundle(args, bundle)
+    tree, files, inputs = import_history(args, data, repo)
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
     scan(inputs)
     result.update(scanner=SCANNER, scanned=len(inputs))
@@ -389,9 +471,13 @@ def run(argv):
     return result
 
 
+def main(argv):
+    receipt = run(argv)
+    print(json.dumps(receipt, sort_keys=True))
+    return 0 if receipt['reason'] == 'pass' else 3
+
+
 if __name__ == '__main__':
     for sig in STOP_SIGNALS:
         signal.signal(sig, interrupted)
-    receipt = run(sys.argv[1:])
-    print(json.dumps(receipt, sort_keys=True))
-    raise SystemExit(0 if receipt['reason'] == 'pass' else 3)
+    raise SystemExit(main(sys.argv[1:]))

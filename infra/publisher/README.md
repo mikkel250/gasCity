@@ -66,11 +66,17 @@ Except for help, stdout is a JSON receipt. Exit `0` means `checked` or
 exist; `branch_created` means the push succeeded but PR creation was not
 attempted. `pr_unconfirmed` means the PR may already exist. Reconcile the
 reported fork, branch, candidate and PR number (if present) on GitHub before
-any retry. If killed without a receipt, inspect recent `synthetic-*` branches
-and PRs first. Check for leftover containers by label
+any retry. GitHub takes a base branch name, not a base SHA, when opening a PR.
+If `main` moved during creation, the publisher refuses to certify the PR but
+cannot prevent it from opening. The rehearsal owner must close any such PR
+without merging and account for the fork branch before authorizing a retry.
+If killed without a receipt, inspect recent `synthetic-*` branches and PRs
+first. Check for leftover containers by label
 `org.gascity.publisher.pid` or `org.gascity.oracle.pid` after Docker failure.
 
 ## Local canaries
+
+The test suite requires Python 3.11 or newer.
 
 ```sh
 CATALOG_PUBLISHER_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_publisher.py -v

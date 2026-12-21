@@ -1,9 +1,13 @@
 """Synthetic publisher canaries. No real GitHub transport or account access."""
 import base64
+from contextlib import redirect_stdout
 import hashlib
+import http.client
+import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -46,6 +50,7 @@ class Fixture(unittest.TestCase):
         self.parent = pub.UPSTREAM_ID
         self.upstream = self.base
         self.pr_error = False
+        self.drift_during_post = False
         self.wrong_head = False
         self.existing = False
         self.race = False
@@ -90,6 +95,8 @@ class Fixture(unittest.TestCase):
             self.posts.append(body)
             if self.pr_error:
                 raise OSError('test-token')
+            if self.drift_during_post:
+                self.upstream = self.git('rev-parse', 'HEAD')
             return dict(number=42)
         if path == upstream + '/pulls/42':
             branch = self.posts[0]['head'].split(':')[1]
@@ -99,7 +106,7 @@ class Fixture(unittest.TestCase):
                         head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=pub.FORK_ID)))
         self.fail('unexpected API request')
 
-    def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None):
+    def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None, exit_code=None):
         self.git('bundle', 'create', '--version=2', self.bundle, 'HEAD')
         digest = digest or hashlib.sha256(self.bundle.read_bytes()).hexdigest()
         args = ['--bundle-sha256', digest, str(self.bundle), str(self.suite), base or self.base,
@@ -108,10 +115,27 @@ class Fixture(unittest.TestCase):
             args.extend(['--approved', sha])
         if publish:
             args.append('--publish')
-        result = pub.run(args)
+        if exit_code is None:
+            result = pub.run(args)
+        else:
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(pub.main(args), exit_code)
+            result = json.loads(stdout.getvalue())
         for marker in (FAKE, 'test-token', str(self.root)):
             self.assertNotIn(marker, json.dumps(result))
         return result
+
+    def bundle_sandbox(self, files, image, script, gate):
+        # Model the sandbox's object stream from the trusted fixture repo, not
+        # by opening the staged bundle in host Git.
+        self.assertEqual((image, gate), (pub.IMAGE, 'bundle'))
+        self.assertEqual(files, {'input.bundle': self.bundle.read_bytes()})
+        self.assertIn('git bundle unbundle', script)
+        objects = self.git('rev-list', '--objects', '--no-object-names', 'HEAD')
+        batch = subprocess.check_output(['git', '-C', self.repo, 'cat-file', '--batch'],
+                                        env=pub.git_env(self.root), input=(objects + '\n').encode())
+        return 0, batch, b''
 
     def refused(self, reason, *approved, remote=False, **kwargs):
         result = self.run_publisher(*approved, **kwargs)
@@ -126,6 +150,7 @@ class Fixture(unittest.TestCase):
 class PublisherTests(Fixture):
     def setUp(self):
         super().setUp()
+        self.sandbox = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
         self.scan = self.enterContext(mock.patch.object(pub, 'scan'))
         self.integrate = self.enterContext(mock.patch.object(pub, 'integrate'))
         self.oracle = self.enterContext(mock.patch.object(pub, 'oracle_verdict', side_effect=self.verdict))
@@ -155,6 +180,45 @@ class PublisherTests(Fixture):
         self.assertIn(MAIN.encode(), inputs)
         for sha in (one, two):
             self.assertIn((self.git('cat-file', 'commit', sha)+'\n').encode(), inputs)
+
+    def test_only_sandbox_opens_bundle_and_host_rebuilds_objects(self):
+        sha = self.commit('fixture')
+        with mock.patch.object(pub, 'git', wraps=pub.git) as git:
+            result = self.run_publisher(sha, publish=False)
+        self.assertEqual(result['reason'], 'pass')
+        self.sandbox.assert_called_once()
+        commands = {call.args[1] for call in git.call_args_list}
+        self.assertIn('hash-object', commands)
+        self.assertFalse({'bundle', 'index-pack', 'unpack-objects'} & commands)
+
+    def test_bundle_gate_refuses_failed_or_out_of_bounds_exports_before_host_git(self):
+        sha = self.commit('fixture')
+        header = b'a' * 40 + b' blob '
+        oversized = b'x' * (pub.TEXT_LIMIT + 1)
+        many = b''.join(b'%040x blob 1\nx\n' % i for i in range(129))
+        for status, batch in ((1, b''), (0, b''), (0, header + b'4\nx\n'), (0, many),
+                              (0, header + str(len(oversized)).encode() + b'\n' + oversized + b'\n')):
+            with self.subTest(status=status, size=len(batch)), mock.patch.object(pub, 'git') as git:
+                self.sandbox.side_effect = None
+                self.sandbox.return_value = status, batch, b''
+                self.refused('invalid_bundle', sha)
+                git.assert_not_called()
+        self.sandbox.side_effect = pub.Refused('bundle_timeout')
+        self.refused('bundle_timeout', sha)
+        self.scan.assert_not_called()
+
+    def test_exported_object_identity_must_match(self):
+        sha = self.commit('fixture')
+        self.sandbox.side_effect = None
+        self.sandbox.return_value = 0, b'a' * 40 + b' blob 1\nx\n', b''
+        self.refused('invalid_bundle', sha)
+        self.scan.assert_not_called()
+
+    def test_check_cli_reports_success_and_refusal_without_github(self):
+        sha = self.commit('fixture')
+        result = self.run_publisher(sha, publish=False, exit_code=0)
+        self.assertEqual((result['reason'], result['state']), ('pass', 'checked'))
+        self.refused('bundle_hash_mismatch', sha, publish=False, digest='1' * 64, exit_code=3)
 
     def test_wrong_digest_base_candidate_or_chain(self):
         one = self.commit('fixture')
@@ -222,6 +286,15 @@ class PublisherTests(Fixture):
         self.assertEqual((result['reason'], result['state']), ('head_mismatch', 'branch_created'))
         self.assertFalse(self.posts)
 
+    def test_base_drift_during_pr_creation_preserves_partial_receipt(self):
+        self.drift_during_post = True
+        sha = self.commit('fixture')
+        result = self.run_publisher(sha)
+        self.assertEqual((result['state'], result['reason'], result['number']),
+                         ('pr_unconfirmed', 'base_drift', 42))
+        self.assertIn(f"{sha} refs/heads/{result['branch']}", self.fork_refs())
+        self.assertEqual(len(self.posts), 1)
+
     def test_push_success_pr_failure_and_mismatched_readback_are_partial(self):
         sha = self.commit('fixture')
         for flag, reason in [('pr_error', 'transport_error'), ('wrong_head', 'pr_mismatch')]:
@@ -254,20 +327,99 @@ class BoundaryTests(unittest.TestCase):
             self.assertNotIn(fake, str(git.call_args.args))
             self.assertNotIn(basic, str(git.call_args.args))
 
-    def test_github_api_does_not_proxy_or_follow_redirects(self):
-        response = mock.MagicMock()
-        response.status = 200
-        response.read.return_value = b'{"id": 123}'
-        opener = mock.MagicMock()
-        opener.open.return_value.__enter__.return_value = response
-        with mock.patch.object(pub, 'build_opener', return_value=opener) as build:
-            self.assertEqual(pub.api('test_token', '/user'), {'id': 123})
-        proxy, redirect = build.call_args.args
-        self.assertEqual(proxy.proxies, {})
-        self.assertIsNone(redirect.redirect_request(None, None, 302, '', {}, 'https://example.invalid'))
-        request = opener.open.call_args.args[0]
-        self.assertEqual(request.full_url, 'https://api.github.com/user')
-        self.assertEqual(request.get_header('Authorization'), 'Bearer test_token')
+    def test_github_api_transport_without_network(self):
+        payload = b'{"id": 123}'
+        for method, status, data, expected in (
+            ('GET', 200, payload, {'id': 123}),
+            ('POST', 201, payload, {'id': 123}),
+            ('GET', 404, b'', None),
+            ('POST', 404, b'', 'transport_error'),
+            ('GET', 302, b'', 'transport_error'),
+            ('POST', 302, b'', 'transport_error'),
+            ('GET', 201, payload, 'transport_error'),
+            ('POST', 200, payload, 'transport_error'),
+            ('GET', 200, payload.ljust(1024 * 1024 + 1), 'transport_error'),
+        ):
+            with self.subTest(method=method, status=status, size=len(data)):
+                raw = (f'HTTP/1.1 {status} Test\r\nContent-Length: {len(data)}\r\n'
+                       'Location: https://elsewhere.invalid/\r\n\r\n').encode() + data
+                socket = mock.Mock()
+                socket.makefile.return_value = io.BytesIO(raw)
+                response = http.client.HTTPResponse(socket, method=method)
+                response.begin()
+                with mock.patch.dict(os.environ, https_proxy='http://proxy.invalid:8080', no_proxy=''), \
+                        mock.patch.object(http.client, 'HTTPSConnection') as connection:
+                    connection.return_value.getresponse.return_value = response
+                    body = None if method == 'GET' else {'head': 'test'}
+                    if expected == 'transport_error':
+                        with self.assertRaises(pub.Refused) as refusal:
+                            pub.api('test_token', '/test', body)
+                        self.assertEqual(refusal.exception.reason, expected)
+                    else:
+                        self.assertEqual(pub.api('test_token', '/test', body), expected)
+                self.assertEqual(connection.call_count, 1)
+                self.assertEqual(connection.call_args.args, ('api.github.com',))
+                sent = connection.return_value.request
+                self.assertEqual(sent.call_count, 1)
+                self.assertEqual(sent.call_args.args[:2], (method, '/test'))
+                self.assertEqual(sent.call_args.args[3]['Authorization'], 'Bearer test_token')
+
+    def test_go_failure_cannot_be_overridden_by_later_passes_and_zero_exit(self):
+        passes = b'{"Action":"pass","Test":"TestOther"}\n{"Action":"pass"}\n'
+        for failure in (b'{"Action":"fail","Test":"TestOne"}', b'{"Action":"fail"}',
+                        b'{"Action":"build-fail"}', b'{"Action":"fail","Action":"pass"}'):
+            with self.subTest(failure=failure), mock.patch.object(
+                    pub, 'sandbox', return_value=(0, failure + b'\n' + passes, b'')):
+                with self.assertRaises(pub.Refused) as refusal:
+                    pub.integrate({})
+                self.assertEqual(refusal.exception.reason, 'integration_failed')
+
+    def test_oracle_cancellation_allows_cleanup_then_reaps(self):
+        def wait(timeout):
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            self.assertEqual(timeout, 60)  # The repeated stop must not interrupt cleanup.
+            return 3
+
+        with mock.patch.object(subprocess, 'Popen') as spawn:
+            child = spawn.return_value
+            child.wait.side_effect = wait
+            child.poll.return_value = None
+            with self.assertRaises(pub.Refused) as refusal:
+                pub.oracle_verdict('bundle', 'suite', 'base', 'candidate')
+            self.assertEqual(refusal.exception.reason, 'interrupted')
+            self.assertTrue(spawn.call_args.kwargs['start_new_session'])
+            self.assertEqual(child.method_calls[-2:], [mock.call.terminate(), mock.call.wait(timeout=60)])
+            child.kill.assert_not_called()
+
+    def test_oracle_timeout_kills_only_after_cleanup_grace(self):
+        with mock.patch.object(subprocess, 'Popen') as spawn:
+            child = spawn.return_value
+            child.poll.return_value = None
+            child.wait.side_effect = [subprocess.TimeoutExpired('oracle', 1800),
+                                      subprocess.TimeoutExpired('oracle', 60), -9]
+            with self.assertRaises(pub.Refused) as refusal:
+                pub.oracle_verdict('bundle', 'suite', 'base', 'candidate')
+            self.assertEqual(refusal.exception.reason, 'oracle_timeout')
+            self.assertEqual(child.method_calls[-4:], [mock.call.terminate(), mock.call.wait(timeout=60),
+                                                      mock.call.kill(), mock.call.wait(timeout=5)])
+
+    def test_oracle_stop_during_spawn_is_forwarded_after_start(self):
+        child = mock.Mock()
+        child.poll.return_value = None
+
+        def spawn(*args, **kwargs):
+            self.assertNotIn(signal.SIGTERM, signal.pthread_sigmask(signal.SIG_BLOCK, []))
+            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return child
+
+        previous = signal.signal(signal.SIGTERM, pub.interrupted)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with mock.patch.object(subprocess, 'Popen', side_effect=spawn), self.assertRaises(pub.Refused) as refusal:
+            pub.oracle_verdict('bundle', 'suite', 'base', 'candidate')
+        self.assertEqual(refusal.exception.reason, 'interrupted')
+        self.assertIs(signal.getsignal(signal.SIGTERM), pub.interrupted)
+        child.terminate.assert_called_once_with()
+        child.wait.assert_called_once_with(timeout=60)
 
     def test_scanner_must_report_every_byte(self):
         log = b'10:00AM INF scanned ~2 bytes (2 bytes) in 1ms\n10:00AM INF no leaks found\n'
@@ -282,11 +434,15 @@ class ScannerTests(Fixture):
         sha = self.commit('fixture')
         for output in (pub.Refused('scanner_timeout'), (1, b'', b''), (0, b'', b''),
                        (0, b'[]\n', b'WARN skipped'), (0, b'garbage', b'')):
-            with mock.patch.object(pub, 'sandbox') as sandbox:
+            def sandbox(files, image, script, gate):
+                if gate == 'bundle':
+                    return self.bundle_sandbox(files, image, script, gate)
+                self.assertEqual(gate, 'scanner')
                 if isinstance(output, Exception):
-                    sandbox.side_effect = output
-                else:
-                    sandbox.return_value = output
+                    raise output
+                return output
+
+            with mock.patch.object(pub, 'sandbox', side_effect=sandbox):
                 self.refused('scanner_timeout' if isinstance(output, Exception) else 'scanner_failed', sha)
 
 
@@ -297,6 +453,16 @@ class DockerCanaries(Fixture):
         self.assertEqual((result['reason'], result['state']), ('pass', 'checked'), result)
         self.token.assert_not_called()
         self.api.assert_not_called()
+
+    def test_large_historical_blob_refused_before_host_git(self):
+        canary = self.repo / 'synthetic-canary.txt'
+        canary.write_text('a' * (pub.TEXT_LIMIT + 1))
+        one = self.commit('added')
+        canary.unlink()
+        two = self.commit('deleted')
+        with mock.patch.object(pub, 'git') as git:
+            self.refused('invalid_bundle', one, two)
+            git.assert_not_called()
 
     def test_empty_commit_message_only(self):
         self.refused('secret_found', self.commit('fixture'), self.commit(FAKE))
