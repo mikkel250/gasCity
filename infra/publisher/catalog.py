@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
@@ -46,8 +47,8 @@ def git_env(home):
                 GIT_CONFIG_GLOBAL=os.devnull, GIT_NO_REPLACE_OBJECTS='1', GIT_TERMINAL_PROMPT='0')
 
 
-def git(repo, *args, reason='invalid_bundle', env=None, data=None):
-    result = subprocess.run(['git', *args], cwd=repo, env=env or git_env(repo.parent),
+def git(repo, *args, reason='invalid_bundle', data=None):
+    result = subprocess.run(['git', *args], cwd=repo, env=git_env(repo.parent),
                             stdin=subprocess.DEVNULL if data is None else None, input=data, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=45)
     if result.returncode:
@@ -169,13 +170,16 @@ for file in input-*; do
         --report-format json --report-path - --exit-code 23 < "$file"
 done
 '''
-INTEGRATE = r'''
+GO_SETUP = r'''
 set -eu
 mkdir /tmp/src
 cd /tmp/src
 tar -xf -
 export HOME=/tmp GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
 export GOTMPDIR=/exec
+'''
+LIST_TESTS = GO_SETUP + 'exec go run list-tests.go\n'
+INTEGRATE = GO_SETUP + r'''
 gofmt -l main.go main_test.go > /tmp/unformatted
 [ ! -s /tmp/unformatted ]
 exec go test -json -count=1 -timeout=10s -mod=readonly -buildvcs=false .
@@ -190,7 +194,7 @@ def sandbox(files, image, script, gate):
                '--security-opt', 'no-new-privileges', '--user', '65534:65534',
                '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
                '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777', '--log-driver', 'none']
-    if gate == 'integration':
+    if gate in ('list_tests', 'integration'):
         command.extend(['--tmpfs', '/exec:rw,nosuid,nodev,exec,size=128m,mode=1777'])
     for key in PROXIES:
         command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
@@ -241,17 +245,36 @@ def scan(inputs):
             raise Refused('scanner_failed')
 
 
+def declared_tests(source):
+    # Only the publisher's parser runs here. Do not include the candidate module.
+    parser = Path(__file__).with_name('list-tests.go').read_bytes()
+    status, out, _ = sandbox({'list-tests.go': parser, 'main_test.go': source}, IMAGE, LIST_TESTS, 'list_tests')
+    names = out.splitlines()
+    if (status or not 1 <= len(names) <= 256 or len(set(names)) != len(names) or b'TestMain' in names
+            or not all(re.fullmatch(rb'Test(?:[A-Z0-9_]\w*)?', name) for name in names)):
+        raise Refused('integration_failed')
+    return {name.decode('ascii') for name in names}
+
+
 def integrate(files):
+    expected = {name: 'run' for name in declared_tests(files['main_test.go'])}
     status, out, _ = sandbox(files, IMAGE, INTEGRATE, 'integration')
     if status:
         raise Refused('integration_failed')
+    # Candidate events can veto publication, not establish which tests exist.
     try:
         events = [json.loads(line, object_pairs_hook=unique_object) for line in out.splitlines()]
-        if (not events or any(event['Action'] in ('fail', 'build-fail') for event in events)
-                or events[-1]['Action'] != 'pass' or 'Test' in events[-1]
-                or not any(event['Action'] == 'pass' and event.get('Test') for event in events)):
+        for event in events:
+            action, test = event['Action'], event.get('Test')
+            if action in ('fail', 'build-fail', 'skip'):
+                raise Refused('integration_failed')
+            if test in expected and action in ('run', 'pass'):
+                if action != expected[test]:
+                    raise Refused('integration_failed')
+                expected[test] = 'pass' if action == 'run' else None
+        if not events or events[-1]['Action'] != 'pass' or 'Test' in events[-1] or any(expected.values()):
             raise Refused('integration_failed')
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, RecursionError):
         raise Refused('integration_failed') from None
 
 
@@ -379,6 +402,49 @@ def verify_ref(token, repository, branch, sha):
         raise Refused('base_drift' if branch == 'main' else 'head_mismatch')
 
 
+def run_push(repo, command, *, env, timeout=45):
+    cancelled = False
+
+    def stop(_signum, _frame):
+        # Never raise between waitpid reaping Git and Popen recording its exit:
+        # the process group ID would no longer be safe to signal.
+        nonlocal cancelled
+        cancelled = True
+
+    handlers = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
+    try:
+        child = subprocess.Popen(command, cwd=repo, env=env, start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + timeout
+            while not cancelled:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                try:
+                    out, _ = child.communicate(timeout=min(remaining, 0.2))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if child.returncode is None:
+                # The unreaped leader pins the group ID, including HTTPS helpers.
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.stdout.close()
+                child.wait(timeout=5)
+    finally:
+        for sig, handler in handlers.items():
+            signal.signal(sig, handler)
+    if cancelled:
+        raise Refused('interrupted')
+    if child.returncode:
+        raise Refused('push_failed')
+    return out
+
+
 def push(repo, token, branch, candidate):
     # Use exactly the token just verified against /user. Git reads this scoped
     # header from its private environment, not argv, a helper or a config file.
@@ -387,10 +453,10 @@ def push(repo, token, branch, candidate):
                GIT_CONFIG_KEY_0=f'http.{FORK_URL}.extraHeader',
                GIT_CONFIG_VALUE_0='Authorization: Basic ' + basic)
     ref = 'refs/heads/' + branch
-    out = git(repo, '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
-              'push', '--porcelain', '--no-follow-tags', '--no-recurse-submodules',
-              f'--force-with-lease={ref}:', FORK_URL, f'{candidate}:{ref}',
-              env=env, reason='push_failed')
+    command = ['git', '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
+               'push', '--porcelain', '--no-follow-tags', '--no-recurse-submodules',
+               f'--force-with-lease={ref}:', FORK_URL, f'{candidate}:{ref}']
+    out = run_push(repo, command, env=env)
     if f'*\t{candidate}:{ref}\t[new branch]'.encode() not in out.splitlines():
         raise Refused('creation_unconfirmed')
 

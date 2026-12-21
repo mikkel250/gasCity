@@ -42,11 +42,19 @@ parent to the approved chain. It never rebases or creates commits.
   messages), path and blob in every outgoing tree as separate stdin inputs.
   Candidate configuration and inline exceptions cannot suppress the scanner.
   A pass requires empty JSON findings, exact byte counts and successful exits.
-- A separate pinned Go container checks `gofmt` and runs uncached `go test`
-  on a clean export of the exact tip, requiring at least one passing test.
-  These containers have no network, credentials or host mounts. The independent
-  oracle then runs on the staged bundle. Only a nonempty pass matching the
-  base, candidate and tree qualifies. `state: checked` stops here.
+- A publisher-owned Go parser reads only `main_test.go` in a separate sandbox
+  without running candidate code. It must find 1–256 distinct top-level test
+  functions named `Test` or `Test` followed by a non-lowercase character.
+  `TestMain` is refused. A fresh pinned Go container checks `gofmt` and runs
+  uncached `go test` on the exact tip. It must exit zero, report a run then a
+  pass for every listed test, report no failures or skips and end in a package
+  pass. These containers have no network, credentials or host mounts.
+- Candidate code can influence test output. Missing or negative evidence can
+  block publication, but a passing report cannot prove test quality or that
+  tests actually ran. The factory's red/green gates enforce test-first workflow
+  and test immutability upstream. The independent oracle decides behavior on
+  the staged bundle. Only a nonempty pass matching the base, candidate and tree
+  qualifies. `state: checked` stops here.
 
 ## Explicit disposable publication
 
@@ -62,8 +70,10 @@ There is no merge, update, delete or retry operation.
 
 Except for help, stdout is a JSON receipt. Exit `0` means `checked` or
 `open_pr`; exit `3` means refusal or failure. **Do not retry blindly.**
-`not_published` precedes any push. `push_unconfirmed` means the branch may
-exist; `branch_created` means the push succeeded but PR creation was not
+`not_published` precedes any push. On timeout or interruption the publisher
+kills the outstanding Git push process group, including its HTTPS helpers.
+`push_unconfirmed` means the branch may still exist on GitHub even after local
+cleanup. `branch_created` means the push succeeded but PR creation was not
 attempted. `pr_unconfirmed` means the PR may already exist. Reconcile the
 reported fork, branch, candidate and PR number (if present) on GitHub before
 any retry. GitHub takes a base branch name, not a base SHA, when opening a PR.

@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -48,6 +49,8 @@ class Fixture(unittest.TestCase):
         self.posts = []
         self.account = dict(login=pub.ACTOR, id=pub.ACTOR_ID)
         self.parent = pub.UPSTREAM_ID
+        self.upstream_id = pub.UPSTREAM_ID
+        self.fork_id = pub.FORK_ID
         self.upstream = self.base
         self.pr_error = False
         self.drift_during_post = False
@@ -77,7 +80,7 @@ class Fixture(unittest.TestCase):
         upstream, fork = f'/repos/{pub.UPSTREAM}', f'/repos/{pub.FORK}'
         if path in (upstream, fork):
             is_fork = path == fork
-            return dict(id=pub.FORK_ID if is_fork else pub.UPSTREAM_ID,
+            return dict(id=self.fork_id if is_fork else self.upstream_id,
                         full_name=pub.FORK if is_fork else pub.UPSTREAM, default_branch='main',
                         permissions=dict(push=is_fork), fork=is_fork, parent=dict(id=self.parent))
         if path == upstream + '/git/ref/heads/main':
@@ -273,12 +276,29 @@ class PublisherTests(Fixture):
             with mock.patch.object(self, attr, value):
                 self.refused(reason, sha, remote=True)
 
+    def test_wrong_repository_ids_refused_before_publication(self):
+        sha = self.commit('fixture')
+        for field in ('upstream_id', 'fork_id'):
+            with self.subTest(field=field), mock.patch.object(self, field, 1):
+                self.refused('wrong_repository', sha, remote=True)
+
     def test_create_only_lease_protects_racing_writer(self):
         self.race = True
         result = self.run_publisher(self.commit('fixture'))
         self.assertEqual((result['reason'], result['state']), ('push_failed', 'push_unconfirmed'))
         self.assertIn(f"{self.base} refs/heads/{result['branch']}", self.fork_refs())
         self.assertFalse(self.posts)
+
+    def test_aborted_push_preserves_partial_receipt(self):
+        sha = self.commit('fixture')
+        for error, reason in ((subprocess.TimeoutExpired('git', 45), 'transport_error'),
+                              (pub.Refused('interrupted'), 'interrupted')):
+            with self.subTest(reason=reason), mock.patch.object(pub, 'run_push', side_effect=error):
+                result = self.run_publisher(sha)
+                self.assertEqual((result['state'], result['reason']), ('push_unconfirmed', reason))
+                self.assertEqual(result['candidate'], sha)
+                self.assertTrue(result['branch'].startswith('synthetic-'))
+                self.assertFalse(self.posts)
 
     def test_wrong_remote_head_after_push_never_opens_pr(self):
         self.wrong_ref = True
@@ -317,7 +337,7 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(set(gh.call_args.kwargs['env']), {'HOME', 'PATH', 'GH_PROMPT_DISABLED'})
             sha = 'a' * 40
             output = f'*\t{sha}:refs/heads/test\t[new branch]\n'.encode()
-            with mock.patch.object(pub, 'git', return_value=output) as git:
+            with mock.patch.object(pub, 'run_push', return_value=output) as git:
                 pub.push(Path('repo'), token, 'test', sha)
             env = git.call_args.kwargs['env']
             basic = base64.b64encode(f'{pub.ACTOR}:{fake}'.encode()).decode()
@@ -326,6 +346,87 @@ class BoundaryTests(unittest.TestCase):
             self.assertFalse({'GIT_TRACE', 'GITHUB_TOKEN', 'GH_TOKEN'}.intersection(env))
             self.assertNotIn(fake, str(git.call_args.args))
             self.assertNotIn(basic, str(git.call_args.args))
+
+    def test_run_push_cleans_up_group_before_reaping_on_stop_or_timeout(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        for when in ('spawn', 'communicate', 'timeout'):
+            child = mock.Mock(pid=123, returncode=None)
+            actions = []
+
+            def stop():
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+            def spawn(*args, **kwargs):
+                self.assertTrue(kwargs['start_new_session'])
+                if when == 'spawn':
+                    stop()
+                actions.append('spawned')
+                return child
+
+            def communicate(timeout):
+                self.assertNotEqual(when, 'spawn')
+                if when == 'communicate':
+                    stop()
+                raise subprocess.TimeoutExpired('git', timeout)
+
+            def killpg(pid, sig):
+                self.assertEqual((pid, sig), (child.pid, signal.SIGKILL))
+                actions.append('killpg')
+                stop()  # A repeated stop must not interrupt cleanup.
+                raise ProcessLookupError
+
+            child.communicate.side_effect = communicate
+            child.wait.side_effect = lambda timeout: actions.append('wait')
+            error = subprocess.TimeoutExpired if when == 'timeout' else pub.Refused
+            with self.subTest(when=when), mock.patch.object(subprocess, 'Popen', side_effect=spawn), \
+                    mock.patch.object(os, 'killpg', side_effect=killpg), \
+                    mock.patch.object(time, 'monotonic', side_effect=[0, 0, 45]):
+                with self.assertRaises(error) as refusal:
+                    pub.run_push(Path('.'), ['git'], env={})
+                if when != 'timeout':
+                    self.assertEqual(refusal.exception.reason, 'interrupted')
+                self.assertEqual(actions, ['spawned', 'killpg', 'wait'])
+                child.stdout.close.assert_called_once()
+                self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    def test_run_push_never_signals_reaped_leader(self):
+        for status, reason in ((0, None), (1, 'push_failed'), (0, 'interrupted')):
+            with self.subTest(status=status, reason=reason), mock.patch.object(subprocess, 'Popen') as spawn, \
+                    mock.patch.object(os, 'killpg') as killpg:
+                child = spawn.return_value
+                child.returncode = None
+
+                def communicate(timeout):
+                    if reason == 'interrupted':
+                        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                    child.returncode = status
+                    return b'result', None
+
+                child.communicate.side_effect = communicate
+                if reason:
+                    with self.assertRaises(pub.Refused) as refusal:
+                        pub.run_push(Path('.'), ['git'], env={})
+                    self.assertEqual(refusal.exception.reason, reason)
+                else:
+                    self.assertEqual(pub.run_push(Path('.'), ['git'], env={}), b'result')
+                killpg.assert_not_called()
+
+    def test_run_push_timeout_stops_real_local_helper(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            command = ['/bin/sh', '-c', 'sleep 6 & echo $$ $! > started; wait']
+            with self.assertRaises(subprocess.TimeoutExpired):
+                pub.run_push(root, command, env=pub.git_env(root), timeout=0.5)
+            group, helper = map(int, (root / 'started').read_text().split())
+            self.assertNotEqual(group, os.getpgrp())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.02)
+            self.fail(f'push process group {group} with helper {helper} survived timeout')
 
     def test_github_api_transport_without_network(self):
         payload = b'{"id": 123}'
@@ -364,14 +465,46 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(sent.call_args.args[:2], (method, '/test'))
                 self.assertEqual(sent.call_args.args[3]['Authorization'], 'Bearer test_token')
 
-    def test_go_failure_cannot_be_overridden_by_later_passes_and_zero_exit(self):
-        passes = b'{"Action":"pass","Test":"TestOther"}\n{"Action":"pass"}\n'
-        for failure in (b'{"Action":"fail","Test":"TestOne"}', b'{"Action":"fail"}',
-                        b'{"Action":"build-fail"}', b'{"Action":"fail","Action":"pass"}'):
-            with self.subTest(failure=failure), mock.patch.object(
-                    pub, 'sandbox', return_value=(0, failure + b'\n' + passes, b'')):
+    def test_integrate_lists_tests_separately_before_running_candidate(self):
+        files = {'main.go': MAIN.encode(), 'main_test.go': TEST.encode(), 'go.mod': b'module catalog\n'}
+        events = (b'{"Action":"run","Test":"TestSynthetic"}\n'
+                  b'{"Action":"pass","Test":"TestSynthetic"}\n{"Action":"pass"}\n')
+        with mock.patch.object(pub, 'sandbox', side_effect=[(0, b'TestSynthetic\n', b''), (0, events, b'')]) as sandbox:
+            pub.integrate(files)
+        listing, integration = sandbox.call_args_list
+        self.assertEqual(listing.args[0], {'main_test.go': TEST.encode(),
+                                          'list-tests.go': (ROOT / 'infra/publisher/list-tests.go').read_bytes()})
+        self.assertEqual(listing.args[1:], (pub.IMAGE, pub.LIST_TESTS, 'list_tests'))
+        self.assertEqual(integration.args, (files, pub.IMAGE, pub.INTEGRATE, 'integration'))
+
+    def test_integrate_refuses_invalid_test_list_before_execution(self):
+        too_many = b''.join(b'Test%d\n' % i for i in range(257))
+        for status, names in ((1, b'TestOne\n'), (0, b''), (0, b'TestMain\n'), (0, b'TestOne\nTestOne\n'), (0, too_many),
+                              (0, b'not a test\n'), (0, b'Testing\n'), (0, b'TestOne/child\n')):
+            with self.subTest(names=names), mock.patch.object(pub, 'sandbox', return_value=(status, names, b'')) as sandbox:
                 with self.assertRaises(pub.Refused) as refusal:
-                    pub.integrate({})
+                    pub.integrate({'main_test.go': TEST.encode()})
+                self.assertEqual(refusal.exception.reason, 'integration_failed')
+                sandbox.assert_called_once()
+
+    def test_integrate_requires_run_then_pass_for_every_listed_test(self):
+        run = b'{"Action":"run","Test":"TestOne"}\n'
+        passed = b'{"Action":"pass","Test":"TestOne"}\n'
+        other = b'{"Action":"run","Test":"TestOther"}\n{"Action":"pass","Test":"TestOther"}\n'
+        package = b'{"Action":"pass"}\n'
+        complete = run + passed + other + package
+        for status, events in ((1, complete), (0, other + package), (0, run + other + package),
+                               (0, complete.replace(b'TestOne', b'TestUndeclared')),
+                               (0, passed + other + package), (0, passed + run + other + package),
+                               (0, run + passed + other), (0, b'not JSON\n' + complete),
+                               (0, b'{"Action":"fail","Action":"pass"}\n' + complete),
+                               (0, b'{"Action":"fail","Test":"TestOne"}\n' + complete),
+                               (0, b'{"Action":"fail"}\n' + complete), (0, b'{"Action":"build-fail"}\n' + complete),
+                               (0, b'{"Action":"skip","Test":"TestOne"}\n' + complete)):
+            with self.subTest(status=status, events=events), mock.patch.object(
+                    pub, 'sandbox', side_effect=[(0, b'TestOne\nTestOther\n', b''), (status, events, b'')]):
+                with self.assertRaises(pub.Refused) as refusal:
+                    pub.integrate({'main_test.go': TEST.encode()})
                 self.assertEqual(refusal.exception.reason, 'integration_failed')
 
     def test_oracle_cancellation_allows_cleanup_then_reaps(self):
@@ -479,8 +612,18 @@ class DockerCanaries(Fixture):
         self.refused('secret_found', self.commit('suppression'))
 
     def test_no_tests_is_not_a_pass(self):
-        (self.repo / 'main_test.go').write_text('package main\n')
-        self.refused('integration_failed', self.commit('no tests'))
+        (self.repo / 'main_test.go').write_text('package main\n\ntype helper int\n\nfunc (helper) TestMethod() {}\n')
+        with mock.patch.object(pub, 'sandbox', wraps=pub.sandbox) as sandbox:
+            self.refused('integration_failed', self.commit('no tests'))
+        self.assertEqual(sandbox.call_args.args[-1], 'list_tests')
+
+    def test_test_main_is_refused(self):
+        (self.repo / 'main_test.go').write_text(TEST + '\nfunc TestMain(m *testing.M) { m.Run() }\n')
+        self.refused('integration_failed', self.commit('custom test entry point'))
+
+    def test_skipped_test_is_not_a_pass(self):
+        (self.repo / 'main_test.go').write_text(TEST + '\nfunc TestSkipped(t *testing.T) { t.Skip() }\n')
+        self.refused('integration_failed', self.commit('skipped test'))
 
     def test_integration_failure(self):
         (self.repo / 'main_test.go').write_text(TEST.replace('{}', '{ t.Fail() }'))
