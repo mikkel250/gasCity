@@ -17,7 +17,7 @@ Take the first item whose dependencies are met. Run at most three writers at onc
 
 | # | Item | Prompt | Author | Merge | Depends on |
 |---:|---|---|---|---|---|
-| 1 | Merge this directory; stop the old Lane B "keeper" experiments | Opening message below | Sol session | Ordinary, docs only | – |
+| 1 | Merge this directory (done with this PR); stop the old Lane B "keeper" experiments | Opening message below | Sol session | Ordinary, docs only | – |
 | 2 | Lane B slice 0: probes P1 to P6 | `lane-b-design.md`, Slice 0 | Sol | Ordinary | 1 |
 | 3 | S3: bind the oracle to its suite | `gate-audit.md`, S3 | Sol | **Owner** | 1 |
 | 4 | W1: spec, schema 2 plan checks, protected paths, risk flags | `roadmap-phase-1b.md`, W1 | Sol | **Owner** | 1; decision 1 to merge |
@@ -71,7 +71,7 @@ Goal: take the Gas City factory to Phase 1b acceptance by working through the qu
 My answers to the owner decisions in that file: 1 yes, 2 yes, 3 yes, 4 agreed. I will merge owner-merge PRs when you list them as ready.
 
 Start here:
-1. Read AGENTS.md. The designs aren't on main yet: they are uncommitted in /Users/mikkel250/coding/gasCity-frontier/docs/plans/frontier/ on branch docs/frontier-designs. Read README.md there, commit that directory, open a docs-only PR and merge it per AGENTS.md.
+1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Queue item 1's merge is already done.
 2. An older Lane B session may still be running "keeper" tests from /Users/mikkel250/coding/gasCity-lane-b/infra/tests/catalog-batch/guard-deadline. The design drops the keeper. If one of its runs is active, let its own cleanup finish or stop it, then remove only its leftover disposable container. Leave every file in that worktree as it is, and start no more keeper runs.
 3. Work the queue. Start with Lane B slice 0, S3 and the plan-check part of W1, each in its own clean worktree from origin/main. Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each; you keep the checks, the review, the PR and the merge.
 
