@@ -15,7 +15,7 @@ umask 077
 SKILL_REPO=https://github.com/cloudflare/security-audit-skill.git
 SKILL_SHA=ff8913ca900023b4b50b7d0db54fb9c321d7d29f
 CLAUDE_CODE_VERSION=2.1.351
-MODEL=${SECURITY_AUDIT_MODEL:-claude-opus-5-5}
+MODEL=${SECURITY_AUDIT_MODEL:-claude-opus-5-6}
 KEYCHAIN_SERVICE=gascity-security-audit-claude
 CHECKOUT=${GASCITY_CHECKOUT:-$HOME/coding/gasCity}
 STATE=${SECURITY_AUDIT_STATE:-$HOME/.local/state/security-audit}
