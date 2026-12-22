@@ -18,7 +18,7 @@ Offline tests: `bash infra/tests/security-audit-unit.sh`.
 
 ## Cost and stopping
 
-Model: `claude-opus-5-5` at effort `high`, on the Claude subscription. `advise.cjs` estimated a full audit of this repository at about 26 agents and 0.6 hours; this pipeline runs fewer. There is no way to read the weekly meter ahead of time, so the job relies on stopping: any agent without a reply (provider, quota, rate-limit or auth error included) stops the run with `out/STOPPED`, keeps partial output, and never retries with another model or route.
+Model: `claude-opus-5-6` at effort `high`, on the Claude subscription. `advise.cjs` estimated a full audit of this repository at about 26 agents and 0.6 hours; this pipeline runs fewer. There is no way to read the weekly meter ahead of time, so the job relies on stopping: any agent without a reply (provider, quota, rate-limit or auth error included) stops the run with `out/STOPPED`, keeps partial output, and never retries with another model or route.
 
 The other frontier family (OpenAI) does not alternate in yet: the upstream kit's `codex` harness does not work in Docker, and the OpenCode route with a subscription login is untested.
 
