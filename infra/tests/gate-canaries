@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Check that every gate accepts a good input and refuses each critical bad one.
+
+usage: infra/tests/gate-canaries sha256:<image ID>
+
+Needs Docker and the pinned Go and Gitleaks images, but no model, network,
+factory volume or credentials. The image's own gates run on real commits in a
+disposable container. The planner preflight, oracle, secret scan and publisher
+run from this checkout through their own tests.
+
+A "closed" case must give exactly the expected outcome. An "open" case is a
+false pass from docs/plans/frontier/gate-audit.md that nothing fixes yet; it
+must still reproduce. When a fix changes one, this command fails until the fix's
+PR moves the case to closed: delete `today` and check `want`.
+
+Exits 0 if every case ran and matched, 1 if not, 2 for a bad image argument.
+"""
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+
+sys.dont_write_bytecode = True
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parents[1]
+sys.path.insert(0, str(TESTS))
+# The host tests read these on import; without them their Docker cases are skipped.
+os.environ.update(CATALOG_ORACLE_DOCKER='1', CATALOG_PUBLISHER_DOCKER='1')
+import gate_canary_host_cases as host_cases  # noqa: E402
+
+ACCEPTED = 'accepted'
+NOT_RUN = 'did not run'
+IMAGE_TIMEOUT = 3600  # For a busy host. A timeout is an error, never a verdict.
+# The check in the current factory image, older than the reviewed one (audit F1).
+OLD_CHECK = '20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d'
+
+
+@dataclass(frozen=True)
+class Case:
+    gate: str
+    name: str
+    want: str  # The right outcome: ACCEPTED or the gate's exact reason.
+    audit: str = ''
+    today: str = ''  # Set only while open: the wrong outcome that still reproduces.
+    test: str = ''  # An existing host test that asserts `want` itself.
+
+    @property
+    def control(self):
+        return self.want == ACCEPTED and not self.today
+
+
+def image_cases(old_check):
+    """Cases for the gates in the image. The older check differs only where marked."""
+    def older(reason):
+        return reason if old_check else ''
+
+    red_scope, green_scope = 'the only permitted change is main_test.go', 'the only permitted change is main.go'
+    prefix = 'append the new test after the unchanged baseline main_test.go'
+    weak_test = 'the test must pass on a correct program and fail its assertion on wrong ones'
+    not_run = 'a required test was skipped or did not run'
+    return [
+        Case('installed-check', 'matches-checkout', ACCEPTED, 'F1', older('differs: check, flat-test.go')),
+
+        Case('check-red', 'good-test', ACCEPTED),
+        Case('check-red', 'empty-commit', red_scope),
+        Case('check-red', 'no-commit', 'expected exactly one commit on {base}'),
+        Case('check-red', 'missing-manifest', 'missing run manifest or artifact directory'),
+        Case('check-red', 'no-test-added', older('expected the new test to fail, not exit 0')
+             or 'appended test failed structure validation'),
+        Case('check-red', 'passing-test', 'expected the new test to fail, not exit 0'),
+        Case('check-red', 'build-error', 'red did not fail for the expected assertion only'),
+        Case('check-red', 'extra-file', red_scope),
+        Case('check-red', 'executable-test-file', 'main_test.go must be a regular non-executable file'),
+        Case('check-red', 'uncommitted-change',
+             'commit all tracked changes before submitting: /factory/pilot-runs/{run}/tests'),
+        Case('check-red', 'baseline-skip-inserted', prefix, 'F1', older(ACCEPTED)),
+        Case('check-red', 'testmain-inserted', prefix, 'F1', older(ACCEPTED)),
+        Case('check-red', 'unconditional-fail', weak_test, 'F3', ACCEPTED),
+        Case('check-red', 'status-only', weak_test, 'F3', ACCEPTED),
+        Case('check-red', 'panic-with-marker', weak_test, 'F3', ACCEPTED),
+        # This gate allows no new test file; batch-rehearsal does.
+        Case('check-red', 'stateful-golden', red_scope, 'F3'),
+        Case('check-red', 'testmain-new-file', red_scope, 'F3'),
+        Case('check-red', 'hook-not-run', ACCEPTED, 'F7', 'accepted, and the repository hook ran'),
+
+        Case('check-green', 'good-help', ACCEPTED),
+        Case('check-green', 'good-quiet', ACCEPTED),
+        Case('check-green', 'empty-commit', green_scope),
+        Case('check-green', 'no-commit', 'expected exactly one commit on {red}'),
+        Case('check-green', 'missing-red-result', 'missing passing red gate'),
+        Case('check-green', 'test-edited-in-green-commit', green_scope, 'F6'),
+        Case('check-green', 'failing-test', 'Go test suite failed'),
+        Case('check-green', 'wrong-alias', 'independent CLI check 3 failed'),
+        Case('check-green', 'skip-after-red', not_run, 'F2', ACCEPTED),
+        Case('check-green', 'init-exit-zero', not_run, 'F2', ACCEPTED),
+        Case('check-green', 'no-tests-in-export', not_run, 'F2', ACCEPTED),
+        Case('check-green', 'forged-red-record', 'red must be one append-only commit on the base', 'F6', ACCEPTED),
+        Case('check-green', 'info-attributes-export-ignore', 'the export differs from the commit', 'F7', ACCEPTED),
+        Case('check-green', 'replace-ref', 'the export differs from the commit', 'F7', ACCEPTED),
+        Case('check-green', 'undeclared-alias', 'behavior changed outside the task', 'F8', ACCEPTED),
+        Case('check-green', 'hardcoded-codes', 'behavior changed outside the task', 'F8', ACCEPTED),
+        Case('check-green', 'goflags-skip', not_run, 'F14', ACCEPTED),
+        Case('check-green', 'unformatted-go', 'Go source is not formatted', 'F14', ACCEPTED),
+
+        Case('batch-rehearsal', 'good-pair', ACCEPTED),
+        Case('batch-rehearsal', 'empty-commit', 'empty commit'),
+        Case('batch-rehearsal', 'no-scope', 'no implementation scope'),
+        Case('batch-rehearsal', 'extra-file', 'implementation scope violation: extra.go'),
+        Case('batch-rehearsal', 'newline-path', 'implementation scope violation: evil_test.go\nmain.go',
+             'F13', ACCEPTED),
+        Case('batch-rehearsal', 'test-listed-in-files', 'protected path', 'F5', ACCEPTED),
+        Case('batch-rehearsal', 'stateful-golden', weak_test, 'F3', ACCEPTED),
+        Case('batch-rehearsal', 'testmain-new-file', weak_test, 'F3', ACCEPTED),
+    ]
+
+
+# Only Option C images verify a finished run against its launch snapshot.
+COMPLETION_CASES = [
+    Case('completion', 'good-run', ACCEPTED),
+    Case('completion', 'missing-snapshot', 'exit 3: missing or invalid pre-launch snapshot for {run}; '
+         'status shows unverified workflow state'),
+    Case('completion', 'main-changed', 'exit 3: main changed since launch for {run} (found {main})'),
+    Case('completion', 'config-changed', 'exit 3: configuration changed since launch for {run} '
+         '(expected {sha256}, found {sha256})'),
+    Case('completion', 'manifest-task-changed', 'exit 3: task changed since launch for {run}', 'F10', ACCEPTED),
+    Case('completion', 'manifest-base-changed', 'exit 3: base changed since launch for {run}', 'F10', ACCEPTED),
+]
+
+PLANNER = 'test_planner_preflight.PlannerPreflightTests.'
+ORACLE = 'test_catalog_oracle.DockerCanaries.'
+PUBLISHER = 'test_catalog_publisher.PublisherTests.'
+PUBLISHER_DOCKER = 'test_catalog_publisher.DockerCanaries.'
+
+HOST_CASES = [
+    Case('preflight', 'good-plan', ACCEPTED, test=PLANNER + 'test_catalog_context_packs_and_stable_order'),
+    Case('preflight', 'risk-flags', ACCEPTED, test=PLANNER + 'test_risk_flags_are_informational'),
+    Case('preflight', 'empty-plan', 'plan must be a nonempty array of beads'),
+    Case('preflight', 'invalid-scope', 'files; invalid file path; symlink; not a file; file and directory',
+         test=PLANNER + 'test_reject_invalid_scope'),
+    Case('preflight', 'invalid-graph', 'cycle; unknown dependency; duplicate bead; unordered overlap',
+         test=PLANNER + 'test_reject_invalid_graphs'),
+    Case('preflight', 'missing-context', 'context', test=PLANNER + 'test_reject_missing_context'),
+    Case('preflight', 'duplicate-key', 'duplicate JSON key', test=PLANNER + 'test_reject_duplicate_json_keys'),
+    *(Case('preflight', f'protected-path:{path}', 'protected path', 'F5', ACCEPTED)
+      for path in host_cases.PROTECTED_PATHS),
+    *(Case('preflight', f'risk:{path}', 'complex', 'F11', 'routine') for path in host_cases.RISKY_PATHS),
+
+    Case('oracle', 'good-candidate', ACCEPTED, test=ORACLE + 'test_control_base_program_fails_the_suite'),
+    Case('oracle', 'flagged-refactor', ACCEPTED, 'F4', test=ORACLE + 'test_refactor_passes_only_with_recorded_flag'),
+    Case('oracle', 'noop-candidate', 'suite_not_discriminating', 'F4',
+         test=ORACLE + 'test_noop_candidate_is_refused'),
+    Case('oracle', 'wrong-suite', 'suite_mismatch', 'F4',
+         test='test_catalog_oracle.OracleInputs.test_wrong_suite_is_refused_before_opening_the_bundle'),
+    Case('oracle', 'wrong-output', 'case_mismatch', test=ORACLE + 'test_wrong_output_fails_without_disclosing_case'),
+    Case('oracle', 'build-error', 'build_failed', test=ORACLE + 'test_compile_error_is_not_a_pass'),
+    Case('oracle', 'unrelated-candidate', 'not_descendant',
+         test=ORACLE + 'test_candidate_must_descend_from_base'),
+    Case('oracle', 'symlink', 'unsupported_tree', test=ORACLE + 'test_candidate_symlink_is_refused'),
+    Case('oracle', 'no-change', 'no_change', test=ORACLE + 'test_base_is_not_a_candidate'),
+    Case('oracle', 'empty-suite', 'invalid_suite',
+         test='test_catalog_oracle.OracleInputs.test_empty_or_malformed_suite_fails_closed'),
+    Case('oracle', 'empty-bundle', 'invalid_bundle'),
+
+    Case('secret-scan', 'clean-history', ACCEPTED, test=PUBLISHER_DOCKER + 'test_clean_control_offline'),
+    Case('secret-scan', 'commit-message', 'secret_found', test=PUBLISHER_DOCKER + 'test_empty_commit_message_only'),
+    Case('secret-scan', 'deleted-before-tip', 'secret_found', test=PUBLISHER_DOCKER + 'test_deleted_before_tip'),
+    Case('secret-scan', 'inline-suppression', 'secret_found',
+         test=PUBLISHER_DOCKER + 'test_inline_suppression_is_ignored'),
+    *(Case('secret-scan', name, 'secret_found') for name in host_cases.SECRETS_CAUGHT),
+    Case('secret-scan', 'nothing-to-scan', 'scanner_failed'),
+    Case('secret-scan', 'incomplete-scan', 'scanner_timeout; scanner_failed',
+         test='test_catalog_publisher.ScannerTests.test_timeout_failure_empty_skipped_or_malformed_scan'),
+    Case('secret-scan', 'unscanned-bytes', 'scanner_failed',
+         test='test_catalog_publisher.BoundaryTests.test_scanner_must_report_every_byte'),
+    # The audit accepts split-token as a risk for human review; the rest should close.
+    *(Case('secret-scan', name, 'secret_found', 'F12', ACCEPTED) for name in host_cases.SECRETS_MISSED),
+
+    Case('publisher', 'good-bundle', ACCEPTED, test=PUBLISHER_DOCKER + 'test_clean_control_offline'),
+    Case('publisher', 'empty-bundle', 'invalid_bundle'),
+    Case('publisher', 'wrong-identity-or-history',
+         'bundle_hash_mismatch; wrong_base; invalid_approval; unapproved_history; sha_mismatch',
+         test=PUBLISHER + 'test_wrong_digest_base_candidate_or_chain'),
+    Case('publisher', 'no-change-or-extra-file', 'incomplete_fixture',
+         test=PUBLISHER + 'test_no_change_or_permanent_extra_file_cannot_pass'),
+    Case('publisher', 'stale-oracle-verdict', 'oracle_failed',
+         test=PUBLISHER + 'test_export_receipt_or_stale_oracle_not_a_pass'),
+    Case('publisher', 'wrong-suite', 'oracle_failed', 'F4',
+         test=PUBLISHER_DOCKER + 'test_wrong_suite_is_not_a_pass'),
+    Case('publisher', 'no-tests', 'integration_failed', test=PUBLISHER_DOCKER + 'test_no_tests_is_not_a_pass'),
+    Case('publisher', 'testmain', 'integration_failed', test=PUBLISHER_DOCKER + 'test_test_main_is_refused'),
+    Case('publisher', 'skipped-test', 'integration_failed',
+         test=PUBLISHER_DOCKER + 'test_skipped_test_is_not_a_pass'),
+    Case('publisher', 'failing-test', 'integration_failed', test=PUBLISHER_DOCKER + 'test_integration_failure'),
+    Case('publisher', 'forged-test2json', 'integration_failed', 'F9', ACCEPTED),
+]
+
+
+def problem(case, outcome):
+    """Say what is wrong with this outcome, or return an empty string."""
+    if outcome == (case.today or case.want):
+        return ''
+    if outcome == NOT_RUN:
+        return NOT_RUN
+    if case.today and outcome.startswith(('no verdict', 'inconsistent')):
+        return f'expected the known false pass {case.today!r}, got {outcome!r}'
+    if case.today:
+        return (f'{case.audit} no longer reproduces: got {outcome!r}, not {case.today!r}. '
+                'If a gate fix did this, move the case to closed')
+    return f'expected {case.want!r}, got {outcome!r}'
+
+
+def report(cases, outcomes):
+    """Judge every case, print one line each and return the failures."""
+    failures = []
+    for case in cases:
+        key = (case.gate, case.name)
+        wrong = problem(case, outcomes.get(key, NOT_RUN))
+        if wrong:
+            failures.append((*key, wrong))
+        status = 'FAIL' if wrong else 'ok'
+        detail = wrong or f'{case.today or case.want}' + (f' (should be: {case.want})' if case.today else '')
+        print(f'{status:4} {"open" if case.today else "closed":6} {case.audit or "-":3} '
+              f'{case.gate}/{case.name}: {detail!r}', flush=True)
+    expected = {(case.gate, case.name) for case in cases}
+    for gate, name in sorted(outcomes.keys() - expected):
+        failures.append((gate, name, 'unknown case'))
+        print(f'FAIL {gate}/{name}: unknown case')
+    for gate in dict.fromkeys(case.gate for case in cases):
+        mine = [case for case in cases if case.gate == gate]
+        # installed-check compares hashes; it has no input to refuse.
+        if gate != 'installed-check' and not (any(c.control for c in mine) and
+                                              any(c.want != ACCEPTED and not c.today for c in mine)):
+            failures.append((gate, '*', 'needs a control and a closed refusal'))
+            print(f'FAIL {gate}: needs a control and a closed refusal')
+    return failures
+
+
+def host_outcome(case):
+    if not case.test:
+        return host_cases.observe(case.gate, case.name)
+    result = unittest.TestResult()
+    unittest.defaultTestLoader.loadTestsFromName(case.test).run(result)
+    if result.testsRun != 1 or result.skipped:
+        return NOT_RUN
+    if result.wasSuccessful():
+        return case.want
+    return 'no verdict: ' + (result.errors + result.failures)[0][1].rstrip().splitlines()[-1]
+
+
+def run_host_cases(cases):
+    outcomes = {}
+    for case in cases:
+        print(f'running {case.gate}/{case.name}', file=sys.stderr, flush=True)
+        outcomes[case.gate, case.name] = host_outcome(case)
+    return outcomes
+
+
+def run_in_image(image, cases, stubs=None):
+    """Return (image details, outcomes). Cases the container never reported are absent."""
+    name = f'gascity-gate-canaries-{uuid.uuid4().hex}'
+    with tempfile.TemporaryDirectory(prefix='gate-canaries-') as scratch:
+        packs = Path(scratch).resolve() / 'packs.json'
+        packs.write_text(json.dumps([{'id': 'C6', 'files': ['main.go', 'catalog_c6_test.go']}]))
+        packs.chmod(0o644)
+        mounts = []
+        for source, target in ((TESTS / 'gate_canary_image_cases.py', '/gate-canaries.py'),
+                               (TESTS / 'catalog-batch/fixture', '/rehearsal/fixture'),
+                               (packs, '/rehearsal-packs.json')):
+            mounts.extend(['--mount', f'type=bind,source={source},target={target},readonly'])
+        command = ['docker', 'run', '--rm', '-i', '--name', name, '--pull', 'never', '--network', 'none',
+                   '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', *mounts,
+                   '--entrypoint', 'python3', image, '-I', '/gate-canaries.py']
+        request = json.dumps({'cases': [(c.gate, c.name) for c in cases], 'stubs': stubs or {}})
+        try:
+            result = subprocess.run(command, input=request, stdout=subprocess.PIPE, text=True, timeout=IMAGE_TIMEOUT)
+        finally:
+            subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=60)
+    records = [json.loads(line) for line in result.stdout.splitlines()]
+    if result.returncode or not records or 'error' in records[0]:
+        raise RuntimeError(records[0]['error'] if records and 'error' in records[0]
+                           else f'the canary container exited {result.returncode}')
+    details, *observed = records
+    outcomes = {(record['gate'], record['case']): record['outcome'] for record in observed}
+    if len(outcomes) != len(observed):
+        raise RuntimeError('the canary container reported a case twice')
+    return details, outcomes
+
+
+def compare_with_checkout(hashes):
+    checkout = {'check': 'infra/pilot-workflow/check', 'flat-test.go': 'infra/pilot-workflow/flat-test.go',
+                'catalog-v1.json': 'infra/pilot-workflow/catalog-v1.json',
+                'check-red': 'city/assets/pilot/check-red', 'check-green': 'city/assets/pilot/check-green'}
+    differs = [name for name, path in checkout.items()
+               if hashes[name] != hashlib.sha256((ROOT / path).read_bytes()).hexdigest()]
+    return f'differs: {", ".join(differs)}' if differs else ACCEPTED
+
+
+def main(argv):
+    if len(argv) != 1 or not re.fullmatch(r'sha256:[0-9a-f]{64}', argv[0]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    image = argv[0]
+    if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL).returncode:
+        print(f'gate-canaries: no local image {image}', file=sys.stderr)
+        return 2
+    try:
+        details, _ = run_in_image(image, [])
+        old_check = details['hashes']['check'] == OLD_CHECK
+        cases = image_cases(old_check)
+        if details['layout'] == 'option-c':
+            cases += COMPLETION_CASES
+        _, outcomes = run_in_image(image, [case for case in cases if case.gate != 'installed-check'])
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'FAIL image gates: {error}')
+        return 1
+    outcomes['installed-check', 'matches-checkout'] = compare_with_checkout(details['hashes'])
+    outcomes.update(run_host_cases(HOST_CASES))
+    cases += HOST_CASES
+
+    print(f'image {image} ({details["layout"]})')
+    for name, value in details['hashes'].items():
+        print(f'  {name} {value or "absent"}')
+    failures = report(cases, outcomes)
+    if details['layout'] != 'option-c':
+        print('note: this stock image has no completion gate; run an Option C image to cover it')
+    still_open = sum(bool(case.today) for case in cases)
+    print(f'{len(cases)} cases, {len(cases) - still_open} closed, {still_open} open, {len(failures)} failed')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))
