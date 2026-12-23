@@ -19,6 +19,7 @@ Updated December 23, 2026. Update this section in the PR that changes an item's 
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
+| 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal recovery is unproven: after the hold was cleared and the city resumed, ready work wasn't claimed within 180 s. Slice 2 must resolve it |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
