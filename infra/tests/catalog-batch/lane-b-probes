@@ -52,6 +52,8 @@ class Probe:
         self.run_id = f'lane-b-{case}-{uuid4().hex[:8]}'
         self.evidence = evidence / f'{self.run_id}.jsonl'
         self.root = None
+        self.container_id = None
+        self.owner_label = 'io.gascity.lane-b-probe-owner'
 
     def log(self, event, **fields):
         with self.evidence.open('a') as stream:
@@ -60,8 +62,11 @@ class Probe:
     def docker(self, *args, timeout=40, **kwargs):
         return command('docker', *args, timeout=timeout, **kwargs)
 
+    def container_ref(self):
+        return self.container_id or self.run_id
+
     def x(self, *args, **kwargs):
-        return self.docker('exec', '-i', self.run_id, *args, **kwargs)
+        return self.docker('exec', '-i', self.container_ref(), *args, **kwargs)
 
     def gc(self, *args, **kwargs):
         return json.loads(self.x('gc', '--city', CITY, *args, '--json', **kwargs))
@@ -79,9 +84,11 @@ class Probe:
                   for arg in ('--mount', f'type=bind,source={path},target={dest},readonly')]
         # Cleanup knows the name before Docker starts the container. `--rm`
         # also covers a container that exits on its own.
-        self.docker('run', '-d', '--rm', '--name', self.run_id, '--pull', 'never', '--network', 'none',
-                    '--init', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', *mounts, image)
-        spec, = json.loads(self.docker('inspect', self.run_id))
+        self.container_id = self.docker('run', '-d', '--rm', '--name', self.run_id,
+                                        '--label', f'{self.owner_label}={self.run_id}',
+                                        '--pull', 'never', '--network', 'none', '--init', '--cap-drop', 'ALL',
+                                        '--security-opt', 'no-new-privileges:true', *mounts, image)
+        spec, = json.loads(self.docker('inspect', self.container_id))
         cfg = spec['HostConfig']
         if not (spec['Image'] == image and cfg['NetworkMode'] == 'none' and cfg['Init'] and
                 cfg['CapDrop'] == ['ALL'] and not cfg.get('CapAdd') and not cfg['Privileged'] and
@@ -205,6 +212,19 @@ except (FileNotFoundError, ProcessLookupError):
                 key(claims[1]) != key(claims[0]), 'retry was not claimed by exactly one fresh worker session')
         return claims
 
+    def verify_deliberate_failure_then_pass(self, first):
+        claims = self.events('claim')
+        verdicts = self.events('gate-verdict')
+        require(len(claims) == 2 and
+                [(row['attempt'], row['iteration'], row['code']) for row in verdicts] ==
+                [(first['attempt'], 1, 1), (claims[1]['reply']['bead_id'], 2, 0)],
+                'first attempt did not return the deliberate failure before the passing retry')
+
+    def elapsed_to_verdict(self, first):
+        verdicts = self.events('gate-verdict')
+        require(verdicts, 'long check completed without a recorded gate verdict')
+        return verdicts[-1]['at'] - first['at']
+
     def p1(self):
         gate = self.wait_event('gate-enter')
         first = self.wait_event('launch')
@@ -262,10 +282,10 @@ except (FileNotFoundError, ProcessLookupError):
         else:
             # Restart a blocked gate, not a simultaneous worker shutdown.
             self.wait_event('gate-seat-free')
-            started = self.docker('inspect', '-f', '{{.State.StartedAt}}', self.run_id)
+            started = self.docker('inspect', '-f', '{{.State.StartedAt}}', self.container_ref())
             self.log('action', command='docker restart', started=started)
-            self.docker('restart', '--timeout', '10', self.run_id)
-            require(started != self.docker('inspect', '-f', '{{.State.StartedAt}}', self.run_id),
+            self.docker('restart', '--timeout', '10', self.container_ref())
+            require(started != self.docker('inspect', '-f', '{{.State.StartedAt}}', self.container_ref()),
                     'container did not restart')
             self.status(wait_ready=True)
         try:
@@ -276,7 +296,7 @@ except (FileNotFoundError, ProcessLookupError):
             if self.case == 'p2-restart':
                 # Preserve native scheduler diagnostics without taking any
                 # recovery action or dumping unrelated container output.
-                logs = self.docker('logs', '--tail', '250', self.run_id, stderr=subprocess.STDOUT)
+                logs = self.docker('logs', '--tail', '250', self.container_ref(), stderr=subprocess.STDOUT)
                 stalled = [line for line in logs.splitlines() if
                            'canonical pool template "core.control-dispatcher" is held by session' in line]
                 if stalled:
@@ -292,6 +312,7 @@ except (FileNotFoundError, ProcessLookupError):
                 'worker relaunched or gate returned a verdict before resuming the same attempt')
         self.mark('verdict', '1')  # Prove the original remaining retry is still usable.
         self.done(2, 'pass')
+        self.verify_deliberate_failure_then_pass(first)
         self.two_claims(first)
         return f'{first["attempt"]} iteration 1 reran with no charge; deliberate failure then iteration 2 passed'
 
@@ -314,7 +335,7 @@ except (FileNotFoundError, ProcessLookupError):
         self.mark('verdict', '0')
         self.done(1, 'pass')
         final = self.events('gate-enter')
-        elapsed = self.events('gate-verdict')[-1]['at'] - first['at']
+        elapsed = self.elapsed_to_verdict(first)
         require(elapsed > 600 and len(self.events('launch')) == len(self.events('claim')) == 1,
                 'long wait or original single launch not proven')
         return f'{elapsed:.1f}s check wait, {(len({key(g, "parent") for g in final}) - 1)} dispatcher recycles, one attempt passed'
@@ -455,7 +476,15 @@ except (FileNotFoundError, ProcessLookupError):
 
     def remove(self):
         try:
-            removed = subprocess.run(['docker', 'rm', '-f', self.run_id], capture_output=True,
+            target = self.container_id
+            if target is None:
+                inspected = subprocess.run(
+                    ['docker', 'inspect', '-f', f'{{{{index .Config.Labels "{self.owner_label}"}}}}', self.run_id],
+                    capture_output=True, text=True, timeout=15)
+                if inspected.returncode or inspected.stdout.strip() != self.run_id:
+                    return None
+                target = self.run_id
+            removed = subprocess.run(['docker', 'rm', '-f', target], capture_output=True,
                                      text=True, timeout=40)
             if removed.returncode and 'No such container' not in removed.stderr:
                 raise Inconclusive(removed.stderr.strip() or f'docker rm exited {removed.returncode}')
