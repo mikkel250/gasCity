@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Run the Lane B Slice 0 lifecycle probes on local Gas City 1.5.1 only."""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+from time import monotonic, sleep
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+CITY = '/factory/city'
+RUN = '/factory/catalog-rehearsals/lane-b'
+IMAGE = 'gascity-pilot-rehearsal-city:latest'
+CASES = ('p1', 'p2-suspend', 'p2-session', 'p2-restart', 'p2-hup', 'p3', 'p4', 'p5',
+         'p6-decline', 'p6-refuse')
+
+
+class Failure(Exception):
+    """The observation contradicts a pass condition."""
+
+
+class Inconclusive(Exception):
+    """The scenario or its observation did not complete."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Failure(reason)
+
+
+def wait(label, observe, seconds=100, interval=1):
+    until = monotonic() + seconds
+    while True:
+        if result := observe():
+            return result
+        if monotonic() >= until:
+            raise Inconclusive(f'timed out waiting for {label} ({seconds}s)')
+        sleep(interval)
+
+
+def command(*args, **kwargs):
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+class Probe:
+    def __init__(self, case, evidence):
+        self.case = case
+        self.run_id = f'lane-b-{case}-{uuid4().hex[:8]}'
+        self.evidence = evidence / f'{self.run_id}.jsonl'
+        self.root = None
+
+    def log(self, event, **fields):
+        with self.evidence.open('a') as stream:
+            print(json.dumps(dict(event=event, **fields)), file=stream)
+
+    def docker(self, *args, timeout=40, **kwargs):
+        return command('docker', *args, timeout=timeout, **kwargs)
+
+    def x(self, *args, **kwargs):
+        return self.docker('exec', '-i', self.run_id, *args, **kwargs)
+
+    def gc(self, *args, **kwargs):
+        return json.loads(self.x('gc', '--city', CITY, *args, '--json', **kwargs))
+
+    def status(self, wait_ready=False):
+        retry = ('--retry', '90', '--retry-all-errors', '--retry-delay', '1') if wait_ready else ()
+        return json.loads(self.x('curl', '-fs', '--max-time', '2', *retry,
+                                 'http://127.0.0.1:8372/v0/city/first-factory/status', timeout=120))
+
+    def start(self, image, formula):
+        self.log('container', name=self.run_id, image=image)
+        binds = {HERE / 'lane-b-fixture': ['/opt/cursor-agent/cursor-agent', '/rehearsal/lane-b-fixture'],
+                 HERE / 'fixture': ['/rehearsal/fixture'], formula: ['/rehearsal-formula.toml']}
+        mounts = [arg for path, dests in binds.items() for dest in dests
+                  for arg in ('--mount', f'type=bind,source={path},target={dest},readonly')]
+        # Cleanup knows the name before Docker starts the container. `--rm`
+        # also covers a container that exits on its own.
+        self.docker('run', '-d', '--rm', '--name', self.run_id, '--pull', 'never', '--network', 'none',
+                    '--init', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', *mounts, image)
+        spec, = json.loads(self.docker('inspect', self.run_id))
+        cfg = spec['HostConfig']
+        if not (spec['Image'] == image and cfg['NetworkMode'] == 'none' and cfg['Init'] and
+                cfg['CapDrop'] == ['ALL'] and not cfg.get('CapAdd') and not cfg['Privileged'] and
+                not cfg.get('PidMode') and all(m['Type'] == 'bind' and not m['RW'] for m in spec['Mounts'])):
+            raise Inconclusive('not the isolated rehearsal container')
+        self.status(wait_ready=True)
+        if self.x('gc', 'version') != '1.5.1' or self.x('id', '-u') != '10001':
+            raise Inconclusive('expected Gas City 1.5.1 and uid 10001')
+        self.x('bash', '-euc', '''
+            run=$1 case=$2
+            mkdir -p "$run/C1"
+            printf '%s\n' "$case" > "$run/case"
+            echo good > "$run/mode"
+            touch "$run/observations.jsonl"
+            if [[ "$case" != p4 ]]; then
+                seed=$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)
+                git -C /factory/pilot worktree add -qb lane-b "$run/C1/red" "$seed"
+            fi
+            printf '%s\n' '#!/bin/sh' 'exec /rehearsal/lane-b-fixture gate' > "$3/assets/pilot/check-lane-b-probe"
+            chmod 555 "$3/assets/pilot/check-lane-b-probe"
+            cp /rehearsal-formula.toml "$3/formulas/catalog-batch-rehearsal.formula.toml"
+        ''', '_', RUN, self.case, CITY)
+
+    def events(self, kind):
+        return [r for r in self.observations() if r['event'] == kind]
+
+    def observations(self):
+        return [json.loads(line) for line in self.x('cat', f'{RUN}/observations.jsonl').splitlines()]
+
+    def cook(self):
+        cooked = self.gc('formula', 'cook', 'catalog-batch-rehearsal', '--var', 'run=lane-b', timeout=100)
+        self.root = cooked['root_id']
+        self.log('cooked', root=self.root)
+        return self.root
+
+    def snapshot(self):
+        rows = self.gc('bd', 'list', '--all', '--limit', '0')
+        beads = {b['id']: b for b in rows if b['id'] == self.root or
+                 (b.get('metadata') or {}).get('gc.root_bead_id') == self.root}
+        # Iteration 2 also has an attempt-control bead, not a worker claim.
+        attempts = {i: b for i, b in beads.items() if meta(b, 'attempt') is not None
+                    and meta(b, 'iteration') is not None}
+        controls = {i: b for i, b in beads.items() if meta(b, 'kind') == 'ralph'}
+        if len(controls) != 1 or self.root not in beads:
+            raise Inconclusive(f'expected one checked control and a root, saw {list(beads)}')
+        control, = controls.values()
+        self.log('beads', root=self.root, states={i: dict(status=b['status'],
+                 assignee=b.get('assignee'), kind=meta(b, 'kind'), outcome=meta(b, 'outcome'),
+                 iteration=meta(b, 'iteration'),
+                 attempt=meta(b, 'attempt'), max_attempts=meta(b, 'max_attempts'),
+                 attempt_log=meta(b, 'attempt_log')) for i, b in beads.items()})
+        return beads[self.root], control, attempts
+
+    def mark(self, filename, value=''):
+        self.x('sh', '-ec', 'printf %s "$2" > "$1.tmp"; mv "$1.tmp" "$1"',
+               '_', f'{RUN}/{filename}', value)
+
+    def alive(self, record, field='process', hup=False):
+        p = record[field]
+        script = '''
+import os, signal, sys
+from pathlib import Path
+pid, start, boot, hup = map(int, sys.argv[1:])
+def ticks(pid):
+    return int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19])
+try:
+    if ticks(1) != boot:
+        print('gone')
+    else:
+        with os.fdopen(os.pidfd_open(pid), 'rb') as fd:
+            if ticks(pid) != start:
+                print('gone')
+            else:
+                if hup:
+                    signal.pidfd_send_signal(fd.fileno(), signal.SIGHUP)
+                print('live')
+except (FileNotFoundError, ProcessLookupError):
+    print('gone')
+'''
+        return self.x('python3', '-I', '-c', script, str(p['pid']), str(p['start']),
+                      str(record['boot']), str(int(hup))) == 'live'
+
+    def wait_event(self, name, count=1, **kwargs):
+        return wait(name, lambda: (rows if len(rows := self.events(name)) >= count else None), **kwargs)[count - 1]
+
+    def sessions(self):
+        rows = self.gc('session', 'list', '--state', 'all').get('sessions') or []
+        self.log('sessions', sessions=[{k: row.get(k) for k in ('id', 'template', 'session_name', 'state')}
+                                       for row in rows])
+        return rows
+
+    def untouched(self, gate, control_id=None):
+        root, control, attempts = self.snapshot()
+        require(root['status'] != 'closed' and control['status'] != 'closed' and
+                (control_id is None or control['id'] == control_id) and list(attempts) == [gate['attempt']] and
+                attempts[gate['attempt']]['status'] == 'closed' and gate['iteration'] == 1 and
+                meta(attempts[gate['attempt']], 'iteration') == str(gate['iteration']) and
+                str(meta(control, 'max_attempts')) == '2' and
+                not json.loads(meta(control, 'attempt_log') or '[]'),
+                'first attempt or its budget changed before a verdict')
+        return control['id']
+
+    def done(self, attempts, code):
+        def closed():
+            root, control, rows = self.snapshot()
+            if root['status'] != 'closed':
+                return False
+            require(meta(root, 'outcome') == code and control['status'] == 'closed' and
+                    meta(control, 'outcome') == code and len(rows) == attempts and
+                    all(b['status'] == 'closed' for b in rows.values()),
+                    f'expected {code} with {attempts} closed attempt(s)')
+            return control
+        return wait('closed workflow', closed, seconds=360, interval=3)
+
+    def two_claims(self, gate):
+        claims = self.events('claim')
+        require(len(self.events('launch')) == 2 and len(claims) == 2 and
+                claims[0]['reply']['bead_id'] == gate['attempt'] and
+                claims[1]['reply']['bead_id'] != gate['attempt'] and
+                claims[1]['session'] != claims[0]['session'] and
+                key(claims[1]) != key(claims[0]), 'retry was not claimed by exactly one fresh worker session')
+        return claims
+
+    def p1(self):
+        gate = self.wait_event('gate-enter')
+        first = self.wait_event('launch')
+        drain = self.wait_event('drain')
+        require(drain['reply'].get('action') == 'drain' and drain['reply'].get('drain_acknowledged') and
+                not drain['reply'].get('bead_id'), 'old session did not drain without a further claim')
+        busy = self.wait_event('gate-seat-busy')
+        barrier = self.wait_event('gate-seat-free')
+        wait('old guard to exit', lambda: not self.alive(first))
+        require(key(busy) == key(barrier) == key(gate) and busy['at'] < drain['at'] < barrier['at'] and
+                self.alive(gate) and
+                len(self.events('claim')) == 1 and not self.events('gate-verdict'),
+                'seat did not free under the original waiting gate with one claim and the old guard gone')
+        self.untouched(gate)
+        self.mark('verdict', '1')
+        self.done(2, 'pass')
+        claims = self.two_claims(gate)
+        return f'barrier freed under blocked gate; {claims[0]["session"]} drained; retry by {claims[1]["session"]}'
+
+    def p2(self):
+        first = self.wait_event('gate-enter')
+        control_id = self.untouched(first)
+        if self.case == 'p2-hup':
+            require(self.alive(first, 'parent') and self.alive(first, hup=True), 'control gate not live at HUP')
+            wait('HUP control process exit', lambda: not self.alive(first))
+            require(self.alive(first, 'parent'), 'HUP control also stopped the dispatcher')
+            self.mark('verdict', '0')  # Any unexpected iteration-1 rerun can complete.
+            control = self.done(2, 'pass')
+            self.two_claims(first)
+            log = json.loads(meta(control, 'attempt_log') or '[]')
+            require([(row['attempt'], row['outcome']) for row in log] == [('1', 'fail'), ('2', 'pass')],
+                    'HUP did not charge exactly one failed attempt before iteration 2 passed')
+            return f'default-HUP control spent one attempt: {log}'
+        if self.case == 'p2-suspend':
+            self.log('action', command='gc suspend')
+            self.gc('suspend')
+            wait('native city suspension', lambda: self.status()['suspended'])
+            wait('dispatcher to stop while city is suspended', lambda: not self.alive(first, 'parent'), seconds=365,
+                 interval=3)
+            self.untouched(first, control_id)
+            self.log('action', command='gc resume')
+            self.gc('resume')
+        elif self.case == 'p2-session':
+            if not first['pane']:
+                raise Inconclusive('could not map gate parent ancestry to dispatcher tmux pane')
+            matches = [s for s in self.sessions() if s['session_name'] == first['pane']]
+            if len(matches) != 1:
+                raise Inconclusive(f'could not resolve dispatcher session from pane {first["pane"]}')
+            self.log('action', command='gc session kill', session=matches[0]['id'])
+            # Native kill stops the runtime and lets pending work wake the
+            # pool normally. `session wake` is not valid for this pool.
+            self.gc('session', 'kill', matches[0]['id'])
+            wait('native dispatcher stop', lambda: not self.alive(first, 'parent'))
+            self.untouched(first, control_id)
+        else:
+            # Restart a blocked gate, not a simultaneous worker shutdown.
+            self.wait_event('gate-seat-free')
+            started = self.docker('inspect', '-f', '{{.State.StartedAt}}', self.run_id)
+            self.log('action', command='docker restart', started=started)
+            self.docker('restart', '--timeout', '10', self.run_id)
+            require(started != self.docker('inspect', '-f', '{{.State.StartedAt}}', self.run_id),
+                    'container did not restart')
+            self.status(wait_ready=True)
+        try:
+            second = self.wait_event('gate-enter', count=2, seconds=150)
+        except Inconclusive:
+            self.untouched(first, control_id)
+            self.sessions()
+            if self.case == 'p2-restart':
+                # Preserve native scheduler diagnostics without taking any
+                # recovery action or dumping unrelated container output.
+                logs = self.docker('logs', '--tail', '250', self.run_id, stderr=subprocess.STDOUT)
+                stalled = [line for line in logs.splitlines() if
+                           'canonical pool template "core.control-dispatcher" is held by session' in line]
+                if stalled:
+                    self.log('dispatcher-slot-stalled', lines=stalled)
+                    raise Inconclusive('after restart, the old dispatcher slot remained held; '
+                                       'same closed attempt and no charge, but no gate rerun in 150s') from None
+            raise
+        require(not self.alive(first) and key(first) != key(second) and
+                (first['attempt'], first['iteration']) == (second['attempt'], second['iteration']),
+                'gate not rerun as a new process with the same attempt and iteration')
+        self.untouched(second, control_id)
+        require(len(self.events('claim')) == 1 and not self.events('gate-verdict'),
+                'worker relaunched or gate returned a verdict before resuming the same attempt')
+        self.mark('verdict', '1')  # Prove the original remaining retry is still usable.
+        self.done(2, 'pass')
+        self.two_claims(first)
+        return f'{first["attempt"]} iteration 1 reran with no charge; deliberate failure then iteration 2 passed'
+
+    def p3(self):
+        first = self.wait_event('gate-enter')
+        control = self.untouched(first)
+        started = monotonic()
+        while monotonic() - started <= 600:
+            self.untouched(first, control)
+            require(not self.events('gate-verdict') and len(self.events('claim')) == 1,
+                    'verdict returned or a new claim arrived during the wait')
+            sleep(5)
+        gates = self.events('gate-enter')
+        require(all(g['attempt'] == first['attempt'] and g['iteration'] == 1 for g in gates),
+                'long wait changed attempt or iteration')
+        last = gates[-1]
+        if not self.alive(last):
+            last = self.wait_event('gate-enter', count=len(gates) + 1)
+            self.untouched(last, control)
+        self.mark('verdict', '0')
+        self.done(1, 'pass')
+        final = self.events('gate-enter')
+        elapsed = self.events('gate-verdict')[-1]['at'] - first['at']
+        require(elapsed > 600 and len(self.events('launch')) == len(self.events('claim')) == 1,
+                'long wait or original single launch not proven')
+        return f'{elapsed:.1f}s check wait, {(len({key(g, "parent") for g in final}) - 1)} dispatcher recycles, one attempt passed'
+
+    def claim(self, **kwargs):
+        claim = self.wait_event('claim', **kwargs)
+        bead = claim['reply'].get('bead_id')
+        root, _, attempts = self.snapshot()
+        require(root['status'] != 'closed' and bead in attempts and attempts[bead]['status'] == 'in_progress' and
+                attempts[bead].get('assignee') == claim['session'] and self.alive(claim),
+                'no live identified worker holding the native attempt')
+        return claim
+
+    def active(self, session):
+        return any(s['id'] == session and s['state'] == 'active' for s in self.sessions())
+
+    def p4(self):
+        launch = self.wait_event('launch')
+        prep = self.wait_event('prepared', seconds=65)
+        claim = self.claim()
+        wait('prepared worker to reach active', lambda: self.active(claim['session']), seconds=65)
+        active_at = float(self.x('python3', '-I', '-c', 'from time import monotonic; print(monotonic())'))
+        require(key(launch) == key(prep) and active_at - launch['at'] < 60 and
+                claim['session'] == launch['session'] and len(self.events('launch')) == 1,
+                'prepare did not complete within startup with one active session launch')
+        self.finish_one()
+        return f'{claim["session"]} active; one launch with {(prep["at"] - launch["at"]):.2f}s pre-start preparation'
+
+    def p5(self):
+        claim = self.claim()
+        detached = self.wait_event('detached')
+        launch = self.wait_event('launch')
+        require(self.alive(detached) and self.alive(launch), 'pre-stop worker tree was not live')
+        self.x('test', '-f', f'{RUN}/inflight')
+        self.log('action', command='gc session suspend', session=claim['session'])
+        self.gc('session', 'suspend', claim['session'])
+        # A claimed worker need not acknowledge; GC can use its full
+        # five-minute drain window before sending the stop signals.
+        wait('native worker stop after drain', lambda: not self.alive(launch), seconds=365, interval=3)
+        require(not self.alive(claim) and not self.alive(detached) and
+                self.x('sh', '-c', 'test -e "$1" && echo present || echo absent', '_', f'{RUN}/inflight') == 'absent',
+                'native stop left an inflight marker or a surviving worker/child')
+        cleanup = self.events('seat-releasing')
+        require(len(cleanup) == 1 and key(cleanup[0]) == key(launch) and cleanup[0]['signal'] and
+                cleanup[0]['reaped_all'] and len(self.events('launch')) == 1,
+                'guard did not show signal-driven cleanup before disappearance, or relaunched')
+        return f'{claim["session"]} stopped; guard proved ECHILD, marker removed, detached PID {detached["process"]["pid"]} gone'
+
+    def finish_one(self):
+        self.mark('verdict', '0')
+        self.mark('submit')
+        self.done(1, 'pass')
+        require(len(self.events('worker')) == len(self.events('claim')) == 1,
+                'expected one normal worker launch and claim')
+
+    def p6(self):
+        refused = self.case == 'p6-refuse'
+        if refused:
+            self.mark('hold')
+            self.cook()
+            self.wait_event('refused')
+            wait('hold-triggered city suspension', lambda: self.status()['suspended'])
+        else:
+            self.gc('session', 'new', 'pilot-test-author', '--no-attach', '--alias', 'lane-b-decline')
+            self.wait_event('declined')
+        # Observe at least two 30s controller patrol intervals before feeding
+        # work. Four extra starts would reach the default quarantine threshold.
+        until = monotonic() + 65
+        while monotonic() < until:
+            self.no_loop()
+            sleep(5)
+        declines = self.no_loop()
+        if refused:
+            self.snapshot()
+            self.x('rm', f'{RUN}/hold')
+            self.log('action', command='gc resume after clearing fixture hold')
+            self.gc('resume')
+            wait('native city resume', lambda: not self.status()['suspended'])
+        else:
+            self.cook()
+        try:
+            claim = self.claim(seconds=180)
+        except Inconclusive:
+            self.snapshot()
+            self.sessions()
+            self.log('recovery', launch_count=len(self.events('launch')),
+                     ready=[row['id'] for row in self.gc('bd', 'ready', '--limit', '0')
+                            if meta(row, 'work_dir') == f'{RUN}/C1/red'],
+                     suspended=self.status()['suspended'], quarantined=bool(self.quarantined()))
+            raise
+        wait('recovered session active', lambda: self.active(claim['session']))
+        self.finish_one()
+        require(len(self.events('launch')) == declines + 1 and not self.quarantined(),
+                'unexpected launch count or quarantine after admitting normal work')
+        return f'{declines} pre-recovery launch(es), no quarantine; one normal launch and claim after recovery'
+
+    def quarantined(self):
+        return self.status()['agents']['quarantined'] or any(
+            row['state'] == 'quarantined' for row in self.sessions())
+
+    def no_loop(self):
+        count = len(self.events('launch'))
+        require(1 <= count <= 4 and not self.events('worker') and not self.events('claim') and
+                not self.quarantined(), 'more than four pre-recovery launches, premature Cursor, or quarantine')
+        return count
+
+    def run(self, image, formula):
+        try:
+            self.start(image, formula)
+            if self.case not in ('p6-decline', 'p6-refuse'):
+                self.cook()
+            reason = getattr(self, self.case.split('-')[0])()
+            result = 'pass'
+        except Failure as error:
+            result, reason = 'fail', str(error)
+        except (Inconclusive, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+            result, reason = 'inconclusive', str(error)
+        finally:
+            # Clean up before writing the result; interruptions also take this path.
+            try:
+                self.log('fixture-observations', rows=self.observations())
+            except (subprocess.SubprocessError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    self.remove()
+                except SystemExit:
+                    # If the first signal interrupted docker rm itself, retry
+                    # once. The signal handler now ignores repeated stops.
+                    self.remove()
+                    raise
+        self.log('result', verdict=result, reason=reason, root=self.root)
+        print(f'{self.run_id} {self.root or "no-root"}: {result}: {reason}', flush=True)
+        return result
+
+    def remove(self):
+        removed = subprocess.run(['docker', 'rm', '-f', self.run_id], capture_output=True,
+                                 text=True, timeout=40)
+        if removed.returncode and 'No such container' not in removed.stderr:
+            raise Inconclusive(f'{self.run_id} cleanup failed: {removed.stderr.strip()}')
+
+
+def meta(row, field):
+    return (row.get('metadata') or {}).get('gc.' + field)
+
+
+def key(row, field='process'):
+    return row['boot'], row[field]['pid'], row[field]['start']
+
+
+def render(work):
+    with tempfile.TemporaryDirectory() as checkout:
+        packs = json.loads(command(sys.executable, str(HERE.parents[1] / 'planner/preflight.py'),
+                                   '--checkout', checkout, str(HERE.parents[1] / 'planner/catalog-batch.json')))
+    source = runpy.run_path(str(HERE / 'formula.py'))['render'](packs, bead='C1')
+    # Keep the rehearsal compiler and abort_scope topology, with only the first
+    # checked step and a two-attempt budget. No production config is installed.
+    source = source.split('[[steps]]\nid = "c1-green"')[0].replace('["c1-red", "c1-green"]', '["c1-red"]')
+    source = source.replace('max_attempts = 1', 'max_attempts = 2').replace('timeout = "2m"', 'timeout = "168h"')
+    source = source.replace('check-catalog-batch-rehearsal', 'check-lane-b-probe')
+    target = work / 'formula.toml'
+    target.write_text(source)
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence', required=True, type=Path, help='directory for per-run JSONL observations')
+    parser.add_argument('cases', nargs='*', metavar='CASE', help=', '.join(CASES) + ' (default: all)')
+    args = parser.parse_args()
+    if invalid := set(args.cases) - set(CASES):
+        parser.error(f'unknown cases: {sorted(invalid)}')
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE, timeout=15)
+    with tempfile.TemporaryDirectory(prefix='lane-b-probes-') as scratch:
+        formula = render(Path(scratch))
+        results = [Probe(case, args.evidence).run(image, formula) for case in args.cases or CASES]
+    return 0 if all(r == 'pass' for r in results) else 1
+
+
+def interrupt(signum, _frame):
+    # Preserve the cleanup path even if the caller repeats an interrupt.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    sys.exit(main())
