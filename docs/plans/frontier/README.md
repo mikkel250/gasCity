@@ -1,6 +1,6 @@
 # Frontier designs: index and work queue
 
-December 22, 2026. Four designs take the factory from its current state to Phase 1b acceptance and then into Phase 2. They were written in parallel and then reconciled. Nothing in them has been built.
+December 22, 2026. Four designs take the factory from its current state to Phase 1b acceptance and then into Phase 2. They were written in parallel and then reconciled. [Status](#status) shows what has been built since.
 
 | File | Use it for | Wins on |
 |---|---|---|
@@ -10,6 +10,20 @@ December 22, 2026. Four designs take the factory from its current state to Phase
 | [phase-2-design.md](phase-2-design.md) | Benchmark, experiments, reviewer, planner. Prompts P1 to P9 | Plan schema and Phase 2 |
 
 This file wins on order, dependencies and merge class.
+
+## Status
+
+Updated December 23, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+
+| Item | State |
+|---|---|
+| 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
+| 3 (S3) | [PR #55](https://github.com/mikkel250/gasCity/pull/55), built and reviewed; waiting for the owner's merge |
+| All others | Not started |
+
+- **Keeper code:** the commits are in PR #54's history and in `~/.local/state/gascity/archive/pr54-worker-deadline-guard.bundle`. Slice 0 reads the originals in `gasCity-lane-b`.
+- **Don't commit that harness's fixed session UUIDs.** Gitleaks reads them as keys, and its job scans every pushed branch, so one bad branch fails the check on every open PR. Generate IDs at run time.
+- **Superseded Phase 2 review kit:** five uncommitted files in `gasCity-review-pilot`. `phase-2-design.md` replaces them. Keep them until P7 has taken any useful rules for missing results.
 
 ## Work queue
 
@@ -55,7 +69,7 @@ Answer these once. Items 1 to 3 have a recommended answer.
 1. **Catalog spec.** Approve R1 to R8 in `roadmap-phase-1b.md`, "Proposed workload spec", and Catalog as the Phase 1b target. *Recommended: yes.* Merging W1 records it.
 2. **Batch limits.** Two attempts per step instead of the charter's target of three, 30 minutes per worker session, and a pause for your acknowledgment after a time overrun. The planner becomes a new role on `composer-2.5`, with no provider or billing change. *Recommended: yes.*
 3. **Catalog fork and one PR.** `mikkel250-alt` forks `gascity-catalog-pilot`, gets a ruleset that blocks updates to and deletion of published branches, and opens one PR that stays open for you. *Recommended: yes.*
-4. **Cursor allowance.** From W9 until W10 ends, keep Cursor for the factory: host sessions use an `openai-codex*` account, reviews skip Grok, and you avoid using Cursor during measured runs.
+4. **Cursor allowance.** From now until W10 ends, keep Cursor for the factory: host sessions use an `openai-codex*` account, reviews skip Grok, the testing-review trial waits, and you avoid using Cursor during measured runs. Usage was 68% on December 23, up from 65% the day before, and resets January 6.
 5. **Merges.** Eleven PRs need you, in about three sittings: S3, W1, slice 1 and W2; then slice 2, W7, W4 and A2; then slice 3, W9 and W11.
 6. **Possible Cursor login.** Only if the saved container login has expired at W9.
 
@@ -66,19 +80,25 @@ Answer these once. Items 1 to 3 have a recommended answer.
 Start Pi in `/Users/mikkel250/coding/gasCity` on GPT-6.2 Sol, using an `openai-codex*` account. Edit the decisions line if you disagree with any answer, then paste:
 
 ```text
-Goal: take the Gas City factory to Phase 1b acceptance by working through the queue in docs/plans/frontier/README.md, from the first item to W12.
+Goal: take the Gas City factory to Phase 1b acceptance by working through the queue in docs/plans/frontier/README.md, from its Status section to W12.
 
-My answers to the owner decisions in that file: 1 yes, 2 yes, 3 yes, 4 agreed. I will merge owner-merge PRs when you list them as ready.
+My answers to the owner decisions in that file: 1 yes (I approve Catalog spec R1 to R8 as written), 2 yes, 3 yes, 4 agreed. I will merge owner-merge PRs when you list them as ready.
 
 Start here:
-1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Queue item 1's merge is already done.
-2. An older Lane B session may still be running "keeper" tests from /Users/mikkel250/coding/gasCity-lane-b/infra/tests/catalog-batch/guard-deadline. The design drops the keeper. If one of its runs is active, let its own cleanup finish or stop it, then remove only its leftover disposable container. Leave every file in that worktree as it is, and start no more keeper runs.
-3. Work the queue. Start with Lane B slice 0, S3 and the plan-check part of W1, each in its own clean worktree from origin/main. Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each; you keep the checks, the review, the PR and the merge.
+1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Its Status section replaces all older handoffs, including the Lane B ones.
+2. Items 1 and 3 are done apart from my merge of PR #55. Don't redo them.
+3. Start Lane B slice 0, W1 and Lane B slice 1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1 and W6, then whatever the queue unblocks.
 
 How to run it:
+- Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each. You keep the checks, the review, the PR and the merge.
 - README.md decides order, dependencies and who merges. If a prompt and a design disagree, the design file named as winning in README.md decides. Record the choice in the PR.
-- Keep going until you are finished or blocked. When owner-merge PRs are all that blocks you, first finish everything else that can proceed, then give me one list of PRs to merge, in order, with one line each.
-- If slice 0 fails P1 or P2, stop slice 2, apply the design's fallback, and consult the reviewer before building it.
+- Work without check-ins. Don't stop to report progress or wait for "proceed". Waiting for a review or a worker is not a stopping point: wait for it, handle the result and continue.
+- An unmerged owner-merge PR doesn't block the items that depend on it unless README.md says "merged". Branch from it, then rebase and rerun the affected checks after I merge.
+- When my merges are all that blocks you, first finish everything else that can proceed, then give me one list of PRs in merge order, one line each.
+- If slice 0 fails P1 or P2, hold slice 2, apply the design's fallback, and consult the reviewer before building it.
+- Reviews: pass --skip grok to review-pr, and hold the testing-review trial, until W10 ends. Pass --author-family openai when Astra wrote any of the change.
+- GitHub: the active gh account is mikkel250-alt, which is read-only here. Use the stored mikkel250 login per command (GH_TOKEN=$(gh auth token -u mikkel250)), and don't switch accounts or print the token.
+- Docker Desktop may be stopped. You may start it.
 - Only W9 and W10 may touch the live factory. Never read held-out oracle contents. Never merge the Catalog PR.
-- If you stop with work unfinished, write a /ce-handoff that names the queue item you were on.
+- Keep the README Status section current as items land. If you stop with work unfinished, write a /ce-handoff that names the queue item you were on.
 ```
