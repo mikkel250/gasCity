@@ -18,7 +18,6 @@ Exits 0 if every case ran and matched, 1 if not, 2 for a bad image argument.
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -31,12 +30,9 @@ sys.dont_write_bytecode = True
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[1]
 sys.path.insert(0, str(TESTS))
-# The host tests read these on import; without them their Docker cases are skipped.
-os.environ.update(CATALOG_ORACLE_DOCKER='1', CATALOG_PUBLISHER_DOCKER='1')
 import gate_canary_host_cases as host_cases  # noqa: E402
 
-ACCEPTED = 'accepted'
-NOT_RUN = 'did not run'
+ACCEPTED, NOT_RUN = host_cases.ACCEPTED, host_cases.NOT_RUN
 IMAGE_TIMEOUT = 3600  # For a busy host. A timeout is an error, never a verdict.
 # The check in the current factory image, older than the reviewed one (audit F1).
 OLD_CHECK = '20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d'
@@ -49,7 +45,7 @@ class Case:
     want: str  # The right outcome: ACCEPTED or the gate's exact reason.
     audit: str = ''
     today: str = ''  # Set only while open: the wrong outcome that still reproduces.
-    test: str = ''  # An existing host test that asserts `want` itself.
+    test: str = ''  # An existing host test that asserts `want` itself, exactly.
 
     @property
     def control(self):
@@ -133,6 +129,18 @@ COMPLETION_CASES = [
     Case('completion', 'manifest-base-changed', 'exit 3: base changed since launch for {run}', 'F10', ACCEPTED),
 ]
 
+# Every refusal, in order, from the planner tests that these cases run.
+INVALID_SCOPE = '; '.join((
+    'A: files must be a list of nonblank strings', 'A: files must not be empty',
+    *(f'A: invalid file path {path!r}'
+      for path in ('../outside.go', '/outside.go', 'pkg/../a.go', '.git/config', 'a\\b.go', 'pkg/')),
+    "A: symlink in file path 'link/outside.go'", "A: not a file: 'directory'",
+    "'future/a.go': scope uses a path as both file and directory"))
+INVALID_GRAPH = '; '.join((
+    'dependency cycle: A -> B -> A', "A: unknown dependency 'missing'", 'duplicate bead: A',
+    *(f'unordered overlap: A and B both list {path!r}' for path in ('a.go', 'readme.md', 'pkg/\u1fb1\u03b9.go')),
+    "A: duplicate file path (case or Unicode alias): 'pkg/\u1fb3\u0304.go'"))
+
 PLANNER = 'test_planner_preflight.PlannerPreflightTests.'
 ORACLE = 'test_catalog_oracle.DockerCanaries.'
 PUBLISHER = 'test_catalog_publisher.PublisherTests.'
@@ -142,12 +150,10 @@ HOST_CASES = [
     Case('preflight', 'good-plan', ACCEPTED, test=PLANNER + 'test_catalog_context_packs_and_stable_order'),
     Case('preflight', 'risk-flags', ACCEPTED, test=PLANNER + 'test_risk_flags_are_informational'),
     Case('preflight', 'empty-plan', 'plan must be a nonempty array of beads'),
-    Case('preflight', 'invalid-scope', 'files; invalid file path; symlink; not a file; file and directory',
-         test=PLANNER + 'test_reject_invalid_scope'),
-    Case('preflight', 'invalid-graph', 'cycle; unknown dependency; duplicate bead; unordered overlap',
-         test=PLANNER + 'test_reject_invalid_graphs'),
-    Case('preflight', 'missing-context', 'context', test=PLANNER + 'test_reject_missing_context'),
-    Case('preflight', 'duplicate-key', 'duplicate JSON key', test=PLANNER + 'test_reject_duplicate_json_keys'),
+    Case('preflight', 'invalid-scope', INVALID_SCOPE),
+    Case('preflight', 'invalid-graph', INVALID_GRAPH),
+    Case('preflight', 'missing-context', 'A: context must be nonblank text'),
+    Case('preflight', 'duplicate-key', "duplicate JSON key: 'files'; duplicate JSON key: 'needs'"),
     *(Case('preflight', f'protected-path:{path}', 'protected path', 'F5', ACCEPTED)
       for path in host_cases.PROTECTED_PATHS),
     *(Case('preflight', f'risk:{path}', 'complex', 'F11', 'routine') for path in host_cases.RISKY_PATHS),
@@ -208,7 +214,7 @@ def problem(case, outcome):
         return ''
     if outcome == NOT_RUN:
         return NOT_RUN
-    if case.today and outcome.startswith(('no verdict', 'inconsistent')):
+    if case.today and outcome.startswith(('no verdict', 'host test failed', 'inconsistent')):
         return f'expected the known false pass {case.today!r}, got {outcome!r}'
     if case.today:
         return (f'{case.audit} no longer reproduces: got {outcome!r}, not {case.today!r}. '
@@ -247,18 +253,15 @@ def host_outcome(case):
         return host_cases.observe(case.gate, case.name)
     result = unittest.TestResult()
     unittest.defaultTestLoader.loadTestsFromName(case.test).run(result)
-    if result.testsRun != 1 or result.skipped:
-        return NOT_RUN
-    if result.wasSuccessful():
-        return case.want
-    return 'no verdict: ' + (result.errors + result.failures)[0][1].rstrip().splitlines()[-1]
+    return host_cases.test_problem(result) or case.want
 
 
 def run_host_cases(cases):
     outcomes = {}
-    for case in cases:
-        print(f'running {case.gate}/{case.name}', file=sys.stderr, flush=True)
-        outcomes[case.gate, case.name] = host_outcome(case)
+    with host_cases.docker_cases_enabled():
+        for case in cases:
+            print(f'running {case.gate}/{case.name}', file=sys.stderr, flush=True)
+            outcomes[case.gate, case.name] = host_outcome(case)
     return outcomes
 
 

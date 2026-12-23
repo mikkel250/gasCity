@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -44,7 +46,8 @@ class JudgeTests(unittest.TestCase):
                 ('control', 'right reason', 'expected'), ('bad', ACCEPTED, 'expected'),
                 ('bad', 'another reason', 'expected'), ('bad', 'right reason and more', 'expected'),
                 ('gap', 'future reason', 'move the case to closed'), ('gap', 'other reason', 'move the case to closed'),
-                ('gap', 'no verdict: timeout', 'expected the known false pass')):
+                ('gap', 'no verdict: timeout', 'expected the known false pass'),
+                ('gap', 'host test failed: AssertionError', 'expected the known false pass')):
             with self.subTest(name=name, outcome=outcome):
                 result = failed(self.cases, {**self.good, ('gate', name): outcome})
                 self.assertEqual(list(result), [name])
@@ -72,7 +75,7 @@ class JudgeTests(unittest.TestCase):
 
         with mock.patch.object(canaries, 'Sample', Sample, create=True), \
                 mock.patch.dict('sys.modules', gate_canaries=canaries):
-            for name, outcome in (('test_skipped', canaries.NOT_RUN), ('test_failing', 'no verdict'),
+            for name, outcome in (('test_skipped', canaries.NOT_RUN), ('test_failing', 'host test failed'),
                                   ('test_missing', 'no verdict')):
                 with self.subTest(name=name):
                     case = Case('gate', name, 'reason', test='gate_canaries.Sample.' + name)
@@ -106,21 +109,212 @@ class TableTests(unittest.TestCase):
                                    ('baseline-skip-inserted', True, False), ('testmain-inserted', True, False)])
 
 
-@unittest.skipUnless(IMAGE, 'set GATE_CANARIES_IMAGE for the Docker cases')
-class StubGateTests(unittest.TestCase):
-    """Replace one gate at a time and count what the canaries notice."""
+class StubChecks(unittest.TestCase):
+    """Check what the canaries notice when one gate is replaced by a stub."""
 
-    def assert_caught(self, cases, mode, outcomes):
-        result = failed(cases, outcomes)
+    @staticmethod
+    def real_verdict(outcome):
+        return not outcome.startswith((canaries.NOT_RUN, 'no verdict', 'inconsistent'))
+
+    # batch-rehearsal good-pair needs an accepted red before green; a refusing stub cannot get there.
+    BATCH_REHEARSAL_STUB_CASES = ('empty-commit', 'testmain-new-file', 'stateful-golden')
+
+    def detection_cases(self, cases, mode):
         if mode == 'accept':
-            expected = {case.name for case in cases if case.want != ACCEPTED and not case.today}
-        elif mode == 'refuse':
-            expected = {case.name for case in cases if case.control}
-        else:
-            expected = {case.name for case in cases}
-        self.assertTrue(expected)
-        self.assertLessEqual(expected, result.keys())
+            return [case for case in cases if case.want != ACCEPTED and not case.today]
+        if mode == 'refuse':
+            if cases and cases[0].gate == 'batch-rehearsal':
+                return [case for case in cases if case.name in self.BATCH_REHEARSAL_STUB_CASES]
+            return [case for case in cases if case.control]
+        if cases and cases[0].gate == 'batch-rehearsal':
+            return [case for case in cases if case.name in self.BATCH_REHEARSAL_STUB_CASES]
+        return list(cases)
 
+    def assert_image_stub_cases(self, cases, mode, outcomes, stub_answer):
+        self.assertEqual(outcomes.keys(), {(case.gate, case.name) for case in cases}, 'incomplete results')
+        caught = failed(cases, outcomes)
+        detect = self.detection_cases(cases, mode)
+        self.assertTrue(detect, f'no stub detection cases for {cases[0].gate}/{mode}')
+        for case in detect:
+            outcome = outcomes[case.gate, case.name]
+            self.assertTrue(self.real_verdict(outcome), f'{case.name}: {outcome}')
+            self.assertIn(case.name, caught, f'{mode} stub not caught')
+            if mode == 'accept':
+                self.assertEqual(outcome, ACCEPTED)
+            else:
+                self.assertIn(stub_answer, outcome)
+        for case in cases:
+            if case.control and mode == 'accept':
+                outcome = outcomes[case.gate, case.name]
+                self.assertTrue(self.real_verdict(outcome), outcome)
+                self.assertFalse(canaries.problem(case, outcome), outcome)
+                self.assertNotIn(case.name, caught)
+            if (case.want != ACCEPTED and not case.today and not case.control and mode == 'accept'
+                    and self.real_verdict(outcomes[case.gate, case.name])):
+                outcome = outcomes[case.gate, case.name]
+                self.assertEqual(outcome, ACCEPTED)
+                self.assertIn(case.name, caught)
+            if (case.today or mode == 'accept' or case.want == ACCEPTED or case.control
+                    or case in detect):
+                continue
+            outcome = outcomes[case.gate, case.name]
+            if not self.real_verdict(outcome):
+                continue
+            if mode == 'refuse' and outcome == case.want:
+                continue
+            self.assertIn(case.name, caught)
+            if mode == 'nonsense':
+                self.assertIn(stub_answer, outcome)
+
+    def assert_caught(self, cases, mode, outcomes, answered):
+        """`answered` tells an answer from the stub apart from a case that never got one."""
+        self.assertEqual(outcomes.keys(), {(case.gate, case.name) for case in cases}, 'incomplete results')
+        if mode == 'accept':
+            expected = [case for case in cases if case.want != ACCEPTED and not case.today]
+        elif mode == 'refuse':
+            expected = [case for case in cases if case.control]
+        else:
+            expected = cases
+        self.assertTrue(expected)
+        caught = failed(cases, outcomes)
+        for case in expected:
+            outcome = outcomes[case.gate, case.name]
+            self.assertIn(case.name, caught, f'{mode} stub not caught')
+            self.assertTrue(answered(outcome), f'{case.name} got no answer from the stub: {outcome}')
+
+    def check_host_gate(self, gate, mode, stub_calls):
+        """`stub_calls` returns how often the stub has run so far."""
+        cases = [case for case in canaries.HOST_CASES if case.gate == gate]
+        outcomes = {}
+        for case in cases:
+            before = stub_calls()
+            with mock.patch('sys.stderr', io.StringIO()):
+                outcomes.update(canaries.run_host_cases([case]))
+            self.assertGreater(stub_calls(), before, f'{case.name} never ran the stub: {outcomes}')
+        self.assert_caught(cases, mode, outcomes,
+                           lambda outcome: not outcome.startswith((canaries.NOT_RUN, 'no verdict')))
+
+    def check_preflight_stubs(self, *stubs):
+        with tempfile.TemporaryDirectory() as scratch:
+            stub, calls = Path(scratch), Path(scratch) / 'calls'
+            shutil.copy(host_cases.planner.PLANNER / 'catalog-batch.json', stub)
+            calls.touch()
+            for mode, body in stubs:
+                (stub / 'preflight.py').write_text(
+                    f'import sys\nwith open({str(calls)!r}, "a") as log: log.write("x")\n{body}\n')
+                with self.subTest(mode=mode, body=body), mock.patch.object(host_cases.planner, 'PLANNER', stub):
+                    self.check_host_gate('preflight', mode, lambda: calls.stat().st_size)
+
+
+def preflight_refusal(reason):
+    return f'print({"preflight: " + reason!r}, file=sys.stderr); sys.exit(2)'
+
+
+class OfflineStubTests(StubChecks):
+    def test_preflight(self):
+        self.check_preflight_stubs(('accept', 'print("[]")'),
+                                   ('refuse', preflight_refusal('plan must be a nonempty array of beads')),
+                                   ('nonsense', preflight_refusal('always refuses')))
+
+    def test_wrong_preflight_reason_with_the_expected_words_is_caught(self):
+        # Contains every substring that test_planner_preflight.py looks for.
+        self.check_preflight_stubs(('nonsense', preflight_refusal(
+            "unexpected failure: context, files, invalid file path, symlink, not a file, file and directory, cycle, "
+            "unknown dependency, duplicate bead, unordered overlap, duplicate file path, "
+            "duplicate JSON key: 'files', duplicate JSON key: 'needs'")))
+
+    def test_missing_answers_are_not_detected_faults(self):
+        cases = [case for case in canaries.HOST_CASES if case.gate == 'preflight']
+        keys = [(case.gate, case.name) for case in cases]
+        for mode in ('accept', 'refuse', 'nonsense'):
+            for outcomes, message in (({}, 'incomplete results'),
+                                      (dict.fromkeys(keys, canaries.NOT_RUN), 'no answer'),
+                                      (dict.fromkeys(keys, 'no verdict: RuntimeError'), 'no answer')):
+                with self.subTest(mode=mode, message=message), self.assertRaisesRegex(AssertionError, message):
+                    self.assert_caught(cases, mode, outcomes,
+                                       lambda outcome: not outcome.startswith((canaries.NOT_RUN, 'no verdict')))
+
+    def test_unreachable_stub_is_not_a_detected_fault(self):
+        for mode in ('accept', 'refuse', 'nonsense'):
+            # An error and a failed assertion, neither of them from the gate.
+            for error in (RuntimeError, AssertionError):
+                with self.subTest(mode=mode, error=error), \
+                        mock.patch.object(host_cases.planner.PlannerPreflightTests, 'run_preflight',
+                                          side_effect=error('fixture failed')), \
+                        self.assertRaisesRegex(AssertionError, 'never ran the stub'):
+                    self.check_host_gate('preflight', mode, lambda: 0)
+
+
+class HostOutcomeTests(unittest.TestCase):
+    """A gate whose exit status, state or output contradicts its reason has not given that answer."""
+
+    def test_preflight_must_return_the_planned_path(self):
+        for name, path in (('protected-path:go.mod', 'go.mod'), ('risk:go.mod', 'go.mod')):
+            pack = {'id': 'A', 'files': [path], 'risk': {'tier': 'routine', 'flags': []}}
+            for packs, consistent in (([pack], True), ([], False), ([{**pack, 'files': []}], False),
+                                      ([{**pack, 'files': ['other.go']}], False), ([{**pack, 'id': 'B'}], False),
+                                      ([pack, pack], False)):
+                result = subprocess.CompletedProcess([], 0, json.dumps(packs), '')
+                with self.subTest(name=name, packs=packs), mock.patch.object(
+                        host_cases.planner.PlannerPreflightTests, 'run_preflight', return_value=result):
+                    outcome = host_cases.observe('preflight', name)
+                    self.assertEqual(outcome.startswith('inconsistent preflight'), not consistent, outcome)
+
+    def test_oracle_status_must_match_the_reason(self):
+        for status, reason, stderr, expected in (
+                (3, 'invalid_bundle', b'', 'invalid_bundle'), (0, 'pass', b'', ACCEPTED),
+                (0, 'invalid_bundle', b'', 'inconsistent'), (1, 'invalid_bundle', b'', 'inconsistent'),
+                (3, 'invalid_bundle', b'trace', 'inconsistent'), (3, 'pass', b'', 'inconsistent')):
+            with self.subTest(status=status, reason=reason, stderr=stderr), \
+                    mock.patch.object(host_cases.oracle, 'approved', return_value=()), \
+                    mock.patch.object(host_cases.oracle, 'run_oracle',
+                                      return_value=(status, {'reason': reason}, stderr)):
+                self.assertEqual(host_cases.oracle_empty_bundle(mock.MagicMock()).split(' ')[0], expected)
+
+    def test_publisher_state_must_match_the_reason(self):
+        for reason, state, expected in (
+                ('invalid_bundle', 'not_published', 'invalid_bundle'), ('pass', 'checked', ACCEPTED),
+                ('invalid_bundle', 'checked', 'inconsistent'), ('invalid_bundle', 'open_pr', 'inconsistent'),
+                ('pass', 'not_published', 'inconsistent'), ('pass', 'open_pr', 'inconsistent')):
+            result = {'reason': reason, 'state': state}
+            fixture = mock.MagicMock()
+            fixture.run_publisher.return_value = result
+            for case in (host_cases.publisher_empty_bundle, host_cases.forged_test2json):
+                with self.subTest(case=case.__name__, **result), \
+                        mock.patch.object(host_cases.publisher.pub, 'run', return_value=result):
+                    self.assertEqual(case(fixture).split(' ')[0], expected)
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_import_does_not_opt_other_tests_in_to_docker(self):
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith(('CATALOG_', 'DOCKER_', 'GATE_CANARIES_'))}
+        env['DOCKER_HOST'] = 'unix:///nonexistent/docker.sock'
+        # The oracle test calls Docker only if opted in; the second is skipped unless opted in.
+        result = subprocess.run(
+            [sys.executable, '-B', '-m', 'unittest', '-v', 'test_gate_canaries.JudgeTests.test_expected_outcomes_pass',
+             'test_catalog_oracle.OracleInputs.test_invalid_command_line_has_a_verdict',
+             'test_catalog_publisher.DockerCanaries.test_clean_control_offline'],
+            cwd=TESTS, env=env, capture_output=True, text=True, timeout=600)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('OK (skipped=1)', result.stderr)
+
+    def test_docker_cases_are_enabled_only_while_running_canaries(self):
+        fixtures = host_cases.oracle.DockerCanaries, host_cases.publisher.DockerCanaries
+
+        def state():
+            return [getattr(fixture, '__unittest_skip__', False) for fixture in fixtures], dict(os.environ)
+
+        before = state()
+        with host_cases.docker_cases_enabled():
+            skipped, env = state()
+            self.assertEqual(skipped, [False, False])
+            self.assertEqual((env['CATALOG_ORACLE_DOCKER'], env['CATALOG_PUBLISHER_DOCKER']), ('1', '1'))
+        self.assertEqual(state(), before)
+
+
+@unittest.skipUnless(IMAGE, 'set GATE_CANARIES_IMAGE for the Docker cases')
+class DockerStubTests(StubChecks):
     def test_image_gates(self):
         details, _ = canaries.run_in_image(IMAGE, [])
         cases = canaries.image_cases(details['hashes']['check'] == canaries.OLD_CHECK)
@@ -131,56 +325,42 @@ class StubGateTests(unittest.TestCase):
         for gate in gates:
             mine = [case for case in cases if case.gate == gate]
             for mode in ('accept', 'refuse', 'nonsense'):
+                stub_answer = ACCEPTED if mode == 'accept' else image_cases.STUB_REASONS[mode][gate]
                 with self.subTest(gate=gate, mode=mode):
                     _, outcomes = canaries.run_in_image(IMAGE, mine, {gate: mode})
-                    self.assert_caught(mine, mode, outcomes)
+                    self.assert_image_stub_cases(mine, mode, outcomes, stub_answer)
 
     def test_image_without_gates_fails(self):
         with self.assertRaisesRegex(RuntimeError, 'expected one gate directory'):
             canaries.run_in_image(host_cases.publisher.pub.IMAGE, [])
 
-    def check_host_gate(self, gate, mode):
-        cases = [case for case in canaries.HOST_CASES if case.gate == gate]
-        with mock.patch('sys.stderr', io.StringIO()):
-            outcomes = canaries.run_host_cases(cases)
-        self.assert_caught(cases, mode, outcomes)
-
-    def test_preflight(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            stub = Path(scratch)
-            shutil.copy(host_cases.planner.PLANNER / 'catalog-batch.json', stub)
-            refusal = 'print("preflight: {}", file=sys.stderr); sys.exit(2)'
-            for mode, body in (('accept', 'print("[]")'),
-                               ('refuse', refusal.format('plan must be a nonempty array of beads')),
-                               ('nonsense', refusal.format('always refuses'))):
-                (stub / 'preflight.py').write_text(f'import sys\n{body}\n')
-                with self.subTest(mode=mode), mock.patch.object(host_cases.planner, 'PLANNER', stub):
-                    self.check_host_gate('preflight', mode)
-
     def test_oracle(self):
         with tempfile.TemporaryDirectory() as scratch:
-            stub = Path(scratch) / 'catalog.py'
+            stub, calls = Path(scratch) / 'catalog.py', Path(scratch) / 'calls'
+            calls.touch()
             for mode, status, reason in (('accept', 0, 'pass'), ('refuse', 1, 'case_mismatch'),
                                          ('nonsense', 3, 'always_refuses')):
                 verdict = json.dumps({'reason': reason, 'total': 1, 'passed': 1})
-                stub.write_text(f'import sys\nprint({verdict!r})\nsys.exit({status})\n')
+                stub.write_text(f'import sys\nwith open({str(calls)!r}, "a") as log: log.write("x")\n'
+                                f'print({verdict!r})\nsys.exit({status})\n')
                 with self.subTest(mode=mode), mock.patch.object(host_cases.oracle, 'RUNNER', stub):
-                    self.check_host_gate('oracle', mode)
+                    self.check_host_gate('oracle', mode, lambda: calls.stat().st_size)
 
     def test_secret_scan(self):
         refused = host_cases.publisher.pub.Refused
         for mode, effect in (('accept', None), ('refuse', refused('secret_found')),
                              ('nonsense', refused('always_refuses'))):
-            with self.subTest(mode=mode), mock.patch.object(host_cases.publisher.pub, 'scan', side_effect=effect):
-                self.check_host_gate('secret-scan', mode)
+            with self.subTest(mode=mode), \
+                    mock.patch.object(host_cases.publisher.pub, 'scan', side_effect=effect) as stub:
+                self.check_host_gate('secret-scan', mode, lambda: stub.call_count)
 
     def test_publisher(self):
         for mode, reason, state in (('accept', 'pass', 'checked'),
                                     ('refuse', 'integration_failed', 'not_published'),
                                     ('nonsense', 'always_refuses', 'not_published')):
             with self.subTest(mode=mode), mock.patch.object(
-                    host_cases.publisher.pub, 'run', return_value={'reason': reason, 'state': state}):
-                self.check_host_gate('publisher', mode)
+                    host_cases.publisher.pub, 'run', return_value={'reason': reason, 'state': state}) as stub:
+                self.check_host_gate('publisher', mode, lambda: stub.call_count)
 
 
 if __name__ == '__main__':

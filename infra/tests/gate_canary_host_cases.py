@@ -4,15 +4,19 @@ infra/tests/gate-canaries runs these on the fixtures of those tests. Each case
 returns what the gate did; the runner decides what is right. Secret-like values
 are derived at run time so the repo's own scan stays clean.
 """
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 import unittest
+from unittest import mock
 
 import test_catalog_oracle as oracle
 import test_catalog_publisher as publisher
 import test_planner_preflight as planner
 
 ACCEPTED = 'accepted'
+NOT_RUN = 'did not run'
 
 
 def digest(label):
@@ -20,33 +24,58 @@ def digest(label):
     return hashlib.sha256(f'gate canary: {label}'.encode()).hexdigest()
 
 
-def preflight(test, plan):
-    result = test.run_plan(plan)
+def preflight_outcome(result):
     if result.returncode == 0 and not result.stderr:
-        return json.loads(result.stdout)
+        return ACCEPTED
     if result.returncode == 2 and not result.stdout and result.stderr.startswith('preflight: '):
         return result.stderr.removeprefix('preflight: ').rstrip('\n')
     return f'inconsistent preflight: exit {result.returncode}, {result.stderr[-500:]!r}'
 
 
-def protected_path(path):
+def empty_plan(test):
+    return preflight_outcome(test.run_plan([]))
+
+
+def preflight_refusals(method):
+    """Run an existing planner test, which matches substrings, and return the full refusals."""
     def case(test):
-        outcome = preflight(test, [planner.bead('A', path)])
-        return outcome if isinstance(outcome, str) else ACCEPTED
+        run, outcomes = test.run_preflight, []
+
+        def record():
+            result = run()
+            outcomes.append(preflight_outcome(result))
+            return result
+
+        with mock.patch.object(test, 'run_preflight', record):
+            getattr(test, method)()
+        return '; '.join(outcomes)
     return case
 
 
-def risk_tier(path):
+def one_file_plan(path, describe):
+    """Plan one bead for `path`. If accepted, its pack must still list exactly that path."""
     def case(test):
-        outcome = preflight(test, [planner.bead('A', path)])
-        return outcome if isinstance(outcome, str) else outcome[0]['risk']['tier']
+        result = test.run_plan([planner.bead('A', path)])
+        outcome = preflight_outcome(result)
+        if outcome != ACCEPTED:
+            return outcome
+        packs = json.loads(result.stdout)
+        if [(pack['id'], pack['files']) for pack in packs] != [('A', [path])]:
+            return f'inconsistent preflight: accepted, but returned {packs!r}'
+        return describe(packs[0])
     return case
 
 
 def oracle_empty_bundle(test):
     test.bundle.write_bytes(b'')
-    _, verdict, _ = oracle.run_oracle(*oracle.approved(test.suite), test.bundle, test.suite, test.base, 'a' * 40)
-    return ACCEPTED if verdict['reason'] == 'pass' else verdict['reason']
+    status, verdict, stderr = oracle.run_oracle(
+        *oracle.approved(test.suite), test.bundle, test.suite, test.base, 'a' * 40)
+    reason = verdict['reason']
+    if (status, reason, stderr) == (0, 'pass', b''):
+        return ACCEPTED
+    if (status, stderr) == (3, b'') and reason != 'pass':
+        return reason
+    return f'inconsistent oracle: exit {status}, reason {reason!r}, {stderr[-500:]!r}'
 
 
 def scan(*inputs):
@@ -60,7 +89,12 @@ def scan(*inputs):
 
 
 def publisher_outcome(result):
-    return ACCEPTED if result['reason'] == 'pass' else result['reason']
+    reason, state = result['reason'], result['state']
+    if (reason, state) == ('pass', 'checked'):
+        return ACCEPTED
+    if state == 'not_published' and reason != 'pass':
+        return reason
+    return f'inconsistent publisher: reason {reason!r}, state {state!r}'
 
 
 def publisher_empty_bundle(test):
@@ -120,9 +154,13 @@ SECRETS_MISSED = {
 
 CASES = {
     'preflight': (planner.PlannerPreflightTests, {
-        'empty-plan': lambda test: preflight(test, []),
-        **{f'protected-path:{path}': protected_path(path) for path in PROTECTED_PATHS},
-        **{f'risk:{path}': risk_tier(path) for path in RISKY_PATHS},
+        'empty-plan': empty_plan,
+        'invalid-scope': preflight_refusals('test_reject_invalid_scope'),
+        'invalid-graph': preflight_refusals('test_reject_invalid_graphs'),
+        'missing-context': preflight_refusals('test_reject_missing_context'),
+        'duplicate-key': preflight_refusals('test_reject_duplicate_json_keys'),
+        **{f'protected-path:{path}': one_file_plan(path, lambda pack: ACCEPTED) for path in PROTECTED_PATHS},
+        **{f'risk:{path}': one_file_plan(path, lambda pack: pack['risk']['tier']) for path in RISKY_PATHS},
     }),
     'oracle': (oracle.DockerCanaries, {'empty-bundle': oracle_empty_bundle}),
     'secret-scan': (unittest.TestCase, {
@@ -136,6 +174,26 @@ CASES = {
 }
 
 
+@contextmanager
+def docker_cases_enabled():
+    """Run the host tests' opt-in Docker cases, without opting in anything else in this process."""
+    with mock.patch.dict(os.environ, CATALOG_ORACLE_DOCKER='1', CATALOG_PUBLISHER_DOCKER='1'), \
+            mock.patch.object(oracle.DockerCanaries, '__unittest_skip__', False, create=True), \
+            mock.patch.object(publisher.DockerCanaries, '__unittest_skip__', False, create=True):
+        yield
+
+
+def test_problem(result):
+    """Describe an unsuccessful unittest result. Only a failed assertion says anything about the gate."""
+    if result.testsRun != 1 or result.skipped:
+        return NOT_RUN
+    if result.errors:
+        return 'no verdict: ' + result.errors[0][1].rstrip().splitlines()[-1]
+    if result.failures:
+        return 'host test failed: ' + result.failures[0][1].rstrip().splitlines()[-1]
+    return ''
+
+
 def observe(gate, name):
     fixture, cases = CASES[gate]
 
@@ -145,8 +203,4 @@ def observe(gate, name):
 
     canary, result = Canary(), unittest.TestResult()
     canary.run(result)
-    if result.skipped or not result.testsRun:
-        return 'no verdict: the case did not run'
-    if not result.wasSuccessful():
-        return 'no verdict: ' + (result.errors + result.failures)[0][1].rstrip().splitlines()[-1]
-    return canary.outcome
+    return test_problem(result) or canary.outcome

@@ -785,7 +785,7 @@ CASES = {
 STUB_REASONS = {'refuse': {'check-red': 'the only permitted change is main_test.go',
                            'check-green': 'the only permitted change is main.go',
                            'completion': 'main changed since launch',
-                           'batch-rehearsal': 'empty commit'},
+                           'batch-rehearsal': 'wrong rejection'},
                 'nonsense': dict.fromkeys(CASES, 'always refuses')}
 
 
@@ -828,7 +828,7 @@ def installed_gates():
         if not path.is_file():
             raise SetupFailed(f'gate missing from the image: {name} ({path})')
     # Data and helpers of the gate; an older check may have no flat-test.go.
-    files.update({name: TOOLS / name for name in ('flat-test.go', 'catalog-v1.json')})
+    files.update({name: TOOLS / name for name in ('flat-test.go', 'catalog-v1.json', 'pilot-run')})
     hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
               for name, path in files.items()}
     commands = {name: str(path) for name, path in gates.items()}
