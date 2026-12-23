@@ -19,6 +19,7 @@ Updated December 23, 2026. Update this section in the PR that changes an item's 
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
+| 4 (W1) | Built: [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. Needs the owner's merge, which approves R1 to R8 |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
