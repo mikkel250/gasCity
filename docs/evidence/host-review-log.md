@@ -41,6 +41,40 @@ One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2
 | 2026-12-23 | #55 | Opus session | `openai-codex/gpt-6.3-astra:high` (author family claude) | full recheck at `c4b6d38`, rerun | 0/2/2/0 (cut-off stdin and Docker client messages count as wrong base answers; flag ignored for inconclusive bases; needless unpacking) / skipped / skipped | 4 of 4 by redesign: SHA-256 framing both ways (`67cb992`) | 19m 22s | `~/.local/state/pi-reviews/gasCity-s3-pr55-20261223T084001/` | |
 | 2026-12-23 | #55 | Opus session | `openai-codex/gpt-6.3-astra:high` (author family claude) | full review of the redesign at `67cb992` | 0/0/5/0 (binary transfer unchecked; aborted run reports zero; flag accepts a base that never starts; two test gaps), recovered from `/tmp/compound-engineering-501/ce-code-review/20261223-091117-321c7883` after the final report timed out / skipped / skipped | 5 of 5; no recheck needed for P2s | 40m (timeout) | `~/.local/state/pi-reviews/gasCity-s3-pr55-20261223T091035/` | |
 
+### Phase 1b review cutover, December 23, 2026
+
+Times are the longest reviewer duration in `meta.json` for each run. A failed review yielded no verdict. The Astra attempts on #58 and #61 used the same model family as the authors and did not satisfy the independent-review requirement.
+
+| Date | PR | Author | Frontier model | Depth | Findings (frontier / CodeRabbit / Grok) | Fixed | Time | Output | Missed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2026-12-23 | #58 | Sol worker | `pi-claude-cli/claude-opus-5-6:high` | full at `2dc8233` | 0/1/5/4 / — / — | 10 addressed in `db7adac`; independent recheck incomplete | 1353s | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-20261223T113520/` | |
+| 2026-12-23 | #60 | Astra worker | `pi-claude-cli/claude-opus-5-6:high` | full at `170b9ad` | 0/0/5/4 / — / — | 9 addressed in `495a92f`; later reviews found remaining stop and packaging gaps | 1129s | `~/.local/state/pi-reviews/gasCity-lane-b-slice1-pr60-20261223T121628/` | |
+| 2026-12-23 | #61 | Sol worker | `pi-claude-cli/claude-opus-5-6:high` | auto → lite at `6f4ed4c` | 0/0/1/3 / — / — | 4 addressed in `28658ed`; later reviews found remaining cleanup and evidence gaps | 200s | `~/.local/state/pi-reviews/gasCity-lane-b-slice0-pr61-20261223T121951/` | |
+| 2026-12-23 | #58 | Sol worker | `pi-claude-cli/claude-opus-5-6:high` | full recheck at `db7adac` | Failed: five-hour limit / — / — | — | 525s | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-20261223T123814/` | |
+| 2026-12-23 | #61 | Sol worker | `pi-claude-cli/claude-opus-5-6:high` | auto at `28658ed` | Failed: five-hour limit / 0/0/0/0 / 0/0/0/0 | 0 findings in completed reviews; frontier review still open at this head | 1181s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T131345/` | |
+| 2026-12-23 | #61 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto → lite at `28658ed` | 0/0/1/2 / — / — | 3 addressed in `5923744` and `a5948fa`: deliberate failure verdict, missing verdict, and container ownership | 295s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T131434/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: ChatGPT Plus usage limit / — / — | — | 919s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T131521/` | |
+| 2026-12-23 | #61 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `28658ed` | Failed: five-hour limit / — / — | — | 71s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T132429/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 55s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132431/` | |
+| 2026-12-23 | #58 | Sol worker | — | — | Runner stopped before review: `git rev-parse FETCH_HEAD` failed | — | No `meta.json` | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132444/` | |
+| 2026-12-23 | #61 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `28658ed` | Failed: five-hour limit / — / — | — | 50s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T132451/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 50s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132454/` | |
+| 2026-12-23 | #61 | Sol worker | — | — | Runner stopped before review: `git rev-parse FETCH_HEAD` failed | — | No `meta.json` | `~/.local/state/pi-reviews/gasCity-pr61-20261223T132501/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 41s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132502/` | |
+| 2026-12-23 | #61 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `28658ed` | Failed: five-hour limit / — / — | — | 38s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T132507/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 20s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132509/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 35s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132514/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 33s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132519/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 21s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132520/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 21s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132525/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 7s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132536/` | |
+| 2026-12-23 | #58 | Sol worker | `openai-codex-account-2/gpt-6.3-astra:high` | auto at `db7adac` | Failed: five-hour limit / — / — | — | 6s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T132541/` | |
+| 2026-12-23 | #61 | Sol worker; Luna follow-up | `pi-claude-cli/claude-opus-5-6:high` | auto → lite at `a5948fa` | 0/0/1/4 / 0/0/1/0 / 0/0/0/0 | 6 addressed in `ad082ea`, `0e62cac`, `0602b0e`, and `74abcc1`; stale P6 wording in PR description separately corrected by comment | 653s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T190444/` | |
+| 2026-12-23 | #60 | Astra worker | `pi-claude-cli/claude-opus-5-6:high` | full at `495a92f` | 0/0/1/2 / 0/0/0/0 / 0/2/0/0 | Stop and rehearsal fixes in `25a8733`; focused recheck found remaining gaps in both | 922s | `~/.local/state/pi-reviews/gasCity-pr60-20261223T190744/` | |
+| 2026-12-23 | #60 | Astra worker; Luna follow-up | `pi-claude-cli/claude-opus-5-6:high` | full recheck at `25a8733` | 0/0/7/1 / 0/1/0/0 / 0/2/1/1 | 0; redesign stop and exit handling and the packaged guard before owner merge | 1620s | `~/.local/state/pi-reviews/gasCity-pr60-20261223T200847/` | |
+| 2026-12-23 | #61 | Sol worker; Luna follow-up | `pi-claude-cli/claude-opus-5-6:high` | auto → lite at `0e62cac` | 0/0/1/2 / 0/0/1/0 / 0/0/0/0 | 4 of 4: image selection, cleanup, evidence-write failures, and provenance (`0602b0e`, `74abcc1`) | 519s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T201321/` | |
+| 2026-12-23 | #58 | Sol worker | `pi-claude-cli/claude-opus-5-6:high` | full recheck at `db7adac` | Failed: five-hour limit / 0/0/1/0 / 0/3/3/0 | 0; outstanding findings and no completed independent recheck | 1328s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T201344/` | |
+
 ## History before December 18, 2026
 
 The entries below used the earlier per-attempt receipt format. They are kept as history.
