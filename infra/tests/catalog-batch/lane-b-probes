@@ -461,13 +461,17 @@ except (FileNotFoundError, ProcessLookupError):
                 pass
             finally:
                 try:
-                    cleanup_result = self.remove()
+                    cleanup_error = self.remove()
                 except SystemExit:
                     # If the first signal interrupted docker rm itself, retry
                     # once. The signal handler now ignores repeated stops.
                     self.remove()
                     raise
-        return cleanup_result or self.report(result, reason)
+        if cleanup_error:
+            if result == 'pass':
+                result = 'inconclusive'
+            reason = f'{reason}; cleanup failed: {cleanup_error}'
+        return self.report(result, reason)
 
     def report(self, result, reason):
         self.log('result', verdict=result, reason=reason, root=self.root)
@@ -498,7 +502,7 @@ except (FileNotFoundError, ProcessLookupError):
             if removed.returncode and 'No such container' not in removed.stderr:
                 raise Inconclusive(removed.stderr.strip() or f'docker rm exited {removed.returncode}')
         except (Inconclusive, subprocess.SubprocessError, OSError) as error:
-            return self.report('inconclusive', f'{self.run_id} cleanup failed: {error}')
+            return str(error)
         return None
 
 

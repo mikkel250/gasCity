@@ -2,6 +2,9 @@
 """Focused regression tests for Lane B probe evidence and cleanup."""
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -70,10 +73,42 @@ class ProbeEvidenceTests(unittest.TestCase):
         self.assertEqual(sleep.call_count, 10)
 
     @patch.object(probes.subprocess, 'run')
-    def test_inspection_failure_is_reported_as_inconclusive(self, run):
+    def test_inspection_failure_is_returned_for_result_reporting(self, run):
         probe = self.probe()
         run.return_value = subprocess.CompletedProcess([], 1, stdout='', stderr='Docker daemon unavailable')
-        self.assertEqual(probe.remove(), 'inconclusive')
+        self.assertEqual(probe.remove(), 'could not inspect possible probe container: Docker daemon unavailable')
+
+    def test_cleanup_failure_preserves_probe_failure_reason(self):
+        probe = self.probe()
+        probe.case = 'p1'
+        probe.start = lambda *_: None
+        probe.cook = lambda: None
+        probe.p1 = lambda: probes.require(False, 'attempt was charged')
+        probe.observations = lambda: []
+        probe.remove = lambda: 'Docker rm failed'
+        with redirect_stdout(StringIO()):
+            verdict = probe.run('image', Path('formula'))
+        result = json.loads(probe.evidence.read_text().splitlines()[-1])
+        self.assertEqual(verdict, 'fail')
+        self.assertEqual(result['verdict'], 'fail')
+        self.assertIn('attempt was charged', result['reason'])
+        self.assertIn('Docker rm failed', result['reason'])
+
+    def test_cleanup_failure_downgrades_pass_to_inconclusive(self):
+        probe = self.probe()
+        probe.case = 'p1'
+        probe.start = lambda *_: None
+        probe.cook = lambda: None
+        probe.p1 = lambda: 'probe passed'
+        probe.observations = lambda: []
+        probe.remove = lambda: 'Docker rm failed'
+        with redirect_stdout(StringIO()):
+            verdict = probe.run('image', Path('formula'))
+        result = json.loads(probe.evidence.read_text().splitlines()[-1])
+        self.assertEqual(verdict, 'inconclusive')
+        self.assertEqual(result['verdict'], 'inconclusive')
+        self.assertIn('probe passed', result['reason'])
+        self.assertIn('Docker rm failed', result['reason'])
 
     @patch.object(probes.subprocess, 'run')
     def test_cleanup_uses_captured_container_id(self, run):
