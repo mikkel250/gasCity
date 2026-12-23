@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -I
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+assert sys.argv[1:] == ['--city', '/factory/city', 'suspend', '--json']
+mode = os.getenv('FIXTURE_SUSPEND')
+if mode:
+    marker = Path('/factory/city/.gc/runtime/cursor-guard/hold/incident.json')
+    assert json.loads(marker.read_text())['reaped_all'] is True
+    for event in map(json.loads, Path('/tmp/events').read_text().splitlines()):
+        assert not Path(f"/proc/{event['pid']}").exists()
+    Path('/tmp/suspended').write_text(str(os.getpid()))
+    if mode == 'hung':
+        time.sleep(60)
+    sys.exit(1)

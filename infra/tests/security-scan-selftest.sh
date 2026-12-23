@@ -31,7 +31,7 @@ git add infra/zz-merge.txt; git commit -q --no-edit
 # ShellCheck problem: unquoted variable in rm -rf (SC2115).
 printf '#!/usr/bin/env bash\nx=$1\nrm -rf $x/*\n' > infra/tests/zz-selftest.sh
 # The same problem in each hash-pinned file, which its exclusions don't cover.
-pinned=(infra/experimental/cursor-guard infra/pilot-workflow/pilot-run infra/option-c/verification.sh
+pinned=(infra/pilot-workflow/pilot-run infra/option-c/verification.sh
   infra/tests/cursor-agent-pilot-fixture)
 for f in "${pinned[@]}"; do
   # shellcheck disable=SC2016 # planted code, not expanded here
@@ -90,7 +90,7 @@ scanners=$(sed -n 's/^SCANNERS=(\(.*\))$/\1/p' infra/tests/security-scan.sh)
 grep -Fxq "failed: $scanners" "$tmp/log" || fail "not every scanner failed ($scanners)"
 
 expect shellcheck 'infra/tests/zz-selftest\.sh:3:[0-9]+: warning: .*\[SC2115\]'
-expect shellcheck '^shellcheck: [0-9]+ files \+ 4 hash-pinned$'
+expect shellcheck '^shellcheck: [0-9]+ files \+ 3 hash-pinned$'
 for f in "${pinned[@]}"; do
   expect shellcheck "^${f//./\\.}:[0-9]+:[0-9]+: warning: .*\\[SC2115\\]"
 done

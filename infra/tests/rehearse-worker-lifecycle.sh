@@ -21,11 +21,13 @@ cleanup() {
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
 project=gascity-pilot-rehearsal
-docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city > "$d/build.log" 2>&1
 image=$(docker image inspect "$project-city" --format '{{.Id}}'); echo "$image" > "$d/image.txt"
-cid=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges:true \
+cid=$(docker create --pull never --init --network none --cap-drop ALL --security-opt no-new-privileges:true \
+    --mount "type=bind,source=$PWD/infra/tests/cursor-guard/test_pane.py,target=/test-pane.py,readonly" \
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-lifecycle-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/test-input/cursor-guard,readonly" "$image")
+python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
+docker start "$cid" >/dev/null
 x() { docker exec "$cid" "$@"; }
 gc_test() { docker exec -w /factory/city "$cid" timeout -k 2 55 gc "$@"; }
 x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 --max-time 2 \
@@ -71,7 +73,7 @@ route > "$d/guarded-route.json"; jq -e --arg cmd "$p/cursor-guard" '.command==$c
 # Require a matching start record AND all four identities before signalling.
 processes() {
     docker exec -i "$cid" python3 - "$1" "$2" <<'PY'
-import json, sys, os, signal
+import json, sys
 from pathlib import Path
 p=Path('/factory/guard-lifecycle'); n=int(sys.argv[1]); action=sys.argv[2]
 calls=[json.loads(l) for l in (p/'calls.jsonl').read_text().splitlines()]
@@ -85,11 +87,9 @@ for name,obj in [('wrapper',c['wrapper']),('cli',c['cli']),('child',t['child']),
     states[name]=fields[0] if fields and fields[19]==obj['start'] else 'gone'
     if states[name] not in ('gone','Z','X'): live.append(name)
 print(json.dumps(states))
-if action=='term-wrapper':
-    assert len(live)==4
-    os.kill(c['wrapper']['pid'],signal.SIGTERM)
-elif action=='alive': assert len(live)==4
-else: assert not live, live
+if action=='alive':
+    assert len(live)==4 and t['child']['sid']==t['grandchild']['sid']!=c['wrapper']['sid']
+else: assert set(states.values())=={'gone'}, states
 PY
 }
 wait_start() {
@@ -99,6 +99,7 @@ wait_start() {
         (( SECONDS < until_time )) || { echo 'session did not start as expected' >&2; return 1; }; sleep 1
     done
     processes "$n" alive
+    x python3 -I /test-pane.py "$id"
 }
 check_stop() {
     local n=$1 started=$2
@@ -107,14 +108,9 @@ check_stop() {
     done
     (( SECONDS-started <= 60 )) || return 1
     printf '%s: %ss\n' "$n" "$((SECONDS-started))" >> "$d/stop-times.txt"
-    # The process may have exited on HUP: keep the current fail-closed policy.
+    # A native pane stop is no longer an isolated CLI HUP.
     x test ! -e "$city/.gc/runtime/cursor-guard/inflight"
-    if x test -e "$city/.gc/runtime/cursor-guard/hold"; then
-        x "$p/cursor-guard" status > "$d/stop-incident-$n.json"
-        token=$(jq -er 'select(.exit_code==129) | .id' "$d/stop-incident-$n.json")
-        x "$p/cursor-guard" clear "$token" --reason 'fixture terminal hangup inspected' > "$d/stop-ack-$n.txt"
-        x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null
-    fi
+    x test ! -e "$city/.gc/runtime/cursor-guard/hold"
 }
 quiesce_session() {
     local number=$1 label=$2 start=$SECONDS
@@ -144,9 +140,7 @@ if [[ $mode != rollback-only ]]; then
     gc_test session new cursor-smoke --no-attach --alias lifecycle-only --title 'Offline stop test' --json > "$d/new.json"
     id=$(jq -er '.session_id' "$d/new.json")
     wait_start "$n"; gc_test session pin "$id" --json > "$d/pin.json"
-    # Diagnostic control: SIGTERM to the wrapper PID alone is NOT a supported
-    # stop. Bound the observation and immediately use the native stop below.
-    processes "$n" term-wrapper; sleep 1; processes "$n" alive > "$d/wrapper-only.json"
+    # Do not signal the guard first: this measures native session stop itself.
     started=$SECONDS; gc_test session suspend "$id" --json > "$d/session-suspend.json"; check_stop "$n" "$started"
     # Runtime death precedes the reconciler's terminal sleep observation.
     deadline=$((SECONDS+65))

@@ -1,106 +1,409 @@
-#!/bin/bash
-# EXPERIMENTAL: tested only with offline fixtures; not installed or enabled.
-# Preserve Cursor's terminal/arguments; latch non-signal CLI failures before GC
-# can retry. This is not an error-text classifier or an alternative provider.
-set -euo pipefail
-city=/factory/city
-state="$city/.gc/runtime/cursor-guard"
-cli=/opt/cursor-agent/cursor-agent
-fail() { printf 'cursor-guard: %s\n' "$*" >&2; exit 75; }
+#!/usr/bin/python3 -I
+"""One Linux subreaper owns the Cursor seat until its entire tree has exited."""
+import ctypes
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import sys
+import tempfile
+from time import monotonic, sleep
+from uuid import uuid4
 
-# Metadata probes are harmless, including while held. Never bypass on a mixed
-# argument list (for example --version plus a prompt).
-if [[ $# == 1 && ( $1 == --version || $1 == --help ) ]]; then
-    exec "$cli" "$@"
-fi
-if [[ ${1:-} == status ]]; then
-    [[ $# == 1 ]] || fail 'usage: cursor-guard status'
-    if [[ -e $state/hold ]]; then
-        [[ -f $state/hold/incident.json ]] || fail "held with incomplete evidence: $state/hold"
-        jq . "$state/hold/incident.json"
-    elif [[ -e $state/inflight ]]; then
-        printf '{"guard":"inflight","note":"active or interrupted invocation; not clear"}\n'
-    else
-        printf '{"guard":"clear","note":"does not imply city is resumed"}\n'
-    fi
-    exit 0
-fi
+CITY = Path('/factory/city')
+STATE = CITY / '.gc/runtime/cursor-guard'
+HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
+PROFILE = Path('/opt/factory/profiles/active.json')
+CLI = '/opt/cursor-agent/cursor-agent'
+BATCH_STAGE = '/opt/factory/pilot-workflow/batch-stage'
+RELEASE = (0, 130, 137, 143)
+INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
+PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+STOP_LIMIT, TERM_WINDOW = 1.5, .4
+stopping = False
 
-umask 077
-mkdir -p "$state"
-exec 9>"$state/lock"
-# The baseline admits one model role at a time. Serializing the check and CLI
-# lifetime also prevents a queued wrapper from racing the failure latch.
-flock -n 9 || fail 'another guarded invocation or recovery is active'
 
-suspend_city() {
-    # Native per-clone runtime preference; does not rewrite agent/config files.
-    timeout --kill-after=2s 10s gc --city "$city" suspend --json
-}
-if [[ -e $state/inflight ]]; then
-    # Holding the lock here means no previous guarded invocation still owns
-    # it. Preserve an abandoned reservation; do not treat it as a clean exit.
-    suspend_city >&2 || true
-    fail "abandoned reservation: $state/inflight; manual inspection required"
-fi
-if [[ ${1:-} == clear ]]; then
-    [[ $# == 4 && $3 == --reason && -n $4 ]] || fail 'usage: cursor-guard clear INCIDENT_ID --reason TEXT'
-    [[ -d $state/hold && -f $state/hold/incident.json ]] || fail 'no complete hold to acknowledge'
-    incident=$(jq -er '.id | select(type == "string" and length > 0)' "$state/hold/incident.json")
-    [[ $2 == "$incident" && $incident =~ ^[a-zA-Z0-9-]+$ ]] || fail 'incident ID mismatch'
-    # Clearing must not release queued work on an accidentally resumed city.
-    suspend_city >"$state/hold/recovery-suspend.log" 2>&1 || fail 'could not confirm native city suspension; hold retained'
-    mkdir -p "$state/history"
-    [[ ! -e $state/history/$incident ]] || fail 'incident already archived; hold retained'
-    jq -n --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg reason "$4" \
-        '{acknowledged_at: $at, reason: $reason, city_left_suspended: true}' > "$state/hold/recovery.json"
-    mv "$state/hold" "$state/history/$incident"
-    printf 'Acknowledged %s. City remains suspended; inspect work and use gc resume explicitly.\n' "$incident"
-    exit 0
-fi
+def request_stop(*_):
+    global stopping
+    stopping = True
 
-if [[ -e $state/hold ]]; then
-    # Retry the native pause if its first attempt failed; the latch is the
-    # fail-closed backstop even when GC is unavailable. Never invoke Cursor.
-    suspend_city >>"$state/hold/native-suspend.log" 2>&1 || true
-    fail "route held; inspect cursor-guard status and $state/hold"
-fi
-[[ -x $cli ]] || fail "CLI unavailable: $cli"
-# Reserve the deny marker BEFORE Cursor can spend. Directory creation can
-# fail even when the existing lock file is writable. In that case do not
-# call the CLI; on metadata/storage failure the reservation itself suffices.
-mkdir "$state/inflight" || { suspend_city >&2 || true; fail 'cannot reserve a guarded invocation'; }
-# Record only lifecycle facts; never capture CLI output, prompt, or login.
-# Bash defers caught signals while waiting for a foreground child. Do not
-# install SIG_IGN (which the CLI would inherit), infer its status from a
-# signal on the wrapper, or release an interrupted reservation on a guess.
-# A signal sent to the wrapper alone may remain pending until the CLI exits.
-exec 8>"$state/last-cli" || { suspend_city >&2 || true; fail 'cannot open lifecycle record'; }
-printf 'start %s\n' "$$" >&8
-for sig in HUP TERM INT; do trap "printf 'wrapper %s\\n' $sig >&8 || :" "$sig"; done
-result=0
-# No pipes, capture, background job, or stdin redirection: preserve the TTY.
-"$cli" "$@" 8>&- || result=$?
-printf 'returned %s\n' "$result" >&8 || :
-case "$result" in
-    0|130|137|143)
-        # Operator/reconciler process termination is not a classified provider
-        # error. A wrapper that cannot clean up leaves a deny marker.
-        rmdir "$state/inflight" || { suspend_city >&2 || true; fail 'could not release reservation'; }
-        exit "$result"
-        ;;
-esac
-# Rename on the same filesystem: on failure inflight remains fail-closed.
-mv -T "$state/inflight" "$state/hold" || { suspend_city >&2 || true; fail 'could not finalize hold'; }
-if read -r incident < /proc/sys/kernel/random/uuid && jq -n --arg id "$incident" --arg at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
-    --arg role "${GC_TEMPLATE:-${GC_AGENT:-unknown}}" --argjson code "$result" \
-    '{id: $id, at: $at, role: $role, exit_code: $code, class: "cli_exit_failure",
-      provider: "cursor", recovery: "explicit_acknowledgement_and_native_resume"}' \
-    > "$state/hold/incident.tmp" && mv "$state/hold/incident.tmp" "$state/hold/incident.json"; then
-    suspend_city >"$state/hold/native-suspend.log" 2>&1 || true
-else
-    suspend_city >&2 || true
-    printf 'cursor-guard: incident metadata incomplete; hold retained\n' >&2
-fi
-printf 'cursor-guard: CLI exit %s; route held at %s/hold (no retry or fallback).\n' "$result" "$state" >&2
-exit "$result"
+
+def refuse(message):
+    print('cursor-guard:', message, file=sys.stderr)
+    sys.exit(75)
+
+
+def budget():
+    try:
+        fd = os.open(PROFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd) as src:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                refuse('untrusted worker_wall_time profile')
+            value = json.load(src)['worker_wall_time']
+        match = re.fullmatch(r'([1-9][0-9]*)([smh])', value)
+        if match:
+            seconds = int(match[1]) * {'s': 1, 'm': 60, 'h': 3600}[match[2]]
+            if seconds <= (2**63 - 1) // 10**9:  # Go duration range
+                return seconds
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    refuse('missing or invalid worker_wall_time')
+
+
+def incarnation():
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    start = Path('/proc/1/stat').read_text().rsplit(')', 1)[1].split()[19]
+    current = f'{boot}:{start}'
+    if not INCARNATION.fullmatch(current):
+        refuse('cannot determine container incarnation')
+    return current
+
+
+def now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def record(marker, data, name='incident.json'):
+    tmp = marker / (name + '.tmp')
+    with tmp.open('w') as out:
+        print(json.dumps(data), file=out)
+        out.flush()
+        os.fsync(out.fileno())
+    tmp.replace(marker / name)
+    sync_dir(marker)
+
+
+def reserve(role, seconds):
+    # The first published record doubles as recovery evidence even if killed
+    # between the deadline rename and the incident update.
+    data = {'id': str(uuid4()), 'role': role, 'incarnation': incarnation(),
+            'start': monotonic(), 'budget_seconds': seconds, 'at': now(),
+            'class': 'reservation', 'provider': None, 'reaped_all': False,
+            'recovery': 'explicit_acknowledgement_and_native_resume'}
+    pending = STATE / data['id']
+    pending.mkdir()
+    record(pending, data)
+    pending.rename(INFLIGHT)
+    sync_dir(STATE)
+    return data
+
+
+def release(data):
+    # Never leave an ID-less inflight if killed during cleanup.
+    done = STATE / data['id']
+    INFLIGHT.rename(done)
+    sync_dir(STATE)
+    (done / 'incident.json').unlink()
+    done.rmdir()
+
+
+def markers():
+    for path in (INFLIGHT, HOLD):
+        if not path.exists():
+            continue
+        try:
+            data = json.loads((path / 'incident.json').read_text())
+            if isinstance(data, dict) and re.fullmatch('[a-zA-Z0-9-]+', data.get('id', '')):
+                yield path, data
+                continue
+        except (OSError, ValueError, TypeError):
+            pass
+        yield path, None
+
+
+def status():
+    entries = []
+    incomplete = False
+    for path, data in markers():
+        if data is None:
+            incomplete = True
+            data = {'error': 'incomplete evidence'}
+        elif path == INFLIGHT:
+            data['overdue'] = (data['incarnation'] != incarnation() or
+                               monotonic() >= data['start'] + data['budget_seconds'])
+        entries.append(dict(data, guard=path.name))
+    # Preserve the single-incident fields used by existing operator commands.
+    result = entries[0] if entries else {'guard': 'clear', 'note': 'does not imply city is resumed'}
+    print(json.dumps(dict(result, markers=entries)))
+    return 75 if incomplete else 0
+
+
+def clear(args):
+    if len(args) != 4 or args[2] != '--reason' or not args[3].strip():
+        refuse('usage: cursor-guard clear INCIDENT_ID --reason TEXT')
+    incident = args[1]
+    found = [(path, data) for path, data in markers() if data and data['id'] == incident]
+    if len(found) != 1:
+        refuse('incident ID mismatch or incomplete evidence')
+    path, data = found[0]
+    gate = path == HOLD and data.get('class') == 'gate_infrastructure'
+    if not gate and (data.get('class') == 'reservation' or data.get('reaped_all') is not True):
+        old = data.get('incarnation')
+        if not isinstance(old, str) or not INCARNATION.fullmatch(old) or old == incarnation():
+            refuse('containment unproven; restart container before clearing')
+    if not suspend(path, recovery=True):
+        refuse('could not confirm native city suspension; marker retained')
+    history = STATE / 'history'
+    history.mkdir(exist_ok=True)
+    if (history / incident).exists():
+        refuse('incident already archived; marker retained')
+    record(path, dict(acknowledged_at=now(), reason=args[3], city_left_suspended=True), 'recovery.json')
+    path.rename(history / incident)
+    sync_dir(history)
+    sync_dir(STATE)
+    print(f'Acknowledged {incident}. City remains suspended; inspect work and use gc resume explicitly.')
+    return 0
+
+
+def prctl(option, value):
+    if ctypes.CDLL(None).prctl(option, value, 0, 0, 0) != 0:
+        raise OSError('prctl failed')
+
+
+def children():
+    pid = os.getpid()
+    return map(int, Path(f'/proc/{pid}/task/{pid}/children').read_text().split())
+
+
+class Tree:
+    """One direct command and the descendants adopted as its parents exit."""
+    def __init__(self, argv, output=None):
+        self.code = None
+        self.pane_hangup = False
+        self.empty = False
+        parent = os.getpid()
+        self.pid = os.fork()
+        if not self.pid:
+            try:
+                prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+                if os.getppid() != parent:
+                    os._exit(127)
+                for sig in (*STOP_SIGNALS, signal.SIGPIPE, signal.SIGXFSZ):
+                    signal.signal(sig, signal.SIG_DFL)
+                if output is not None:
+                    with open(os.devnull, 'r+b') as null:
+                        os.dup2(null.fileno(), 0)
+                        os.dup2(output.fileno(), 1)
+                        os.dup2(null.fileno(), 2)
+                os.execvp(argv[0], argv)
+            except BaseException:
+                os._exit(127)
+
+    def reap(self):
+        # Bound each sweep so even a busy tree cannot starve the deadline.
+        for _ in range(128):
+            try:
+                pid, status = os.waitpid(-1, os.WNOHANG | 0x40000000)  # Linux __WALL
+            except ChildProcessError:
+                self.empty = True
+                return True
+            if not pid:
+                break
+            if pid == self.pid:
+                code = os.waitstatus_to_exitcode(status)
+                # A shared terminal hangup is a stop, but an explicit 129 or
+                # an earlier isolated CLI HUP remains a failure during drain.
+                self.pane_hangup = stopping and code == -signal.SIGHUP
+                self.code = 128 - code if code < 0 else code
+        return False
+
+    def wait(self, deadline):
+        while True:
+            empty = self.reap()
+            if monotonic() >= deadline:
+                return 'deadline'
+            if stopping:
+                return 'stop'
+            if empty:
+                return 'done'
+            sleep(.01)
+
+    def stop(self):
+        started = monotonic()
+        termed = set()
+        while not self.reap():
+            elapsed = monotonic() - started
+            if elapsed >= STOP_LIMIT:
+                return False
+            # Only direct children. Their PIDs cannot be reused until we reap
+            # them. Repeat as orphans (including late forks) are adopted.
+            for pid in children():
+                try:
+                    if elapsed >= TERM_WINDOW:
+                        os.kill(pid, signal.SIGKILL)
+                    elif pid not in termed:
+                        os.kill(pid, signal.SIGTERM)
+                        termed.add(pid)
+                except ProcessLookupError:
+                    pass
+            sleep(.01)
+        return True
+
+
+def suspend(marker=None, recovery=False):
+    try:
+        with open(os.devnull, 'wb') as sink:
+            gc = Tree(['gc', '--city', str(CITY), 'suspend', '--json'], sink)
+            if gc.wait(monotonic() + 10) != 'done':
+                gc.stop()
+                return False
+        if marker:
+            name = 'recovery-suspend.log' if recovery else 'native-suspend.log'
+            with (marker / name).open('a') as out:
+                print(json.dumps(dict(action='suspend', ok=gc.code == 0)), file=out)
+        return gc.code == 0
+    except OSError:
+        return False
+
+
+def latch(data, kind, code, tree=None):
+    marker = INFLIGHT
+    data.update({'class': kind, 'at': now(), 'exit_code': code,
+                 'provider': 'cursor' if kind == 'cli_exit_failure' else None})
+    try:
+        # A concurrent gate publishes a nonempty directory. rename cannot
+        # replace it; the worker's own reservation then remains its latch.
+        try:
+            INFLIGHT.rename(HOLD)
+            marker = HOLD
+            sync_dir(STATE)
+        except OSError:
+            pass
+        record(marker, data)
+    except OSError:
+        pass  # The original reservation remains a deny marker.
+    finally:
+        if tree and not tree.empty:
+            tree.stop()
+    if tree and tree.empty:
+        data['reaped_all'] = True
+        try:
+            record(marker, data)
+        except OSError:
+            pass
+    suspend(marker)
+    print(f'cursor-guard: {kind}; route held (no retry or fallback)', file=sys.stderr)
+    return code
+
+
+def prepare(data):
+    # Slice 2 seam: stdout is exactly one answer, never a worker transcript.
+    with tempfile.TemporaryFile() as output:
+        tree = Tree([BATCH_STAGE, 'prepare', data['role'], data['id']], output)
+        end = tree.wait(monotonic() + 30)
+        if end == 'stop':
+            if not tree.stop():
+                return latch(data, 'worker_stop_incomplete', 143)
+            release(data)
+            return 143
+        if end == 'done' and tree.code == 0:
+            answer = os.pread(output.fileno(), 9, 0)
+            if answer == b'run\n':
+                return None
+            if answer == b'decline\n':
+                release(data)
+                return 0
+        return latch(data, 'prepare_failed', 75, tree)
+
+
+def launch(args):
+    for path in (INFLIGHT, HOLD):
+        if path.exists():
+            suspend(path)
+            refuse('abandoned reservation' if path == INFLIGHT else 'route held; inspect cursor-guard status')
+    if not os.access(CLI, os.X_OK):
+        refuse('CLI unavailable')
+    seconds = budget()
+    role = os.getenv('GC_TEMPLATE') or os.getenv('GC_AGENT') or 'unknown'
+    try:
+        data = reserve(role, seconds)
+        if not stopping and role in ('pilot-test-author', 'pilot-implementer'):
+            result = prepare(data)
+            if result is not None:
+                return result
+        if HOLD.exists():
+            release(data)
+            suspend(HOLD)
+            refuse('route held during preparation')
+        lifecycle = STATE / 'last-cli'
+        lifecycle.write_text(f'start {os.getpid()}\n')
+        data.update(start=monotonic(), at=now())
+        record(INFLIGHT, data)
+        if stopping:
+            release(data)
+            return 143
+        tree = Tree([CLI, *args])
+    except OSError:
+        suspend()
+        refuse('cannot prepare guarded invocation')
+    try:
+        end = tree.wait(data['start'] + seconds)
+        if end == 'deadline':
+            return latch(data, 'worker_wall_time_exceeded', 124, tree)
+        if end == 'stop' and not tree.stop():
+            return latch(data, 'worker_stop_incomplete', 143)
+    finally:
+        if not tree.empty and not stopping:
+            tree.stop()
+    code = tree.code
+    try:
+        with lifecycle.open('a') as out:
+            print(f'returned {code}', file=out)
+    except OSError:
+        pass
+    if code not in RELEASE and not tree.pane_hangup:
+        return latch(data, 'cli_exit_failure', code, tree)
+    release(data)
+    return 143 if end == 'stop' else code
+
+
+def main(args):
+    if args in (['--help'], ['--version']):
+        os.execv(CLI, [CLI, *args])
+    if args[:1] == ['status']:
+        if len(args) != 1:
+            refuse('usage: cursor-guard status')
+        return status()
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, request_stop)
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / 'lock').open('a') as lock:
+        deadline = monotonic() + 2
+        while not stopping:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if monotonic() >= deadline:
+                    refuse('another guarded invocation or recovery is active')
+                sleep(.025)
+        if stopping:
+            return 143
+        prctl(PR_SET_CHILD_SUBREAPER, 1)
+        list(children())  # Verify procfs support before spending.
+        if args[:1] == ['clear']:
+            return clear(args)
+        return launch(args)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, KeyError, TypeError, ValueError):
+        refuse('guard state or process error; inspect status')

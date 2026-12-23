@@ -1,0 +1,12 @@
+#!/bin/bash
+# Stand-in only. No bead or worktree operations.
+set -eu
+[[ $# == 3 && $1 == prepare && $2 == "$GC_TEMPLATE" ]]
+state=/factory/city/.gc/runtime/cursor-guard
+[[ $(jq -er .id "$state/inflight/incident.json") == "$3" ]]
+if flock -n "$state/lock" true; then exit 1; fi
+case ${FIXTURE_PREPARE:-run} in
+    orphan) sleep 60 & echo $! >/tmp/prepare-child; echo run ;;
+    error) echo run; exit 1 ;;
+    *) printf '%s\n' "${FIXTURE_PREPARE:-run}" ;;
+esac
