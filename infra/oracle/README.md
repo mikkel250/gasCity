@@ -21,7 +21,8 @@ suite on it. A suite the base also passes cannot tell the two apart, so the
 verdict is `suite_not_discriminating`. For an approved behavior-preserving change
 (a refactor), add `--expect-base-pass` to allow that. The flag drops the
 requirement that the base fail: a base pass, wrong answer or timeout is then
-accepted. The base must still build and run, and the flag never excuses a failing candidate. Every verdict
+accepted. The base must still build and
+start in at least one case, and the flag never excuses a failing candidate. Every verdict
 after argument parsing records it as `expect_base_pass`.
 
 Use a local Docker daemon with the digest pinned in `catalog.py` available
@@ -45,7 +46,7 @@ The runner imports and verifies Git objects and compiles each checked tree in a
 networkless, resource-limited, unprivileged container. It rejects an unchanged
 tree, non-descendants, symlinks, submodules and any `.gitattributes` file. A fresh
 container per case receives only the read-only executable and that case's
-arguments and input over stdin. Input and output each carry a SHA-256, so a stream
+arguments and input over stdin. The compiled program and each case's input and output carry a SHA-256, so a stream
 that Docker cut short or added to is `infra_error`, not an answer. Expected outputs stay in the host process. The
 runner disables Docker logging, clears Docker client proxy variables, and
 discards actual case output and diagnostics. No runner container is given the
@@ -55,7 +56,8 @@ budget; a separate runner deadline covers Docker startup and attachment.
 Except for `--help`, the runner returns one JSON verdict on stdout. Save it
 outside the checkout if needed. It includes the image, fixed reason and counts
 without case content, plus the base, candidate, tree and suite digest as those
-values become available. Every case runs even after a failure, so a count never
+values become available. `passed` appears only once every candidate case has
+run; an infrastructure failure leaves it out. Every case runs even after a failure, so a count never
 gives away which case failed. Evaluation exits 0 only if at least one case ran,
 all passed and the base check succeeded, 1 for a candidate failure, and 3 for
 invalid inputs, a failed base check or infrastructure failure.
@@ -70,7 +72,7 @@ says nothing about how strong the suite is.
 | `suite_mismatch` | 3 | The suite is not the approved one |
 | `suite_not_discriminating` | 3 | The base passes every case and `--expect-base-pass` was not given |
 | `base_build_failed` | 3 | The base has Go source that did not build into a program |
-| `base_inconclusive` | 3 | The base failed cases, but none by finishing with a wrong answer, and `--expect-base-pass` was not given. The base counts are omitted |
+| `base_inconclusive` | 3 | The base failed cases, but none by finishing with a wrong answer. With `--expect-base-pass`: it started in no case. The base counts are omitted |
 | `case_killed` | 1 | A signal ended the candidate's program, or it exited with a status above 128 |
 | `case_not_started` | 1 | The candidate's program could not be started, or exited 125, 126 or 127 |
 

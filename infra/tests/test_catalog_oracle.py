@@ -297,6 +297,10 @@ class DockerCanaries(unittest.TestCase):
                 'func main(){syscall.Kill(syscall.Getpid(), syscall.%s); select {}}\n')
         for name, code in (('timeout', 'package main\nfunc main(){for {}}\n'),
                            ('terminated', kill % 'SIGTERM'), ('interrupted', kill % 'SIGINT'),
+                           ('output overrun', 'package main\nimport "os"\n'
+                            'func main(){for {os.Stdout.WriteString("aaaaaaaa")}}\n'),
+                           ('out of memory', 'package main\nfunc main(){var s [][]byte; for {b := make([]byte, 1<<24); '
+                            'for i := range b {b[i] = 1}; s = append(s, b)}}\n'),
                            ('not started', 'package main\nimport "os"\nfunc main(){os.Exit(126)}\n')):
             with self.subTest(name=name):
                 self.seed_program(code)
@@ -329,6 +333,38 @@ class DockerCanaries(unittest.TestCase):
                 verdict = self.evaluate(ECHO + f'// {name}\n', 3, reason, env=env)
                 self.assertEqual(starts.read_text(), 'xxxx')
                 self.assertEqual(verdict.get('base_passed'), 1 if name == 'client warning' else None)
+
+    def test_damaged_program_transfer_is_an_infrastructure_failure(self):
+        self.seed_program(ECHO)
+        starts = self.repo / 'starts'
+        for start in (1, 3):  # candidate build, base build
+            for name, output in (('cut off', 'r.stdout[:-1]'), ('added', 'r.stdout + b"x"')):
+                with self.subTest(start=start, name=name):
+                    starts.write_text('')
+                    env = self.docker_shim(f'if sys.argv[1] == "start":\n'
+                                           f'    with open({str(starts)!r}, "a") as log: log.write("x")\n'
+                                           f'    if os.path.getsize({str(starts)!r}) == {start}:\n'
+                                           f'        import subprocess\n'
+                                           f'        r = subprocess.run([{shutil.which("docker")!r}, *sys.argv[1:]], stdout=-1)\n'
+                                           f'        sys.stdout.buffer.write({output}); sys.stdout.flush(); sys.exit(r.returncode)\n')
+                    self.evaluate(ECHO + f'// {start} {name}\n', 3, 'infra_error', tree=start == 3, env=env)
+                    self.assertEqual(starts.read_text(), 'x' * start)
+
+    def test_aborted_candidate_run_has_no_count(self):
+        case = dict(args=[], stdin='', exit=0, stdout='', stderr='')
+        self.suite.write_text(json.dumps([case, case]))
+        starts = self.repo / 'starts'
+        starts.write_text('')
+        # The first case passes; the client then fails on the second.
+        env = self.docker_shim(f'if sys.argv[1] == "start":\n'
+                               f'    with open({str(starts)!r}, "a") as log: log.write("x")\n'
+                               f'    if os.path.getsize({str(starts)!r}) == 3: sys.exit(1)\n')
+        verdict = self.evaluate(DISCARD, 3, 'infra_error', env=env)
+        self.assertEqual((verdict['total'], 'passed' in verdict), (2, False))
+
+    def test_flag_does_not_excuse_a_base_that_never_starts(self):
+        self.seed_program('package main\nimport "os"\nfunc main(){os.Exit(126)}\n')
+        self.assertNotIn('base_passed', self.evaluate(ECHO, 3, 'base_inconclusive', '--expect-base-pass'))
 
     def test_base_wrong_answer_counts_beside_a_timeout(self):
         cases = [dict(args=[arg], stdin='', exit=0, stdout=arg, stderr='') for arg in ('hang', 'wrong', 'right')]
@@ -380,6 +416,8 @@ class DockerCanaries(unittest.TestCase):
             self.seed_program(program % 'old')
             verdict = self.evaluate(program % 'new', 0, 'pass')
             self.assertEqual((verdict['passed'], verdict['base_passed'], verdict['total']), (3, 2, 3))
+            self.assertEqual(set(verdict), {'schema', 'image', 'reason', 'base', 'candidate', 'tree', 'suite_sha256',
+                                            'expect_base_pass', 'passed', 'total', 'base_built', 'base_passed'})
             verdict = self.evaluate(program % 'wrong', 1, 'case_mismatch')
             self.assertEqual((verdict['passed'], verdict['total']), (2, 3))
             verdicts.append(set(verdict))

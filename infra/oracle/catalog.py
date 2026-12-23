@@ -78,6 +78,7 @@ export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLE
 go build -mod=readonly -trimpath -buildvcs=false -o /tmp/catalog . >/dev/null 2>&1 || exit 25
 # A library also builds, but to an archive that exec would hand to a shell.
 [ "$(head -c 4 /tmp/catalog)" = $'\177ELF' ] || exit 25
+sha256sum < /tmp/catalog | head -c 64
 exec head -c 16777217 /tmp/catalog
 '''
 # Case input goes over stdin, which also keeps it out of Docker's persisted
@@ -284,7 +285,7 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
             subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            check=True, timeout=15, start_new_session=True)
         output = bounded_output(['docker', 'start', '-ai', name], stdin, 90 if binary is None else 20,
-                                16 * 1024 * 1024 if binary is None else 2 * STREAM_LIMIT + 1024,
+                                16 * 1024 * 1024 + 64 if binary is None else 2 * STREAM_LIMIT + 1024,
                                 ('build_timeout', 3) if binary is None else ('docker_timeout', 3),
                                 ('build_output_limit', 3) if binary is None else ('infra_error', 3))
         # Do not count a Docker client failure as a candidate exit code.
@@ -316,6 +317,11 @@ def build(bundle, base, candidate, target):
     os.lseek(bundle.fileno(), 0, os.SEEK_SET)
     status, program, metadata = sandbox(
         bundle, '/bin/bash', ['-c', BUILD, 'build', base, candidate, target])
+    if status == 0:
+        # As for case output: a damaged transfer is not the program's fault.
+        digest, program = program[:64], program[64:]
+        if hashlib.sha256(program).hexdigest().encode() != digest:
+            raise Refused('infra_error')
     tree = metadata.decode('ascii', errors='replace').rstrip('\n')
     return status, program, tree if SHA.fullmatch(tree) else None
 
@@ -361,7 +367,12 @@ def check_base(args, bundle, cases, result):
     if status or not program or not tree:
         raise Refused('infra_error')
     failures = run_suite(cases, program)
-    if failures and 'case_mismatch' not in failures and not args.expect_base_pass:
+    if args.expect_base_pass:
+        # The flag waives a wrong answer, not evidence that the base ran.
+        inconclusive = failures == ['case_not_started'] * len(cases)
+    else:
+        inconclusive = failures and 'case_mismatch' not in failures
+    if inconclusive:
         raise Refused('base_inconclusive')
     result.update(base_built=True, base_passed=len(cases) - len(failures))
     if not failures and not args.expect_base_pass:
@@ -412,7 +423,7 @@ def main():
     parser.add_argument('candidate', help='candidate commit SHA')
     for sig in STOP_SIGNALS:
         signal.signal(sig, interrupted)
-    result = {'schema': 1, 'image': IMAGE, 'passed': 0, 'total': 0}
+    result = {'schema': 1, 'image': IMAGE, 'total': 0}
     status, reason = 0, 'pass'
     try:
         evaluate(parser.parse_args(), result)
