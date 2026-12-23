@@ -19,6 +19,7 @@ Updated December 23, 2026. Update this section in the PR that changes an item's 
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
+| 5 (Lane B slice 1) | Guard built with a worker time limit; needs the owner's merge. Not installed in the live factory. `batch-stage prepare` is only a call point until slice 2 |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
