@@ -121,7 +121,7 @@ class Probe:
         rows = self.gc('bd', 'list', '--all', '--limit', '0')
         beads = {b['id']: b for b in rows if b['id'] == self.root or
                  (b.get('metadata') or {}).get('gc.root_bead_id') == self.root}
-        # Iteration 2 also has an attempt-control bead, not a worker claim.
+        # The attempt-2 scope-check bead has no worker iteration.
         attempts = {i: b for i, b in beads.items() if meta(b, 'attempt') is not None
                     and meta(b, 'iteration') is not None}
         controls = {i: b for i, b in beads.items() if meta(b, 'kind') == 'ralph'}
@@ -440,21 +440,28 @@ except (FileNotFoundError, ProcessLookupError):
                 pass
             finally:
                 try:
-                    self.remove()
+                    cleanup_result = self.remove()
                 except SystemExit:
                     # If the first signal interrupted docker rm itself, retry
                     # once. The signal handler now ignores repeated stops.
                     self.remove()
                     raise
+        return cleanup_result or self.report(result, reason)
+
+    def report(self, result, reason):
         self.log('result', verdict=result, reason=reason, root=self.root)
         print(f'{self.run_id} {self.root or "no-root"}: {result}: {reason}', flush=True)
         return result
 
     def remove(self):
-        removed = subprocess.run(['docker', 'rm', '-f', self.run_id], capture_output=True,
-                                 text=True, timeout=40)
-        if removed.returncode and 'No such container' not in removed.stderr:
-            raise Inconclusive(f'{self.run_id} cleanup failed: {removed.stderr.strip()}')
+        try:
+            removed = subprocess.run(['docker', 'rm', '-f', self.run_id], capture_output=True,
+                                     text=True, timeout=40)
+            if removed.returncode and 'No such container' not in removed.stderr:
+                raise Inconclusive(removed.stderr.strip() or f'docker rm exited {removed.returncode}')
+        except (Inconclusive, subprocess.SubprocessError, OSError) as error:
+            return self.report('inconclusive', f'{self.run_id} cleanup failed: {error}')
+        return None
 
 
 def meta(row, field):

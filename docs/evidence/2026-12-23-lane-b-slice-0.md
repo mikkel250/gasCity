@@ -17,7 +17,23 @@ Gas City **1.5.1**, local rehearsal image `sha256:1f6128cfb85398d80d41511d0b8221
 | P6 — decline | **Pass** | `lane-b-p6-decline-a6baf3ce` (`ff-d3x`): one no-work exit, no fake worker and no quarantine during observation. Cooking ready work produced one normal launch and claim (`ff-je3`). |
 | P6 — refuse | **Inconclusive** | `lane-b-p6-refuse-549c1292` (`ff-xmg`), run alone: one hold refusal, no worker or quarantine. After clearing and resuming, `gc bd ready` still reported `ff-4k8`, the city was not suspended, and at least five native patrols completed. No normal launch or claim in 180 s. Earlier `lane-b-p6-refuse-5e9faa3d` also timed out. |
 
-**Assertion correction.** The original `expected pass with 2 closed attempt(s)` failures were probe errors. For example, `lane-b-p1-2d9beb2a` includes worker attempts `ff-3yy` and `ff-3qw` and a separate retry-control bead `ff-kb8`; `lane-b-p2-suspend-3f042365` likewise has `ff-6vi`, `ff-soq`, and retry-control bead `ff-9hb`. All three rows carried `gc.attempt`, but only the two worker attempts had `gc.iteration` and claims. Replaying both snapshots (also restart `3eaaa8ae` and HUP control `f21c29dd`) through the corrected filter returned the closed passing control; each log recorded fail then pass. The serial recheck ran one probe container at a time and allowed up to 360 s for final settlement; the pass conditions and two-attempt budget were unchanged.
+**Assertion correction.** The original `expected pass with 2 closed attempt(s)` failures were probe errors. For example, `lane-b-p1-2d9beb2a` includes worker attempts `ff-3yy` and `ff-3qw` and a separate attempt-2 scope-check bead `ff-kb8`; `lane-b-p2-suspend-3f042365` likewise has `ff-6vi`, `ff-soq`, and scope-check bead `ff-9hb`. All three rows carried `gc.attempt`, but only the two worker attempts had `gc.iteration` and claims. Later snapshots recorded `gc.kind = scope-check` for the extra bead (for example `ff-e6u` in `lane-b-p2-suspend-42867add`); the step still had one Ralph control. Replaying both snapshots (also restart `3eaaa8ae` and HUP control `f21c29dd`) through the corrected filter returned the closed passing control; each log recorded fail then pass.
+
+**P2 timeouts and seat release.** These five runs were inconclusive at the old 150 s workflow-settlement limit: `lane-b-p2-hup-74675e6a`, `lane-b-p2-restart-36653512`, `lane-b-p2-restart-f3d804ee`, `lane-b-p2-session-9da797d4`, and `lane-b-p2-suspend-9c36f1c4`. Each retry worker acknowledged drain but had no `seat-releasing` event before cleanup. The last of these runs recorded SIGTERM at the gate. These timeouts are separate from the counting error above.
+
+In the original completed P2 runs in the table, elapsed time from drain acknowledgement to the same worker's `seat-releasing` event was 18.3 s / 139.6 s for city suspension, 19.3 s / 141.1 s for native stop, 14.7 s / 145.5 s for restart, and 2.5 s / 165.8 s for the HUP control (first worker / retry worker). P1's two workers took 7.5 s / 4.1 s. The serial P2 recheck used a 360 s settlement limit to allow slow release without changing the pass conditions or attempt budget. **Slice 2 input:** drain acknowledgement does not mean the seat is free. The gate can still be waiting on a drained worker for over two minutes; that time counts against the worker deadline.
+
+**P2 signal-recording reruns** (one container at a time). The orphan-exit record now includes the first signal the gate caught, even if it observes the parent change before writing a separate signal event.
+
+| Rerun | Verdict and gate signal | Drain to seat release, first / retry worker |
+|---|---|---|
+| `lane-b-p2-suspend-9a55340a` | **Pass.** The old gate caught SIGTERM (15); a new gate reran `ff-wec` at iteration 1 without a charge. | 19.3 s / 136.2 s |
+| `lane-b-p2-session-39bdea7d` | **Pass.** The old gate caught SIGTERM (15); a new gate reran `ff-cjl` at iteration 1 without a charge. | 18.1 s / 149.1 s |
+| `lane-b-p2-restart-160ea2dd` | **Pass.** The old gate caught SIGTERM (15); a new gate reran `ff-rgy` at iteration 1 without a charge. | 17.2 s / 145.5 s |
+
+**P5 timing.** From observing the detached child to `seat-releasing`, 238.8 s elapsed in `lane-b-p5-44aa4654` and 39.1 s in `lane-b-p5-1a3ff65f`. These measure observed time to native stop and release, not signal delivery to process exit.
+
+**Testing gaps.** The default-HUP control signals only the gate; it does not test an unprotected gate during a native dispatcher stop. P3 did not exercise a dispatcher recycle. The interruption check covered startup, not cleanup during an active probe.
 
 Reproduce from the checkout root with `infra/tests/catalog-batch/lane-b-probes --evidence /tmp/gascity-lane-b-slice0-evidence [CASE ...]`. Raw per-run observations are `<run-id>.jsonl` in that directory. The process identities include PID, `/proc` start time, and the container PID 1 start time; attempts are checked against the native bead store.
 

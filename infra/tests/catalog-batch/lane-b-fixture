@@ -186,7 +186,7 @@ def gate():
     saw_stop = saw_busy = False
     while True:
         if os.getppid() != parent:
-            record('gate-orphan-exit', **context)
+            record('gate-orphan-exit', signal=int(stopping) if stopping is not None else None, **context)
             return 143
         if stopping is not None:
             if not saw_stop:
@@ -212,7 +212,7 @@ def gate():
     iteration = context['iteration']
     while True:
         if os.getppid() != parent:
-            record('gate-orphan-exit', **context)
+            record('gate-orphan-exit', signal=int(stopping) if stopping is not None else None, **context)
             return 143
         if stopping is not None:
             if not saw_stop:
