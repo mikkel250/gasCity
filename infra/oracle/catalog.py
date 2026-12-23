@@ -81,12 +81,13 @@ exec head -c 16777217 /tmp/catalog
 '''
 # Keep case arguments out of Docker's persisted container configuration.
 # Read exactly the framed fields; the remaining bytes are the program's stdin.
+# A cut-off frame exits 125 so it cannot pass for the program's own exit 1.
 PROBE = r'''
 set -eu
-IFS= read -r -d '' count
+IFS= read -r -d '' count || exit 125
 args=()
 for ((i = 0; i < count; i++)); do
-    IFS= read -r -d '' arg
+    IFS= read -r -d '' arg || exit 125
     args+=("$arg")
 done
 exec timeout --kill-after=1s 3s /catalog "${args[@]}"
@@ -98,10 +99,13 @@ BUILD_FAILURES = {
     26: ('build_failed', 1),
 }
 NO_PROGRAM = 26
-# The program finished or overran the output limit. Timeouts, kills and failed
-# starts can come from a slow or starved host, so they fail a candidate but are
-# not evidence that the base fails the suite.
-WRONG_ANSWERS = {'case_mismatch', 'case_output_limit'}
+# Reported reason when cases fail in different ways: the first listed here, so
+# the verdict does not depend on case order. Only a mismatch is a wrong answer
+# from a program that ran to completion. The others can come from the host or
+# the Docker client, so they fail a candidate but do not show that the base
+# fails the suite.
+CASE_FAILURES = ('case_mismatch', 'case_output_limit', 'case_timeout',
+                 'case_out_of_memory', 'case_killed', 'case_not_started')
 
 
 class Refused(Exception):
@@ -255,7 +259,7 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
                 raise Refused('case_out_of_memory', 1)
             if output[0] == 124:
                 raise Refused('case_timeout', 1)
-            if output[0] == 137:
+            if output[0] > 128:  # ended by a signal
                 raise Refused('case_killed', 1)
             if output[0] in (125, 126, 127):  # timeout(1) could not run the program
                 raise Refused('case_not_started', 1)
@@ -319,7 +323,7 @@ def check_base(args, bundle, cases, result):
     if status or not program or not tree:
         raise Refused('infra_error')
     failures = run_suite(cases, program)
-    if failures and not WRONG_ANSWERS.intersection(failures):
+    if failures and 'case_mismatch' not in failures:
         raise Refused('base_inconclusive')
     result.update(base_built=True, base_passed=len(cases) - len(failures))
     if not failures and not args.expect_base_pass:
@@ -351,7 +355,7 @@ def evaluate(args, result):
         failures = run_suite(cases, program)
         result['passed'] = len(cases) - len(failures)
         if failures:
-            raise Refused(failures[0], 1)
+            raise Refused(min(failures, key=CASE_FAILURES.index), 1)
         check_base(args, bundle, cases, result)
 
 

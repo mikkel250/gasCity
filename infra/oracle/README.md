@@ -68,11 +68,17 @@ says nothing about how strong the suite is.
 | `suite_mismatch` | 3 | The suite is not the approved one |
 | `suite_not_discriminating` | 3 | The base passes every case and `--expect-base-pass` was not given |
 | `base_build_failed` | 3 | The base has Go source that did not build into a program |
-| `base_inconclusive` | 3 | The base failed cases only by timing out, being killed or not starting |
+| `base_inconclusive` | 3 | The base failed cases, but none by finishing with a wrong answer |
+| `case_killed` | 1 | A signal ended the candidate's program, or it exited with a status above 128 |
 | `case_not_started` | 1 | The candidate's program could not be started, or exited 125, 126 or 127 |
 
-Timeouts and kills can come from a slow or overloaded host, so they never count as
-the base failing the suite; neither does a Docker failure. If the base really does
+If cases fail in different ways, the verdict gives the first applicable reason in
+this order: `case_mismatch`, `case_output_limit`, `case_timeout`,
+`case_out_of_memory`, `case_killed`, `case_not_started`.
+
+Only a wrong answer counts as the base failing the suite. Timeouts, kills, failed
+starts and output overruns can come from the host or the Docker client, so they
+don't count; neither does a Docker failure. If the base really does
 hang, the suite also needs a case the base finishes with a wrong answer.
 
 A pass records behavior for the supplied cases in this environment;

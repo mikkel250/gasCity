@@ -99,6 +99,11 @@ class OracleInputs(unittest.TestCase):
             # The matching digest gets past the suite to the missing bundle.
             rc, verdict, _ = run_oracle(flag, digest, *command)
             self.assertEqual((rc, verdict['reason']), (3, 'invalid_bundle'))
+            # An unapproved suite is refused before it is parsed.
+            suite.write_text('{')
+            for value, reason in ((digest, 'suite_mismatch'), (approved(suite)[1], 'invalid_suite')):
+                rc, verdict, _ = run_oracle(flag, value, *command)
+                self.assertEqual((rc, verdict['reason']), (3, reason))
 
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')
@@ -288,11 +293,30 @@ class DockerCanaries(unittest.TestCase):
 
     def test_base_without_a_wrong_answer_is_inconclusive(self):
         # A timeout can be a slow host; timeout(1) exits 126 if it cannot start the program.
+        kill = ('package main\nimport "syscall"\n'
+                'func main(){syscall.Kill(syscall.Getpid(), syscall.%s); select {}}\n')
         for name, code in (('timeout', 'package main\nfunc main(){for {}}\n'),
+                           ('terminated', kill % 'SIGTERM'), ('interrupted', kill % 'SIGINT'),
                            ('not started', 'package main\nimport "os"\nfunc main(){os.Exit(126)}\n')):
             with self.subTest(name=name):
                 self.seed_program(code)
                 self.assertNotIn('base_passed', self.evaluate(ECHO, 3, 'base_inconclusive'))
+
+    def test_docker_client_trouble_is_not_a_wrong_base_answer(self):
+        self.seed_program(DISCARD)
+        # The base case is the fourth container start; see the test above.
+        starts = self.repo / 'starts'
+        for name, fault in (
+                ('client overflow', 'sys.stderr.write("x" * 65537); sys.exit(1)'),
+                ('input cut off', 'os.dup2(os.open(os.devnull, os.O_RDONLY), 0)')):
+            with self.subTest(name=name):
+                starts.write_text('')
+                env = self.docker_shim(f'if sys.argv[1] == "start":\n'
+                                       f'    with open({str(starts)!r}, "a") as log: log.write("x")\n'
+                                       f'    if os.path.getsize({str(starts)!r}) == 4: {fault}\n')
+                verdict = self.evaluate(ECHO + f'// {name}\n', 3, 'base_inconclusive', env=env)
+                self.assertEqual(starts.read_text(), 'xxxx')
+                self.assertNotIn('base_passed', verdict)
 
     def test_counts_do_not_reveal_which_case_failed(self):
         def case(arg, stdout):
@@ -312,6 +336,10 @@ class DockerCanaries(unittest.TestCase):
             verdicts.append(set(verdict))
             # Every case fails and is counted, not just the first.
             self.assertEqual(self.evaluate(DISCARD, 1, 'case_mismatch')['passed'], 0)
+            # Nor does the reason when cases fail in different ways.
+            mixed = (program % 'wrong').replace('os.Stdout', 'if s == "b" {os.Exit(126)}; os.Stdout')
+            verdict = self.evaluate(mixed, 1, 'case_mismatch')
+            self.assertEqual((verdict['passed'], verdict['total']), (1, 3))
         self.assertEqual(*verdicts)
         self.assertEqual(verdicts[0], {'schema', 'image', 'reason', 'base', 'candidate', 'tree',
                                        'suite_sha256', 'expect_base_pass', 'passed', 'total'})
