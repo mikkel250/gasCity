@@ -115,6 +115,12 @@ Replace `RUN_ID` with the actual `run-…` directory name. On success, save stdo
 
 Test the helper without Docker or a model: `python3 -B infra/tests/test_model_attribution.py`.
 
+### Record and compare batch evidence
+
+Before a measured batch, check that the host and factory use the same Cursor account and leave other Cursor work idle. Use `batch.py quota-snapshot` with a new private filename before dispatch and again after usage settles. The command refuses unless pay-as-you-go is disabled and saves no account identifiers.
+
+Assemble each run's [batch manifest](infra/pilot-telemetry/README.md) from the accepted plan, workflow result, ledger, snapshots and oracle verdict. Run `python3 -I infra/pilot-telemetry/batch.py validate BATCH.json`, then `python3 -I infra/pilot-telemetry/batch.py compare RUN_A.json RUN_B.json`. Comparison is offline and requires the same plan and base. Quota deltas are account-level estimates, not measured usage by a bead or model.
+
 ### Stop or abandon a run
 
 If you need to stop a live run immediately, `docker compose stop` pauses the container without deleting state. To abandon a workflow while the city is running, `gc convoy delete` previews which beads would be closed; add `--force` only if you intend to abandon that workflow. Leave off `--delete` to preserve the bead history:
