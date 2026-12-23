@@ -36,6 +36,12 @@ class PlannerSchema2Tests(unittest.TestCase):
                 'spec_sha256': hashlib.sha256(self.spec.read_bytes()).hexdigest(),
                 'base_commit': BASE, 'beads': list(beads), **fields}
 
+    def approvals_path(self, grants, draft):
+        path = self.work / 'approvals.json'
+        body = {'plan_sha256': hashlib.sha256(json.dumps(draft).encode('utf-8')).hexdigest(), **grants}
+        path.write_text(json.dumps(body), encoding='utf-8')
+        return path
+
     def run_plan(self, draft, *args, script='preflight.py', checkout=None):
         self.plan.write_text(json.dumps(draft), encoding='utf-8')
         return subprocess.run(
@@ -151,7 +157,6 @@ class PlannerSchema2Tests(unittest.TestCase):
                 self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path)
 
     def test_protected_paths_require_declared_and_approved_flags(self):
-        approvals = self.work / 'approvals.json'
         for path in ('composer.yaml', 'decompose.yaml'):
             self.accept(self.draft(bead(path=path)))
         for path, flag in (('GO.MOD', 'dependencies'), ('go.sum', 'dependencies'),
@@ -162,17 +167,21 @@ class PlannerSchema2Tests(unittest.TestCase):
                            ('ops/compose_qualified.yaml', 'ci-infra'), ('Dockerfile-dev', 'ci-infra'),
                            ('Containerfile', 'ci-infra')):
             with self.subTest(path=path):
-                approved = ['--approvals', str(approvals)]
-                approvals.write_text(json.dumps({'B1': [flag]}), encoding='utf-8')
                 draft = self.draft(bead(path=path, protected_path_flags=[flag]))
+                approvals = self.approvals_path({'B1': [flag]}, draft)
+                approved = ['--approvals', str(approvals)]
                 self.accept(draft, *approved)
                 self.reject(draft, 'B1', 'protected path', path, flag)
-                self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path, flag, args=approved)
-        approvals.write_text('{"B2":["dependencies"]}', encoding='utf-8')
+                self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path, flag)
         first = bead(path='go.mod', protected_path_flags=['dependencies'])
         second = bead('B2', 'other.go')
-        self.reject(self.draft(first, second), 'B1', 'protected path', 'go.mod', args=approved)
-        self.reject(self.draft(bead()), 'approvals name unknown beads: B2', args=approved)
+        approved_draft = self.draft(first, second)
+        approvals = self.approvals_path({'B2': ['dependencies']}, approved_draft)
+        approved = ['--approvals', str(approvals)]
+        self.reject(approved_draft, 'B1', 'protected path', 'go.mod', args=approved)
+        lone = self.draft(bead())
+        orphan_approvals = self.approvals_path({'B2': ['dependencies']}, lone)
+        self.reject(lone, 'approvals name unknown beads: B2', args=('--approvals', str(orphan_approvals)))
         self.reject(self.draft(bead(protected_path_flags=['dependencies'])), 'unapproved protected_path_flags')
         self.reject(self.draft(bead(protected_path_flags=['made-up'])), 'unknown protected_path_flags')
 
@@ -265,14 +274,14 @@ class PlannerSchema2Tests(unittest.TestCase):
                      produces=[{'package': '.', 'declaration': 'func newRecord()'}])
         second = bead('B2', 'src.go', needs=['B1'],
                       consumes=[{'from': 'B1', **first['produces'][0]}])
-        approvals = self.work / 'approvals.json'
-        approvals.write_text('{"B1":["dependencies"]}', encoding='utf-8')
         self.spec.write_bytes(b'- **R1.** Print `record`.\r\n  This is verbatim.\r\n')
         output = self.work / 'packs'
         self.reject(self.draft(first, second), 'B1', 'protected path', 'go.mod',
                     args=('--output', str(output)), script='render_packs.py')
         self.assertFalse(output.exists())
-        result = self.run_plan(self.draft(second, first), '--approvals', str(approvals), '--output', str(output),
+        ordered = self.draft(second, first)
+        approvals = self.approvals_path({'B1': ['dependencies']}, ordered)
+        result = self.run_plan(ordered, '--approvals', str(approvals), '--output', str(output),
                                script='render_packs.py')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(p.name for p in output.iterdir()), [
@@ -347,6 +356,23 @@ class PlannerSchema2Tests(unittest.TestCase):
         first['red']['tests'] = ['TestMain']
         self.reject(self.draft(first), 'B1: red.tests must not name TestMain')
 
+    def test_red_tests_follow_go_test_name_rules(self):
+        self.accept(self.draft(bead(red={'tests': ['Testʰ'], 'missing_symbols': []})))
+        for name in ('Test', 'Testrecord', 'TestA\u0301', 'notTest', 'Test/bad'):
+            with self.subTest(name=name):
+                self.reject(self.draft(bead(red={'tests': [name], 'missing_symbols': []})),
+                            'B1: red.tests must name Go test functions')
+
+    def test_approvals_bind_to_plan_sha256(self):
+        draft = self.draft(bead(path='go.mod', protected_path_flags=['dependencies']))
+        approvals = self.approvals_path({'B1': ['dependencies']}, draft)
+        self.accept(draft, '--approvals', str(approvals))
+        changed = self.draft(bead(path='go.sum', protected_path_flags=['dependencies']))
+        self.reject(changed, 'approvals plan_sha256 does not match the plan', args=('--approvals', str(approvals)))
+        bare = self.work / 'bare.json'
+        bare.write_text('{"B1":["dependencies"]}', encoding='utf-8')
+        self.reject(draft, 'approvals must include plan_sha256', args=('--approvals', str(bare)))
+
     def test_catalog_schema2_bounds_and_new_unique_root_tests(self):
         draft = self.catalog_draft()
         checkout = ROOT / 'pilot'
@@ -379,8 +405,7 @@ class PlannerSchema2Tests(unittest.TestCase):
                 changed = copy.deepcopy(draft)
                 changed['beads'][0]['red']['tests'] = [name]
                 self.reject(changed, reason, checkout=checkout)
-        approvals = self.work / 'approvals.json'
-        approvals.write_text('{"C1":["dependencies"]}', encoding='utf-8')
+        approvals = self.approvals_path({'C1': ['dependencies']}, draft)
         self.reject(draft, 'Catalog does not allow protected path approvals',
                     args=('--approvals', str(approvals)), checkout=checkout)
 

@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import sys
+import unicodedata
 
 if __package__:
     from .context_packs import context_pack_files
@@ -39,6 +40,53 @@ GO_PLATFORM_SUFFIXES = frozenset('''
     386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le
     ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm
 '''.split())
+PLAN_SHA256 = re.compile(r'[0-9a-f]{64}')
+
+
+def _go_letter(character):
+    return (character == '_' or 'A' <= character <= 'Z' or 'a' <= character <= 'z'
+            or unicodedata.category(character).startswith('L'))
+
+
+def _go_digit(character):
+    return '0' <= character <= '9' or unicodedata.category(character) == 'Nd'
+
+
+def go_identifier(name):
+    if not name:
+        return False
+    for index, character in enumerate(name):
+        if index == 0:
+            if not _go_letter(character):
+                return False
+        elif not (_go_letter(character) or _go_digit(character)):
+            return False
+    return True
+
+
+def go_test_func_name(name):
+    """Match Go's test-name and identifier rules, not Python's isidentifier/islower."""
+    if not name.startswith('Test') or len(name) <= 4:
+        return False
+    first = name[4]
+    if 'a' <= first <= 'z' or unicodedata.category(first) == 'Ll':
+        return False
+    return go_identifier(name)
+
+
+def parse_approvals(raw, plan_sha256):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('approvals must be an object')
+    if 'plan_sha256' not in raw:
+        raise ValueError('approvals must include plan_sha256')
+    approved = raw['plan_sha256']
+    if not isinstance(approved, str) or not PLAN_SHA256.fullmatch(approved):
+        raise ValueError('approvals plan_sha256 must be a 64-character lowercase hex digest')
+    if approved != plan_sha256:
+        raise ValueError('approvals plan_sha256 does not match the plan')
+    return {key: value for key, value in raw.items() if key != 'plan_sha256'}
 
 
 def file_parts(checkout, bead_id, path):
@@ -291,8 +339,7 @@ def check_bead_fields(bead, bead_id, requirements, used_requirements, warnings):
     tests = texts(bead['red']['tests'], f'{bead_id}: red.tests', minimum=1)
     if 'TestMain' in tests:
         raise ValueError(f'{bead_id}: red.tests must not name TestMain')
-    if any(not name.startswith('Test') or (name[4:] and name[4].islower()) or not name.isidentifier()
-           for name in tests):
+    if any(not go_test_func_name(name) for name in tests):
         raise ValueError(f'{bead_id}: red.tests must name Go test functions')
     texts(bead['red']['missing_symbols'], f'{bead_id}: red.missing_symbols')
     for field in ('produces', 'consumes'):
@@ -412,13 +459,10 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         max_beads = 8 if catalog else 6
     if not 1 <= min_beads <= max_beads or (catalog and not 5 <= min_beads <= max_beads <= 8):
         raise ValueError('invalid bead limits (Catalog limits must stay within 5 to 8)')
-    if approvals is None:
-        approvals = {}
-    if not isinstance(approvals, dict):
-        raise ValueError('approvals must be an object mapping bead IDs to flags')
-    if catalog and approvals:
+    grants_body = parse_approvals(approvals, plan_sha256)
+    if catalog and grants_body:
         raise ValueError('Catalog does not allow protected path approvals')
-    grants = {key: path_flags(value, f'{key}: approvals') for key, value in approvals.items()}
+    grants = {key: path_flags(value, f'{key}: approvals') for key, value in grants_body.items()}
     questions = array(draft['questions'], 'questions')
     items = array(draft['beads'], 'beads')
     texts(draft['decisions'], 'decisions')
@@ -537,7 +581,8 @@ def read_plan(path):
 def plan_arguments(parser):
     parser.add_argument('--checkout', type=Path, required=True, help='root of the target checkout')
     parser.add_argument('--spec', type=Path, help='approved spec Markdown (required for schema 2)')
-    parser.add_argument('--approvals', type=Path, help='trusted JSON mapping bead IDs to granted flags')
+    parser.add_argument('--approvals', type=Path,
+                        help='trusted JSON with plan_sha256 and bead IDs mapped to granted flags')
     parser.add_argument('--min-beads', type=int, help='minimum beads in a ready schema 2 plan')
     parser.add_argument('--max-beads', type=int, help='maximum beads in a ready schema 2 plan')
     parser.add_argument('plan', type=Path, help='JSON bead draft')

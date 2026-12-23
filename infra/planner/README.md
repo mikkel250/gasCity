@@ -17,7 +17,7 @@ Interface package paths are checkout-relative directories (`.` for the root). On
 
 A spec that starts with a `# Catalog CLI batch` heading must match the approved spec byte for byte. Catalog requires five to eight beads and exactly one new root-level `*_test.go` file per bead, without a leading dot or underscore or a Go platform filename suffix. Only `["--batch"]` and `["--help"]` may appear as Catalog `cli_changes` entries. `TestMain` cannot be a planned red test. Other specs default to one to six beads; use `--min-beads` and `--max-beads` to set the bounds.
 
-A path in `files` must pass the shared `scope.protected_path_reason` rule. Conditionally protected paths require both `protected_path_flags` on the bead and a matching grant in an independent operator-supplied `--approvals` JSON file (for example `{"B1":["dependencies"]}`). The grant names are `dependencies`, `secrets-env` and `ci-infra`. Catalog has no protected-path grants. Inferred risk flags are informational and grant no access.
+A path in `files` must pass the shared `scope.protected_path_reason` rule. Conditionally protected paths require both `protected_path_flags` on the bead and a matching grant in an independent operator-supplied `--approvals` JSON file. The file must name the exact plan bytes being validated or rendered in `plan_sha256`, then map bead IDs to granted flags (for example `{"plan_sha256":"<digest>","B1":["dependencies"]}`). The grant names are `dependencies`, `secrets-env` and `ci-infra`. Catalog has no protected-path grants. Inferred risk flags are informational and grant no access.
 
 Write one JSON file per bead and role to a directory that does not yet exist:
 
