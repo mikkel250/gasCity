@@ -303,20 +303,69 @@ class DockerCanaries(unittest.TestCase):
                 self.assertNotIn('base_passed', self.evaluate(ECHO, 3, 'base_inconclusive'))
 
     def test_docker_client_trouble_is_not_a_wrong_base_answer(self):
-        self.seed_program(DISCARD)
-        # The base case is the fourth container start; see the test above.
+        self.seed_program(ECHO)
+        # The base case is the fourth container start; see the test above. The
+        # candidate behaves like the base, so no fault may produce a pass.
         starts = self.repo / 'starts'
-        for name, fault in (
-                ('client overflow', 'sys.stderr.write("x" * 65537); sys.exit(1)'),
-                ('input cut off', 'os.dup2(os.open(os.devnull, os.O_RDONLY), 0)')):
+        cut = ('import tempfile; data = sys.stdin.buffer.read()[:{}]; f = tempfile.TemporaryFile(); '
+               'f.write(data); f.seek(0); os.dup2(f.fileno(), 0)')
+        relay = (f'import subprocess; r = subprocess.run([{shutil.which("docker")!r}, *sys.argv[1:]], stdout=-1); '
+                 'sys.stdout.buffer.write({}); sys.stdout.flush(); sys.exit(r.returncode)')
+        for name, fault, reason in (
+                ('client warning', 'sys.stderr.write("warning"); sys.stderr.flush()', 'suite_not_discriminating'),
+                ('client overflow', 'sys.stderr.write("x" * 200000); sys.exit(1)', 'infra_error'),
+                ('no input', cut.format('0'), 'infra_error'),
+                ('arguments cut off', cut.format('67'), 'infra_error'),
+                ('stdin cut off', cut.format('-1'), 'infra_error'),
+                ('no output', relay.format('b""'), 'infra_error'),
+                ('output cut off', relay.format('r.stdout[:-1]'), 'infra_error'),
+                ('output added', relay.format('r.stdout + b"x"'), 'infra_error')):
             with self.subTest(name=name):
                 starts.write_text('')
                 env = self.docker_shim(f'if sys.argv[1] == "start":\n'
                                        f'    with open({str(starts)!r}, "a") as log: log.write("x")\n'
-                                       f'    if os.path.getsize({str(starts)!r}) == 4: {fault}\n')
-                verdict = self.evaluate(ECHO + f'// {name}\n', 3, 'base_inconclusive', env=env)
+                                       f'    if os.path.getsize({str(starts)!r}) == 4:\n'
+                                       f'        {fault}\n')
+                verdict = self.evaluate(ECHO + f'// {name}\n', 3, reason, env=env)
                 self.assertEqual(starts.read_text(), 'xxxx')
-                self.assertNotIn('base_passed', verdict)
+                self.assertEqual(verdict.get('base_passed'), 1 if name == 'client warning' else None)
+
+    def test_base_wrong_answer_counts_beside_a_timeout(self):
+        cases = [dict(args=[arg], stdin='', exit=0, stdout=arg, stderr='') for arg in ('hang', 'wrong', 'right')]
+        self.seed_program('package main\nimport "os"\nfunc main(){for os.Args[1] == "hang" {}; '
+                          'if os.Args[1] == "right" {os.Stdout.WriteString("right")}}\n')
+        for order in (cases, cases[::-1]):
+            self.suite.write_text(json.dumps(order))
+            verdict = self.evaluate('package main\nimport "os"\nfunc main(){os.Stdout.WriteString(os.Args[1])}\n'
+                                    f'// {order[0]["args"][0]}\n', 0, 'pass')
+            self.assertEqual((verdict['passed'], verdict['base_passed'], verdict['total']), (3, 1, 3))
+
+    def test_flag_accepts_a_base_that_times_out(self):
+        self.seed_program('package main\nfunc main(){for {}}\n')
+        self.evaluate(ECHO, 3, 'base_inconclusive')
+        verdict = self.evaluate(ECHO + '// flag\n', 0, 'pass', '--expect-base-pass')
+        self.assertEqual((verdict['base_built'], verdict['base_passed']), (True, 0))
+
+    def test_reason_order_without_a_wrong_answer(self):
+        cases = [dict(args=[arg], stdin='', exit=0, stdout='', stderr='') for arg in ('hang', 'unstarted')]
+        for order in (cases, cases[::-1]):
+            self.suite.write_text(json.dumps(order))
+            self.evaluate('package main\nimport "os"\nfunc main(){for os.Args[1] == "hang" {}; os.Exit(126)}\n'
+                          f'// {order[0]["args"][0]}\n', 1, 'case_timeout')
+
+    def test_large_streams_arrive_intact(self):
+        text = 'a\n' * 32767 + '\0z'  # 65,536 bytes, the limit
+        self.suite.write_text(json.dumps([dict(args=[], stdin='\0in\n', exit=2, stdout=text, stderr='\0in\n')]))
+        self.evaluate('package main\nimport ("io"; "os"; "strings")\n'
+                      'func main(){os.Stdout.WriteString(strings.Repeat("a\\n", 32767) + "\\x00z"); '
+                      'io.Copy(os.Stderr, os.Stdin); os.Exit(2)}\n', 0, 'pass')
+        # Unread input must not turn into a failure.
+        self.suite.write_text(json.dumps([dict(args=[], stdin=text, exit=0, stdout='', stderr='')]))
+        self.evaluate(DISCARD, 0, 'pass')
+
+    def test_endless_output_is_a_candidate_failure(self):
+        self.evaluate('package main\nimport "os"\nfunc main(){for {os.Stdout.WriteString("aaaaaaaa")}}\n',
+                      1, 'case_output_limit')
 
     def test_counts_do_not_reveal_which_case_failed(self):
         def case(arg, stdout):

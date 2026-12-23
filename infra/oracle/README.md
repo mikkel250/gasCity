@@ -19,8 +19,9 @@ refused with `suite_mismatch` before its cases are parsed or the bundle is opene
 After the candidate passes, the runner builds the base commit and runs the same
 suite on it. A suite the base also passes cannot tell the two apart, so the
 verdict is `suite_not_discriminating`. For an approved behavior-preserving change
-(a refactor), add `--expect-base-pass` to allow that. The flag permits a base pass
-but does not require one, and it never excuses a failing candidate. Every verdict
+(a refactor), add `--expect-base-pass` to allow that. The flag drops the
+requirement that the base fail: a base pass, wrong answer or timeout is then
+accepted. The base must still build and run, and the flag never excuses a failing candidate. Every verdict
 after argument parsing records it as `expect_base_pass`.
 
 Use a local Docker daemon with the digest pinned in `catalog.py` available
@@ -44,7 +45,8 @@ The runner imports and verifies Git objects and compiles each checked tree in a
 networkless, resource-limited, unprivileged container. It rejects an unchanged
 tree, non-descendants, symlinks, submodules and any `.gitattributes` file. A fresh
 container per case receives only the read-only executable and that case's
-arguments and input over stdin. Expected outputs stay in the host process. The
+arguments and input over stdin. Input and output each carry a SHA-256, so a stream
+that Docker cut short or added to is `infra_error`, not an answer. Expected outputs stay in the host process. The
 runner disables Docker logging, clears Docker client proxy variables, and
 discards actual case output and diagnostics. No runner container is given the
 suite file, credentials or factory state. Each case gets a three-second program
@@ -68,7 +70,7 @@ says nothing about how strong the suite is.
 | `suite_mismatch` | 3 | The suite is not the approved one |
 | `suite_not_discriminating` | 3 | The base passes every case and `--expect-base-pass` was not given |
 | `base_build_failed` | 3 | The base has Go source that did not build into a program |
-| `base_inconclusive` | 3 | The base failed cases, but none by finishing with a wrong answer |
+| `base_inconclusive` | 3 | The base failed cases, but none by finishing with a wrong answer, and `--expect-base-pass` was not given. The base counts are omitted |
 | `case_killed` | 1 | A signal ended the candidate's program, or it exited with a status above 128 |
 | `case_not_started` | 1 | The candidate's program could not be started, or exited 125, 126 or 127 |
 
@@ -77,8 +79,8 @@ this order: `case_mismatch`, `case_output_limit`, `case_timeout`,
 `case_out_of_memory`, `case_killed`, `case_not_started`.
 
 Only a wrong answer counts as the base failing the suite. Timeouts, kills, failed
-starts and output overruns can come from the host or the Docker client, so they
-don't count; neither does a Docker failure. If the base really does
+starts and output overruns can depend on the host, so they don't count; neither
+does a Docker failure. If the base really does
 hang, the suite also needs a case the base finishes with a wrong answer.
 
 A pass records behavior for the supplied cases in this environment;

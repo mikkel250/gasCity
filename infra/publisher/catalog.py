@@ -319,7 +319,7 @@ def oracle_verdict(bundle, suite, base, candidate, suite_sha256, expect_base_pas
                 waiting = True
                 if cancelled:
                     raise Refused('interrupted')
-                status = child.wait(timeout=1800)
+                status = child.wait(timeout=3600)
             except subprocess.TimeoutExpired:
                 raise Refused('oracle_timeout') from None
             finally:

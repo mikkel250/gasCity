@@ -277,6 +277,10 @@ class PublisherTests(Fixture):
             with self.subTest(overrides=overrides):
                 self.oracle.return_value = dict(self.verdict(None, self.suite, self.base, sha, digest, False), **overrides)
                 self.refused('oracle_failed', sha)
+        # The operator's flag must match in the other direction too.
+        self.oracle.return_value = self.verdict(None, self.suite, self.base, sha, digest, False)
+        result = self.run_publisher(sha, publish=False, expect_base_pass=True)
+        self.assertEqual(result['reason'], 'oracle_failed')
 
     def test_operator_suite_digest_and_flag_reach_oracle_and_receipt(self):
         sha = self.commit('fixture')
@@ -604,7 +608,7 @@ class BoundaryTests(unittest.TestCase):
         with mock.patch.object(subprocess, 'Popen') as spawn:
             child = spawn.return_value
             child.poll.return_value = None
-            child.wait.side_effect = [subprocess.TimeoutExpired('oracle', 1800),
+            child.wait.side_effect = [subprocess.TimeoutExpired('oracle', 3600),
                                       subprocess.TimeoutExpired('oracle', 60), -9]
             with self.assertRaises(pub.Refused) as refusal:
                 pub.oracle_verdict('bundle', 'suite', 'base', 'candidate', 'digest', False)

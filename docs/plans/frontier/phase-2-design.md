@@ -77,7 +77,7 @@ Repetitions also help less than new tasks. They reduce run-to-run noise but say 
 
 From `infra/oracle/catalog.py`:
 
-- It stops at the first mismatch, so `passed` counts a prefix of the suite. It is not a partial score.
+- Since S3 it runs every case, so `passed` is a true count and does not show which case failed.
 - It allows 24 cases, 64 KiB per stream and one process per case. That blocks scale tests and long suites.
 - It is written for one binary and one suite format. That is fine for Phase 1b and should stay as is for the Catalog batch.
 

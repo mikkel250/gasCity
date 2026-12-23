@@ -20,6 +20,7 @@ import uuid
 IMAGE = 'golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0'
 SHA = re.compile(r'[0-9a-f]{40}')
 SUITE_LIMIT = 128 * 1024
+STREAM_LIMIT = 65536
 PROXIES = ('HTTP_PROXY', 'HTTPS_PROXY', 'FTP_PROXY', 'ALL_PROXY', 'NO_PROXY')
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
@@ -68,29 +69,47 @@ while IFS= read -r -d '' entry; do
         *.go) program=1 ;;
     esac
 done < /tmp/paths
+printf '%s\n' "$tree" >&2
+[ -n "$program" ] || exit 26
 git archive --format=tar "$tree" > /tmp/source.tar
 tar -xf /tmp/source.tar -C /tmp/src
 cd /tmp/src
-printf '%s\n' "$tree" >&2
-[ -n "$program" ] || exit 26
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
 go build -mod=readonly -trimpath -buildvcs=false -o /tmp/catalog . >/dev/null 2>&1 || exit 25
 # A library also builds, but to an archive that exec would hand to a shell.
 [ "$(head -c 4 /tmp/catalog)" = $'\177ELF' ] || exit 25
 exec head -c 16777217 /tmp/catalog
 '''
-# Keep case arguments out of Docker's persisted container configuration.
-# Read exactly the framed fields; the remaining bytes are the program's stdin.
-# A cut-off frame exits 125 so it cannot pass for the program's own exit 1.
+# Case input goes over stdin, which also keeps it out of Docker's persisted
+# container configuration. Both directions carry a SHA-256, so input or output
+# that Docker cut short or added to is an infrastructure failure, never an
+# answer from the program. The digest is not a defense against the program,
+# which controls its own output anyway.
 PROBE = r'''
 set -eu
-IFS= read -r -d '' count || exit 125
+IFS= read -r -N 64 digest
+cat > /tmp/in
+[ "$(sha256sum < /tmp/in)" = "$digest  -" ]
+exec 3< /tmp/in
+IFS= read -r -d '' -u 3 count
 args=()
 for ((i = 0; i < count; i++)); do
-    IFS= read -r -d '' arg || exit 125
+    IFS= read -r -d '' -u 3 arg
     args+=("$arg")
 done
-exec timeout --kill-after=1s 3s /catalog "${args[@]}"
+status=0
+# The file size limit (KiB) is above the output limit, so an overrun still shows.
+cat <&3 | (
+    ulimit -f 128
+    exec timeout --kill-after=1s 3s /catalog "${args[@]}" 3<&-
+) > /tmp/out 2> /tmp/err || status=$?
+{
+    printf '%s %s %s\n' "$status" "$(stat -c %s /tmp/out)" "$(stat -c %s /tmp/err)"
+    head -c 65537 /tmp/out
+    head -c 65537 /tmp/err
+} > /tmp/result
+sha256sum < /tmp/result | head -c 64
+cat /tmp/result
 '''
 BUILD_FAILURES = {
     20: ('invalid_bundle', 3), 21: ('sha_mismatch', 3),
@@ -101,9 +120,8 @@ BUILD_FAILURES = {
 NO_PROGRAM = 26
 # Reported reason when cases fail in different ways: the first listed here, so
 # the verdict does not depend on case order. Only a mismatch is a wrong answer
-# from a program that ran to completion. The others can come from the host or
-# the Docker client, so they fail a candidate but do not show that the base
-# fails the suite.
+# from a program that ran to completion. The others can depend on the host, so
+# they fail a candidate but do not show that the base fails the suite.
 CASE_FAILURES = ('case_mismatch', 'case_output_limit', 'case_timeout',
                  'case_out_of_memory', 'case_killed', 'case_not_started')
 
@@ -176,7 +194,7 @@ def suite_cases(path, approved_sha256):
                 if not isinstance(case[stream], str):
                     raise ValueError('invalid stream')
                 case[stream] = case[stream].encode()
-                if len(case[stream]) > 65536:
+                if len(case[stream]) > STREAM_LIMIT:
                     raise ValueError('stream too large')
     except (ValueError, OSError, RecursionError):
         raise Refused('invalid_suite') from None
@@ -216,6 +234,28 @@ def bounded_output(command, stdin, seconds, limit, timeout_reason, limit_reason)
                 child.kill()
 
 
+def case_output(framed):
+    digest, body = framed[:64], framed[64:]
+    if hashlib.sha256(body).hexdigest().encode() != digest:
+        raise Refused('infra_error')
+    header, _, streams = body.partition(b'\n')
+    try:
+        status, stdout, stderr = map(int, header.split())
+    except ValueError:
+        raise Refused('infra_error') from None
+    if max(stdout, stderr) > STREAM_LIMIT:
+        raise Refused('case_output_limit', 1)
+    if status == 124:
+        raise Refused('case_timeout', 1)
+    if status > 128:  # ended by a signal
+        raise Refused('case_killed', 1)
+    if status in (125, 126, 127):  # timeout(1) could not run the program
+        raise Refused('case_not_started', 1)
+    if len(streams) != stdout + stderr:
+        raise Refused('infra_error')
+    return status, streams[:stdout], streams[stdout:]
+
+
 def sandbox(stdin, entrypoint, args, *, binary=None):
     name = f'gascity-oracle-{uuid.uuid4().hex}'
     command = [
@@ -244,9 +284,9 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
             subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            check=True, timeout=15, start_new_session=True)
         output = bounded_output(['docker', 'start', '-ai', name], stdin, 90 if binary is None else 20,
-                                16 * 1024 * 1024 if binary is None else 65536,
+                                16 * 1024 * 1024 if binary is None else 2 * STREAM_LIMIT + 1024,
                                 ('build_timeout', 3) if binary is None else ('docker_timeout', 3),
-                                ('build_output_limit', 3) if binary is None else ('case_output_limit', 1))
+                                ('build_output_limit', 3) if binary is None else ('infra_error', 3))
         # Do not count a Docker client failure as a candidate exit code.
         state = subprocess.check_output(
             ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15,
@@ -257,12 +297,10 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
         if binary is not None:
             if state['OOMKilled']:
                 raise Refused('case_out_of_memory', 1)
-            if output[0] == 124:
-                raise Refused('case_timeout', 1)
-            if output[0] > 128:  # ended by a signal
-                raise Refused('case_killed', 1)
-            if output[0] in (125, 126, 127):  # timeout(1) could not run the program
-                raise Refused('case_not_started', 1)
+            if output[0]:  # the probe itself failed
+                raise Refused('infra_error')
+            # Anything on stderr is from the Docker client, not the program.
+            return case_output(output[1])
         return output
     finally:
         # A timeout terminates only the attached Docker client. Explicitly
@@ -295,8 +333,8 @@ def run_suite(cases, program):
         for case in cases:
             with tempfile.TemporaryFile() as stdin:
                 fields = [str(len(case['args'])), *case['args']]
-                stdin.write(b''.join(field.encode() + b'\0' for field in fields))
-                stdin.write(case['stdin'])
+                body = b''.join(field.encode() + b'\0' for field in fields) + case['stdin']
+                stdin.write(hashlib.sha256(body).hexdigest().encode() + body)
                 stdin.seek(0)
                 try:
                     actual = sandbox(stdin, '/bin/bash', ['-c', PROBE], binary=binary)
@@ -323,7 +361,7 @@ def check_base(args, bundle, cases, result):
     if status or not program or not tree:
         raise Refused('infra_error')
     failures = run_suite(cases, program)
-    if failures and 'case_mismatch' not in failures:
+    if failures and 'case_mismatch' not in failures and not args.expect_base_pass:
         raise Refused('base_inconclusive')
     result.update(base_built=True, base_passed=len(cases) - len(failures))
     if not failures and not args.expect_base_pass:
