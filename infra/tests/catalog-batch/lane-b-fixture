@@ -83,13 +83,25 @@ def worker(case):
         signal.pause()
 
 
-def reap_all():
+def child_exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def reap_all(failures):
     while True:
         try:
-            if os.waitpid(-1, os.WNOHANG)[0] == 0:
-                return False
+            pid, status = os.waitpid(-1, os.WNOHANG)
         except ChildProcessError:
             return True
+        if pid == 0:
+            return False
+        code = child_exit_code(status)
+        if code:
+            failures.append(code)
 
 
 def provider():
@@ -135,7 +147,8 @@ def provider():
         worker_args = ['/rehearsal/lane-b-fixture', 'worker', case]
         os.posix_spawn(worker_args[0], worker_args, os.environ)
         sent = set()
-        while not reap_all():
+        failures = []
+        while not reap_all(failures):
             if stopped:
                 start, _ = stopped
                 elapsed = monotonic() - start
@@ -155,7 +168,12 @@ def provider():
         inflight.unlink()
         record('seat-releasing', session=session, signal=stopped[1] if stopped else None,
                reaped_all=True)
-    return 143 if stopped else 0
+    if stopped:
+        return 143
+    if failures:
+        record('child-failure', session=session, exit_codes=failures)
+        return failures[0]
+    return 0
 
 
 def gate():

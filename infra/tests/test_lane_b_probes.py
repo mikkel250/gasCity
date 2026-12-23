@@ -17,6 +17,23 @@ loader = SourceFileLoader('lane_b_probes', str(SCRIPT))
 spec = spec_from_loader(loader.name, loader)
 probes = module_from_spec(spec)
 loader.exec_module(probes)
+FIXTURE = Path(__file__).parent / 'catalog-batch/lane-b-fixture'
+fixture_loader = SourceFileLoader('lane_b_fixture', str(FIXTURE))
+fixture_spec = spec_from_loader(fixture_loader.name, fixture_loader)
+fixture = module_from_spec(fixture_spec)
+fixture_loader.exec_module(fixture)
+
+
+class FixtureExitTests(unittest.TestCase):
+    @patch.object(fixture.os, 'waitpid', side_effect=[(42, 7 << 8), ChildProcessError])
+    def test_reaper_preserves_nonzero_worker_exit(self, waitpid):
+        failures = []
+        self.assertTrue(fixture.reap_all(failures))
+        self.assertEqual(failures, [7])
+        self.assertEqual(waitpid.call_count, 2)
+
+    def test_signal_exit_maps_to_shell_status(self):
+        self.assertEqual(fixture.child_exit_code(fixture.signal.SIGTERM), 128 + fixture.signal.SIGTERM)
 
 
 class ProbeEvidenceTests(unittest.TestCase):
