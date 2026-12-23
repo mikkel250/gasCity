@@ -1,8 +1,10 @@
 # Lane B Slice 0: offline lifecycle probes
 
-Gas City **1.5.1**, local rehearsal image `sha256:1f6128cfb85398d80d41511d0b82216c0c4f7d3c6fcfbff841ece137e9baf535`. The [probe runner](../../infra/tests/catalog-batch/lane-b-probes) uses the Catalog rehearsal formula renderer and fake edit fixture, one disposable container per case, and probe-only guard and gate stand-ins. It uses no network beyond the container's loopback, no factory volumes, and no credentials or real Cursor calls. The runner reads a local mutable image tag and logs its resolved image ID per run; reproduce this evidence with the image ID recorded in each corresponding JSONL.
+Gas City **1.5.1**. The historical table below used image `sha256:1f6128cfb85398d80d41511d0b82216c0c4f7d3c6fcfbff841ece137e9baf535`; its build commit was not recorded, and that image is no longer present on this host. The documented builder for the local rehearsal image is `infra/tests/rehearse-pilot.sh catalog`. The [probe runner](../../infra/tests/catalog-batch/lane-b-probes) uses the Catalog rehearsal formula renderer and fake edit fixture, one disposable container per case, and probe-only guard and gate stand-ins. It uses no network beyond the container's loopback, no factory volumes, and no credentials or real Cursor calls. The runner accepts `--image` with a local tag or ID and records the resolved image ID in each JSONL.
 
-**Result:** P1–P5 passed. P6 decline passed; refusal recovery remains unqualified.
+**Current runner verification (commit `0602b0e`):** P1 and P4 passed using explicit image ID `sha256:9707b7b3caad321bd25d36f35ebc8b948f9bf54f18a25bf04be58dfb98b8b6fa`; raw runs are in [`2026-12-23-lane-b-slice-0-current/`](2026-12-23-lane-b-slice-0-current/). The 15 focused unit tests pass, including selected-image handling, failed evidence capture, and interrupted cleanup failure. P2, P3, P5, and P6 were not rerun with the current runner. P6 refusal recovery remains unqualified.
+
+**Historical result:** P1–P5 passed. P6 decline passed; refusal recovery remains unqualified. These runs predate 12:36 UTC; the exact source revision was not captured, so no commit can be assigned to the table. The runner and fixture were later revised in `a5948fa`, `5923744`, `ad082ea`, and `0e62cac`. Do not attribute this table to the current runner.
 
 | Probe | Verdict | Run ID and observation |
 |---|---|---|
@@ -37,8 +39,8 @@ In the original completed P2 runs in the table, elapsed time from drain acknowle
 
 **P5 timing.** From observing the detached child to `seat-releasing`, 238.8 s elapsed in `lane-b-p5-44aa4654` and 39.1 s in `lane-b-p5-1a3ff65f`. These measure observed time to native stop and release, not signal delivery to process exit.
 
-**Testing gaps.** The default-HUP control signals only the gate; it does not test an unprotected gate during a native dispatcher stop. P3 did not exercise a dispatcher recycle. The interruption check covered startup, not cleanup during an active probe.
+**Testing gaps.** The default-HUP control signals only the gate; it does not test an unprotected gate during a native dispatcher stop. P3 did not exercise a dispatcher recycle. The raw runtime interruption probe covered startup, not a live container whose cleanup fails; the focused unit suite now checks that cleanup and evidence failures are reported.
 
-Reproduce from the checkout root with `infra/tests/catalog-batch/lane-b-probes --evidence /tmp/gascity-lane-b-slice0-evidence [CASE ...]`. Raw per-run observations are `<run-id>.jsonl` in that directory. The process identities include PID, `/proc` start time, and the container PID 1 start time; attempts are checked against the native bead store.
+For current runs, reproduce from the checkout root with `infra/tests/catalog-batch/lane-b-probes --evidence /path/to/evidence --image <local-image-tag-or-ID> [CASE ...]`. For the two current-run JSONLs, the selected image was `sha256:9707b7b3caad321bd25d36f35ebc8b948f9bf54f18a25bf04be58dfb98b8b6fa`; the old image ID above is unavailable locally. Raw per-run observations are `<run-id>.jsonl` in the evidence directory. The process identities include PID, `/proc` start time, and the container PID 1 start time; attempts are checked against the native bead store.
 
 Cleanup was also checked by interrupting `lane-b-p3-f0fdd322`: the runner exited 143 and Docker no longer had the container.
