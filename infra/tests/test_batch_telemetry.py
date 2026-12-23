@@ -50,15 +50,16 @@ class BatchTelemetryTest(unittest.TestCase):
         out = self.success('compare', self.clean, self.retries)
         self.assertIn('C1\tpass\t2\t-\t13.000\tpass\tfail\t3\tred:scope\t23.000\tpass\twin\n', out)
         self.assertIn('C2\tpass\t2\t-\t13.000\tnot_run\tfail\t3\tgreen:test:TestCatalog\t23.000\tnot_run\twin\n', out)
-        self.assertIn('C3\tpass\t2\t-\t13.000\tnot_run\tpass\t2\t-\t13.000\tpass\tloss\n', out)
+        self.assertIn('C3\tpass\t2\t-\t13.000\tnot_run\tpass\t2\t-\t13.000\tpass\ttie\n', out)
         self.assertIn('batch oracle: pass', out)
-        self.assertIn('A vs B: 2 wins, 1 losses, 2 ties', out)
+        self.assertIn('A vs B: 2 wins, 0 losses, 3 ties', out)
         self.assertIn('quota (account-level estimate): 2.5 pp / 5 judged beads; average 0.5 pp/bead', out)
         self.assertIn('quota (account-level estimate): 3.25 pp / 5 judged beads; average 0.65 pp/bead', out)
 
     def test_compare_blocked_and_unreached_without_oracle_inference(self):
         out = self.success('compare', self.clean, self.blocked)
         self.assertIn('B: run-blocked (catalog-fixture-v1, blocked); batch oracle: not_run', out)
+        self.assertIn('C1\tpass\t2\t-\t13.000\tpass\tpass\t2\t-\t13.000\tnot_run\ttie\n', out)
         self.assertIn('C2\tpass\t2\t-\t13.000\tnot_run\tfail\t3\tgreen:test:TestCatalog,green:test:TestCatalog'
                       '\t23.000\tnot_run\twin\n', out)
         self.assertIn('C3\tpass\t2\t-\t13.000\tnot_run\tunreached\t0\t-\t-\tnot_run\twin\n', out)
@@ -73,9 +74,13 @@ class BatchTelemetryTest(unittest.TestCase):
         data['oracle']['beads']['C2'] = 'fail'
         self.assertIn('C2\tpass\t2\t-\t13.000\tnot_run\tpass\t2\t-\t13.000\tfail\twin\n',
                       self.success('compare', self.clean, self.save(data)))
+        data['oracle']['beads'].clear()
+        out = self.success('compare', self.save(data), self.retries)
+        self.assertIn('A vs B: 0 wins, 5 losses, 0 ties', out)
+        self.assertIn('C2\tpass\t2\t-\t13.000\tnot_run\tfail\t3\tgreen:test:TestCatalog\t23.000\tnot_run\tloss\n', out)
 
     def test_compare_refuses_different_plans_bases_and_inconsistent_bead_lists(self):
-        for key, value in (('plan_sha256', 'e' * 64), ('base_commit', 'e' * 40),
+        for key, value in (('plan_sha256', 'e' * 64), ('base_commit', 'e' * 40), ('spec_sha256', 'e' * 64),
                            ('beads', ['C1', 'C2', 'C4', 'C3', 'C5'])):
             with self.subTest(key=key):
                 data = json.loads(self.blocked.read_text())
@@ -86,6 +91,9 @@ class BatchTelemetryTest(unittest.TestCase):
                     elif key == 'base_commit' and row['bead'] == 'C1' and row['stage'] == 'red':
                         row['parent'] = value
                 self.refusal(self.cli('compare', self.clean, self.save(data)), f'mismatched {key}')
+        data = json.loads(self.blocked.read_text())
+        data['oracle']['suite_sha256'] = 'e' * 64
+        self.refusal(self.cli('compare', self.clean, self.save(data)), 'mismatched oracle suite_sha256')
         self.refusal(self.cli('compare', self.clean, self.clean), 'distinct run IDs')
 
     def test_compare_counts_only_judged_attempts_and_does_not_rank_by_wall_time(self):
@@ -119,6 +127,10 @@ class BatchTelemetryTest(unittest.TestCase):
 
     def test_validate_refuses_ambiguous_evidence(self):
         cases = (
+            (('unexpected',), True, 'missing or unexpected fields'),
+            (('schema_version',), 2, 'unsupported batch manifest schema_version'),
+            (('tool_versions',), {}, 'tool_versions must include'),
+            (('pr',), 'https://example.com/pull/1', 'GitHub pull request URL'),
             (('beads', 1), 'C1', 'unique bead IDs'),
             (('ledger', 1, 'attempt_bead'), 'ff-clean-1', 'duplicate attempt bead ID'),
             (('ledger', 1, 'bead'), 'C2', 'bead or stage out of order'),
@@ -126,6 +138,11 @@ class BatchTelemetryTest(unittest.TestCase):
             (('ledger', 1, 'class'), 'gate_infrastructure', 'not a judged attempt'),
             (('ledger', 1, 'parent'), '0' * 40, 'last accepted commit or base'),
             (('ledger', 1, 'run'), 'run-other', 'run identity disagrees'),
+            (('ledger', 1, 'config_sha256'), 'e' * 64, 'run identity disagrees'),
+            (('ledger', 1, 'commit'), None, 'invalid commit'),
+            (('ledger', 1, 'check'), 'unexpected', 'invalid failed check identifier'),
+            (('ledger', 1, 'reason'), ' ', 'missing reason'),
+            (('quota', 'before', 'captured_at'), '2026-12-23T09:00:11Z', 'before snapshot follows ledger start'),
             (('ledger', 1, 'started_at'), '2026-12-23T09:00:11Z', 'attempt timestamps out of order'),
             (('ledger', 1, 'started_at'), '2026-12-23T09:00:11', 'expected an ISO 8601 UTC timestamp'),
             (('quota', 'after', 'captured_at'), '2026-12-23T08:00:00Z', 'quota snapshots out of order'),
@@ -142,6 +159,19 @@ class BatchTelemetryTest(unittest.TestCase):
                 for part in path[:-1]:
                     node = node[part]
                 node[path[-1]] = value
+                self.refusal(self.cli('validate', self.save(data)), reason)
+
+    def test_validate_refuses_unsubstantiated_outcome_or_oracle(self):
+        for path, keys, value, reason in (
+            (self.clean, ('ledger',), [], 'outcome disagrees with ledger'),
+            (self.blocked, ('block_reason',), ' ', 'outcome disagrees with ledger'),
+            (self.blocked, ('oracle', 'batch'), 'pass', 'batch oracle pass requires completed gates'),
+            (self.blocked, ('oracle', 'beads'), {'C5': 'pass'}, 'require an accepted green attempt'),
+        ):
+            with self.subTest(path=path, keys=keys):
+                data = json.loads(path.read_text())
+                node = data if len(keys) == 1 else data[keys[0]]
+                node[keys[-1]] = value
                 self.refusal(self.cli('validate', self.save(data)), reason)
 
     def test_validate_refuses_duplicate_json_keys(self):

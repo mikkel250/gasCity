@@ -75,11 +75,12 @@ verify that the two runs are a controlled experiment.
   failed checks appear in ledger order, including repeats. Wall time spans the
   first through last recorded attempt for the bead, including retry gaps. No
   time is inferred beyond those windows.
-- Wins/losses are from the first run's perspective. Oracle pass outranks both
-  gates passing without a per-bead oracle verdict; that gate-only result outranks
-  no positive outcome. An oracle fail does not earn credit for the gates.
-  Among equally successful beads, fewer judged attempts wins. Beads with no
-  positive outcome on either side tie. Time and failed-check details are diagnostic.
+- Wins/losses are from the first run's perspective. A bead earns credit for an
+  oracle pass, or for passing both gates when no per-bead verdict is available
+  and the batch oracle did not fail. Missing evidence alone does not break a tie.
+  Among beads that earn credit, fewer judged attempts wins. Beads with no credit
+  on either side tie. The batch oracle remains the primary result; the table
+  does not assign a batch failure to particular beads.
 - Quota is `after − before` in percentage points (`pp`), an **account-level
   estimate**. The average divides the delta by the number of distinct beads
   with at least one ledger verdict, including judged beads that did not pass.

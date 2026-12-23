@@ -197,7 +197,7 @@ def read_manifest(path):
     return manifest
 
 
-def bead_result(rows, oracle):
+def bead_result(rows, oracle, batch_oracle):
     green_passed = bool(rows and rows[-1]['stage'] == 'green' and rows[-1]['class'] == 'pass')
     failed = [row['check'] for row in rows if row['class'] == 'quality_failure']
     if not rows:
@@ -208,8 +208,8 @@ def bead_result(rows, oracle):
         wall = (timestamp(rows[-1]['ended_at'], 'ended_at') -
                 timestamp(rows[0]['started_at'], 'started_at')).total_seconds()
         wall = f'{wall:.3f}'
-    evidence = 2 if oracle == 'pass' else 1 if green_passed and oracle == 'not_run' else 0
-    score = (evidence, -len(rows) if evidence else 0)
+    passed = oracle == 'pass' or (green_passed and oracle == 'not_run' and batch_oracle != 'fail')
+    score = (passed, -len(rows) if passed else 0)
     return score, (first_pass, str(len(rows)), ','.join(failed) or '-', wall, oracle)
 
 
@@ -250,8 +250,10 @@ def compare(left, right):
     print('\t'.join(['bead', *(f'{side} {column}' for side in 'AB' for column in columns), 'result']))
     counts = dict(win=0, loss=0, tie=0)
     for bead in left['beads']:
-        (a_score, a), (b_score, b) = (bead_result(ledger[bead], run['oracle']['beads'].get(bead, 'not_run'))
-                                      for ledger, run in zip(by_bead, runs))
+        (a_score, a), (b_score, b) = (
+            bead_result(ledger[bead], run['oracle']['beads'].get(bead, 'not_run'), run['oracle']['batch'])
+            for ledger, run in zip(by_bead, runs)
+        )
         verdict = 'win' if a_score > b_score else 'loss' if a_score < b_score else 'tie'
         counts[verdict] += 1
         print('\t'.join((bead, *a, *b, verdict)))
