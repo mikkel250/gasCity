@@ -29,8 +29,9 @@ class ProbeEvidenceTests(unittest.TestCase):
             if kind == 'claim' else
             [{'attempt': 'attempt-2', 'iteration': 2, 'code': 0}]
         )
-        with self.assertRaisesRegex(probes.Failure, 'deliberate failure'):
+        with self.assertRaises(probes.Failure) as failure:
             probe.verify_deliberate_failure_then_pass({'attempt': 'attempt-1'})
+        self.assertIn('deliberate failure', str(failure.exception))
 
     def test_p2_accepts_ordered_failure_then_pass_verdicts(self):
         probe = self.probe()
@@ -45,8 +46,9 @@ class ProbeEvidenceTests(unittest.TestCase):
     def test_p3_missing_verdict_is_reportable_failure(self):
         probe = self.probe()
         probe.events = lambda _kind: []
-        with self.assertRaisesRegex(probes.Failure, 'without a recorded gate verdict'):
+        with self.assertRaises(probes.Failure) as failure:
             probe.elapsed_to_verdict({'at': 1.0})
+        self.assertIn('without a recorded gate verdict', str(failure.exception))
 
     @patch.object(probes.subprocess, 'run')
     def test_name_conflict_does_not_remove_unowned_container(self, run):
@@ -57,6 +59,21 @@ class ProbeEvidenceTests(unittest.TestCase):
             ['docker', 'inspect', '-f', '{{index .Config.Labels "io.gascity.lane-b-probe-owner"}}', probe.run_id],
             capture_output=True, text=True, timeout=15,
         )
+
+    @patch.object(probes, 'sleep')
+    @patch.object(probes.subprocess, 'run')
+    def test_missing_container_is_reconciled_before_accepting_absence(self, run, sleep):
+        probe = self.probe()
+        run.return_value = subprocess.CompletedProcess([], 1, stdout='', stderr='Error: No such object')
+        self.assertIsNone(probe.remove())
+        self.assertEqual(run.call_count, 11)
+        self.assertEqual(sleep.call_count, 10)
+
+    @patch.object(probes.subprocess, 'run')
+    def test_inspection_failure_is_reported_as_inconclusive(self, run):
+        probe = self.probe()
+        run.return_value = subprocess.CompletedProcess([], 1, stdout='', stderr='Docker daemon unavailable')
+        self.assertEqual(probe.remove(), 'inconclusive')
 
     @patch.object(probes.subprocess, 'run')
     def test_cleanup_uses_captured_container_id(self, run):

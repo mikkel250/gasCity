@@ -478,12 +478,21 @@ except (FileNotFoundError, ProcessLookupError):
         try:
             target = self.container_id
             if target is None:
-                inspected = subprocess.run(
-                    ['docker', 'inspect', '-f', f'{{{{index .Config.Labels "{self.owner_label}"}}}}', self.run_id],
-                    capture_output=True, text=True, timeout=15)
-                if inspected.returncode or inspected.stdout.strip() != self.run_id:
+                command = ['docker', 'inspect', '-f', f'{{{{index .Config.Labels "{self.owner_label}"}}}}', self.run_id]
+                for attempt in range(11):
+                    inspected = subprocess.run(command, capture_output=True, text=True, timeout=15)
+                    if inspected.returncode == 0:
+                        if inspected.stdout.strip() != self.run_id:
+                            return None
+                        target = self.run_id
+                        break
+                    error = inspected.stderr.strip()
+                    if not any(message in error.lower() for message in ('no such object', 'no such container')):
+                        raise Inconclusive(f'could not inspect possible probe container: {error}')
+                    if attempt < 10:
+                        sleep(.2)
+                if target is None:
                     return None
-                target = self.run_id
             removed = subprocess.run(['docker', 'rm', '-f', target], capture_output=True,
                                      text=True, timeout=40)
             if removed.returncode and 'No such container' not in removed.stderr:
