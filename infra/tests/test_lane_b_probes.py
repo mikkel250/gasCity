@@ -2,7 +2,7 @@
 """Focused regression tests for Lane B probe evidence and cleanup."""
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -41,6 +41,17 @@ class ProbeEvidenceTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         return probes.Probe('p2-suspend', Path(temp.name))
+
+    def test_main_runs_the_selected_image_id(self):
+        with tempfile.TemporaryDirectory() as temp:
+            evidence = Path(temp)
+            with patch.object(probes, 'command', return_value='sha256:resolved') as command, \
+                    patch.object(probes, 'render', return_value=Path('formula')), \
+                    patch.object(probes.Probe, 'run', return_value='pass') as run:
+                self.assertEqual(probes.main(['--evidence', str(evidence), '--image', 'sha256:recorded', 'p1']), 0)
+        command.assert_called_once_with('docker', 'image', 'inspect', '--format', '{{.Id}}',
+                                        'sha256:recorded', timeout=15)
+        run.assert_called_once_with('sha256:resolved', Path('formula'))
 
     def test_p2_requires_deliberate_failure_before_passing_retry(self):
         probe = self.probe()
@@ -103,7 +114,7 @@ class ProbeEvidenceTests(unittest.TestCase):
         probe.p1 = lambda: probes.require(False, 'attempt was charged')
         probe.observations = lambda: []
         probe.remove = lambda: 'Docker rm failed'
-        with redirect_stdout(StringIO()):
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             verdict = probe.run('image', Path('formula'))
         result = json.loads(probe.evidence.read_text().splitlines()[-1])
         self.assertEqual(verdict, 'fail')
@@ -119,13 +130,71 @@ class ProbeEvidenceTests(unittest.TestCase):
         probe.p1 = lambda: 'probe passed'
         probe.observations = lambda: []
         probe.remove = lambda: 'Docker rm failed'
-        with redirect_stdout(StringIO()):
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             verdict = probe.run('image', Path('formula'))
         result = json.loads(probe.evidence.read_text().splitlines()[-1])
         self.assertEqual(verdict, 'inconclusive')
         self.assertEqual(result['verdict'], 'inconclusive')
         self.assertIn('probe passed', result['reason'])
         self.assertIn('Docker rm failed', result['reason'])
+
+    def test_evidence_capture_failure_downgrades_pass_to_inconclusive(self):
+        probe = self.probe()
+        probe.case = 'p1'
+        probe.start = lambda *_: None
+        probe.cook = lambda: None
+        probe.p1 = lambda: 'probe passed'
+        probe.observations = lambda: []
+        probe.remove = lambda: None
+        original_log = probe.log
+
+        def fail_observations(event, **fields):
+            if event == 'fixture-observations':
+                raise OSError('evidence disk full')
+            original_log(event, **fields)
+
+        probe.log = fail_observations
+        with redirect_stdout(StringIO()):
+            verdict = probe.run('image', Path('formula'))
+        result = json.loads(probe.evidence.read_text().splitlines()[-1])
+        self.assertEqual(verdict, 'inconclusive')
+        self.assertEqual(result['verdict'], 'inconclusive')
+        self.assertIn('fixture evidence capture failed: evidence disk full', result['reason'])
+
+    def test_interrupted_probe_logs_failed_cleanup_before_reraising(self):
+        probe = self.probe()
+        probe.case = 'p1'
+        probe.start = lambda *_: None
+        probe.cook = lambda: None
+        probe.p1 = lambda: (_ for _ in ()).throw(SystemExit(143))
+        probe.observations = lambda: []
+        probe.remove = lambda: 'Docker rm failed'
+        stderr = StringIO()
+        with redirect_stdout(StringIO()), redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as exited:
+                probe.run('image', Path('formula'))
+        events = [json.loads(line) for line in probe.evidence.read_text().splitlines()]
+        self.assertEqual(exited.exception.code, 143)
+        self.assertEqual(events[-1]['event'], 'cleanup-failed')
+        self.assertIn('Docker rm failed', events[-1]['reason'])
+        self.assertIn(probe.run_id, stderr.getvalue())
+
+    def test_interrupted_evidence_capture_still_attempts_cleanup(self):
+        probe = self.probe()
+        probe.case = 'p1'
+        probe.start = lambda *_: None
+        probe.cook = lambda: None
+        probe.p1 = lambda: 'probe passed'
+        probe.observations = lambda: (_ for _ in ()).throw(SystemExit(143))
+        removals = []
+        probe.remove = lambda: removals.append('attempted') or 'Docker rm failed'
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            with self.assertRaises(SystemExit) as exited:
+                probe.run('image', Path('formula'))
+        self.assertEqual(exited.exception.code, 143)
+        self.assertEqual(removals, ['attempted'])
+        events = [json.loads(line) for line in probe.evidence.read_text().splitlines()]
+        self.assertEqual(events[-1]['event'], 'cleanup-failed')
 
     @patch.object(probes.subprocess, 'run')
     def test_cleanup_uses_captured_container_id(self, run):

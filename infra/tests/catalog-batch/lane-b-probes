@@ -59,6 +59,16 @@ class Probe:
         with self.evidence.open('a') as stream:
             print(json.dumps(dict(event=event, **fields)), file=stream)
 
+    def cleanup_failed(self, error):
+        try:
+            self.log('cleanup-failed', run_id=self.run_id, reason=str(error))
+        except Exception:
+            pass
+        try:
+            print(f'{self.run_id}: cleanup failed: {error}', file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
     def docker(self, *args, timeout=40, **kwargs):
         return command('docker', *args, timeout=timeout, **kwargs)
 
@@ -454,19 +464,35 @@ except (FileNotFoundError, ProcessLookupError):
         except (Inconclusive, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
             result, reason = 'inconclusive', str(error)
         finally:
-            # Clean up before writing the result; interruptions also take this path.
             try:
-                self.log('fixture-observations', rows=self.observations())
-            except (subprocess.SubprocessError, OSError, ValueError):
-                pass
+                try:
+                    self.log('fixture-observations', rows=self.observations())
+                except Exception as error:
+                    detail = f'fixture evidence capture failed: {error}'
+                    if 'result' in locals():
+                        if result == 'pass':
+                            result = 'inconclusive'
+                        reason = f'{reason}; {detail}'
+                    else:
+                        print(f'{self.run_id}: {detail}', file=sys.stderr, flush=True)
             finally:
                 try:
                     cleanup_error = self.remove()
                 except SystemExit:
-                    # If the first signal interrupted docker rm itself, retry
-                    # once. The signal handler now ignores repeated stops.
-                    self.remove()
+                    # If a signal interrupts docker rm, retry once; repeated stops
+                    # are ignored by the CLI handler.
+                    try:
+                        cleanup_error = self.remove()
+                    except BaseException as error:
+                        cleanup_error = f'cleanup retry raised {type(error).__name__}: {error}'
+                    if cleanup_error:
+                        self.cleanup_failed(cleanup_error)
                     raise
+                except BaseException as error:
+                    self.cleanup_failed(f'cleanup raised {type(error).__name__}: {error}')
+                    raise
+                if cleanup_error:
+                    self.cleanup_failed(cleanup_error)
         if cleanup_error:
             if result == 'pass':
                 result = 'inconclusive'
@@ -529,15 +555,17 @@ def render(work):
     return target
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence', required=True, type=Path, help='directory for per-run JSONL observations')
+    parser.add_argument('--image', default=IMAGE,
+                        help='local Docker image tag or ID to run (default: %(default)s)')
     parser.add_argument('cases', nargs='*', metavar='CASE', help=', '.join(CASES) + ' (default: all)')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if invalid := set(args.cases) - set(CASES):
         parser.error(f'unknown cases: {sorted(invalid)}')
     args.evidence.mkdir(parents=True, exist_ok=True)
-    image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE, timeout=15)
+    image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image, timeout=15)
     with tempfile.TemporaryDirectory(prefix='lane-b-probes-') as scratch:
         formula = render(Path(scratch))
         results = [Probe(case, args.evidence).run(image, formula) for case in args.cases or CASES]
