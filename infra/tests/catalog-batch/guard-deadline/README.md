@@ -6,7 +6,7 @@ Each case has separate state in the container's writable layer. The guard launch
 
 ## Independent clocks
 
-For the fault cases, `guard.py --keeper` starts the guard as its only child, without changing its process group. The keeper starts a separate monotonic timer **before** spawning the guard: two seconds plus one second of margin. It polls the guard's exit status and does not read the guard's deadline or incident to decide when to act. It tries the same atomic rename, skips suspension, kills a hung guard to adopt its workers, and stops its tree. Only the rename winner writes the incident. Either owner must still stop its children if the other won.
+For the fault cases, `guard.py --keeper` starts the guard as its only child, without changing its process group. The keeper starts a separate monotonic timer **before** spawning the guard: a margin of six seconds: the three-second suspend limit, the two-second stop limit, and one second to spare. It polls the guard's exit status and does not read the guard's deadline or incident to decide when to act. It tries the same atomic rename, skips suspension, kills a hung guard to adopt its workers, and stops its tree. Only the rename winner writes the incident. Either owner must still stop its children if the other won.
 
 | Fault | Required observation |
 | --- | --- |
@@ -23,3 +23,7 @@ The original guard-only controls include early worker exit, invalid suspend argu
 ## Limits
 
 The clocks survive the tested single-process faults, not loss or suspension of both owners, process-group or session faults, common code failures, starvation, uninterruptible tasks, arbitrary fork rates or hostile workers. A crash between rename and publication can leave a denying `hold` without a complete incident. The namespace probe attempts `unshare(CLONE_NEWUSER | CLONE_NEWPID)` once in a throwaway child under the same security settings and records the result; it never retries with weaker isolation. This is not a kernel-enforced deadline or a test of live worker integration.
+
+## Native pane mode
+
+`./run pane` starts one fixture city and runs a real Gas City `cursor-smoke` session through a PTY, checking native stop, clean wake, and a keeper kill. Keeper kill has two accepted outcomes: Gas City reaps the tree before the guard deadline (`inflight` remains and relaunch is refused with `refused inflight`), or the guard outlives that and writes a complete hold (relaunch is refused with `refused hold`). Either way the test checks that relaunch is refused and the city stays suspended. Pane mode needs the same image and isolation as the Linux run.

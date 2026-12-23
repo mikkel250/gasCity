@@ -95,9 +95,11 @@ def main(pane):
         for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
         if docker('ps', '-aq', '--filter', f'name=^/{name}$'):
-            logs = subprocess.run(['docker', 'logs', name], capture_output=True, text=True, timeout=30)
-            (evidence / 'container.log').write_text(logs.stdout + logs.stderr)
-            docker('rm', '-f', name)
+            try:
+                logs = subprocess.run(['docker', 'logs', name], capture_output=True, text=True, timeout=30)
+                (evidence / 'container.log').write_text(logs.stdout + logs.stderr)
+            finally:
+                docker('rm', '-f', name)
         check(not docker('ps', '-aq', '--filter', f'name=^/{name}$'), 'container still present: ' + name)
         (evidence / 'removed').write_text(name + '\n')
         print('Removed (verified absent):', name)

@@ -174,19 +174,28 @@ def main():
         os.close(fd)
     fault = monotonic()
     log('keeper-kill', session=sid, keeper=keeper['pid'], city_paused=True)
-    # Gas City's dead-runtime reconciler may reap the tree before the guard's own
-    # deadline. Require only what must hold either way: tree gone, one inflight
-    # reservation, no hold written by this run, and a relaunch refused.
+    # Either Gas City's dead-runtime reconciler reaps the tree first (inflight
+    # remains, no hold), or the guard outlives it and enforces its own deadline
+    # (a complete hold). Accept exactly one of these; both must refuse relaunch.
     wait(lambda: gone(second), 84, 'tree not reaped after keeper death')
     reaped = monotonic() - fault
+    hold = STATE / 'hold/incident.json'
     inflight = list(STATE.glob('inflight-*'))
-    check(len(inflight) == 1 and not (STATE / 'hold').exists(), 'expected one inflight and no hold after keeper death')
+    if hold.exists():
+        data = json.loads(hold.read_bytes())
+        check(data['guard'] == second['guard']['pid'] and data['class'] == 'worker_wall_time_exceeded' and
+              data['provider'] is None and data['reaped_all'] and data['suspend'] == 'confirmed' and
+              data['deadline'] <= data['held'] <= data['deadline'] + 9, 'guard hold incomplete')
+        expected, outcome = b'refused hold', 'guard_enforced_after_keeper_death'
+    else:
+        check(len(inflight) == 1, 'expected one inflight reservation and no hold after keeper death')
+        expected, outcome = b'refused inflight', 'gc_reaped_before_deadline'
     probe = subprocess.run([PROVIDER, *FLAGS, 'isolated-refusal'], capture_output=True, timeout=8)
-    check(probe.returncode == 75 and probe.stdout.strip() == b'refused inflight' and
+    check(probe.returncode == 75 and probe.stdout.strip() == expected and
           len(events('launch')) == 2 and json.loads((RUNTIME / 'suspension-state.json').read_text())['city']['suspended'],
           'relaunch not refused or city resumed')
-    log('keeper-kill-outcome', session=sid, reaped_after_kill=reaped, inflight=[p.name for p in inflight],
-        launches=2, refusal=75, city_paused=True, hold=False)
+    log('keeper-kill-outcome', session=sid, outcome=outcome, reaped_after_kill=reaped,
+        inflight=[p.name for p in inflight], launches=2, refusal=75, city_paused=True)
 
 
 if __name__ == '__main__':
