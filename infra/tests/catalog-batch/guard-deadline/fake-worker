@@ -1,0 +1,107 @@
+#!/usr/bin/python3
+"""Finite fan-out; no provider, claim, checker or work directory."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import termios
+import tty
+import sys
+from time import monotonic
+
+if sys.argv[1:] in (['--help'], ['--version'], ['status'], ['models']):
+    print('offline-deadline-worker')
+    sys.exit(0)
+if os.getenv('OFFLINE_DEADLINE') != 'fixture':
+    sys.exit(2)
+if sys.argv[1:2] == ['--fixture']:
+    state, case = Path(sys.argv[2]), sys.argv[3]
+elif os.getenv('GC_TEMPLATE') == 'cursor-smoke':
+    state, case = Path('/factory/city/.gc/runtime/offline-deadline/pane'), 'pane'
+else:
+    sys.exit(2)
+
+
+def record(role, **data):
+    with (state / 'workers').open('a') as log:
+        print(json.dumps(dict(role=role, at=monotonic(), pid=os.getpid(), ppid=os.getppid(),
+                              sid=os.getsid(0), pgid=os.getpgrp(), **data)), file=log)
+
+
+def linger(role):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    record(role)
+    while True:
+        signal.pause()
+
+
+def fork_on_term(*_):
+    # One last child AFTER termination starts. A one-shot PID list misses it.
+    if not os.fork():
+        os.setsid()
+        linger('late')
+    os._exit(0)
+
+
+def pane():
+    key = 'b97ea24e-a430-4039-b1ed-a526eced971c'  # synthetic lifecycle hook
+    subprocess.run(['gc', '--city', '/factory/city', 'prime', '--hook'], check=True, timeout=15,
+                   input=json.dumps(dict(hook_event_name='sessionStart', conversation_id=key)),
+                   text=True, stdout=subprocess.DEVNULL)
+    print('→ ', flush=True)
+    original = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        record('raw', tty=[os.isatty(i) for i in range(3)], foreground=os.tcgetpgrp(0),
+               session=os.getenv('GC_SESSION_ID'), template=os.getenv('GC_TEMPLATE'),
+               name=os.getenv('GC_SESSION_NAME'), socket=os.environ['TMUX'].split(',')[0],
+               pane=os.environ['TMUX_PANE'], width=os.get_terminal_size().columns,
+               argv=hashlib.sha256(b'\0'.join(map(os.fsencode, sys.argv[1:]))).hexdigest())
+        data = b''
+        while b'input-test!' not in data:
+            data = (data + os.read(0, 256))[-512:]
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, original)
+    record('input', width=os.get_terminal_size().columns, restored=termios.tcgetattr(0) == original)
+    if '--resume' not in sys.argv:
+        # Cooperative CLI: return zero on a native pane stop, reap the child.
+        child = subprocess.Popen(['sleep', 'infinity'])
+        def stop(sig, _frame):
+            child.terminate()
+            record('stopped', sig=sig, child_exit=child.wait(timeout=2))
+            sys.exit(0)
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, stop)
+        record('ready', child=child.pid)
+        while True:
+            signal.pause()
+    # Resume exercises the detached tree under a keeper-only fault.
+
+
+record('launch')
+if case == 'pane':
+    pane()
+if case.isdigit():
+    sys.exit(int(case))
+if case == 'clean':
+    sys.exit(0)
+if case == 'bad-exit':
+    sys.exit(1)
+intermediate = os.fork()
+if not intermediate:
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    for _ in range(3):
+        if not os.fork():
+            linger('leaf')
+    linger('detached')
+os.waitpid(intermediate, 0)
+if case == 'orphan':
+    sys.exit(0)
+signal.signal(signal.SIGTERM, fork_on_term)
+record('ready')
+while True:
+    signal.pause()

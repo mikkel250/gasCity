@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Bounded offline guard controls in one disposable, volume-free city."""
+import hashlib
+import json
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+IMAGE = 'gascity-pilot-rehearsal-city:latest'
+WORKER = '/opt/cursor-agent/cursor-agent'
+
+
+def docker(*args, timeout=20):
+    return subprocess.check_output(['docker', *args], text=True, timeout=timeout).strip()
+
+
+def check(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def main(pane):
+    image, = json.loads(docker('image', 'inspect', IMAGE))
+    check(not image['Config'].get('Volumes'), 'unexpected image volumes')
+    name = 'gascity-guard-deadline-' + uuid4().hex
+    evidence = Path(tempfile.mkdtemp(prefix='guard-evidence-', dir=HERE.parent))
+    print('Evidence:', evidence, flush=True)
+
+    def hashes():
+        files = ['run', 'guard.py', 'fake-worker', 'test_deadline.py', 'test_ownership.py']
+        if pane:
+            files.extend(['provider', 'test_pane.py'])
+        return {name: hashlib.sha256((HERE / name).read_bytes()).hexdigest() for name in files}
+
+    sources = hashes()
+    (evidence / 'sources.json').write_text(json.dumps(sources, indent=2) + '\n')
+
+    def verify():
+        spec, = json.loads(docker('inspect', cid))
+        cfg = spec['HostConfig']
+        check(spec['Id'] == cid and spec['Image'] == image['Id'] and spec['Name'] == '/' + name and
+              cfg['Init'] and not cfg.get('PidMode') and cfg['NetworkMode'] == 'none' and not cfg['Privileged'] and
+              not cfg.get('CapAdd') and cfg['CapDrop'] == ['ALL'] and
+              cfg['SecurityOpt'] == ['no-new-privileges:true'] and
+              {m['Destination'] for m in spec['Mounts']} == {'/rehearsal', WORKER} and
+              all(m['Type'] == 'bind' and not m['RW'] for m in spec['Mounts']), 'unexpected fixture isolation')
+        return spec['State']['StartedAt']
+
+    def phase(stage, cases):
+        status = json.loads(docker('exec', cid, 'curl', '-fs', '--retry', '90', '--retry-all-errors',
+                                   '--retry-delay', '1', '--max-time', '2',
+                                   'http://127.0.0.1:8372/v0/city/first-factory/status', timeout=130))
+        check(status['suspended'] is (stage == 'after'), 'unexpected native suspension at ready')
+        started = verify()
+        print(stage, started, 'native suspended:', status['suspended'], flush=True)
+        path = evidence / (stage + '.jsonl')
+        with path.open('w') as stream:
+            print(json.dumps(dict(container=cid, image=image['Id'], started=started, suspended=status['suspended'],
+                                  network='none', init=True, volumes=0, cap_drop='ALL', security_opt=['no-new-privileges:true'])),
+                  file=stream, flush=True)
+            tests = ['/rehearsal/test_pane.py'] if pane else [
+                '/rehearsal/test_deadline.py', *('Deadline.test_' + case for case in cases)]
+            subprocess.run(['docker', 'exec', cid, 'python3', '-I', *tests],
+                           timeout=450 if pane else 100, stdout=stream, check=True)
+        check(verify() == started, 'unexpected additional restart')
+        records = list(map(json.loads, path.read_text().splitlines()))
+        return records[0], {r['case']: r['sha256'] for r in records[1:] if 'sha256' in r}
+
+    passed = False
+    try:
+        cid = docker('create', '--name', name, '--pull', 'never', '--init', '--network', 'none', '--cap-drop', 'ALL',
+                     '--security-opt', 'no-new-privileges:true', '--pids-limit', '512', '-e', 'OFFLINE_DEADLINE=fixture',
+                     '--mount', f'type=bind,source={HERE},target=/rehearsal,readonly',
+                     '--mount', f'type=bind,source={HERE}/fake-worker,target={WORKER},readonly', image['Id'])
+        verify()
+        docker('start', cid)
+        if pane:
+            phase('pane', [])
+            passed = True
+            return
+        before, holds = phase('before', ['namespace', 'controls', 'guard_kill', 'guard_stop', 'keeper_kill',
+                                         'pty_kill', 'race', 'both_kill', 'failure', 'timeout', 'orphan', 'native'])
+        docker('restart', '--timeout', '10', cid, timeout=30)
+        after, retained = phase('after', ['restart'])
+        check(before['started'] != after['started'], 'new start not proven')
+        check(retained == {case: holds[case] for case in ('failure', 'native', 'guard-kill', 'guard-stop',
+                                                         'keeper-kill', 'pty-kill', 'race')}, 'hold changed on restart')
+        print('Holds retained:', retained)
+        passed = True
+    finally:
+        for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        if docker('ps', '-aq', '--filter', f'name=^/{name}$'):
+            logs = subprocess.run(['docker', 'logs', name], capture_output=True, text=True, timeout=30)
+            (evidence / 'container.log').write_text(logs.stdout + logs.stderr)
+            docker('rm', '-f', name)
+        check(not docker('ps', '-aq', '--filter', f'name=^/{name}$'), 'container still present: ' + name)
+        (evidence / 'removed').write_text(name + '\n')
+        print('Removed (verified absent):', name)
+        unchanged = sources == hashes()
+        verdict = dict(exit=0 if passed and unchanged else 1, sources_unchanged=unchanged, removed=True)
+        (evidence / 'verdict.json').write_text(json.dumps(verdict) + '\n')
+        check(unchanged, 'fixture changed during run')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] not in ([], ['pane']):
+        sys.exit('usage: run [pane]')
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, signal.default_int_handler)
+    main(sys.argv[1:] == ['pane'])

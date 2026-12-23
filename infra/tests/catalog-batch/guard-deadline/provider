@@ -1,0 +1,3 @@
+#!/bin/sh
+# Only installed as a provider in the private cursor-smoke rehearsal.
+exec /usr/bin/python3 -I /rehearsal/guard.py --keeper pane 75 "$@"
