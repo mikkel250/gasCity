@@ -59,7 +59,8 @@ def wait(test):
 def start(case, **env):
     EVENTS.write_text('')
     p = subprocess.Popen([GUARD, case], env=os.environ | env, stdout=subprocess.DEVNULL)
-    wait(lambda: ('leaf' in events() and gone(events()['cli']['pid']) if 'orphan' in case else 'ready' in events()))
+    wait(lambda: ('leaf' in events() and gone(events()['cli']['pid'])
+                  if case in ('orphan', 'failed-orphan', 'exit129-orphan') else 'ready' in events()))
     return p
 
 
@@ -131,6 +132,122 @@ def prepare_controls():
             assert marker()['id'] == 'prepare-gate'
             clear('prepare-gate')
         assert gone(parent) and gone(child) and not events() and not INFLIGHT.exists()
+
+
+def pane_hangup_race_controls():
+    p = start('abandoned')
+    cli = events()['cli']['pid']
+    os.kill(cli, signal.SIGHUP)
+    wait(lambda: gone(cli))
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(timeout=2) == 143 and not HOLD.exists() and not INFLIGHT.exists()
+
+    p = start('hup-orphan')
+    cli = events()['cli']['pid']
+    os.kill(cli, signal.SIGHUP)
+    wait(lambda: gone(cli))
+    sleep(.35)  # An unrelated guard HUP after the correlation window is not shared.
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(timeout=2) == 129
+    assert marker()['class'] == 'cli_exit_failure' and marker()['exit_code'] == 129
+    clear(marker()['id'])
+
+    p = start('exit129-orphan')
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(timeout=2) == 129
+    assert marker()['class'] == 'cli_exit_failure' and marker()['exit_code'] == 129
+    clear(marker()['id'])
+
+
+def prepare_stop_controls():
+    pid_file = Path('/tmp/prepare-pid')
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        pid_file.unlink(missing_ok=True)
+        p = subprocess.Popen([GUARD, '0'], env=os.environ | dict(
+            GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='signal'), stdout=subprocess.DEVNULL)
+        wait(lambda: pid_file.exists())
+        stage = int(pid_file.read_text())
+        os.kill(stage, sig)
+        wait(lambda: gone(stage))
+        sleep(.03)
+        p.send_signal(sig)
+        assert p.wait(timeout=2) == 143 and not HOLD.exists() and not INFLIGHT.exists()
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        pid_file.unlink(missing_ok=True)
+        p = subprocess.Popen([GUARD, '0'], env=os.environ | dict(
+            GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='failed-orphan'), stdout=subprocess.DEVNULL)
+        wait(lambda: pid_file.exists())
+        stage = int(pid_file.read_text())
+        wait(lambda: gone(stage))
+        sleep(.03)
+        p.send_signal(sig)
+        assert p.wait(timeout=2) == 75
+        assert marker()['class'] == 'prepare_failed' and marker()['reaped_all'] is True
+        clear(marker()['id'])
+
+
+def stop_budget_controls():
+    script = r'''
+import json, os, shutil, signal, sys
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+loader = SourceFileLoader('guard_test_module', sys.argv[1])
+module = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(module)
+ns = module.__dict__
+real_tree = ns['Tree']
+real_kill = os.kill
+tree = real_tree(['/bin/sleep', '30'])
+os.kill = lambda *_: None
+assert not tree.stop() and not tree.empty
+os.kill = real_kill
+os.kill(tree.pid, signal.SIGKILL)
+while not tree.reap():
+    pass
+
+class StuckTree:
+    def __init__(self, *_args, **_kwargs):
+        self.code = None
+        self.empty = False
+    def wait(self, *_args, **_kwargs):
+        ns['stop_deadline'] = ns['monotonic']() + 1.75
+        return 'stop'
+    def stop(self):
+        return False
+    def shared_stop(self, *_args, **_kwargs):
+        return False
+
+def suspend(marker=None, recovery=False):
+    if marker:
+        name = 'recovery-suspend.log' if recovery else 'native-suspend.log'
+        (marker / name).write_text(json.dumps({'ok': False, 'deferred': True}))
+    return False
+
+ns['Tree'] = StuckTree
+ns['suspend'] = suspend
+for operation in ('prepare', 'launch'):
+    if operation == 'prepare':
+        data = ns['reserve']('stop-budget-test', 60)
+        code = ns['prepare'](data)
+    else:
+        code = ns['launch'](['0'])
+    assert code == 143
+    incident = json.loads((ns['HOLD'] / 'incident.json').read_text())
+    assert incident['class'] == 'worker_stop_incomplete' and incident['reaped_all'] is False
+    assert json.loads((ns['HOLD'] / 'native-suspend.log').read_text())['deferred'] is True
+    try:
+        ns['clear'](['clear', incident['id'], '--reason', 'offline control'])
+    except SystemExit as error:
+        assert error.code == 75
+    else:
+        raise AssertionError('incomplete stop was clearable without restart')
+    shutil.rmtree(ns['HOLD'])
+    ns['stop_deadline'] = None
+    ns['guard_signals'].clear()
+'''
+    result = subprocess.run([sys.executable, '-I', '-c', script, GUARD], capture_output=True, text=True, timeout=12)
+    assert result.returncode == 0, (result.stdout, result.stderr)
 
 
 def signal_controls():
@@ -221,6 +338,9 @@ def controls():
             assert marker()['class'] == 'prepare_failed' and marker()['reaped_all'] is True
             clear(marker()['id'])
     prepare_controls()
+    prepare_stop_controls()
+    pane_hangup_race_controls()
+    stop_budget_controls()
     signal_controls()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         p = start('tree')

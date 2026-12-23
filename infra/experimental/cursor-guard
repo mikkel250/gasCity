@@ -25,17 +25,18 @@ INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
 PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
 STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 STOP_LIMIT, TERM_WINDOW = 1.5, .4
+# Correlate separately delivered terminal HUPs without letting a later stop erase an isolated failure.
+PANE_HANGUP_WINDOW = .25
 PREPARE_LIMIT = 30
 stop_deadline = None
-guard_hangup = False
+guard_signals = {}
 
 
 def request_stop(sig, _frame):
-    global stop_deadline, guard_hangup
+    global stop_deadline
+    guard_signals.setdefault(sig, monotonic())
     if stop_deadline is None:
         stop_deadline = monotonic() + 1.75  # Leave margin before GC's 2 s KILL.
-    if sig == signal.SIGHUP:
-        guard_hangup = True
 
 
 def suspension_time_left():
@@ -197,7 +198,8 @@ class Tree:
     """One direct command and the descendants adopted as its parents exit."""
     def __init__(self, argv, output=None):
         self.code = None
-        self.pane_hangup = False
+        self.root_signal = None
+        self.root_exit_at = None
         self.empty = False
         parent = os.getpid()
         self.pid = os.fork()
@@ -229,13 +231,19 @@ class Tree:
                 break
             if pid == self.pid:
                 code = os.waitstatus_to_exitcode(status)
-                # A shared terminal hangup is a stop, but an explicit 129 or
-                # an earlier isolated CLI HUP remains a failure during drain.
-                self.pane_hangup = guard_hangup and code == -signal.SIGHUP
+                if code < 0:
+                    self.root_signal = -code
+                    self.root_exit_at = monotonic()
                 self.code = 128 - code if code < 0 else code
         return False
 
-    def wait(self, deadline, *, suspending=False):
+    def shared_stop(self, signals=STOP_SIGNALS):
+        if self.root_signal not in signals or self.root_exit_at is None:
+            return False
+        received = guard_signals.get(self.root_signal)
+        return received is not None and received - self.root_exit_at <= PANE_HANGUP_WINDOW
+
+    def wait(self, deadline, *, suspending=False, signal_grace=()):
         while True:
             empty = self.reap()
             if suspending and empty:
@@ -245,6 +253,10 @@ class Tree:
             if stop_deadline is not None and (not suspending or not suspension_time_left()):
                 return 'stop'
             if empty:
+                if (self.root_signal in signal_grace and self.root_exit_at is not None and
+                        monotonic() < self.root_exit_at + PANE_HANGUP_WINDOW):
+                    sleep(.01)
+                    continue
                 return 'done'
             sleep(.01)
 
@@ -326,14 +338,19 @@ def prepare(data):
     # Slice 2 seam: stdout is exactly one answer, never a worker transcript.
     with tempfile.TemporaryFile() as output:
         tree = Tree([BATCH_STAGE, 'prepare', data['role'], data['id']], output)
-        end = tree.wait(data['deadline'])
+        end = tree.wait(data['deadline'], signal_grace=STOP_SIGNALS)
+        answer = os.pread(output.fileno(), 9, 0) if tree.code == 0 else b''
+        failed = tree.code != 0 or answer not in (b'run\n', b'decline\n')
         if end == 'stop':
+            failure_before_stop = tree.code is not None and tree.code not in (130, 137, 143) and failed
+            shared_stop = tree.shared_stop()
             if not tree.stop():
                 return latch(data, 'worker_stop_incomplete', 143)
+            if failure_before_stop and not shared_stop:
+                return latch(data, 'prepare_failed', 75, tree)
             release(data)
             return 143
         if end == 'done' and tree.code == 0:
-            answer = os.pread(output.fileno(), 9, 0)
             if answer == b'run\n':
                 return None
             if answer == b'decline\n':
@@ -374,7 +391,7 @@ def launch(args):
         suspend()
         refuse('cannot prepare guarded invocation')
     try:
-        end = tree.wait(data['deadline'])
+        end = tree.wait(data['deadline'], signal_grace=(signal.SIGHUP,))
         if end == 'deadline' or (end == 'stop' and not tree.stop()):
             if tree.code is not None:
                 data['cli_exit_code'] = tree.code
@@ -390,10 +407,11 @@ def launch(args):
             print(f'returned {code}', file=out)
     except OSError:
         pass
-    if code not in RELEASE and not tree.pane_hangup:
+    pane_hangup = tree.shared_stop((signal.SIGHUP,))
+    if code not in RELEASE and not pane_hangup:
         return latch(data, 'cli_exit_failure', code, tree)
     release(data)
-    return 143 if end == 'stop' else code
+    return 143 if end == 'stop' or pane_hangup else code
 
 
 def main(args):
