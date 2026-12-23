@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Called from the checkout root. Emit only the resolved image ID on stdout.
+set -euo pipefail
+if [[ -n ${GUARD_REHEARSAL_IMAGE:-} ]]; then
+    image=$GUARD_REHEARSAL_IMAGE
+    echo "Using $image without building from this checkout" >&2
+else
+    project=gascity-pilot-rehearsal
+    docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city >&2
+    image=$project-city
+fi
+docker image inspect "$image" --format '{{.Id}}'

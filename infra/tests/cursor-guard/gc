@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -14,5 +15,6 @@ if mode:
         assert not Path(f"/proc/{event['pid']}").exists()
     Path('/tmp/suspended').write_text(str(os.getpid()))
     if mode == 'hung':
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         time.sleep(60)
     sys.exit(1)

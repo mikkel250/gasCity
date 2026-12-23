@@ -3,20 +3,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 tests=$PWD/infra/tests/cursor-guard
+image=$(bash infra/tests/cursor-guard/image)
 wf=/opt/factory/pilot-workflow
 cid=$(docker create --pull never --network none --init --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/cursor-guard,readonly" \
     --mount "type=bind,source=$tests,target=/fixtures,readonly" \
     --mount "type=bind,source=$tests/batch-stage,target=$wf/batch-stage,readonly" \
     --mount "type=bind,source=$tests/cursor-agent,target=/opt/cursor-agent/cursor-agent,readonly" \
-    --entrypoint sleep gascity-pilot-rehearsal-city infinity)
+    --entrypoint sleep "$image" infinity)
 trap 'docker rm -f "$cid" >/dev/null' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 docker start "$cid" >/dev/null
 phase() { docker exec "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$1"; }
 phase missing
+# A valid, read-only-to-others budget is still untrusted if the worker owns it.
+python3 -I "$tests/profile.py" --factory-owned | docker cp -a - "$cid:/opt/factory/"
+docker exec "$cid" bash -ec 'test "$(stat -c %u:%a /opt/factory/profiles/active.json)" = 10001:644'
+phase untrusted
 python3 -I "$tests/profile.py" | docker cp - "$cid:/opt/factory/"
+phase release
 profile() {
     docker exec -u 0 "$cid" bash -euc 'printf "%s\n" "$1" > /opt/factory/profiles/active.json' _ "$1"
 }

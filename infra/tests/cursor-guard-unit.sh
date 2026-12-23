@@ -3,7 +3,7 @@ set -euo pipefail
 if [[ ${1:-} != --inside ]]; then
     [[ $# == 0 ]] || { echo 'usage: cursor-guard-unit.sh' >&2; exit 2; }
     cd "$(dirname "$0")/../.."
-    project=gascity-pilot-rehearsal
+    image=$(bash infra/tests/cursor-guard/image)
     fixtures=$(mktemp -d "${TMPDIR:-/tmp}/cursor-guard-unit.XXXXXXXX")
     cid=
     trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi; rm -rf -- "$fixtures"' EXIT
@@ -42,7 +42,7 @@ MOCK
         --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
         --mount "type=bind,source=$fixtures/gc,target=/tmp/mock-bin/gc,readonly" \
         --mount "type=bind,source=$fixtures/cursor-agent,target=/opt/cursor-agent/cursor-agent,readonly" \
-        "$project-city" /test.sh --inside)
+        "$image" /test.sh --inside)
     python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
     docker start -a "$cid"
     exit $?
@@ -137,6 +137,7 @@ test -d "$state/inflight"
 before=$(wc -l < /tmp/cli-calls)
 expect 75 "$guard" --model composer-2.5
 test "$(wc -l < /tmp/cli-calls)" -eq "$before"
+grep -Fq 'another guarded invocation or recovery is active' /tmp/assert.err
 wait "$pid"
 test ! -e "$state/hold" && test ! -e "$state/inflight"
 # Terminal teardown can hit the wrapper while the child returns its status.
@@ -145,9 +146,17 @@ expect 143 "$guard" --model composer-2.5
 test ! -e "$state/inflight" && test ! -e "$state/hold" || exit 1
 mode drain-fail
 expect 1 "$guard" --model composer-2.5
+jq -e '.action == "suspend" and .ok' "$state/hold/native-suspend.log" >/dev/null
 id=$(jq -er '.id | select(length > 0)' "$state/hold/incident.json")
 expect 0 "$guard" clear "$id" --reason test
 before=$(wc -l < /tmp/cli-calls)
+# The legacy Bash marker has no containment proof, even after restart.
+mkdir "$state/hold"
+printf '%s\n' '{"id":"old","class":"cli_exit_failure","provider":"cursor","exit_code":1}' > "$state/hold/incident.json"
+expect 75 "$guard" clear old --reason test
+grep -Fq 'no valid container incarnation' /tmp/assert.err
+test -f "$state/hold/incident.json"
+mv "$state/hold" "$state/legacy-evidence"
 # Simulate an abandoned reservation with no complete incident to acknowledge.
 mkdir "$state/inflight"
 expect 75 "$guard" --resume fixture

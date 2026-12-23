@@ -18,7 +18,6 @@ case "$layout:$mode" in
     *) echo 'expected command|entrypoint, or builtin with fresh' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
-project=gascity-pilot-rehearsal
 container="gascity-cursor-guard-rehearsal-$$"
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/gascity-cursor-guard.XXXXXXXX")
 printf 'Guard rehearsal evidence: %s\n' "$evidence"
@@ -50,7 +49,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-image=$(docker image inspect "$project-city" --format '{{.Id}}')
+image=$(bash infra/tests/cursor-guard/image)
 printf '%s %s %s %s %s %s\n' "$image" "$layout" "$mode" "$cycle" "$construction" "$task" > "$evidence/control.txt"
 # Shadow the builtin executable name without replacing the fake underlying CLI.
 mounts=()

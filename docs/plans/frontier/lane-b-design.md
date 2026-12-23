@@ -54,7 +54,7 @@ Same path and provider contract as today, rewritten in Python because Bash canno
 
 1. Install the signal handlers, then take the seat lock (`flock`), retrying for up to 2 s because a gate may hold it for an instant. The lock descriptor is not inherited by Cursor. Refuse if `hold` or `inflight` exists, and attempt a bounded `gc suspend` as today, so GC does not keep relaunching.
 2. Create and fsync `inflight`, recording launch ID, start, budget and container incarnation (boot ID plus PID 1 start time).
-3. For a role the batch uses, run `batch-stage prepare`. It answers *run*, *decline* or *fail*. *Decline* removes `inflight` and exits 0 without starting Cursor. *Fail* becomes a hold.
+3. For a role the batch uses, run `batch-stage prepare`. It answers *run*, *decline* or *fail*. *Decline* removes `inflight` and exits 0 without starting Cursor. *Fail* or a timeout becomes a `prepare_failed` hold. Preparation, including its descendants, has a separate 30-second limit to leave room in GC’s 60-second startup window. `status` uses this deadline during preparation and the worker deadline after launch.
 4. Become a subreaper. Spawn Cursor directly with the same terminal, process group and arguments, and `PR_SET_PDEATHSIG=SIGKILL`.
 5. Reap until Cursor has exited **and** `waitpid` reports `ECHILD`, or the monotonic deadline passes. Lingering children count against the deadline.
 6. Normal end: existing exit rules (0/130/137/143 release, others hold). Remove `inflight`, release the lock.

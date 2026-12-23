@@ -10,6 +10,8 @@ with tarfile.open(fileobj=sys.stdout.buffer, mode='w|') as archive:
     archive.addfile(directory)
     with Path(__file__).with_name('profiles').joinpath('active.json').open('rb') as src:
         profile = tarfile.TarInfo('profiles/active.json')
+        if sys.argv[1:] == ['--factory-owned']:
+            profile.uid = 10001
         profile.size = src.seek(0, 2)
         src.seek(0)
         archive.addfile(profile, src)

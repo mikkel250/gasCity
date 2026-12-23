@@ -25,12 +25,22 @@ INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
 PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
 STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 STOP_LIMIT, TERM_WINDOW = 1.5, .4
-stopping = False
+PREPARE_LIMIT = 30
+stop_deadline = None
+guard_hangup = False
 
 
-def request_stop(*_):
-    global stopping
-    stopping = True
+def request_stop(sig, _frame):
+    global stop_deadline, guard_hangup
+    if stop_deadline is None:
+        stop_deadline = monotonic() + 1.75  # Leave margin before GC's 2 s KILL.
+    if sig == signal.SIGHUP:
+        guard_hangup = True
+
+
+def suspension_time_left():
+    # Reserve time to TERM, KILL and reap a hung gc inside the original stop grace.
+    return stop_deadline is None or monotonic() < stop_deadline - TERM_WINDOW - .2
 
 
 def refuse(message):
@@ -90,8 +100,10 @@ def record(marker, data, name='incident.json'):
 def reserve(role, seconds):
     # The first published record doubles as recovery evidence even if killed
     # between the deadline rename and the incident update.
+    start = monotonic()
     data = {'id': str(uuid4()), 'role': role, 'incarnation': incarnation(),
-            'start': monotonic(), 'budget_seconds': seconds, 'at': now(),
+            'start': start, 'budget_seconds': seconds, 'at': now(),
+            'phase': 'prepare', 'deadline': start + PREPARE_LIMIT,
             'class': 'reservation', 'provider': None, 'reaped_all': False,
             'recovery': 'explicit_acknowledgement_and_native_resume'}
     pending = STATE / data['id']
@@ -134,7 +146,7 @@ def status():
             data = {'error': 'incomplete evidence'}
         elif path == INFLIGHT:
             data['overdue'] = (data['incarnation'] != incarnation() or
-                               monotonic() >= data['start'] + data['budget_seconds'])
+                               monotonic() >= data['deadline'])
         entries.append(dict(data, guard=path.name))
     # Preserve the single-incident fields used by existing operator commands.
     result = entries[0] if entries else {'guard': 'clear', 'note': 'does not imply city is resumed'}
@@ -153,7 +165,9 @@ def clear(args):
     gate = path == HOLD and data.get('class') == 'gate_infrastructure'
     if not gate and (data.get('class') == 'reservation' or data.get('reaped_all') is not True):
         old = data.get('incarnation')
-        if not isinstance(old, str) or not INCARNATION.fullmatch(old) or old == incarnation():
+        if not isinstance(old, str) or not INCARNATION.fullmatch(old):
+            refuse('no valid container incarnation; restart cannot prove containment; see PILOT_RUNBOOK.md')
+        if old == incarnation():
             refuse('containment unproven; restart container before clearing')
     if not suspend(path, recovery=True):
         refuse('could not confirm native city suspension; marker retained')
@@ -217,16 +231,18 @@ class Tree:
                 code = os.waitstatus_to_exitcode(status)
                 # A shared terminal hangup is a stop, but an explicit 129 or
                 # an earlier isolated CLI HUP remains a failure during drain.
-                self.pane_hangup = stopping and code == -signal.SIGHUP
+                self.pane_hangup = guard_hangup and code == -signal.SIGHUP
                 self.code = 128 - code if code < 0 else code
         return False
 
-    def wait(self, deadline):
+    def wait(self, deadline, *, suspending=False):
         while True:
             empty = self.reap()
+            if suspending and empty:
+                return 'done'
             if monotonic() >= deadline:
                 return 'deadline'
-            if stopping:
+            if stop_deadline is not None and (not suspending or not suspension_time_left()):
                 return 'stop'
             if empty:
                 return 'done'
@@ -237,7 +253,7 @@ class Tree:
         termed = set()
         while not self.reap():
             elapsed = monotonic() - started
-            if elapsed >= STOP_LIMIT:
+            if elapsed >= STOP_LIMIT or (stop_deadline is not None and monotonic() >= stop_deadline):
                 return False
             # Only direct children. Their PIDs cannot be reused until we reap
             # them. Repeat as orphans (including late forks) are adopted.
@@ -255,19 +271,25 @@ class Tree:
 
 
 def suspend(marker=None, recovery=False):
+    ok = finished = False
     try:
-        with open(os.devnull, 'wb') as sink:
-            gc = Tree(['gc', '--city', str(CITY), 'suspend', '--json'], sink)
-            if gc.wait(monotonic() + 10) != 'done':
-                gc.stop()
-                return False
-        if marker:
-            name = 'recovery-suspend.log' if recovery else 'native-suspend.log'
-            with (marker / name).open('a') as out:
-                print(json.dumps(dict(action='suspend', ok=gc.code == 0)), file=out)
-        return gc.code == 0
+        if suspension_time_left():
+            with open(os.devnull, 'wb') as sink:
+                gc = Tree(['gc', '--city', str(CITY), 'suspend', '--json'], sink)
+                finished = gc.wait(monotonic() + 10, suspending=True) == 'done'
+                if not finished:
+                    gc.stop()
+                ok = finished and gc.code == 0
     except OSError:
-        return False
+        pass
+    if marker:
+        name = 'recovery-suspend.log' if recovery else 'native-suspend.log'
+        try:
+            with (marker / name).open('a') as out:
+                print(json.dumps(dict(action='suspend', ok=ok, deferred=not finished)), file=out)
+        except OSError:
+            return False
+    return ok
 
 
 def latch(data, kind, code, tree=None):
@@ -304,7 +326,7 @@ def prepare(data):
     # Slice 2 seam: stdout is exactly one answer, never a worker transcript.
     with tempfile.TemporaryFile() as output:
         tree = Tree([BATCH_STAGE, 'prepare', data['role'], data['id']], output)
-        end = tree.wait(monotonic() + 30)
+        end = tree.wait(data['deadline'])
         if end == 'stop':
             if not tree.stop():
                 return latch(data, 'worker_stop_incomplete', 143)
@@ -331,7 +353,7 @@ def launch(args):
     role = os.getenv('GC_TEMPLATE') or os.getenv('GC_AGENT') or 'unknown'
     try:
         data = reserve(role, seconds)
-        if not stopping and role in ('pilot-test-author', 'pilot-implementer'):
+        if stop_deadline is None and role in ('pilot-test-author', 'pilot-implementer'):
             result = prepare(data)
             if result is not None:
                 return result
@@ -341,9 +363,10 @@ def launch(args):
             refuse('route held during preparation')
         lifecycle = STATE / 'last-cli'
         lifecycle.write_text(f'start {os.getpid()}\n')
-        data.update(start=monotonic(), at=now())
+        start = monotonic()
+        data.update(start=start, at=now(), phase='worker', deadline=start + seconds)
         record(INFLIGHT, data)
-        if stopping:
+        if stop_deadline is not None:
             release(data)
             return 143
         tree = Tree([CLI, *args])
@@ -351,13 +374,15 @@ def launch(args):
         suspend()
         refuse('cannot prepare guarded invocation')
     try:
-        end = tree.wait(data['start'] + seconds)
-        if end == 'deadline':
-            return latch(data, 'worker_wall_time_exceeded', 124, tree)
-        if end == 'stop' and not tree.stop():
+        end = tree.wait(data['deadline'])
+        if end == 'deadline' or (end == 'stop' and not tree.stop()):
+            if tree.code is not None:
+                data['cli_exit_code'] = tree.code
+            if end == 'deadline':
+                return latch(data, 'worker_wall_time_exceeded', 124, tree)
             return latch(data, 'worker_stop_incomplete', 143)
     finally:
-        if not tree.empty and not stopping:
+        if not tree.empty and stop_deadline is None:
             tree.stop()
     code = tree.code
     try:
@@ -385,7 +410,7 @@ def main(args):
     STATE.mkdir(parents=True, exist_ok=True)
     with (STATE / 'lock').open('a') as lock:
         deadline = monotonic() + 2
-        while not stopping:
+        while stop_deadline is None:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
@@ -393,7 +418,7 @@ def main(args):
                 if monotonic() >= deadline:
                     refuse('another guarded invocation or recovery is active')
                 sleep(.025)
-        if stopping:
+        if stop_deadline is not None:
             return 143
         prctl(PR_SET_CHILD_SUBREAPER, 1)
         list(children())  # Verify procfs support before spending.

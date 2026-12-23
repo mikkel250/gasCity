@@ -20,8 +20,7 @@ cleanup() {
     printf 'Lifecycle exit %s: %s\n' "$rc" "$d"; exit "$rc"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-project=gascity-pilot-rehearsal
-image=$(docker image inspect "$project-city" --format '{{.Id}}'); echo "$image" > "$d/image.txt"
+image=$(bash infra/tests/cursor-guard/image); echo "$image" > "$d/image.txt"
 cid=$(docker create --pull never --init --network none --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=bind,source=$PWD/infra/tests/cursor-guard/test_pane.py,target=/test-pane.py,readonly" \
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-lifecycle-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \

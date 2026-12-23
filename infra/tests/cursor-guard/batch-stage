@@ -6,6 +6,12 @@ state=/factory/city/.gc/runtime/cursor-guard
 [[ $(jq -er .id "$state/inflight/incident.json") == "$3" ]]
 if flock -n "$state/lock" true; then exit 1; fi
 case ${FIXTURE_PREPARE:-run} in
+    blocked)
+        (while [[ ! -e /tmp/prepare-release ]]; do sleep .02; done) &
+        child=$!
+        echo "$$ $child" >/tmp/prepare-ready
+        wait "$child"
+        echo run ;;
     orphan) sleep 60 & echo $! >/tmp/prepare-child; echo run ;;
     error) echo run; exit 1 ;;
     *) printf '%s\n' "${FIXTURE_PREPARE:-run}" ;;

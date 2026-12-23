@@ -26,6 +26,8 @@ def linger(name):
 
 
 def on_term(*_):
+    if case == 'interrupted':
+        os.kill(os.getppid(), signal.SIGSTOP)
     receipts = [json.loads(p.read_text()) for p in state.glob('*/incident.json')]
     published = any(d['class'] == 'worker_wall_time_exceeded' and d['reaped_all'] is False for d in receipts)
     emit('term', published=published)
@@ -43,6 +45,13 @@ case, = sys.argv[1:]
 emit('cli')
 if case.isdigit():
     sys.exit(int(case))
+if case == 'release':
+    if not os.fork():
+        os.setsid()
+        signal.signal(signal.SIGUSR1, lambda *_: os._exit(0))
+        emit('helper')
+        signal.pause()
+    sys.exit(0)
 if case == 'abandoned':
     linger('ready')
 intermediate = os.fork()

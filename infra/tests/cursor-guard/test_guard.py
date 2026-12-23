@@ -80,6 +80,89 @@ def barrier():
         return 'ready'
 
 
+def publish_gate_hold(token):
+    pending = STATE / 'gate-pending'
+    pending.mkdir()
+    (pending / 'incident.json').write_text(json.dumps({'id': token, 'class': 'gate_infrastructure'}))
+    pending.rename(HOLD)
+
+
+def release_controls():
+    # With a long worker budget, releasing the helper should free the seat promptly.
+    EVENTS.write_text('')
+    p = subprocess.Popen([GUARD, 'release'])
+    wait(lambda: 'helper' in events() and gone(events()['cli']['pid']))
+    helper = events()['helper']
+    assert helper['sid'] != events()['cli']['sid'] and barrier() == 'busy'
+    os.kill(helper['pid'], signal.SIGUSR1)
+    assert p.wait(timeout=2) == 0 and gone(helper['pid'])
+    assert not HOLD.exists() and not INFLIGHT.exists() and barrier() == 'ready'
+
+    EVENTS.write_text('')
+    with (STATE / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        p = subprocess.Popen([GUARD, '0'])
+        wait(lambda: any(fd.resolve() == STATE / 'lock' for fd in Path(f'/proc/{p.pid}/fd').iterdir()))
+        sleep(.1)
+        assert p.poll() is None and not INFLIGHT.exists() and not events()
+    assert p.wait(timeout=2) == 0 and len(EVENTS.read_text().splitlines()) == 1 and 'cli' in events()
+    EVENTS.unlink()
+
+
+def prepare_controls():
+    ready, release = Path('/tmp/prepare-ready'), Path('/tmp/prepare-release')
+    for stop in (True, False):
+        EVENTS.write_text('')
+        ready.unlink(missing_ok=True)
+        p = subprocess.Popen([GUARD, '0'], stderr=subprocess.PIPE,
+                             env=os.environ | dict(GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='blocked'))
+        wait(lambda: ready.exists() and ready.read_text().strip())
+        parent, child = map(int, ready.read_text().split())
+        assert not gone(parent) and not gone(child) and barrier() == 'busy'
+        if stop:
+            sleep(1.1)  # Past the worker budget but still within prepare's 30 seconds.
+            assert not status()['overdue']
+            p.terminate()
+            assert p.wait(timeout=2) == 143 and not HOLD.exists()
+        else:
+            publish_gate_hold('prepare-gate')
+            release.touch()
+            assert p.wait(timeout=3) == 75 and b'route held during preparation' in p.stderr.read()
+            assert marker()['id'] == 'prepare-gate'
+            clear('prepare-gate')
+        assert gone(parent) and gone(child) and not events() and not INFLIGHT.exists()
+
+
+def signal_controls():
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        p = start('abandoned')
+        cli = events()['cli']['pid']
+        # Queue the wrapper signal before it can reap the CLI's actual HUP.
+        p.send_signal(signal.SIGSTOP)
+        wait(lambda: Path(f'/proc/{p.pid}/stat').read_text().split()[2] == 'T')
+        os.kill(cli, signal.SIGHUP)
+        wait(lambda: Path(f'/proc/{cli}/stat').read_text().split()[2] == 'Z')
+        p.send_signal(sig)
+        p.send_signal(signal.SIGCONT)
+        if sig == signal.SIGHUP:
+            assert p.wait(timeout=2) == 143 and not HOLD.exists()
+        else:
+            assert p.wait(timeout=2) == 129 and marker()['exit_code'] == 129
+            clear(marker()['id'])
+        assert not INFLIGHT.exists()
+
+    suspended = Path('/tmp/suspended')
+    suspended.unlink(missing_ok=True)
+    p = start('failed-orphan', FIXTURE_SUSPEND='hung')
+    started = monotonic()
+    p.terminate()
+    assert p.wait(timeout=2) == 1 and monotonic() - started < 2
+    assert gone(int(suspended.read_text()))
+    entry = json.loads((HOLD / 'native-suspend.log').read_text())
+    assert entry['deferred'] and not entry['ok']
+    clear(marker()['id'])
+
+
 def deadline(case, suspend=None, gate=False):
     suspended = Path('/tmp/suspended')
     suspended.unlink(missing_ok=True)
@@ -89,10 +172,7 @@ def deadline(case, suspend=None, gate=False):
     assert data['budget_seconds'] == 1 and not data['reaped_all']
     if gate:
         # Publish exactly as a concurrent gate would, while the seat is busy.
-        pending = STATE / 'gate-pending'
-        pending.mkdir()
-        (pending / 'incident.json').write_text(json.dumps({'id': 'gate-id', 'class': 'gate_infrastructure'}))
-        pending.rename(HOLD)
+        publish_gate_hold('gate-id')
     assert p.wait(timeout=14) == 124
     elapsed = monotonic() - data['start']
     assert elapsed < (13 if suspend == 'hung' else 3), (case, suspend, elapsed, events())
@@ -102,7 +182,9 @@ def deadline(case, suspend=None, gate=False):
     seen = events()
     assert {'intermediate', 'detached', 'leaf'} <= seen.keys()
     assert seen['detached']['sid'] != seen['cli']['sid']
-    if case != 'orphan':
+    if 'orphan' in case:
+        assert incident['cli_exit_code'] == int(case == 'failed-orphan') and incident['exit_code'] == 124
+    else:
         assert seen['term']['published'] and 'late' in seen
         assert 1 <= seen['term']['at'] - data['start'] < 1.5
     assert all(gone(e['pid']) for e in seen.values())
@@ -138,6 +220,8 @@ def controls():
         if failed:
             assert marker()['class'] == 'prepare_failed' and marker()['reaped_all'] is True
             clear(marker()['id'])
+    prepare_controls()
+    signal_controls()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         p = start('tree')
         started = monotonic()
@@ -155,6 +239,7 @@ def controls():
     deadline('tree', 'failed')
     deadline('tree', 'hung')
     deadline('orphan')
+    deadline('failed-orphan')
     deadline('tree', gate=True)
     EVENTS.write_text('')
     run('0', GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='orphan', expected=75, reason='prepare_failed')
@@ -169,7 +254,7 @@ def fault(case):
         sleep(1.1)
         assert status()['overdue'] is True and barrier() == 'busy'
     else:
-        wait(lambda: 'term' in events())
+        wait(lambda: 'term' in events() and Path(f'/proc/{p.pid}/stat').read_text().split()[2] == 'T')
         assert events()['term']['published'] and marker()['reaped_all'] is False
     p.kill()
     assert p.wait(timeout=2) == -signal.SIGKILL
@@ -191,6 +276,8 @@ if phase in ('missing', 'untrusted'):
     reason = 'untrusted' if phase == 'untrusted' else 'missing or invalid'
     run('0', expected=75, reason=reason + ' worker_wall_time')
     assert not EVENTS.exists() and not INFLIGHT.exists()
+elif phase == 'release':
+    release_controls()
 elif phase == 'controls':
     controls()
 elif phase == 'restarted':
