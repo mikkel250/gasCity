@@ -24,9 +24,16 @@ held-out suite or live candidate here.
 ```sh
 base=4fd72401957fad4bdd7677ab994d378e644ce267
 python3 -I infra/publisher/catalog.py --bundle-sha256 "$bundle_sha256" \
+  --suite-sha256 "$approved_suite_sha256" \
   --approved "$first" --approved "$candidate" \
   "$bundle" "$suite" "$base" "$candidate"
 ```
+
+`--suite-sha256` is required and comes from the approved plan record. The publisher
+passes it to the oracle and refuses a verdict for any other suite. Add
+`--expect-base-pass` only for an approved behavior-preserving change; a verdict
+whose recorded flag differs from yours is refused. Every oracle refusal is
+reported here as `oracle_failed`; run the [oracle](../oracle/README.md) directly for its reason.
 
 Repeat `--approved` exactly once per outgoing commit (one to sixteen). The
 command stages the bundle privately, checks its digest, imports into a clean
@@ -53,8 +60,9 @@ parent to the approved chain. It never rebases or creates commits.
   block publication, but a passing report cannot prove test quality or that
   tests actually ran. The factory's red/green gates enforce test-first workflow
   and test immutability upstream. The independent oracle decides behavior on
-  the staged bundle. Only a nonempty pass matching the base, candidate and tree
-  qualifies. `state: checked` stops here.
+  the staged bundle. Only a nonempty pass matching the base, candidate, tree,
+  suite digest and `--expect-base-pass` choice qualifies. This fixture's base has
+  no Go program, so the oracle's base check passes with any suite here. `state: checked` stops here.
 
 ## Explicit disposable publication
 

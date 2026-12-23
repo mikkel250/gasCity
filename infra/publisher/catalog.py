@@ -293,8 +293,11 @@ def integrate(files):
         raise Refused('integration_failed') from None
 
 
-def oracle_verdict(bundle, suite, base, candidate):
+def oracle_verdict(bundle, suite, base, candidate, suite_sha256, expect_base_pass):
     runner = Path(__file__).resolve().parents[1] / 'oracle/catalog.py'
+    command = [sys.executable, '-I', runner, '--suite-sha256', suite_sha256, bundle, suite, base, candidate]
+    if expect_base_pass:
+        command.append('--expect-base-pass')
     waiting = cancelled = False
 
     def stop(_signum, _frame):
@@ -310,14 +313,13 @@ def oracle_verdict(bundle, suite, base, candidate):
     with tempfile.TemporaryFile() as output:
         handlers = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
         try:
-            child = subprocess.Popen([sys.executable, '-I', runner, bundle, suite, base, candidate],
-                                     stdout=output, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            child = subprocess.Popen(command, stdout=output, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
                                      start_new_session=True)
             try:
                 waiting = True
                 if cancelled:
                     raise Refused('interrupted')
-                status = child.wait(timeout=1800)
+                status = child.wait(timeout=3600)
             except subprocess.TimeoutExpired:
                 raise Refused('oracle_timeout') from None
             finally:
@@ -357,14 +359,16 @@ def check(args, bundle, repo, result):
     result.update(scanner=SCANNER, scanned=len(inputs))
     integrate(files)
     result.update(integration=IMAGE)
-    verdict = oracle_verdict(bundle, args.suite, BASE, args.candidate)
+    verdict = oracle_verdict(bundle, args.suite, BASE, args.candidate, args.suite_sha256, args.expect_base_pass)
     if (not isinstance(verdict, dict) or verdict.get('reason') != 'pass' or verdict.get('base') != BASE
             or verdict.get('candidate') != args.candidate or verdict.get('tree') != tree
             or type(verdict.get('total')) is not int or not 0 < verdict['total'] <= 24
             or type(verdict.get('passed')) is not int or verdict['passed'] != verdict['total']
-            or not re.fullmatch(r'[0-9a-f]{64}', verdict.get('suite_sha256', ''))):
+            or verdict.get('suite_sha256') != args.suite_sha256
+            or verdict.get('expect_base_pass') is not args.expect_base_pass):
         raise Refused('oracle_failed')
-    result.update(oracle_passed=verdict['total'], suite_sha256=verdict['suite_sha256'])
+    result.update(oracle_passed=verdict['total'], suite_sha256=args.suite_sha256,
+                  expect_base_pass=args.expect_base_pass)
 
 
 def publisher_token():
@@ -524,6 +528,9 @@ def publish(repo, result):
 def run(argv):
     parser = VerdictParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--bundle-sha256', required=True)
+    parser.add_argument('--suite-sha256', required=True, help='approved suite digest')
+    parser.add_argument('--expect-base-pass', action='store_true',
+                        help='accept an oracle verdict where the base may pass the suite')
     parser.add_argument('--approved', action='append', required=True, help='one trusted SHA per commit, oldest first')
     parser.add_argument('--publish', action='store_true', help='create a fork branch and open one PR')
     parser.add_argument('bundle', type=Path)

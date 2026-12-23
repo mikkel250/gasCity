@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from test_catalog_oracle import ROOT, run_oracle
+from test_catalog_oracle import ROOT, approved, run_oracle
 
 EXPORT = ROOT / 'infra/oracle/export_candidate.py'
 CONTEXT = os.environ.get('DOCKER_CONTEXT', 'desktop-linux')
@@ -335,7 +335,7 @@ class DockerExport(ExportFixture):
         suite = self.directory / 'synthetic.json'
         suite.write_text('[{"args":[],"stdin":"","exit":0,"stdout":"","stderr":""}]')
         suite.chmod(0o600)
-        rc, verdict, stderr = run_oracle(self.output, suite, base, candidate,
+        rc, verdict, stderr = run_oracle(*approved(suite), self.output, suite, base, candidate,
                                          env=dict(os.environ, DOCKER_CONTEXT=CONTEXT))
         self.assertEqual((rc, verdict['reason'], stderr), (0, 'pass', b''), verdict)
 

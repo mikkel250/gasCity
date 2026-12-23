@@ -111,15 +111,19 @@ class Fixture(unittest.TestCase):
                         head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=pub.FORK_ID))) | self.pr_readback
         self.fail('unexpected API request')
 
-    def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None, exit_code=None):
+    def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None, suite_digest=None,
+                      expect_base_pass=False, exit_code=None):
         self.git('bundle', 'create', '--version=2', self.bundle, 'HEAD')
         digest = digest or hashlib.sha256(self.bundle.read_bytes()).hexdigest()
-        args = ['--bundle-sha256', digest, str(self.bundle), str(self.suite), base or self.base,
+        suite_digest = suite_digest or hashlib.sha256(self.suite.read_bytes()).hexdigest()
+        args = ['--bundle-sha256', digest, '--suite-sha256', suite_digest, str(self.bundle), str(self.suite), base or self.base,
                 candidate or approved[-1]]
         for sha in approved:
             args.extend(['--approved', sha])
         if publish:
             args.append('--publish')
+        if expect_base_pass:
+            args.append('--expect-base-pass')
         if exit_code is None:
             result = pub.run(args)
         else:
@@ -160,10 +164,10 @@ class PublisherTests(Fixture):
         self.integrate = self.enterContext(mock.patch.object(pub, 'integrate'))
         self.oracle = self.enterContext(mock.patch.object(pub, 'oracle_verdict', side_effect=self.verdict))
 
-    def verdict(self, bundle, suite, base, candidate):
+    def verdict(self, bundle, suite, base, candidate, suite_sha256, expect_base_pass):
         self.assertNotEqual(bundle, self.bundle)
         return dict(reason='pass', base=base, candidate=candidate, tree=self.git('rev-parse', 'HEAD^{tree}'),
-                    passed=1, total=1, suite_sha256=hashlib.sha256(suite.read_bytes()).hexdigest())
+                    passed=1, total=1, suite_sha256=suite_sha256, expect_base_pass=expect_base_pass)
 
     def test_clean_pushes_only_exact_tip_then_stops_at_open_pr(self):
         one = self.commit('fixture')
@@ -266,9 +270,30 @@ class PublisherTests(Fixture):
     def test_export_receipt_or_stale_oracle_not_a_pass(self):
         sha = self.commit('fixture')
         self.oracle.side_effect = None
-        for overrides in (dict(reason='exported'), dict(tree='1'*40), dict(candidate='1'*40), dict(total=0, passed=0)):
-            self.oracle.return_value = dict(self.verdict(None, self.suite, self.base, sha), **overrides)
-            self.refused('oracle_failed', sha)
+        digest = hashlib.sha256(self.suite.read_bytes()).hexdigest()
+        for overrides in (dict(reason='exported'), dict(tree='1'*40), dict(candidate='1'*40), dict(total=0, passed=0),
+                          dict(suite_sha256='1'*64), dict(suite_sha256=None),
+                          dict(expect_base_pass=True), dict(expect_base_pass=None)):
+            with self.subTest(overrides=overrides):
+                self.oracle.return_value = dict(self.verdict(None, self.suite, self.base, sha, digest, False), **overrides)
+                self.refused('oracle_failed', sha)
+        # The operator's flag must match in the other direction too.
+        self.oracle.return_value = self.verdict(None, self.suite, self.base, sha, digest, False)
+        result = self.run_publisher(sha, publish=False, expect_base_pass=True)
+        self.assertEqual(result['reason'], 'oracle_failed')
+
+    def test_operator_suite_digest_and_flag_reach_oracle_and_receipt(self):
+        sha = self.commit('fixture')
+        for flag in (False, True):
+            with self.subTest(flag=flag):
+                result = self.run_publisher(sha, publish=False, suite_digest='2'*64, expect_base_pass=flag)
+                self.assertEqual(self.oracle.call_args.args[-2:], ('2'*64, flag))
+                self.assertEqual((result['reason'], result['suite_sha256'], result['expect_base_pass']),
+                                 ('pass', '2'*64, flag))
+
+    def test_suite_digest_is_required(self):
+        result = pub.run(['--bundle-sha256', '1'*64, '--approved', '1'*40, 'bundle', 'suite', self.base, '1'*40])
+        self.assertEqual((result['reason'], result['state']), ('invalid_arguments', 'not_published'))
 
     def test_wrong_account_parent_drift_or_existing_ref(self):
         sha = self.commit('fixture')
@@ -552,6 +577,16 @@ class BoundaryTests(unittest.TestCase):
                     pub.integrate({'main_test.go': TEST.encode()})
                 self.assertEqual(refusal.exception.reason, 'integration_failed')
 
+    def test_oracle_command_carries_digest_and_flag_only_when_given(self):
+        for flag in (False, True):
+            with self.subTest(flag=flag), mock.patch.object(subprocess, 'Popen') as spawn:
+                spawn.return_value.wait.return_value = 1
+                with self.assertRaises(pub.Refused):
+                    pub.oracle_verdict('bundle', 'suite', 'base', 'candidate', 'digest', flag)
+                command = spawn.call_args.args[0]
+                self.assertEqual(command[command.index('--suite-sha256') + 1], 'digest')
+                self.assertEqual('--expect-base-pass' in command, flag)
+
     def test_oracle_cancellation_allows_cleanup_then_reaps(self):
         def wait(timeout):
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
@@ -563,7 +598,7 @@ class BoundaryTests(unittest.TestCase):
             child.wait.side_effect = wait
             child.poll.return_value = None
             with self.assertRaises(pub.Refused) as refusal:
-                pub.oracle_verdict('bundle', 'suite', 'base', 'candidate')
+                pub.oracle_verdict('bundle', 'suite', 'base', 'candidate', 'digest', False)
             self.assertEqual(refusal.exception.reason, 'interrupted')
             self.assertTrue(spawn.call_args.kwargs['start_new_session'])
             self.assertEqual(child.method_calls[-2:], [mock.call.terminate(), mock.call.wait(timeout=60)])
@@ -573,10 +608,10 @@ class BoundaryTests(unittest.TestCase):
         with mock.patch.object(subprocess, 'Popen') as spawn:
             child = spawn.return_value
             child.poll.return_value = None
-            child.wait.side_effect = [subprocess.TimeoutExpired('oracle', 1800),
+            child.wait.side_effect = [subprocess.TimeoutExpired('oracle', 3600),
                                       subprocess.TimeoutExpired('oracle', 60), -9]
             with self.assertRaises(pub.Refused) as refusal:
-                pub.oracle_verdict('bundle', 'suite', 'base', 'candidate')
+                pub.oracle_verdict('bundle', 'suite', 'base', 'candidate', 'digest', False)
             self.assertEqual(refusal.exception.reason, 'oracle_timeout')
             self.assertEqual(child.method_calls[-4:], [mock.call.terminate(), mock.call.wait(timeout=60),
                                                       mock.call.kill(), mock.call.wait(timeout=5)])
@@ -593,7 +628,7 @@ class BoundaryTests(unittest.TestCase):
         previous = signal.signal(signal.SIGTERM, pub.interrupted)
         self.addCleanup(signal.signal, signal.SIGTERM, previous)
         with mock.patch.object(subprocess, 'Popen', side_effect=spawn), self.assertRaises(pub.Refused) as refusal:
-            pub.oracle_verdict('bundle', 'suite', 'base', 'candidate')
+            pub.oracle_verdict('bundle', 'suite', 'base', 'candidate', 'digest', False)
         self.assertEqual(refusal.exception.reason, 'interrupted')
         self.assertIs(signal.getsignal(signal.SIGTERM), pub.interrupted)
         child.terminate.assert_called_once_with()
@@ -631,6 +666,9 @@ class DockerCanaries(Fixture):
         self.assertEqual((result['reason'], result['state']), ('pass', 'checked'), result)
         self.token.assert_not_called()
         self.api.assert_not_called()
+
+    def test_wrong_suite_is_not_a_pass(self):
+        self.refused('oracle_failed', self.commit('fixture'), publish=False, suite_digest='1' * 64)
 
     def test_large_historical_blob_refused_before_host_git(self):
         canary = self.repo / 'synthetic-canary.txt'
