@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "run_id": "run-blocked",
+  "workflow_id": "ff-blocked",
+  "profile": "catalog-fixture-v1",
+  "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "spec_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "base_commit": "1111111111111111111111111111111111111111",
+  "tool_versions": {
+    "gas_city": "1.5.1",
+    "cursor_agent": "synthetic"
+  },
+  "requested_models": {
+    "red": "composer-2.5",
+    "green": "composer-2.5"
+  },
+  "beads": [
+    "C1",
+    "C2",
+    "C3",
+    "C4",
+    "C5"
+  ],
+  "ledger": [
+    {
+      "run": "run-blocked",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C1",
+      "stage": "red",
+      "attempt_bead": "ff-blocked-1",
+      "iteration": 1,
+      "parent": "1111111111111111111111111111111111111111",
+      "commit": "000000000000000000000000000000000000001a",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-25T09:00:10Z",
+      "ended_at": "2026-12-25T09:00:13Z"
+    },
+    {
+      "run": "run-blocked",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C1",
+      "stage": "green",
+      "attempt_bead": "ff-blocked-2",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001a",
+      "commit": "000000000000000000000000000000000000001b",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-25T09:00:20Z",
+      "ended_at": "2026-12-25T09:00:23Z"
+    },
+    {
+      "run": "run-blocked",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C2",
+      "stage": "red",
+      "attempt_bead": "ff-blocked-3",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001b",
+      "commit": "000000000000000000000000000000000000001c",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-25T09:00:30Z",
+      "ended_at": "2026-12-25T09:00:33Z"
+    },
+    {
+      "run": "run-blocked",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C2",
+      "stage": "green",
+      "attempt_bead": "ff-blocked-4",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001c",
+      "commit": "000000000000000000000000000000000000001d",
+      "class": "quality_failure",
+      "check": "green:test:TestCatalog",
+      "reason": "check failed",
+      "started_at": "2026-12-25T09:00:40Z",
+      "ended_at": "2026-12-25T09:00:43Z"
+    },
+    {
+      "run": "run-blocked",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C2",
+      "stage": "green",
+      "attempt_bead": "ff-blocked-5",
+      "iteration": 2,
+      "parent": "000000000000000000000000000000000000001c",
+      "commit": "000000000000000000000000000000000000001e",
+      "class": "quality_failure",
+      "check": "green:test:TestCatalog",
+      "reason": "check failed",
+      "started_at": "2026-12-25T09:00:50Z",
+      "ended_at": "2026-12-25T09:00:53Z"
+    }
+  ],
+  "outcome": "blocked",
+  "block_reason": "C2 green exhausted",
+  "quota": {
+    "before": {
+      "captured_at": "2026-12-25T09:00:00Z",
+      "usedPercent": 66.5,
+      "resetsAt": "2027-01-06T20:26:00Z",
+      "payAsYouGo": {
+        "mode": "disabled"
+      }
+    },
+    "after": null
+  },
+  "oracle": {
+    "suite_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "batch": "not_run",
+    "beads": {}
+  },
+  "pr": null
+}
