@@ -19,7 +19,7 @@ Updated December 23, 2026. Update this section in the PR that changes an item's 
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
-| 5 (Lane B slice 1) | Guard built with a worker time limit; needs the owner's merge. Not installed in the live factory. `batch-stage prepare` is only a call point until slice 2 |
+| 5 (Lane B slice 1) | Merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Worker time-limit guard; not installed in the live factory until slice 3. `batch-stage prepare` is only a call point until slice 2 |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
@@ -88,8 +88,8 @@ My answers to the owner decisions in that file: 1 yes (I approve Catalog spec R1
 
 Start here:
 1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Its Status section replaces all older handoffs, including the Lane B ones.
-2. Items 1, 3 and 12 are done. Don't redo them.
-3. Start Lane B slice 0, W1 and Lane B slice 1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
+2. Items 1, 3, and 12 are done. Item 5 (slice 1 guard) is delivered in PR #60 (owner-merge); once that is on main, treat it as done and don't redo it or start slice 1 from origin/main. The guard is not installed in the live factory until slice 3.
+3. Start Lane B slice 0 and W1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
 
 How to run it:
 - Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each. You keep the checks, the review, the PR and the merge.
