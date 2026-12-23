@@ -1,0 +1,293 @@
+import copy
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+PLANNER = ROOT / 'infra' / 'planner'
+BASE = 'a' * 40
+
+
+def bead(id_='B1', path='new.go', **fields):
+    return {
+        'id': id_, 'title': 'Make records available', 'needs': [],
+        'files': [{'path': path, 'action': 'create'}], 'test_files': [f'{id_.lower()}_test.go'],
+        'criteria': [{'id': f'{id_}.1', 'requirements': ['R1'], 'given': 'a record', 'expect': 'one line'}],
+        'red': {'tests': ['TestRecord'], 'missing_symbols': []},
+        'consumes': [], 'produces': [], 'reads': [], 'keep': [], 'traps': [], **fields,
+    }
+
+
+class PlannerSchema2Tests(unittest.TestCase):
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.checkout = self.work / 'checkout'
+        self.checkout.mkdir()
+        self.spec = self.work / 'spec.md'
+        self.spec.write_text('# Spec\n\n- **R1.** Print `record`.\n  This is verbatim.\n', encoding='utf-8')
+        self.plan = self.work / 'plan.json'
+
+    def draft(self, *beads, **fields):
+        return {'schema': 2, 'status': 'ready', 'questions': [], 'decisions': [],
+                'spec_sha256': hashlib.sha256(self.spec.read_bytes()).hexdigest(),
+                'base_commit': BASE, 'beads': list(beads), **fields}
+
+    def run_plan(self, draft, *args, script='preflight.py', checkout=None):
+        self.plan.write_text(json.dumps(draft), encoding='utf-8')
+        return subprocess.run(
+            [sys.executable, '-B', str(PLANNER / script), '--checkout', str(checkout or self.checkout),
+             '--spec', str(self.spec), *args, str(self.plan)], capture_output=True, text=True, check=False,
+        )
+
+    def accept(self, draft, *args, **kwargs):
+        result = self.run_plan(draft, *args, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        return json.loads(result.stdout)
+
+    def reject(self, draft, *reasons, args=(), **kwargs):
+        result = self.run_plan(draft, *args, **kwargs)
+        self.assertEqual(result.returncode, 2, result)
+        self.assertEqual(result.stdout, '')
+        for reason in reasons:
+            self.assertIn(reason, result.stderr)
+
+    def test_status_spec_and_base(self):
+        ready = self.draft(bead())
+        self.accept(ready)
+        blocked = self.draft(status='blocked', questions=[{
+            'requirements': ['R1'], 'question': 'Which line?', 'choices': ['first', 'last'],
+        }])
+        self.accept(blocked)
+        for changes, reason in (
+            ({'schema': 3}, 'schema must be 2'), ({'status': 'unknown'}, 'status'),
+            ({'base_commit': 'foo'}, 'base_commit'), ({'spec_sha256': '0' * 64}, 'spec_sha256'),
+            ({'questions': blocked['questions']}, 'ready plan must have no questions'),
+            ({'status': 'blocked'}, 'blocked plan'),
+            ({'status': 'blocked', 'questions': blocked['questions']}, 'blocked plan'),
+        ):
+            with self.subTest(changes=changes):
+                self.reject({**ready, **changes}, reason)
+        self.reject({**blocked, 'questions': [{**blocked['questions'][0], 'requirements': ['R2']}]},
+                    'unknown requirement R2')
+        self.spec.write_text('- **R1.** One.\n- **R1.** Two.\n', encoding='utf-8')
+        self.reject(self.draft(bead()), 'duplicate spec requirement R1')
+        self.spec.write_text('# No requirements\n', encoding='utf-8')
+        self.reject(self.draft(bead()), 'no requirement IDs')
+
+    def test_requirement_coverage_and_vague_warning(self):
+        self.spec.write_text('- **R1.** One.\n- **R2.** Two.\n', encoding='utf-8')
+        first = bead()
+        second = bead('B2', 'other.go')
+        second['criteria'][0]['requirements'] = ['R2']
+        self.accept(self.draft(first, second))
+        self.reject(self.draft(first), 'uncovered requirements: R2')
+        second['criteria'][0]['requirements'] = ['R3']
+        self.reject(self.draft(first, second), 'unknown requirement R3')
+        second['criteria'][0]['requirements'] = ['R2']
+        second['criteria'][0]['expect'] = 'Handled correctly.'
+        result = self.run_plan(self.draft(first, second))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('warning: B2.1: vague criterion (correctly)', result.stderr)
+
+    def test_scope_and_ordered_actions(self):
+        (self.checkout / 'base.go').write_text('package base\n', encoding='utf-8')
+        first = bead()
+        second = bead('B2', needs=['B1'], files=[{'path': 'new.go', 'action': 'modify'},
+                                                {'path': 'base.go', 'action': 'modify'}])
+        self.assertEqual([b['id'] for b in self.accept(self.draft(second, first))['beads']], ['B1', 'B2'])
+        for fields, reason in (
+            ({'files': [{'path': 'base.go', 'action': 'create'}]}, 'create path exists in base'),
+            ({'files': [{'path': 'absent.go', 'action': 'modify'}]}, 'modify path does not exist'),
+            ({'files': [{'path': 'new.go', 'action': 'replace'}]}, 'action must be create or modify'),
+            ({'files': first['files']}, 'create path already created by B1'),
+            ({'needs': []}, 'unordered overlap'),
+            ({'needs': ['missing']}, 'unknown dependency'),
+            ({'test_files': ['test.go']}, 'test_files must end in _test.go'),
+            ({'test_files': ['b2_test.go', 'B2_test.go']}, 'duplicate file path'),
+            ({'files': [{'path': 'pkg', 'action': 'create'}, {'path': 'pkg/x.go', 'action': 'create'}]},
+             'scope uses a path as both file and directory'),
+            ({'files': [{'path': '../x.go', 'action': 'create'}]}, 'invalid file path'),
+        ):
+            with self.subTest(fields=fields):
+                self.reject(self.draft(first, {**second, **fields}), 'B2' if 'both file and directory' not in reason else 'pkg', reason)
+        self.reject(self.draft({**first, 'needs': ['B2']}, second), 'dependency cycle')
+        self.reject(self.draft(first, first), 'duplicate bead')
+
+    def test_protected_paths_always_refused(self):
+        self.accept(self.draft(bead(path='pkg/agent.go')))
+        for path in ('main_TEST.GO', 'pkg/testdata/notes.txt', '.GITATTRIBUTES', '.gitmodules',
+                     '.gitignore', 'pkg/go.work.sum', 'vendor/example.go', '.cursor/rules/x.mdc',
+                     '.beads/config.yaml', '.gc/config.toml', 'AGENTS.md', 'CLAUDE.md', 'City/x.toml',
+                     'profiles/x.json', 'proﬁles/x.json'):
+            with self.subTest(path=path):
+                self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path)
+
+    def test_protected_paths_require_declared_and_approved_flags(self):
+        approvals = self.work / 'approvals.json'
+        for path, flag in (('GO.MOD', 'dependencies'), ('go.sum', 'dependencies'),
+                           ('.GitHub/settings.yml', 'ci-infra'), ('.env.local', 'secrets-env'),
+                           ('ops/compose.dev.yaml', 'ci-infra'), ('Dockerfile.dev', 'ci-infra'),
+                           ('build/test.Dockerfile', 'ci-infra')):
+            with self.subTest(path=path):
+                approved = ['--approvals', str(approvals)]
+                approvals.write_text(json.dumps({'B1': [flag]}), encoding='utf-8')
+                draft = self.draft(bead(path=path, protected_path_flags=[flag]))
+                self.accept(draft, *approved)
+                self.reject(draft, 'B1', 'protected path', path, flag)
+                self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path, flag, args=approved)
+        approvals.write_text('{"B2":["dependencies"]}', encoding='utf-8')
+        first = bead(path='go.mod', protected_path_flags=['dependencies'])
+        second = bead('B2', 'other.go')
+        self.reject(self.draft(first, second), 'B1', 'protected path', 'go.mod', args=approved)
+        self.reject(self.draft(bead()), 'approvals name unknown beads: B2', args=approved)
+        self.reject(self.draft(bead(protected_path_flags=['dependencies'])), 'unapproved protected_path_flags')
+        self.reject(self.draft(bead(protected_path_flags=['made-up'])), 'unknown protected_path_flags')
+
+    def test_limits_and_exact_cli_changes(self):
+        for field, good, bad, reason in (
+            ('files', [{'path': f'{i}.go', 'action': 'create'} for i in range(3)], [], 'files must not be empty'),
+            ('files', [{'path': f'{i}.go', 'action': 'create'} for i in range(3)],
+             [{'path': f'{i}.go', 'action': 'create'} for i in range(4)], 'at most 3 files'),
+            ('criteria', [{**bead()['criteria'][0], 'id': f'B1.{i}'} for i in range(8)],
+             [{**bead()['criteria'][0], 'id': f'B1.{i}'} for i in range(9)], 'at most 8 criteria'),
+            ('traps', ['a', 'b', 'c'], ['a', 'b', 'c', 'd'], 'at most 3 traps'),
+            ('title', 'x' * 600, 'x' * 601, 'at most 600 characters'),
+            ('cli_changes', [['--flag'], [], ['two words', '']], ['--flag'], 'argument lists'),
+            ('cli_changes', [['--flag']], [['--flag'], ['--flag']], 'duplicate cli_changes'),
+            ('cli_changes', [['--flag']], [[1]], 'argument lists'),
+            ('cli_changes', [['']], [['\x00']], 'NUL'),
+        ):
+            with self.subTest(field=field, reason=reason):
+                checked = self.accept(self.draft(bead(**{field: good})))
+                if field == 'cli_changes':
+                    self.assertEqual(checked['beads'][0][field], good)
+                self.reject(self.draft(bead(**{field: bad})), reason)
+        default = self.accept(self.draft(bead()))
+        self.assertEqual(default['beads'][0]['cli_changes'], [])
+        self.reject(self.draft(bead(), bead('B2', 'b.go')), 'requires 1 to 1 beads', args=('--max-beads', '1'))
+        self.accept(self.draft(bead(), bead('B2', 'b.go')), '--max-beads', '2')
+
+    def test_reads_and_exact_ancestor_interfaces(self):
+        (self.checkout / 'base.go').write_text('package p\ntype Entry struct{}\nfunc (*Entry) Show() {}\n',
+                                               encoding='utf-8')
+        signature = 'func read() bool'
+        first = bead(produces=[{'package': '.', 'declaration': signature}])
+        middle = bead('B2', 'middle.go', needs=['B1'])
+        last = bead('B3', 'last.go', needs=['B2'], consumes=[{'from': 'B1', 'package': '.', 'declaration': signature}],
+                    reads=[{'path': 'base.go', 'symbols': ['Entry', 'Entry.Show']},
+                           {'path': 'new.go', 'symbols': ['read']}])
+        self.accept(self.draft(last, middle, first))
+        for change, reason in (
+            ({'needs': [], 'reads': []}, 'B1 is not an ancestor'),
+            ({'needs': [], 'consumes': []}, 'reads path does not exist in base or an ancestor'),
+            ({'consumes': [{**last['consumes'][0], 'declaration': 'func read( ) bool'}]}, 'does not match produces'),
+            ({'reads': [{'path': 'base.go', 'symbols': ['Entry.Missing']}]}, 'unknown reads symbol'),
+            ({'reads': [{'path': 'base.go', 'symbols': ['read']}]}, 'unknown reads symbol'),
+            ({'reads': [{'path': 'absent.go', 'symbols': []}]}, 'reads path does not exist'),
+        ):
+            self.reject(self.draft(first, middle, {**last, **change}), 'B3', reason)
+        self.reject(self.draft({**first, 'produces': [{'package': '.', 'declaration': 'func ()'}]}),
+                    'B1', 'invalid Go declaration')
+        self.reject(self.draft(first, middle, {**last, 'consumes': [{**last['consumes'][0],
+                    'declaration': signature + '\nfunc extra()'}]}), 'B3', 'invalid Go declaration')
+
+    def test_pack_marks_produced_symbols_used_by_an_ancestor_read(self):
+        first = bead(produces=[{'package': '.', 'declaration': 'func read() bool'}])
+        second = bead('B2', 'other.go', needs=['B1'], reads=[{'path': 'new.go', 'symbols': ['read']}])
+        output = self.work / 'packs'
+        self.accept(self.draft(first, second))
+        result = self.run_plan(self.draft(first, second), '--output', str(output), script='render_packs.py')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        pack = json.loads((output / 'B1.implementer.json').read_text(encoding='utf-8'))
+        self.assertIn('public-interface', pack['risk']['flags'])
+
+    def test_f11_risk_flags(self):
+        sys.path.insert(0, str(PLANNER))
+        self.addCleanup(sys.path.remove, str(PLANNER))
+        from scope import risk
+
+        for path, flag in (('.env', 'secrets-env'), ('compose.yaml', 'ci-infra'), ('Makefile', 'ci-infra'),
+                           ('go.mod', 'dependencies'), ('token.go', 'secrets-env'),
+                           ('password.go', 'secrets-env'), ('oauth.go', 'auth'), ('userAuth.go', 'auth'),
+                           ('ratelimit.go', 'rate-limiting'), ('rateLimiter.go', 'rate-limiting'),
+                           ('securityHeaders.go', 'security'), ('db/schema.go', 'migrations'),
+                           ('cursor-guard', 'factory-controls'), ('.unknown', 'top-level-dotfile')):
+            with self.subTest(path=path):
+                checked = risk([path], False)
+                self.assertIn(flag, checked['flags'])
+                self.assertNotEqual(checked['tier'], 'routine')
+        self.assertEqual(risk(['package/tokenizer.go'], False), {'tier': 'routine', 'flags': []})
+
+    def test_pack_roles_verbatim_requirements_and_approved_flags(self):
+        first = bead(path='go.mod', protected_path_flags=['dependencies'],
+                     red={'tests': ['TestRecord'], 'missing_symbols': ['newRecord']}, cli_changes=[['--record']],
+                     produces=[{'package': '.', 'declaration': 'func newRecord()'}])
+        second = bead('B2', 'src.go', needs=['B1'],
+                      consumes=[{'from': 'B1', **first['produces'][0]}])
+        approvals = self.work / 'approvals.json'
+        approvals.write_text('{"B1":["dependencies"]}', encoding='utf-8')
+        self.spec.write_bytes(b'- **R1.** Print `record`.\r\n  This is verbatim.\r\n')
+        output = self.work / 'packs'
+        self.reject(self.draft(first, second), 'B1', 'protected path', 'go.mod',
+                    args=('--output', str(output)), script='render_packs.py')
+        self.assertFalse(output.exists())
+        result = self.run_plan(self.draft(second, first), '--approvals', str(approvals), '--output', str(output),
+                               script='render_packs.py')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in output.iterdir()), [
+            'B1.implementer.json', 'B1.test-author.json', 'B2.implementer.json', 'B2.test-author.json'])
+        for role, editable in (('implementer', ['go.mod']), ('test-author', ['b1_test.go'])):
+            pack = json.loads((output / f'B1.{role}.json').read_text(encoding='utf-8'))
+            self.assertEqual(pack['role'], role)
+            self.assertEqual(pack['requirements'], [{'id': 'R1', 'text': 'Print `record`.\r\n  This is verbatim.'}])
+            self.assertEqual(pack['criteria'], first['criteria'])
+            self.assertEqual(pack['may_edit'], editable)
+            self.assertEqual(pack['red'], first['red'])
+            self.assertEqual(pack['interfaces']['must_provide'], first['produces'])
+            self.assertEqual(pack['cli_changes'], [['--record']])
+            self.assertEqual(pack['protected_path_flags'], ['dependencies'])
+            self.assertIn('public-interface', pack['risk']['flags'])
+            self.assertNotIn('excerpts', pack)
+        pack = json.loads((output / 'B2.implementer.json').read_text(encoding='utf-8'))
+        self.assertEqual(pack['interfaces']['available'], second['consumes'])
+        self.assertEqual(pack['protected_path_flags'], [])
+        self.assertNotIn('public-interface', pack['risk']['flags'])
+
+    def test_catalog_schema2_bounds_and_new_unique_root_tests(self):
+        self.spec = PLANNER / 'specs' / 'catalog-batch-v1.md'
+        draft = json.loads((PLANNER / 'catalog-batch-v2.json').read_text(encoding='utf-8'))
+        checkout = ROOT / 'pilot'
+        checked = self.accept(draft, checkout=checkout)
+        self.assertEqual([item['cli_changes'] for item in checked['beads']],
+                         [[], [], [], [], [['--batch']], [['--help']]])
+        self.reject({**draft, 'beads': draft['beads'][:4]}, 'requires 5 to 8 beads', checkout=checkout)
+        extra = [bead(f'C{i}', f'file{i}.go', red={'tests': [f'TestExtra{i}'], 'missing_symbols': []})
+                 for i in range(7, 10)]
+        self.accept({**draft, 'beads': draft['beads'] + extra[:2]}, checkout=checkout)
+        self.reject({**draft, 'beads': draft['beads'] + extra}, 'requires 5 to 8 beads', checkout=checkout)
+        for tests, reason in (([], 'exactly one new root-level'), (['x_test.go', 'y_test.go'], 'exactly one new root-level'),
+                              (['pkg/x_test.go'], 'exactly one new root-level'), (['main_test.go'], 'test file exists in base'),
+                              (['CATALOG_C2_test.go'], 'test file is shared')):
+            with self.subTest(tests=tests):
+                changed = copy.deepcopy(draft)
+                changed['beads'][0]['test_files'] = tests
+                self.reject(changed, reason, checkout=checkout)
+        for name, reason in (('TestRun', 'red test name already exists in base'),
+                             ('TestCatalogC2', 'red test name is shared')):
+            with self.subTest(name=name):
+                changed = copy.deepcopy(draft)
+                changed['beads'][0]['red']['tests'] = [name]
+                self.reject(changed, reason, checkout=checkout)
+        approvals = self.work / 'approvals.json'
+        approvals.write_text('{"C1":["dependencies"]}', encoding='utf-8')
+        self.reject(draft, 'Catalog does not allow protected path approvals',
+                    args=('--approvals', str(approvals)), checkout=checkout)
+
+
+if __name__ == '__main__':
+    unittest.main()

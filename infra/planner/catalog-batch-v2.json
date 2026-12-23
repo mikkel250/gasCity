@@ -1,0 +1,375 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "eff234cde64a1d52c461240d7e35753d7019cb1cf1813237e67aa2506b227896",
+  "base_commit": "2aff2b21b6a5fb9d9b192013db169ab83738b9b6",
+  "questions": [],
+  "decisions": [],
+  "beads": [
+    {
+      "id": "C1",
+      "title": "Extract the shared code validator",
+      "needs": [],
+      "files": [
+        {
+          "path": "main.go",
+          "action": "modify"
+        },
+        {
+          "path": "code.go",
+          "action": "create"
+        }
+      ],
+      "test_files": [
+        "catalog_c1_test.go"
+      ],
+      "criteria": [
+        {
+          "id": "C1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "Call validCatalogCode with AA-123 and aa-123; invoke the CLI with each.",
+          "expect": "The validator returns true and false, respectively. The CLI writes AA-123\\n to stdout with exit 0, and invalid catalog code: expected AA-123\\n to stderr with exit 1, respectively."
+        },
+        {
+          "id": "C1.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "Invoke the CLI with zero arguments or two arguments.",
+          "expect": "Stdout is empty; stderr is usage: catalog-check CODE\\n; exit 2."
+        },
+        {
+          "id": "C1.3",
+          "requirements": [
+            "R8"
+          ],
+          "given": "Compare imports and go.mod to the seed.",
+          "expect": "Only standard library packages are imported from outside the module and go.mod is byte-for-byte unchanged."
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCatalogC1"
+        ],
+        "missing_symbols": [
+          "validCatalogCode"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": ".",
+          "declaration": "func validCatalogCode(code string) bool"
+        }
+      ],
+      "reads": [
+        {
+          "path": "main.go",
+          "symbols": [
+            "run"
+          ]
+        },
+        {
+          "path": "main_test.go",
+          "symbols": [
+            "TestRun"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": [],
+      "cli_changes": []
+    },
+    {
+      "id": "C2",
+      "title": "Read records without validation",
+      "needs": [],
+      "files": [
+        {
+          "path": "batch.go",
+          "action": "create"
+        }
+      ],
+      "test_files": [
+        "catalog_c2_test.go"
+      ],
+      "criteria": [
+        {
+          "id": "C2.1",
+          "requirements": [
+            "R3"
+          ],
+          "given": "Call readRecords on an empty stream or on AA-123\\r\\n\\ninvalid\\r\\r\\nZZ-999.",
+          "expect": "Empty input returns zero records. The mixed input returns, in order, AA-123, the empty string, invalid\\r, and ZZ-999, with no error."
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCatalogC2"
+        ],
+        "missing_symbols": [
+          "readRecords"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": ".",
+          "declaration": "func readRecords(input io.Reader) ([]string, error)"
+        }
+      ],
+      "reads": [],
+      "keep": [],
+      "traps": [],
+      "cli_changes": []
+    },
+    {
+      "id": "C3",
+      "title": "Validate each batch record and continue after invalid input",
+      "needs": [
+        "C1",
+        "C2"
+      ],
+      "files": [
+        {
+          "path": "batch.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "catalog_c3_test.go"
+      ],
+      "criteria": [
+        {
+          "id": "C3.1",
+          "requirements": [
+            "R2",
+            "R4"
+          ],
+          "given": "Call runBatch with AA-123\\ninvalid\\n\\nZZ-999.",
+          "expect": "The shared validator is used. Stdout is AA-123\\nZZ-999\\n and stderr is line 2: invalid catalog code \"invalid\"\\nline 3: invalid catalog code \"\"\\n with return 1."
+        },
+        {
+          "id": "C3.2",
+          "requirements": [
+            "R4"
+          ],
+          "given": "Call runBatch with AB-456\\n or with empty input.",
+          "expect": "Return 0 with empty stderr for both inputs. Stdout is AB-456\\n for the first input and empty for the second."
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCatalogC3"
+        ],
+        "missing_symbols": [
+          "runBatch"
+        ]
+      },
+      "consumes": [
+        {
+          "from": "C1",
+          "package": ".",
+          "declaration": "func validCatalogCode(code string) bool"
+        },
+        {
+          "from": "C2",
+          "package": ".",
+          "declaration": "func readRecords(input io.Reader) ([]string, error)"
+        }
+      ],
+      "produces": [
+        {
+          "package": ".",
+          "declaration": "func runBatch(input io.Reader, stdout, stderr io.Writer) int"
+        }
+      ],
+      "reads": [],
+      "keep": [],
+      "traps": [],
+      "cli_changes": []
+    },
+    {
+      "id": "C4",
+      "title": "Return failure on reader or writer errors",
+      "needs": [
+        "C3"
+      ],
+      "files": [
+        {
+          "path": "batch.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "catalog_c4_test.go"
+      ],
+      "criteria": [
+        {
+          "id": "C4.1",
+          "requirements": [
+            "R5"
+          ],
+          "given": "Call runBatch with a reader that returns a complete valid record and then an unfinished record with a non-EOF error.",
+          "expect": "Return 1. The complete record is printed, and the unfinished record is neither printed nor diagnosed as invalid."
+        },
+        {
+          "id": "C4.2",
+          "requirements": [
+            "R5"
+          ],
+          "given": "Cause the first write to either stdout or stderr to fail while input still contains later records.",
+          "expect": "Return 1 without reporting any later records."
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCatalogC4"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "C3",
+          "package": ".",
+          "declaration": "func runBatch(input io.Reader, stdout, stderr io.Writer) int"
+        }
+      ],
+      "produces": [],
+      "reads": [],
+      "keep": [],
+      "traps": [],
+      "cli_changes": []
+    },
+    {
+      "id": "C5",
+      "title": "Dispatch the standalone batch invocation",
+      "needs": [
+        "C4"
+      ],
+      "files": [
+        {
+          "path": "main.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "catalog_c5_test.go"
+      ],
+      "criteria": [
+        {
+          "id": "C5.1",
+          "requirements": [
+            "R6"
+          ],
+          "given": "Invoke with only --batch and provide AA-123\\ninvalid\\n via stdin.",
+          "expect": "Stdout is AA-123\\n; stderr is line 2: invalid catalog code \"invalid\"\\n; exit 1."
+        },
+        {
+          "id": "C5.2",
+          "requirements": [
+            "R1",
+            "R6"
+          ],
+          "given": "Invoke with --batch extra or the single argument --Batch.",
+          "expect": "No stdout. With extra arguments, stderr is usage: catalog-check CODE\\n and exit 2. For --Batch alone, stderr is invalid catalog code: expected AA-123\\n and exit 1."
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCatalogC5"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "C3",
+          "package": ".",
+          "declaration": "func runBatch(input io.Reader, stdout, stderr io.Writer) int"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "main.go",
+          "symbols": [
+            "main",
+            "run"
+          ]
+        }
+      ],
+      "keep": [
+        "Keep all argument lists other than the exact standalone --batch unchanged."
+      ],
+      "traps": [],
+      "cli_changes": [
+        [
+          "--batch"
+        ]
+      ]
+    },
+    {
+      "id": "C6",
+      "title": "Print standalone help without reading stdin",
+      "needs": [
+        "C5"
+      ],
+      "files": [
+        {
+          "path": "main.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "catalog_c6_test.go"
+      ],
+      "criteria": [
+        {
+          "id": "C6.1",
+          "requirements": [
+            "R7"
+          ],
+          "given": "Invoke with only --help while stdin is open.",
+          "expect": "Stdout is usage: catalog-check CODE\\n       catalog-check --batch\\n; stderr is empty; exit 0 without reading stdin."
+        },
+        {
+          "id": "C6.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "Invoke with --help plus any other argument.",
+          "expect": "Stdout is empty; stderr is usage: catalog-check CODE\\n; exit 2."
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCatalogC6"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "main.go",
+          "symbols": [
+            "main",
+            "run"
+          ]
+        }
+      ],
+      "keep": [
+        "Keep all argument lists other than the exact standalone --help unchanged."
+      ],
+      "traps": [],
+      "cli_changes": [
+        [
+          "--help"
+        ]
+      ]
+    }
+  ]
+}
