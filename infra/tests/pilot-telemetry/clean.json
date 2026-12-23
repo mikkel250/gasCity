@@ -1,0 +1,225 @@
+{
+  "schema_version": 1,
+  "run_id": "run-clean",
+  "workflow_id": "ff-clean",
+  "profile": "catalog-fixture-v1",
+  "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "spec_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "base_commit": "1111111111111111111111111111111111111111",
+  "tool_versions": {
+    "gas_city": "1.5.1",
+    "cursor_agent": "synthetic"
+  },
+  "requested_models": {
+    "red": "composer-2.5",
+    "green": "composer-2.5"
+  },
+  "beads": [
+    "C1",
+    "C2",
+    "C3",
+    "C4",
+    "C5"
+  ],
+  "ledger": [
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C1",
+      "stage": "red",
+      "attempt_bead": "ff-clean-1",
+      "iteration": 1,
+      "parent": "1111111111111111111111111111111111111111",
+      "commit": "0000000000000000000000000000000000000018",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:00:10Z",
+      "ended_at": "2026-12-23T09:00:13Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C1",
+      "stage": "green",
+      "attempt_bead": "ff-clean-2",
+      "iteration": 1,
+      "parent": "0000000000000000000000000000000000000018",
+      "commit": "0000000000000000000000000000000000000019",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:00:20Z",
+      "ended_at": "2026-12-23T09:00:23Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C2",
+      "stage": "red",
+      "attempt_bead": "ff-clean-3",
+      "iteration": 1,
+      "parent": "0000000000000000000000000000000000000019",
+      "commit": "000000000000000000000000000000000000001a",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:00:30Z",
+      "ended_at": "2026-12-23T09:00:33Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C2",
+      "stage": "green",
+      "attempt_bead": "ff-clean-4",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001a",
+      "commit": "000000000000000000000000000000000000001b",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:00:40Z",
+      "ended_at": "2026-12-23T09:00:43Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C3",
+      "stage": "red",
+      "attempt_bead": "ff-clean-5",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001b",
+      "commit": "000000000000000000000000000000000000001c",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:00:50Z",
+      "ended_at": "2026-12-23T09:00:53Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C3",
+      "stage": "green",
+      "attempt_bead": "ff-clean-6",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001c",
+      "commit": "000000000000000000000000000000000000001d",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:01:00Z",
+      "ended_at": "2026-12-23T09:01:03Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C4",
+      "stage": "red",
+      "attempt_bead": "ff-clean-7",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001d",
+      "commit": "000000000000000000000000000000000000001e",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:01:10Z",
+      "ended_at": "2026-12-23T09:01:13Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C4",
+      "stage": "green",
+      "attempt_bead": "ff-clean-8",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001e",
+      "commit": "000000000000000000000000000000000000001f",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:01:20Z",
+      "ended_at": "2026-12-23T09:01:23Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C5",
+      "stage": "red",
+      "attempt_bead": "ff-clean-9",
+      "iteration": 1,
+      "parent": "000000000000000000000000000000000000001f",
+      "commit": "0000000000000000000000000000000000000020",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:01:30Z",
+      "ended_at": "2026-12-23T09:01:33Z"
+    },
+    {
+      "run": "run-clean",
+      "profile": "catalog-fixture-v1",
+      "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plan_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bead": "C5",
+      "stage": "green",
+      "attempt_bead": "ff-clean-10",
+      "iteration": 1,
+      "parent": "0000000000000000000000000000000000000020",
+      "commit": "0000000000000000000000000000000000000021",
+      "class": "pass",
+      "check": null,
+      "reason": "gate passed",
+      "started_at": "2026-12-23T09:01:40Z",
+      "ended_at": "2026-12-23T09:01:43Z"
+    }
+  ],
+  "outcome": "complete",
+  "block_reason": null,
+  "quota": {
+    "before": {
+      "captured_at": "2026-12-23T09:00:00Z",
+      "usedPercent": 60.25,
+      "resetsAt": "2027-01-06T20:26:00Z",
+      "payAsYouGo": {
+        "mode": "disabled"
+      }
+    },
+    "after": {
+      "captured_at": "2026-12-23T09:05:00Z",
+      "usedPercent": 62.75,
+      "resetsAt": "2027-01-06T20:26:00Z",
+      "payAsYouGo": {
+        "mode": "disabled"
+      }
+    }
+  },
+  "oracle": {
+    "suite_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "batch": "pass",
+    "beads": {
+      "C1": "pass"
+    }
+  },
+  "pr": "https://github.com/example/catalog/pull/1"
+}
