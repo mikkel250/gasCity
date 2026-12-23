@@ -9,7 +9,10 @@ ALWAYS_PROTECTED = frozenset({
     '.git', '.gitattributes', '.gitmodules', '.gitignore', 'testdata', 'vendor',
     '.cursor', '.beads', '.gc', 'agents.md', 'claude.md', 'city', 'profiles',
 })
-CONTAINER_FILE = re.compile(r'(?:docker-)?compose(?:\.[^/]+)?\.ya?ml|dockerfile(?:\.[^/]+)?|[^/]+\.dockerfile')
+CONTAINER_FILE = re.compile(
+    r'(?:[^/]*[._-])?compose(?:[._-][^/]*)?\.ya?ml'
+    r'|(?:[^/]*[._-])?(?:dockerfile|containerfile)(?:[._-][^/]*)?',
+)
 RISK_WORDS = {
     'auth': {'auth', 'authentication', 'authorization', 'login', 'session', 'sessions', 'oauth', 'oauth2'},
     'billing': {'billing', 'payment', 'payments'},

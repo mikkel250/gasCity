@@ -16,15 +16,29 @@ import subprocess
 import sys
 
 if __package__:
+    from .context_packs import context_pack_files
     from .scope import PROTECTED_PATH_FLAGS, normalized_parts, protected_path_reason, risk
 else:
+    from context_packs import context_pack_files
     from scope import PROTECTED_PATH_FLAGS, normalized_parts, protected_path_reason, risk
 
 
 CATALOG_SPEC = Path(__file__).with_name('specs') / 'catalog-batch-v1.md'
-REQUIREMENT = re.compile(r'^- \*\*(R[1-9][0-9]*)\.\*\* ([^\r\n]+(?:\r?\n(?:  |\t)[^\r\n]*)*)', re.M)
+CATALOG_HEADING = re.compile(rb'\s*#[ \t]+Catalog CLI batch\b', re.I)
+REQUIREMENT_ITEM = re.compile(r'^[ \t]*(?:[-*+]|\d+[.)])[ \t]+[*_]*R[0-9]', re.M)
+REQUIREMENT = re.compile(
+    r'^- \*\*(R[1-9][0-9]*)\.\*\* ([ \t]*[^ \t\r\n][^\r\n]*'
+    r'(?:\r?\n(?: {2}|\t)[ \t]*[^ \t\r\n][^\r\n]*)*)(?=\r?$)', re.M,
+)
+SEPARATE_PARAGRAPH = re.compile(r'(?:\r?\n[ \t]*)+\r?\n[ \t]+[^ \t\r\n]')
 VAGUE = re.compile(r'\b(?:properly|correctly|handles?)\b', re.I)
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
+# Go 1.27 internal/syslist includes historical targets that still affect filenames.
+GO_PLATFORM_SUFFIXES = frozenset('''
+    aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos
+    386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le
+    ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm
+'''.split())
 
 
 def file_parts(checkout, bead_id, path):
@@ -198,10 +212,19 @@ def texts(value, label, **limits):
 
 
 def spec_requirements(spec):
+    source = spec.decode('utf-8')
     requirements = {}
-    for key, text in REQUIREMENT.findall(spec.decode('utf-8')):
+    for item in REQUIREMENT_ITEM.finditer(source):
+        match = REQUIREMENT.match(source, item.start())
+        if not match:
+            line = source.count('\n', 0, item.start()) + 1
+            raise ValueError(f'spec line {line}: malformed requirement; use - **R1.** Requirement text')
+        key, text = match.groups()
         if key in requirements:
             raise ValueError(f'duplicate spec requirement {key}')
+        if paragraph := SEPARATE_PARAGRAPH.match(source, match.end()):
+            line = source.count('\n', 0, paragraph.end()) + 1
+            raise ValueError(f'spec line {line}: {key} has a separate paragraph; use contiguous continuation lines')
         requirements[key] = text
     if not requirements:
         raise ValueError('spec has no requirement IDs')
@@ -227,6 +250,13 @@ def cli_changes(value, bead_id):
     if len({tuple(args) for args in values}) != len(values):
         raise ValueError(f'{bead_id}: duplicate cli_changes')
     return values
+
+
+def catalog_test_filename_is_portable(name):
+    # Go ignores leading dots and underscores and tests platform tags before the first dot.
+    stem = name.split('.', 1)[0].removesuffix('_test')
+    prefix, _, suffix = stem.rpartition('_')
+    return not name.startswith(('.', '_')) and not (prefix and suffix in GO_PLATFORM_SUFFIXES)
 
 
 def path_flags(value, label):
@@ -259,6 +289,8 @@ def check_bead_fields(bead, bead_id, requirements, used_requirements, warnings):
             warnings.append(f'{id_}: vague criterion ({", ".join(vague)})')
     shape(bead['red'], f'{bead_id}: red', ('tests', 'missing_symbols'))
     tests = texts(bead['red']['tests'], f'{bead_id}: red.tests', minimum=1)
+    if 'TestMain' in tests:
+        raise ValueError(f'{bead_id}: red.tests must not name TestMain')
     if any(not name.startswith('Test') or (name[4:] and name[4].islower()) or not name.isidentifier()
            for name in tests):
         raise ValueError(f'{bead_id}: red.tests must name Go test functions')
@@ -304,6 +336,8 @@ def check_interfaces(beads, ancestors, checkout, created, base_tests):
         for read in bead['reads']:
             path = read['path']
             file_parts(checkout, bead_id, path)
+            if read['symbols'] and not path.endswith('.go'):
+                raise ValueError(f'{bead_id}: reads symbols require a .go path: {path!r}')
             if path_in_base(checkout, bead_id, path):
                 if read['symbols']:
                     requests[path] = {'Path': str(checkout / path)}
@@ -357,8 +391,8 @@ def check_interfaces(beads, ancestors, checkout, created, base_tests):
     return producers
 
 
-def preflight_schema2(draft, checkout, spec, *, min_beads=None, max_beads=None, approvals=None):
-    """Return the checked plan, spec requirements, bead risks and warnings."""
+def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None):
+    """Return the checked plan, serialized context packs and warnings."""
     shape(draft, 'plan', ('schema', 'status', 'spec_sha256', 'base_commit', 'questions', 'decisions', 'beads'))
     if type(draft['schema']) is not int or draft['schema'] != 2:
         raise ValueError('schema must be 2')
@@ -368,8 +402,10 @@ def preflight_schema2(draft, checkout, spec, *, min_beads=None, max_beads=None, 
         raise ValueError('spec_sha256 does not match the spec')
     if not isinstance(draft['base_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', draft['base_commit']):
         raise ValueError('base_commit must be a full Git commit ID')
-    requirements = spec_requirements(spec)
     catalog = spec == CATALOG_SPEC.read_bytes()
+    if not catalog and CATALOG_HEADING.match(spec.removeprefix(b'\xef\xbb\xbf')):
+        raise ValueError('Catalog spec does not match the approved version')
+    requirements = spec_requirements(spec)
     if min_beads is None:
         min_beads = 5 if catalog else 1
     if max_beads is None:
@@ -394,7 +430,7 @@ def preflight_schema2(draft, checkout, spec, *, min_beads=None, max_beads=None, 
             requirement_ids(question['requirements'], 'question', requirements)
             field_text(question['question'], 'question')
             texts(question['choices'], 'question choices', minimum=1)
-        return draft, requirements, {}, []
+        return draft, {}, []
     if questions:
         raise ValueError('ready plan must have no questions')
     if not min_beads <= len(items) <= max_beads:
@@ -411,6 +447,8 @@ def preflight_schema2(draft, checkout, spec, *, min_beads=None, max_beads=None, 
         bead_ids_folded.add(bead_id.casefold())
         check_bead_fields(bead, bead_id, requirements, used_requirements, warnings)
         changes = cli_changes(bead.get('cli_changes', []), bead_id)
+        if catalog and any(args not in (['--batch'], ['--help']) for args in changes):
+            raise ValueError(f'{bead_id}: Catalog cli_changes allows only standalone --batch or --help')
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')
         approved = requested.intersection(grants.get(bead_id, ()))
         for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=3):
@@ -433,6 +471,8 @@ def preflight_schema2(draft, checkout, spec, *, min_beads=None, max_beads=None, 
                 raise ValueError(f'{bead_id}: test_files must end in _test.go: {path!r}')
             parts = file_parts(checkout, bead_id, path)
             if catalog:
+                if not catalog_test_filename_is_portable(path):
+                    raise ValueError(f'{bead_id}: Catalog test filename must be portable: {path!r}')
                 if path_in_base(checkout, bead_id, path):
                     raise ValueError(f'{bead_id}: test file exists in base: {path!r}')
                 if parts in tests:
@@ -472,7 +512,8 @@ def preflight_schema2(draft, checkout, spec, *, min_beads=None, max_beads=None, 
     ordered = [beads[id_] for id_ in ancestors]
     risks = {id_: risk([item['path'] for item in beads[id_]['files']], id_ in shared, id_ in producers)
              for id_ in ancestors}
-    return {**draft, 'beads': ordered}, requirements, risks, warnings
+    plan = {**draft, 'beads': ordered}
+    return plan, context_pack_files(plan, requirements, risks, plan_sha256), warnings
 
 
 def unique_json_object(pairs):
@@ -486,6 +527,11 @@ def unique_json_object(pairs):
 
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_json_object)
+
+
+def read_plan(path):
+    data = path.read_bytes()
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique_json_object), hashlib.sha256(data).hexdigest()
 
 
 def plan_arguments(parser):
@@ -504,14 +550,14 @@ def target_checkout(args):
     return checkout
 
 
-def validate_schema2(args, draft, checkout):
+def validate_schema2(args, draft, checkout, plan_sha256):
     if args.spec is None:
         raise ValueError('schema 2 requires --spec')
-    plan, requirements, risks, warnings = preflight_schema2(
-        draft, checkout, args.spec.read_bytes(), min_beads=args.min_beads, max_beads=args.max_beads,
+    return preflight_schema2(
+        draft, checkout, args.spec.read_bytes(), plan_sha256=plan_sha256,
+        min_beads=args.min_beads, max_beads=args.max_beads,
         approvals=read_json(args.approvals) if args.approvals is not None else None,
     )
-    return plan, requirements, risks, warnings
 
 
 def main():
@@ -520,10 +566,10 @@ def main():
     args = parser.parse_args()
     try:
         checkout = target_checkout(args)
-        draft = read_json(args.plan)
+        draft, plan_sha256 = read_plan(args.plan)
         warnings = []
         if isinstance(draft, dict):
-            result, _, _, warnings = validate_schema2(args, draft, checkout)
+            result, _, warnings = validate_schema2(args, draft, checkout, plan_sha256)
         else:
             if any(value is not None for value in (args.spec, args.approvals, args.min_beads, args.max_beads)):
                 raise ValueError('spec, approvals and bead limits apply only to schema 2')

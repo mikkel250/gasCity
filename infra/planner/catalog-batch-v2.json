@@ -102,7 +102,7 @@
           "requirements": [
             "R3"
           ],
-          "given": "Call readRecords on an empty stream or on AA-123\\r\\n\\ninvalid\\r\\r\\nZZ-999.",
+          "given": "Call readRecords on an empty stream or on \"AA-123\\r\\n\\ninvalid\\r\\r\\nZZ-999\".",
           "expect": "Empty input returns zero records. The mixed input returns, in order, AA-123, the empty string, invalid\\r, and ZZ-999, with no error."
         }
       ],
@@ -149,7 +149,7 @@
             "R2",
             "R4"
           ],
-          "given": "Call runBatch with AA-123\\ninvalid\\n\\nZZ-999.",
+          "given": "Call runBatch with \"AA-123\\ninvalid\\n\\nZZ-999\".",
           "expect": "The shared validator is used. Stdout is AA-123\\nZZ-999\\n and stderr is line 2: invalid catalog code \"invalid\"\\nline 3: invalid catalog code \"\"\\n with return 1."
         },
         {
