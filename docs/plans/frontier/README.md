@@ -18,7 +18,8 @@ Updated December 23, 2026. Update this section in the PR that changes an item's 
 | Item | State |
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
-| 3 (S3) | [PR #55](https://github.com/mikkel250/gasCity/pull/55), built and reviewed; waiting for the owner's merge |
+| 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
+| 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
 - **Keeper code:** the commits are in PR #54's history and in `~/.local/state/gascity/archive/pr54-worker-deadline-guard.bundle`. Slice 0 reads the originals in `gasCity-lane-b`.
