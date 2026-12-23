@@ -30,6 +30,7 @@ set -eu
 export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
 base=$1
 candidate=$2
+target=$3
 mkdir /tmp/repo /tmp/src
 git init --bare --object-format=sha1 -q /tmp/repo
 cd /tmp/repo
@@ -46,11 +47,12 @@ else
     [ "$?" = 1 ] && exit 22
     exit 20
 fi
-tree=$(git rev-parse "$candidate^{tree}")
-[ "$tree" != "$(git rev-parse "$base^{tree}")" ] || exit 23
+[ "$(git rev-parse "$candidate^{tree}")" != "$(git rev-parse "$base^{tree}")" ] || exit 23
+tree=$(git rev-parse "$target^{tree}")
 # ls-tree quotes unfamiliar bytes unless asked for NULs. Use the NUL form
 # and examine raw names in bash so even names with newlines are checked.
 git ls-tree -r -z "$tree" > /tmp/paths
+program=
 while IFS= read -r -d '' entry; do
     meta=${entry%%$'\t'*}
     path=${entry#*$'\t'}
@@ -61,13 +63,20 @@ while IFS= read -r -d '' entry; do
     case "/$path" in
         */.gitattributes) exit 24 ;;
     esac
+    case "$path" in
+        */*|*_test.go) ;;
+        *.go) program=1 ;;
+    esac
 done < /tmp/paths
 git archive --format=tar "$tree" > /tmp/source.tar
 tar -xf /tmp/source.tar -C /tmp/src
 cd /tmp/src
 printf '%s\n' "$tree" >&2
+[ -n "$program" ] || exit 26
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
 go build -mod=readonly -trimpath -buildvcs=false -o /tmp/catalog . >/dev/null 2>&1 || exit 25
+# A library also builds, but to an archive that exec would hand to a shell.
+[ "$(head -c 4 /tmp/catalog)" = $'\177ELF' ] || exit 25
 exec head -c 16777217 /tmp/catalog
 '''
 # Keep case arguments out of Docker's persisted container configuration.
@@ -86,7 +95,13 @@ BUILD_FAILURES = {
     20: ('invalid_bundle', 3), 21: ('sha_mismatch', 3),
     22: ('not_descendant', 3), 23: ('no_change', 3),
     24: ('unsupported_tree', 3), 25: ('build_failed', 1),
+    26: ('build_failed', 1),
 }
+NO_PROGRAM = 26
+# The program finished or overran the output limit. Timeouts, kills and failed
+# starts can come from a slow or starved host, so they fail a candidate but are
+# not evidence that the base fails the suite.
+WRONG_ANSWERS = {'case_mismatch', 'case_output_limit'}
 
 
 class Refused(Exception):
@@ -126,7 +141,7 @@ def unique_object(pairs):
     return result
 
 
-def suite_cases(path):
+def suite_cases(path, approved_sha256):
     try:
         checkout = Path(__file__).resolve().parents[2]
         # Compare directory identity, not spelling (e.g. case-folded APFS).
@@ -139,6 +154,8 @@ def suite_cases(path):
             raw = handle.read(SUITE_LIMIT + 1)
         if len(raw) > SUITE_LIMIT:
             raise ValueError('suite too large')
+        if hashlib.sha256(raw).hexdigest() != approved_sha256:
+            raise Refused('suite_mismatch')
         cases = json.loads(raw.decode(), object_pairs_hook=unique_object)
         if not isinstance(cases, list) or not 1 <= len(cases) <= 24:
             raise ValueError('wrong case count')
@@ -159,7 +176,7 @@ def suite_cases(path):
                     raise ValueError('stream too large')
     except (ValueError, OSError, RecursionError):
         raise Refused('invalid_suite') from None
-    return cases, hashlib.sha256(raw).hexdigest()
+    return cases
 
 
 def bounded_output(command, stdin, seconds, limit, timeout_reason, limit_reason):
@@ -240,6 +257,8 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
                 raise Refused('case_timeout', 1)
             if output[0] == 137:
                 raise Refused('case_killed', 1)
+            if output[0] in (125, 126, 127):  # timeout(1) could not run the program
+                raise Refused('case_not_started', 1)
         return output
     finally:
         # A timeout terminates only the attached Docker client. Explicitly
@@ -251,27 +270,18 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
                 raise Refused('cleanup_failed')
 
 
-def evaluate(args, result):
-    if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate)):
-        raise Refused('invalid_sha')
-    result.update(base=args.base, candidate=args.candidate)
-    if args.base == args.candidate:
-        raise Refused('no_change')
-    cases, result['suite_sha256'] = suite_cases(args.suite)
-    result['total'] = len(cases)
-    try:
-        bundle = open_regular(args.bundle)
-    except (OSError, ValueError):
-        raise Refused('invalid_bundle') from None
-    with bundle:
-        status, program, metadata = sandbox(bundle, '/bin/bash', ['-c', BUILD, 'build', args.base, args.candidate])
+def build(bundle, base, candidate, target):
+    os.lseek(bundle.fileno(), 0, os.SEEK_SET)
+    status, program, metadata = sandbox(
+        bundle, '/bin/bash', ['-c', BUILD, 'build', base, candidate, target])
     tree = metadata.decode('ascii', errors='replace').rstrip('\n')
-    if SHA.fullmatch(tree):
-        result['tree'] = tree
-    if status in BUILD_FAILURES:
-        raise Refused(*BUILD_FAILURES[status])
-    if status or not program or 'tree' not in result:
-        raise Refused('infra_error')
+    return status, program, tree if SHA.fullmatch(tree) else None
+
+
+def run_suite(cases, program):
+    # Return one reason per failed case. Always run every case: stopping at a
+    # failure would turn the reported count into that case's index.
+    failures = []
     with tempfile.TemporaryDirectory(prefix='gascity-oracle-') as scratch:
         binary = Path(scratch).resolve() / 'catalog'
         binary.write_bytes(program)
@@ -284,10 +294,65 @@ def evaluate(args, result):
                 stdin.write(b''.join(field.encode() + b'\0' for field in fields))
                 stdin.write(case['stdin'])
                 stdin.seek(0)
-                actual = sandbox(stdin, '/bin/bash', ['-c', PROBE], binary=binary)
+                try:
+                    actual = sandbox(stdin, '/bin/bash', ['-c', PROBE], binary=binary)
+                except Refused as exc:
+                    if exc.status != 1:
+                        raise
+                    failures.append(exc.reason)
+                    continue
             if actual != (case['exit'], case['stdout'], case['stderr']):
-                raise Refused('case_mismatch', 1)
-            result['passed'] += 1
+                failures.append('case_mismatch')
+    return failures
+
+
+def check_base(args, bundle, cases, result):
+    status, program, tree = build(bundle, args.base, args.candidate, args.base)
+    if status == NO_PROGRAM and tree:
+        result.update(base_built=False, base_passed=0)
+        return
+    if status in BUILD_FAILURES:
+        reason = BUILD_FAILURES[status][0]
+        # The compiler can also fail for lack of resources, so an unbuildable
+        # base program says nothing about the suite.
+        raise Refused('base_build_failed' if reason == 'build_failed' else reason)
+    if status or not program or not tree:
+        raise Refused('infra_error')
+    failures = run_suite(cases, program)
+    if failures and not WRONG_ANSWERS.intersection(failures):
+        raise Refused('base_inconclusive')
+    result.update(base_built=True, base_passed=len(cases) - len(failures))
+    if not failures and not args.expect_base_pass:
+        raise Refused('suite_not_discriminating')
+
+
+def evaluate(args, result):
+    result['expect_base_pass'] = args.expect_base_pass
+    if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate)):
+        raise Refused('invalid_sha')
+    result.update(base=args.base, candidate=args.candidate)
+    if args.base == args.candidate:
+        raise Refused('no_change')
+    cases = suite_cases(args.suite, args.suite_sha256)
+    result['suite_sha256'] = args.suite_sha256
+    result['total'] = len(cases)
+    try:
+        bundle = open_regular(args.bundle)
+    except (OSError, ValueError):
+        raise Refused('invalid_bundle') from None
+    with bundle:
+        status, program, tree = build(bundle, args.base, args.candidate, args.candidate)
+        if tree:
+            result['tree'] = tree
+        if status in BUILD_FAILURES:
+            raise Refused(*BUILD_FAILURES[status])
+        if status or not program or not tree:
+            raise Refused('infra_error')
+        failures = run_suite(cases, program)
+        result['passed'] = len(cases) - len(failures)
+        if failures:
+            raise Refused(failures[0], 1)
+        check_base(args, bundle, cases, result)
 
 
 def interrupted(_signum, _frame):
@@ -295,7 +360,10 @@ def interrupted(_signum, _frame):
 
 
 def main():
-    parser = VerdictParser(description=__doc__)
+    parser = VerdictParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--suite-sha256', required=True, help='approved suite digest')
+    parser.add_argument('--expect-base-pass', action='store_true',
+                        help='behavior-preserving change: allow the base to pass the suite')
     parser.add_argument('bundle', type=Path)
     parser.add_argument('suite', type=Path)
     parser.add_argument('base', help='trusted base commit SHA')
