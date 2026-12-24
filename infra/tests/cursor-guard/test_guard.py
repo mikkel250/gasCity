@@ -13,7 +13,7 @@ STATE = Path('/factory/city/.gc/runtime/cursor-guard')
 HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 EVENTS = Path('/tmp/events')
 assert Path('/.dockerenv').exists() and Path('/opt/cursor-agent/cursor-agent').samefile('/fixtures/cursor-agent')
-os.environ.update(PATH='/fixtures:' + os.environ['PATH'], WORKER_WALL_TIME='30m')
+os.environ.update(WORKER_WALL_TIME='30m', GC_RIG='untrusted')
 
 
 def run(*args, expected=0, reason=None, **env):
@@ -93,6 +93,7 @@ def release_controls():
     EVENTS.write_text('')
     p = subprocess.Popen([GUARD, 'release'])
     wait(lambda: 'helper' in events() and gone(events()['cli']['pid']))
+    assert marker(INFLIGHT)['budget_seconds'] == 180
     helper = events()['helper']
     assert helper['sid'] != events()['cli']['sid'] and barrier() == 'busy'
     os.kill(helper['pid'], signal.SIGUSR1)
@@ -112,30 +113,37 @@ def release_controls():
 
 def prepare_controls():
     ready, release = Path('/tmp/prepare-ready'), Path('/tmp/prepare-release')
-    for stop in (True, False):
+    for action in ('stop', 'gate', 'run'):
         EVENTS.write_text('')
         ready.unlink(missing_ok=True)
+        release.unlink(missing_ok=True)
         p = subprocess.Popen([GUARD, '0'], stderr=subprocess.PIPE,
                              env=os.environ | dict(GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='blocked'))
         wait(lambda: ready.exists() and ready.read_text().strip())
         parent, child = map(int, ready.read_text().split())
         assert not gone(parent) and not gone(child) and barrier() == 'busy'
-        if stop:
+        if action != 'gate':
             sleep(1.1)  # Past the worker budget but still within prepare's 30 seconds.
             assert not status()['overdue']
+        if action == 'stop':
             p.terminate()
             assert p.wait(timeout=2) == 143 and not HOLD.exists()
-        else:
+        elif action == 'gate':
             publish_gate_hold('prepare-gate')
             release.touch()
             assert p.wait(timeout=3) == 75 and b'route held during preparation' in p.stderr.read()
             assert marker()['id'] == 'prepare-gate'
             clear('prepare-gate')
-        assert gone(parent) and gone(child) and not events() and not INFLIGHT.exists()
+        else:
+            release.touch()
+            assert p.wait(timeout=3) == 0 and not HOLD.exists()
+        assert gone(parent) and gone(child) and not INFLIGHT.exists()
+        assert set(events()) == ({'cli'} if action == 'run' else set())
 
 
 def pane_hangup_race_controls():
     p = start('abandoned')
+    assert marker(INFLIGHT)['budget_seconds'] == 3600
     cli = events()['cli']['pid']
     os.kill(cli, signal.SIGHUP)
     wait(lambda: gone(cli))
@@ -146,7 +154,8 @@ def pane_hangup_race_controls():
     cli = events()['cli']['pid']
     os.kill(cli, signal.SIGHUP)
     wait(lambda: gone(cli))
-    sleep(.35)  # An unrelated guard HUP after the correlation window is not shared.
+    sleep(.35)  # Wait from observed reap; the orphan still holds the seat.
+    assert p.poll() is None and barrier() == 'busy'
     p.send_signal(signal.SIGHUP)
     assert p.wait(timeout=2) == 129
     assert marker()['class'] == 'cli_exit_failure' and marker()['exit_code'] == 129
@@ -185,69 +194,6 @@ def prepare_stop_controls():
         assert p.wait(timeout=2) == 75
         assert marker()['class'] == 'prepare_failed' and marker()['reaped_all'] is True
         clear(marker()['id'])
-
-
-def stop_budget_controls():
-    script = r'''
-import json, os, shutil, signal, sys
-from importlib.machinery import SourceFileLoader
-from importlib.util import module_from_spec, spec_from_loader
-loader = SourceFileLoader('guard_test_module', sys.argv[1])
-module = module_from_spec(spec_from_loader(loader.name, loader))
-loader.exec_module(module)
-ns = module.__dict__
-real_tree = ns['Tree']
-real_kill = os.kill
-tree = real_tree(['/bin/sleep', '30'])
-os.kill = lambda *_: None
-assert not tree.stop() and not tree.empty
-os.kill = real_kill
-os.kill(tree.pid, signal.SIGKILL)
-while not tree.reap():
-    pass
-
-class StuckTree:
-    def __init__(self, *_args, **_kwargs):
-        self.code = None
-        self.empty = False
-    def wait(self, *_args, **_kwargs):
-        ns['stop_deadline'] = ns['monotonic']() + 1.75
-        return 'stop'
-    def stop(self):
-        return False
-    def shared_stop(self, *_args, **_kwargs):
-        return False
-
-def suspend(marker=None, recovery=False):
-    if marker:
-        name = 'recovery-suspend.log' if recovery else 'native-suspend.log'
-        (marker / name).write_text(json.dumps({'ok': False, 'deferred': True}))
-    return False
-
-ns['Tree'] = StuckTree
-ns['suspend'] = suspend
-for operation in ('prepare', 'launch'):
-    if operation == 'prepare':
-        data = ns['reserve']('stop-budget-test', 60)
-        code = ns['prepare'](data)
-    else:
-        code = ns['launch'](['0'])
-    assert code == 143
-    incident = json.loads((ns['HOLD'] / 'incident.json').read_text())
-    assert incident['class'] == 'worker_stop_incomplete' and incident['reaped_all'] is False
-    assert json.loads((ns['HOLD'] / 'native-suspend.log').read_text())['deferred'] is True
-    try:
-        ns['clear'](['clear', incident['id'], '--reason', 'offline control'])
-    except SystemExit as error:
-        assert error.code == 75
-    else:
-        raise AssertionError('incomplete stop was clearable without restart')
-    shutil.rmtree(ns['HOLD'])
-    ns['stop_deadline'] = None
-    ns['guard_signals'].clear()
-'''
-    result = subprocess.run([sys.executable, '-I', '-c', script, GUARD], capture_output=True, text=True, timeout=12)
-    assert result.returncode == 0, (result.stdout, result.stderr)
 
 
 def signal_controls():
@@ -322,6 +268,14 @@ def controls():
     for arg in ('--help', '--version', 'status'):
         run(arg)
         assert not INFLIGHT.exists() and not HOLD.exists() and not EVENTS.exists()
+    fault_file = Path('/tmp/warmup-fault')
+    for fault in ('city', 'pilot', 'hung'):
+        fault_file.write_text(fault)
+        run('0', expected=75, reason='beads store warm-up failed', GC_TEMPLATE='pilot-implementer')
+        if fault == 'hung':
+            assert gone(int(fault_file.read_text()))
+        fault_file.unlink()
+        assert not INFLIGHT.exists() and not HOLD.exists() and not EVENTS.exists()
     for code in (0, 130, 137, 143, 1, 129):
         run(str(code), expected=code)
         if code in (1, 129):
@@ -337,10 +291,9 @@ def controls():
         if failed:
             assert marker()['class'] == 'prepare_failed' and marker()['reaped_all'] is True
             clear(marker()['id'])
-    prepare_controls()
     prepare_stop_controls()
     pane_hangup_race_controls()
-    stop_budget_controls()
+    subprocess.run([sys.executable, '-I', '/fixtures/test_tree.py', GUARD], check=True, timeout=15)
     signal_controls()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         p = start('tree')
@@ -349,13 +302,24 @@ def controls():
         assert p.wait(timeout=2) == 143 and monotonic() - started < 2
         assert all(gone(e['pid']) for e in events().values()) and 'late' in events()
         assert not HOLD.exists() and not INFLIGHT.exists()
+    p = start('term-failure')
+    p.terminate()
+    assert p.wait(timeout=2) == 143 and not INFLIGHT.exists() and not HOLD.exists()
+    assert (STATE / 'last-cli').read_text().splitlines()[-1] == 'returned 1'
     # A stop during cleanup must not erase a previously observed CLI failure.
     for case, code in [('failed-orphan', 1), ('exit129-orphan', 129)]:
         p = start(case)
+        wait(lambda: marker(INFLIGHT).get('cli_exit_code') == code)
+        assert status()['cli_exit_code'] == code and barrier() == 'busy'
+        assert (STATE / 'last-cli').read_text().splitlines() == [f'start {p.pid}', f'returned {code}']
         p.terminate()
         assert p.wait(timeout=2) == code and marker()['exit_code'] == code and marker()['reaped_all']
         assert marker()['class'] == 'cli_exit_failure' and marker()['provider'] == 'cursor'
         clear(marker()['id'])
+
+
+def deadlines():
+    prepare_controls()
     deadline('tree', 'failed')
     deadline('tree', 'hung')
     deadline('orphan')
@@ -381,6 +345,12 @@ def fault(case):
     wait(lambda: gone(events()['cli']['pid']))
     if case == 'interrupted':
         assert not gone(events()['leaf']['pid'])
+    else:
+        # Only the incarnation, not elapsed time, can make this overdue on restart.
+        data = marker(INFLIGHT)
+        data['deadline'] = monotonic() + 3600
+        (INFLIGHT / 'incident.json').write_text(json.dumps(data))
+        assert not status()['overdue']
     assert barrier() == 'unproven'
     before = EVENTS.read_text()
     run('0', expected=75, reason='abandoned reservation' if case == 'abandoned' else 'route held')
@@ -400,9 +370,14 @@ elif phase == 'release':
     release_controls()
 elif phase == 'controls':
     controls()
+elif phase == 'deadlines':
+    deadlines()
 elif phase == 'restarted':
-    assert barrier() == 'ready' and status()['id'] == Path('/tmp/old-id').read_text()
-    clear(status()['id'])
+    data = status()
+    assert barrier() == 'ready' and data['id'] == Path('/tmp/old-id').read_text()
+    if data['guard'] == 'inflight':
+        assert data['overdue'] is True
+    clear(data['id'])
     assert status()['guard'] == 'clear'
 else:
     fault(phase)

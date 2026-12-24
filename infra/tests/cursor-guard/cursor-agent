@@ -52,6 +52,11 @@ if case == 'release':
         emit('helper')
         signal.pause()
     sys.exit(0)
+if case == 'term-failure':
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(1))
+    emit('ready')
+    while True:
+        signal.pause()
 if case == 'abandoned':
     linger('ready')
 intermediate = os.fork()

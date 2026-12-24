@@ -121,8 +121,67 @@ quiesce_session() {
     fi
     check_stop "$number" "$start"
 }
+# A proxy that the worker starts is an ordinary descendant. Compare PID + start
+# ticks: the supervisor may start another shared proxy once this one is gone.
+worker_proxy_test() {
+    x bash -euc '
+        guard=$1/cursor-guard probe=$2 state=$3/.gc/runtime/cursor-guard name=$4 case=$5
+        start() { awk "{print \$22}" "/proc/$1/stat" 2>/dev/null || true; }
+        same() { test "$(start "$(jq -er ".$1.pid" "$probe/$case.json")")" = "$(jq -er ".$1.start" "$probe/$case.json")"; }
+        gone() { if same "$1"; then echo "$name: $1 survived" >&2; exit 1; fi; }
+        record() { jq -ce --arg case "$case" "select(.case == \$case)" "$probe/proxies.jsonl" > "$probe/$case.json" 2>/dev/null; }
+        if [[ $case == exit-0 ]]; then
+            rc=0; timeout --preserve-status 45 "$guard" fixture-worker-proxy "$case" || rc=$?
+            record; test "$rc" = 124; gone proxy; gone server
+            "$guard" status | jq -e ".class == \"worker_wall_time_exceeded\" and .exit_code == 124 and
+                .cli_exit_code == 0 and .reaped_all == true and .guard == \"hold\""
+            test ! -e "$state/inflight"
+        else
+            "$guard" fixture-worker-proxy "$case" & pid=$!
+            until record; do
+                kill -0 "$pid"; (( SECONDS < 40 )) || { kill "$pid"; exit 1; }; sleep .1
+            done
+            same proxy; test "$(jq -r .guard "$probe/$case.json")" = "$pid"
+            test "$(ps -o ppid= -p "$(jq -r .proxy.pid "$probe/$case.json")" | tr -d " ")" = "$pid"
+            rc=0; kill -TERM "$pid"; wait "$pid" || rc=$?
+            test "$rc" = 143; gone proxy
+            # Only the imitator belongs to the seat. The real proxy has the same arguments.
+            if [[ $case == imitator ]]; then same shared; else gone server; fi
+            test ! -e "$state/inflight"; test ! -e "$state/hold"
+        fi
+        echo "PASS $name"
+    ' _ "$p" "$probe" "$city" "$1" "$2" | tee -a "$d/worker-proxy-tests.txt"
+}
 n=1; expected=2
 if [[ $mode == settled ]]; then
+    # Cold rig store in this newly created, suspended, network-none city only.
+    x bash -euc '
+        proxy="^/usr/local/bin/bd db-proxy-child --root /factory/pilot/\.beads/dolt "
+        server="^/usr/local/bin/dolt sql-server --config /factory/pilot/\.beads/dolt/config.yaml$"
+        pkill -KILL -f "$proxy"
+        pkill -KILL -f "$server" || true
+        ! pgrep -f "$proxy" || exit 1
+        timeout 25 "$1/cursor-guard" fixture-cold-proxy
+        test "$(pgrep -P 1 -f "$proxy")" = "$(cat "$2/warm-proxy")"
+        test ! -e "$3/.gc/runtime/cursor-guard/hold"
+        test ! -e "$3/.gc/runtime/cursor-guard/inflight"
+    ' _ "$p" "$probe" "$city"
+    worker_proxy_test replacement_proxy_killed_on_stop replacement
+    worker_proxy_test detached_proxy_imitator_killed_on_stop imitator
+    # Known residual, not desired behavior: a successful CLI still ends in a hold.
+    root bash -euc 'printf "%s\n" "{\"worker_wall_time\":\"10s\"}" > /opt/factory/profiles/active.json'
+    worker_proxy_test replacement_proxy_false_hold_after_exit_0 exit-0
+    python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
+    x "$p/cursor-guard" status > "$d/false-hold.json"
+    x "$p/cursor-guard" clear "$(jq -er .id "$d/false-hold.json")" --reason 'false-hold test complete; no work left' > "$d/false-hold-ack.txt"
+    x bash -euc '
+        rm "$2/warm-proxy"
+        timeout 25 "$1/cursor-guard" fixture-cold-proxy
+        test "$(pgrep -P 1 -f "^/usr/local/bin/bd db-proxy-child --root /factory/pilot/\.beads/dolt ")" = "$(cat "$2/warm-proxy")"
+        test ! -e "$3/.gc/runtime/cursor-guard/hold"
+        test ! -e "$3/.gc/runtime/cursor-guard/inflight"
+        echo "PASS launch_after_clear_warms_shared_proxy"
+    ' _ "$p" "$probe" "$city" | tee -a "$d/worker-proxy-tests.txt"
     # First-use comparison: let native GC materialize its own hook in the
     # scratch workdir. Never invent a hook or warm a real account this way.
     gc_test resume --json > "$d/calibration-resume.json"

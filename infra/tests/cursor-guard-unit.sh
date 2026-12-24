@@ -40,7 +40,7 @@ MOCK
         -e GC_GUARD_UNIT_DISPOSABLE=1 \
         --mount "type=bind,source=$PWD/infra/tests/cursor-guard-unit.sh,target=/test.sh,readonly" \
         --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
-        --mount "type=bind,source=$fixtures/gc,target=/tmp/mock-bin/gc,readonly" \
+        --mount "type=bind,source=$fixtures/gc,target=/usr/local/bin/gc,readonly" \
         --mount "type=bind,source=$fixtures/cursor-agent,target=/opt/cursor-agent/cursor-agent,readonly" \
         "$image" /test.sh --inside)
     python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
@@ -48,8 +48,7 @@ MOCK
     exit $?
 fi
 [[ -f /.dockerenv && ${GC_GUARD_UNIT_DISPOSABLE:-} == 1 ]] || exit 2
-# Only this disposable container's CLI and GC PATH are replaced. No live mounts.
-export PATH="/tmp/mock-bin:$PATH"
+# Only this disposable container's CLI and GC are replaced. No live mounts.
 guard=/opt/factory/pilot-workflow/cursor-guard
 state=/factory/city/.gc/runtime/cursor-guard
 passed=0

@@ -8,6 +8,7 @@ wf=/opt/factory/pilot-workflow
 cid=$(docker create --pull never --network none --init --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/cursor-guard,readonly" \
     --mount "type=bind,source=$tests,target=/fixtures,readonly" \
+    --mount "type=bind,source=$tests/gc,target=/usr/local/bin/gc,readonly" \
     --mount "type=bind,source=$tests/batch-stage,target=$wf/batch-stage,readonly" \
     --mount "type=bind,source=$tests/cursor-agent,target=/opt/cursor-agent/cursor-agent,readonly" \
     --entrypoint sleep "$image" infinity)
@@ -31,11 +32,15 @@ for value in '{}' '{"worker_wall_time":null}' '{"worker_wall_time":"0s"}' '{"wor
     profile "$value"
     phase missing
 done
-profile '{"worker_wall_time":"1s"}'
-docker exec -u 0 "$cid" chmod 0666 /opt/factory/profiles/active.json
-phase untrusted
+profile '{"worker_wall_time":"1h"}'
+for mode in 0664 0646; do
+    docker exec -u 0 "$cid" chmod "$mode" /opt/factory/profiles/active.json
+    phase untrusted
+done
 docker exec -u 0 "$cid" chmod 0644 /opt/factory/profiles/active.json
 phase controls
+profile '{"worker_wall_time":"1s"}'
+phase deadlines
 for fault in abandoned interrupted; do
     phase "$fault"
     docker restart --timeout 1 "$cid" >/dev/null

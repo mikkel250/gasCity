@@ -5,12 +5,16 @@ set -eu
 state=/factory/city/.gc/runtime/cursor-guard
 [[ $(jq -er .id "$state/inflight/incident.json") == "$3" ]]
 if flock -n "$state/lock" true; then exit 1; fi
+publish_pid() {
+    echo "$$" >/tmp/prepare-pid.tmp
+    mv /tmp/prepare-pid.tmp /tmp/prepare-pid
+}
 case ${FIXTURE_PREPARE:-run} in
     signal)
-        echo "$$" >/tmp/prepare-pid
+        publish_pid
         sleep 60 ;;
     failed-orphan)
-        echo "$$" >/tmp/prepare-pid
+        publish_pid
         sleep 60 &
         echo fail
         exit 1 ;;
