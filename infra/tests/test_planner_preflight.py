@@ -25,9 +25,9 @@ class PlannerPreflightTests(unittest.TestCase):
         self.plan.write_text(json.dumps(plan), encoding='utf-8')
         return self.run_preflight()
 
-    def run_preflight(self):
+    def run_preflight(self, *args):
         return subprocess.run(
-            [sys.executable, str(PLANNER / 'preflight.py'), '--checkout', str(self.checkout), str(self.plan)],
+            [sys.executable, str(PLANNER / 'preflight.py'), '--checkout', str(self.checkout), *args, str(self.plan)],
             capture_output=True, text=True, check=False,
         )
 
@@ -103,6 +103,16 @@ class PlannerPreflightTests(unittest.TestCase):
         (self.checkout / 'directory').mkdir()
         self.reject([bead('A', 'directory')], 'not a file')
         self.reject([bead('A', 'future', 'future/a.go')], 'file and directory')
+
+    def test_schema1_refuses_schema2_options(self):
+        self.accept([bead('A', 'app.go')])
+        for flag, value in (('--spec', 'spec.md'), ('--approvals', 'approvals.json'),
+                            ('--min-beads', '1'), ('--max-beads', '8')):
+            with self.subTest(flag=flag):
+                result = self.run_preflight(flag, value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn('spec, approvals and bead limits apply only to schema 2', result.stderr)
+                self.assertEqual(result.stdout, '')
 
     def test_schema1_implementation_paths_cannot_receive_protected_path_grants(self):
         self.accept([bead('A', 'app.go')])

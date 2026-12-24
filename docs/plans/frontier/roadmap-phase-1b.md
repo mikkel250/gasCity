@@ -100,7 +100,7 @@ Change these only by editing this section in the same PR.
 |---|---|---|
 | Plan | Schema 2 from `phase-2-design.md` §5.4. For Catalog: 5 to 8 beads, exactly one new root-level test file each. Adds `cli_changes` per bead. | W1 |
 | Judging rules | Given plan, bead, stage, parent and commit: pass, quality failure or infrastructure failure, with a stable check identifier. Runs in the factory and, for A2, on the host | W2 |
-| Protected paths | One importable rule for files no implementer may own | W1 |
+| Protected paths | Importable rules for files no implementer may own and directories no test author may write in | W1 |
 | Oracle call | The expected suite SHA-256 is required; the base must fail the suite | S3 |
 | Lineage verdict | Host-side JSON for one candidate and plan hash, with the bead-to-commit map | A2 |
 | Ledger record | As in `lane-b-design.md`, plus `plan_sha256`, `bead`, start and end time | W3, slice 2 |
@@ -193,9 +193,9 @@ Read: AGENTS.md; docs/plans/frontier/roadmap-phase-1b.md ("Shared contracts", "P
 
 Acceptance:
 - infra/planner/specs/catalog-batch-v1.md holds R1-R8 exactly as the owner approved them.
-- Preflight accepts schema 2 plans with the section 5.5 checks. For Catalog it also requires 5 to 8 beads and exactly one new root-level *_test.go file per bead, never shared. Bead limits are parameters, since Phase 2 uses different ones.
+- Preflight accepts schema 2 plans with the section 5.5 checks. For Catalog it also requires 5 to 8 beads and exactly one new root-level *_test.go file per bead, never shared. Bead limits are parameters, since Phase 2 uses different ones. Plans on the Catalog seed commit, and specs with a Catalog heading, must use the approved spec bytes.
 - A small command writes one pack per bead and role: requirement text copied from the spec, criteria, editable paths, expected tests and missing symbols, interfaces and risk flags. No code excerpts.
-- Audit F5: the "always refused" paths are refused in `files` with "protected path", the bead and the path. The "explicit flag" paths are refused unless the bead carries that flag, which appears in the pack. Matching is case-folded and Unicode-normalized like the existing alias check. `test_files` has its own rule: only *_test.go. The rule is one importable function, because W2 and A2 use it too.
+- Audit F5: the "always refused" paths are refused in `files` with "protected path", the bead and the path. The "explicit flag" paths are refused unless the bead carries that flag, which appears in the pack. Matching is case-folded and Unicode-normalized like the existing alias check. `test_files` has its own rule: only *_test.go, and never under an "always refused" directory. Each rule is one importable function in `infra/planner/scope.py` (`protected_path_reason` and `protected_test_path_reason`), because W2 and A2 use them too.
 - Audit F11: camelCase names are split, and every path listed there gets a flag, with a table test.
 - infra/planner/catalog-batch.json is also available as a schema 2 plan that passes. Schema 1 and the catalog-batch rehearsal keep working (run good and c6).
 - One addition to schema 2: each bead has `cli_changes`, a list of exact argument lists whose behavior it may change, empty by default. For Catalog, C5 has `["--batch"]` and C6 has `["--help"]`. W2 requires every other invocation to match the parent. Update section 5.4 of the Phase 2 design in the same PR.

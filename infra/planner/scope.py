@@ -7,7 +7,8 @@ import unicodedata
 PROTECTED_PATH_FLAGS = frozenset({'dependencies', 'secrets-env', 'ci-infra'})
 ALWAYS_PROTECTED = frozenset({
     '.git', '.gitattributes', '.gitmodules', '.gitignore', 'testdata', 'vendor',
-    '.cursor', '.beads', '.gc', 'agents.md', 'claude.md', 'city', 'profiles',
+    '.cursor', '.cursorrules', '.cursorignore', '.agents', '.claude', '.codex', '.grok',
+    '.beads', '.gc', 'agents.md', 'claude.md', 'claude.local.md', 'city', 'profiles',
 })
 CONTAINER_FILE = re.compile(
     r'(?:[^/]*[._-])?compose(?:[._-][^/]*)?\.ya?ml'
@@ -46,16 +47,24 @@ def conditional_path_flags(parts):
     return flags
 
 
+def always_protected(parts):
+    return bool(ALWAYS_PROTECTED.intersection(parts)) or any(part.startswith('go.work') for part in parts)
+
+
 def protected_path_reason(path, approved_flags=()):
     """Return a refusal for an implementation path, using only trusted grants."""
     parts = normalized_parts(path)
-    if (ALWAYS_PROTECTED.intersection(parts) or parts[-1].endswith('_test.go')
-            or any(part.startswith('go.work') for part in parts)):
+    if always_protected(parts) or parts[-1].endswith('_test.go'):
         return 'protected path'
     missing = conditional_path_flags(parts).difference(approved_flags)
     if missing:
         return f'protected path (requires approved {", ".join(sorted(missing))})'
     return None
+
+
+def protected_test_path_reason(path):
+    """Return a refusal for a *_test.go path under a protected directory; no grant applies."""
+    return 'protected path' if always_protected(normalized_parts(path)[:-1]) else None
 
 
 def risk(files, shared, public_interface=False):

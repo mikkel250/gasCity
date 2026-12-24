@@ -18,22 +18,41 @@ import unicodedata
 
 if __package__:
     from .context_packs import context_pack_files
-    from .scope import PROTECTED_PATH_FLAGS, normalized_parts, protected_path_reason, risk
+    from .scope import (
+        PROTECTED_PATH_FLAGS, normalized_parts, protected_path_reason, protected_test_path_reason, risk,
+    )
 else:
     from context_packs import context_pack_files
-    from scope import PROTECTED_PATH_FLAGS, normalized_parts, protected_path_reason, risk
+    from scope import (
+        PROTECTED_PATH_FLAGS, normalized_parts, protected_path_reason, protected_test_path_reason, risk,
+    )
 
 
 CATALOG_SPEC = Path(__file__).with_name('specs') / 'catalog-batch-v1.md'
-CATALOG_HEADING = re.compile(rb'\s*#[ \t]+Catalog CLI batch\b', re.I)
-REQUIREMENT_ITEM = re.compile(r'^[ \t]*(?:[-*+]|\d+[.)])[ \t]+[*_]*R[0-9]', re.M)
+CATALOG_BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
+# Matches the start of NFKC-normalized, case-folded heading text.
+CATALOG_TITLE = re.compile(r'\s*catalog\s+cli\s+batch(?:v?\d|(?![^\W_]))')
+HTML_HEADING = re.compile(r'</?h[1-6](?![^\s/>])', re.I)
+HTML_BREAK = re.compile(r'<br(?![^\s/>])', re.I)
+# Tags and comment openers at the start of a line. Quoted attribute values may contain >.
+LEADING_HTML = re.compile(
+    r'''^(?:[^\S\n]*<(?:!--|!\[CDATA\[|\?|(?:=\s*"[^"]*"|=\s*'[^']*'|[^>])*+>))+[^\S\n]*''', re.M,
+)
+REQUIREMENT_LIKE = re.compile(
+    r'^[ \t]*(?:(?:[-*+]|\d+[.)]|\[[ xX]\]|#{1,6})[ \t]+|>[ \t]*)*[*_`]*R[0-9]', re.M,
+)
+REQUIREMENT_BOUNDARY = re.compile(r'(?:[-*+]|\d+[.)]|#{1,6})(?:[ \t]|$)')
+NEXT_SPEC_LINE = re.compile(r'\r?\n([^\r\n]*)')
 REQUIREMENT = re.compile(
     r'^- \*\*(R[1-9][0-9]*)\.\*\* ([ \t]*[^ \t\r\n][^\r\n]*'
     r'(?:\r?\n(?: {2}|\t)[ \t]*[^ \t\r\n][^\r\n]*)*)(?=\r?$)', re.M,
 )
 SEPARATE_PARAGRAPH = re.compile(r'(?:\r?\n[ \t]*)+\r?\n[ \t]+[^ \t\r\n]')
+CATALOG_CLI_REQUIREMENTS = {'--batch': 'R6', '--help': 'R7'}
 VAGUE = re.compile(r'\b(?:properly|correctly|handles?)\b', re.I)
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
+# Leave room for the role and extension in each schema 2 pack filename.
+MAX_PACK_BEAD_ID_LENGTH = 128
 # Go 1.27 internal/syslist includes historical targets that still affect filenames.
 GO_PLATFORM_SUFFIXES = frozenset('''
     aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 windows zos
@@ -66,8 +85,10 @@ def go_identifier(name):
 
 def go_test_func_name(name):
     """Match Go's test-name and identifier rules, not Python's isidentifier/islower."""
-    if not name.startswith('Test') or len(name) <= 4:
+    if not name.startswith('Test'):
         return False
+    if name == 'Test':
+        return True
     first = name[4]
     if 'a' <= first <= 'z' or unicodedata.category(first) == 'Ll':
         return False
@@ -259,10 +280,61 @@ def texts(value, label, **limits):
     return result
 
 
+def heading_text(tokens):
+    """Return the plain text an inline Markdown token list renders to."""
+    parts = []
+    for token in tokens:
+        if token.type in ('text', 'text_special', 'code_inline'):
+            parts.append(token.content)
+        elif token.type == 'image':
+            parts.append(heading_text(token.children or ()))  # None when alt is empty.
+        elif token.type in ('softbreak', 'hardbreak') or (
+                token.type == 'html_inline' and HTML_BREAK.match(token.content)):
+            parts.append(' ')
+    return ''.join(parts)
+
+
+def has_catalog_heading(spec):
+    try:
+        from markdown_it import MarkdownIt
+    except ImportError as exc:
+        raise ValueError('cannot check spec headings: install infra/planner/requirements.txt') from exc
+    # The parser silently skips content nested deeper than maxNesting.
+    markdown = MarkdownIt('commonmark', {'maxNesting': sys.maxsize}).enable('strikethrough')
+    source = spec.decode('utf-8', errors='replace').removeprefix('\ufeff')
+    # Fenced and HTML content is scanned too, because spec_requirements reads requirements there.
+    pending = [source.replace('\r\n', '\n').replace('\r', '\n')]
+    seen = set()
+    while pending:
+        text = pending.pop()
+        if text in seen:
+            continue
+        seen.add(text)
+        try:
+            tokens = markdown.parse(text)
+        except RecursionError as exc:
+            raise ValueError('spec Markdown is nested too deeply to check') from exc
+        for index, token in enumerate(tokens):
+            if token.type == 'fence':
+                pending.append(token.content)
+            elif token.type == 'html_block':
+                # Scan text that shares a line with a tag, and the lines below the opening one.
+                # The added > keeps unclosed tags from each rescanning the rest of the block.
+                pending += LEADING_HTML.sub('', token.content + '\n>'), token.content.partition('\n')[2]
+            for html in (token, *(token.children or ())):
+                if html.type in ('html_block', 'html_inline') and HTML_HEADING.search(html.content):
+                    raise ValueError('spec must not contain raw HTML headings; use Markdown headings')
+            if token.type == 'heading_open':
+                title = unicodedata.normalize('NFKC', heading_text(tokens[index + 1].children)).casefold()
+                if CATALOG_TITLE.match(title):
+                    return True
+    return False
+
+
 def spec_requirements(spec):
     source = spec.decode('utf-8')
     requirements = {}
-    for item in REQUIREMENT_ITEM.finditer(source):
+    for item in REQUIREMENT_LIKE.finditer(source):
         match = REQUIREMENT.match(source, item.start())
         if not match:
             line = source.count('\n', 0, item.start()) + 1
@@ -273,6 +345,11 @@ def spec_requirements(spec):
         if paragraph := SEPARATE_PARAGRAPH.match(source, match.end()):
             line = source.count('\n', 0, paragraph.end()) + 1
             raise ValueError(f'spec line {line}: {key} has a separate paragraph; use contiguous continuation lines')
+        if next_line := NEXT_SPEC_LINE.match(source, match.end()):
+            following = next_line[1].strip(' \t')
+            if following and not (REQUIREMENT_BOUNDARY.match(following) or REQUIREMENT_LIKE.match(following)):
+                line = source.count('\n', 0, next_line.start(1)) + 1
+                raise ValueError(f'spec line {line}: {key} has an unindented continuation; use contiguous continuation lines')
         requirements[key] = text
     if not requirements:
         raise ValueError('spec has no requirement IDs')
@@ -300,6 +377,12 @@ def cli_changes(value, bead_id):
     return values
 
 
+def go_ignores_test_path(path):
+    # go test ./... skips testdata, and names beginning with a dot or underscore.
+    parts = path.split('/')
+    return 'testdata' in parts[:-1] or any(part.startswith(('.', '_')) for part in parts)
+
+
 def catalog_test_filename_is_portable(name):
     # Go ignores leading dots and underscores and tests platform tags before the first dot.
     stem = name.split('.', 1)[0].removesuffix('_test')
@@ -314,22 +397,23 @@ def path_flags(value, label):
     return flags
 
 
-def check_bead_fields(bead, bead_id, requirements, used_requirements, warnings):
+def check_bead_fields(bead, bead_id, requirements, warnings):
     shape(bead, bead_id, ('id', 'title', 'needs', 'files', 'test_files', 'criteria', 'red',
                          'consumes', 'produces', 'reads', 'keep', 'traps'), ('cli_changes', 'protected_path_flags'))
-    field_text(bead['id'], f'{bead_id}: id')
+    if len(bead_id) > MAX_PACK_BEAD_ID_LENGTH:
+        raise ValueError(f'bead ID must be at most {MAX_PACK_BEAD_ID_LENGTH} characters: {bead_id!r}')
     field_text(bead['title'], f'{bead_id}: title')
     texts(bead['needs'], f'{bead_id}: needs')
     texts(bead['keep'], f'{bead_id}: keep')
     texts(bead['traps'], f'{bead_id}: traps', maximum=3)
-    criteria_ids = set()
+    criteria_ids, bead_requirements = set(), set()
     for criterion in array(bead['criteria'], f'{bead_id}: criteria', minimum=1, maximum=8):
         shape(criterion, f'{bead_id}: criterion', ('id', 'requirements', 'given', 'expect'))
         id_ = field_text(criterion['id'], f'{bead_id}: criterion id')
         if id_ in criteria_ids:
             raise ValueError(f'{bead_id}: duplicate criterion {id_}')
         criteria_ids.add(id_)
-        used_requirements.update(requirement_ids(criterion['requirements'], id_, requirements))
+        bead_requirements.update(requirement_ids(criterion['requirements'], id_, requirements))
         given = field_text(criterion['given'], f'{id_}: given')
         expect = field_text(criterion['expect'], f'{id_}: expect')
         vague = sorted({word.lower() for word in VAGUE.findall(f'{given} {expect}')})
@@ -356,6 +440,7 @@ def check_bead_fields(bead, bead_id, requirements, used_requirements, warnings):
         shape(read, f'{bead_id}: reads', ('path', 'symbols'))
         field_text(read['path'], f'{bead_id}: reads.path')
         texts(read['symbols'], f'{bead_id}: reads.symbols')
+    return bead_requirements
 
 
 def parse_go(requests):
@@ -373,7 +458,27 @@ def parse_go(requests):
     return dict(zip(requests, json.loads(result.stdout), strict=True))
 
 
-def check_interfaces(beads, ancestors, checkout, created, base_tests):
+def base_test_files(checkout, directories):
+    for directory in sorted(directories):
+        root = checkout / directory
+        if not root.is_dir():
+            continue  # The plan may create the directory.
+        for entry in sorted(root.iterdir()):
+            if entry.name.endswith('_test.go'):
+                path = entry.relative_to(checkout).as_posix()
+                file_parts(checkout, 'base tests', path)
+                path_in_base(checkout, 'base tests', path)
+                if not go_ignores_test_path(entry.name):
+                    yield path
+
+
+def directory_parts(path):
+    return normalized_parts(Path(path).parent.as_posix())
+
+
+def check_interfaces(beads, ancestors, checkout, created):
+    base_tests = list(base_test_files(checkout, {Path(path).parent for bead in beads.values()
+                                                 for path in bead['test_files']}))
     requests = {path: {'Path': str(checkout / path)} for path in base_tests}
     for bead in beads.values():
         bead_id = bead['id']
@@ -391,11 +496,13 @@ def check_interfaces(beads, ancestors, checkout, created, base_tests):
             elif created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: reads path does not exist in base or an ancestor: {path!r}')
     parsed = parse_go(requests)
-    existing_tests = set()
+    existing_tests = defaultdict(set)
     for path in base_tests:
         if parsed[path].get('error'):
             raise ValueError(f'cannot parse base test file {path!r}: {parsed[path]["error"]}')
-        existing_tests.update(parsed[path]['symbols'])
+        existing_tests[directory_parts(path)].update(parsed[path]['symbols'])
+    planned_tests = defaultdict(set)
+    symbol_producers = {}
     producers = set()
     for bead in beads.values():
         bead_id = bead['id']
@@ -403,6 +510,23 @@ def check_interfaces(beads, ancestors, checkout, created, base_tests):
             declaration = item['declaration']
             if error := parsed['declaration', declaration].get('error'):
                 raise ValueError(f'{bead_id}: invalid Go declaration {declaration!r}: {error}')
+        go_directories = {Path(entry['path']).parent.as_posix() for entry in bead['files']
+                          if entry['path'].endswith('.go')}
+        produced_symbols = set()
+        for item in bead['produces']:
+            package = item['package']
+            if package not in go_directories:
+                raise ValueError(f'{bead_id}: produces package {package!r} has no writable .go file')
+            for symbol in parsed['declaration', item['declaration']]['symbols']:
+                key = (package, symbol)
+                if key in symbol_producers:
+                    raise ValueError(f'{bead_id}: duplicate produced symbol {symbol!r} in {package!r}; '
+                                     f'already declared by {symbol_producers[key]}')
+                symbol_producers[key] = bead_id
+                produced_symbols.add(symbol)
+        for symbol in bead['red']['missing_symbols']:
+            if symbol not in produced_symbols:
+                raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which is not produced by this bead')
         for consumed in bead['consumes']:
             parent = consumed['from']
             if parent not in ancestors[bead_id]:
@@ -432,9 +556,14 @@ def check_interfaces(beads, ancestors, checkout, created, base_tests):
                 if symbol not in ancestor_symbols:
                     raise ValueError(f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}')
                 producers.update(ancestor_symbols[symbol])
-        for name in bead['red']['tests']:
-            if name in existing_tests:
-                raise ValueError(f'{bead_id}: red test name already exists in base: {name}')
+        for directory in sorted({directory_parts(path) for path in bead['test_files']}):
+            planned = planned_tests[directory]
+            for name in bead['red']['tests']:
+                if name in planned:
+                    raise ValueError(f'{bead_id}: red test name is shared in {"/".join(directory)!r}: {name}')
+                if name in existing_tests[directory]:
+                    raise ValueError(f'{bead_id}: red test name already exists in base: {name}')
+                planned.add(name)
     return producers
 
 
@@ -450,7 +579,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
     if not isinstance(draft['base_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', draft['base_commit']):
         raise ValueError('base_commit must be a full Git commit ID')
     catalog = spec == CATALOG_SPEC.read_bytes()
-    if not catalog and CATALOG_HEADING.match(spec.removeprefix(b'\xef\xbb\xbf')):
+    if not catalog and (draft['base_commit'] == CATALOG_BASE or has_catalog_heading(spec)):
         raise ValueError('Catalog spec does not match the approved version')
     requirements = spec_requirements(spec)
     if min_beads is None:
@@ -483,16 +612,25 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
     beads = {}
     owners = defaultdict(set)
     used_requirements, warnings = set(), []
-    tests, test_names, spellings, bead_ids_folded = {}, set(), {}, set()
+    tests, spellings, bead_ids_folded = {}, {}, set()
+    catalog_changes = set()
     for bead in items:
         bead_id = add_bead(beads, bead)
         if bead_id.casefold() in bead_ids_folded:
             raise ValueError(f'duplicate bead ID (case alias): {bead_id}')
         bead_ids_folded.add(bead_id.casefold())
-        check_bead_fields(bead, bead_id, requirements, used_requirements, warnings)
+        bead_requirements = check_bead_fields(bead, bead_id, requirements, warnings)
+        used_requirements.update(bead_requirements)
         changes = cli_changes(bead.get('cli_changes', []), bead_id)
-        if catalog and any(args not in (['--batch'], ['--help']) for args in changes):
-            raise ValueError(f'{bead_id}: Catalog cli_changes allows only standalone --batch or --help')
+        if catalog:
+            for args in changes:
+                if len(args) != 1 or args[0] not in CATALOG_CLI_REQUIREMENTS:
+                    raise ValueError(f'{bead_id}: Catalog cli_changes allows only standalone --batch or --help')
+                flag = args[0]
+                requirement = CATALOG_CLI_REQUIREMENTS[flag]
+                if requirement not in bead_requirements:
+                    raise ValueError(f'{bead_id}: Catalog cli_changes for {flag} must cover {requirement}')
+                catalog_changes.add(flag)
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')
         approved = requested.intersection(grants.get(bead_id, ()))
         for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=3):
@@ -522,12 +660,12 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 if parts in tests:
                     raise ValueError(f'{bead_id}: test file is shared with {tests[parts]}: {path!r}')
                 tests[parts] = bead_id
+            elif go_ignores_test_path(path):
+                raise ValueError(f'{bead_id}: Go ignores test path {path!r}')
+            if reason := protected_test_path_reason(path):
+                raise ValueError(f'{bead_id}: {reason}: {path!r}')
+            path_in_base(checkout, bead_id, path)  # Refuse aliases of base entries.
             add_owner(owners, parts, bead_id, path)
-        if catalog:
-            for name in bead['red']['tests']:
-                if name in test_names:
-                    raise ValueError(f'{bead_id}: red test name is shared: {name}')
-                test_names.add(name)
         beads[bead_id] = {**bead, 'cli_changes': changes, 'protected_path_flags': sorted(approved)}
 
     if grants.keys() - beads.keys():
@@ -536,6 +674,8 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
     shared = shared_ownership(owners, ancestors)
     if missing := requirements.keys() - used_requirements:
         raise ValueError(f'uncovered requirements: {", ".join(sorted(missing))}')
+    if catalog and (missing_flags := CATALOG_CLI_REQUIREMENTS.keys() - catalog_changes):
+        raise ValueError(f'Catalog cli_changes must declare {", ".join(sorted(missing_flags))}')
     created = {}
     for bead_id in ancestors:
         for entry in beads[bead_id]['files']:
@@ -549,10 +689,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 created[path] = bead_id
             elif not in_base and created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: modify path does not exist in base or an ancestor: {path!r}')
-    base_tests = sorted(path.name for path in checkout.iterdir() if path.name.endswith('_test.go')) if catalog else []
-    for path in base_tests:
-        file_parts(checkout, 'Catalog base tests', path)
-    producers = check_interfaces(beads, ancestors, checkout, created, base_tests)
+    producers = check_interfaces(beads, ancestors, checkout, created)
     ordered = [beads[id_] for id_ in ancestors]
     risks = {id_: risk([item['path'] for item in beads[id_]['files']], id_ in shared, id_ in producers)
              for id_ in ancestors}

@@ -1,11 +1,15 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from infra.planner import preflight, render_packs, scope
 
 ROOT = Path(__file__).resolve().parents[2]
 PLANNER = ROOT / 'infra' / 'planner'
@@ -17,7 +21,7 @@ def bead(id_='B1', path='new.go', **fields):
         'id': id_, 'title': 'Make records available', 'needs': [],
         'files': [{'path': path, 'action': 'create'}], 'test_files': [f'{id_.lower()}_test.go'],
         'criteria': [{'id': f'{id_}.1', 'requirements': ['R1'], 'given': 'a record', 'expect': 'one line'}],
-        'red': {'tests': ['TestRecord'], 'missing_symbols': []},
+        'red': {'tests': [f'TestRecord{id_}'], 'missing_symbols': []},
         'consumes': [], 'produces': [], 'reads': [], 'keep': [], 'traps': [], **fields,
     }
 
@@ -42,11 +46,12 @@ class PlannerSchema2Tests(unittest.TestCase):
         path.write_text(json.dumps(body), encoding='utf-8')
         return path
 
-    def run_plan(self, draft, *args, script='preflight.py', checkout=None):
+    def run_plan(self, draft, *args, script='preflight.py', checkout=None, include_spec=True, env=None):
         self.plan.write_text(json.dumps(draft), encoding='utf-8')
+        spec_args = ['--spec', str(self.spec)] if include_spec else []
         return subprocess.run(
             [sys.executable, '-B', str(PLANNER / script), '--checkout', str(checkout or self.checkout),
-             '--spec', str(self.spec), *args, str(self.plan)], capture_output=True, text=True, check=False,
+             *spec_args, *args, str(self.plan)], capture_output=True, text=True, check=False, env=env,
         )
 
     def accept(self, draft, *args, **kwargs):
@@ -110,7 +115,9 @@ class PlannerSchema2Tests(unittest.TestCase):
 
     def test_spec_refuses_malformed_requirements_and_separate_paragraphs(self):
         for line in ('- **R2:** Colon.', '- **R2**. Misplaced period.', '* **R2.** Star bullet.',
-                     '  - **R2.** Nested list item.', '2) R2. Ordered list item.', '- **R2.**   '):
+                     '  - **R2.** Nested list item.', '2) R2. Ordered list item.', '- **R2.**   ',
+                     '- [ ] **R2.** Unchecked.', '**R2.** No bullet.', '### R2. Heading.',
+                     'R2. No markers.', '> **R2.** Quoted.', '  - [x] **R2.** Indented checkbox.'):
             with self.subTest(line=line):
                 self.spec.write_text(f'- **R1.** One.\n{line}\n', encoding='utf-8')
                 self.reject(self.draft(bead()), 'spec line 2', 'malformed requirement')
@@ -122,6 +129,12 @@ class PlannerSchema2Tests(unittest.TestCase):
             with self.subTest(blank=blank):
                 self.spec.write_text(f'- **R1.** One.\n{blank}\n  Second paragraph.\n', encoding='utf-8')
                 self.reject(self.draft(bead()), 'spec line 3', 'R1', 'separate paragraph')
+        for line in ('Exit 3 when input is empty.', ' Exit 3 when input is empty.', '```text'):
+            with self.subTest(line=line):
+                self.spec.write_text(f'- **R1.** One.\n{line}\n', encoding='utf-8')
+                self.reject(self.draft(bead()), 'spec line 2', 'R1', 'contiguous continuation lines')
+        self.spec.write_text('- **R1.** One.\n- A note.\n# Appendix\n', encoding='utf-8')
+        self.accept(self.draft(bead()))
 
     def test_scope_and_ordered_actions(self):
         (self.checkout / 'base.go').write_text('package base\n', encoding='utf-8')
@@ -147,14 +160,69 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft({**first, 'needs': ['B2']}, second), 'dependency cycle')
         self.reject(self.draft(first, first), 'duplicate bead')
 
+    def test_schema2_refuses_case_aliases_and_duplicate_criteria(self):
+        (self.checkout / 'base.go').write_text('package p\n', encoding='utf-8')
+        first = bead()
+        second = bead('B2', 'other.go')
+        self.accept(self.draft(first, second))
+        self.reject(self.draft(first, bead('b1', 'other.go', test_files=['other_test.go'])),
+                    'duplicate bead ID (case alias): b1')
+        self.reject(self.draft(bead(path='Base.go')), 'file path aliases base entry', 'Base.go')
+        self.reject(self.draft(first, {**second, 'needs': ['B1'], 'files': [
+            {'path': 'New.go', 'action': 'modify'},
+        ]}), 'file path spelling differs from another bead', 'New.go')
+        self.reject(self.draft({**first, 'criteria': first['criteria'] * 2}), 'duplicate criterion B1.1')
+
+    def test_schema2_commands_require_spec_and_new_output_directory(self):
+        draft = self.draft(bead())
+        self.accept(draft)
+        self.reject(draft, 'schema 2 requires --spec', include_spec=False)
+        output = self.work / 'packs'
+        self.reject(draft, 'schema 2 requires --spec', include_spec=False,
+                    script='render_packs.py', args=('--output', str(output)))
+        self.assertFalse(output.exists())
+        output.mkdir()
+        existing = output / 'B1.implementer.json'
+        existing.write_bytes(b'original')
+        self.reject(draft, 'File exists', script='render_packs.py', args=('--output', str(output)))
+        self.assertEqual(list(output.iterdir()), [existing])
+        self.assertEqual(existing.read_bytes(), b'original')
+
     def test_protected_paths_always_refused(self):
         self.accept(self.draft(bead(path='pkg/agent.go')))
         for path in ('main_TEST.GO', 'pkg/testdata/notes.txt', '.GITATTRIBUTES', '.gitmodules',
                      '.gitignore', 'pkg/go.work.sum', 'vendor/example.go', '.cursor/rules/x.mdc',
+                     '.cursorrules', 'pkg/.CURSORIGNORE', 'CLAUDE.local.md', '.agents/skills/x/SKILL.md',
+                     'pkg/.Claude/skills/x/SKILL.md', '.codex/skills/x/SKILL.md', '.grok/skills/x/SKILL.md',
                      '.beads/config.yaml', '.gc/config.toml', 'AGENTS.md', 'CLAUDE.md', 'City/x.toml',
                      'profiles/x.json', 'proﬁles/x.json'):
             with self.subTest(path=path):
                 self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path)
+
+    def test_test_files_under_protected_directories_are_refused(self):
+        self.accept(self.draft(bead(test_files=['pkg/x_test.go'])))
+        for path in ('pkg/CiTy/x_test.go', 'vendor/x_test.go', 'proﬁles/x_test.go', 'AGENTS.md/x_test.go',
+                     'CLAUDE.local.md/x_test.go', 'pkg/GO.WORK.extra/x_test.go'):
+            with self.subTest(path=path):
+                self.reject(self.draft(bead(test_files=[path])), 'B1: protected path', path)
+        granted = {'path': 'go.mod', 'protected_path_flags': ['dependencies']}
+        for path in ('pkg/x_test.go', 'vendor/x_test.go'):
+            with self.subTest(path=path, granted=True):
+                draft = self.draft(bead(**granted, test_files=[path]))
+                args = ('--approvals', str(self.approvals_path({'B1': ['dependencies']}, draft)))
+                if path.startswith('vendor/'):
+                    self.reject(draft, 'B1: protected path', path, args=args)
+                else:
+                    self.accept(draft, *args)
+
+    def test_protected_test_path_reason_covers_agent_directories(self):
+        # Preflight refuses dot directories earlier, because Go ignores them.
+        for path in ('x_test.go', 'pkg/x_test.go', 'claude/x_test.go'):
+            with self.subTest(path=path):
+                self.assertIsNone(scope.protected_test_path_reason(path))
+        for directory in ('.claude', 'pkg/.Claude', '.agents', '.codex', '.cursor', '.grok'):
+            with self.subTest(directory=directory):
+                self.assertEqual(scope.protected_test_path_reason(f'{directory}/x_test.go'), 'protected path')
 
     def test_protected_paths_require_declared_and_approved_flags(self):
         for path in ('composer.yaml', 'decompose.yaml'):
@@ -239,6 +307,65 @@ class PlannerSchema2Tests(unittest.TestCase):
                     'B1', 'invalid Go declaration')
         self.reject(self.draft(first, middle, {**last, 'consumes': [{**last['consumes'][0],
                     'declaration': signature + '\nfunc extra()'}]}), 'B3', 'invalid Go declaration')
+        self.reject(self.draft(first, middle, {**last, 'consumes': [{**last['consumes'][0],
+                    'declaration': signature + ' { return true }'}]}), 'B3', 'must not have a body')
+        self.reject(self.draft({**first, 'produces': [{**first['produces'][0], 'package': '../pkg'}]}),
+                    'B1: produces.package must be a checkout-relative directory')
+        (self.checkout / 'base.go').write_text('package p\nfunc (', encoding='utf-8')
+        self.reject(self.draft(first, middle, last), 'B3: cannot parse reads path', 'base.go')
+
+    def test_go_syntax_checker_failure_diagnostics(self):
+        draft = self.draft(bead(produces=[{'package': '.', 'declaration': 'func Read()'}]))
+        self.accept(draft)
+        self.reject(draft, 'Go syntax checker unavailable', env={**os.environ, 'PATH': ''})
+        requests = {'declaration': {'Declaration': 'func Read()'}}
+        for error in (subprocess.TimeoutExpired('go', 60), subprocess.CalledProcessError(1, 'go')):
+            with self.subTest(error=error), patch.object(preflight.subprocess, 'run', side_effect=error):
+                with self.assertRaisesRegex(ValueError, 'Go syntax checker unavailable'):
+                    preflight.parse_go(requests)
+        malformed = subprocess.CompletedProcess(['go'], 0, stdout='not JSON')
+        with patch.object(preflight.subprocess, 'run', return_value=malformed):
+            with self.assertRaisesRegex(ValueError, 'Expecting value'):
+                preflight.parse_go(requests)
+
+    def test_produces_package_has_a_writable_go_file(self):
+        item = {'package': 'internal/model', 'declaration': 'type Entry struct{}'}
+        second = bead('B2', 'other.go', needs=['B1'], consumes=[{'from': 'B1', **item}])
+        first = bead(produces=[item], files=[{'path': f'internal/model/{name}.go', 'action': 'create'}
+                                             for name in ('entry', 'other')])
+        self.accept(self.draft(first, second))
+        for path in ('new.go', 'internal/model/notes.txt'):
+            with self.subTest(path=path):
+                self.reject(self.draft(bead(path=path, produces=[item]), second),
+                            'B1: produces package', 'internal/model', 'writable .go file')
+        self.reject(self.draft(bead(produces=[{**item, 'package': 'internal\\model'}])),
+                    'B1: produces package', 'writable .go file')
+
+    def test_red_missing_symbols_must_be_produced_by_the_same_bead(self):
+        (self.checkout / 'base.go').write_text('package p\nfunc Existing() {}\n', encoding='utf-8')
+        first = bead(produces=[{'package': '.', 'declaration': 'func ProvidedByB1()'}])
+        second = bead('B2', 'other.go', needs=['B1'], consumes=[{'from': 'B1', **first['produces'][0]}],
+                      produces=[{'package': '.', 'declaration': 'func (*Entry) Show()'},
+                                {'package': '.', 'declaration': 'var First, Second int'}],
+                      red={'tests': ['TestShow'], 'missing_symbols': ['Entry.Show', 'First', 'Second']})
+        self.accept(self.draft(first, second))
+        for symbol in ('Entry.Sho', 'not an ident!', 'Existing', 'ProvidedByB1'):
+            with self.subTest(symbol=symbol):
+                changed = {**second, 'red': {**second['red'], 'missing_symbols': [symbol]}}
+                self.reject(self.draft(first, changed), 'B2: red.missing_symbols', symbol, 'not produced')
+
+    def test_produces_refuses_duplicate_symbols_in_a_package(self):
+        item = {'package': '.', 'declaration': 'func Read() bool'}
+        other = {**item, 'declaration': 'func Read() error'}
+        first = bead(produces=[item])
+        second = bead('B2', 'other.go', produces=[other])
+        consumer = bead('B3', 'consumer.go', needs=['B2'], consumes=[{'from': 'B1', **item}])
+        self.accept(self.draft(first, {**second, 'produces': [], 'needs': ['B1']}, consumer))
+        self.accept(self.draft(first, bead('B2', 'pkg/other.go', produces=[{**other, 'package': 'pkg'}])))
+        self.reject(self.draft(first, second), 'B2: duplicate produced symbol', 'Read', 'B1')
+        self.reject(self.draft(first, {**second, 'needs': ['B1']}, consumer),
+                    'B2: duplicate produced symbol', 'Read', 'B1')
+        self.reject(self.draft({**first, 'produces': [item, item]}), 'B1: duplicate produced symbol', 'Read')
 
     def test_pack_marks_produced_symbols_used_by_an_ancestor_read(self):
         first = bead(produces=[{'package': '.', 'declaration': 'func read() bool'}])
@@ -269,7 +396,8 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.assertEqual(risk(['package/tokenizer.go'], False), {'tier': 'routine', 'flags': []})
 
     def test_pack_roles_verbatim_requirements_and_approved_flags(self):
-        first = bead(path='go.mod', protected_path_flags=['dependencies'],
+        first = bead(files=[{'path': name, 'action': 'create'} for name in ('go.mod', 'record.go')],
+                     protected_path_flags=['dependencies'],
                      red={'tests': ['TestRecord'], 'missing_symbols': ['newRecord']}, cli_changes=[['--record']],
                      produces=[{'package': '.', 'declaration': 'func newRecord()'}])
         second = bead('B2', 'src.go', needs=['B1'],
@@ -286,7 +414,7 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sorted(p.name for p in output.iterdir()), [
             'B1.implementer.json', 'B1.test-author.json', 'B2.implementer.json', 'B2.test-author.json'])
-        for role, editable in (('implementer', ['go.mod']), ('test-author', ['b1_test.go'])):
+        for role, editable in (('implementer', ['go.mod', 'record.go']), ('test-author', ['b1_test.go'])):
             pack = json.loads((output / f'B1.{role}.json').read_text(encoding='utf-8'))
             self.assertEqual(pack['role'], role)
             self.assertEqual(pack['plan_sha256'], hashlib.sha256(self.plan.read_bytes()).hexdigest())
@@ -298,6 +426,7 @@ class PlannerSchema2Tests(unittest.TestCase):
             self.assertEqual(pack['cli_changes'], [['--record']])
             self.assertEqual(pack['protected_path_flags'], ['dependencies'])
             self.assertIn('public-interface', pack['risk']['flags'])
+            self.assertIn('dependencies', pack['risk']['flags'])
             self.assertNotIn('excerpts', pack)
         pack = json.loads((output / 'B2.implementer.json').read_text(encoding='utf-8'))
         self.assertEqual(pack['interfaces']['available'], second['consumes'])
@@ -333,6 +462,48 @@ class PlannerSchema2Tests(unittest.TestCase):
                             args=('--output', str(output)), script='render_packs.py')
                 self.assertFalse(output.exists())
 
+    def test_render_pack_write_failure_leaves_no_output_and_allows_retry(self):
+        output = self.work / 'packs'
+        packs = {'first.json': b'first', 'second.json': b'second'}
+        original_open = Path.open
+
+        def fail_second_write(path, *args, **kwargs):
+            if path.name == 'second.json':
+                self.assertEqual((path.parent / 'first.json').read_bytes(), packs['first.json'])
+                self.assertFalse(output.exists())
+                raise OSError('simulated write failure')
+            return original_open(path, *args, **kwargs)
+
+        original_entries = set(self.work.iterdir())
+        with patch.object(Path, 'open', fail_second_write):
+            with self.assertRaisesRegex(OSError, 'simulated write failure'):
+                render_packs.write_packs(output, packs)
+        self.assertEqual(set(self.work.iterdir()), original_entries)
+        with patch.object(Path, 'replace', side_effect=OSError('simulated publish failure')):
+            with self.assertRaisesRegex(OSError, 'simulated publish failure'):
+                render_packs.write_packs(output, packs)
+        self.assertEqual(set(self.work.iterdir()), original_entries)
+        render_packs.write_packs(output, packs)
+        self.assertEqual({path.name: path.read_bytes() for path in output.iterdir()}, packs)
+
+    def test_pack_filename_bounds_are_checked_before_writing(self):
+        longest = 'B' + 'x' * 127
+        output = self.work / 'packs'
+        draft = self.draft(bead(longest))
+        self.accept(draft)
+        result = self.run_plan(draft, '--output', str(output), script='render_packs.py')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in output.iterdir()),
+                         [f'{longest}.implementer.json', f'{longest}.test-author.json'])
+        for length in (129, 239):
+            with self.subTest(length=length):
+                draft = self.draft(bead('B' + 'x' * (length - 1), test_files=['b1_test.go']))
+                output = self.work / 'invalid-packs'
+                self.reject(draft, 'bead ID must be at most 128 characters')
+                self.reject(draft, 'bead ID must be at most 128 characters',
+                            args=('--output', str(output)), script='render_packs.py')
+                self.assertFalse(output.exists())
+
     def catalog_draft(self):
         self.spec = PLANNER / 'specs' / 'catalog-batch-v1.md'
         return json.loads((PLANNER / 'catalog-batch-v2.json').read_text(encoding='utf-8'))
@@ -350,6 +521,104 @@ class PlannerSchema2Tests(unittest.TestCase):
                 self.reject({**draft, 'spec_sha256': hashlib.sha256(changed).hexdigest()},
                             'Catalog spec does not match the approved version', checkout=checkout)
 
+    def test_catalog_seed_requires_frozen_spec_even_without_a_catalog_heading(self):
+        draft = self.catalog_draft()
+        spec = self.spec.read_bytes()
+        self.spec = self.work / 'changed.md'
+        checkout = ROOT / 'pilot'
+        output = self.work / 'packs'
+        for heading in (b'', b'# Other workload', b'## Catalog CLI batch v1'):
+            with self.subTest(heading=heading):
+                changed = spec.replace(b'# Catalog CLI batch v1', heading).replace(
+                    b'Standard library only. `go.mod` is unchanged.', b'Any modules. `go.mod` may change.')
+                self.spec.write_bytes(changed)
+                modified = {**draft, 'spec_sha256': hashlib.sha256(changed).hexdigest()}
+                reason = 'Catalog spec does not match the approved version'
+                self.reject(modified, reason, checkout=checkout)
+                self.reject(modified, reason, checkout=checkout, script='render_packs.py',
+                            args=('--output', str(output)))
+                self.assertFalse(output.exists())
+
+    def test_catalog_seed_check_precedes_requirement_and_blocked_checks(self):
+        reason = 'Catalog spec does not match the approved version'
+        self.spec.write_text('- **R1:** Colon.\n', encoding='utf-8')
+        self.reject(self.draft(bead()), 'malformed requirement')
+        self.reject(self.draft(bead(), base_commit=preflight.CATALOG_BASE), reason)
+        self.spec.write_text('- **R1.** Print.\n', encoding='utf-8')
+        blocked = self.draft(status='blocked', questions=[{
+            'requirements': ['R1'], 'question': 'Which line?', 'choices': ['first', 'last'],
+        }])
+        self.accept(blocked)
+        self.reject({**blocked, 'base_commit': preflight.CATALOG_BASE}, reason)
+
+    def test_approved_catalog_spec_is_accepted_on_another_base(self):
+        draft = self.catalog_draft()
+        self.assertEqual(draft['base_commit'], preflight.CATALOG_BASE)
+        self.accept({**draft, 'base_commit': BASE}, checkout=ROOT / 'pilot')
+
+    def test_catalog_text_outside_headings_is_accepted(self):
+        for text in ('# Catalog CLI batching', '# **Catalog CLI** batching', 'Catalog CLI batching\n===',
+                     'Catalog CLI batch is a reference.', 'Catalog CLI batch\nv1 is a reference.',
+                     '# ![](logo.png) Other workload', '<pre># Catalog CLI batching\n</pre>\n'):
+            # The requirement bullet follows with no blank line.
+            with self.subTest(text=text):
+                self.spec.write_text(f'{text}\n- **R1.** Print.\n', encoding='utf-8')
+                self.accept(self.draft(bead()))
+
+    def test_catalog_headings_require_frozen_spec_on_other_bases(self):
+        self.spec.write_text('# Other workload\n\nCatalog CLI batch is a reference.\n\n- **R1.** Print.\n',
+                             encoding='utf-8')
+        self.accept(self.draft(bead()))
+        for heading in ('# Catalog CLI batch', '## Catalog CLI batch v1', '###### Catalog CLI batch',
+                        '<!-- notes -->\n# Catalog CLI batch', '\ufeff# Catalog CLI batch',
+                        'Catalog CLI batch v1\n====', 'catalog CLI batch\r\n----',
+                        '# **Catalog CLI** batch v1', '## _Catalog_ `CLI` **batch**_v1_', '# Catalog CLI batch_v1',
+                        '**Catalog CLI** batch\n---', 'Catalog CLI batch\nv1\n===', 'Catalog\nCLI batch\n===',
+                        'Notes\r\r# Catalog CLI batch\r', 'Notes\r\rCatalog CLI batch\rv1\r===\r',
+                        '```md\nexample\n```\n# Catalog CLI batch', '```md\n# Catalog CLI batch',
+                        '- ```md\n  example\n  ```\n\n# Catalog CLI batch\n\n```\nexample\n```',
+                        # Fail closed: a fenced heading still gets its requirements parsed.
+                        '```md\n# Catalog CLI batch\n```', '~~~~md\n~~~\nCatalog CLI batch\n===\n~~~~',
+                        '- ```md\n  # Catalog CLI batch\n  ```', '~~~md\n```md\n# Catalog CLI batch\n```\n~~~',
+                        '# [Catalog](./catalog.md) CLI batch v1', '# Catalog <em>CLI</em> batch',
+                        '> # Catalog CLI batch', '- # Catalog CLI batch', '> Catalog CLI batch\n> ===',
+                        '>' * 25 + ' # Catalog CLI batch', '# [Catalog][c] CLI batch\n\n[c]: ./catalog.md',
+                        '# [Catalog CLI batch][]\n\n[Catalog CLI batch]: ./catalog.md',
+                        '# [Catalog] CLI batch\n\n[catalog]: ./catalog.md',
+                        '# &#67;atalog CLI batch', '# Catalog&nbsp;CLI batch', '# Ｃatalog CLI batch',
+                        '# ![Catalog *CLI*](./catalog.png) batch', '# ~~Catalog~~ CLI batch',
+                        '# Catalog<br>CLI batch', 'Catalog\\\nCLI batch\n===',
+                        '<div>\n# Catalog CLI batch\n</div>',
+                        '<div>\n<section>\n```md\n# Catalog CLI batch\n```\n</section>\n</div>',
+                        '<pre># Catalog CLI batch\n</pre>', '<pre>Catalog CLI batch\n===\n</pre>',
+                        '<div title="a > b"><span>    # Catalog CLI batch</span></div>',
+                        '<div>\nNotes\n<span># Catalog<br>CLI batch</span>\n</div>',
+                        '<!-- # Catalog CLI batch -->', '<div>Notes\nCatalog CLI batch\n===\n</div>',
+                        '# ![](logo.png) Catalog CLI batch'):
+            with self.subTest(heading=heading):
+                self.spec.write_text(f'{heading}\n\n- **R1.** Print.\n', encoding='utf-8')
+                self.reject(self.draft(bead()), 'Catalog spec does not match the approved version')
+
+    def test_raw_html_headings_are_refused(self):
+        for text in ('<header>Catalog CLI batch</header>', 'Use `<h1>` for titles.', 'Use <hr> or <h1x>.'):
+            with self.subTest(text=text):
+                self.spec.write_text(f'{text}\n\n- **R1.** Print.\n', encoding='utf-8')
+                self.accept(self.draft(bead()))
+        for text in ('<h1>Catalog</h1>\n<h1>CLI batch</h1>', '<h1>\n\nCatalog CLI batch\n\n</h1>',
+                     '<div>\n<H2 class="title">Notes</H2>\n</div>', 'Notes <h6>here</h6>',
+                     '```html\n<h1>Catalog CLI batch</h1>\n```'):
+            with self.subTest(text=text):
+                self.spec.write_text(f'{text}\n\n- **R1.** Print.\n', encoding='utf-8')
+                self.reject(self.draft(bead()), 'spec must not contain raw HTML headings')
+
+    def test_spec_is_refused_when_markdown_cannot_be_parsed(self):
+        self.assertFalse(preflight.has_catalog_heading(b'# Other workload\n'))
+        with patch.dict(sys.modules, {'markdown_it': None}):
+            with self.assertRaisesRegex(ValueError, 'install infra/planner/requirements.txt'):
+                preflight.has_catalog_heading(b'# Other workload\n')
+        self.spec.write_text('>' * 5000 + ' Notes\n\n- **R1.** Print.\n', encoding='utf-8')
+        self.reject(self.draft(bead()), 'spec Markdown is nested too deeply to check')
+
     def test_red_tests_refuse_test_main(self):
         first = bead(red={'tests': ['TestMainHelp'], 'missing_symbols': []})
         self.accept(self.draft(first))
@@ -357,21 +626,81 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(first), 'B1: red.tests must not name TestMain')
 
     def test_red_tests_follow_go_test_name_rules(self):
-        self.accept(self.draft(bead(red={'tests': ['Testʰ'], 'missing_symbols': []})))
-        for name in ('Test', 'Testrecord', 'TestA\u0301', 'notTest', 'Test/bad'):
+        self.accept(self.draft(bead(red={'tests': ['Test', 'Testʰ'], 'missing_symbols': []})))
+        for name in ('Testrecord', 'Testé', 'TestA\u0301', 'notTest', 'Test/bad'):
             with self.subTest(name=name):
                 self.reject(self.draft(bead(red={'tests': [name], 'missing_symbols': []})),
                             'B1: red.tests must name Go test functions')
+
+    def test_red_test_names_are_new_and_unique_per_directory(self):
+        (self.checkout / 'pkg').mkdir()
+        (self.checkout / 'pkg' / 'base_test.go').write_text(
+            'package p\nimport "testing"\nfunc TestExisting(t *testing.T) {}\n', encoding='utf-8')
+        red = {'tests': ['TestShared'], 'missing_symbols': []}
+        first = bead(red=red, test_files=['pkg/b1_test.go'])
+        second = bead('B2', 'other.go', red=red, test_files=['other/b2_test.go'])
+        self.accept(self.draft(first, second))
+        self.reject(self.draft(first, {**second, 'test_files': ['other/b2_test.go', 'pkg/b2_test.go']}),
+                    'B2: red test name is shared', 'TestShared')
+        existing = {**red, 'tests': ['TestExisting']}
+        self.accept(self.draft({**second, 'red': existing}))
+        self.reject(self.draft({**first, 'red': existing}),
+                    'B1: red test name already exists in base', 'TestExisting')
+
+    def test_red_test_names_are_unique_across_directory_aliases(self):
+        red = {'tests': ['TestRecord'], 'missing_symbols': []}
+        for one, two in (('Pkg', 'pkg'), ('caf\u00e9', 'cafe\u0301')):
+            with self.subTest(directories=(one, two)):
+                first = bead(red=red, test_files=[f'{one}/a_test.go'])
+                second = bead('B2', 'other.go', red=red, test_files=[f'{two}/b_test.go'])
+                self.accept(self.draft(first, {**second, 'red': {**red, 'tests': ['TestOther']}}))
+                self.reject(self.draft(first, second), 'B2: red test name is shared', 'TestRecord')
+        self.accept(self.draft(bead(red=red, test_files=['Pkg/a_test.go', 'pkg/b_test.go'])))
+        (self.checkout / 'pkg').mkdir()
+        self.reject(self.draft(bead(test_files=['Pkg/a_test.go'])), 'B1: file path aliases base entry', 'Pkg/a_test.go')
+
+    def test_test_filenames_are_not_ignored_by_go(self):
+        self.accept(self.draft(bead(test_files=['pkg/record_test.go'])))
+        for path in ('_hidden_test.go', '.hidden_test.go', 'pkg/testdata/record_test.go',
+                     '_hidden/record_test.go', '.hidden/record_test.go'):
+            with self.subTest(path=path):
+                self.reject(self.draft(bead(test_files=[path])), 'Go ignores test path', path)
 
     def test_approvals_bind_to_plan_sha256(self):
         draft = self.draft(bead(path='go.mod', protected_path_flags=['dependencies']))
         approvals = self.approvals_path({'B1': ['dependencies']}, draft)
         self.accept(draft, '--approvals', str(approvals))
         changed = self.draft(bead(path='go.sum', protected_path_flags=['dependencies']))
-        self.reject(changed, 'approvals plan_sha256 does not match the plan', args=('--approvals', str(approvals)))
+        reordered = dict(reversed(draft.items()))
+        output = self.work / 'packs'
+        for other in (changed, reordered):
+            with self.subTest(paths=other['beads'][0]['files']):
+                reason = 'approvals plan_sha256 does not match the plan'
+                args = ('--approvals', str(approvals))
+                self.reject(other, reason, args=args)
+                self.reject(other, reason, args=(*args, '--output', str(output)), script='render_packs.py')
+                self.assertFalse(output.exists())
         bare = self.work / 'bare.json'
         bare.write_text('{"B1":["dependencies"]}', encoding='utf-8')
         self.reject(draft, 'approvals must include plan_sha256', args=('--approvals', str(bare)))
+
+    def test_approvals_refuse_invalid_objects_digests_and_blocked_plans(self):
+        ready = self.draft(bead())
+        blocked = self.draft(status='blocked', questions=[{
+            'requirements': ['R1'], 'question': 'Which line?', 'choices': ['first', 'last'],
+        }])
+        approvals = self.approvals_path({}, ready)
+        args = ('--approvals', str(approvals))
+        self.accept(ready, *args)
+        for body, reason in (([], 'approvals must be an object'),
+                             ({'plan_sha256': 'wrong'}, 'plan_sha256 must be a 64-character lowercase hex digest')):
+            with self.subTest(body=body):
+                approvals.write_text(json.dumps(body), encoding='utf-8')
+                self.reject(ready, reason, args=args)
+        self.approvals_path({}, blocked)
+        self.accept(blocked, *args)
+        self.approvals_path({'B1': ['dependencies']}, blocked)
+        self.reject(blocked, 'blocked plan must have at least one question, no beads and no approvals', args=args)
 
     def test_catalog_schema2_bounds_and_new_unique_root_tests(self):
         draft = self.catalog_draft()
@@ -379,6 +708,10 @@ class PlannerSchema2Tests(unittest.TestCase):
         checked = self.accept(draft, checkout=checkout)
         self.assertEqual([item['cli_changes'] for item in checked['beads']],
                          [[], [], [], [], [['--batch']], [['--help']]])
+        self.accept(draft, '--min-beads', '6', '--max-beads', '6', checkout=checkout)
+        for flag, limit in (('--min-beads', '4'), ('--max-beads', '9')):
+            with self.subTest(flag=flag):
+                self.reject(draft, 'Catalog limits must stay within 5 to 8', args=(flag, limit), checkout=checkout)
         five = copy.deepcopy(draft)
         help_bead = five['beads'].pop()
         cli_bead = five['beads'][-1]
@@ -405,9 +738,37 @@ class PlannerSchema2Tests(unittest.TestCase):
                 changed = copy.deepcopy(draft)
                 changed['beads'][0]['red']['tests'] = [name]
                 self.reject(changed, reason, checkout=checkout)
-        approvals = self.approvals_path({'C1': ['dependencies']}, draft)
+        approvals = self.approvals_path({}, draft)
+        self.accept(draft, '--approvals', str(approvals), checkout=checkout)
+        draft['beads'][0]['files'].append({'path': 'Dockerfile', 'action': 'create'})
+        draft['beads'][0]['protected_path_flags'] = ['ci-infra']
+        approvals = self.approvals_path({'C1': ['ci-infra']}, draft)
         self.reject(draft, 'Catalog does not allow protected path approvals',
                     args=('--approvals', str(approvals)), checkout=checkout)
+
+    def test_catalog_refuses_unparseable_base_test_file(self):
+        draft = self.catalog_draft()
+        for path in (ROOT / 'pilot').glob('*.go'):
+            (self.checkout / path.name).write_bytes(path.read_bytes())
+        self.accept(draft)
+        (self.checkout / 'broken_test.go').write_text('package main\nfunc (', encoding='utf-8')
+        self.reject(draft, "cannot parse base test file 'broken_test.go'")
+
+    def test_catalog_refuses_symlinked_base_tests_that_go_ignores(self):
+        draft = self.catalog_draft()
+        for path in (ROOT / 'pilot').glob('*.go'):
+            (self.checkout / path.name).write_bytes(path.read_bytes())
+        outside = self.work / 'outside.go'
+        outside.write_text('package main\n', encoding='utf-8')
+        for name in ('_hidden_test.go', '.hidden_test.go'):
+            with self.subTest(name=name):
+                entry = self.checkout / name
+                entry.write_text('Go does not parse this file.\n', encoding='utf-8')
+                self.accept(draft)
+                entry.unlink()
+                entry.symlink_to(outside)
+                self.reject(draft, 'base tests: symlink in file path', name)
+                entry.unlink()
 
     def test_catalog_requires_portable_test_filenames(self):
         draft = self.catalog_draft()
@@ -428,6 +789,19 @@ class PlannerSchema2Tests(unittest.TestCase):
                 draft['beads'][0]['cli_changes'] = [argv]
                 self.reject(draft, 'C1: Catalog cli_changes allows only standalone --batch or --help',
                             checkout=checkout)
+
+    def test_catalog_cli_changes_cover_requirements_on_the_declaring_bead(self):
+        draft = self.catalog_draft()
+        checkout = ROOT / 'pilot'
+        self.accept(draft, checkout=checkout)
+        for index, flag, requirement in ((4, '--batch', 'R6'), (5, '--help', 'R7')):
+            with self.subTest(flag=flag):
+                changed = copy.deepcopy(draft)
+                changed['beads'][index].pop('cli_changes')
+                self.reject(changed, 'Catalog cli_changes must declare', flag, checkout=checkout)
+                changed = copy.deepcopy(draft)
+                changed['beads'][0]['cli_changes'] = [[flag]]
+                self.reject(changed, f'C1: Catalog cli_changes for {flag} must cover {requirement}', checkout=checkout)
 
 
 if __name__ == '__main__':
