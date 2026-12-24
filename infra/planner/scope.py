@@ -7,13 +7,16 @@ import unicodedata
 PROTECTED_PATH_FLAGS = frozenset({'dependencies', 'secrets-env', 'ci-infra'})
 ALWAYS_PROTECTED = frozenset({
     '.git', '.gitattributes', '.gitmodules', '.gitignore', 'testdata', 'vendor',
-    '.cursor', '.cursorrules', '.cursorignore', '.agents', '.claude', '.codex', '.grok',
+    '.cursor', '.cursorrules', '.cursorignore', '.agents', '.claude', '.codex', '.grok', '.pi',
     '.beads', '.gc', 'agents.md', 'claude.md', 'claude.local.md', 'city', 'profiles',
 })
 CONTAINER_FILE = re.compile(
     r'(?:[^/]*[._-])?compose(?:[._-][^/]*)?\.ya?ml'
     r'|(?:[^/]*[._-])?(?:dockerfile|containerfile)(?:[._-][^/]*)?',
 )
+SCANNER_CONFIG = frozenset({
+    '.semgrepignore', '.trivyignore', '.trivyignore.yaml', '.gitleaks.toml', '.gitleaksignore', '.coderabbit.yaml',
+})
 RISK_WORDS = {
     'auth': {'auth', 'authentication', 'authorization', 'login', 'session', 'sessions', 'oauth', 'oauth2'},
     'billing': {'billing', 'payment', 'payments'},
@@ -42,7 +45,8 @@ def conditional_path_flags(parts):
         flags.add('dependencies')
     if any(part.startswith('.env') for part in parts):
         flags.add('secrets-env')
-    if '.github' in parts or any(CONTAINER_FILE.fullmatch(part) for part in parts):
+    if '.github' in parts or SCANNER_CONFIG.intersection(parts) or any(
+            CONTAINER_FILE.fullmatch(part) or part.endswith('.dockerignore') for part in parts):
         flags.add('ci-infra')
     return flags
 

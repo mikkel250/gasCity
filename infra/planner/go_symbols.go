@@ -15,6 +15,7 @@ type request struct {
 }
 
 type result struct {
+	Package string   `json:"package,omitempty"`
 	Symbols []string `json:"symbols"`
 	Error   string   `json:"error,omitempty"`
 }
@@ -84,7 +85,7 @@ func inspect(req request) result {
 			return result{Error: "function and method declarations must not have a body"}
 		}
 	}
-	return result{Symbols: names}
+	return result{Package: file.Name.Name, Symbols: names}
 }
 
 func main() {

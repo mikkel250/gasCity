@@ -30,6 +30,14 @@ else:
 
 CATALOG_SPEC = Path(__file__).with_name('specs') / 'catalog-batch-v1.md'
 CATALOG_BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
+# SHA-256 of every file in the CATALOG_BASE commit.
+CATALOG_SEED_FILES = {
+    'go.mod': 'cd08f5d41839ec4e996d29e04e6337fd32754829a07e1851b79344dd1687795a',
+    'main.go': '212d60c5c1d74902fe78565d6cc2df87cd97a9a56c1aea7662358c9c1c22be4c',
+    'main_test.go': 'be6c0483d94b7c66bff5840331dbacea6b3d1ccefa591b753422d0d99ac824a3',
+}
+# Nested HTML blocks are rescanned once per level, so bound the total characters parsed.
+HEADING_SCAN_BUDGET = 2_000_000
 # Matches the start of NFKC-normalized, case-folded heading text.
 CATALOG_TITLE = re.compile(r'\s*catalog\s+cli\s+batch(?:v?\d|(?![^\W_]))')
 HTML_HEADING = re.compile(r'</?h[1-6](?![^\s/>])', re.I)
@@ -308,11 +316,15 @@ def has_catalog_heading(spec):
     # Fenced and HTML content is scanned too, because spec_requirements reads requirements there.
     pending = [source.replace('\r\n', '\n').replace('\r', '\n')]
     seen = set()
+    budget = HEADING_SCAN_BUDGET
     while pending:
         text = pending.pop()
         if text in seen:
             continue
         seen.add(text)
+        budget -= len(text)
+        if budget < 0:
+            raise ValueError('spec Markdown takes too much work to check; shorten it or nest less HTML')
         try:
             tokens = markdown.parse(text)
         except RecursionError as exc:
@@ -334,6 +346,12 @@ def has_catalog_heading(spec):
                 if CATALOG_TITLE.match(title):
                     return True
     return False
+
+
+def is_catalog_seed(checkout):
+    # The plan supplies base_commit, so identify the seed by its files too.
+    return all((checkout / name).is_file() and hashlib.sha256((checkout / name).read_bytes()).hexdigest() == digest
+               for name, digest in CATALOG_SEED_FILES.items())
 
 
 def spec_requirements(spec):
@@ -391,7 +409,7 @@ def go_ignores_path(path):
     return 'testdata' in parts[:-1] or any(part.startswith(('.', '_')) for part in parts)
 
 
-def catalog_test_filename_is_portable(name):
+def go_filename_is_portable(name):
     # Go ignores leading dots and underscores and tests platform tags before the first dot.
     stem = name.split('.', 1)[0].removesuffix('_test')
     prefix, _, suffix = stem.rpartition('_')
@@ -481,6 +499,11 @@ def base_test_files(checkout, directories):
                     yield path
 
 
+def is_external_test(path, package):
+    # Go compiles package p_test in *_test.go files separately from package p.
+    return path.endswith('_test.go') and package.endswith('_test')
+
+
 def base_package_files(checkout, packages):
     for package in sorted(packages):
         root = checkout / package
@@ -498,10 +521,10 @@ def directory_parts(path):
 
 
 def check_interfaces(beads, ancestors, checkout, created):
-    base_tests = list(base_test_files(checkout, {Path(path).parent for bead in beads.values()
-                                                 for path in bead['test_files']}))
-    base_sources = list(base_package_files(checkout, {item['package'] for bead in beads.values()
-                                                      for item in bead['produces']}))
+    produced_packages = {Path(item['package']) for bead in beads.values() for item in bead['produces']}
+    test_directories = {Path(path).parent for bead in beads.values() for path in bead['test_files']}
+    base_tests = list(base_test_files(checkout, test_directories | produced_packages))
+    base_sources = list(base_package_files(checkout, produced_packages))
     requests = {path: {'Path': str(checkout / path)} for path in base_tests + base_sources}
     for bead in beads.values():
         bead_id = bead['id']
@@ -525,9 +548,11 @@ def check_interfaces(beads, ancestors, checkout, created):
             raise ValueError(f'cannot parse base test file {path!r}: {parsed[path]["error"]}')
         existing_tests[directory_parts(path)].update(parsed[path]['symbols'])
     base_declarations = defaultdict(list)
-    for path in base_sources:
+    for path in base_sources + base_tests:
         if parsed[path].get('error'):
             raise ValueError(f'cannot parse base file {path!r}: {parsed[path]["error"]}')
+        if is_external_test(path, parsed[path]['package']):
+            continue
         for symbol in parsed[path]['symbols']:
             base_declarations[Path(path).parent.as_posix(), symbol].append(path)
     planned_tests = defaultdict(set)
@@ -541,12 +566,12 @@ def check_interfaces(beads, ancestors, checkout, created):
                 raise ValueError(f'{bead_id}: invalid Go declaration {declaration!r}: {error}')
         writable = {entry['path'] for entry in bead['files']}
         go_directories = {Path(path).parent.as_posix() for path in writable
-                          if path.endswith('.go') and not go_ignores_path(Path(path).name)}
+                          if path.endswith('.go') and go_filename_is_portable(Path(path).name)}
         produced_symbols, base_symbols = set(), set()
         for item in bead['produces']:
             package = item['package']
             if package not in go_directories:
-                raise ValueError(f'{bead_id}: produces package {package!r} has no writable .go file')
+                raise ValueError(f'{bead_id}: produces package {package!r} has no writable .go file that builds on every platform')
             for symbol in parsed['declaration', item['declaration']]['symbols']:
                 key = (package, symbol)
                 if key in symbol_producers:
@@ -605,7 +630,9 @@ def check_interfaces(beads, ancestors, checkout, created):
 
 
 def is_operator_input(path, input_paths):
-    return path.exists() and any(path.samefile(input_path) for input_path in input_paths)
+    # Compare bytes too, because the checkout may be an export with its own copy.
+    return path.exists() and any(path.samefile(input_path) or path.read_bytes() == input_path.read_bytes()
+                                 for input_path in input_paths)
 
 
 def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None,
@@ -621,7 +648,8 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
     if not isinstance(draft['base_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', draft['base_commit']):
         raise ValueError('base_commit must be a full Git commit ID')
     catalog = spec == CATALOG_SPEC.read_bytes()
-    if not catalog and (draft['base_commit'] == CATALOG_BASE or has_catalog_heading(spec)):
+    if not catalog and (draft['base_commit'] == CATALOG_BASE or is_catalog_seed(checkout)
+                        or has_catalog_heading(spec)):
         raise ValueError('Catalog spec does not match the approved version')
     requirements = spec_requirements(spec)
     if min_beads is None:
@@ -699,7 +727,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 raise ValueError(f'{bead_id}: test_files must end in _test.go: {path!r}')
             parts = file_parts(checkout, bead_id, path)
             if catalog:
-                if not catalog_test_filename_is_portable(path):
+                if not go_filename_is_portable(path):
                     raise ValueError(f'{bead_id}: Catalog test filename must be portable: {path!r}')
                 if path_in_base(checkout, bead_id, path):
                     raise ValueError(f'{bead_id}: test file exists in base: {path!r}')
@@ -708,10 +736,14 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 tests[parts] = bead_id
             elif go_ignores_path(path):
                 raise ValueError(f'{bead_id}: Go ignores test path {path!r}')
+            elif not go_filename_is_portable(Path(path).name):
+                raise ValueError(f'{bead_id}: test filename must be portable: {path!r}')
             if reason := protected_test_path_reason(path):
                 raise ValueError(f'{bead_id}: {reason}: {path!r}')
             path_in_base(checkout, bead_id, path)  # Refuse aliases of base entries.
             add_owner(owners, parts, bead_id, path)
+            if spellings.setdefault(parts, path) != path:
+                raise ValueError(f'{bead_id}: file path spelling differs from another bead: {path!r}')
         beads[bead_id] = {**bead, 'cli_changes': changes, 'protected_path_flags': sorted(approved)}
 
     if grants.keys() - beads.keys():

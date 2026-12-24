@@ -94,6 +94,11 @@ class PlannerSchema2Tests(unittest.TestCase):
                 self.reject({**ready, **changes}, reason)
         self.reject({**blocked, 'questions': [{**blocked['questions'][0], 'requirements': ['R2']}]},
                     'unknown requirement R2')
+        for changes, reason in (({'question': ' '}, 'question must be nonblank text'),
+                                ({'choices': []}, 'question choices must not be empty'),
+                                ({'answer': 'first'}, 'question: unknown fields: answer')):
+            with self.subTest(changes=changes):
+                self.reject({**blocked, 'questions': [{**blocked['questions'][0], **changes}]}, reason)
         self.spec.write_text('- **R1.** One.\n- **R1.** Two.\n', encoding='utf-8')
         self.reject(self.draft(bead()), 'duplicate spec requirement R1')
         self.spec.write_text('# No requirements\n', encoding='utf-8')
@@ -189,6 +194,9 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(first, {**second, 'needs': ['B1'], 'files': [
             {'path': 'New.go', 'action': 'modify'},
         ]}), 'file path spelling differs from another bead', 'New.go')
+        self.accept(self.draft(first, {**second, 'needs': ['B1'], 'test_files': ['b1_test.go']}))
+        self.reject(self.draft(first, {**second, 'needs': ['B1'], 'test_files': ['B1_test.go']}),
+                    'B2: file path spelling differs from another bead', 'B1_test.go')
         self.reject(self.draft({**first, 'criteria': first['criteria'] * 2}), 'duplicate criterion B1.1')
 
     def test_operator_inputs_are_not_in_implementation_scope(self):
@@ -222,6 +230,20 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.spec = link
         self.reject(draft('docs/spec.md'), 'B1: file is an input to this check')
 
+    def test_copies_of_operator_inputs_are_not_in_implementation_scope(self):
+        export = self.work / 'export'
+        (self.checkout / 'spec.md').write_bytes(self.spec.read_bytes())
+        (self.checkout / 'other.md').write_bytes(self.spec.read_bytes() + b'\n')
+        shutil.copytree(self.checkout, export)
+        self.spec = self.checkout / 'spec.md'
+        modify = {path: self.draft(bead(files=[{'path': path, 'action': 'modify'}]))
+                  for path in ('other.md', 'spec.md', 'plan.json')}
+        (export / 'plan.json').write_text(json.dumps(modify['plan.json']), encoding='utf-8')
+        self.accept(modify['other.md'], checkout=export)
+        for path in ('spec.md', 'plan.json'):
+            with self.subTest(path=path):
+                self.reject(modify[path], 'B1: file is an input to this check', path, checkout=export)
+
     def test_schema2_commands_require_spec_and_new_output_directory(self):
         draft = self.draft(bead())
         self.accept(draft)
@@ -243,7 +265,7 @@ class PlannerSchema2Tests(unittest.TestCase):
                      '.gitignore', 'pkg/go.work.sum', 'vendor/example.go', '.cursor/rules/x.mdc',
                      '.cursorrules', 'pkg/.CURSORIGNORE', 'CLAUDE.local.md', '.agents/skills/x/SKILL.md',
                      'pkg/.Claude/skills/x/SKILL.md', '.codex/skills/x/SKILL.md', '.grok/skills/x/SKILL.md',
-                     '.beads/config.yaml', '.gc/config.toml', 'AGENTS.md', 'CLAUDE.md', 'City/x.toml',
+                     '.pi/agents/x.md', '.beads/config.yaml', '.gc/config.toml', 'AGENTS.md', 'CLAUDE.md', 'City/x.toml',
                      'profiles/x.json', 'proﬁles/x.json'):
             with self.subTest(path=path):
                 self.reject(self.draft(bead(path=path)), 'B1', 'protected path', path)
@@ -269,12 +291,12 @@ class PlannerSchema2Tests(unittest.TestCase):
         for path in ('x_test.go', 'pkg/x_test.go', 'claude/x_test.go'):
             with self.subTest(path=path):
                 self.assertIsNone(scope.protected_test_path_reason(path))
-        for directory in ('.claude', 'pkg/.Claude', '.agents', '.codex', '.cursor', '.grok'):
+        for directory in ('.claude', 'pkg/.Claude', '.agents', '.codex', '.cursor', '.grok', '.pi'):
             with self.subTest(directory=directory):
                 self.assertEqual(scope.protected_test_path_reason(f'{directory}/x_test.go'), 'protected path')
 
     def test_protected_paths_require_declared_and_approved_flags(self):
-        for path in ('composer.yaml', 'decompose.yaml'):
+        for path in ('composer.yaml', 'decompose.yaml', 'gitleaks.toml', 'dockerignore'):
             self.accept(self.draft(bead(path=path)))
         for path, flag in (('GO.MOD', 'dependencies'), ('go.sum', 'dependencies'),
                            ('.GitHub/settings.yml', 'ci-infra'), ('.env.local', 'secrets-env'),
@@ -282,7 +304,11 @@ class PlannerSchema2Tests(unittest.TestCase):
                            ('build/test.Dockerfile', 'ci-infra'), ('compose-dev.yaml', 'ci-infra'),
                            ('docker-compose-prod.yml', 'ci-infra'), ('rehearsal-compose.yaml', 'ci-infra'),
                            ('ops/compose_qualified.yaml', 'ci-infra'), ('Dockerfile-dev', 'ci-infra'),
-                           ('Containerfile', 'ci-infra')):
+                           ('Containerfile', 'ci-infra'), ('.dockerignore', 'ci-infra'),
+                           ('build/api.dockerignore', 'ci-infra'), ('.semgrepignore', 'ci-infra'),
+                           ('.trivyignore', 'ci-infra'), ('.TrivyIgnore.yaml', 'ci-infra'),
+                           ('.gitleaks.toml', 'ci-infra'), ('.gitleaksignore', 'ci-infra'),
+                           ('.coderabbit.yaml', 'ci-infra')):
             with self.subTest(path=path):
                 draft = self.draft(bead(path=path, protected_path_flags=[flag]))
                 approvals = self.approvals_path({'B1': [flag]}, draft)
@@ -310,7 +336,11 @@ class PlannerSchema2Tests(unittest.TestCase):
             ('criteria', [{**bead()['criteria'][0], 'id': f'B1.{i}'} for i in range(8)],
              [{**bead()['criteria'][0], 'id': f'B1.{i}'} for i in range(9)], 'at most 8 criteria'),
             ('traps', ['a', 'b', 'c'], ['a', 'b', 'c', 'd'], 'at most 3 traps'),
+            ('test_files', ['b1_test.go'], [], 'B1: test_files must not be empty'),
+            ('red', {'tests': ['TestRecord'], 'missing_symbols': []}, {'tests': [], 'missing_symbols': []},
+             'B1: red.tests must not be empty'),
             ('title', 'x' * 600, 'x' * 601, 'at most 600 characters'),
+            ('title', '\U0001f600', '\ud83d', 'B1: title must be Unicode text'),
             ('cli_changes', [['--flag'], [], ['two words', '']], ['--flag'], 'argument lists'),
             ('cli_changes', [['--flag']], [['--flag'], ['--flag']], 'duplicate cli_changes'),
             ('cli_changes', [['--flag']], [[1]], 'argument lists'),
@@ -325,6 +355,9 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.assertEqual(default['beads'][0]['cli_changes'], [])
         self.reject(self.draft(bead(), bead('B2', 'b.go')), 'requires 1 to 1 beads', args=('--max-beads', '1'))
         self.accept(self.draft(bead(), bead('B2', 'b.go')), '--max-beads', '2')
+        seven = [bead(f'B{i}', f'file{i}.go') for i in range(7)]
+        self.accept(self.draft(*seven[:6]))
+        self.reject(self.draft(*seven), 'requires 1 to 6 beads')
 
     def test_reads_and_exact_ancestor_interfaces(self):
         (self.checkout / 'base.go').write_text('package p\ntype Entry struct{}\nfunc (*Entry) Show() {}\n',
@@ -387,7 +420,11 @@ class PlannerSchema2Tests(unittest.TestCase):
         first = bead(produces=[item], files=[{'path': f'internal/model/{name}.go', 'action': 'create'}
                                              for name in ('entry', 'other')])
         self.accept(self.draft(first, second))
-        for path in ('new.go', 'internal/model/notes.txt', 'internal/model/_new.go', 'internal/model/.new.go'):
+        first['files'][1]['path'] = 'internal/model/entry_windows.go'
+        self.accept(self.draft(first, second))
+        self.accept(self.draft(bead(path='internal/model/windows.go', produces=[item]), second))
+        for path in ('new.go', 'internal/model/notes.txt', 'internal/model/_new.go', 'internal/model/.new.go',
+                     'internal/model/a_windows.go', 'internal/model/a_linux_amd64.go'):
             with self.subTest(path=path):
                 self.reject(self.draft(bead(path=path, produces=[item]), second),
                             'B1: produces package', 'internal/model', 'writable .go file')
@@ -428,6 +465,26 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(bead(files=modify, produces=[item])), "already declared in 'base_windows.go'")
         (self.checkout / 'base_windows.go').write_text('package p\nfunc (', encoding='utf-8')
         self.reject(self.draft(bead(files=modify, produces=[item])), "cannot parse base file 'base_windows.go'")
+
+    def test_produced_symbols_in_base_tests_of_the_same_package_are_refused(self):
+        (self.checkout / 'pkg').mkdir()
+        base_test = self.checkout / 'pkg' / 'base_test.go'
+        draft = self.draft(bead(path='pkg/new.go', produces=[{'package': 'pkg', 'declaration': 'func Helper()'}]))
+        for package, source in (('p_test', 'func Helper() {}'), ('p', 'func Other() {}')):
+            with self.subTest(package=package):
+                base_test.write_text(f'package {package}\n{source}\n', encoding='utf-8')
+                self.accept(draft)
+        base_test.write_text('package p\nfunc Helper() {}\n', encoding='utf-8')
+        self.reject(draft, "B1: produced symbol 'Helper' is already declared in 'pkg/base_test.go'")
+
+    def test_reads_of_a_produced_symbol_require_an_ancestor_that_owns_the_file(self):
+        (self.checkout / 'base.go').write_text('package p\n', encoding='utf-8')
+        first = bead(produces=[{'package': '.', 'declaration': 'func Read()'}])
+        second = bead('B2', 'other.go', needs=['B1'], reads=[{'path': 'new.go', 'symbols': ['Read']}])
+        self.accept(self.draft(first, second))
+        # B1 declares Read in this package but cannot write base.go.
+        self.reject(self.draft(first, {**second, 'reads': [{'path': 'base.go', 'symbols': ['Read']}]}),
+                    "B2: unknown reads symbol 'Read' in 'base.go'")
 
     def test_catalog_refuses_redeclaring_a_seed_symbol(self):
         draft = self.catalog_draft()
@@ -635,6 +692,28 @@ class PlannerSchema2Tests(unittest.TestCase):
                             args=('--output', str(output)))
                 self.assertFalse(output.exists())
 
+    def test_catalog_seed_checkout_requires_frozen_spec_whatever_base_commit_says(self):
+        draft = self.catalog_draft()
+        changed = self.spec.read_bytes().replace(b'# Catalog CLI batch v1', b'# Other workload').replace(
+            b'Standard library only. `go.mod` is unchanged.', b'Any modules. `go.mod` may change.')
+        self.spec = self.work / 'changed.md'
+        self.spec.write_bytes(changed)
+        draft = {**draft, 'base_commit': BASE, 'spec_sha256': hashlib.sha256(changed).hexdigest()}
+        for name in ('go.mod', 'main.go', 'main_test.go'):
+            shutil.copy(ROOT / 'pilot' / name, self.checkout / name)
+        (self.checkout / 'README.md').write_text('An extra file.\n', encoding='utf-8')
+        output = self.work / 'packs'
+        reason = 'Catalog spec does not match the approved version'
+        for checkout in (ROOT / 'pilot', self.checkout):
+            with self.subTest(checkout=checkout):
+                self.reject(draft, reason, checkout=checkout)
+                self.reject(draft, reason, checkout=checkout, script='render_packs.py',
+                            args=('--output', str(output)))
+                self.assertFalse(output.exists())
+        with (self.checkout / 'main.go').open('a', encoding='utf-8') as source:
+            source.write('// A different program.\n')
+        self.accept(draft)
+
     def test_catalog_seed_check_precedes_requirement_and_blocked_checks(self):
         reason = 'Catalog spec does not match the approved version'
         self.spec.write_text('- **R1:** Colon.\n', encoding='utf-8')
@@ -716,6 +795,12 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.spec.write_text('>' * 5000 + ' Notes\n\n- **R1.** Print.\n', encoding='utf-8')
         self.reject(self.draft(bead()), 'spec Markdown is nested too deeply to check')
 
+    def test_spec_is_refused_when_heading_scan_exceeds_its_budget(self):
+        self.assertFalse(preflight.has_catalog_heading(b'<div>\n' * 100))
+        self.assertFalse(preflight.has_catalog_heading(b'An ordinary line of prose.\n' * 10_000))
+        self.spec.write_text('<div>\n' * 8000 + '\n- **R1.** Print.\n', encoding='utf-8')
+        self.reject(self.draft(bead()), 'spec Markdown takes too much work to check')
+
     def test_red_tests_refuse_test_main(self):
         first = bead(red={'tests': ['TestMainHelp'], 'missing_symbols': []})
         self.accept(self.draft(first))
@@ -762,6 +847,12 @@ class PlannerSchema2Tests(unittest.TestCase):
                      '_hidden/record_test.go', '.hidden/record_test.go'):
             with self.subTest(path=path):
                 self.reject(self.draft(bead(test_files=[path])), 'Go ignores test path', path)
+
+    def test_test_filenames_are_portable(self):
+        self.accept(self.draft(bead(test_files=['pkg/windows_test.go'])))
+        for path in ('a_windows_test.go', 'pkg/a_linux_amd64_test.go'):
+            with self.subTest(path=path):
+                self.reject(self.draft(bead(test_files=[path])), 'B1: test filename must be portable', path)
 
     def test_approvals_bind_to_plan_sha256(self):
         draft = self.draft(bead(path='go.mod', protected_path_flags=['dependencies']))

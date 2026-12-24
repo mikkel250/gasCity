@@ -193,7 +193,7 @@ Read: AGENTS.md; docs/plans/frontier/roadmap-phase-1b.md ("Shared contracts", "P
 
 Acceptance:
 - infra/planner/specs/catalog-batch-v1.md holds R1-R8 exactly as the owner approved them.
-- Preflight accepts schema 2 plans with the section 5.5 checks. For Catalog it also requires 5 to 8 beads and exactly one new root-level *_test.go file per bead, never shared. Bead limits are parameters, since Phase 2 uses different ones. Plans on the Catalog seed commit, and specs with a Catalog heading, must use the approved spec bytes.
+- Preflight accepts schema 2 plans with the section 5.5 checks. For Catalog it also requires 5 to 8 beads and exactly one new root-level *_test.go file per bead, never shared. Bead limits are parameters, since Phase 2 uses different ones. Plans on the Catalog seed commit or a checkout with its files, and specs with a Catalog heading, must use the approved spec bytes.
 - A small command writes one pack per bead and role: requirement text copied from the spec, criteria, editable paths, expected tests and missing symbols, interfaces and risk flags. No code excerpts.
 - Audit F5: the "always refused" paths are refused in `files` with "protected path", the bead and the path. The "explicit flag" paths are refused unless the bead carries that flag, which appears in the pack. Matching is case-folded and Unicode-normalized like the existing alias check. `test_files` has its own rule: only *_test.go, and never under an "always refused" directory. Each rule is one importable function in `infra/planner/scope.py` (`protected_path_reason` and `protected_test_path_reason`), because W2 and A2 use them too.
 - Audit F11: camelCase names are split, and every path listed there gets a flag, with a table test.
