@@ -35,12 +35,15 @@ CATALOG_TITLE = re.compile(r'\s*catalog\s+cli\s+batch(?:v?\d|(?![^\W_]))')
 HTML_HEADING = re.compile(r'</?h[1-6](?![^\s/>])', re.I)
 HTML_BREAK = re.compile(r'<br(?![^\s/>])', re.I)
 # Tags and comment openers at the start of a line. Quoted attribute values may contain >.
+# The lookahead and backreference stop backtracking; Python 3.9 has no possessive quantifiers.
 LEADING_HTML = re.compile(
-    r'''^(?:[^\S\n]*<(?:!--|!\[CDATA\[|\?|(?:=\s*"[^"]*"|=\s*'[^']*'|[^>])*+>))+[^\S\n]*''', re.M,
+    r'''^(?:[^\S\n]*<(?:!--|!\[CDATA\[|\?|(?=(?P<tag>(?:=\s*"[^"]*"|=\s*'[^']*'|[^>])*))(?P=tag)>))+[^\S\n]*''', re.M,
 )
+# A line whose first text is a requirement ID, after any list markers, checkboxes, tags or punctuation.
 REQUIREMENT_LIKE = re.compile(
-    r'^[ \t]*(?:(?:[-*+]|\d+[.)]|\[[ xX]\]|#{1,6})[ \t]+|>[ \t]*)*[*_`]*R[0-9]', re.M,
+    r'^(?:[^\w\r\n<]|_|<(?:(?![^<>\r\n]*>)|[^<>\r\n]*>)|\d+[.)]|\[[xX]\])*[Rr][0-9]', re.M,
 )
+BARE_CR = re.compile(r'\r(?!\n)')
 REQUIREMENT_BOUNDARY = re.compile(r'(?:[-*+]|\d+[.)]|#{1,6})(?:[ \t]|$)')
 NEXT_SPEC_LINE = re.compile(r'\r?\n([^\r\n]*)')
 REQUIREMENT = re.compile(
@@ -326,13 +329,18 @@ def has_catalog_heading(spec):
                     raise ValueError('spec must not contain raw HTML headings; use Markdown headings')
             if token.type == 'heading_open':
                 title = unicodedata.normalize('NFKC', heading_text(tokens[index + 1].children)).casefold()
+                # Drop invisible format characters, such as zero-width spaces.
+                title = ''.join(character for character in title if unicodedata.category(character) != 'Cf')
                 if CATALOG_TITLE.match(title):
                     return True
     return False
 
 
 def spec_requirements(spec):
-    source = spec.decode('utf-8')
+    source = spec.decode('utf-8-sig')
+    if bare_cr := BARE_CR.search(source):
+        line = source.count('\n', 0, bare_cr.start()) + 1
+        raise ValueError(f'spec line {line}: bare CR line ending; use LF or CRLF')
     requirements = {}
     for item in REQUIREMENT_LIKE.finditer(source):
         match = REQUIREMENT.match(source, item.start())
@@ -377,8 +385,8 @@ def cli_changes(value, bead_id):
     return values
 
 
-def go_ignores_test_path(path):
-    # go test ./... skips testdata, and names beginning with a dot or underscore.
+def go_ignores_path(path):
+    # Go package patterns skip testdata, and names beginning with a dot or underscore.
     parts = path.split('/')
     return 'testdata' in parts[:-1] or any(part.startswith(('.', '_')) for part in parts)
 
@@ -454,7 +462,8 @@ def parse_go(requests):
         result = subprocess.run(['go', 'run', str(helper)], input=json.dumps(list(requests.values())),
                                 cwd=helper.parent, capture_output=True, text=True, check=True, timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError(f'Go syntax checker unavailable: {exc}') from exc
+        detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
+        raise ValueError(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
     return dict(zip(requests, json.loads(result.stdout), strict=True))
 
 
@@ -468,8 +477,20 @@ def base_test_files(checkout, directories):
                 path = entry.relative_to(checkout).as_posix()
                 file_parts(checkout, 'base tests', path)
                 path_in_base(checkout, 'base tests', path)
-                if not go_ignores_test_path(entry.name):
+                if not go_ignores_path(entry.name):
                     yield path
+
+
+def base_package_files(checkout, packages):
+    for package in sorted(packages):
+        root = checkout / package
+        if not root.is_dir():
+            continue  # The plan may create the package.
+        for entry in sorted(root.iterdir()):
+            if entry.name.endswith('.go') and not entry.name.endswith('_test.go') and not go_ignores_path(entry.name):
+                path = entry.relative_to(checkout).as_posix()
+                file_parts(checkout, 'base package', path)
+                yield path
 
 
 def directory_parts(path):
@@ -479,7 +500,9 @@ def directory_parts(path):
 def check_interfaces(beads, ancestors, checkout, created):
     base_tests = list(base_test_files(checkout, {Path(path).parent for bead in beads.values()
                                                  for path in bead['test_files']}))
-    requests = {path: {'Path': str(checkout / path)} for path in base_tests}
+    base_sources = list(base_package_files(checkout, {item['package'] for bead in beads.values()
+                                                      for item in bead['produces']}))
+    requests = {path: {'Path': str(checkout / path)} for path in base_tests + base_sources}
     for bead in beads.values():
         bead_id = bead['id']
         for item in bead['produces'] + bead['consumes']:
@@ -501,6 +524,12 @@ def check_interfaces(beads, ancestors, checkout, created):
         if parsed[path].get('error'):
             raise ValueError(f'cannot parse base test file {path!r}: {parsed[path]["error"]}')
         existing_tests[directory_parts(path)].update(parsed[path]['symbols'])
+    base_declarations = defaultdict(list)
+    for path in base_sources:
+        if parsed[path].get('error'):
+            raise ValueError(f'cannot parse base file {path!r}: {parsed[path]["error"]}')
+        for symbol in parsed[path]['symbols']:
+            base_declarations[Path(path).parent.as_posix(), symbol].append(path)
     planned_tests = defaultdict(set)
     symbol_producers = {}
     producers = set()
@@ -510,9 +539,10 @@ def check_interfaces(beads, ancestors, checkout, created):
             declaration = item['declaration']
             if error := parsed['declaration', declaration].get('error'):
                 raise ValueError(f'{bead_id}: invalid Go declaration {declaration!r}: {error}')
-        go_directories = {Path(entry['path']).parent.as_posix() for entry in bead['files']
-                          if entry['path'].endswith('.go')}
-        produced_symbols = set()
+        writable = {entry['path'] for entry in bead['files']}
+        go_directories = {Path(path).parent.as_posix() for path in writable
+                          if path.endswith('.go') and not go_ignores_path(Path(path).name)}
+        produced_symbols, base_symbols = set(), set()
         for item in bead['produces']:
             package = item['package']
             if package not in go_directories:
@@ -522,11 +552,19 @@ def check_interfaces(beads, ancestors, checkout, created):
                 if key in symbol_producers:
                     raise ValueError(f'{bead_id}: duplicate produced symbol {symbol!r} in {package!r}; '
                                      f'already declared by {symbol_producers[key]}')
+                # Changing a base declaration requires owning every file that declares it.
+                for path in base_declarations.get(key, ()):
+                    if path not in writable:
+                        raise ValueError(f'{bead_id}: produced symbol {symbol!r} is already declared in {path!r}, '
+                                         'which this bead does not own')
+                    base_symbols.add(symbol)
                 symbol_producers[key] = bead_id
                 produced_symbols.add(symbol)
         for symbol in bead['red']['missing_symbols']:
             if symbol not in produced_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which is not produced by this bead')
+            if symbol in base_symbols:
+                raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
         for consumed in bead['consumes']:
             parent = consumed['from']
             if parent not in ancestors[bead_id]:
@@ -551,11 +589,10 @@ def check_interfaces(beads, ancestors, checkout, created):
                         for symbol in parsed['declaration', item['declaration']].get('symbols') or []:
                             ancestor_symbols[symbol].add(ancestor)
             for symbol in read['symbols']:
-                if symbol in base_symbols:
-                    continue
-                if symbol not in ancestor_symbols:
+                if symbol not in base_symbols and symbol not in ancestor_symbols:
                     raise ValueError(f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}')
-                producers.update(ancestor_symbols[symbol])
+                # An ancestor may produce a new version of a base symbol.
+                producers.update(ancestor_symbols.get(symbol, ()))
         for directory in sorted({directory_parts(path) for path in bead['test_files']}):
             planned = planned_tests[directory]
             for name in bead['red']['tests']:
@@ -567,7 +604,12 @@ def check_interfaces(beads, ancestors, checkout, created):
     return producers
 
 
-def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None):
+def is_operator_input(path, input_paths):
+    return path.exists() and any(path.samefile(input_path) for input_path in input_paths)
+
+
+def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None,
+                      input_paths=()):
     """Return the checked plan, serialized context packs and warnings."""
     shape(draft, 'plan', ('schema', 'status', 'spec_sha256', 'base_commit', 'questions', 'decisions', 'beads'))
     if type(draft['schema']) is not int or draft['schema'] != 2:
@@ -616,6 +658,8 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
     catalog_changes = set()
     for bead in items:
         bead_id = add_bead(beads, bead)
+        if bead_id == 'plan_sha256':
+            raise ValueError(f'bead ID {bead_id!r} is reserved for the approvals digest')
         if bead_id.casefold() in bead_ids_folded:
             raise ValueError(f'duplicate bead ID (case alias): {bead_id}')
         bead_ids_folded.add(bead_id.casefold())
@@ -638,6 +682,8 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
             path = field_text(entry['path'], f'{bead_id}: files.path')
             parts = file_parts(checkout, bead_id, path)
             path_policy(bead_id, path, approved)
+            if is_operator_input(checkout / path, input_paths):
+                raise ValueError(f'{bead_id}: file is an input to this check (spec, plan or approvals): {path!r}')
             if entry['action'] not in ('create', 'modify'):
                 raise ValueError(f'{bead_id}: action must be create or modify for {path!r}')
             add_owner(owners, parts, bead_id, path)
@@ -660,7 +706,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 if parts in tests:
                     raise ValueError(f'{bead_id}: test file is shared with {tests[parts]}: {path!r}')
                 tests[parts] = bead_id
-            elif go_ignores_test_path(path):
+            elif go_ignores_path(path):
                 raise ValueError(f'{bead_id}: Go ignores test path {path!r}')
             if reason := protected_test_path_reason(path):
                 raise ValueError(f'{bead_id}: {reason}: {path!r}')
@@ -739,6 +785,7 @@ def validate_schema2(args, draft, checkout, plan_sha256):
         draft, checkout, args.spec.read_bytes(), plan_sha256=plan_sha256,
         min_beads=args.min_beads, max_beads=args.max_beads,
         approvals=read_json(args.approvals) if args.approvals is not None else None,
+        input_paths=[path for path in (args.spec, args.plan, args.approvals) if path is not None],
     )
 
 
