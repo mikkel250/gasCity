@@ -678,16 +678,19 @@ class Sandbox(unittest.TestCase):
                 with self.assertRaises(lineage.Refused):
                     call()
         theirs, ours = created
-        self.assertEqual(len(theirs), len(ours))
-        differences = [(a, b) for a, b in zip(theirs, ours) if a != b]
-        names = differences.pop(0)
-        self.assertRegex(names[0], r'^gascity-publisher-[0-9a-f]{32}$')
-        self.assertRegex(names[1], r'^gascity-lineage-[0-9a-f]{32}$')
-        self.assertEqual(differences, [
-            (f'org.gascity.publisher.pid={os.getpid()}', f'org.gascity.lineage.pid={os.getpid()}'),
-            ('512m', lineage.JUDGE_MEMORY), ('512m', lineage.JUDGE_MEMORY),
-            ('/exec:rw,nosuid,nodev,exec,size=128m,mode=1777',
-             f'/exec:rw,nosuid,nodev,exec,size={lineage.JUDGE_EXEC_SCRATCH},mode=1777')])
+        name = ours[ours.index('--name') + 1]
+        self.assertRegex(theirs[theirs.index('--name') + 1], r'^gascity-publisher-[0-9a-f]{32}$')
+        self.assertRegex(name, r'^gascity-lineage-[0-9a-f]{32}$')
+        # The whole argument list, in order: a flag added to, dropped from or changed in the
+        # publisher's sandbox fails here. Only the name, the label and the two sizes may differ.
+        allowed = {theirs[theirs.index('--name') + 1]: name,
+                   f'org.gascity.publisher.pid={os.getpid()}': f'org.gascity.lineage.pid={os.getpid()}',
+                   '512m': lineage.JUDGE_MEMORY,
+                   '/exec:rw,nosuid,nodev,exec,size=128m,mode=1777':
+                       f'/exec:rw,nosuid,nodev,exec,size={lineage.JUDGE_EXEC_SCRATCH},mode=1777'}
+        self.assertEqual(ours, [allowed.get(argument, argument) for argument in theirs])
+        self.assertEqual([theirs.count(argument) for argument in allowed], [1, 1, 2, 1])
+        self.assertEqual(theirs[theirs.index('512m') - 1::2][:2], ['--memory', '--memory-swap'])
         self.assertEqual((lineage.JUDGE_MEMORY, lineage.JUDGE_EXEC_SCRATCH), ('1g', '512m'))
         # The shared flags are the isolation this gate depends on.
         for flags in (['--network', 'none'], ['--read-only'], ['--cap-drop', 'ALL'], ['--pull', 'never'],
