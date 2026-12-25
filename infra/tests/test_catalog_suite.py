@@ -13,7 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = ROOT / 'infra/oracle/catalog_suite.py'
@@ -185,6 +187,68 @@ class Generator(unittest.TestCase):
             cases = suite_tool.generate(rng)
             self.assertTrue(passes('reference', cases))
             self.assertEqual([name for name in variants if name != 'reference' and passes(name, cases)], [])
+
+
+class Verdicts(unittest.TestCase):
+    """How qualify reads the oracle's verdicts. The oracle and the candidates are stubbed."""
+    PASS = (0, {'reason': 'pass', 'total': 24, 'base_built': True})
+    CAUGHT = (1, {'reason': 'case_mismatch'})
+
+    def qualify(self, verdicts, jobs=2):
+        def stub(_suite, _digest, _bundle, _base, candidate):
+            verdict = verdicts[candidate]
+            return verdict() if callable(verdict) else verdict
+
+        candidates = (Path('unused.bundle'), 'seed', {name: name for name in verdicts})
+        with mock.patch.object(suite_tool, 'build_candidates', return_value=candidates), \
+                mock.patch.object(suite_tool, 'oracle', stub), mock.patch.object(suite_tool.sys, 'stderr'):
+            return suite_tool.qualify(Path('unused.json'), '0' * 64, jobs)
+
+    def test_only_a_wrong_answer_counts_as_catching_a_fault(self):
+        rc, report = self.qualify({'reference': self.PASS, 'a': self.CAUGHT})
+        self.assertEqual((rc, report['reason'], report['faults']),
+                         (0, 'qualified', {'total': 1, 'caught': 1, 'uncaught': []}))
+        rc, report = self.qualify({'reference': self.PASS, 'a': self.CAUGHT, 'b': (3, {'reason': 'infra_error'}),
+                                   'c': (1, {'reason': 'case_timeout'}), 'd': self.PASS,
+                                   'e': (1, {'reason': 'build_failed'})})
+        self.assertEqual((rc, report['reason']), (3, 'oracle_refused'), report)
+        self.assertEqual(report['oracle_reasons'], ['build_failed', 'case_timeout', 'infra_error'])
+        self.assertEqual(report['faults'], {'total': 5, 'caught': 1, 'uncaught': ['d']})
+
+    def test_reference_failures(self):
+        for verdict, want in (
+            ((1, {'reason': 'case_mismatch', 'total': 24}), (1, 'reference_failed', 'case_mismatch', None)),
+            ((1, {'reason': 'suite_not_discriminating', 'total': 24}), (1, 'seed_passes', 'pass', False)),
+            # The host can cause these, so they say nothing about the model or the fixture.
+            ((1, {'reason': 'case_timeout', 'total': 24}), (3, 'oracle_refused', 'case_timeout', None)),
+            ((1, {'reason': 'case_killed', 'total': 24}), (3, 'oracle_refused', 'case_killed', None)),
+            ((3, {'reason': 'infra_error'}), (3, 'oracle_refused', 'infra_error', None)),
+            ((0, {'reason': 'pass', 'total': 24}), (3, 'oracle_refused', 'pass', None)),
+        ):
+            with self.subTest(verdict=verdict):
+                rc, report = self.qualify({'reference': verdict})
+                self.assertEqual((rc, report['reason'], report['reference'], report['seed_fails']), want)
+                self.assertEqual(report['faults'], {'total': 0, 'caught': 0, 'uncaught': []})
+
+    def test_interrupt_starts_no_queued_oracle_run(self):
+        started, lock, in_flight = [], threading.Lock(), threading.Event()
+
+        def slow():
+            with lock:
+                started.append(1)
+                if len(started) == 2:
+                    in_flight.set()
+            threading.Event().wait(0.3)
+            return self.CAUGHT
+
+        def interrupted(_runs):
+            self.assertTrue(in_flight.wait(10))
+            raise KeyboardInterrupt
+
+        faults = [f'fault-{n}' for n in range(8)]
+        with mock.patch.object(suite_tool, 'as_completed', interrupted), self.assertRaises(KeyboardInterrupt):
+            self.qualify({'reference': self.PASS, **dict.fromkeys(faults, slow)})
+        self.assertEqual(len(started), 2)
 
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')

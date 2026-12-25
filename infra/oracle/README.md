@@ -175,8 +175,8 @@ counts, never a case.
 | `qualified` | 0 | The known-good implementation passes, the unchanged seed gives a wrong answer (so the base check above will pass), and every faulty implementation fails with a wrong answer |
 | `faults_uncaught` | 1 | `faults.uncaught` names the faulty implementations that passed |
 | `seed_passes` | 1 | The seed passes every case |
-| `reference_failed` | 1 | The known-good implementation fails. The generator's model and the fixture disagree; fix that before generating again |
-| `oracle_refused` | 3 | The evaluator could not judge. `reference` or `oracle_reasons` carries its reason, such as `suite_mismatch` |
+| `reference_failed` | 1 | The known-good implementation gives a wrong answer. The generator's model and the fixture disagree; fix that before generating again |
+| `oracle_refused` | 3 | The evaluator could not judge, or a run ended some other way than a pass or a wrong answer. `reference` or `oracle_reasons` carries its reason, such as `suite_mismatch` or `case_timeout`. A timeout or a kill can come from a busy host: run it again |
 
 If a suite does not qualify, delete it and generate another; don't inspect it.
 The faulty implementations cover only what a run with arguments and finite input

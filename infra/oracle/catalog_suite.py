@@ -265,7 +265,8 @@ def qualify(suite, digest, jobs):
         if verdict['reason'] == 'suite_not_discriminating':
             result.update(reference='pass', seed_fails=False)
             return 1, dict(result, reason='seed_passes')
-        if status == 1:
+        # A timeout or a kill can come from the host, so only a wrong answer counts against the model.
+        if (status, verdict['reason']) == (1, 'case_mismatch'):
             return 1, dict(result, reason='reference_failed')
         if status or verdict.get('base_built') is not True:
             return 3, dict(result, reason='oracle_refused')
@@ -274,15 +275,20 @@ def qualify(suite, digest, jobs):
         unexpected = []
         with ThreadPoolExecutor(max_workers=jobs) as pool:
             runs = {pool.submit(oracle, suite, digest, bundle, seed, sha): name for name, sha in shas.items()}
-            for done, run in enumerate(as_completed(runs), 1):
-                status, verdict = run.result()
-                print(f'checked {done} of {len(runs)} faulty implementations', file=sys.stderr, flush=True)
-                if (status, verdict['reason']) == (1, 'case_mismatch'):
-                    result['faults']['caught'] += 1
-                elif status == 0 or verdict['reason'] == 'suite_not_discriminating':
-                    result['faults']['uncaught'].append(runs[run])
-                else:
-                    unexpected.append(verdict['reason'])
+            try:
+                for done, run in enumerate(as_completed(runs), 1):
+                    status, verdict = run.result()
+                    print(f'checked {done} of {len(runs)} faulty implementations', file=sys.stderr, flush=True)
+                    if (status, verdict['reason']) == (1, 'case_mismatch'):
+                        result['faults']['caught'] += 1
+                    elif status == 0 or verdict['reason'] == 'suite_not_discriminating':
+                        result['faults']['uncaught'].append(runs[run])
+                    else:
+                        unexpected.append(verdict['reason'])
+            except BaseException:
+                # On Ctrl-C, wait only for the runs in flight; don't start the queued ones.
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
         result['faults']['uncaught'].sort()
         if unexpected:
             return 3, dict(result, reason='oracle_refused', oracle_reasons=sorted(set(unexpected)))
