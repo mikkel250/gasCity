@@ -1,0 +1,840 @@
+#!/usr/bin/python3 -I
+"""Give each batch worker launch a clean stage tree, and each attempt one verdict.
+
+  batch-stage prepare ROLE LAUNCH_ID
+      Called by cursor-guard under the seat lock. Prints run, decline or limit.
+  batch-stage gate
+      Run by the check script in the stage tree. Exit 0 is a pass and 1 a
+      quality failure. It never returns a verdict it does not have.
+
+Gas City owns attempts, dependencies and scheduling. The ledger is a record,
+never a counter that stops anything.
+"""
+import ctypes
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+from time import monotonic, sleep
+from uuid import uuid4
+
+CITY = Path('/factory/city')
+STATE = CITY / '.gc/runtime/cursor-guard'
+HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
+REPO = Path('/factory/pilot')
+GIT_DIR = REPO / '.git'
+JUDGE = '/opt/factory/bead_judge/judge.py'
+GC = '/usr/local/bin/gc'
+ENV = {'HOME': '/home/factory', 'PATH': '/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin'}
+GIT_ENV = dict(ENV, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0')
+STAGE_OF_ROLE = {'pilot-test-author': 'red', 'pilot-implementer': 'green'}
+PACK_ROLE = {'red': 'test-author', 'green': 'implementer'}
+# A batch step's gc.work_dir. Single-bead pilots use one component less.
+STAGE_DIR = re.compile(r'/factory/pilot-runs/([A-Za-z0-9][A-Za-z0-9_-]{0,63})'
+                       r'/([A-Za-z0-9][A-Za-z0-9_-]{0,127})/(red|green)')
+BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+SHA = re.compile(r'[0-9a-f]{40}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
+INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
+STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+PR_SET_PDEATHSIG = 1
+RELAUNCH_LIMIT = 2
+# How long prepare waits for Gas City to reopen a dead session's claim. At most half of the guard's
+# PREPARE_LIMIT (30 s): the Gas City and Git calls around the wait slow down under the same load that delays the reopen.
+REOPEN_WAIT = 15
+# Launches in a row that may decline because the claim is still held. The next one fails, and the guard holds.
+HELD_CLAIM_LIMIT = 3
+OUTPUT_LIMIT = 4096
+RETRY_PAUSES = (0, 5, 20)
+JUDGE_LIMIT = 240  # A rerun after a native stop must finish inside GC's 5-minute drain limit.
+TOOL_LIMIT = 20
+# The guard's own stop (1.5 s) and bounded suspend (10 s) follow its deadline.
+KILL_MARGIN = 20
+# A busy seat with no reservation: warm-up, a refusal or a clear in progress.
+UNRESERVED_LIMIT = 60
+LIBC = ctypes.CDLL(None)
+stop_signal = None
+
+
+class Infrastructure(Exception):
+    """No verdict is possible, or the cause is unclear."""
+
+    def __init__(self, check, reason):
+        super().__init__(reason)
+        self.check, self.reason = check, reason
+
+
+class Stopped(Exception):
+    """HUP, TERM or INT arrived: write nothing more and wait for the parent to go."""
+
+
+class Orphaned(Exception):
+    """The process that started the gate is gone."""
+
+
+def request_stop(sig, _frame):
+    global stop_signal
+    if stop_signal is None:
+        stop_signal = sig
+
+
+def now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def shorten(text, limit=OUTPUT_LIMIT):
+    if isinstance(text, bytes):
+        text = text.decode('utf-8', 'replace')
+    data = str(text).encode('ascii', 'backslashreplace')
+    if len(data) > limit:
+        data = data[:limit // 2 - 10] + b'\n[...]\n' + data[-(limit // 2 - 10):]
+    return data.decode('ascii')
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_file(path, data):
+    """Replace path with data, durably. A reader sees the old or the new bytes."""
+    tmp = path.with_name(path.name + '.tmp')
+    try:
+        with tmp.open('wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
+    sync_dir(path.parent)
+
+
+def incarnation():
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    start = Path('/proc/1/stat').read_text().rsplit(')', 1)[1].split()[19]
+    return f'{boot}:{start}'
+
+
+def marker(path):
+    """A guard marker's incident, or None when it cannot be read."""
+    try:
+        data = json.loads((path / 'incident.json').read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def die_with_parent():
+    # For our own children only: a SIGKILLed gate must not leave a judge running.
+    # The gate itself polls getppid instead (see gate()).
+    LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+
+
+def call(argv, *, cwd, seconds, env=ENV, tick=lambda: None):
+    """Run a command in its own session with bounded time. Return (status, stdout, stderr)."""
+    argv = [str(part) for part in argv]
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                     start_new_session=True, preexec_fn=die_with_parent)
+        except OSError as exc:
+            raise Infrastructure('infra:toolchain', f'cannot run {argv[0]}: {exc}') from None
+        deadline = monotonic() + seconds
+        try:
+            while child.poll() is None:
+                tick()
+                if monotonic() > deadline:
+                    raise Infrastructure('infra:timeout',
+                                         f'{Path(argv[0]).name} did not finish within {seconds} seconds')
+                sleep(.05)
+        finally:
+            # TERM first: the judge stops its own children, which run in other sessions.
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                if child.poll() is not None:
+                    break
+                try:
+                    os.killpg(child.pid, sig)
+                    child.wait(timeout=5)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+        out.seek(0)
+        err.seek(0)
+        return child.returncode, out.read(), err.read()
+
+
+def gc_json(*args, tick=lambda: None):
+    status, out, err = call([GC, '--city', CITY, *args, '--json'], cwd=CITY, seconds=TOOL_LIMIT, tick=tick)
+    if status:
+        raise Infrastructure('infra:bead', f'gc {args[0]} {args[1]} exited {status}: {shorten(err, 300)}')
+    try:
+        return json.loads(out)
+    except ValueError:
+        raise Infrastructure('infra:bead', f'gc {args[0]} {args[1]} did not print JSON') from None
+
+
+def read_bead(bead, tick=lambda: None):
+    found = gc_json('bd', 'show', bead, tick=tick)
+    if (not isinstance(found, list) or len(found) != 1 or not isinstance(found[0], dict)
+            or found[0].get('id') != bead):
+        raise Infrastructure('infra:bead', f'gc did not return bead {bead}')
+    return found[0]
+
+
+def show(bead, tick=lambda: None):
+    """The metadata of one bead, read from Gas City."""
+    metadata = read_bead(bead, tick).get('metadata') or {}
+    if not isinstance(metadata, dict):
+        raise Infrastructure('infra:bead', f'bead {bead} has unreadable metadata')
+    return metadata
+
+
+def git(*args, cwd=REPO, tick=lambda: None):
+    # Hooks in the shared Git directory are writable by workers; never run them here.
+    status, out, err = call(['git', '-c', 'core.hooksPath=/dev/null', *args], cwd=cwd, seconds=TOOL_LIMIT,
+                            env=GIT_ENV, tick=tick)
+    if status:
+        raise Infrastructure('infra:git', f'git {args[0]} exited {status}: {shorten(err, 300)}')
+    return out.decode('utf-8', 'replace').strip()
+
+
+def wait_lock(path, tick=lambda: None, seconds=None):
+    """Take an exclusive lock, polling so a waiting gate still notices a stop."""
+    lock = path.open('a')
+    deadline = None if seconds is None else monotonic() + seconds
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return lock
+        except BlockingIOError:
+            pass
+        try:
+            tick()
+            if deadline is not None and monotonic() > deadline:
+                raise Infrastructure('infra:lock', f'{path.name} stayed locked for {seconds} seconds')
+        except BaseException:
+            lock.close()
+            raise
+        sleep(.05)
+
+
+class Run:
+    """One batch run's trusted inputs and its ledger."""
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.name = directory.name
+        self.ledger = directory / 'ledger.jsonl'
+
+    def load(self):
+        """Read the manifest again on every use, so a damaged one never yields a verdict."""
+        try:
+            manifest = json.loads((self.directory / 'manifest.json').read_bytes())
+            plan_bytes = (self.directory / 'plan.json').read_bytes()
+            plan = json.loads(plan_bytes)
+            beads = manifest['beads']
+            valid = (manifest['kind'] == 'batch' and manifest['run'] == self.name
+                     and SHA.fullmatch(manifest['base']) and SHA256.fullmatch(manifest['plan_sha256'])
+                     and SHA256.fullmatch(manifest['config_sha256'])
+                     and isinstance(manifest['profile'], str) and manifest['profile']
+                     and isinstance(beads, list) and beads and len(set(beads)) == len(beads)
+                     and all(isinstance(bead, str) and BEAD_ID.fullmatch(bead) for bead in beads)
+                     and plan['base_commit'] == manifest['base']
+                     and sorted(bead['id'] for bead in plan['beads']) == sorted(beads))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise Infrastructure('infra:manifest', f'cannot read the run manifest or plan: {exc!r}') from None
+        if not valid:
+            raise Infrastructure('infra:manifest', 'the run manifest is not a valid batch manifest')
+        if hashlib.sha256(plan_bytes).hexdigest() != manifest['plan_sha256']:
+            raise Infrastructure('infra:manifest', 'plan.json does not match the manifest plan_sha256')
+        self.base, self.beads = manifest['base'], beads
+        self.plan_sha256 = manifest['plan_sha256']
+        self.identity = {'run': self.name, 'profile': manifest['profile'],
+                         'config_sha256': manifest['config_sha256'], 'plan_sha256': self.plan_sha256}
+
+    def log(self, event, **fields):
+        """Diagnosis only. Nothing reads this to decide anything."""
+        line = json.dumps(dict(at=now(), pid=os.getpid(), event=event, **fields)) + '\n'
+        try:
+            with (self.directory / 'stage.log').open('ab', buffering=0) as out:
+                out.write(line.encode())
+        except OSError:
+            pass
+
+    def records(self, tick=lambda: None):
+        """Every complete ledger record. An unfinished last line was never returned: drop it.
+
+        Whoever creates the run creates an empty ledger, so a missing one is a fault, not a fresh start.
+        """
+        with wait_lock(self.directory / 'ledger.lock', tick, TOOL_LIMIT):
+            try:
+                with self.ledger.open('r+b') as source:
+                    data = source.read()
+                    if data and not data.endswith(b'\n'):
+                        data = data[:data.rfind(b'\n') + 1]
+                        source.truncate(len(data))
+                        os.fsync(source.fileno())
+            except FileNotFoundError:
+                raise Infrastructure('infra:ledger', 'the run has no ledger') from None
+            except OSError as exc:
+                raise Infrastructure('infra:ledger', f'cannot read the ledger: {exc}') from None
+        try:
+            records = [json.loads(line) for line in data.splitlines()]
+            if not all(isinstance(record, dict) and record['type'] in ('launch', 'refused', 'judging', 'verdict')
+                       and isinstance(record['attempt'], str) for record in records):
+                raise ValueError('unknown record')
+        except (ValueError, KeyError, TypeError) as exc:
+            raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
+        return records
+
+    def append(self, kind, tick=lambda: None, **fields):
+        record = dict(type=kind, **self.identity, **fields)
+        line = (json.dumps(record, sort_keys=True) + '\n').encode()
+        with wait_lock(self.directory / 'ledger.lock', tick, TOOL_LIMIT):
+            try:
+                with self.ledger.open('r+b', buffering=0) as out:  # Never create it here.
+                    out.seek(0, os.SEEK_END)
+                    if out.write(line) != len(line):
+                        raise OSError('short write')
+                    os.fsync(out.fileno())
+            except OSError as exc:
+                raise Infrastructure('infra:ledger', f'cannot write the ledger: {exc}') from None
+        return record
+
+
+def accepted(records, bead, stage):
+    """The one accepted commit for a stage, or None."""
+    found = [record for record in records if record['type'] == 'verdict' and record.get('class') == 'pass'
+             and record.get('bead') == bead and record.get('stage') == stage]
+    if len(found) > 1 or any(not SHA.fullmatch(str(record.get('commit'))) for record in found):
+        raise Infrastructure('infra:ledger', f'the ledger does not have one accepted {stage} commit for {bead}')
+    return found[0] if found else None
+
+
+def lineage(records, run, bead, stage):
+    """Return (commit the bead starts from, accepted red commit or None)."""
+    index = run.beads.index(bead)
+    start = run.base
+    if index:
+        previous = accepted(records, run.beads[index - 1], 'green')
+        if previous is None:
+            raise Infrastructure('infra:ledger', f'{run.beads[index - 1]} has no accepted green commit')
+        start = previous['commit']
+    if stage == 'red':
+        return start, None
+    red = accepted(records, bead, 'red')
+    if red is None or red.get('parent') != start:
+        raise Infrastructure('infra:ledger', f'{bead} has no accepted red commit on {start}')
+    return start, red['commit']
+
+
+def verdict_of(records, attempt):
+    found = [record for record in records if record['type'] == 'verdict' and record['attempt'] == attempt]
+    if len(found) > 1:
+        raise Infrastructure('infra:ledger', f'attempt {attempt} has more than one verdict')
+    return found[0] if found else None
+
+
+# Prepare
+
+
+def seat_is_ours(launch):
+    """True when the guard that reserved this launch still holds the seat lock."""
+    reservation = marker(INFLIGHT)
+    if not reservation or reservation.get('id') != launch:
+        return False
+    with (STATE / 'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
+
+
+def launchable(role):
+    """This role's attempt beads that a worker could claim now.
+
+    All first attempts are open from the moment the formula is cooked, so an
+    open bead is not enough: ask Gas City which are ready. An in_progress bead
+    belonged to a session that died, because no worker is alive under the seat lock.
+    Returns {ID: (status, metadata)}.
+    """
+    found = {}
+    for query in (('bd', 'ready', '--limit', '0'), ('bd', 'list', '--status', 'in_progress', '--limit', '0')):
+        beads = gc_json(*query)
+        if not isinstance(beads, list):
+            raise Infrastructure('infra:bead', 'gc did not return a bead list')
+        for bead in beads:
+            metadata = bead.get('metadata') or {}
+            # A first attempt has no gc.kind; Gas City creates each retry with gc.kind=task.
+            if (metadata.get('gc.routed_to') == role and 'gc.iteration' in metadata
+                    and metadata.get('gc.kind') in (None, '', 'task') and bead.get('status') in ('open', 'in_progress')):
+                found[bead['id']] = (bead.get('status'), metadata)
+    return found
+
+
+def record_gaps(run, records, bead, stage, iteration):
+    """Give an earlier attempt of this step that has a launch but no verdict its record.
+
+    Gas City skips the check when a worker sets gc.outcome=fail, and still spends the attempt.
+    """
+    added = False
+    for launch in records:
+        if (launch['type'] != 'launch' or (launch.get('bead'), launch.get('stage')) != (bead, stage)
+                or launch.get('iteration', iteration) >= iteration or verdict_of(records, launch['attempt'])):
+            continue
+        failed = show(launch['attempt']).get('gc.outcome') == 'fail'
+        at = now()
+        records.append(run.append(
+            'verdict', bead=bead, stage=stage, attempt=launch['attempt'], iteration=launch['iteration'],
+            parent=launch['parent'], commit=None, started_at=at, ended_at=at, detail='',
+            **{'class': 'quality'}, check='worker:self-failed' if failed else 'gate:missing-verdict',
+            reason=('the worker set gc.outcome=fail, so Gas City skipped the check' if failed
+                    else 'the attempt was spent without a gate verdict')))
+        added = True
+    return added
+
+
+def launches_since_clear(records, attempt):
+    """Launches of this attempt bead since the operator last cleared an incident for it."""
+    count = 0
+    for record in records:
+        if record['type'] not in ('launch', 'refused') or record['attempt'] != attempt:
+            continue
+        count += record['type'] == 'launch'
+        # A guard incident carries its launch ID, and clear archives it under that ID.
+        if (STATE / 'history' / str(record.get('launch')) / 'recovery.json').exists():
+            count = 0
+    return count
+
+
+def reopened(attempt):
+    """Wait for Gas City to reopen an attempt that a dead session still holds. False if it stays held.
+
+    Gas City can start the replacement session first. A worker launched then finds
+    no work, and nothing stops or replaces it before its wall time runs out.
+    """
+    deadline = monotonic() + REOPEN_WAIT
+    while True:
+        status = read_bead(attempt).get('status')
+        if status == 'open':
+            return True
+        if status != 'in_progress':
+            raise Infrastructure('infra:bead', f'attempt {attempt} is {status}, not open')
+        if monotonic() >= deadline:
+            return False
+        sleep(.5)
+
+
+def held_claims(records, attempt):
+    """Launches in a row that found this attempt still held, since its last launch or cleared incident."""
+    count = 0
+    for record in records:
+        if record['type'] not in ('launch', 'refused') or record['attempt'] != attempt:
+            continue
+        count = count + 1 if record.get('class') == 'claim_held' else 0
+        if (STATE / 'history' / str(record.get('launch')) / 'recovery.json').exists():
+            count = 0
+    return count
+
+
+def fresh_tree(run, bead, stage, parent, launch):
+    """Retain whatever is at the stage path and create a clean tree from the accepted parent.
+
+    A launch can be killed at any step, so each step tolerates the leftovers of an earlier one.
+    """
+    path = run.directory / bead / stage
+    # No worker is alive under the seat lock, so a lock file is a killed worker's leftover.
+    for pattern in ('*.lock', 'worktrees/*/*.lock', 'refs/**/*.lock'):
+        for stale in GIT_DIR.glob(pattern):
+            stale.unlink(missing_ok=True)
+    git('worktree', 'prune')
+    if os.path.lexists(path):
+        attempts = run.directory / bead / 'attempts'
+        attempts.mkdir(exist_ok=True)
+        number = 1
+        while os.path.lexists(attempts / f'{stage}-{number}'):
+            number += 1
+        retained = attempts / f'{stage}-{number}'
+        try:
+            git('worktree', 'move', path, retained)
+        except Infrastructure:
+            # Not a worktree any more, for example after a killed add. Keep the files anyway.
+            path.rename(retained)
+            git('worktree', 'prune')
+        run.log('retained', bead=bead, stage=stage, path=str(retained))
+    branch = f'batch/{run.name}/{bead}/{stage}/{launch}'
+    git('worktree', 'add', '-q', '-B', branch, path, parent)
+    if git('rev-parse', 'HEAD', cwd=path) != parent or git('status', '--porcelain', '--untracked-files=all', cwd=path):
+        raise Infrastructure('infra:git', 'the new stage tree is not a clean checkout of the accepted parent')
+    return branch
+
+
+def add_retry_context(run, records, bead, stage, iteration):
+    """Tell attempt 2 which check failed and what the gate printed. Never the earlier diff."""
+    earlier = [record for record in records if record['type'] == 'verdict' and record.get('bead') == bead
+               and record.get('stage') == stage and record.get('iteration') == iteration - 1]
+    if len(earlier) != 1 or earlier[0].get('class') != 'quality':
+        raise Infrastructure('infra:ledger', f'no single failed verdict for iteration {iteration - 1}')
+    path = run.directory / 'packs' / f'{bead}.{PACK_ROLE[stage]}.json'
+    try:
+        pack = json.loads(path.read_bytes())
+        if not isinstance(pack, dict):
+            raise ValueError('not an object')
+    except (OSError, ValueError) as exc:
+        raise Infrastructure('infra:pack', f'cannot read {path.name}: {exc}') from None
+    output = '\n'.join(part for part in (earlier[0].get('reason'), earlier[0].get('detail')) if part)
+    pack['previous_attempt'] = {'check': earlier[0]['check'], 'output': shorten(output)}
+    write_file(path, (json.dumps(pack, indent=2, sort_keys=True) + '\n').encode())
+
+
+def prepare(role, launch):
+    """Return run, decline or limit for one launch. Any exception means fail."""
+    run, attempt = Run(STATE), None
+    try:
+        stage = STAGE_OF_ROLE.get(role)
+        if stage is None or not seat_is_ours(launch):
+            raise Infrastructure('infra:context', 'prepare must be called by the guard that holds the seat')
+        beads = launchable(role)
+        if not beads:
+            # Cursor could otherwise claim an attempt that a gate creates a moment later, in an unprepared tree.
+            return 'decline'
+        if len(beads) > 1:
+            raise Infrastructure('infra:bead', f'more than one launchable bead for {role}: {sorted(beads)}')
+        (attempt, (status, metadata)), = beads.items()
+        where = STAGE_DIR.fullmatch(str(metadata.get('gc.work_dir')))
+        if not where:
+            return 'run'  # A single-bead pilot uses the same roles and its own worktrees.
+        run = Run(Path('/factory/pilot-runs') / where[1])
+        bead = where[2]
+        run.load()
+        iteration = int(metadata['gc.iteration'])
+        if where[3] != stage or bead not in run.beads or iteration < 1:
+            raise Infrastructure('infra:bead', f'bead {attempt} does not belong to {role} in this run')
+        records = run.records()
+        if verdict_of(records, attempt):
+            raise Infrastructure('infra:ledger', f'attempt {attempt} already has a verdict')
+        record_gaps(run, records, bead, stage, iteration)
+        start, red = lineage(records, run, bead, stage)
+        parent = red or start
+        common = dict(bead=bead, stage=stage, attempt=attempt, iteration=iteration, launch=launch)
+        count = launches_since_clear(records, attempt)
+        if count >= RELAUNCH_LIMIT:
+            run.append('refused', **common, **{'class': 'relaunch_limit'}, at=now())
+            run.log('relaunch_limit', attempt=attempt, launch=launch)
+            return 'limit'
+        if status == 'in_progress' and not reopened(attempt):
+            # Not a launch: Cursor never starts, and Gas City's next launch looks again.
+            held = held_claims(records, attempt) + 1
+            run.append('refused', **common, **{'class': 'claim_held'}, n=held, at=now())
+            run.log('claim-held', attempt=attempt, launch=launch, n=held)
+            if held > HELD_CLAIM_LIMIT:
+                raise Infrastructure('infra:bead', f'attempt {attempt} is still claimed by a dead session '
+                                                   f'after {held} launches')
+            return 'decline'
+        branch = fresh_tree(run, bead, stage, parent, launch)
+        if iteration > 1:
+            add_retry_context(run, records, bead, stage, iteration)
+        # Last, so a launch that was killed earlier leaves no record and costs no relaunch.
+        run.append('launch', **common, n=count + 1, parent=parent, branch=branch, at=now())
+        run.log('launch', attempt=attempt, launch=launch, parent=parent)
+        return 'run'
+    except (Infrastructure, OSError, ValueError, KeyError, TypeError) as exc:
+        run.log('prepare-failed', attempt=attempt, launch=launch, check=getattr(exc, 'check', 'infra:error'),
+                reason=shorten(exc, 600))
+        raise
+
+
+# Gate
+
+
+class Gate:
+    def __init__(self, parent):
+        self.parent = parent
+        where = STAGE_DIR.fullmatch(os.getcwd())
+        self.attempt = os.environ.get('GC_BEAD_ID', '')
+        self.context = None
+        if not where or not BEAD_ID.fullmatch(self.attempt) or not os.environ.get('GC_ITERATION', '').isdecimal():
+            self.context = 'the check must run in a batch stage tree with GC_BEAD_ID and GC_ITERATION'
+        # Without a run directory there is still one lock and one log to fail closed with.
+        self.run = Run(Path('/factory/pilot-runs') / where[1] if where else STATE)
+        self.bead, self.stage = (where[2], where[3]) if where else (None, None)
+        self.iteration = int(os.environ['GC_ITERATION']) if self.context is None else None
+        self.waited = False
+
+    def tick(self):
+        if os.getppid() != self.parent:
+            raise Orphaned
+        if stop_signal is not None:
+            raise Stopped
+
+    def pause(self, seconds):
+        deadline = monotonic() + seconds
+        while monotonic() < deadline:
+            self.tick()
+            sleep(.05)
+
+    def log(self, event, **fields):
+        self.run.log(event, bead=self.bead, stage=self.stage, attempt=self.attempt, **fields)
+
+    def decide(self):
+        """Return the exit status for the verdict, however long that takes."""
+        STATE.mkdir(parents=True, exist_ok=True)
+        self.log('gate-start', iteration=self.iteration, parent=self.parent)
+        # A check restarted by Gas City must not overlap its predecessor.
+        with wait_lock(self.run.directory / 'gate.lock', self.tick):
+            while True:
+                # A gate that finds a gate hold goes straight to polling.
+                self.wait_for_hold(lambda held: held and held.get('class') == 'gate_infrastructure')
+                self.waited = False
+                for number, seconds in enumerate(RETRY_PAUSES, 1):
+                    self.pause(seconds)
+                    try:
+                        return self.judge_once()
+                    except (Stopped, Orphaned):
+                        raise
+                    except Infrastructure as exc:
+                        failure = exc
+                    except Exception as exc:  # An unexpected error is never the worker's fault.
+                        failure = Infrastructure('infra:error', f'{type(exc).__name__}: {exc}')
+                    self.log('infrastructure', check=failure.check, reason=shorten(failure.reason, 600), number=number)
+                self.hold(failure)
+
+    def wait_for_hold(self, blocking):
+        logged = False
+        while HOLD.exists() and blocking(marker(HOLD)):
+            if not logged:
+                self.log('hold-poll')
+                logged = True
+            self.pause(1)
+
+    def hold(self, failure):
+        """Stop new launches and wait for the operator. No attempt is spent meanwhile."""
+        incident = {'id': str(uuid4()), 'class': 'gate_infrastructure', 'provider': None, 'at': now(),
+                    'run': self.run.name, 'bead': self.bead, 'stage': self.stage, 'attempt': self.attempt,
+                    'check': failure.check, 'reason': shorten(failure.reason, 600),
+                    'recovery': 'explicit_acknowledgement_and_native_resume'}
+        pending = STATE / f'gate-{incident["id"]}'
+        published = False
+        try:
+            pending.mkdir(mode=0o700)
+            write_file(pending / 'incident.json', (json.dumps(incident) + '\n').encode())
+            try:
+                # rename cannot replace a guard's hold, which is never empty. That one stands.
+                pending.rename(HOLD)
+                published = True
+                sync_dir(STATE)
+            except OSError:
+                (pending / 'incident.json').unlink()
+                pending.rmdir()
+        except OSError as exc:
+            self.log('hold-error', reason=str(exc))
+        self.log('hold', incident=incident['id'] if published else None, check=failure.check,
+                 reason=incident['reason'], existing=(marker(HOLD) or {}).get('id'))
+        try:
+            status, _, _ = call([GC, '--city', CITY, 'suspend', '--json'], cwd=CITY, seconds=10, tick=self.tick)
+            self.log('suspend', ok=status == 0)
+        except Infrastructure as exc:
+            self.log('suspend', ok=False, reason=exc.reason)
+        if not HOLD.exists():
+            self.pause(RETRY_PAUSES[-1])  # Nothing could be published: keep trying, never guess.
+        self.wait_for_hold(lambda held: True)
+
+    def barrier(self):
+        """Prove that the worker and all its descendants are gone.
+
+        The free seat lock alone proves nothing: a guard that was killed, or that
+        gave up on an unkillable process, releases it too. So read the markers.
+        """
+        may_wait = not self.waited  # Across the three tries, the barrier is waited on once.
+        unreserved = monotonic() + (UNRESERVED_LIMIT if may_wait else 2)
+        while True:
+            self.tick()
+            with (STATE / 'lock').open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    problem = self.marker_problem()
+                    if problem:
+                        raise Infrastructure('infra:barrier', problem)
+                    self.log('barrier-pass', waited=self.waited)
+                    return
+            if not self.waited:
+                self.log('barrier-wait')
+                self.waited = True
+            limit = unreserved
+            reservation = marker(INFLIGHT)
+            if may_wait and reservation and reservation.get('incarnation') == incarnation():
+                try:
+                    # The wait lasts until the reservation's own deadline plus the kill margin.
+                    limit = float(reservation['deadline']) + KILL_MARGIN
+                    unreserved = monotonic() + UNRESERVED_LIMIT
+                except (KeyError, TypeError, ValueError):
+                    pass
+            if monotonic() > limit:
+                raise Infrastructure('infra:barrier', 'the seat is still held past its deadline')
+            sleep(.1)
+
+    def marker_problem(self):
+        current = incarnation()
+        for path in (INFLIGHT, HOLD):
+            if not path.exists():
+                continue
+            data = marker(path)
+            if data is None:
+                return f'{path.name} has no readable incident'
+            if path == HOLD and data.get('class') == 'gate_infrastructure':
+                continue  # A gate has no worker tree.
+            old = data.get('incarnation')
+            if isinstance(old, str) and INCARNATION.fullmatch(old) and old != current:
+                continue  # Another PID namespace: its processes are gone.
+            if path == INFLIGHT:
+                return 'a reservation remains without its guard'
+            if data.get('reaped_all') is not True:
+                return 'the guard did not prove its worker tree empty'
+        return None
+
+    def judge_once(self):
+        if self.context:
+            raise Infrastructure('infra:context', self.context)
+        run = self.run
+        records = run.records(self.tick)
+        if verdict := verdict_of(records, self.attempt):
+            # A crash between our write and Gas City's: return what was decided.
+            self.log('replay', check=verdict.get('check'))
+            return 0 if verdict.get('class') == 'pass' else 1
+        run.load()
+        launches = [record for record in records if record['type'] == 'launch' and record['attempt'] == self.attempt]
+        start, red = lineage(records, run, self.bead, self.stage)
+        if (not launches or launches[-1].get('parent') != (red or start)
+                or (launches[-1].get('bead'), launches[-1].get('stage'), launches[-1].get('iteration'))
+                != (self.bead, self.stage, self.iteration)):
+            raise Infrastructure('infra:ledger', 'the ledger has no matching launch for this attempt')
+        self.barrier()
+        started = now()
+        common = dict(bead=self.bead, stage=self.stage, attempt=self.attempt, iteration=self.iteration,
+                      parent=red or start)
+        # Read from the attempt bead. Gas City also copies this to the control bead,
+        # where it would still be set during attempt 2.
+        blocked = show(self.attempt, self.tick).get('factory.blocked')
+        if blocked:
+            return self.finish(common, started, 'quality', 'worker:blocked',
+                               f'the worker reported that it is blocked: {shorten(blocked, 400)}')
+        judging = [record for record in records if record['type'] == 'judging' and record['attempt'] == self.attempt]
+        head = git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}', cwd=os.getcwd(), tick=self.tick)
+        common_dir = git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=os.getcwd(), tick=self.tick)
+        if not SHA.fullmatch(head) or common_dir != str(GIT_DIR):
+            raise Infrastructure('infra:commit', 'the stage tree is not a worktree of the pilot repository')
+        if judging:
+            # Resolve the commit once: a rerun judges the same commit with the same seed.
+            seed = judging[0]['seed']
+            if judging[0]['commit'] != head:
+                raise Infrastructure('infra:commit', 'the stage tree moved after judging began')
+        else:
+            seed = secrets.randbits(48)
+            run.append('judging', self.tick, **common, commit=head, seed=seed, at=started)
+        result, check, reason, detail = self.judge(run, start, red, head, seed)
+        return self.finish(common, started, result, check, reason, detail, commit=head, seed=seed,
+                           **({'test_commit': red, 'bead_parent': start} if red else {}))
+
+    def judge(self, run, start, red, commit, seed):
+        """Ask the judging module. Only its own pass or quality verdict for this request counts."""
+        argv = ['/usr/bin/python3', '-I', JUDGE, '--git-dir', GIT_DIR, '--plan', run.directory / 'plan.json',
+                '--bead', self.bead, '--stage', self.stage, '--parent', start, '--commit', commit, '--seed', seed]
+        if red:
+            argv += ['--test-commit', red]
+        self.log('judging', commit=commit, seed=seed)
+        try:
+            status, out, err = call(argv, cwd='/', seconds=JUDGE_LIMIT, tick=self.tick)
+        except Infrastructure as exc:
+            raise Infrastructure('infra:judge-timeout' if exc.check == 'infra:timeout' else exc.check,
+                                 exc.reason) from None
+        try:
+            verdict = json.loads(out.decode('utf-8').strip().splitlines()[-1])
+            result, check, reason = verdict['result'], verdict['check'], verdict['reason']
+            if not all(isinstance(value, str) and value for value in (result, check, reason)):
+                raise ValueError('incomplete verdict')
+        except (ValueError, KeyError, TypeError, IndexError):
+            raise Infrastructure('infra:judge-output', f'the judge exited {status} without a verdict: '
+                                 f'{shorten(err, 300)}') from None
+        if (status, result) not in ((0, 'pass'), (10, 'quality')):
+            raise Infrastructure(check if result == 'infrastructure' else 'infra:judge-output',
+                                 f'judge exit {status}, result {result}: {reason}')
+        expected = dict(stage=self.stage, bead=self.bead, parent=start, commit=commit, seed=seed)
+        if red:
+            expected['test_commit'] = red
+        if any(verdict.get(key) != value for key, value in expected.items()):
+            raise Infrastructure('infra:judge-output', 'the verdict is for another request')
+        if verdict.get('plan_sha256') != run.plan_sha256:
+            raise Infrastructure('infra:plan-mismatch', 'the judge read a different plan')
+        if (result == 'pass') != (check == f'{self.stage}:pass'):
+            raise Infrastructure('infra:judge-output', f'result {result} with check {check}')
+        return result, check, reason, verdict.get('detail') or ''
+
+    def finish(self, common, started, result, check, reason, detail='', commit=None, **fields):
+        self.run.append('verdict', self.tick, **common, commit=commit, check=check, reason=shorten(reason, 600),
+                        detail=shorten(detail), started_at=started, ended_at=now(), **{'class': result}, **fields)
+        self.log('verdict', check=check, result=result, commit=commit)
+        return 0 if result == 'pass' else 1
+
+
+def gate():
+    parent = os.getppid()
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, request_stop)
+    log = Run(STATE).log
+    try:
+        judge = Gate(parent)
+        log = judge.log
+        while True:
+            try:
+                return judge.decide()
+            except (Stopped, Orphaned):
+                raise
+            except Exception as exc:  # Never turn a fault of our own into a spent attempt.
+                log('gate-error', reason=shorten(f'{type(exc).__name__}: {exc}', 600))
+                judge.pause(RETRY_PAUSES[-1])
+    except Stopped:
+        # Gas City signals the dispatcher and the check together. Dying first would
+        # look like a failed check and spend an attempt, so outlast the dispatcher.
+        log('gate-signal', signal=int(stop_signal))
+        while os.getppid() == parent:
+            sleep(.05)
+    except Orphaned:
+        pass
+    log('gate-orphan-exit', signal=None if stop_signal is None else int(stop_signal))
+    return 143
+
+
+def main(args):
+    os.umask(0o077)
+    if args == ['gate']:
+        return gate()
+    if len(args) == 3 and args[0] == 'prepare':
+        try:
+            answer = prepare(args[1], args[2])
+        except (Infrastructure, OSError, ValueError, KeyError, TypeError) as exc:
+            print(f'batch-stage: prepare failed: {exc}', file=sys.stderr)
+            return 1
+        print(answer)
+        return 0
+    print('usage: batch-stage prepare ROLE LAUNCH_ID | batch-stage gate', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
