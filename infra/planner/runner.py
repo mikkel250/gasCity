@@ -108,9 +108,10 @@ def export_commit(repo, commit, target):
         with destination.open('xb') as file:
             file.write(blobs[end + 1:offset - 1])
         destination.chmod(0o755 if mode == '100755' else 0o644)
-    # The container user is not the operator, so every directory must be listable whatever the umask.
+    # The container user is not the operator, so it needs world-readable modes whatever the umask.
+    # Host users still can't reach the export: its parent, the staging directory, is 0700.
     for directory, _, _ in os.walk(target):
-        os.chmod(directory, 0o755)
+        Path(directory).chmod(0o755)
     return [path for path, _, _ in entries]
 
 

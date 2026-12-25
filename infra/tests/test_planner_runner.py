@@ -85,7 +85,7 @@ class PlannerRunnerTests(unittest.TestCase):
         self.repo = self.work / 'repo'
         self.head = seed_repo(self.repo)
         self.output = self.work / 'output'
-        self.commands, self.staged = [], []
+        self.commands, self.staged, self.modes = [], [], []
 
     def plan(self, streams, *extra, spec=SPEC, effect=None):
         """Run the runner in-process. Each model call gets the next canned stream."""
@@ -100,6 +100,7 @@ class PlannerRunnerTests(unittest.TestCase):
             staging = Path(next(part for part in command if part.startswith('type=bind,src=')).split('=', 2)[2]
                            .split(',')[0]).parent
             self.staged.append(sorted(path.relative_to(staging).as_posix() for path in staging.rglob('*')))
+            self.modes.append([path.stat().st_mode & 0o777 for path in (staging, staging / 'checkout')])
             if effect:
                 effect(staging)
             stdout_path.write_bytes(next(streams))
@@ -139,6 +140,8 @@ class PlannerRunnerTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(self.staged, [['checkout', 'checkout/go.mod', 'checkout/main.go', 'checkout/main_test.go',
                                         'plan-schema.json', 'spec.md']])
+        # The container user reads the export; other host users are stopped at the staging directory.
+        self.assertEqual(self.modes, [[0o700, 0o755]])
         version, call = self.commands
         self.assertNotIn('--mount', version)
         self.assertEqual(version[version.index('--network') + 1], 'none')
