@@ -554,7 +554,7 @@ def check_interfaces(beads, ancestors, checkout, created):
         if is_external_test(path, parsed[path]['package']):
             continue
         for symbol in parsed[path]['symbols']:
-            base_declarations[Path(path).parent.as_posix(), symbol].append(path)
+            base_declarations[directory_parts(path), symbol].append(path)
     planned_tests = defaultdict(set)
     symbol_producers = {}
     producers = set()
@@ -573,7 +573,7 @@ def check_interfaces(beads, ancestors, checkout, created):
             if package not in go_directories:
                 raise ValueError(f'{bead_id}: produces package {package!r} has no writable .go file that builds on every platform')
             for symbol in parsed['declaration', item['declaration']]['symbols']:
-                key = (package, symbol)
+                key = (normalized_parts(package), symbol)
                 if key in symbol_producers:
                     raise ValueError(f'{bead_id}: duplicate produced symbol {symbol!r} in {package!r}; '
                                      f'already declared by {symbol_producers[key]}')

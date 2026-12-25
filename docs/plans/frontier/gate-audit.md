@@ -111,7 +111,7 @@ The batch checker (`infra/tests/catalog-batch/fixture` lines 89–94) accepts an
 - **Fix:** one shared deny rule used by both the preflight and the runtime scope gate, matched on the case-folded path:
   - **Always refused:** `*_test.go`, `testdata/`, `.gitattributes`, `.gitmodules`, `.gitignore`, `go.work*`, `vendor/`, `.cursor/`, `.cursorrules`, `.cursorignore`, `.agents/`, `.claude/`, `.codex/`, `.grok/`, `.pi/`, `.beads/`, `.gc/`, `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md`, `city/`, `profiles/`.
   - **Test files:** the planner allows `*_test.go` in `test_files`, but refuses it under any always-refused directory. Flags don't override this.
-  - **Refused unless the plan has an explicit, owner-approved flag:** `go.mod`, `go.sum`, `.github/`, `.env*`, Compose files, Dockerfiles, `.dockerignore` files and scanner configuration (`.semgrepignore`, `.trivyignore`, `.trivyignore.yaml`, `.gitleaks.toml`, `.gitleaksignore`, `.coderabbit.yaml`).
+  - **Refused unless the plan has an explicit, owner-approved flag:** `go.mod`, `go.sum`, `.github/`, `.env*`, Compose files, Dockerfiles, `.dockerignore` files and scanner configuration (`.semgrepignore`, `.trivyignore`, `.trivyignore.yaml`, `.gitleaks.toml`, `.gitleaksignore`, `.coderabbit.yaml`, `.shellcheckrc`, `trivy.yaml`, `trivy-secret.yaml`).
   - The runtime gate also compares every pre-existing test blob with the red commit, whatever `Files` says.
 - **Canary:** one per class at the preflight, plus `test-listed-in-files` at the runtime gate. Expect `protected path`.
 

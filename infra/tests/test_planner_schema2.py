@@ -308,7 +308,8 @@ class PlannerSchema2Tests(unittest.TestCase):
                            ('build/api.dockerignore', 'ci-infra'), ('.semgrepignore', 'ci-infra'),
                            ('.trivyignore', 'ci-infra'), ('.TrivyIgnore.yaml', 'ci-infra'),
                            ('.gitleaks.toml', 'ci-infra'), ('.gitleaksignore', 'ci-infra'),
-                           ('.coderabbit.yaml', 'ci-infra')):
+                           ('.coderabbit.yaml', 'ci-infra'), ('.shellcheckrc', 'ci-infra'),
+                           ('Trivy.yaml', 'ci-infra'), ('trivy-secret.yaml', 'ci-infra')):
             with self.subTest(path=path):
                 draft = self.draft(bead(path=path, protected_path_flags=[flag]))
                 approvals = self.approvals_path({'B1': [flag]}, draft)
@@ -505,6 +506,13 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(first, {**second, 'needs': ['B1']}, consumer),
                     'B2: duplicate produced symbol', 'Read', 'B1')
         self.reject(self.draft({**first, 'produces': [item, item]}), 'B1: duplicate produced symbol', 'Read')
+        for one, two in (('Pkg', 'pkg'), ('caf\u00e9', 'cafe\u0301')):
+            with self.subTest(directories=(one, two)):
+                first = bead(path=f'{one}/a.go', produces=[{**item, 'package': one}])
+                second = bead('B2', f'{two}/b.go', produces=[{**other, 'package': two}])
+                self.accept(self.draft(first, {**second, 'produces': [
+                    {'package': two, 'declaration': 'func Write()'}]}))
+                self.reject(self.draft(first, second), 'B2: duplicate produced symbol', 'Read', 'B1')
 
     def test_pack_marks_produced_symbols_used_by_an_ancestor_read(self):
         first = bead(produces=[{'package': '.', 'declaration': 'func read() bool'}])

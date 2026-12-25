@@ -16,6 +16,7 @@ CONTAINER_FILE = re.compile(
 )
 SCANNER_CONFIG = frozenset({
     '.semgrepignore', '.trivyignore', '.trivyignore.yaml', '.gitleaks.toml', '.gitleaksignore', '.coderabbit.yaml',
+    '.shellcheckrc', 'trivy.yaml', 'trivy-secret.yaml',
 })
 RISK_WORDS = {
     'auth': {'auth', 'authentication', 'authorization', 'login', 'session', 'sessions', 'oauth', 'oauth2'},
