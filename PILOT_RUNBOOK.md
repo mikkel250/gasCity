@@ -58,13 +58,32 @@ Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pil
 
 The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above still operate single-bead pilots. Do not use the rehearsal launcher against the live factory.
 
-Before an unattended batch, verify the approved manifest and base, native red and green gates, per-bead attempt and worker wall-time limits, the one-seat and workflow limits, and the stop/recovery steps below. The fake-edit timeout and `pilot-run wait --timeout` do not enforce worker wall time. Run the critical gate canaries with synthetic inputs before live dispatch. Live acceptance also needs the external oracle and a host-side integration and publishing path that stops at an open PR.
+Before an unattended batch, verify the approved manifest and base, native red and green gates, per-bead attempt and worker wall-time limits, the one-seat and workflow limits, and the stop/recovery steps below. The fake-edit timeout and `pilot-run wait --timeout` do not enforce worker wall time. Run the [gate canaries](#gate-canaries) before live dispatch. Live acceptance also needs the external oracle and a host-side integration and publishing path that stops at an open PR.
 
 Follow [charter §9](gas_city_software_factory_setup_brief.md#9-failure-handling-and-limits) and the [operator hard stops](AGENTS.md#hard-stops-ask-the-owner-first):
 
 - The test author can add public tests in the test stage. The implementer chooses how to implement within the bead's `Files`; neither role changes accepted tests, the spec, the plan, factory configuration, or the bead queue.
 - The planner can split, deduplicate, or propose fix and integration beads within the approved scope. Keep replacement lineage and the existing attempt budget. Stop the bead and its dependents when the qualified gate policy says to stop; do not create a new bead to repeat the same work with a fresh budget.
 - Escalate changes to an approved spec, accepted tests, gates or profiles to the owner, along with any operator hard stop. On a provider or quota error, stop dispatch and preserve the evidence; do not switch models or providers. Follow the separate acknowledgement and recovery steps below before any resume.
+
+### Gate canaries
+
+Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes, and take about five minutes:
+
+```sh
+infra/tests/gate-canaries sha256:IMAGE_ID
+```
+
+This needs the pinned Go and Gitleaks images locally, and a Python environment with [`infra/planner/requirements.txt`](infra/planner/requirements.txt) installed. Don't dispatch unless it exits 0. Exit 0 means every case behaved as recorded, including the `open` ones, which are known false passes that no gate catches yet. See the [open cases and gaps](docs/evidence/2026-12-23-gate-canaries.md). If a gate fix makes an open case fail, move that case to closed in the fix's PR.
+
+The disposable run exercises the `pilot-run` helper baked into the image. Completion coverage uses that copy; it does not read the running city's writable layer. An [operator-only helper replacement](#operator-only-helper-rollout-and-rollback) can change live bytes without changing the image ID. Before dispatch on the live factory, check both:
+
+1. `docker inspect --format '{{.Image}}' "$(docker compose ps -q city)"` equals the image ID you ran the canaries on.
+2. `docker compose exec -T city sha256sum FILE` matches the hash the canary run printed just before its results, for every gate file it lists.
+
+Repeat this check after any helper install, rollback, or container recreate. A prior exit 0 does not cover a newly installed helper. If the hashes differ, rerunning the canaries on the same image can't clear it: don't dispatch a batch until you restore the matching helper or replace the city with an image that contains the new one and passes the canaries.
+
+After changing the canaries, run their self-test: `GATE_CANARIES_IMAGE=sha256:IMAGE_ID python3 -B infra/tests/test_gate_canaries.py`.
 
 ## What the city does
 
