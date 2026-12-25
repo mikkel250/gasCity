@@ -31,6 +31,8 @@ EXIT = {'pass': 0, 'quality': 10, 'infrastructure': 3}
 SHA = re.compile(r'[0-9a-f]{40}')
 # The publisher refuses larger or empty objects, and anything but ASCII text.
 OBJECT_LIMIT = 8192
+# Far more files and directories than a Catalog commit has. One tree listed many times is counted each time.
+TREE_LIMIT = 1000
 UNPUBLISHABLE = re.compile(rb'[^\t\n\r -~]')
 # The publisher runs the suite with these limits.
 SUITE_TIMEOUT = '10s'
@@ -181,7 +183,7 @@ class ObjectStore:
     """Read raw objects by hash, so repository config, attributes, hooks, grafts
     and replace refs have no effect."""
 
-    def __init__(self, git_dir, work):
+    def __init__(self, git_dir, work, until):
         source = Path(git_dir).resolve() / 'objects'
         if not source.is_dir() or '\n' in str(source):
             raise Infrastructure('input:git', 'the Git directory has no objects')
@@ -190,14 +192,15 @@ class ObjectStore:
                     'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_LAZY_FETCH': '1'}
         # The reader borrows the target's objects. The checker holds copies whose hashes were checked.
         self.reader, self.checker = work / 'objects.git', work / 'checked.git'
-        self.work, self.loaded = work, {}
+        self.work, self.loaded, self.until = work, {}, until
         for repo in (self.reader, self.checker):
             self.git(work, 'init', '--bare', '--template=', '--object-format=sha1', '-q', str(repo))
         (self.reader / 'objects/info').mkdir(exist_ok=True)
         (self.reader / 'objects/info/alternates').write_text(f'{source}\n')
 
     def git(self, cwd, *args, stdin=b'', allowed=(0,)):
-        status, out, err = run(['git', *args], cwd=cwd, env=self.env, seconds=30, limit=16 * OUTPUT_LIMIT, stdin=stdin)
+        status, out, err = run(['git', *args], cwd=cwd, env=self.env, seconds=30, limit=16 * OUTPUT_LIMIT, stdin=stdin,
+                               until=self.until)
         if status not in allowed:
             raise Infrastructure('input:git', f'git {args[0]} exited {status}', text(err))
         return status, out, err
@@ -234,10 +237,10 @@ class ObjectStore:
             raise Infrastructure('input:git', f'an object is not a {kind}')
         return {oid: self.loaded[oid][1] for oid in oids}
 
-    def fsck(self, oid, trusted):
+    def fsck(self, oid, boundaries):
         """Return Git's strict findings on the loaded objects, or None if there are none."""
-        # History before a trusted commit is not loaded, so tell Git to stop there.
-        (self.checker / 'shallow').write_text(''.join(f'{name}\n' for name in trusted if name in self.loaded))
+        # History before a boundary commit is not loaded, so tell Git to stop there.
+        (self.checker / 'shallow').write_text(''.join(f'{name}\n' for name in boundaries if name in self.loaded))
         status, out, err = self.git(self.checker, 'fsck', '--strict', '--no-reflogs', '--no-dangling', oid,
                                     allowed=(0, 1))
         return text(out + err) if status else None
@@ -245,7 +248,7 @@ class ObjectStore:
 
 @dataclass
 class Suite:
-    outcomes: dict     # (package, test): set of actions
+    outcomes: dict     # (package, test): actions in the order reported
     binaries: list     # exit status of each test binary
     status: int
     build_failed: bool
@@ -261,14 +264,17 @@ class Suite:
                 for (package, name), actions in self.outcomes.items() if action in actions}
 
     def final(self):
-        return {key: actions & {'pass', 'fail', 'skip'} for key, actions in self.outcomes.items()}
+        return {key: set(actions) & {'pass', 'fail', 'skip'} for key, actions in self.outcomes.items()}
+
+    def passed_once(self, key):
+        """The publisher refuses a test that reports a second run or pass."""
+        return [action for action in self.outcomes.get(key, ()) if action in ('run', 'pass')] == ['run', 'pass']
 
 
 class Judge:
-    def __init__(self, request, work, cache):
-        self.request, self.work, self.cache = request, work, cache
+    def __init__(self, request, work, cache, until):
+        self.request, self.work, self.cache, self.until = request, work, cache, until
         self.stage, self.seed = request.stage, request.seed
-        self.test_commit = None
         self.count = 0
         self.go = shutil.which('go')
         if not self.go or not shutil.which('git'):
@@ -299,9 +305,12 @@ class Judge:
         if UNPUBLISHABLE.search(raw):
             refuse('text', 'the commit message or author is not plain ASCII text')
         commit = Commit(owner, oid, header[1].decode(), [line[7:].decode() for line in header[2].splitlines()])
-        pending = [('', commit.tree, 0)]
+        pending, walked = [('', commit.tree, 0)], 0
         while pending:
             prefix, tree, depth = pending.pop()
+            walked += 1
+            if walked + len(commit.entries) > TREE_LIMIT:
+                refuse('tree-size', f'the commit has more than {TREE_LIMIT} files and directories')
             raw = self.store.read('tree', [tree], refuse)[tree] if depth <= 16 else b'too deep'
             while raw:
                 match = re.match(rb'([0-7]{5,6}) ([^\0/]+)\0(.{20})', raw, re.S)
@@ -368,7 +377,8 @@ class Judge:
 
     def tool(self, *command, cwd, seconds=100, stdin=b''):
         """Run a command that does not execute code from a commit."""
-        return run([str(part) for part in command], cwd=cwd, env=self.tool_env, seconds=seconds, stdin=stdin)
+        return run([str(part) for part in command], cwd=cwd, env=self.tool_env, seconds=seconds, stdin=stdin,
+                   until=self.until)
 
     def helper(self, command, request):
         status, out, err = self.tool(self.gosource, command, cwd=self.work, stdin=json.dumps(request).encode())
@@ -409,7 +419,7 @@ class Judge:
             command.append(f'-run=^({"|".join(only)})$')
         try:
             status, out, err = run([*command, './...'], cwd=source, env=self.environment(home, temp), seconds=100,
-                                   limit=SUITE_OUTPUT_LIMIT)
+                                   limit=SUITE_OUTPUT_LIMIT, until=self.until)
         except OutputLimit as exc:
             raise Quality(f'{self.stage}:test-output', exc.reason) from None
         outcomes, output, build_failed = {}, [text(err)], False
@@ -420,7 +430,7 @@ class Judge:
                 build_failed = build_failed or action == 'build-fail'
                 output.append(event.get('Output', ''))
                 if 'Test' in event:
-                    outcomes.setdefault((event['Package'], event['Test']), set()).add(action)
+                    outcomes.setdefault((event['Package'], event['Test']), []).append(action)
         except (ValueError, KeyError, TypeError):
             raise Infrastructure('infra:test-events', 'go test wrote something other than events', text(out)) from None
         output = ''.join(output)
@@ -430,6 +440,13 @@ class Judge:
             raise Infrastructure('infra:test-run', f'go test exited {status} for an unclear reason', output)
         return Suite(outcomes, binaries, status, build_failed, output)
 
+    def suite_run_twice_if_slow(self, source, private=None, only=None):
+        """Run the suite, and once more if it timed out. One slow run could be the machine. Two are the commit."""
+        suite = self.suite(source, private, only)
+        if suite.timed_out and not self.suite(source, private, only).timed_out:
+            raise Infrastructure(f'{self.stage}:suite-unstable', 'the tests timed out once, then finished', suite.output)
+        return suite
+
     def not_passing(self, suite, expected):
         """Return (rule, reason) unless every expected test ran and passed with no skips."""
         if suite.build_failed:
@@ -438,8 +455,8 @@ class Judge:
             return 'test-skipped', f'skipped: {names(skipped)}'
         if failed := suite.tests('fail'):
             return f'test:{min(failed)[1]}', f'failed: {names(failed)}'
-        if missing := expected - (suite.tests('run') & suite.tests('pass')):
-            return 'test-not-run', f'no run and pass event: {names(missing)}'
+        if missing := {key for key in expected if not suite.passed_once(key)}:
+            return 'test-not-run', f'not exactly one run and one pass event: {names(missing)}'
         if suite.status or any(suite.binaries):
             return 'suite', 'the tests passed but the test binary did not'
         return None
@@ -448,7 +465,7 @@ class Judge:
 
     def judge(self):
         request = self.request
-        self.store = ObjectStore(request.git_dir, self.work)
+        self.store = ObjectStore(request.git_dir, self.work, self.until)
         home, temp = self.private_dirs()
         self.tool_env = self.environment(home, temp)
         self.gosource = self.work / 'gosource'
@@ -693,11 +710,7 @@ class Judge:
         # the first time it sees a file is caught.
         source, private, final = self.export(self.tests, label, extra), self.private_dirs(), None
         for attempt in (1, 2):
-            suite = self.suite(source, private)
-            if suite.timed_out and attempt == 1:
-                # One slow run could be the machine. Two are the test.
-                if not self.suite(source, private).timed_out:
-                    raise Infrastructure('red:suite-unstable', 'the tests timed out once, then finished', suite.output)
+            suite = self.suite_run_twice_if_slow(source, private)
             problem = self.not_failing(suite, accepted, passing_rule)
             if attempt == 2 and (problem or suite.final() != final):
                 raise Quality('red:not-repeatable', 'the second run differed: '
@@ -735,22 +748,25 @@ class Judge:
         sources = {path: self.parent.files[path].decode('ascii') for path in self.parent.go
                    if '/' not in path and not path.endswith('_test.go')}
         status = secrets.randbelow(50) + 64
-        for rule, answer in (('stdout', (0, nonce + '\n', '')), ('stderr', (0, '', nonce + '\n')),
-                             ('status', (status, '', ''))):
-            probe = self.helper('probe', {'sources': sources, 'suffix': nonce, 'args': self.bead['cli_changes'],
-                                          'status': answer[0], 'stdout': answer[1], 'stderr': answer[2]})
-            modified = {path: source.encode() for path, source in probe.items()}
-            replaced = replace(self.tests, files={**self.tests.files, **modified})
-            source = self.export(replaced, f'wrong-{rule}', stubs)
-            if output := self.compile_tests(source):
-                raise Infrastructure('infra:probe', 'the modified parent does not compile', output)
-            suite = self.suite(source, only=sorted(name for _, name in self.planned))
-            if suite.build_failed:
-                raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.output)
-            if not suite.tests('fail') & self.planned:
-                raise Quality('red:test-accepts-wrong-output',
-                              f'no planned test failed when {self.bead["cli_changes"]} gave a wrong {rule}',
-                              suite.output)
+        # One list at a time, or a test of one flag would stand in for all of them.
+        for args in self.bead['cli_changes']:
+            for rule, answer in (('stdout', (0, nonce + '\n', '')), ('stderr', (0, '', nonce + '\n')),
+                                 ('status', (status, '', ''))):
+                probe = self.helper('probe', {'sources': sources, 'suffix': nonce, 'args': [args],
+                                              'status': answer[0], 'stdout': answer[1], 'stderr': answer[2]})
+                modified = {path: source.encode() for path, source in probe.items()}
+                replaced = replace(self.tests, files={**self.tests.files, **modified})
+                source = self.export(replaced, f'wrong-{rule}', stubs)
+                if output := self.compile_tests(source):
+                    raise Infrastructure('infra:probe', 'the modified parent does not compile', output)
+                suite = self.suite_run_twice_if_slow(source, only=sorted(name for _, name in self.planned))
+                if suite.build_failed:
+                    raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.output)
+                if suite.timed_out:
+                    raise Quality('red:test-timeout', f'the tests did not finish within {SUITE_TIMEOUT}', suite.output)
+                if not suite.tests('fail') & self.planned:
+                    raise Quality('red:test-accepts-wrong-output',
+                                  f'no planned test failed when {args} gave a wrong {rule}', suite.output)
 
     # Green
 
@@ -760,11 +776,8 @@ class Judge:
         if output := self.compile(source, 'build', '-mod=readonly', '-buildvcs=false',
                                   '-o', f'{self.scratch("packages")}/', './...') or self.compile_tests(source):
             raise Quality('green:build', 'the commit does not compile', output)
-        suite = self.suite(source)
+        suite = self.suite_run_twice_if_slow(source)
         if suite.timed_out:
-            # One slow run could be the machine. Two are the candidate.
-            if not self.suite(self.export(self.candidate, 'candidate-again')).timed_out:
-                raise Infrastructure('green:suite-unstable', 'the suite timed out once, then finished', suite.output)
             raise Quality('green:test-timeout', f'the suite did not finish within {SUITE_TIMEOUT}', suite.output)
         if problem := self.not_passing(suite, expected):
             raise Quality(f'green:{problem[0]}', problem[1], suite.output)
@@ -896,7 +909,7 @@ def judge(request, work, cache):
                 raise Infrastructure('input:arguments', f'{name} must be a full Git commit ID')
         if request.stage == 'red' and request.test_commit is not None:
             raise Infrastructure('input:arguments', 'test_commit applies only to green')
-        judging = Judge(request, Path(work).resolve(), Path(cache).resolve())
+        judging = Judge(request, Path(work).resolve(), Path(cache).resolve(), started + JUDGEMENT_SECONDS)
         judging.judge()
         verdict.update(result='pass', check=f'{request.stage}:pass', reason='every check passed')
     except Refusal as exc:
