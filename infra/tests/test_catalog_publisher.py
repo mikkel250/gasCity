@@ -406,6 +406,181 @@ class PublisherTests(Fixture):
                 self.api.assert_not_called()
 
 
+class CatalogTests(Fixture):
+    """A factory batch on a local stand-in for the Catalog pilot: plan, approved chain and lineage verdict."""
+    TARGET = pub.CATALOG
+
+    def seed(self):
+        (self.repo / 'go.mod').write_text('module catalog\n\ngo 1.23\n')
+        (self.repo / 'main.go').write_text(MAIN)
+        (self.repo / 'main_test.go').write_text(TEST)
+
+    def setUp(self):
+        super().setUp()
+        self.sandbox = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
+        self.scan = self.enterContext(mock.patch.object(pub, 'scan', return_value=1))
+        self.integrate = self.enterContext(mock.patch.object(pub, 'integrate'))
+        self.oracle = self.enterContext(mock.patch.object(
+            pub, 'oracle_verdict', side_effect=lambda *args: PublisherTests.verdict(self, *args)))
+        self.plan = dict(schema=2, status='ready', base_commit=self.base, beads=[
+            dict(id=f'B{n}', files=[dict(path=f'b{n}.go', action='create')], test_files=[f'b{n}_test.go'])
+            for n in range(1, 6)])
+        self.commits = []
+        for n in range(1, 6):
+            (self.repo / f'b{n}_test.go').write_text(TEST.replace('Synthetic', f'B{n}'))
+            self.commits.append(dict(bead=f'B{n}', stage='red', commit=self.commit(f'B{n} tests')))
+            (self.repo / f'b{n}.go').write_text(f'package main\n\nvar b{n} = {n}\n')
+            self.commits.append(dict(bead=f'B{n}', stage='green', commit=self.commit(f'B{n} code')))
+
+    def run_batch(self, *extra, plan=None, chain=None, verdict=None, omit=(), run_id='run-1', publish=False):
+        """Run the publisher on the fixture batch. `chain` and `verdict` override fields of the operator's files."""
+        self.git('bundle', 'create', '--version=2', self.bundle, 'HEAD')
+        digest = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        raw_plan = json.dumps(self.plan if plan is None else plan).encode()
+        plan_digest = hashlib.sha256(raw_plan).hexdigest()
+        candidate = self.git('rev-parse', 'HEAD')
+        chain = dict(schema=1, base=self.base, plan_sha256=plan_digest, profile='catalog-batch-v1',
+                     config_sha256='c' * 64, commits=self.commits) | (chain or {})
+        verdict = dict(schema=1, reason='pass', base=self.base, candidate=candidate, plan_sha256=plan_digest,
+                       bundle_sha256=digest, tree=self.git('rev-parse', 'HEAD^{tree}'), judged=len(self.commits),
+                       commits=[entry | dict(check=entry['stage'] + ':pass', seed=1) for entry in self.commits],
+                       ) | (verdict or {})
+        options = {'--plan-sha256': plan_digest, '--run-id': run_id}
+        for option, content in (('--plan', raw_plan), ('--chain', json.dumps(chain).encode()),
+                                ('--lineage', json.dumps(verdict).encode())):
+            path = self.root / (option[2:] + '.json')
+            path.write_bytes(content)
+            options[option] = str(path)
+        args = ['--bundle-sha256', digest, '--suite-sha256', hashlib.sha256(self.suite.read_bytes()).hexdigest()]
+        for option, value in options.items():
+            if option not in omit:
+                args.extend([option, value])
+        result = pub.run([*args, *extra, *(['--publish'] if publish else []),
+                          str(self.bundle), str(self.suite), self.base, candidate])
+        self.assertNotIn(str(self.root), json.dumps(result))
+        return result
+
+    def refused_batch(self, reason, *extra, **kwargs):
+        result = self.run_batch(*extra, **kwargs)
+        self.assertEqual((result['reason'], result['state']), (reason, 'not_published'), result)
+        self.token.assert_not_called()
+        self.api.assert_not_called()
+        self.oracle.assert_not_called()
+
+    def test_checked_batch_reports_the_operators_chain_and_plan(self):
+        result = self.run_batch()
+        self.assertEqual((result['reason'], result['state']), ('pass', 'checked'), result)
+        self.assertEqual(result['approved'], [entry['commit'] for entry in self.commits])
+        self.assertEqual((result['run_id'], result['profile'], result['config_sha256']),
+                         ('run-1', 'catalog-batch-v1', 'c' * 64))
+        self.assertEqual(result['beads'], [
+            dict(bead=red['bead'], red=red['commit'], green=green['commit'], risk='routine', flags=[])
+            for red, green in zip(self.commits[::2], self.commits[1::2])])
+        tip = self.integrate.call_args.args[0]
+        self.assertEqual(set(tip), {'go.mod', 'main.go', 'main_test.go'}
+                         | {f'b{n}{suffix}.go' for n in range(1, 6) for suffix in ('', '_test')})
+
+    def test_catalog_needs_every_operator_input_and_no_approved_list(self):
+        for option in ('--plan', '--plan-sha256', '--chain', '--run-id'):
+            with self.subTest(option=option):
+                self.refused_batch('invalid_arguments', omit=(option,))
+        self.refused_batch('lineage_required', omit=('--lineage',))
+        self.refused_batch('invalid_arguments', '--approved', self.commits[-1]['commit'])
+        self.refused_batch('invalid_arguments', run_id='../run')
+        self.sandbox.assert_not_called()
+
+    def test_plan_must_match_its_digest_and_be_one_the_publisher_can_enforce(self):
+        self.refused_batch('plan_mismatch', '--plan-sha256', '1' * 64)
+        bead = self.plan['beads'][0]
+        for name, change in (
+                ('not ready', dict(status='blocked')), ('schema 1', dict(schema=1)), ('other base', dict(base_commit='1' * 40)),
+                ('four beads', dict(beads=self.plan['beads'][:4])),
+                ('nine beads', dict(beads=self.plan['beads'] + [dict(bead, id=f'X{n}', test_files=[f'x{n}_test.go'])
+                                                              for n in range(4)])),
+                ('duplicate bead', dict(beads=self.plan['beads'] + [bead])),
+                ('nested path', dict(beads=[dict(bead, files=[dict(path='pkg/b1.go')]), *self.plan['beads'][1:]])),
+                ('protected path', dict(beads=[dict(bead, files=[dict(path='go.mod')]), *self.plan['beads'][1:]])),
+                ('test as implementation', dict(beads=[dict(bead, files=[dict(path='main_test.go')]),
+                                                       *self.plan['beads'][1:]])),
+                ('two test files', dict(beads=[dict(bead, test_files=['b1_test.go', 'x_test.go']),
+                                               *self.plan['beads'][1:]])),
+                ('seed test file', dict(beads=[dict(bead, test_files=['main_test.go']), *self.plan['beads'][1:]])),
+                ('control test name', dict(beads=[dict(bead, test_files=[pub.CONTROL_TEST]),
+                                                  *self.plan['beads'][1:]]))):
+            with self.subTest(name=name):
+                self.refused_batch('invalid_plan', plan=self.plan | change)
+        self.sandbox.assert_not_called()
+
+    def test_real_catalog_plan_is_one_the_publisher_can_enforce(self):
+        path = ROOT / 'infra/planner/catalog-batch-v2.json'
+        args = mock.Mock(plan=path, plan_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        plan = pub.accepted_plan(args, pub.CATALOG)
+        self.assertEqual(plan.beads, [f'C{n}' for n in range(1, 7)])
+        self.assertEqual(plan.scope.frozen, {'go.mod', 'main_test.go'})
+        self.assertEqual(plan.scope.required, pub.CATALOG.seed_files | {f'catalog_c{n}_test.go' for n in range(1, 7)})
+
+    def test_approved_chain_is_checked_and_never_inferred(self):
+        swapped = [self.commits[1], self.commits[0], *self.commits[2:]]
+        relabelled = [dict(self.commits[0], bead='B2'), dict(self.commits[1], bead='B2'), *self.commits[2:]]
+        for name, change in (
+                ('other plan', dict(plan_sha256='1' * 64)), ('other base', dict(base='1' * 40)),
+                ('schema', dict(schema=2)), ('profile', dict(profile='../x')), ('config hash', dict(config_sha256='c' * 63)),
+                ('extra key', dict(note='x')), ('missing bead', dict(commits=self.commits[:-2])),
+                ('green first', dict(commits=swapped)), ('bead twice', dict(commits=relabelled)),
+                ('extra entry key', dict(commits=[dict(self.commits[0], note='x'), *self.commits[1:]])),
+                ('short SHA', dict(commits=[dict(self.commits[0], commit='abc'), *self.commits[1:]]))):
+            with self.subTest(name=name):
+                self.refused_batch('invalid_approval', chain=change)
+        self.sandbox.assert_not_called()
+        # A well-formed chain that is not the bundle's history is refused by the import, as before.
+        wrong = [dict(self.commits[0], commit=self.commits[1]['commit']),
+                 dict(self.commits[1], commit=self.commits[0]['commit']), *self.commits[2:]]
+        self.refused_batch('unapproved_history', chain=dict(commits=wrong))
+
+    def test_lineage_verdict_must_pass_for_this_bundle_plan_and_commits(self):
+        for name, change in (('failed', dict(reason='red_failed')), ('schema', dict(schema=2)),
+                             ('no commits', dict(commits=None))):
+            with self.subTest(name=name):
+                self.refused_batch('lineage_failed', verdict=change)
+        other = [dict(self.commits[0], stage='green'), *self.commits[1:]]
+        for name, change in (('candidate', dict(candidate='1' * 40)), ('base', dict(base='1' * 40)),
+                             ('plan', dict(plan_sha256='1' * 64)), ('bundle', dict(bundle_sha256='1' * 64)),
+                             ('tree', dict(tree='1' * 40)), ('commits', dict(commits=other)),
+                             ('fewer commits', dict(commits=self.commits[:-1]))):
+            with self.subTest(name=name):
+                self.refused_batch('lineage_mismatch', verdict=change)
+        self.scan.assert_not_called()
+
+    def test_trees_hold_only_planned_files_and_leave_unowned_seed_files_alone(self):
+        def amend(path, text, reason):
+            with self.subTest(path=path):
+                saved = self.git('rev-parse', 'HEAD')
+                (self.repo / path).write_text(text)
+                self.commits[-1]['commit'] = self.commit('amended')
+                self.git('reset', '-q', '--soft', saved)  # Keep one commit per entry: fold the change into the tip.
+                self.git('commit', '-q', '--amend', '--no-edit')
+                self.commits[-1]['commit'] = self.git('rev-parse', 'HEAD')
+                self.refused_batch(reason)
+                self.git('reset', '-q', '--hard', saved)
+                self.commits[-1]['commit'] = saved
+
+        amend('notes.txt', 'outside the plan\n', 'unsupported_tree')
+        amend('go.mod', 'module other\n\ngo 1.23\n', 'unsupported_tree')
+        amend('main_test.go', TEST.replace('Synthetic', 'Rewritten'), 'unsupported_tree')
+        self.scan.assert_not_called()
+
+    def test_unprovisioned_fork_refuses_publication_before_any_credential(self):
+        self.assertIsNone(pub.CATALOG.fork_id)  # Recorded by the owner once the fork exists.
+        with mock.patch.dict(pub.TARGETS, {self.base: dataclasses.replace(self.target, fork_id=None)}):
+            self.refused_batch('fork_not_provisioned', publish=True)
+        self.sandbox.assert_not_called()
+
+    def test_batch_options_are_refused_on_the_rehearsal_target(self):
+        with mock.patch.dict(pub.TARGETS, {self.base: dataclasses.replace(self.target, batch=False)}):
+            self.refused_batch('invalid_arguments', '--approved', self.commits[-1]['commit'])
+        self.sandbox.assert_not_called()
+
+
 class BoundaryTests(unittest.TestCase):
     def test_scoped_transport_has_no_ambient_credentials_or_token_arguments(self):
         fake = 'test_token'
