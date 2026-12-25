@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Synthetic Claude Code startup failures only: never invokes a model.
 # Mount it as /opt/claude/claude, so Gas City sees the process name `claude`.
 set -euo pipefail
