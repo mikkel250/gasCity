@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example only: nothing in this repository installs or loads it. See "Automatic
+  restart after a rate limit" in PILOT_RUNBOOK.md before using it.
+
+  Replace /ABSOLUTE/PATH/TO/gasCity with the checkout whose compose.yaml names the
+  current factory, and set the provider argument to the installed profile's provider
+  (cursor for composer-pilot-v1, claude for haiku-pilot-v1). PATH must find docker
+  and that provider's host CLI. Replace /ABSOLUTE/PATH/TO/HOME with the home directory.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.gascity.restart-after-rate-limit</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>/ABSOLUTE/PATH/TO/gasCity/infra/operator/restart-after-rate-limit.py</string>
+        <string>--provider</string>
+        <string>cursor</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/ABSOLUTE/PATH/TO/HOME/Library/Logs/gascity-restart-after-rate-limit.log</string>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/PATH/TO/HOME/Library/Logs/gascity-restart-after-rate-limit.log</string>
+</dict>
+</plist>
