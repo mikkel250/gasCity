@@ -66,7 +66,7 @@ creates commits. Then, in order:
   and `main_test.go` under the current plan) must keep the seed's bytes in every
   tree. The tip must have every seed file and every bead's test file
   (`incomplete_fixture`). Only regular `100644` files are accepted. Raw commits
-  and files must each be nonempty, at most 8 KiB, and printable ASCII plus tab,
+  and files must each be nonempty, at most 64 KiB, and printable ASCII plus tab,
   CR or LF.
 - **Lineage.** The verdict must be a pass for this base, candidate, tree, plan
   hash, bundle hash and the chain's exact bead, stage and commit list

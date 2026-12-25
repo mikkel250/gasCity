@@ -129,7 +129,8 @@ class Fixture(unittest.TestCase):
             head = self.git('--git-dir', self.fork, 'rev-parse', 'refs/heads/' + branch)
             return dict(number=42, state='open', merged=False, auto_merge=None, maintainer_can_modify=False,
                         user=self.account, base=dict(ref='main', sha=self.base, repo=dict(id=self.target.upstream_id)),
-                        head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=self.target.fork_id))) | self.pr_readback
+                        head=dict(ref=branch, sha=self.base if self.wrong_head else head,
+                                  repo=dict(id=self.target.fork_id))) | self.pr_readback
         self.fail('unexpected API request')
 
     def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None, suite_digest=None,
@@ -691,6 +692,13 @@ class CatalogTests(CatalogFixture):
                 self.assertEqual((result['reason'], result['state']), ('ruleset_unverified', 'not_published'), result)
                 self.assertEqual((self.ruleset_checks, self.posts, self.fork_refs()), ([False], [], refs))
                 self.assertNotIn('branch', result)
+
+    def test_ruleset_accepts_an_update_rule_that_states_no_fork_sync(self):
+        update, deletion = self.rules
+        for parameters in (None, {}, dict(update_allows_fetch_and_merge=False)):
+            with self.subTest(parameters=parameters):
+                self.rules = [dict(update, parameters=parameters), deletion]
+                pub.verify_ruleset('test-token', self.target, 'catalog-batch-example')
 
     def test_ruleset_is_verified_again_before_the_pr(self):
         good = self.rules

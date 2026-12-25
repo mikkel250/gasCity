@@ -74,14 +74,15 @@ MAX_PATHS = 24  # An 8-bead plan: three seed files, eight test files and room fo
 NAME_LIMIT = 64
 MAX_COMMITS = 16
 BUNDLE_LIMIT = 16 * 1024 * 1024
-TEXT_LIMIT = 8192
+TEXT_LIMIT = 64 * 1024  # Per commit or file. A worker's test file can pass the rehearsal's 8 KiB.
 TREE_LIMIT = MAX_PATHS * (28 + NAME_LIMIT)  # Per entry: mode, space, name, NUL and a 20-byte ID.
 # At most a commit, a flat tree and one blob per allowed path per revision.
 MAX_OBJECTS = (MAX_COMMITS + 1) * (2 + MAX_PATHS)
 OBJECT_STREAM_LIMIT = MAX_OBJECTS * (TEXT_LIMIT + 64)  # batch header and trailing LF
 PLAN_LIMIT = 256 * 1024
 RECORD_LIMIT = 64 * 1024  # Approved chain or lineage verdict.
-NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,%d}' % (NAME_LIMIT - 1))  # Root level: no directory, dotfile or option.
+# A root-level name: no directory, dotfile or leading dash.
+NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,%d}' % (NAME_LIMIT - 1))
 BEAD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,31}')
 RUN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 PROFILE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
@@ -693,7 +694,7 @@ def verify_ruleset(token, target, branch):
             # A fork-sync exception would let the branch move to match the upstream.
             if (rule['ruleset_source_type'] != 'Repository' or rule['ruleset_source'] != target.fork
                     or type(rule['ruleset_id']) is not int
-                    or rule.get('parameters', {}).get('update_allows_fetch_and_merge', False) is not False):
+                    or (rule.get('parameters') or {}).get('update_allows_fetch_and_merge', False) is not False):
                 raise ValueError('not a plain rule of this repository')
             rulesets.add(rule['ruleset_id'])
         for ruleset_id in sorted(rulesets):
@@ -711,7 +712,7 @@ def pull_request(target, result):
     """Title and body for the one PR. Every value was validated by `check`; none is candidate text or a path."""
     if not target.batch:
         return 'Synthetic Catalog publisher rehearsal', 'Disposable integration check. Leave this PR open and unmerged.'
-    lines = [f'Factory batch `{result["run_id"]}`, opened by the host-side publisher. Review and merge are the owner\'s.',
+    lines = [f'Factory batch `{result["run_id"]}`, opened by the host-side publisher. The owner reviews and merges.',
              '', f'- Run: `{result["run_id"]}`', f'- Profile: `{result["profile"]}`',
              f'- Config SHA-256: `{result["config_sha256"]}`', f'- Plan SHA-256: `{result["plan_sha256"]}`',
              f'- Base: `{result["base"]}`', f'- Candidate: `{result["candidate"]}`',
