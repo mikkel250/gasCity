@@ -1,0 +1,760 @@
+"""Lineage verifier canaries on real Git commits.
+
+Set CATALOG_LINEAGE_DOCKER=1 to also import real bundles and run the bead judge
+in the pinned Go image. The reference chain comes from the bead judge's tests.
+"""
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from infra.tests import test_bead_judge as reference  # noqa: E402
+with mock.patch.object(sys, 'path', [str(ROOT / 'infra'), *sys.path]):
+    from lineage import catalog as lineage
+    from publisher import catalog as pub
+
+VERIFIER = ROOT / 'infra/lineage/catalog.py'
+PLAN = reference.PLAN.read_bytes()
+SEED = reference.SEED
+BEADS = reference.BEADS
+STAGES = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
+
+
+def setUpModule():
+    global CHAIN, CHANGES
+    temp = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(temp.cleanup)
+    path = Path(temp.name) / 'catalog.git'
+    path.mkdir()
+    CHAIN = reference.Chain(path)
+    # What each reference commit changes: {(bead, stage): {path: bytes}}.
+    CHANGES = {}
+    for bead, (parent, red, green) in CHAIN.beads.items():
+        for stage, before, after in (('red', parent, red), ('green', red, green)):
+            names = CHAIN.repo.git('diff-tree', '-r', '--no-commit-id', '--name-only', '-z', before, after)
+            CHANGES[bead, stage] = {name: CHAIN.repo.read(after, name) for name in names.split('\0') if name}
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def edited_plan(change):
+    plan = json.loads(PLAN)
+    change(plan, {bead['id']: bead for bead in plan['beads']})
+    return json.dumps(plan).encode()
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = CHAIN.repo
+        self.bundle = self.root / 'candidate.bundle'
+        self.tip = CHAIN.beads['C6'][2]
+
+    def steps(self):
+        """The reference changes, one dict per commit, for a test to rearrange or edit."""
+        return [dict(CHANGES[key]) for key in STAGES]
+
+    def build(self, steps, parent=SEED):
+        commits = []
+        for changes in steps:
+            parent = self.repo.commit([parent], changes)
+            commits.append(parent)
+        return commits
+
+    def arguments(self, candidate, plan=PLAN, plan_sha256=None, bundle_sha256=None, bundled=None):
+        self.bundled = bundled or candidate
+        self.repo.git('update-ref', 'refs/heads/candidate', self.bundled)
+        self.repo.git('bundle', 'create', '--quiet', '--version=2', str(self.bundle), 'refs/heads/candidate')
+        path = self.root / 'plan.json'
+        path.write_bytes(plan)
+        return ['--bundle-sha256', bundle_sha256 or digest(self.bundle.read_bytes()),
+                '--plan-sha256', plan_sha256 or digest(plan), str(self.bundle), str(path), candidate]
+
+    def verify(self, candidate, **kwargs):
+        status, verdict = lineage.run(self.arguments(candidate, **kwargs))
+        self.assertNotIn(str(self.root), json.dumps(verdict))
+        return status, verdict
+
+    def refused(self, reason, status, candidate, expect=None, **kwargs):
+        actual, verdict = self.verify(candidate, **kwargs)
+        self.assertEqual((verdict['reason'], actual), (reason, status), verdict)
+        self.assertNotIn('commits', verdict)
+        for key, value in (expect or {}).items():
+            self.assertEqual(verdict.get(key), value, verdict)
+        return verdict
+
+    def reference_map(self, check=True):
+        commits = []
+        for bead in BEADS:
+            parent, red, green = CHAIN.beads[bead]
+            commits.append(dict(bead=bead, stage='red', parent=parent, commit=red))
+            commits.append(dict(bead=bead, stage='green', parent=red, commit=green))
+        return [dict(item, check=f'{item["stage"]}:pass') for item in commits] if check else commits
+
+
+class Offline(Fixture):
+    """The bundle import and the judge are modelled, so these run without Docker."""
+
+    def setUp(self):
+        super().setUp()
+        self.imports = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
+        self.judge = self.enterContext(mock.patch.object(lineage, 'judge_sandbox', side_effect=self.judge_sandbox))
+        self.requests = []
+        self.answer = lambda request, verdict: (0, verdict)
+
+    def bundle_sandbox(self, files, image, script, gate):
+        # Model the sandbox's object stream from the trusted fixture repository,
+        # not by opening the staged bundle in host Git.
+        self.assertEqual((image, gate), (pub.IMAGE, 'bundle'))
+        self.assertEqual(files, {'input.bundle': self.bundle.read_bytes()})
+        objects = self.repo.git('rev-list', '--objects', '--no-object-names', self.bundled)
+        batch = subprocess.run(['git', 'cat-file', '--batch'], cwd=self.repo.path, env=reference.replay.ENV,
+                               input=f'{objects}\n'.encode(), check=True, capture_output=True).stdout
+        return 0, batch, b''
+
+    def judge_sandbox(self, files, script):
+        self.assertEqual(files['input.bundle'], self.bundle.read_bytes())
+        self.assertEqual(files['infra/bead_judge/judge.py'], (ROOT / 'infra/bead_judge/judge.py').read_bytes())
+        self.assertIn('infra/planner/scope.py', files)
+        self.assertTrue(script.startswith(lineage.JUDGE))
+        parser = argparse.ArgumentParser(allow_abbrev=False)
+        for option in ('--bead', '--stage', '--parent', '--commit', '--test-commit'):
+            parser.add_argument(option)
+        request = parser.parse_args(shlex.split(script[len(lineage.JUDGE):]))
+        self.requests.append(request)
+        verdict = dict(schema=1, plan_sha256=digest(files['plan.json']), bead=request.bead, stage=request.stage,
+                       parent=request.parent, commit=request.commit, seed=len(self.requests), result='pass',
+                       check=f'{request.stage}:pass', reason='every check passed', seconds=0.1)
+        if request.test_commit:
+            verdict['test_commit'] = request.test_commit
+        status, verdict = self.answer(request, verdict)
+        return status, verdict if isinstance(verdict, bytes) else json.dumps(verdict).encode(), b''
+
+    def structure_refused(self, reason, steps, expect, **kwargs):
+        """Expect a refusal from the commits alone, before anything is run."""
+        commits = self.build(steps)
+        if 'commit' in expect:
+            expect = dict(expect, commit=commits[expect['commit']])
+        verdict = self.refused(reason, 1, commits[-1], expect, **kwargs)
+        self.assertEqual((verdict['judged'], self.requests), (0, []))
+        return verdict
+
+
+class Control(Offline):
+    def test_reference_chain_passes_with_its_commit_map(self):
+        status, verdict = self.verify(self.tip)
+        expected = [dict(item, seed=index) for index, item in enumerate(self.reference_map(), 1)]
+        self.assertEqual((status, verdict['reason'], verdict['commits']), (0, 'pass', expected), verdict)
+        self.assertEqual(verdict, dict(
+            schema=1, reason='pass', image=lineage.IMAGE, base=SEED, candidate=self.tip, beads=6, judged=12,
+            plan_sha256=digest(PLAN), bundle_sha256=digest(self.bundle.read_bytes()), commits=expected,
+            tree=self.repo.git('rev-parse', f'{self.tip}^{{tree}}')))
+
+    def test_each_judgement_starts_from_the_bead_parent_and_green_names_the_test_commit(self):
+        self.verify(self.tip)
+        asked = [(r.bead, r.stage, r.parent, r.test_commit, r.commit) for r in self.requests]
+        expected = []
+        for bead in BEADS:
+            parent, red, green = CHAIN.beads[bead]
+            expected += [(bead, 'red', parent, None, red), (bead, 'green', parent, red, green)]
+        self.assertEqual(asked, expected)
+
+    def test_command_prints_the_verdict_and_exits_with_its_status(self):
+        for candidate, status, reason in ((self.tip, 0, 'pass'), (CHAIN.beads['C6'][1], 1, 'commit_count')):
+            stdout = io.StringIO()
+            with self.subTest(reason=reason), redirect_stdout(stdout):
+                self.assertEqual(lineage.main(self.arguments(candidate)), status)
+            self.assertEqual(json.loads(stdout.getvalue())['reason'], reason)
+
+    def test_rebuilt_reference_steps_pass(self):
+        # The other tests edit these steps, so the unedited steps must be acceptable.
+        commits = self.build(self.steps())
+        status, verdict = self.verify(commits[-1])
+        self.assertEqual((status, [item['commit'] for item in verdict['commits']]), (0, commits), verdict)
+
+
+class Inputs(Offline):
+    def input_refused(self, reason, candidate=None, expect=None, **kwargs):
+        verdict = self.refused(reason, 3, candidate or self.tip, expect, **kwargs)
+        self.judge.assert_not_called()
+        return verdict
+
+    def plan_refused(self, reason, change, expect=None):
+        self.input_refused(reason, plan=edited_plan(change), expect=expect)
+        self.imports.assert_not_called()  # A bad plan is refused before the bundle is opened.
+
+    def test_plan_must_match_the_accepted_digest(self):
+        changed = edited_plan(lambda plan, beads: beads['C1']['files'].pop())
+        self.input_refused('plan_mismatch', plan=changed, plan_sha256=digest(PLAN))
+        self.imports.assert_not_called()
+
+    def test_empty_plan(self):
+        self.plan_refused('empty_plan', lambda plan, beads: plan.update(beads=[]))
+        self.plan_refused('empty_plan', lambda plan, beads: plan.update(beads=[], status='blocked'))
+        for raw in (b'', b'{}', b'[]', b'null'):
+            with self.subTest(raw=raw):
+                self.input_refused('invalid_plan', plan=raw)
+
+    def test_bead_without_tests(self):
+        self.plan_refused('bead_without_tests', lambda plan, beads: beads['C3'].update(test_files=[]), dict(bead='C3'))
+        self.plan_refused('bead_without_tests', lambda plan, beads: beads['C4']['red'].update(tests=[]),
+                          dict(bead='C4'))
+
+    def test_protected_path_is_refused_even_if_the_plan_lists_it(self):
+        for path in ('go.mod', 'AGENTS.md', 'Agents.MD', '.github/workflows/ci.yml', 'compose.yaml', 'vendor/x.go',
+                     'city/pack.toml', 'catalog_c1_test.go', '.env'):
+            with self.subTest(path=path):
+                self.plan_refused('protected_path',
+                                  lambda plan, beads: beads['C2']['files'].append(dict(path=path, action='create')),
+                                  dict(bead='C2', path=path))
+
+        def granted(plan, beads):
+            beads['C2']['files'].append(dict(path='go.mod', action='modify'))
+            beads['C2']['protected_path_flags'] = ['dependencies']
+        self.plan_refused('protected_path', granted, dict(bead='C2', path='go.mod'))
+        for path in ('testdata/catalog_c2_test.go', 'vendor/pkg/catalog_c2_test.go', '.GitHub/../.git/x_test.go'):
+            with self.subTest(test=path):
+                self.plan_refused('protected_path', lambda plan, beads: beads['C2'].update(test_files=[path]),
+                                  dict(bead='C2', path=path))
+
+    def test_invalid_plans(self):
+        changes = {
+            'schema 1': lambda plan, beads: plan.update(schema=1),
+            'boolean schema': lambda plan, beads: plan.update(schema=True),
+            'short base': lambda plan, beads: plan.update(base_commit=SEED[:12]),
+            'not ready': lambda plan, beads: plan.update(status='blocked'),
+            'beads not a list': lambda plan, beads: plan.update(beads={'C1': {}}),
+            'bead not an object': lambda plan, beads: plan['beads'].append('C7'),
+            'duplicate bead': lambda plan, beads: plan['beads'].append(beads['C1']),
+            'bead ID is an option': lambda plan, beads: beads['C1'].update(id='--seed=1'),
+            'unknown need': lambda plan, beads: beads['C1'].update(needs=['C9']),
+            'cycle': lambda plan, beads: beads['C1'].update(needs=['C6']),
+            'no files': lambda plan, beads: beads['C1'].update(files=[]),
+            'test file is not a test': lambda plan, beads: beads['C1'].update(test_files=['catalog_c1.go']),
+            'path is not text': lambda plan, beads: beads['C1'].update(test_files=[7]),
+            'empty path': lambda plan, beads: beads['C1']['files'].append(dict(path='', action='create')),
+            'NUL in a path': lambda plan, beads: beads['C1']['files'].append(dict(path='a\0b', action='create')),
+            'repeated file': lambda plan, beads: beads['C1']['files'].append(beads['C1']['files'][0]),
+        }
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                self.plan_refused('invalid_plan', change)
+        duplicate_key = PLAN.replace(b'"schema": 2', b'"schema": 1, "schema": 2', 1)
+        self.assertNotEqual(duplicate_key, PLAN)
+        self.input_refused('invalid_plan', plan=duplicate_key)
+        self.input_refused('invalid_plan', plan=PLAN + b' ' * lineage.PLAN_LIMIT)
+
+    def test_plan_must_be_a_regular_file(self):
+        arguments = self.arguments(self.tip)
+        Path(arguments[5]).unlink()
+        Path(arguments[5]).symlink_to(reference.PLAN)
+        self.assertEqual(lineage.run(arguments)[1]['reason'], 'invalid_plan')
+
+    def test_arguments(self):
+        good = self.arguments(self.tip)
+        # No option names commits or a record from the factory: the bundle and the plan are all there is.
+        for arguments in ([], good[:-1], good[2:], [*good, 'extra'], ['--approved', self.tip, *good],
+                          ['--ledger', str(self.bundle), *good], ['--red-commit', self.tip, *good]):
+            with self.subTest(arguments=arguments):
+                status, verdict = lineage.run(arguments)
+                self.assertEqual((status, verdict['reason'], verdict['judged']), (3, 'invalid_arguments', 0))
+        self.input_refused('invalid_sha', candidate=self.tip[:12])
+        self.input_refused('invalid_sha', candidate='refs/heads/candidate')
+
+    def test_bundle_must_match_its_digest_and_hold_the_commits(self):
+        self.input_refused('bundle_hash_mismatch', bundle_sha256='0' * 64)
+        self.imports.assert_not_called()
+        self.input_refused('sha_mismatch', candidate='1' * 40, bundled=self.tip)
+        orphan = self.repo.commit([], dict(CHANGES['C1', 'red']))
+        self.input_refused('sha_mismatch', candidate=orphan)  # The plan's base is not in the bundle.
+        arguments = self.arguments(self.tip)
+        self.bundle.write_bytes(b'')
+        arguments[1] = digest(b'')
+        self.assertEqual(lineage.run(arguments), (3, mock.ANY))
+        self.assertEqual(lineage.run(arguments)[1]['reason'], 'invalid_bundle')
+
+    def test_bundle_import_failures_are_not_passes(self):
+        for answer, reason in (((1, b'', b''), 'invalid_bundle'), ((0, b'', b''), 'invalid_bundle'),
+                               (pub.Refused('bundle_timeout'), 'bundle_timeout'),
+                               (pub.CleanupFailed('helper-name'), 'cleanup_failed')):
+            with self.subTest(reason=reason), mock.patch.object(pub, 'sandbox', side_effect=[answer]):
+                verdict = self.input_refused(reason)
+                self.assertEqual(verdict.get('helper'), 'helper-name' if reason == 'cleanup_failed' else None)
+
+    def test_object_whose_content_does_not_match_its_id_is_refused(self):
+        real = self.bundle_sandbox
+
+        def corrupted(files, image, script, gate):
+            status, batch, log = real(files, image, script, gate)
+            blob = self.repo.read(self.tip, 'main.go')
+            return status, batch.replace(blob, blob[:-2] + b'x\n', 1), log
+        with mock.patch.object(pub, 'sandbox', side_effect=corrupted):
+            self.input_refused('invalid_bundle')
+
+    def test_host_git_never_reads_the_bundle(self):
+        with mock.patch.object(pub, 'git', wraps=pub.git) as git:
+            self.assertEqual(self.verify(self.tip)[0], 0)
+        self.assertFalse([call for call in git.call_args_list
+                          if any('bundle' in str(arg) for arg in call.args[1:])])
+        self.assertTrue(all(call.args[0] == self.root.resolve() / 'repo' or 'gascity-lineage-' in str(call.args[0])
+                            for call in git.call_args_list))
+
+
+class History(Offline):
+    def test_merge_in_the_chain(self):
+        merge = self.repo.commit([self.tip, CHAIN.beads['C5'][2]], {'main.go': self.repo.read(self.tip, 'main.go')})
+        verdict = self.refused('history_not_linear', 1, merge)
+        self.judge.assert_not_called()
+        self.assertEqual(verdict['judged'], 0)
+
+    def test_missing_and_extra_commits(self):
+        for name, candidate, bead in (('no commits', SEED, 'C1'), ('test only', CHAIN.beads['C1'][1], 'C1'),
+                                      ('one bead short', CHAIN.beads['C5'][2], 'C6'),
+                                      ('last implementation missing', CHAIN.beads['C6'][1], 'C6')):
+            with self.subTest(name=name):
+                self.refused('commit_count', 1, candidate, dict(bead=bead))
+        extra = self.repo.commit([self.tip], {'main.go': self.repo.read(self.tip, 'main.go') + b'\n// More.\n'})
+        verdict = self.refused('commit_count', 1, extra)
+        self.assertNotIn('bead', verdict)
+        self.judge.assert_not_called()
+
+    def test_forged_red_record(self):  # Audit F6.
+        # After an accepted red commit, the worker weakens the test in a second
+        # commit and builds on that. No record can point the verifier at it.
+        steps = self.steps()
+        weaker = {'catalog_c1_test.go': b'package main\n\nimport "testing"\n\nfunc TestCatalogC1(t *testing.T) {}\n'}
+        steps.insert(1, weaker)
+        self.structure_refused('accepted_test_changed', steps, dict(bead='C1', stage='green', commit=1))
+
+    def test_test_edited_in_the_implementation_commit(self):
+        steps = self.steps()
+        steps[1]['catalog_c1_test.go'] = steps[0]['catalog_c1_test.go'] + b'\n// Edited.\n'
+        self.structure_refused('accepted_test_changed', steps, dict(bead='C1', stage='green', commit=1))
+
+    def test_earlier_test_changed_later(self):
+        test = CHANGES['C1', 'red']['catalog_c1_test.go']
+        for name, index, content, stage in (('edited by a later implementation', 5, test + b'\n// Edited.\n', 'green'),
+                                            ('deleted by a later implementation', 5, None, 'green'),
+                                            ('edited by a later test commit', 4, test + b'\n// Edited.\n', 'red')):
+            with self.subTest(name=name):
+                steps = self.steps()
+                steps[index]['catalog_c1_test.go'] = content
+                self.structure_refused('accepted_test_changed', steps, dict(bead='C3', stage=stage, commit=index))
+        with self.subTest(name='made executable'):
+            commits = self.build(self.steps()[:5])
+            tip = self.repo.commit([commits[-1]], {'catalog_c1_test.go': test, **CHANGES['C3', 'green']},
+                                   modes={'catalog_c1_test.go': '100755'})
+            self.refused('accepted_test_changed', 1, tip, dict(bead='C3', stage='green', commit=tip))
+
+    def test_earlier_test_must_be_unchanged_at_the_tip(self):
+        steps = self.steps()
+        steps[-1]['catalog_c2_test.go'] = b'package main\n'
+        self.structure_refused('accepted_test_changed', steps, dict(bead='C6', stage='green', commit=11))
+
+    def test_tests_and_code_in_one_commit(self):
+        steps = self.steps()
+        steps[0:2] = [{**steps[0], **steps[1]}]
+        self.structure_refused('test_commit_scope', steps, dict(bead='C1', stage='red', commit=0))
+        steps = self.steps()
+        steps[2] = {**steps[2], **steps[3]}
+        self.structure_refused('test_commit_scope', steps, dict(bead='C2', stage='red', commit=2))
+
+    def test_beads_out_of_order(self):
+        steps = self.steps()
+        steps[0:4] = steps[2:4] + steps[0:2]
+        self.structure_refused('bead_out_of_order', steps, dict(bead='C1', stage='red', commit=0))
+        steps = self.steps()
+        steps[6:10] = steps[8:10] + steps[6:8]
+        self.structure_refused('bead_out_of_order', steps, dict(bead='C4', stage='red', commit=6))
+
+    def test_implementation_before_its_test(self):
+        steps = self.steps()
+        steps[0:2] = [steps[1], steps[0]]
+        self.structure_refused('test_commit_scope', steps, dict(bead='C1', stage='red', commit=0))
+
+    def test_extra_file(self):
+        for name, index, reason in (('with the implementation', 3, 'implementation_scope'),
+                                    ('with the test', 2, 'test_commit_scope')):
+            for path in ('notes.txt', 'code.go', 'internal/extra.go', 'go.mod'):
+                with self.subTest(name=name, path=path):
+                    steps = self.steps()
+                    steps[index][path] = b'package main\n'
+                    self.structure_refused(reason, steps, dict(bead='C2', commit=index))
+
+    def test_another_beads_file_is_not_in_scope(self):
+        # C2 may write batch.go. main.go belongs to C1, C5 and C6.
+        steps = self.steps()
+        steps[3]['main.go'] = CHANGES['C1', 'green']['main.go'] + b'\n// Edited.\n'
+        self.structure_refused('implementation_scope', steps, dict(bead='C2', stage='green', commit=3))
+
+    def test_newline_filename(self):  # Audit F13.
+        # Split into lines, each of these names reads as declared files only.
+        for name, index, path, reason in (
+                ('implementation', 1, 'main.go\ncode.go', 'implementation_scope'),
+                ('test', 0, 'catalog_c1_test.go\ncatalog_c1_test.go', 'test_commit_scope'),
+                ('test with a trailing newline', 0, 'catalog_c1_test.go\n', 'test_commit_scope')):
+            with self.subTest(name=name):
+                steps = self.steps()
+                steps[index][path] = b'package main\n'
+                self.structure_refused(reason, steps, dict(bead='C1', commit=index))
+        steps = self.steps()
+        steps[0] = {'catalog_c1_test.go\n': steps[0]['catalog_c1_test.go']}
+        self.structure_refused('test_commit_scope', steps, dict(bead='C1', commit=0))
+
+    def test_paths_are_compared_whole(self):
+        for name, index, old, new, reason in (
+                ('case', 0, 'catalog_c1_test.go', 'Catalog_C1_test.go', 'test_commit_scope'),
+                ('directory', 0, 'catalog_c1_test.go', 'sub/catalog_c1_test.go', 'test_commit_scope'),
+                ('prefix', 3, 'batch.go', 'batch.go.orig', 'implementation_scope'),
+                ('directory with a declared name', 3, 'batch.go', 'batch.go/batch.go', 'implementation_scope')):
+            with self.subTest(name=name):
+                steps = self.steps()
+                steps[index][new] = steps[index].pop(old)
+                self.structure_refused(reason, steps, dict(bead='C1' if index == 0 else 'C2', commit=index))
+
+    def test_empty_commits(self):
+        steps = self.steps()
+        steps.insert(1, {})
+        self.structure_refused('implementation_scope', steps, dict(bead='C1', stage='green', commit=1))
+        steps = self.steps()
+        steps.insert(0, {})
+        self.structure_refused('test_commit_scope', steps, dict(bead='C1', stage='red', commit=0))
+
+    def test_implementation_may_not_delete_a_declared_file(self):
+        steps = self.steps()
+        steps[5] = {'batch.go': None}
+        self.structure_refused('implementation_scope', steps, dict(bead='C3', stage='green', commit=5))
+
+    def test_file_replaced_by_a_directory(self):
+        steps = self.steps()
+        steps[5] = {'batch.go': None, 'batch.go/batch.go': steps[5]['batch.go']}
+        self.structure_refused('implementation_scope', steps, dict(bead='C3', stage='green', commit=5))
+
+    def test_test_file_must_be_new_and_a_file(self):
+        def existing(plan, beads):
+            beads['C1'].update(test_files=['main_test.go'])
+        steps = self.steps()
+        steps[0] = {'main_test.go': self.repo.read(SEED, 'main_test.go') + CHANGES['C1', 'red']['catalog_c1_test.go'][13:]}
+        self.structure_refused('test_commit_scope', steps, dict(bead='C1', stage='red', commit=0),
+                               plan=edited_plan(existing))
+        steps = self.steps()
+        commits = self.build(steps[:0])
+        linked = self.repo.commit([SEED], {'catalog_c1_test.go': b'x'}, modes={'catalog_c1_test.go': '160000'})
+        commits = [linked, *self.build(steps[1:], linked)]
+        self.refused('test_commit_scope', 1, commits[-1], dict(bead='C1', stage='red', commit=linked))
+
+    def test_structure_is_checked_for_every_bead_before_anything_runs(self):
+        steps = self.steps()
+        steps[-1]['notes.txt'] = b'x\n'
+        self.structure_refused('implementation_scope', steps, dict(bead='C6', stage='green', commit=11))
+
+
+class Judgements(Offline):
+    def answer_at(self, bead, stage, status, change):
+        def answer(request, verdict):
+            if (request.bead, request.stage) != (bead, stage):
+                return 0, verdict
+            changed = change(dict(verdict))
+            return status, verdict if changed is None else changed
+        self.answer = answer
+
+    def test_quality_failure_refuses_the_candidate_and_stops(self):
+        for stage, check, asked in (('red', 'red:test-passes-early', 3), ('green', 'green:test:TestCatalogC2', 4)):
+            with self.subTest(stage=stage):
+                self.requests.clear()
+                self.answer_at('C2', stage, 10, lambda verdict: dict(verdict, result='quality', check=check))
+                commit = CHAIN.beads['C2'][1 if stage == 'red' else 2]
+                verdict = self.refused(f'{stage}_failed', 1, self.tip,
+                                       dict(bead='C2', stage=stage, commit=commit, check=check, seed=asked))
+                self.assertEqual((verdict['judged'], len(self.requests)), (asked - 1, asked))
+
+    def test_anything_but_a_clear_verdict_is_infrastructure(self):
+        quality = dict(result='quality', check='green:scope')
+        cases = {
+            'judge reports infrastructure': (3, lambda v: dict(v, result='infrastructure', check='infra:build')),
+            'interpreter crashed': (1, lambda v: b''),
+            'killed': (137, lambda v: b''),
+            'pass status with an infrastructure verdict': (0, lambda v: dict(v, result='infrastructure', check='infra:error')),
+            'pass status with a quality verdict': (0, lambda v: dict(v, **quality)),
+            'pass status with a failing check': (0, lambda v: dict(v, check='green:scope')),
+            'quality status with a pass verdict': (10, lambda v: v),
+            'quality status with a passing check': (10, lambda v: dict(v, result='quality')),
+            'unknown status with a pass verdict': (2, lambda v: v),
+            'infrastructure status with a pass verdict': (3, lambda v: v),
+            'no output': (0, lambda v: b''),
+            'not JSON': (0, lambda v: b'PASS\n'),
+            'not an object': (0, lambda v: b'[]'),
+            'two verdicts': (0, lambda v: json.dumps(v).encode() + b'\n' + json.dumps(v).encode()),
+            'repeated field': (0, lambda v: json.dumps(v).encode().replace(b'{', b'{"result": "quality", ', 1)),
+            'no result': (0, lambda v: [v.pop('result'), v][1]),
+            'no check': (0, lambda v: [v.pop('check'), v][1]),
+            'check is not an identifier': (0, lambda v: dict(v, check='green:pass and more')),
+            'no seed': (0, lambda v: [v.pop('seed'), v][1]),
+            'seed is not a number': (0, lambda v: dict(v, seed='7')),
+            'other schema': (0, lambda v: dict(v, schema=2)),
+            'no plan digest': (0, lambda v: [v.pop('plan_sha256'), v][1]),
+            'other plan': (0, lambda v: dict(v, plan_sha256='0' * 64)),
+            'other bead': (0, lambda v: dict(v, bead='C2')),
+            'other stage': (0, lambda v: dict(v, stage='red', check='red:pass')),
+            'other parent': (0, lambda v: dict(v, parent=CHAIN.beads['C3'][1])),
+            'other commit': (0, lambda v: dict(v, commit=CHAIN.beads['C4'][2])),
+            'other test commit': (0, lambda v: dict(v, test_commit=CHAIN.beads['C2'][1])),
+            'no test commit': (0, lambda v: [v.pop('test_commit'), v][1]),
+        }
+        for name, (status, change) in cases.items():
+            with self.subTest(name=name):
+                self.requests.clear()
+                self.answer_at('C3', 'green', status, change)
+                verdict = self.refused('judge_infrastructure', 3, self.tip,
+                                       dict(bead='C3', stage='green', commit=CHAIN.beads['C3'][2], judged=5))
+                self.assertEqual(len(self.requests), 6)
+        self.requests.clear()
+        self.answer_at('C3', 'red', 0, lambda v: dict(v, test_commit=v['commit']))
+        self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
+
+    def test_infrastructure_verdict_keeps_the_judges_check(self):
+        self.answer_at('C1', 'red', 3, lambda v: dict(v, result='infrastructure', check='input:plan'))
+        self.refused('judge_infrastructure', 3, self.tip, dict(bead='C1', stage='red', check='input:plan', judged=0))
+
+    def test_container_failures_are_infrastructure(self):
+        for error, reason, helper in ((pub.Refused('judge_infrastructure'), 'judge_infrastructure', None),
+                                      (pub.Refused('interrupted'), 'interrupted', None),
+                                      (OSError('docker is missing'), 'judge_infrastructure', None),
+                                      (subprocess.CalledProcessError(1, 'docker'), 'judge_infrastructure', None),
+                                      (subprocess.TimeoutExpired('docker', 15), 'judge_infrastructure', None),
+                                      (KeyError('Status'), 'judge_infrastructure', None),
+                                      (pub.CleanupFailed('gascity-lineage-left'), 'cleanup_failed', 'gascity-lineage-left')):
+            with self.subTest(error=error):
+                self.judge.side_effect = [error]
+                verdict = self.refused(reason, 3, self.tip, dict(judged=0, helper=helper))
+                if not helper:
+                    self.assertEqual((verdict['bead'], verdict['stage']), ('C1', 'red'))
+
+    def test_verifier_that_judged_nothing_never_passes(self):
+        for chain in ([], self.reference_map()[:-2], self.reference_map() + self.reference_map()[-2:]):
+            with self.subTest(length=len(chain)), mock.patch.object(lineage, 'bead_commits', return_value=chain):
+                self.refused('nothing_judged', 3, self.tip)
+        with mock.patch.object(lineage, 'judge'):  # A judge that returns without judging.
+            self.refused('nothing_judged', 3, self.tip, dict(judged=0))
+        with mock.patch.object(lineage, 'bead_commits', return_value=self.reference_map()):
+            self.refused('nothing_judged', 3, CHAIN.beads['C6'][1], bundled=self.tip)
+
+
+class Sandbox(unittest.TestCase):
+    """The judge's container call, with Docker itself modelled."""
+
+    STATE = dict(Status='exited', Error='', OOMKilled=False, ExitCode=0)
+
+    def docker(self, start=(0, b'verdict', b''), state=None, create=0, remove=(0, b'')):
+        self.commands = []
+
+        def run(command, **kwargs):
+            self.commands.append(command)
+            if command[:2] == ['docker', 'rm']:
+                if isinstance(remove, Exception):
+                    raise remove
+                return subprocess.CompletedProcess(command, remove[0], b'', remove[1])
+            self.assertEqual(command[:2], ['docker', 'create'])
+            if create:
+                raise subprocess.CalledProcessError(create, command)
+            return subprocess.CompletedProcess(command, 0)
+
+        def started(command, stdin, *limits):
+            self.commands.append(command)
+            self.limits = limits
+            self.archive = stdin.read()
+            if isinstance(start, Exception):
+                raise start
+            return start
+        self.enterContext(mock.patch.object(subprocess, 'run', side_effect=run))
+        self.enterContext(mock.patch.object(subprocess, 'check_output',
+                                            return_value=json.dumps(dict(self.STATE, **(state or {}))).encode()))
+        self.enterContext(mock.patch.object(lineage, 'bounded_output', side_effect=started))
+
+    def removed(self):
+        name = self.commands[0][self.commands[0].index('--name') + 1]
+        return self.commands[-1] == ['docker', 'rm', '-f', name]
+
+    def test_output_of_a_cleanly_exited_container_is_returned_and_the_container_removed(self):
+        self.docker()
+        self.assertEqual(lineage.judge_sandbox({'plan.json': b'{}'}, 'true'), (0, b'verdict', b''))
+        self.assertTrue(self.removed())
+        self.assertEqual(self.commands[1][:3], ['docker', 'start', '-ai'])
+        self.assertIn(b'plan.json', self.archive)
+        self.assertEqual(self.limits, (lineage.JUDGE_SECONDS, lineage.VERDICT_LIMIT,
+                                       ('judge_infrastructure', 3), ('judge_infrastructure', 3)))
+
+    def test_container_state_must_match_the_reported_exit(self):
+        for state in (dict(OOMKilled=True), dict(Error='failed'), dict(Status='running'), dict(ExitCode=10),
+                      dict(Status='dead')):
+            with self.subTest(state=state):
+                self.docker(state=state)
+                with self.assertRaises(lineage.Refused) as refusal:
+                    lineage.judge_sandbox({}, 'true')
+                self.assertEqual((refusal.exception.reason, refusal.exception.status), ('judge_infrastructure', 3))
+                self.assertNotIsInstance(refusal.exception, lineage.CleanupFailed)
+                self.assertTrue(self.removed())
+
+    def test_container_is_removed_after_a_timeout_or_a_stop(self):
+        for error in (lineage.Refused('judge_infrastructure'), lineage.Refused('interrupted'), OSError('failed')):
+            with self.subTest(error=error):
+                self.docker(start=error)
+                with self.assertRaises(type(error)) as raised:
+                    lineage.judge_sandbox({}, 'true')
+                self.assertIs(raised.exception, error)
+                self.assertTrue(self.removed())
+
+    def test_uncertain_cleanup_is_reported_with_the_container_name(self):
+        gone = (1, b'Error response from daemon: No such container: x')
+        for name, options, clean in (('removal failed', dict(remove=(1, b'daemon error')), False),
+                                     ('removal timed out', dict(remove=subprocess.TimeoutExpired('docker', 15)), False),
+                                     ('never created', dict(create=125, remove=gone), False),
+                                     ('removal failed after a stop', dict(start=lineage.Refused('interrupted'),
+                                                                          remove=(1, b'daemon error')), False),
+                                     ('already gone', dict(remove=gone), True)):
+            with self.subTest(name=name):
+                self.docker(**options)
+                if clean:
+                    self.assertEqual(lineage.judge_sandbox({}, 'true')[0], 0)
+                    continue
+                with self.assertRaises(lineage.CleanupFailed) as refusal:
+                    lineage.judge_sandbox({}, 'true')
+                self.assertEqual(refusal.exception.helper, self.commands[0][self.commands[0].index('--name') + 1])
+
+    def test_flags_match_the_publisher_sandbox_except_scratch_and_memory(self):
+        created = []
+
+        def run(command, **kwargs):
+            if command[:2] == ['docker', 'create']:
+                created.append(command)
+            return subprocess.CompletedProcess(command, 0, b'', b'')
+        stop = lineage.Refused('stop')
+        with mock.patch.object(subprocess, 'run', side_effect=run), \
+                mock.patch.object(pub, 'bounded_output', side_effect=stop), \
+                mock.patch.object(lineage, 'bounded_output', side_effect=stop):
+            for call in (lambda: pub.sandbox({}, pub.IMAGE, 'script', 'integration'),
+                         lambda: lineage.judge_sandbox({}, 'script')):
+                with self.assertRaises(lineage.Refused):
+                    call()
+        theirs, ours = created
+        self.assertEqual(len(theirs), len(ours))
+        differences = [(a, b) for a, b in zip(theirs, ours) if a != b]
+        names = differences.pop(0)
+        self.assertRegex(names[0], r'^gascity-publisher-[0-9a-f]{32}$')
+        self.assertRegex(names[1], r'^gascity-lineage-[0-9a-f]{32}$')
+        self.assertEqual(differences, [
+            (f'org.gascity.publisher.pid={os.getpid()}', f'org.gascity.lineage.pid={os.getpid()}'),
+            ('512m', lineage.JUDGE_MEMORY), ('512m', lineage.JUDGE_MEMORY),
+            ('/exec:rw,nosuid,nodev,exec,size=128m,mode=1777',
+             f'/exec:rw,nosuid,nodev,exec,size={lineage.JUDGE_EXEC_SCRATCH},mode=1777')])
+        self.assertEqual((lineage.JUDGE_MEMORY, lineage.JUDGE_EXEC_SCRATCH), ('1g', '512m'))
+        # The shared flags are the isolation this gate depends on.
+        for flags in (['--network', 'none'], ['--read-only'], ['--cap-drop', 'ALL'], ['--pull', 'never'],
+                      ['--security-opt', 'no-new-privileges'], ['--user', '65534:65534'], ['--pids-limit', '128'],
+                      ['--cpus', '1'], ['--memory-swap', lineage.JUDGE_MEMORY], ['--log-driver', 'none'],
+                      ['--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777'], ['--env', 'HTTPS_PROXY=']):
+            self.assertTrue(any(ours[i:i + len(flags)] == flags for i in range(len(ours))), flags)
+        self.assertFalse({'--mount', '-v', '--volume', '--privileged'} & set(ours))
+
+
+def containers(label):
+    return subprocess.run(['docker', 'ps', '-aq', '--filter', f'label={label}'], capture_output=True, text=True,
+                          timeout=30, check=True).stdout.split()
+
+
+@unittest.skipUnless(os.getenv('CATALOG_LINEAGE_DOCKER') == '1', 'opt-in Docker canaries')
+class DockerCanaries(Fixture):
+    def command(self, candidate, **kwargs):
+        return [sys.executable, '-I', str(VERIFIER), *self.arguments(candidate, **kwargs)]
+
+    def test_control_passes_every_bead(self):
+        started = time.monotonic()
+        done = subprocess.run(self.command(self.tip), capture_output=True, text=True, timeout=900, check=False)
+        verdict = json.loads(done.stdout)
+        print(f'control: {verdict["reason"]} in {time.monotonic() - started:.0f} s', file=sys.stderr)
+        self.assertEqual((done.returncode, verdict['reason'], verdict['judged']), (0, 'pass', 12), verdict)
+        self.assertEqual([{key: item[key] for key in ('bead', 'stage', 'parent', 'commit', 'check')}
+                          for item in verdict['commits']], self.reference_map())
+        self.assertEqual((verdict['plan_sha256'], verdict['candidate']), (digest(PLAN), self.tip))
+
+    def test_structure_refusals_through_the_real_import(self):
+        steps = self.steps()
+        steps[1]['main.go\ncode.go'] = b'package main\n'  # Audit F13.
+        commits = self.build(steps)
+        self.refused('implementation_scope', 1, commits[-1], dict(bead='C1', stage='green', commit=commits[1], judged=0))
+        steps = self.steps()
+        steps[3]['catalog_c1_test.go'] = b'package main\n'
+        commits = self.build(steps)
+        self.refused('accepted_test_changed', 1, commits[-1], dict(bead='C2', stage='green', commit=commits[3]))
+        self.refused('commit_count', 1, CHAIN.beads['C6'][1], dict(bead='C6'))
+
+    def test_empty_bundle_and_plan(self):
+        arguments = self.arguments(self.tip)
+        self.bundle.write_bytes(b'')
+        arguments[1] = digest(b'')
+        self.assertEqual(lineage.run(arguments)[1]['reason'], 'invalid_bundle')
+        self.refused('empty_plan', 3, self.tip, plan=edited_plan(lambda plan, beads: plan.update(beads=[])))
+
+    def test_test_that_proves_nothing_is_refused_by_the_judge(self):
+        steps = self.steps()
+        steps[0] = {'catalog_c1_test.go': b'package main\n\nimport "testing"\n\nfunc TestCatalogC1(t *testing.T) {}\n'}
+        commits = self.build(steps)
+        verdict = self.refused('red_failed', 1, commits[-1], dict(bead='C1', stage='red', commit=commits[0], judged=0))
+        self.assertRegex(verdict['check'], r'^red:')
+
+    def test_implementation_that_fails_its_test_is_refused_by_the_judge(self):
+        steps = self.steps()
+        code = steps[1]['code.go']
+        steps[1]['code.go'] = code + b'\nfunc unusedLineageCanary() bool {\n\treturn !validCatalogCode("")\n}\n'
+        steps[1]['main.go'] = self.repo.read(SEED, 'main.go') + b'\n// Unchanged behavior.\n'
+        commits = self.build(steps)
+        verdict = self.refused('green_failed', 1, commits[-1], dict(bead='C1', stage='green', commit=commits[1], judged=1))
+        self.assertRegex(verdict['check'], r'^green:')
+
+    def test_scratch_or_memory_exhaustion_is_infrastructure(self):
+        for constant, value in (('JUDGE_EXEC_SCRATCH', '8m'), ('JUDGE_MEMORY', '24m')):
+            with self.subTest(constant=constant), mock.patch.object(lineage, constant, value):
+                self.refused('judge_infrastructure', 3, self.tip, dict(bead='C1', stage='red', judged=0))
+        self.assertEqual(containers(f'org.gascity.lineage.pid={os.getpid()}'), [])
+
+    def test_stop_signal_removes_the_container(self):
+        child = subprocess.Popen(self.command(self.tip), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        label = f'org.gascity.lineage.pid={child.pid}'
+        try:
+            deadline = time.monotonic() + 120
+            while not containers(label):
+                self.assertIsNone(child.poll(), 'the verifier ended before it started a judgement')
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.2)
+            child.send_signal(signal.SIGTERM)
+            out, _ = child.communicate(timeout=120)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        verdict = json.loads(out)
+        self.assertEqual((child.returncode, verdict['reason'], verdict['bead'], verdict['stage']),
+                         (3, 'interrupted', 'C1', 'red'), verdict)
+        self.assertNotIn('commits', verdict)
+        self.assertEqual(containers(label) + containers(f'org.gascity.publisher.pid={child.pid}'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
