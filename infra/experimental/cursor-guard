@@ -374,7 +374,8 @@ def latch(data, kind, code, tree=None):
 
 
 def prepare(data):
-    # Slice 2 seam: stdout is exactly one answer, never a worker transcript.
+    # stdout is exactly one answer, never a worker transcript. limit means this
+    # attempt bead was already launched twice since an incident was last cleared.
     with tempfile.TemporaryFile() as output:
         tree = Tree([BATCH_STAGE, 'prepare', data['role'], data['id']], output, shared_signals=STOP_SIGNALS)
         end = tree.wait(data['deadline'])
@@ -382,6 +383,8 @@ def prepare(data):
             return latch(data, 'worker_stop_incomplete', 143)
         code = tree.code_before_stop if end == 'stop' else tree.code
         answer = os.pread(output.fileno(), 9, 0) if code == 0 else b''
+        if end != 'deadline' and answer == b'limit\n':
+            return latch(data, 'relaunch_limit', 75, tree)
         if end == 'stop':
             if not tree.stopped_cleanly() or (code == 0 and answer not in (b'run\n', b'decline\n')):
                 return latch(data, 'prepare_failed', 75, tree)

@@ -296,13 +296,15 @@ def controls():
             assert d['class'] == 'cli_exit_failure' and d['exit_code'] == code and d['reaped_all'] is True
             clear(d['id'])
         assert not HOLD.exists() and not INFLIGHT.exists()
-    for answer in ('run', 'decline', 'fail', 'error', 'run\nextra'):
+    for answer in ('run', 'decline', 'limit', 'fail', 'error', 'run\nextra', 'limit\nextra'):
         EVENTS.write_text('')
         failed = answer not in ('run', 'decline')
         run('0', expected=75 if failed else 0, GC_TEMPLATE='pilot-test-author', FIXTURE_PREPARE=answer)
         assert ('cli' in events()) == (answer == 'run') and not INFLIGHT.exists()
         if failed:
-            assert marker()['class'] == 'prepare_failed' and marker()['reaped_all'] is True
+            expected = 'relaunch_limit' if answer == 'limit' else 'prepare_failed'
+            assert marker()['class'] == expected and marker()['reaped_all'] is True
+            assert marker()['provider'] is None and marker()['exit_code'] == 75
             clear(marker()['id'])
     prepare_stop_controls()
     pane_hangup_race_controls()
