@@ -144,7 +144,8 @@ class PlannerSchema2Tests(unittest.TestCase):
 
     def test_spec_refuses_requirements_it_would_otherwise_drop(self):
         for line in ('- [R2] Two.', '- (R2) Two.', '| **R2.** | Two |', '- ~~R2.~~ Two.', '- <b>R2.</b> Two.',
-                     '- \u200b**R2.** Two.', '- **r2.** Two.'):
+                     '- \u200b**R2.** Two.', '- **r2.** Two.', '<a title="x>y"> R2 Two.', '<!-- a > b --> R2 Two.',
+                     "- < <a title = 'x>y' id=\"<\"><b>R2.</b> Two.", '<a title="x> R2 Two.'):
             with self.subTest(line=line):
                 self.spec.write_text(f'- **R1.** One.\n\n{line}\n', encoding='utf-8')
                 self.reject(self.draft(bead()), 'spec line 3', 'malformed requirement')
@@ -466,6 +467,31 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(bead(files=modify, produces=[item])), "already declared in 'base_windows.go'")
         (self.checkout / 'base_windows.go').write_text('package p\nfunc (', encoding='utf-8')
         self.reject(self.draft(bead(files=modify, produces=[item])), "cannot parse base file 'base_windows.go'")
+
+    def test_repeatable_go_names_do_not_collide(self):
+        (self.checkout / 'base.go').write_text(
+            'package p\ntype Entry struct{}\nfunc init() {}\nvar _ = 1\nfunc (Entry) init() {}\n', encoding='utf-8')
+        items = [{'package': '.', 'declaration': declaration}
+                 for declaration in ('func init()', 'var _ Reader', 'func (Entry) _()')]
+        first = bead(produces=items + items[:1])
+        self.accept(self.draft(first, bead('B2', 'other.go', produces=items)))
+        self.reject(self.draft(bead(produces=[{'package': '.', 'declaration': 'func (Entry) init()'}])),
+                    "B1: produced symbol 'Entry.init' is already declared in 'base.go'")
+        self.reject(self.draft({**first, 'red': {'tests': ['TestInit'], 'missing_symbols': ['init']}}),
+                    "B1: red.missing_symbols names 'init'")
+
+    def test_red_missing_symbols_compare_base_symbols_per_package(self):
+        (self.checkout / 'base.go').write_text('package p\nfunc Read() bool { return true }\n', encoding='utf-8')
+        modify, create = {'path': 'base.go', 'action': 'modify'}, {'path': 'a/new.go', 'action': 'create'}
+        existing = {'package': '.', 'declaration': 'func Read() error'}
+        new = {**existing, 'package': 'a'}
+        red = {'tests': ['TestRead'], 'missing_symbols': ['Read']}
+        self.accept(self.draft(bead(files=[create], produces=[new], red=red)))
+        for produces in ([existing, new], [new, existing]):
+            with self.subTest(produces=produces):
+                self.accept(self.draft(bead(files=[modify, create], produces=produces, red=red)))
+        self.reject(self.draft(bead(files=[modify, create], produces=[existing], red=red)),
+                    "B1: red.missing_symbols names 'Read', which already exists in base")
 
     def test_produced_symbols_in_base_tests_of_the_same_package_are_refused(self):
         (self.checkout / 'pkg').mkdir()

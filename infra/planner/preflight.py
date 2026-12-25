@@ -48,8 +48,13 @@ LEADING_HTML = re.compile(
     r'''^(?:[^\S\n]*<(?:!--|!\[CDATA\[|\?|(?=(?P<tag>(?:=\s*"[^"]*"|=\s*'[^']*'|[^>])*))(?P=tag)>))+[^\S\n]*''', re.M,
 )
 # A line whose first text is a requirement ID, after any list markers, checkboxes, tags or punctuation.
+# Try tags that end at the first >, then tags whose quoted attribute values may contain < or >.
+# As in LEADING_HTML, the lookahead and backreference stop backtracking.
+REQUIREMENT_MARKER = r'[^\w\r\n<]|_|\d+[.)]|\[[xX]\]|<!--(?:(?!-->)[^\r\n])*-->'
+QUOTED_TAG = r'''(?=(?P<tag>[A-Za-z/!?](?:=[ \t]*"[^"\r\n]*"|=[ \t]*'[^'\r\n]*'|[^<>\r\n])*))(?P=tag)>'''
 REQUIREMENT_LIKE = re.compile(
-    r'^(?:[^\w\r\n<]|_|<(?:(?![^<>\r\n]*>)|[^<>\r\n]*>)|\d+[.)]|\[[xX]\])*[Rr][0-9]', re.M,
+    rf'^(?:(?:{REQUIREMENT_MARKER}|<(?:(?![^<>\r\n]*>)|[^<>\r\n]*>))*'
+    rf'|(?:{REQUIREMENT_MARKER}|<(?:(?![A-Za-z/!?])|{QUOTED_TAG}))*)[Rr][0-9]', re.M,
 )
 BARE_CR = re.compile(r'\r(?!\n)')
 REQUIREMENT_BOUNDARY = re.compile(r'(?:[-*+]|\d+[.)]|#{1,6})(?:[ \t]|$)')
@@ -516,6 +521,11 @@ def base_package_files(checkout, packages):
                 yield path
 
 
+def is_repeatable_go_name(symbol):
+    # A package may declare init functions and blank names any number of times.
+    return symbol == 'init' or symbol.rpartition('.')[2] == '_'
+
+
 def directory_parts(path):
     return normalized_parts(Path(path).parent.as_posix())
 
@@ -567,12 +577,14 @@ def check_interfaces(beads, ancestors, checkout, created):
         writable = {entry['path'] for entry in bead['files']}
         go_directories = {Path(path).parent.as_posix() for path in writable
                           if path.endswith('.go') and go_filename_is_portable(Path(path).name)}
-        produced_symbols, base_symbols = set(), set()
+        produced_symbols, new_symbols = set(), set()
         for item in bead['produces']:
             package = item['package']
             if package not in go_directories:
                 raise ValueError(f'{bead_id}: produces package {package!r} has no writable .go file that builds on every platform')
             for symbol in parsed['declaration', item['declaration']]['symbols']:
+                if is_repeatable_go_name(symbol):
+                    continue
                 key = (normalized_parts(package), symbol)
                 if key in symbol_producers:
                     raise ValueError(f'{bead_id}: duplicate produced symbol {symbol!r} in {package!r}; '
@@ -582,13 +594,14 @@ def check_interfaces(beads, ancestors, checkout, created):
                     if path not in writable:
                         raise ValueError(f'{bead_id}: produced symbol {symbol!r} is already declared in {path!r}, '
                                          'which this bead does not own')
-                    base_symbols.add(symbol)
+                if key not in base_declarations:
+                    new_symbols.add(symbol)
                 symbol_producers[key] = bead_id
                 produced_symbols.add(symbol)
         for symbol in bead['red']['missing_symbols']:
             if symbol not in produced_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which is not produced by this bead')
-            if symbol in base_symbols:
+            if symbol not in new_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
         for consumed in bead['consumes']:
             parent = consumed['from']
