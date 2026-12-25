@@ -55,8 +55,6 @@ shell_files() {
 # Each gets file-specific exclusions instead of edits; new findings still fail.
 pinned_shellcheck_opts() {
   case $1 in
-    # Gate contract: expands each signal name into its trap on purpose.
-    infra/experimental/cursor-guard) echo '-e SC2064' ;;
     # Pinned by infra/worker-guard.sha256.
     infra/pilot-workflow/pilot-run) echo '-e SC2100,SC1007' ;;
     # Sourced, no shebang; pinned by infra/pilot-profile/Dockerfile.append.

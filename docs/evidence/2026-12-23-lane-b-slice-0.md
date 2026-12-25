@@ -19,7 +19,7 @@ Gas City **1.5.1**. The historical table below used image `sha256:1f6128cfb85398
 | P6 — decline | **Pass** | `lane-b-p6-decline-a6baf3ce` (`ff-d3x`): one no-work exit, no fake worker and no quarantine during observation. Cooking ready work produced one normal launch and claim (`ff-je3`). |
 | P6 — refuse | **Inconclusive** | `lane-b-p6-refuse-549c1292` (`ff-xmg`), run alone: one hold refusal, no worker or quarantine. After clearing and resuming, `gc bd ready` still reported `ff-4k8`, the city was not suspended, and at least five native patrols completed. No normal launch or claim in 180 s. Earlier `lane-b-p6-refuse-5e9faa3d` also timed out. |
 
-**Slice 1 acceptance:** P6 tests the guard's refusal path. Do not owner-merge slice 1 until clear-and-resume recovery is qualified or the design's P6 fallback is adopted and tested. Slice 2 still needs an end-to-end retry check.
+**Still open for slice 1:** P6 tests the guard's refusal path. The owner merged slice 1 on December 25 before this was settled. Qualify clear-and-resume recovery, or adopt and test the design's P6 fallback, before slice 3 installs the guard. Slice 2 still needs an end-to-end retry check.
 
 **Other early inconclusive runs:** `lane-b-p1-866dd17e` had one drained worker and a second claim, but no gate-enter event within 100 s; it did not establish the P1 barrier condition. `lane-b-p2-session-9e013c42` stopped after `gc session wake` failed; the later `lane-b-p2-session-b784f111` used native `gc session kill` and passed. `lane-b-p2-session-e81d5561` ended after the drain acknowledgement without a result event. None of these runs is counted as a pass.
 
