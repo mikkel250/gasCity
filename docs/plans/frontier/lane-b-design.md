@@ -1,6 +1,6 @@
 # Lane B design: native retries, one guard, one gate barrier
 
-December 22, 2026. Frontier design consult. Applies to Gas City 1.5.1, the Option C container (uid 10001, `cap_drop: ALL`, `no-new-privileges`, `init: true`) and the C1–C6 Catalog batch. Read-only consult: nothing here has been built or run. Claims are marked **[source]** (read in the v1.5.1 tag), **[evidence]** (existing repo or lane B run) or **[assumed: P*n*]** (settled by probe *n* in [Probes](#probes)).
+December 22, 2026. Frontier design consult. Applies to Gas City 1.5.1, the Option C container (uid 10001, `cap_drop: ALL`, `no-new-privileges`, `init: true`) and the C1–C6 Catalog batch. Read-only consult: nothing here had been built or run at consult time. Claims are marked **[source]** (read in the v1.5.1 tag), **[evidence]** (existing repo or lane B run) or **[assumed: P*n*]** (settled by probe *n* in [Probes](#probes)).
 
 Revised the same day after an adversarial check against the v1.5.1 source and the Lane B evidence. See [What the check changed](#what-the-check-changed). The build order and the other work items are in [README.md](README.md).
 
@@ -415,7 +415,7 @@ After slice 3 merges, installation is W9 and the live batch is W10 in the roadma
 - A frozen guard leaves its worker unbounded until someone restarts the container.
 - Workers share the guard's uid and could tamper with its state or the shared Git directory. The charter accepts this until Phase 4.
 - How the real Cursor CLI behaves on a mid-session quota failure is still unknown. If it hangs, the deadline holds the factory; if it retries internally, usage is bounded by the deadline.
-- P1–P6 are unproven. P1 and P2 matter most. If P1 fails, the barrier needs the stated fallback before slice 2. If P2 fails even with the signal rule, native stops can spend attempts, and slice 2 must not start until the fallback is chosen.
+- The [Slice 0 evidence](../../evidence/2026-12-23-lane-b-slice-0.md) records P1–P5 and P6 decline passing; P6 refusal recovery remains unqualified. Slice 1 must qualify that guard path or adopt the documented fallback before owner merge, and slice 2 still needs an end-to-end check. If P1 or P2 fails in later verification, hold slice 2 until the design fallback is chosen.
 - A SIGKILL that hits only the gate, such as an out-of-memory kill, still spends an attempt.
 
 ## What the check changed
