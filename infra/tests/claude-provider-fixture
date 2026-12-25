@@ -1,0 +1,140 @@
+#!/usr/bin/python3
+"""Disposable stand-in for the interactive `claude` CLI. Makes no model call.
+
+It records what Gas City passed it (never environment values or prompt text),
+runs the hooks from --settings, writes a synthetic transcript where Claude Code
+documents one, and submits one bead through the native claim/close/drain path.
+"""
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from time import sleep
+from uuid import uuid4
+
+STATE = Path(os.environ.get('PROBE_STATE', '/tmp'))
+CITY = os.environ.get('PROBE_CITY', '/factory/city')
+ENV_PREFIXES = ('ANTHROPIC', 'CLAUDE', 'GC_')
+# Distinct numbers, so a reader that mixes up the fields is visible.
+USAGE = {'input_tokens': 1111, 'output_tokens': 222,
+         'cache_creation_input_tokens': 333, 'cache_read_input_tokens': 4444}
+
+
+def record(event, **fields):
+    with (STATE / 'observations.jsonl').open('a') as stream:
+        stream.write(json.dumps(dict(event=event, pid=os.getpid(), **fields)) + '\n')
+
+
+def flag(argv, name):
+    return argv[argv.index(name) + 1] if name in argv[:-1] else None
+
+
+def project_slug(cwd):
+    # Documented: every non-alphanumeric character of the working directory
+    # becomes '-'. Longer names are truncated and hashed; the probe stays short.
+    return re.sub(r'[^a-zA-Z0-9]', '-', cwd)
+
+
+def transcript_path(session_id, cwd):
+    root = os.environ.get('CLAUDE_CONFIG_DIR') or str(Path.home() / '.claude')
+    return Path(root) / 'projects' / project_slug(cwd) / f'{session_id}.jsonl'
+
+
+def append_message(path, session_id, role, message, parent):
+    entry_id = str(uuid4())
+    entry = {'type': role, 'uuid': entry_id, 'parentUuid': parent, 'sessionId': session_id,
+             'cwd': os.getcwd(), 'entrypoint': 'cli', 'isSidechain': False,
+             'timestamp': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+             'message': message}
+    with path.open('a') as stream:
+        stream.write(json.dumps(entry) + '\n')
+    return entry_id
+
+
+def write_transcript(path, session_id):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = append_message(path, session_id, 'user',
+                            {'role': 'user', 'content': 'synthetic probe prompt'}, None)
+    append_message(path, session_id, 'assistant', {
+        'id': 'msg_probe', 'type': 'message', 'role': 'assistant', 'model': 'claude-haiku-5-5',
+        'content': [{'type': 'text', 'text': 'synthetic probe reply'}],
+        'stop_reason': 'end_turn', 'usage': USAGE}, parent)
+
+
+def run_hooks(settings, event, payload):
+    for group in json.loads(Path(settings).read_text()).get('hooks', {}).get(event, []):
+        for hook in group.get('hooks', []):
+            done = subprocess.run(['sh', '-c', hook['command']], input=json.dumps(payload),
+                                  capture_output=True, text=True, timeout=30)
+            try:
+                reply = json.loads(done.stdout)
+                keys = sorted(reply) if isinstance(reply, dict) else None
+            except ValueError:
+                keys = None
+            record('hook', hook_event=event, command=hook['command'], returncode=done.returncode,
+                   stdout_chars=len(done.stdout), stdout_json_keys=keys)
+
+
+def gc(*args):
+    done = subprocess.run(['gc', '--city', CITY, *args], capture_output=True, text=True, timeout=40)
+    record('gc', args=list(args), returncode=done.returncode, stderr=done.stderr[-400:])
+    done.check_returncode()
+    return done.stdout
+
+
+def launch(argv):
+    # The positional prompt is the only argument that is neither a flag nor a
+    # flag's value; Gas City appends it last.
+    prompt = argv[-1] if len(argv) > 1 and argv[-2] != '--session-id' and not argv[-1].startswith('-') else None
+    flags = argv[:-1] if prompt is not None else argv
+    record('launch', argv=flags, prompt_chars=len(prompt) if prompt is not None else None,
+           cwd=os.getcwd(), comm=Path('/proc/self/comm').read_text().strip() if Path('/proc').is_dir() else None,
+           parent_comm=Path(f'/proc/{os.getppid()}/comm').read_text().strip() if Path('/proc').is_dir() else None,
+           env_names=sorted(name for name in os.environ if name.startswith(ENV_PREFIXES)),
+           gc_session_id=os.environ.get('GC_SESSION_ID'))
+
+
+def work(argv):
+    session_id = flag(argv, '--session-id')
+    settings = flag(argv, '--settings')
+    transcript = transcript_path(session_id, os.getcwd())
+    payload = {'session_id': session_id, 'transcript_path': str(transcript), 'cwd': os.getcwd()}
+    if settings:
+        run_hooks(settings, 'SessionStart', dict(payload, hook_event_name='SessionStart', source='startup'))
+        run_hooks(settings, 'UserPromptSubmit',
+                  dict(payload, hook_event_name='UserPromptSubmit', prompt='synthetic probe prompt'))
+    print('❯ ', flush=True)
+    claim = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
+    record('claim', reply=claim)
+    bead = claim.get('bead_id')
+    if not bead:
+        return
+    write_transcript(transcript, session_id)
+    record('transcript', path=str(transcript))
+    gc('bd', 'update', bead, '--set-metadata', 'gc.outcome=pass')
+    gc('bd', 'close', bead, '--reason', 'Offline claude provider probe')
+    record('drain', reply=json.loads(gc('hook', '--claim', '--drain-ack', '--json')))
+
+
+def main(argv):
+    if argv[:1] in (['--version'], ['--help']):
+        print('offline claude provider fixture')
+        return
+    launch(argv)
+    if (STATE / 'idle').exists():
+        print('❯ ', flush=True)
+    else:
+        try:
+            work(argv)
+        except Exception as error:
+            record('error', reason=f'{type(error).__name__}: {error}')
+    # An interactive CLI stays at its prompt; Gas City must stop it.
+    while True:
+        sleep(60)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

@@ -23,6 +23,8 @@ Updated December 25, 2026. Update this section in the PR that changes an item's 
 | 4 (W1) | Merged in [PR #58](https://github.com/mikkel250/gasCity/pull/58): [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. |
 | 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. Its recovery after a refused launch (P6) is still unqualified |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
+| H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
+| H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
 | All others | Not started |
 
 - **Keeper code:** the commits are in PR #54's history and in `~/.local/state/gascity/archive/pr54-worker-deadline-guard.bundle`. Slice 0 reads the originals in `gasCity-lane-b`.
