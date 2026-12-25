@@ -168,7 +168,7 @@ class PublisherTests(Fixture):
     def setUp(self):
         super().setUp()
         self.sandbox = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
-        self.scan = self.enterContext(mock.patch.object(pub, 'scan'))
+        self.scan = self.enterContext(mock.patch.object(pub, 'scan', return_value=1))
         self.integrate = self.enterContext(mock.patch.object(pub, 'integrate'))
         self.oracle = self.enterContext(mock.patch.object(pub, 'oracle_verdict', side_effect=self.verdict))
 
@@ -197,6 +197,8 @@ class PublisherTests(Fixture):
         self.assertIn(MAIN.encode(), inputs)
         for sha in (one, two):
             self.assertIn((self.git('cat-file', 'commit', sha)+'\n').encode(), inputs)
+        trees = {self.git('rev-parse', sha + '^{tree}') for sha in (one, two)}
+        self.assertEqual(self.scan.call_args.args[1], {sha.encode() for sha in (self.base, one, two, *trees)})
 
     def test_only_sandbox_opens_bundle_and_host_rebuilds_objects(self):
         sha = self.commit('fixture')
@@ -641,6 +643,70 @@ class BoundaryTests(unittest.TestCase):
         self.assertIs(signal.getsignal(signal.SIGTERM), pub.interrupted)
         child.terminate.assert_called_once_with()
         child.wait.assert_called_once_with(timeout=60)
+
+    def gitleaks_pass(self, files, image, script, gate):
+        self.assertEqual((image, gate), (pub.SCANNER, 'scanner'))
+        log = b''.join(b'10:00AM INF scanned ~%d bytes (%d bytes) in 1ms\n10:00AM INF no leaks found\n'
+                       % (len(data), len(data)) for data in files.values())
+        return 0, b'[]\n' * len(files), log
+
+    def scan_reason(self, *inputs, allowed=frozenset()):
+        with mock.patch.object(pub, 'sandbox', side_effect=self.gitleaks_pass):
+            try:
+                return pub.scan(list(inputs), allowed)
+            except pub.Refused as refusal:
+                return refusal.reason
+
+    def test_publisher_rules_refuse_what_gitleaks_passes(self):
+        # Synthetic values, generated here so the repository's own scan stays clean.
+        digest = hashlib.sha256(os.urandom(32)).hexdigest()
+        opaque = base64.b64encode(hashlib.sha512(os.urandom(32)).digest()).decode().rstrip('=')
+        for name, text in (('URL credentials', f'// https://canary:{digest[:20]}@example.invalid/repo\n'),
+                           ('documented Cursor key', '// ' + 'crsr' + '_' + digest + '\n'),
+                           ('older Cursor key', '// ' + 'key' + '_' + digest + '\n'),
+                           ('64 hex digits', f'// {digest}\n'), ('40 hex digits', f'// {digest[:40]}\n'),
+                           ('32 hex digits', f'x := "{digest[:32]}"\n'), ('base64', f'x := "{opaque}"\n'),
+                           ('commit message', f'tree {digest[:40]}\n\nmessage\n')):
+            with self.subTest(name=name):
+                self.assertEqual(self.scan_reason(b'package main\n', text.encode()), 'secret_found')
+
+    def test_publisher_rules_allow_verified_object_ids_and_ordinary_source(self):
+        sha, tree = hashlib.sha1(os.urandom(20)).hexdigest(), hashlib.sha1(os.urandom(20)).hexdigest()
+        commit = f'tree {tree}\nparent {sha}\nauthor A <a@example.invalid> 1 +0000\n\nAdd tests\n'.encode()
+        allowed = frozenset({sha.encode(), tree.encode()})
+        sources = [path.read_bytes() for path in sorted((ROOT / 'pilot').iterdir()) if path.is_file()]
+        names = b'func TestCatalogC6HelpPrintsUsageToStdoutAndNeverReadsStdin(t *testing.T) {}\n'
+        self.assertEqual(self.scan_reason(commit, names, b'x := "' + b'a' * 64 + b'"\n', *sources, allowed=allowed),
+                         len(sources) + 3)
+        # The exemption is exact: a longer run that contains an approved ID is still refused.
+        self.assertEqual(self.scan_reason(commit, allowed=frozenset({sha.encode()})), 'secret_found')
+        self.assertEqual(self.scan_reason(f'// {sha}{tree}\n'.encode(), allowed=allowed), 'secret_found')
+
+    def test_scan_checks_each_distinct_input_once(self):
+        with mock.patch.object(pub, 'sandbox', side_effect=self.gitleaks_pass) as sandbox:
+            self.assertEqual(pub.scan([b'main.go', b'package main\n', b'main.go', b'package main\n']), 2)
+        self.assertEqual(list(sandbox.call_args.args[0].values()), [b'main.go', b'package main\n'])
+
+    def test_sandbox_sizes_are_the_only_variable_flags(self):
+        def flags(gate, **sizes):
+            with mock.patch.object(subprocess, 'run') as docker, \
+                    mock.patch.object(pub, 'bounded_output', side_effect=pub.Refused('stop')):
+                docker.return_value = subprocess.CompletedProcess([], 0, stderr=b'')
+                with self.assertRaises(pub.Refused):
+                    pub.sandbox({}, pub.IMAGE, 'true', gate, **sizes)
+            command = docker.call_args_list[0].args[0]
+            return [flag for flag in command if not flag.startswith(('gascity-publisher-', 'org.gascity.'))]
+
+        scratch = '/exec:rw,nosuid,nodev,exec,size={},mode=1777'
+        default = flags('integration')
+        self.assertEqual(default[default.index('--memory'):][:4], ['--memory', '512m', '--memory-swap', '512m'])
+        self.assertIn(scratch.format('128m'), default)
+        self.assertEqual(flags('list_tests'), default)
+        for gate in ('bundle', 'scanner'):
+            self.assertFalse([flag for flag in flags(gate) if flag.startswith('/exec')])
+        larger = flags('judge', exec_scratch='512m', memory='1g')
+        self.assertEqual(larger, [{'512m': '1g', scratch.format('128m'): scratch.format('512m')}.get(flag, flag)
+                                  for flag in default])
 
     def test_scanner_must_report_every_byte(self):
         log = b'10:00AM INF scanned ~2 bytes (2 bytes) in 1ms\n10:00AM INF no leaks found\n'

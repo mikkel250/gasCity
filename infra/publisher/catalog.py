@@ -29,6 +29,7 @@ from oracle.catalog import (  # noqa: E402
     IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
     bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
 )
+from publisher import secret_rules  # noqa: E402
 
 ACTOR, ACTOR_ID = 'mikkel250-alt', 371598472
 
@@ -182,9 +183,12 @@ def import_history(args, target, data, repo):
     if seed.keys() != target.seed_files:
         raise Refused('wrong_base')
     inputs = []
+    # A raw commit names its tree and parent. Only these verified IDs are exempt from the secret rules.
+    object_ids = {base.encode(), *(sha.encode() for sha in args.approved)}
     for sha in args.approved:
         inputs.append(text_object(repo, 'commit', sha))
         tree = git(repo, 'rev-parse', sha + '^{tree}').decode().strip()
+        object_ids.add(tree.encode())
         files = read_tree(repo, tree)
         if files.get('README.md') != seed['README.md']:
             raise Refused('unsupported_tree')
@@ -192,7 +196,7 @@ def import_history(args, target, data, repo):
             inputs.extend((name.encode(), data))
     if files.keys() != FILES:
         raise Refused('incomplete_fixture')
-    return tree, files, inputs
+    return tree, files, inputs, frozenset(object_ids)
 
 
 SCAN = r'''
@@ -226,16 +230,23 @@ class CleanupFailed(Refused):
         self.helper = helper
 
 
-def sandbox(files, image, script, gate):
+def sandbox(files, image, script, gate, *, exec_scratch=None, memory='512m'):
+    """Run `script` over `files` in a networkless, read-only container and return its bounded output.
+
+    Only the two sizes can vary. The Go gates get 128 MB of executable scratch at
+    /exec and the others get none; a caller that names a size gets /exec at that size.
+    """
+    if exec_scratch is None and gate in ('list_tests', 'integration'):
+        exec_scratch = '128m'
     name = f'gascity-publisher-{uuid.uuid4().hex}'
     command = ['docker', 'create', '-i', '--name', name, '--pull', 'never',
                '--label', f'org.gascity.publisher.pid={os.getpid()}',
                '--network', 'none', '--read-only', '--cap-drop', 'ALL',
                '--security-opt', 'no-new-privileges', '--user', '65534:65534',
-               '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+               '--pids-limit', '128', '--memory', memory, '--memory-swap', memory, '--cpus', '1',
                '--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777', '--log-driver', 'none']
-    if gate in ('list_tests', 'integration'):
-        command.extend(['--tmpfs', '/exec:rw,nosuid,nodev,exec,size=128m,mode=1777'])
+    if exec_scratch is not None:
+        command.extend(['--tmpfs', f'/exec:rw,nosuid,nodev,exec,size={exec_scratch},mode=1777'])
     for key in PROXIES:
         command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
     command.extend(['--entrypoint', '/bin/sh', image, '-c', script])
@@ -276,7 +287,13 @@ def sandbox(files, image, script, gate):
                     raise CleanupFailed(name)
 
 
-def scan(inputs):
+def scan(inputs, allowed=frozenset()):
+    """Refuse a secret in any input and return how many distinct inputs were scanned.
+
+    `allowed` holds the Git object IDs this run verified, as bytes; see secret_rules.
+    """
+    # Successive trees repeat most paths and blobs. Scan each distinct input once.
+    inputs = list(dict.fromkeys(inputs))
     # One stdin invocation per input: no diff filtering, filenames, config or
     # ignore files from the candidate. Check the pinned scanner's byte counts.
     sources = {f'input-{i:04}': data for i, data in enumerate(inputs)}
@@ -292,6 +309,10 @@ def scan(inputs):
         if (not count or int(count[1]) != len(data)
                 or not re.fullmatch(rb'\S+ INF no leaks found', verdict)):
             raise Refused('scanner_failed')
+    # The publisher's own rules only add refusals to a complete Gitleaks pass.
+    if any(secret_rules.finding(data, allowed) for data in inputs):
+        raise Refused('secret_found')
+    return len(inputs)
 
 
 def declared_tests(source):
@@ -391,10 +412,9 @@ def check(args, bundle, repo, result):
         raise Refused('invalid_approval')
     result.update(base=base, candidate=args.candidate, approved=args.approved)
     data = stage_bundle(args, bundle)
-    tree, files, inputs = import_history(args, target, data, repo)
+    tree, files, inputs, object_ids = import_history(args, target, data, repo)
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
-    scan(inputs)
-    result.update(scanner=SCANNER, scanned=len(inputs))
+    result.update(scanner=SCANNER, scanned=scan(inputs, object_ids))
     integrate(files)
     result.update(integration=IMAGE)
     verdict = oracle_verdict(bundle, args.suite, base, args.candidate, args.suite_sha256, args.expect_base_pass)
