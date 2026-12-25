@@ -75,7 +75,7 @@ The budget comes from `worker_wall_time` in the root-owned profile, never from t
 
 ### 2. Prepare: a clean tree on every launch
 
-`batch-stage prepare` runs under the seat lock, when no worker can be alive. It looks for this role's one attempt bead that a worker could take now: either `in_progress` (its session died) or ready. Use GC's own ready query rather than walking dependencies: every bead also has a `tracks` link to the open workflow root. An open bead is not enough, because all later beads are open too. More than one match is a failure.
+`batch-stage prepare` runs under the seat lock, when no worker can be alive. It looks for this role's one attempt bead that a worker could take now: either ready, or `in_progress` because its session died. Gas City reopens such a bead, but it can start the replacement session a few seconds earlier, and a worker launched then finds no work and idles until its wall time (seen twice in the slice 2 rehearsal on December 25; the evidence was lost in a reboot). So prepare waits up to 15 s for the reopen, half of its 30-second limit. If the bead is still held it *declines* and records a `claim_held` refusal, which is not a launch and does not count toward `relaunch_limit`. The fourth such launch in a row for one attempt fails, and the guard holds with `prepare_failed`, so a claim that is never reopened still stops for a person. Use GC's own ready query rather than walking dependencies: every bead also has a `tracks` link to the open workflow root. An open bead is not enough, because all later beads are open too. More than one match is a failure.
 
 - **None:** *decline*. If Cursor started anyway, it could claim an attempt that the gate creates a moment later, in a tree nobody prepared.
 - **A bead that isn't from a batch run** (the single-bead pilots use the same roles): *run*, with no worktree change.
@@ -160,6 +160,7 @@ The gate decides *when* to judge and *what to do* with the result. The rules for
 | GC stops the dispatcher while a gate runs | Gate outlives the dispatcher, writes no verdict; check rerun | No | No |
 | Guard is SIGKILLed during its own kill | Hold with `reaped_all: false`; barrier refuses to judge | No | Restart container, then clear |
 | Launch finds no ready bead | Declined; Cursor never starts | No | No |
+| Launch finds its bead still claimed by a dead session | Prepare waits up to 15 s for the reopen, then declines; Cursor never starts | No | Only after the fourth in a row: clear, resume |
 | Guard is SIGKILLed | Cursor gets SIGKILL; `inflight` denies launches; gate barrier turns into a hold | No | Restart container, then clear |
 | Guard is frozen | Seat stays locked and no new work starts, but the worker is **not** bounded | No | `status` reports it overdue; restart |
 | Container restarts while a worker runs | `inflight` persists and denies launches; a commit submitted before the restart is still judged | No | Clear (new incarnation is accepted), resume |
