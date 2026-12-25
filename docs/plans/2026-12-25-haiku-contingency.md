@@ -1,6 +1,6 @@
 # Haiku contingency and faster roadmap
 
-**Date:** December 25, 2026 · **Status:** proposed; nothing here is in force until the owner answers [Decisions](#decisions)
+**Date:** December 25, 2026 · **Status:** approved by the owner on December 25, 2026 (Haiku profile, G1 to G8). The guardrail changes take effect when the owner merges the rules PR (branch `docs/faster-roadmap-rules`).
 
 **Goal:** Cursor limits must not stop roadmap work, and the rest of the roadmap should fit the owner's included subscriptions, mainly the planned $100 Claude plan. [The work queue](frontier/README.md) still decides order and dependencies.
 
@@ -34,8 +34,8 @@ Haiku therefore needs to be ready by item 16. It must not delay items 4 to 15.
 |---|---|---|---|
 | H1 | Offline probe: does Gas City 1.5.1 have a usable Claude provider, does `gc` accept it with a wrapper command, and does an interactive worker leave per-session token records? Fake CLI, no model calls | – | Ordinary |
 | H2 | Pin Claude Code in the factory image. Pass the login as `CLAUDE_CODE_OAUTH_TOKEN` by name, never in Git, logs or manifests; unset API-key variables | H1 | **Owner** (credential) |
-| H3 | Make the guard handle either CLI with the same hold, time limit and suspend behavior. Extend its offline suites to both | H1, PR #60 merged | **Owner** (guard) |
-| H4 | Add the profile, and let the validator accept exactly these two provider and model pairs. Record the profile name and hash as today | H1, slice 3 (item 14) for final wiring | **Owner** (profile schema) |
+| H3 | Make the guard handle either CLI with the same hold, time limit and suspend behavior. Extend its offline suites to both | H1, PR #60 merged | Host, under G3 |
+| H4 | Add the profile, and let the validator accept exactly these two provider and model pairs. Record the profile name and hash as today | H1, slice 3 (item 14) for final wiring | Host, under G3 |
 | H5 | Telemetry: tokens and API-equivalent cost per run; 5-hour and weekly percentages before and after each batch. Mark missing data unavailable, never zero | H1 | Ordinary |
 | H6 | Qualify: offline rehearsals on both profiles, then one live `help` pilot on Haiku | H2 to H5, item 16 | Evidence only |
 
@@ -64,6 +64,7 @@ H1 and H5 can start now. H3 waits for PR #60 because both edit the guard.
 | G5 | Fix every valid finding, whatever its severity | Fix P0 to P2. Fix a P3 only if it takes a few lines; otherwise log it | Small defects accumulate |
 | G6 | Phases 2 and 3 run a broad set of comparisons | Run only comparisons that can change a default. Start with five paired tasks, once each, and repeat only when the result is unclear | Weaker evidence: small samples show large differences only |
 | G7 | Phase 4 includes optional OS sandboxing and an attempt-budget classifier | Drop both unless untrusted repositories are admitted | None for trusted repositories |
+| G8 | Every provider hold needs a person to acknowledge it and resume the factory | A host script may clear the hold and resume after a confirmed quota or rate-limit stop, at most twice per task ([Part 4](#part-4-automatic-restart-after-a-rate-limit)) | A wrongly classified stop could resume; the cap and the quota evidence limit it |
 
 G3 ends at Phase 1b acceptance unless the owner renews it.
 
@@ -80,8 +81,8 @@ These protect against losses that a revert can't undo, or they are what makes a 
 
 ## Part 3: Order of work
 
-1. **Until Codex resets:** Opus writes new work: H1, H5, and item 6 (W2) on top of #58. It also reviews #58, #60 and #61 where a review is due. OpenAI models wrote those three, so their fixes stay with Codex and Opus stays their independent reviewer.
-2. **After the reset:** Astra reviews the queued Claude-written PRs. Codex finishes fixes to its own PRs. Items 8, 9, 10, 11 and 13 proceed as the queue unblocks them, at most three writers at once.
+1. **Until Codex resets:** Opus writes new work: H1, H5, and item 6 (W2) on top of #58. Leave #58 and #60 alone: their fixes are pushed, and Claude models wrote the latest ones, so they wait for a review by Astra on the final heads.
+2. **After the reset:** Astra reviews #58, #60 and the queued Claude-written PRs. Items 8, 9, 10, 11 and 13 proceed as the queue unblocks them, at most three writers at once.
 3. **Items 14 to 16:** wire and install both profiles, then run H6.
 4. **Item 17:** run the batch on Composer if Cursor has room for all of it; otherwise run all of it on Haiku.
 5. **Phases 2 to 4:** apply G6 and G7. Re-plan them from the batch's measured quota per bead.
@@ -90,10 +91,31 @@ These protect against losses that a revert can't undo, or they are what makes a 
 
 **Budget check:** record the Claude weekly percentage at the start and end of each day. If the projected week passes 100%, move routine work to Sol before reducing reviews. Whether the entire roadmap fits one month of the $100 plan is unknown until item 17 gives a measured cost per bead.
 
+## Part 4: Automatic restart after a rate limit
+
+A deterministic host script, run every 5 minutes by `launchd`. It makes no model call while the factory is healthy.
+
+```text
+factory not held                          -> do nothing
+newly held                                -> read quota once; save the cause, reset time and incident ID
+cause is not a confirmed rate limit       -> notify the owner once; leave it held
+before the reset time + 1 minute          -> do nothing
+quota available and under 2 auto-resumes  -> clear the hold, resume the city
+otherwise                                 -> save the new reset time, or notify the owner
+```
+
+- **Confirmed** means the provider's own quota data shows an exhausted window when the stop is first seen. Missing or unreadable data is not a confirmation.
+- Use the provider's reset time, never a fixed delay. If several windows are exhausted, wait for the latest reset.
+- Use the guard's own `status` and `clear` commands and `gc resume`. Never delete guard state directly. An abandoned `inflight` reservation always goes to the owner.
+- The script never changes profile or model. If the reset is more than about 6 hours away it notifies, and the host session decides whether to start new runs on another profile under the switching rules.
+- Cursor quota comes from `cursor-agent usage --json`. Claude quota comes from the `rate_limit_event` in a one-line Haiku call, made only after a stop and at the reset time.
+- **Depends on:** PR #60 (guard) and item 8 (clean restart of an interrupted task). The script and its offline tests can be drafted earlier against a fake guard. Host merge under G3.
+- **Unverified:** whether Cursor or Claude Code exits or hangs on a limit in the middle of a task. The worker time limit in #60 should catch a hang, but a time overrun is not a confirmed rate limit unless the quota data says so.
+
 ## Decisions
 
-1. **Haiku:** approve `claude-haiku-5-5` on the Claude subscription as a second factory profile, under the switching rules. *Recommended: yes.*
-2. **Guardrails:** approve G1 to G7, or name exceptions. *Recommended: yes. G3 is the one to weigh most carefully.*
-3. **Login:** run `claude setup-token` once when H2 is ready.
+The owner approved all of this on December 25, 2026:
 
-After approval, one owner-merge PR makes the matching edits to the charter, `AGENTS.md`, `REVIEW.md` and the queue.
+1. **Haiku:** `claude-haiku-5-5` on the Claude subscription is the second factory profile, under the switching rules.
+2. **Guardrails:** G1 to G8.
+3. **Still needed from the owner:** merge the rules PR, and run `claude setup-token` once when H2 is ready.
