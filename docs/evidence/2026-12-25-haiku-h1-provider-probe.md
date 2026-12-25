@@ -24,7 +24,7 @@ python3 infra/tests/test_claude_provider_probe.py
 | `worker` | `claude-probe-worker-ab5ced7f`, `-13a671c0` (4s stop), `-a2057011` (135s), `-fe895d77` (138s) | pass |
 | `config-dir` | `claude-probe-config-dir-dd1fc0a6` | pass; `gc session logs` found no transcript |
 | `idle-recognized` | `claude-probe-idle-recognized-b698ffa4` | pass |
-| `idle-unrecognized` | `claude-probe-idle-unrecognized-f317d50d` | pass (the relaunch it looks for happened) |
+| `idle-unrecognized` | `claude-probe-idle-unrecognized-f317d50d` | pass: with an unrecognized CLI process name, gc started a second concurrent worker |
 
 The two idle runs predate later edits to the worker path of the probe; their code path did not change. Earlier worker runs `claude-probe-worker-7d6fc264` and `-55e15308` were inconclusive: the bead had closed and drained, but the process was still running at the probe's 150s limit. The limit is now 420s. Raw JSONL stayed on the host and is not committed.
 
@@ -96,10 +96,13 @@ The fixture ran the first two events; all three commands exited 0 in the worker'
 
 ### H3: guard
 
-- [`cursor-guard:6-9`](../../infra/experimental/cursor-guard): city state path, CLI path and message prefix.
-- `cursor-guard:13`: the `--version`/`--help` passthrough needs the same check for Claude.
-- `cursor-guard:86-92`: exit codes treated as clean (`0|130|137|143`). Claude's codes on stop and on quota errors are unproven; an interactive CLI may show a quota error and not exit.
-- `cursor-guard:97-98`: `provider: "cursor"`.
+Line numbers refer to the Python guard from PR #60.
+
+- [`cursor-guard:17-22`](../../infra/experimental/cursor-guard): city, state, profile and CLI paths; `:47-49`: message prefix.
+- `cursor-guard:476-477`: the `--version`/`--help` passthrough needs the same check for Claude.
+- `cursor-guard:23` (`RELEASE`, used at `:303` and `:469`): exit codes treated as clean (`0`, `130`, `137`, `143`). Claude's codes on stop and on quota errors are unproven; an interactive CLI may show a quota error and not exit.
+- `cursor-guard:349`: `provider: "cursor"`.
+- Keep for both CLIs: the time budget (`:52-67`), store warm-up (`:306-321`) and the batch-stage prepare step (`:376-396`).
 - The slow stop keeps `inflight` held and the seat busy for over two minutes; size the worker time limit for it.
 - [`infra/Dockerfile:33-47`](../../infra/Dockerfile) and [`start-worker-guard-city.sh:5-11`](../../infra/start-worker-guard-city.sh): install and require the guard for `[providers.cursor]` only.
 - [`worker-guard.sha256:2`](../../infra/worker-guard.sha256), [`worker-guard-exact/config-pair.py:21-22`](../../infra/worker-guard-exact/config-pair.py) and `:68`: Cursor-only hash and config pair.

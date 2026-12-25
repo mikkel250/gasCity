@@ -186,5 +186,14 @@ class CleanupTest(unittest.TestCase):
                 self.assertEqual(run.run('sha256:x'), 'inconclusive')
 
 
+class WorkerPolling(unittest.TestCase):
+    def test_a_fixture_error_ends_the_run_at_once(self):
+        fake = mock.Mock(show_bead=mock.Mock(return_value={'status': 'open'}),
+                         observations=mock.Mock(return_value=[{'event': 'error', 'reason': 'hook failed'}]))
+        with mock.patch.object(probe, 'sleep', side_effect=AssertionError('kept polling')), \
+                self.assertRaisesRegex(probe.Failure, 'fixture error: .*hook failed'):
+            probe.Probe.worker(fake)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -254,7 +254,10 @@ class Probe:
         until, drained_at = monotonic() + STOP_LIMIT, None
         while True:
             bead = self.show_bead(bead_id)
-            drained, running = bool(named(self.observations(), 'drain')), self.cli_processes()
+            observations = self.observations()
+            errors = named(observations, 'error')
+            require(not errors, f'fixture error: {errors}')
+            drained, running = bool(named(observations, 'drain')), self.cli_processes()
             if drained and drained_at is None:
                 drained_at = monotonic()
             self.log('poll', at=round(monotonic(), 1), bead=bead['status'], drained=drained, running=running)
