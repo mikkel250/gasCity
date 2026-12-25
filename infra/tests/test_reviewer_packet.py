@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -153,6 +154,12 @@ class PacketTests(unittest.TestCase):
             'bead store': ({'.beads/issues.db': 'x\n'}, 'gate_file'),
             'transcript by extension': ({'session.jsonl': 'hello\n'}, 'transcript'),
             'transcript by content': ({'worker.log': transcript}, 'transcript'),
+            'transcript cut off mid-line': ({'worker.log': transcript + '{"type":"assist'}, 'transcript'),
+            # The two shapes infra/pilot-workflow/check writes.
+            'gate script pass': ({'artifacts/red.json': json.dumps(
+                {'stage': 'red', 'result': 'pass', 'commit': '0' * 40, 'bead': 'B1'}, indent=2)}, 'gate_file'),
+            'gate script failure': ({'artifacts/green.json': json.dumps(
+                {'stage': 'green', 'result': 'fail', 'reason': 'tests failed', 'bead': 'B1'}, indent=2)}, 'gate_file'),
             'single stream event': ({'event.json': '{"type": "result", "subtype": "success"}'}, 'transcript'),
             'agent directory': ({'.cursor/chat.txt': 'reasoning\n'}, 'transcript'),
         }
@@ -208,6 +215,86 @@ class PacketTests(unittest.TestCase):
         with self.assertRaises(packet.Refused) as caught:
             packet.build(spec, plan, base, candidate)
         self.assertEqual(caught.exception.reason, 'missing_test_file')
+
+    def test_missing_or_unlistable_tree_is_refused(self):
+        spec, plan, base, candidate = self.inputs()
+        for label, trees in {'missing base': (self.work / 'no-such', candidate),
+                             'missing candidate': (base, self.work / 'no-such'),
+                             'base is a file': (spec, candidate)}.items():
+            with self.subTest(label):
+                status, result = self.run_builder('--spec', spec, '--plan', plan, '--base', trees[0],
+                                                  '--candidate', trees[1], '--output', self.work / 'out')
+                self.assertEqual((status, result['status'], result['reason']), (3, 'refused', 'unreadable_input'))
+                self.assertFalse((self.work / 'out').exists())
+        if os.geteuid() == 0:
+            self.skipTest('root can list any directory')
+        (base / 'internal').chmod(0)
+        self.addCleanup((base / 'internal').chmod, 0o755)
+        with self.assertRaises(PermissionError):
+            packet.build(spec, plan, base, candidate)
+
+    def test_read_that_no_tree_has_is_refused(self):
+        beads = fixture.default_beads()
+        beads[0]['reads'].append({'path': 'internal/gone.go', 'symbols': []})
+        error = self.refusal(beads=beads)
+        self.assertEqual((error.reason, error.detail), ('missing_read_file', 'internal/gone.go'))
+        # One the candidate deleted is still shown, as its diff.
+        built = packet.build(*fixture.write_inputs(self.work / 'deleted', beads=beads,
+                                                   base={**fixture.BASE_FILES, 'internal/gone.go': 'package x\n'}))
+        self.assertIn('-package x', packet.packet_text(built[0], 'diff', 'internal/gone.go'))
+
+    def test_split_refuses_a_bead_that_changed_nothing(self):
+        candidate = {**fixture.CANDIDATE_FILES,
+                     'internal/ledger/hold.go': fixture.HOLD_CANDIDATE + self.large('ledger', 700),
+                     'internal/render/render.go': fixture.RENDER_CANDIDATE + self.large('render', 700),
+                     'internal/idle/idle_test.go': 'package idle\n'}
+        beads = [*fixture.default_beads(),
+                 fixture.bead('B3', 'main.go', 'internal/idle/idle_test.go', ['R3'])]
+        base = {**fixture.BASE_FILES, 'internal/idle/idle_test.go': 'package idle\n'}
+        error = self.refusal(packet.CannotReview, candidate=candidate, base=base, beads=beads)
+        self.assertEqual((error.reason, error.detail), ('bead_without_change', 'B3'))
+
+    def test_executable_bit_change_is_in_the_diff(self):
+        spec, plan, base, candidate = self.inputs()
+        (base / 'main.go').chmod(0o755)
+        (candidate / 'internal/ledger/hold_test.go').chmod(0o755)
+        built = packet.build(spec, plan, base, candidate)[0]
+        self.assertEqual(packet.packet_text(built, 'diff', 'main.go'),
+                         'old mode 100755\nnew mode 100644\n--- a/main.go\n+++ b/main.go\n')
+        self.assertTrue(packet.packet_text(built, 'diff', 'internal/ledger/hold_test.go')
+                        .startswith('new file mode 100755\n--- /dev/null\n'))
+        self.assertNotIn(' mode ', packet.packet_text(built, 'diff', 'internal/ledger/hold.go'))
+        # A mode change alone is a change.
+        spec, plan, base, _ = fixture.write_inputs(self.work / 'alone', base=fixture.CANDIDATE_FILES)
+        candidate = fixture.write_tree(self.work / 'alone' / 'mode-only', fixture.CANDIDATE_FILES)
+        (candidate / 'main.go').chmod(0o755)
+        only = packet.build(spec, plan, base, candidate)[0]
+        self.assertIn('old mode 100644\nnew mode 100755\n', packet.packet_text(only, 'diff', 'main.go'))
+
+    def test_very_repetitive_file_is_diffed_in_bounded_time(self):
+        # Exact matching of these takes minutes.
+        code = ('from infra.reviewer import packet\n'
+                'diff = packet.numbered_diff("a", "\\n" * 40000, "\\n" * 40001)\n'
+                'assert diff.count("\\n") > 3\n')
+        subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, timeout=30, check=True)
+
+    def test_build_never_returns_a_packet_the_runner_refuses(self):
+        error = self.refusal(candidate={**fixture.CANDIDATE_FILES, 'odd\nname.go': 'package main\n'})
+        self.assertEqual((error.reason, error.detail), ('invalid_packet', 'invalid file path'))
+
+    def test_criterion_without_requirements_is_an_invalid_plan(self):
+        beads = fixture.default_beads()
+        beads[1]['criteria'][0]['requirements'] = []
+        self.assertEqual(self.refusal(beads=beads).reason, 'invalid_plan')
+
+    def test_packets_are_not_written_inside_the_repository(self):
+        spec, plan, base, candidate = self.inputs()
+        output = ROOT / 'infra' / 'reviewer' / 'packet-output-test'
+        self.addCleanup(shutil.rmtree, output, ignore_errors=True)
+        status, result = self.run_builder('--spec', spec, '--plan', plan, '--base', base,
+                                          '--candidate', candidate, '--output', output)
+        self.assertEqual((status, result['status'], result['reason']), (3, 'refused', 'invalid_output'))
+        self.assertFalse(output.exists())
 
     def test_binary_change_cannot_be_reviewed(self):
         spec, plan, base, candidate = self.inputs()

@@ -2,6 +2,7 @@
 """Build review packets from a candidate tree, its base tree, the spec and the plan."""
 
 import argparse
+from collections import Counter
 import difflib
 import hashlib
 import json
@@ -17,6 +18,7 @@ if not __package__:  # run as a script, possibly with -I
 from infra.planner import preflight  # noqa: E402
 from infra.planner.scope import normalized_parts  # noqa: E402
 
+CHECKOUT = Path(__file__).resolve().parents[2]
 # Applies to the rendered text that follows PACKET START, not to packet.json.
 PACKET_LIMIT_BYTES = 96 * 1024
 PACKET_FILE_LIMIT_BYTES = 4 * 1024 * 1024
@@ -24,7 +26,8 @@ SOURCES = ('spec', 'plan', 'diff', 'code', 'test')
 SPEC_PATH = 'spec.md'
 PLAN_PATH = 'plan.json'
 LINE = re.compile(r'[^\n]*\n|[^\n]+')
-SHA256 = re.compile(r'[0-9a-f]{64}')
+# Above this many equal line pairs, exact matching of one file can run for hours.
+EXACT_MATCH_PAIRS = 1_000_000
 
 # Names that mark oracle material (section 2.2), factory and gate state, or
 # agent conversations. Matched on any path component, ignoring case and
@@ -86,14 +89,16 @@ def forbidden_content(text):
     if _is_oracle_cases(value) or (isinstance(value, dict) and _is_oracle_cases(value.get('cases'))):
         return 'oracle_file'
     if isinstance(value, dict):
-        if RESULT_KEYS & set(value):
+        # The second test is the shape of red.json and green.json from the gate script.
+        if RESULT_KEYS & set(value) or {'stage', 'result'} <= set(value):
             return 'gate_file'
         if 'type' in value and {'subtype', 'message', 'session_id'} & set(value):
             return 'transcript'
     if value is None:
-        events = [_parsed(line) for line in stripped.splitlines() if line.strip()]
-        if (len(events) > 1 and all(isinstance(event, dict) for event in events)
-                and any(TRANSCRIPT_KEYS & set(event) for event in events)):
+        events = [_parsed(line) for line in stripped.split('\n') if line.strip()]
+        keyed = sum(isinstance(event, dict) and bool(TRANSCRIPT_KEYS & set(event)) for event in events)
+        # A stream cut off mid-line still has its whole events.
+        if keyed > 1 or (keyed and len(events) > 1 and all(isinstance(event, dict) for event in events)):
             return 'transcript'
     return None
 
@@ -106,8 +111,12 @@ def check_allowed(path, text):
 
 def tree_files(root):
     """Map each relative path to its file. Only directories and regular files are accepted."""
+    def fail(error):
+        # By default os.walk reads a missing or unlistable directory as empty.
+        raise error
+
     files = {}
-    for directory, subdirectories, names in os.walk(root):
+    for directory, subdirectories, names in os.walk(root, onerror=fail):
         for name in subdirectories + names:
             entry = Path(directory, name)
             mode = entry.lstat().st_mode
@@ -134,7 +143,14 @@ def read_text(file):
     return BINARY if '\0' in text else text
 
 
-def numbered_diff(path, old, new):
+def file_mode(file):
+    """The mode Git would record for a file, or None if it is absent."""
+    if file is None:
+        return None
+    return '100755' if file.lstat().st_mode & stat.S_IXUSR else '100644'
+
+
+def numbered_diff(path, old, new, old_mode=None, new_mode=None):
     """Unified diff of one file. Each line carries its line number in the new file."""
     before, after = (LINE.findall(text or '') for text in (old, new))
 
@@ -147,9 +163,18 @@ def numbered_diff(path, old, new):
     def span(start, stop):
         return f'{start + 1 if stop > start else start},{stop - start}'
 
-    out = [f'--- {"/dev/null" if old is None else "a/" + path}\n',
-           f'+++ {"/dev/null" if new is None else "b/" + path}\n']
-    matcher = difflib.SequenceMatcher(None, before, after, autojunk=False)
+    out = []
+    if old_mode is None and new_mode == '100755':
+        out.append('new file mode 100755\n')
+    elif old_mode and new_mode and old_mode != new_mode:
+        out += [f'old mode {old_mode}\n', f'new mode {new_mode}\n']
+    out += [f'--- {"/dev/null" if old is None else "a/" + path}\n',
+            f'+++ {"/dev/null" if new is None else "b/" + path}\n']
+    counts = Counter(before)
+    # Very repetitive files fall back to difflib's popular-line heuristic. The
+    # diff stays complete but may be longer than the shortest one.
+    repetitive = sum(counts[line] for line in after) > EXACT_MATCH_PAIRS
+    matcher = difflib.SequenceMatcher(None, before, after, autojunk=repetitive)
     for group in matcher.get_grouped_opcodes(3):
         (_, old_start, _, new_start, _), (_, _, old_stop, _, new_stop) = group[0], group[-1]
         out.append(f'@@ -{span(old_start, old_stop)} +{span(new_start, new_stop)} @@\n')
@@ -235,10 +260,11 @@ def plan_beads(plan, spec, requirements):
         for criterion in criteria:
             if not isinstance(criterion, dict):
                 _fail(f'{label}: each criterion must be an object')
-            for id_ in _strings(criterion.get('requirements'), f'{label}: criterion requirements'):
-                if id_ not in requirements:
-                    _fail(f'{label}: unknown requirement {id_}')
-                covered.append(id_)
+            try:
+                covered += preflight.requirement_ids(criterion.get('requirements'), f'{label}: criterion',
+                                                     requirements)
+            except ValueError as exc:
+                _fail(str(exc))
         files = bead.get('files')
         if not isinstance(files, list) or not all(
                 isinstance(item, dict) and isinstance(item.get('path'), str) for item in files):
@@ -256,7 +282,7 @@ def plan_beads(plan, spec, requirements):
     return result
 
 
-def _assemble(spec_text, requirements, beads, changed, before, after, bead_id):
+def _assemble(spec_text, requirements, beads, changed, before, after, modes, bead_id):
     """One packet for these beads and changed paths, from texts that build() has checked."""
     plan_view = {'beads': [{key: bead[key] for key in ('id', 'title', 'criteria', 'files', 'test_files')}
                            for bead in beads]}
@@ -268,7 +294,7 @@ def _assemble(spec_text, requirements, beads, changed, before, after, bead_id):
         # keeps a huge file out of the quadratic line matcher.
         if len(old or '') > 2 * PACKET_LIMIT_BYTES or len(new or '') > PACKET_LIMIT_BYTES:
             raise CannotReview('packet_too_large', path)
-        files.append({'source': 'diff', 'path': path, 'text': numbered_diff(path, old, new)})
+        files.append({'source': 'diff', 'path': path, 'text': numbered_diff(path, old, new, *modes[path])})
     # Full text at the candidate: changed files, accepted tests, then the plan's reads.
     current = list(changed)
     for key in ('test_files', 'reads'):
@@ -310,19 +336,25 @@ def build(spec_path, plan_path, base_root, candidate_root):
     base, candidate = tree_files(Path(base_root)), tree_files(Path(candidate_root))
     changed = sorted(path for path in base.keys() | candidate.keys()
                      if path not in base or path not in candidate
+                     or file_mode(base[path]) != file_mode(candidate[path])
                      or base[path].read_bytes() != candidate[path].read_bytes())
     if not changed:
         raise Refused('no_change')
     # Judge every file that would enter a packet before any size decision, so a
     # forbidden input is always refused as such, whatever else is wrong.
     tests = [path for bead in beads for path in bead['test_files']]
-    entering = list(dict.fromkeys(changed + tests + [path for bead in beads for path in bead['reads']]))
+    reads = [path for bead in beads for path in bead['reads']]
+    entering = list(dict.fromkeys(changed + tests + reads))
     for path in entering:
         if reason := forbidden_name(path):
             raise Refused(reason, path)
     for path in tests:
         if path not in candidate:
             raise Refused('missing_test_file', path)
+    for path in reads:
+        # A file the candidate deleted is still shown, as its diff.
+        if path not in candidate and path not in base:
+            raise Refused('missing_read_file', path)
     before = {path: read_text(base.get(path)) for path in changed}
     after = {path: read_text(candidate.get(path)) for path in entering}
     binary = None
@@ -334,8 +366,17 @@ def build(spec_path, plan_path, base_root, candidate_root):
                 raise Refused(reason, path)
     if binary:
         raise CannotReview('binary_file', binary)
+    modes = {path: (file_mode(base.get(path)), file_mode(candidate.get(path))) for path in changed}
+    packets = _packets(spec_text, requirements, beads, changed, before, after, modes)
+    for packet in packets:
+        check_packet(packet)  # Never report as built what review.py would refuse.
+    return packets
+
+
+def _packets(spec_text, requirements, beads, changed, before, after, modes):
+    """One packet for the plan, or one per bead if that is too large."""
     try:
-        whole = _assemble(spec_text, requirements, beads, changed, before, after, None)
+        whole = _assemble(spec_text, requirements, beads, changed, before, after, modes, None)
         if rendered_bytes(whole) <= PACKET_LIMIT_BYTES:
             return [whole]
     except CannotReview:
@@ -350,9 +391,11 @@ def build(spec_path, plan_path, base_root, candidate_root):
             raise CannotReview('unowned_change', path)
     packets = []
     for bead in beads:
+        own = [path for path in changed if path in owned[bead['id']]]
+        if not own:
+            raise CannotReview('bead_without_change', bead['id'])
         try:
-            packet = _assemble(spec_text, requirements, [bead], [path for path in changed if path in owned[bead['id']]],
-                               before, after, bead['id'])
+            packet = _assemble(spec_text, requirements, [bead], own, before, after, modes, bead['id'])
         except CannotReview as exc:
             raise CannotReview(exc.reason, f'{bead["id"]}: {exc.detail}') from None
         if rendered_bytes(packet) > PACKET_LIMIT_BYTES:
@@ -373,8 +416,9 @@ def check_packet(packet):
     if packet['bead'] is not None and not (isinstance(packet['bead'], str) and preflight.BEAD_ID.fullmatch(packet['bead'])):
         bad('invalid bead')
     requirements = packet['requirements']
-    if (not isinstance(requirements, list) or not requirements or len(set(requirements)) != len(requirements)
-            or not all(isinstance(id_, str) and re.fullmatch(r'R[1-9][0-9]*', id_) for id_ in requirements)):
+    if (not isinstance(requirements, list) or not requirements
+            or not all(isinstance(id_, str) and re.fullmatch(r'R[1-9][0-9]*', id_) for id_ in requirements)
+            or len(set(requirements)) != len(requirements)):
         bad('requirements must be unique requirement IDs')
     files = packet['files']
     if not isinstance(files, list):
@@ -411,14 +455,26 @@ def load(path):
         packet = json.loads(data.decode('utf-8'), object_pairs_hook=preflight.unique_json_object)
     except (ValueError, RecursionError):
         raise Refused('invalid_packet', 'not JSON') from None
-    check_packet(packet)
-    if canonical(packet) != data:
-        raise Refused('invalid_packet', 'not in canonical form')
+    try:
+        check_packet(packet)
+        if canonical(packet) != data:
+            raise Refused('invalid_packet', 'not in canonical form')
+    except UnicodeEncodeError:
+        raise Refused('invalid_packet', 'not Unicode text') from None
     return packet, hashlib.sha256(data).hexdigest()
+
+
+def inside_checkout(directory):
+    """Whether an existing directory lies in this repository, however it is spelled."""
+    # Compare directory identity, not spelling (e.g. case-folded APFS).
+    return any(parent.samefile(CHECKOUT) for parent in (directory, *directory.parents))
 
 
 def write_packets(output, packets):
     """Publish the packets as a new private directory, or nothing."""
+    if inside_checkout(output.parent.resolve(strict=True)):
+        # Packets repeat the spec and the candidate, which may be held-out material.
+        raise Refused('invalid_output', 'the output directory belongs outside the repository')
     summary = []
     with TemporaryDirectory(prefix='.review-packets-', dir=output.parent) as temp:
         staged = Path(temp) / 'packets'
