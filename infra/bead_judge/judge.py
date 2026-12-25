@@ -6,6 +6,7 @@ infrastructure failure. Treat any other status, or a missing verdict, as an
 infrastructure failure.
 """
 import argparse
+import contextlib
 from dataclasses import dataclass, field, replace
 import json
 import os
@@ -36,6 +37,11 @@ SUITE_TIMEOUT = '10s'
 SUITE_OUTPUT_LIMIT = 256 * 1024
 OUTPUT_LIMIT = 1024 * 1024
 CLI_OUTPUT_LIMIT = 64 * 1024
+# One judgement may take this long in all. The caller's own limit must be longer.
+JUDGEMENT_SECONDS = 110
+# The command comparison may take this long, unless the parent's program is as slow.
+CLI_SECONDS = 30
+CLI_SLOWDOWN = 5
 DETAIL_LIMIT = 4096
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Lines the go command prints when the source itself cannot build. Any other
@@ -43,9 +49,11 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 SOURCE_ERROR = re.compile(
     r'# |\t|(?:[^\s:]+/)?[^\s:/]+\.go:\d+(?::\d+)?: |found packages |FAIL(?:\t|$)|package \S+$'
     r'|package \S+: build constraints exclude all Go files|runtime\.main_main·f: function main is undeclared')
+# The machine ran out of something, or a Go tool was killed. A test that reports
+# its own killed child, as in "run: signal: killed", does not match.
 RESOURCE_ERROR = re.compile(
     r'no space left on device|cannot allocate memory|resource temporarily unavailable|too many open files'
-    r'|text file busy|signal: killed')
+    r'|text file busy|\b(?:compile|link|asm|vet|cgo): signal: killed')
 
 
 class Refusal(Exception):
@@ -74,15 +82,40 @@ class OutputLimit(Infrastructure):
     pass
 
 
-def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b''):
-    """Run a command in its own process group with bounded time and output."""
+class Deadline(Infrastructure):
+    """The whole judgement ran out of time, whichever command was running."""
+
+
+def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b'', hold_stdin=False, until=None):
+    """Run a command in its own process group with bounded time and output.
+
+    hold_stdin leaves stdin open after its content, as a terminal or a waiting
+    caller does. until is a time.monotonic() value that no command may outlast.
+    """
     label, ended = Path(command[0]).name, False
-    with tempfile.TemporaryFile() as source:
-        source.write(stdin)
-        source.seek(0)
+    late = TimedOut('infra:timeout', f'{label} did not finish within {seconds} seconds')
+    deadline = time.monotonic() + seconds
+    if until is not None and until < deadline:
+        deadline, late = until, Deadline('infra:deadline', f'the judgement ran out of time during {label}')
+    if time.monotonic() >= deadline:
+        raise late
+    with contextlib.ExitStack() as opened:
+        if hold_stdin:
+            source, held = os.pipe()
+            opened.callback(os.close, source)
+            opened.callback(os.close, held)
+            os.write(held, stdin)  # A few records, far below what a pipe holds.
+        else:
+            source = opened.enter_context(tempfile.TemporaryFile())
+            source.write(stdin)
+            source.seek(0)
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=source, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
+        return collect(child, deadline, late, limit, label, ended)
 
+
+def collect(child, deadline, late, limit, label, ended):
+    """Return the child's status and output, and leave none of its process group running."""
     def kill_group():
         try:
             os.killpg(child.pid, signal.SIGKILL)
@@ -90,14 +123,13 @@ def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b''):
             pass
 
     try:
-        deadline = time.monotonic() + seconds
         buffers = {child.stdout: bytearray(), child.stderr: bytearray()}
         with selectors.DefaultSelector() as selector:
             for stream in buffers:
                 selector.register(stream, selectors.EVENT_READ)
             while selector.get_map():
                 if time.monotonic() > deadline:
-                    raise TimedOut('infra:timeout', f'{label} did not finish within {seconds} seconds')
+                    raise late
                 if not ended and child.poll() is not None:
                     ended = True
                     kill_group()  # A leftover child may still hold the output open.
@@ -112,7 +144,7 @@ def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b''):
         try:
             status = child.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            raise TimedOut('infra:timeout', f'{label} did not finish within {seconds} seconds') from None
+            raise late from None
         if not ended:
             ended = True
             kill_group()
