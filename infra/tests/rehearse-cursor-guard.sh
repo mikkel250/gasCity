@@ -28,6 +28,8 @@ case "$cli" in
     *) echo 'expected GUARD_TEST_CLI=cursor|claude' >&2; exit 2 ;;
 esac
 entry=$wf/$cli-guard
+# The profile names the path Gas City launches the guard through; the guard refuses any other.
+launched=$entry; [[ $layout != entrypoint ]] || launched=/usr/local/sbin/cursor-agent
 cd "$(dirname "$0")/../.."
 container="gascity-$cli-guard-rehearsal-$$"
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/gascity-cursor-guard.XXXXXXXX")
@@ -90,7 +92,7 @@ docker create ${mounts[@]+"${mounts[@]}"} --pull never --init --name "$container
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-pilot-fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly" \
     "$image" >/dev/null
 created=true
-python3 -I infra/tests/cursor-guard/profile.py --cli "$cli" --wall-time "$wall_time" | docker cp - "$container:/opt/factory/"
+python3 -I infra/tests/cursor-guard/profile.py --cli "$cli" --command "$launched" --wall-time "$wall_time" | docker cp - "$container:/opt/factory/"
 docker start "$container" >/dev/null
 wait_city() {
     docker exec "$container" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
