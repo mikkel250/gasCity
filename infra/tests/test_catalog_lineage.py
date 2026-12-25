@@ -34,7 +34,8 @@ STAGES = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
 
 
 def setUpModule():
-    global CHAIN, CHANGES
+    global CHAIN, CHANGES, BUILT
+    BUILT = {}
     temp = tempfile.TemporaryDirectory()
     unittest.addModuleCleanup(temp.cleanup)
     path = Path(temp.name) / 'catalog.git'
@@ -74,7 +75,11 @@ class Fixture(unittest.TestCase):
     def build(self, steps, parent=SEED):
         commits = []
         for changes in steps:
-            parent = self.repo.commit([parent], changes)
+            # Commit IDs are fixed by their content, so a prefix shared with an earlier test is reused.
+            key = parent, tuple(sorted(changes.items(), key=lambda item: item[0]))
+            if key not in BUILT:
+                BUILT[key] = self.repo.commit([parent], changes)
+            parent = BUILT[key]
             commits.append(parent)
         return commits
 
@@ -284,6 +289,8 @@ class Inputs(Offline):
         self.input_refused('sha_mismatch', candidate='1' * 40, bundled=self.tip)
         orphan = self.repo.commit([], dict(CHANGES['C1', 'red']))
         self.input_refused('sha_mismatch', candidate=orphan)  # The plan's base is not in the bundle.
+        # Objects the candidate does not reach were never inspected, so the bundle is refused.
+        self.input_refused('invalid_bundle', candidate=CHAIN.beads['C5'][2], bundled=self.tip)
         arguments = self.arguments(self.tip)
         self.bundle.write_bytes(b'')
         arguments[1] = digest(b'')
@@ -518,13 +525,28 @@ class Judgements(Offline):
             'other test commit': (0, lambda v: dict(v, test_commit=CHAIN.beads['C2'][1])),
             'no test commit': (0, lambda v: [v.pop('test_commit'), v][1]),
         }
+        parent, red, green = CHAIN.beads['C3']
+        self.arguments(self.tip)
+        files = {'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN, **lineage.judge_files()}
         for name, (status, change) in cases.items():
             with self.subTest(name=name):
-                self.requests.clear()
                 self.answer_at('C3', 'green', status, change)
-                verdict = self.refused('judge_infrastructure', 3, self.tip,
-                                       dict(bead='C3', stage='green', commit=CHAIN.beads['C3'][2], judged=5))
-                self.assertEqual(len(self.requests), 6)
+                item, result = dict(bead='C3', stage='green', parent=red, commit=green), dict(judged=5)
+                with self.assertRaises(lineage.Refused) as refusal:
+                    lineage.judge(files, digest(PLAN), parent, red, item, result)
+                self.assertEqual((refusal.exception.reason, refusal.exception.status), ('judge_infrastructure', 3))
+                self.assertEqual({key: result.get(key) for key in ('bead', 'stage', 'commit', 'judged')},
+                                 dict(bead='C3', stage='green', commit=green, judged=5))
+                self.assertEqual(item, dict(bead='C3', stage='green', parent=red, commit=green))
+        self.answer_at('C3', 'green', 0, lambda v: None)
+        item, result = dict(bead='C3', stage='green', parent=red, commit=green), dict(judged=5)
+        lineage.judge(files, digest(PLAN), parent, red, item, result)  # The unchanged verdict is accepted.
+        self.assertEqual((item['check'], result['judged']), ('green:pass', 6))
+        self.requests.clear()
+        self.answer_at('C3', 'green', 0, lambda v: b'')
+        self.refused('judge_infrastructure', 3, self.tip,
+                     dict(bead='C3', stage='green', commit=green, judged=5))
+        self.assertEqual(len(self.requests), 6)
         self.requests.clear()
         self.answer_at('C3', 'red', 0, lambda v: dict(v, test_commit=v['commit']))
         self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
@@ -553,8 +575,10 @@ class Judgements(Offline):
                 self.refused('nothing_judged', 3, self.tip)
         with mock.patch.object(lineage, 'judge'):  # A judge that returns without judging.
             self.refused('nothing_judged', 3, self.tip, dict(judged=0))
-        with mock.patch.object(lineage, 'bead_commits', return_value=self.reference_map()):
-            self.refused('nothing_judged', 3, CHAIN.beads['C6'][1], bundled=self.tip)
+        other_tip = self.reference_map()
+        other_tip[-1]['commit'] = CHAIN.beads['C5'][2]
+        with mock.patch.object(lineage, 'bead_commits', return_value=other_tip):
+            self.refused('nothing_judged', 3, self.tip)
 
 
 class Sandbox(unittest.TestCase):
