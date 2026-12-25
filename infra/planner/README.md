@@ -49,6 +49,59 @@ python3 infra/planner/render_packs.py --checkout pilot \
 
 A test author can edit `test_files`; an implementer can edit `files`. Both packs include verbatim requirement text, criteria, expected tests and missing symbols, planned interfaces, CLI changes and risk flags. Preflight limits bead IDs to 128 characters so filenames fit, and refuses a plan if either role's serialized pack exceeds 32 KiB. Rendering stages every pack before publishing the directory; a failed write leaves no partial output. These offline packs contain no code excerpts and do not verify interface drift at a later dispatch commit.
 
+## Planner runner
+
+[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one `composer-2.5` call. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
+
+```sh
+mkdir -p ~/.local/state/gascity/planner
+IMAGE=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q city)")
+python3 infra/planner/runner.py \
+  --repo /path/to/gascity-catalog-pilot \
+  --base-commit 2aff2b21b6a5fb9d9b192013db169ab83738b9b6 \
+  --spec infra/planner/specs/catalog-batch-v1.md \
+  --image "$IMAGE" --login-volume gascity-factory-clean-v1_city-home \
+  --output ~/.local/state/gascity/planner/"$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+`--repo` is a local clone that contains the base commit. `--image` must be an image ID (`sha256:...`) that is already local; the runner never pulls. `--login-volume` is the home volume of the [current factory](../../FACTORY_SETUP.md#current-factory). `--output` must not exist yet. The host needs Docker, Git, the local Go toolchain and the Python environment that preflight uses.
+
+**What the container gets.** Four read-only mounts and nothing else: an export of the base commit at `/planner/checkout`, the spec at `/planner/spec.md`, the [plan schema](plan-schema.json) at `/planner/plan-schema.json`, and the CLI login file, mounted alone from the volume. The runner never opens the login file or the volume. The export is written from Git objects, so uncommitted files, hooks, attributes and Git configuration can't change it; a base commit with a symlink or submodule is refused. The container has a read-only root, no capabilities, temporary storage for `/tmp` and `/home/factory`, and empty read-only mounts over `/opt/factory` and `/usr/local/bin`, which hide the factory files and tools baked into the image. It does not get the hand-written plan, the rehearsal fixtures, `city-data`, the rest of the home volume or the Docker socket.
+
+**The call.** `/opt/cursor-agent/cursor-agent --print --mode ask --model composer-2.5 --output-format stream-json --trust PROMPT`, in a new session, with a host-side limit of 600 seconds (`--timeout-seconds`). The [prompt](planner-prompt.txt) is the one in the [Phase 2 design](../../docs/plans/frontier/phase-2-design.md#53-prompt), followed by the spec, the file list, the top-level Go declaration names in each file and the limits. For the approved Catalog spec, the prompt states the limits preflight enforces, 5 to 8 beads with one new root-level test file each, and asks for one chain of beads, which preflight does not enforce. Other specs keep the design's limit of 6 beads; `--min-beads` and `--max-beads` are passed to preflight unchanged.
+
+**Accepting the answer.** The answer is the last assistant message in the stream. It must be one JSON object with no other text. The runner fills `spec_sha256` and `base_commit` itself, then runs `preflight_schema2` on the export. If the answer isn't valid JSON or preflight refuses it, the runner asks once more in a new session with the exact error attached. A second failure refuses the plan.
+
+These stop the run with no retry:
+
+| Reason | Meaning |
+|---|---|
+| `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one |
+| `api_key_route` | The CLI didn't use the saved subscription login |
+| `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |
+| `timeout`, `output_limit` | No result within the limit, or more output than the runner keeps. The container is removed |
+| `no_result` | The stream has no success result or no assistant message |
+| `checkout_modified` | The mounted export, spec or schema changed during the call |
+| `invalid_base`, `invalid_spec`, `prompt_too_large`, `setup_failed`, `docker_failed`, `cleanup_failed` | The run couldn't be set up, observed or cleaned up. `docker_failed` and `cleanup_failed` can also follow a model call |
+
+After `cli_failed`, `timeout`, `model_mismatch` or `api_key_route`, keep the output directory and treat it as a provider failure: don't rerun to get past it, and don't use another model. Every rerun is a new model call.
+
+**Output.** Exit 0 means a ready plan, 3 a valid blocked plan with questions for the owner, and 2 a refusal. The output directory (mode 0700) holds:
+
+- `plan.json`: the accepted plan, only on exit 0 or 3. Its SHA-256 is `plan_sha256` in the record, and it passes `preflight.py` unchanged.
+- `planner-run.json`: outcome, reason, requested model, image ID, CLI version, base commit, spec hash, limits, and for each attempt the prompt hash, reported model, tokens, CLI-reported and wall-clock duration, exit status and any plan error. Total tokens and wall time are at the top level. `tokens` is null when the CLI reports no usage.
+- `attempt-N.prompt.txt`, `attempt-N.stream.jsonl`, `attempt-N.stderr` and `attempt-N.plan.json`: the evidence for each attempt. Keep them private; they hold the model's raw output.
+
+**Tests.** `infra/tests/test_planner_runner.py` covers the runner's rules with canned streams. With `PLANNER_RUNNER_DOCKER=1` it also runs a [fake CLI](../tests/cursor-agent-planner-fixture) in real containers with the network off: a valid plan, a blocked plan, invalid JSON then a valid retry, two invalid answers, a timeout, a wrong reported model, a quota error with no retry, and writes to the read-only mounts. Those need the pinned Go image locally. They build a throwaway image and volume with generated names and remove them.
+
+**Not yet verified, because it needs a real call:**
+
+- that an ask-mode call reads files under `/planner/checkout` in this layout and returns the plan as its last message;
+- that the result event carries `usage` (the CLI code makes it optional);
+- what a quota or rate-limit failure looks like in `--print` mode. Any nonzero exit is refused, and the time limit covers a hang.
+
+The event fields the runner reads (`system`/`init` with `model` and `apiKeySource`, `assistant`, and `result` with `subtype`, `is_error`, `duration_ms` and `usage`) were checked against the CLI code in image `fa60fe64f773` without a login or network. That image's CLI also starts under the runner's container settings: `--version` printed `2026.11.11-043ef28`.
+
 ## Schema 1 rehearsal
 
 ```sh
