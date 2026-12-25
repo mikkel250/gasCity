@@ -419,8 +419,8 @@ class PublisherTests(Fixture):
                 self.api.assert_not_called()
 
 
-class CatalogTests(Fixture):
-    """A factory batch on a local stand-in for the Catalog pilot: plan, approved chain and lineage verdict."""
+class CatalogFixture(Fixture):
+    """A five-bead factory batch on a local stand-in for the Catalog pilot, with the operator's records."""
     TARGET = pub.CATALOG
 
     def seed(self):
@@ -430,11 +430,6 @@ class CatalogTests(Fixture):
 
     def setUp(self):
         super().setUp()
-        self.sandbox = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
-        self.scan = self.enterContext(mock.patch.object(pub, 'scan', return_value=1))
-        self.integrate = self.enterContext(mock.patch.object(pub, 'integrate'))
-        self.oracle = self.enterContext(mock.patch.object(
-            pub, 'oracle_verdict', side_effect=lambda *args: PublisherTests.verdict(self, *args)))
         self.plan = dict(schema=2, status='ready', base_commit=self.base, beads=[
             dict(id=f'B{n}', files=[dict(path=f'b{n}.go', action='create')], test_files=[f'b{n}_test.go'])
             for n in range(1, 6)])
@@ -445,7 +440,8 @@ class CatalogTests(Fixture):
             (self.repo / f'b{n}.go').write_text(f'package main\n\nvar b{n} = {n}\n')
             self.commits.append(dict(bead=f'B{n}', stage='green', commit=self.commit(f'B{n} code')))
 
-    def run_batch(self, *extra, plan=None, chain=None, verdict=None, omit=(), run_id='run-1', publish=False):
+    def run_batch(self, *extra, plan=None, chain=None, verdict=None, omit=(), run_id='run-1', publish=False,
+                  suite_digest=None):
         """Run the publisher on the fixture batch. `chain` and `verdict` override fields of the operator's files."""
         self.git('bundle', 'create', '--version=2', self.bundle, 'HEAD')
         digest = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
@@ -464,7 +460,8 @@ class CatalogTests(Fixture):
             path = self.root / (option[2:] + '.json')
             path.write_bytes(content)
             options[option] = str(path)
-        args = ['--bundle-sha256', digest, '--suite-sha256', hashlib.sha256(self.suite.read_bytes()).hexdigest()]
+        args = ['--bundle-sha256', digest,
+                '--suite-sha256', suite_digest or hashlib.sha256(self.suite.read_bytes()).hexdigest()]
         for option, value in options.items():
             if option not in omit:
                 args.extend([option, value])
@@ -472,6 +469,16 @@ class CatalogTests(Fixture):
                           str(self.bundle), str(self.suite), self.base, candidate])
         self.assertNotIn(str(self.root), json.dumps(result))
         return result
+
+
+class CatalogTests(CatalogFixture):
+    def setUp(self):
+        super().setUp()
+        self.sandbox = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
+        self.scan = self.enterContext(mock.patch.object(pub, 'scan', return_value=1))
+        self.integrate = self.enterContext(mock.patch.object(pub, 'integrate'))
+        self.oracle = self.enterContext(mock.patch.object(
+            pub, 'oracle_verdict', side_effect=lambda *args: PublisherTests.verdict(self, *args)))
 
     def refused_batch(self, reason, *extra, **kwargs):
         result = self.run_batch(*extra, **kwargs)
@@ -581,6 +588,27 @@ class CatalogTests(Fixture):
         amend('go.mod', 'module other\n\ngo 1.23\n', 'unsupported_tree')
         amend('main_test.go', TEST.replace('Synthetic', 'Rewritten'), 'unsupported_tree')
         self.scan.assert_not_called()
+
+    def test_tip_needs_every_beads_test_file(self):
+        # The last bead's commits never add its test file; the plan still names it.
+        self.git('reset', '-q', '--hard', self.commits[7]['commit'])
+        self.commits[8:] = []
+        for stage in ('red', 'green'):
+            (self.repo / 'b5.go').write_text(f'package main\n\nvar b5 = "{stage}"\n')
+            self.commits.append(dict(bead='B5', stage=stage, commit=self.commit(f'B5 {stage}')))
+        self.refused_batch('incomplete_fixture')
+        self.scan.assert_not_called()
+
+    def test_suite_is_passed_by_path_and_never_opened(self):
+        # A held-out suite: only the oracle reads it. Here nothing may.
+        self.suite.chmod(0)
+        digest = 'd' * 64
+        with mock.patch.object(pub, 'open_regular', wraps=pub.open_regular) as opened:
+            result = self.run_batch(suite_digest=digest)
+        self.assertEqual((result['reason'], result['state'], result['suite_sha256']), ('pass', 'checked', digest), result)
+        self.assertEqual(self.oracle.call_args.args[1:5:3], (self.suite, digest))
+        self.assertNotIn(self.suite, [call.args[0] for call in opened.call_args_list])
+        self.assertNotIn('synthetic', json.dumps(result))
 
     def test_published_batch_checks_the_ruleset_twice_and_describes_the_run(self):
         result = self.run_batch(publish=True)
@@ -1116,3 +1144,79 @@ class DockerCanaries(Fixture):
     def test_integration_failure(self):
         (self.repo / 'main_test.go').write_text(TEST.replace('{}', '{ t.Fail() }'))
         self.refused('integration_failed', self.commit('broken'))
+
+
+@unittest.skipUnless(os.getenv('CATALOG_PUBLISHER_DOCKER') == '1', 'opt-in Docker canaries')
+class CatalogDockerCanaries(CatalogFixture):
+    """The whole check on a ten-commit batch with six test files, in the real sandboxes."""
+
+    def test_clean_batch_offline(self):
+        # No bead owns main.go here, so the candidate behaves like the seed.
+        result = self.run_batch('--expect-base-pass')
+        self.assertEqual((result['reason'], result['state']), ('pass', 'checked'), result)
+        self.assertEqual(len(result['approved']), 10)
+        self.token.assert_not_called()
+        self.api.assert_not_called()
+
+    def amend_tip(self, path, text):
+        (self.repo / path).write_text(text)
+        self.git('add', '-A')
+        self.git('commit', '-q', '--amend', '--no-edit')
+        self.commits[-1]['commit'] = self.git('rev-parse', 'HEAD')
+
+    def refused_batch(self, reason):
+        result = self.run_batch('--expect-base-pass')
+        self.assertEqual((result['reason'], result['state']), (reason, 'not_published'), result)
+
+    def test_forged_pass_events_are_refused(self):
+        # Audit F9: one test fails, but a planned file prints passing events and exits first.
+        self.amend_tip('b5_test.go', TEST.replace('Synthetic', 'B5').replace('{}', '{ t.Fatal("never reported") }'))
+        self.amend_tip('b5.go', '''package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func init() {
+	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "-test.") {
+		for _, name := range []string{"Synthetic", "B1", "B2", "B3", "B4", "B5"} {
+			fmt.Printf("\\x16=== RUN   Test%s\\n\\x16--- PASS: Test%s (0.00s)\\n", name, name)
+		}
+		fmt.Print("\\x16PASS\\n")
+		os.Exit(0)
+	}
+}
+''')
+        with mock.patch.object(pub, 'check_events', wraps=pub.check_events) as events:
+            self.refused_batch('integration_failed')
+        # The forged tip run is accepted on its own; the control run is what refuses it.
+        self.assertEqual(events.call_count, 2)
+
+    def test_failure_in_a_later_test_file_is_refused(self):
+        self.amend_tip('b5_test.go', TEST.replace('Synthetic', 'B5').replace('{}', '{ t.Fail() }'))
+        self.refused_batch('integration_failed')
+
+    def test_unformatted_later_test_file_is_refused(self):
+        self.amend_tip('b5_test.go', TEST.replace('Synthetic', 'B5').replace('{}', '{  }'))
+        self.refused_batch('integration_failed')
+
+    def test_test_file_without_tests_is_refused(self):
+        self.amend_tip('b5_test.go', 'package main\n')
+        with mock.patch.object(pub, 'sandbox', wraps=pub.sandbox) as sandbox:
+            self.refused_batch('integration_failed')
+        self.assertEqual(sandbox.call_args.args[-1], 'list_tests')
+
+    def test_opaque_string_in_an_earlier_commit_is_refused(self):
+        # Gitleaks passes a bare random hex string; the publisher's rule refuses it, even once removed.
+        self.git('reset', '-q', '--hard', self.commits[8]['commit'])
+        (self.repo / 'b5.go').write_text(f'package main\n\n// {hashlib.sha256(os.urandom(32)).hexdigest()}\n')
+        self.git('add', '-A')
+        self.git('commit', '-q', '--amend', '--no-edit')
+        self.commits[8]['commit'] = self.git('rev-parse', 'HEAD')
+        (self.repo / 'b5.go').write_text('package main\n\nvar b5 = 5\n')
+        self.commits[9]['commit'] = self.commit('B5 code')
+        with mock.patch.object(pub.secret_rules, 'finding', wraps=pub.secret_rules.finding) as finding:
+            self.refused_batch('secret_found')
+        finding.assert_called()  # Gitleaks passed every input first.
