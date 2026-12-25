@@ -208,6 +208,8 @@ class Inputs(Offline):
     def test_plan_must_match_the_accepted_digest(self):
         changed = edited_plan(lambda plan, beads: beads['C1']['files'].pop())
         self.input_refused('plan_mismatch', plan=changed, plan_sha256=digest(PLAN))
+        # The plan is checked first: with both files wrong, the bundle's digest is never the complaint.
+        self.input_refused('plan_mismatch', plan=changed, plan_sha256=digest(PLAN), bundle_sha256='0' * 64)
         self.imports.assert_not_called()
 
     def test_empty_plan(self):
@@ -240,16 +242,22 @@ class Inputs(Offline):
                                   dict(bead='C2', path=path))
 
     def test_invalid_plans(self):
+        def renamed(plan, beads):  # Consistently, so that only the ID's form is wrong.
+            beads['C1'].update(id='--seed=1')
+            beads['C3'].update(needs=['--seed=1', 'C2'])
+
         changes = {
             'schema 1': lambda plan, beads: plan.update(schema=1),
             'boolean schema': lambda plan, beads: plan.update(schema=True),
+            'schema that is not an integer': lambda plan, beads: plan.update(schema=2.0),
             'short base': lambda plan, beads: plan.update(base_commit=SEED[:12]),
             'not ready': lambda plan, beads: plan.update(status='blocked'),
             'beads not a list': lambda plan, beads: plan.update(beads={'C1': {}}),
             'bead not an object': lambda plan, beads: plan['beads'].append('C7'),
             'duplicate bead': lambda plan, beads: plan['beads'].append(beads['C1']),
-            'bead ID is an option': lambda plan, beads: beads['C1'].update(id='--seed=1'),
+            'bead ID is an option': renamed,
             'unknown need': lambda plan, beads: beads['C1'].update(needs=['C9']),
+            'needs that are not a list': lambda plan, beads: beads['C4'].update(needs={'C3': True}),
             'cycle': lambda plan, beads: beads['C1'].update(needs=['C6']),
             'no files': lambda plan, beads: beads['C1'].update(files=[]),
             'test file is not a test': lambda plan, beads: beads['C1'].update(test_files=['catalog_c1.go']),
@@ -257,6 +265,7 @@ class Inputs(Offline):
             'empty path': lambda plan, beads: beads['C1']['files'].append(dict(path='', action='create')),
             'NUL in a path': lambda plan, beads: beads['C1']['files'].append(dict(path='a\0b', action='create')),
             'repeated file': lambda plan, beads: beads['C1']['files'].append(beads['C1']['files'][0]),
+            'repeated test file': lambda plan, beads: beads['C1']['test_files'].append(beads['C1']['test_files'][0]),
         }
         for name, change in changes.items():
             with self.subTest(name=name):
@@ -454,6 +463,37 @@ class History(Offline):
         steps[5] = {'batch.go': None, 'batch.go/batch.go': steps[5]['batch.go']}
         self.structure_refused('implementation_scope', steps, dict(bead='C3', stage='green', commit=5))
 
+    def test_declared_file_replaced_by_a_link_to_another_repository(self):
+        steps = self.steps()
+        linked = self.repo.commit([self.build(steps[:5])[-1]], {'batch.go': b'x'}, modes={'batch.go': '160000'})
+        self.assertEqual(lineage.tree_entries(self.repo.path, linked)[b'batch.go'][1], b'commit')
+        candidate = self.build(steps[6:], linked)[-1]
+        verdict = self.refused('implementation_scope', 1, candidate, dict(bead='C3', stage='green', commit=linked))
+        self.assertEqual((verdict['judged'], self.requests), (0, []))
+
+    def test_empty_directory_beside_a_declared_change(self):
+        # Git can hold a directory with nothing in it. No file changes there, so comparing file paths misses it.
+        steps = self.steps()
+        commits = self.build(steps[:2])
+        empty = self.repo.git('hash-object', '-t', 'tree', '-w', '--stdin', data=b'')
+        listing = self.repo.git('ls-tree', commits[1]) + f'\n040000 tree {empty}\tempty\n'
+        hidden = self.repo.git('commit-tree', self.repo.git('mktree', data=listing.encode()), '-p', commits[0],
+                               data=b'Implement\n')
+        self.assertIn(b'empty', lineage.tree_entries(self.repo.path, hidden))
+        candidate = self.build(steps[2:], parent=hidden)[-1]
+        verdict = self.refused('implementation_scope', 1, candidate, dict(bead='C1', stage='green', commit=hidden))
+        self.assertEqual((verdict['judged'], self.requests), (0, []))
+
+    def test_tree_listing_must_be_whole_and_name_each_path_once(self):
+        entry = b'100644 blob ' + b'1' * 40 + b'\tcode.go'
+        with mock.patch.object(pub, 'git', return_value=entry + b'\0'):
+            self.assertEqual(lineage.tree_entries(self.root, self.tip), {b'code.go': (b'100644', b'blob', b'1' * 40)})
+        for name, raw in (('cut short', entry), ('repeated path', (entry + b'\0') * 2), ('not an entry', b'code.go\0')):
+            with self.subTest(name=name), mock.patch.object(pub, 'git', return_value=raw), \
+                    self.assertRaises(lineage.Refused) as refusal:
+                lineage.tree_entries(self.root, self.tip)
+            self.assertEqual(refusal.exception.reason, 'invalid_bundle')
+
     def test_test_file_must_be_new_and_a_file(self):
         def existing(plan, beads):
             beads['C1'].update(test_files=['main_test.go'])
@@ -505,6 +545,8 @@ class Judgements(Offline):
             'quality status with a passing check': (10, lambda v: dict(v, result='quality')),
             'unknown status with a pass verdict': (2, lambda v: v),
             'infrastructure status with a pass verdict': (3, lambda v: v),
+            'infrastructure status with a quality verdict': (3, lambda v: dict(v, **quality)),
+            'crash status with a quality verdict': (1, lambda v: dict(v, **quality)),
             'no output': (0, lambda v: b''),
             'not JSON': (0, lambda v: b'PASS\n'),
             'not an object': (0, lambda v: b'[]'),
@@ -513,6 +555,9 @@ class Judgements(Offline):
             'no result': (0, lambda v: [v.pop('result'), v][1]),
             'no check': (0, lambda v: [v.pop('check'), v][1]),
             'check is not an identifier': (0, lambda v: dict(v, check='green:pass and more')),
+            'failing check is not an identifier': (10, lambda v: dict(v, result='quality', check='green scope\n')),
+            'failing check is not text': (10, lambda v: dict(v, result='quality', check=7)),
+            'failing check is too long': (10, lambda v: dict(v, result='quality', check='green:' + 'x' * 200)),
             'no seed': (0, lambda v: [v.pop('seed'), v][1]),
             'seed is not a number': (0, lambda v: dict(v, seed='7')),
             'other schema': (0, lambda v: dict(v, schema=2)),
