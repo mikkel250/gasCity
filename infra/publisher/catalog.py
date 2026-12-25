@@ -227,14 +227,17 @@ def accepted_plan(args, target):
         allowed = target.seed_files | paths | set(tests.values())
         if len(allowed) > MAX_PATHS:
             raise ValueError('too many paths')
-        # The planner's risk inputs, from the plan alone. A bead counts as a public
-        # interface when another bead consumes from it or reads a file it owns.
-        producers = set()
+        # The planner's risk inputs: a file another bead also owns, and a bead whose
+        # declarations another bead consumes or reads. The planner parses the Go
+        # declaration; this matches the read symbol by name, so it can only flag more.
+        producers = {item['from'] for bead in beads for item in bead.get('consumes', ())}
         for bead in beads:
-            producers.update(item['from'] for item in bead.get('consumes', ()))
-            for item in bead.get('reads', ()):
-                producers.update(other for other, files in owned.items()
-                                 if other != bead['id'] and item['path'] in files)
+            for read in bead.get('reads', ()):
+                producers.update(
+                    other['id'] for other in beads
+                    if other is not bead and read['path'] in owned[other['id']] and any(
+                        re.search(rf'\b{re.escape(symbol)}\b', item['declaration'])
+                        for symbol in read['symbols'] for item in other.get('produces', ())))
         risks = {bead_id: risk(files, any(path in other for name, other in owned.items() if name != bead_id
                                            for path in files), bead_id in producers)
                  for bead_id, files in owned.items()}

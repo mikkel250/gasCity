@@ -186,7 +186,9 @@ For the Catalog target:
   with its risk rating and flags, and the items that need human review. Every
   value comes from the validated inputs. It holds no local path, log or
   candidate text. Risk flags are computed from the plan's paths and bead links
-  with the planner's rules.
+  with the planner's rules. The publisher matches a read symbol by name instead
+  of parsing Go, so it can flag a bead `public-interface` where the planner
+  would not, never the reverse.
 
 The ruleset stops other writers and mistakes. The fork's owner account can
 still change or remove it, and that is the account the publisher uses.

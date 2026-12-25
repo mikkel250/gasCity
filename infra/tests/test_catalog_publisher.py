@@ -538,6 +538,30 @@ class CatalogTests(CatalogFixture):
         self.assertEqual(plan.beads, [f'C{n}' for n in range(1, 7)])
         self.assertEqual(plan.scope.frozen, {'go.mod', 'main_test.go'})
         self.assertEqual(plan.scope.required, pub.CATALOG.seed_files | {f'catalog_c{n}_test.go' for n in range(1, 7)})
+        # The flags the planner's own checks give this plan.
+        linked = ['public-interface', 'shared-files']
+        self.assertEqual({bead: risk['flags'] for bead, risk in plan.risks.items()}, {
+            'C1': ['multiple-files', *linked], 'C2': linked, 'C3': linked,
+            'C4': ['shared-files'], 'C5': ['shared-files'], 'C6': ['shared-files']})
+        self.assertEqual({risk['tier'] for risk in plan.risks.values()}, {'complex'})
+
+    def test_risk_flags_follow_the_plans_links(self):
+        first, second, *rest = self.plan['beads']
+        produced = dict(package='.', declaration='func readRecord() error')
+        for name, link, flags in (
+                ('consumed', dict(consumes=[dict(produced) | {'from': 'B1'}]), ['public-interface']),
+                ('symbol read', dict(reads=[dict(path='b1.go', symbols=['readRecord'])]), ['public-interface']),
+                ('another symbol read', dict(reads=[dict(path='b1.go', symbols=['Record'])]), []),
+                ('file read', dict(reads=[dict(path='b1.go', symbols=[])]), []),
+                ('shared file', dict(files=[dict(path='b1.go', action='modify')]), ['shared-files'])):
+            with self.subTest(name=name):
+                plan = self.plan | dict(beads=[first | dict(produces=[produced]), second | link, *rest])
+                raw = json.dumps(plan).encode()
+                (self.root / 'plan.json').write_bytes(raw)
+                args = mock.Mock(plan=self.root / 'plan.json', plan_sha256=hashlib.sha256(raw).hexdigest())
+                risks = pub.accepted_plan(args, self.target).risks
+                self.assertEqual(risks['B1']['flags'], flags)
+                self.assertEqual(risks['B3'], dict(tier='routine', flags=[]))
 
     def test_approved_chain_is_checked_and_never_inferred(self):
         swapped = [self.commits[1], self.commits[0], *self.commits[2:]]
