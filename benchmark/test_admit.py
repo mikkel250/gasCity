@@ -37,7 +37,7 @@ class Packages(unittest.TestCase):
                 seed_patches = [path for path in [directory / 'seed.patch'] if path.exists()]
                 tree = Path(temp) / 'seed'
                 admit.make_tree(tree, seed_patches)
-                self.assertEqual(admit.git_tree(tree).hex(), task['base_tree'])
+                self.assertEqual(admit.git_tree(tree), task['base_tree'])
                 if task['class'] == admit.SPEC_CONFLICT:
                     self.assertEqual([path.name for path in sorted(directory.iterdir())], ['spec.md', 'task.json'])
                     continue

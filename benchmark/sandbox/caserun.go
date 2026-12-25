@@ -105,7 +105,10 @@ func goCommand(dir string, timeout time.Duration, args ...string) bool {
 	return cmd.Run() == nil
 }
 
-func runCase(binary, jobDir string, args []string, stdin string, timeout int) caseResult {
+// binaryName is what every tree builds to, in a directory of its own.
+const binaryName = "solution"
+
+func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int) caseResult {
 	var result caseResult
 	input, err := os.Open(filepath.Join(jobDir, filepath.FromSlash(stdin)))
 	if err != nil {
@@ -116,9 +119,9 @@ func runCase(binary, jobDir string, args []string, stdin string, timeout int) ca
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 	defer cancel()
 	stdout, stderr := newCapture(), newCapture()
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := exec.CommandContext(ctx, "./"+binaryName, args...)
 	cmd.Env = []string{} // the program must not depend on its environment
-	cmd.Dir = os.TempDir()
+	cmd.Dir = binaryDir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
 	err = cmd.Run()
 	result.TimedOut = ctx.Err() != nil
@@ -159,15 +162,15 @@ func main() {
 	for _, tree := range j.Trees {
 		result := treeResult{Tree: tree.Name, Cases: []caseResult{}}
 		source := filepath.Join(jobDir, "trees", tree.Name)
-		binary := filepath.Join(jobDir, "bin-"+tree.Name)
-		result.Built = goCommand(source, 5*time.Minute, "build", "-trimpath", "-buildvcs=false", "-o", binary, ".")
+		binaryDir := filepath.Join(jobDir, "bin", tree.Name)
+		result.Built = goCommand(source, 5*time.Minute, "build", "-trimpath", "-buildvcs=false", "-o", filepath.Join(binaryDir, binaryName), ".")
 		if result.Built && tree.Tests {
 			passed := goCommand(source, 5*time.Minute, "test", "-count=1", "./...")
 			result.Tests = &passed
 		}
 		if result.Built {
 			for _, c := range j.Cases {
-				r := runCase(binary, jobDir, c.Args, c.Stdin, c.Timeout)
+				r := runCase(binaryDir, jobDir, c.Args, c.Stdin, c.Timeout)
 				r.ID = c.ID
 				result.Cases = append(result.Cases, r)
 			}

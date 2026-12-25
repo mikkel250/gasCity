@@ -46,24 +46,17 @@ class Problem(Exception):
 
 
 def git_tree(directory):
-    """Return the Git tree SHA-1 of a directory of regular, non-executable files."""
-    entries = []
-    for child in sorted(directory.iterdir(), key=lambda c: os.fsencode(c.name) + (b'/' if c.is_dir() else b'')):
-        if child.is_symlink():
-            raise Problem(f'symlink in tree: {child.name}')
-        if child.is_dir():
-            digest, mode = git_tree(child), b'40000'
-            if digest is None:  # Git does not record empty directories
-                continue
-        else:
-            data = child.read_bytes()
-            digest = hashlib.sha1(b'blob %d\0' % len(data) + data, usedforsecurity=False).digest()
-            mode = b'100644'
-        entries.append(mode + b' ' + os.fsencode(child.name) + b'\0' + digest)
-    if not entries:
-        return None
-    body = b''.join(entries)
-    return hashlib.sha1(b'tree %d\0' % len(body) + body, usedforsecurity=False).digest()
+    """Return the Git tree SHA-1 of a directory, as Git itself records it."""
+    if links := sorted(path.name for path in directory.rglob('*') if path.is_symlink()):
+        raise Problem(f'symlink in tree: {links[0]}')
+    with tempfile.TemporaryDirectory(prefix='gascity-bench-git-') as repository:
+        def git(*args):
+            return subprocess.run(['git', f'--git-dir={repository}', f'--work-tree={directory}', *args],
+                                  env=GIT_ENV, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+
+        git('init', '--quiet', '--object-format=sha1')
+        git('-c', 'core.autocrlf=false', '-c', 'core.filemode=false', 'add', '--all', '--force')
+        return git('write-tree')
 
 
 def expand_stdin(gen):
@@ -251,7 +244,7 @@ def admit(task_dir, sandbox, timeout):
         job = Path(tmp) / 'job'
         (job / 'trees').mkdir(parents=True)
         make_tree(job / 'trees' / 'seed', seed_patches)
-        if (tree := git_tree(job / 'trees' / 'seed').hex()) != task['base_tree']:
+        if (tree := git_tree(job / 'trees' / 'seed')) != task['base_tree']:
             problems.append(f'task.json: base_tree is {task["base_tree"]}, the seeded tree is {tree}')
         if conflict:
             ids = task.get('conflict')
