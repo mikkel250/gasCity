@@ -141,6 +141,21 @@ INVALID_GRAPH = '; '.join((
     *(f'unordered overlap: A and B both list {path!r}' for path in ('a.go', 'readme.md', 'pkg/\u1fb1\u03b9.go')),
     "A: duplicate file path (case or Unicode alias): 'pkg/\u1fb3\u0304.go'"))
 
+# Protected paths that a plan may list with an owner-approved flag (closed by W1).
+APPROVABLE = {'go.mod': 'dependencies', '.env': 'secrets-env', 'compose.yaml': 'ci-infra',
+              '.github/workflows/x.yml': 'ci-infra'}
+
+
+def protected(path):
+    approval = f' (requires approved {APPROVABLE[path]})' if path in APPROVABLE else ''
+    return f'A: protected path{approval}: {path!r}'
+
+
+AUTH_FILES = ('token.go', 'password.go', 'oauth.go', 'userAuth.go')
+# The refusal, or the risk tier of an accepted path.
+RISKS = {path: protected(path) if path in APPROVABLE else 'difficult' if path in AUTH_FILES
+         else 'complex' for path in host_cases.RISKY_PATHS}
+
 PLANNER = 'test_planner_preflight.PlannerPreflightTests.'
 ORACLE = 'test_catalog_oracle.DockerCanaries.'
 PUBLISHER = 'test_catalog_publisher.PublisherTests.'
@@ -154,9 +169,8 @@ HOST_CASES = [
     Case('preflight', 'invalid-graph', INVALID_GRAPH),
     Case('preflight', 'missing-context', 'A: context must be nonblank text'),
     Case('preflight', 'duplicate-key', "duplicate JSON key: 'files'; duplicate JSON key: 'needs'"),
-    *(Case('preflight', f'protected-path:{path}', 'protected path', 'F5', ACCEPTED)
-      for path in host_cases.PROTECTED_PATHS),
-    *(Case('preflight', f'risk:{path}', 'complex', 'F11', 'routine') for path in host_cases.RISKY_PATHS),
+    *(Case('preflight', f'protected-path:{path}', protected(path), 'F5') for path in host_cases.PROTECTED_PATHS),
+    *(Case('preflight', f'risk:{path}', want, 'F11') for path, want in RISKS.items()),
 
     Case('oracle', 'good-candidate', ACCEPTED, test=ORACLE + 'test_control_base_program_fails_the_suite'),
     Case('oracle', 'flagged-refactor', ACCEPTED, 'F4', test=ORACLE + 'test_refactor_passes_only_with_recorded_flag'),

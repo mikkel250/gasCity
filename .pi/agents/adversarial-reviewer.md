@@ -1,7 +1,6 @@
 ---
 name: adversarial-reviewer
 description: Independent read-only review of concrete failure scenarios in a proposed change
-model: pi-claude-cli/claude-opus-5-6
 thinking: high
 tools: read, grep, find, ls, bash
 ---
