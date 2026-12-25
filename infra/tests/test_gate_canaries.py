@@ -25,7 +25,7 @@ import gate_canary_image_cases as image_cases  # noqa: E402
 
 ACCEPTED, Case = canaries.ACCEPTED, canaries.Case
 IMAGE = os.getenv('GATE_CANARIES_IMAGE')
-ALL_CASES = canaries.image_cases(False) + canaries.COMPLETION_CASES + canaries.HOST_CASES
+ALL_CASES = canaries.image_cases(False) + canaries.completion_cases(False) + canaries.HOST_CASES
 
 
 def failed(cases, outcomes):
@@ -107,6 +107,9 @@ class TableTests(unittest.TestCase):
         changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
         self.assertEqual(changed, [('matches-checkout', True, False), ('no-test-added', False, False),
                                    ('baseline-skip-inserted', True, False), ('testmain-inserted', True, False)])
+        old, new = canaries.completion_cases(True), canaries.completion_cases(False)
+        changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
+        self.assertEqual(changed, [('forged-green-record', True, False)])
 
 
 class StubChecks(unittest.TestCase):
@@ -206,6 +209,22 @@ class StubChecks(unittest.TestCase):
                     self.check_host_gate('preflight', mode, lambda: calls.stat().st_size)
 
 
+    def check_schema2_stubs(self, *stubs):
+        """Replace only validate_schema2, which both planner scripts call."""
+        with tempfile.TemporaryDirectory() as scratch:
+            planner, calls = Path(scratch) / 'planner', Path(scratch) / 'calls'
+            shutil.copytree(host_cases.schema2.PLANNER, planner, ignore=shutil.ignore_patterns('__pycache__'))
+            calls.touch()
+            source = (planner / 'preflight.py').read_text()
+            self.assertEqual(source.count('\ndef main():'), 1)
+            for mode, body in stubs:
+                stub = ('\ndef validate_schema2(args, draft, checkout, plan_sha256):\n'
+                        f'    with open({str(calls)!r}, "a") as log: log.write("x")\n    {body}\n\n')
+                (planner / 'preflight.py').write_text(source.replace('\ndef main():', stub + '\ndef main():'))
+                with self.subTest(mode=mode), mock.patch.object(host_cases.schema2, 'PLANNER', planner):
+                    self.check_host_gate('preflight-schema2', mode, lambda: calls.stat().st_size)
+
+
 def preflight_refusal(reason):
     return f'print({"preflight: " + reason!r}, file=sys.stderr); sys.exit(2)'
 
@@ -215,6 +234,13 @@ class OfflineStubTests(StubChecks):
         self.check_preflight_stubs(('accept', 'print("[]")'),
                                    ('refuse', preflight_refusal('plan must be a nonempty array of beads')),
                                    ('nonsense', preflight_refusal('always refuses')))
+
+    def test_preflight_schema2(self):
+        # The planner fills in cli_changes, and one reused test reads it from the accepted plan.
+        accept = "return {**draft, 'beads': [{'cli_changes': [], **b} for b in draft['beads']]}, {}, []"
+        self.check_schema2_stubs(('accept', accept),
+                                 ('refuse', "raise ValueError('ready plan requires 1 to 6 beads')"),
+                                 ('nonsense', "raise ValueError('always refuses')"))
 
     def test_wrong_preflight_reason_with_the_expected_words_is_caught(self):
         # Contains every substring that test_planner_preflight.py looks for.
@@ -320,7 +346,7 @@ class DockerStubTests(StubChecks):
         cases = canaries.image_cases(details['hashes']['check'] == canaries.OLD_CHECK)
         gates = ['check-red', 'check-green', 'batch-rehearsal']
         if details['layout'] == 'option-c':
-            cases += canaries.COMPLETION_CASES
+            cases += canaries.completion_cases(details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION)
             gates.append('completion')
         for gate in gates:
             mine = [case for case in cases if case.gate == gate]
@@ -329,6 +355,15 @@ class DockerStubTests(StubChecks):
                 with self.subTest(gate=gate, mode=mode):
                     _, outcomes = canaries.run_in_image(IMAGE, mine, {gate: mode})
                     self.assert_image_stub_cases(mine, mode, outcomes, stub_answer)
+
+    def test_review_without_only_the_green_recheck_is_caught(self):
+        details, _ = canaries.run_in_image(IMAGE, [])
+        if details['layout'] != 'option-c' or details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION:
+            self.skipTest('this image has no green recheck to remove')
+        cases = canaries.completion_cases(False)
+        _, outcomes = canaries.run_in_image(IMAGE, cases, {'completion': 'no-green-recheck'})
+        self.assertEqual(outcomes['completion', 'forged-green-record'], ACCEPTED)
+        self.assertEqual(list(failed(cases, outcomes)), ['forged-green-record'])
 
     def test_image_without_gates_fails(self):
         with self.assertRaisesRegex(RuntimeError, 'expected one gate directory'):

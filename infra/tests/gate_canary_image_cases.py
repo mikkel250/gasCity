@@ -533,9 +533,12 @@ exec {real} "$@"
         self.dispatch = {'workflow_id': 'canary-root',
                          'pre_launch': {'main': self.base, **{key: manifest[key] for key in launch}}}
         (self.dir / 'dispatch.json').write_text(json.dumps(self.dispatch))
+        self.close_workflow('pass')
+
+    def close_workflow(self, outcome):
         (SCRATCH / 'workflow.json').write_text(json.dumps([{
             'id': 'canary-root', 'status': 'closed',
-            'metadata': {'gc.kind': 'workflow', 'gc.var.run': self.dir.name, 'gc.outcome': 'pass'}}]))
+            'metadata': {'gc.kind': 'workflow', 'gc.var.run': self.dir.name, 'gc.outcome': outcome}}]))
 
     def pilot_run(self, *args):
         return subprocess.run([str(TOOLS / 'pilot-run'), *args], cwd='/factory', env=self.env,
@@ -599,6 +602,20 @@ def completion_base_changed(gates):
     command('git', 'reset', '-q', '--hard', unapproved, cwd=run.implementation)
     run.write_manifest(base=unapproved)
     return run.finish().review()
+
+
+def completion_forged_green_record(gates):
+    run = LaunchedRun(gates).finish()
+    (run.implementation / 'extra.go').write_text('package main\n')
+    forged = commit(run.implementation)
+    (run.dir / 'artifacts/green.json').write_text(json.dumps({'stage': 'green', 'result': 'pass', 'commit': forged}))
+    return run.review()
+
+
+def completion_failed_workflow(gates):
+    run = LaunchedRun(gates).finish()
+    run.close_workflow('fail')
+    return run.review()
 
 
 # --- batch-rehearsal: the only Files gate for several files ---------------------
@@ -767,6 +784,8 @@ CASES = {
         'config-changed': completion_config_changed,
         'manifest-task-changed': completion_task_changed,
         'manifest-base-changed': completion_base_changed,
+        'forged-green-record': completion_forged_green_record,
+        'failed-workflow': completion_failed_workflow,
     },
     'batch-rehearsal': {
         'good-pair': rehearsal_good,
@@ -792,8 +811,13 @@ STUB_REASONS = {'refuse': {'check-red': 'the only permitted change is main_test.
 def stub(gate, mode):
     reason = STUB_REASONS.get(mode, {}).get(gate)
     if gate == 'completion':
-        action = f'die "{reason}"' if reason else ':'
-        return f'\nverify_completion() {{ {action}; }}\nverify_green_gate() {{ :; }}\n'
+        no_recheck = '\nverify_green_gate() { :; }\n'
+        if mode == 'no-green-recheck':
+            return no_recheck
+        if reason:
+            return f'{no_recheck}verify_completion() {{ die "{reason}"; }}\n'
+        # pilot-run itself refuses a non-pass workflow, so a review that always accepts must not.
+        return f'{no_recheck}verify_completion() {{ :; }}\nfail() {{ :; }}\n'
     path = Path(f'/tmp/stub-{gate}')
     stage = gate.removeprefix('check-')
     if gate == 'batch-rehearsal':

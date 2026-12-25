@@ -3,8 +3,9 @@
 
 usage: infra/tests/gate-canaries sha256:<image ID>
 
-Needs Docker and the pinned Go and Gitleaks images, but no model, network,
-factory volume or credentials. The image's own gates run on real commits in a
+Needs Docker, the pinned Go and Gitleaks images and a python3 with
+infra/planner/requirements.txt installed, but no model, network, factory volume
+or credentials. The image's own gates run on real commits in a
 disposable container. The planner preflight, oracle, secret scan and publisher
 run from this checkout through their own tests.
 
@@ -29,13 +30,16 @@ import uuid
 sys.dont_write_bytecode = True
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parents[1]
-sys.path.insert(0, str(TESTS))
+sys.path[:0] = [str(TESTS), str(ROOT)]  # ROOT for test_planner_schema2
 import gate_canary_host_cases as host_cases  # noqa: E402
 
 ACCEPTED, NOT_RUN = host_cases.ACCEPTED, host_cases.NOT_RUN
 IMAGE_TIMEOUT = 3600  # For a busy host. A timeout is an error, never a verdict.
 # The check in the current factory image, older than the reviewed one (audit F1).
 OLD_CHECK = '20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d'
+# Its verification.sh, which has no green recheck at completion (also F1). Only this
+# known file is excused: any other image without the recheck fails.
+OLD_VERIFICATION = '42d110829b8e689775d436c0ae86edc4251a3325e0222d7bd42bf876f650dcd3'
 
 
 @dataclass(frozen=True)
@@ -117,17 +121,22 @@ def image_cases(old_check):
     ]
 
 
-# Only Option C images verify a finished run against its launch snapshot.
-COMPLETION_CASES = [
-    Case('completion', 'good-run', ACCEPTED),
-    Case('completion', 'missing-snapshot', 'exit 3: missing or invalid pre-launch snapshot for {run}; '
-         'status shows unverified workflow state'),
-    Case('completion', 'main-changed', 'exit 3: main changed since launch for {run} (found {main})'),
-    Case('completion', 'config-changed', 'exit 3: configuration changed since launch for {run} '
-         '(expected {sha256}, found {sha256})'),
-    Case('completion', 'manifest-task-changed', 'exit 3: task changed since launch for {run}', 'F10', ACCEPTED),
-    Case('completion', 'manifest-base-changed', 'exit 3: base changed since launch for {run}', 'F10', ACCEPTED),
-]
+def completion_cases(old_verification):
+    """Only Option C images verify a finished run against its launch snapshot."""
+    return [
+        Case('completion', 'good-run', ACCEPTED),
+        Case('completion', 'missing-snapshot', 'exit 3: missing or invalid pre-launch snapshot for {run}; '
+             'status shows unverified workflow state'),
+        Case('completion', 'main-changed', 'exit 3: main changed since launch for {run} (found {main})'),
+        Case('completion', 'config-changed', 'exit 3: configuration changed since launch for {run} '
+             '(expected {sha256}, found {sha256})'),
+        Case('completion', 'manifest-task-changed', 'exit 3: task changed since launch for {run}', 'F10', ACCEPTED),
+        Case('completion', 'manifest-base-changed', 'exit 3: base changed since launch for {run}', 'F10', ACCEPTED),
+        Case('completion', 'forged-green-record',
+             'exit 3: green gate rejected implementation worktree for {run}',
+             *(('F1', ACCEPTED) if old_verification else ())),
+        Case('completion', 'failed-workflow', 'exit 1: workflow has not passed'),
+    ]
 
 # Every refusal, in order, from the planner tests that these cases run.
 INVALID_SCOPE = '; '.join((
@@ -151,6 +160,39 @@ def protected(path):
     return f'A: protected path{approval}: {path!r}'
 
 
+# Every refusal, in order, from the schema 2 planner tests that these cases run.
+SCHEMA2_ALWAYS_REFUSED = '; '.join(f'B1: protected path: {path!r}' for path in (
+    'main_TEST.GO', 'pkg/testdata/notes.txt', '.GITATTRIBUTES', '.gitmodules', '.gitignore', 'pkg/go.work.sum',
+    'vendor/example.go', '.cursor/rules/x.mdc', '.cursorrules', 'pkg/.CURSORIGNORE', 'CLAUDE.local.md',
+    '.agents/skills/x/SKILL.md', 'pkg/.Claude/skills/x/SKILL.md', '.codex/skills/x/SKILL.md',
+    '.grok/skills/x/SKILL.md', '.pi/agents/x.md', '.beads/config.yaml', '.gc/config.toml', 'AGENTS.md',
+    'CLAUDE.md', 'City/x.toml', 'profiles/x.json', 'pro\ufb01les/x.json'))
+# Each path is refused twice: with its flag declared but unapproved, and with no flag.
+SCHEMA2_NEEDS_APPROVAL = '; '.join((
+    *(f'B1: protected path (requires approved {flag}): {path!r}' for path, flag in (
+        ('GO.MOD', 'dependencies'), ('go.sum', 'dependencies'), ('.GitHub/settings.yml', 'ci-infra'),
+        ('.env.local', 'secrets-env'), ('ops/compose.dev.yaml', 'ci-infra'), ('Dockerfile.dev', 'ci-infra'),
+        ('build/test.Dockerfile', 'ci-infra'), ('compose-dev.yaml', 'ci-infra'),
+        ('docker-compose-prod.yml', 'ci-infra'), ('rehearsal-compose.yaml', 'ci-infra'),
+        ('ops/compose_qualified.yaml', 'ci-infra'), ('Dockerfile-dev', 'ci-infra'), ('Containerfile', 'ci-infra'),
+        ('.dockerignore', 'ci-infra'), ('build/api.dockerignore', 'ci-infra'), ('.semgrepignore', 'ci-infra'),
+        ('.trivyignore', 'ci-infra'), ('.TrivyIgnore.yaml', 'ci-infra'), ('.gitleaks.toml', 'ci-infra'),
+        ('.gitleaksignore', 'ci-infra'), ('.coderabbit.yaml', 'ci-infra'), ('.shellcheckrc', 'ci-infra'),
+        ('Trivy.yaml', 'ci-infra'), ('trivy-secret.yaml', 'ci-infra')) for _ in range(2)),
+    "B1: protected path (requires approved dependencies): 'go.mod'",
+    'approvals name unknown beads: B2',
+    'B1: unapproved protected_path_flags: dependencies',
+    'B1: protected_path_flags: unknown protected_path_flags: made-up'))
+SCHEMA2_UNBOUND_APPROVAL = '; '.join((
+    *('approvals plan_sha256 does not match the plan',) * 4, 'approvals must include plan_sha256'))
+SCHEMA2_BOUNDS = '; '.join((
+    'B1: files must not be empty', 'B1: files: at most 3 files', 'B1: criteria: at most 8 criteria',
+    'B1: traps: at most 3 traps', 'B1: test_files must not be empty', 'B1: red.tests must not be empty',
+    'B1: title must be at most 600 characters', 'B1: title must be Unicode text',
+    'B1: cli_changes must be a list of exact argument lists', 'B1: duplicate cli_changes',
+    'B1: cli_changes must be a list of exact argument lists', 'B1: cli_changes must not contain NUL',
+    'ready plan requires 1 to 1 beads', 'ready plan requires 1 to 6 beads'))
+
 AUTH_FILES = ('token.go', 'password.go', 'oauth.go', 'userAuth.go')
 # The refusal, or the risk tier of an accepted path.
 RISKS = {path: protected(path) if path in APPROVABLE else 'difficult' if path in AUTH_FILES
@@ -171,6 +213,13 @@ HOST_CASES = [
     Case('preflight', 'duplicate-key', "duplicate JSON key: 'files'; duplicate JSON key: 'needs'"),
     *(Case('preflight', f'protected-path:{path}', protected(path), 'F5') for path in host_cases.PROTECTED_PATHS),
     *(Case('preflight', f'risk:{path}', want, 'F11') for path, want in RISKS.items()),
+
+    Case('preflight-schema2', 'good-plan', ACCEPTED),
+    Case('preflight-schema2', 'protected-paths-always-refused', SCHEMA2_ALWAYS_REFUSED),
+    Case('preflight-schema2', 'protected-paths-need-approval', SCHEMA2_NEEDS_APPROVAL),
+    Case('preflight-schema2', 'approvals-bound-to-plan', SCHEMA2_UNBOUND_APPROVAL),
+    Case('preflight-schema2', 'requirement-coverage', 'uncovered requirements: R2; B2.1: unknown requirement R3'),
+    Case('preflight-schema2', 'bead-and-test-bounds', SCHEMA2_BOUNDS),
 
     Case('oracle', 'good-candidate', ACCEPTED, test=ORACLE + 'test_control_base_program_fails_the_suite'),
     Case('oracle', 'flagged-refactor', ACCEPTED, 'F4', test=ORACLE + 'test_refactor_passes_only_with_recorded_flag'),
@@ -246,8 +295,10 @@ def report(cases, outcomes):
             failures.append((*key, wrong))
         status = 'FAIL' if wrong else 'ok'
         detail = wrong or f'{case.today or case.want}' + (f' (should be: {case.want})' if case.today else '')
+        # A reused host test asserts its own reason, which can be narrower than the table's.
+        detail = f'asserted by {case.test}' if case.test and not wrong and not case.today else repr(detail)
         print(f'{status:4} {"open" if case.today else "closed":6} {case.audit or "-":3} '
-              f'{case.gate}/{case.name}: {detail!r}', flush=True)
+              f'{case.gate}/{case.name}: {detail}', flush=True)
     expected = {(case.gate, case.name) for case in cases}
     for gate, name in sorted(outcomes.keys() - expected):
         failures.append((gate, name, 'unknown case'))
@@ -333,7 +384,7 @@ def main(argv):
         old_check = details['hashes']['check'] == OLD_CHECK
         cases = image_cases(old_check)
         if details['layout'] == 'option-c':
-            cases += COMPLETION_CASES
+            cases += completion_cases(details['hashes']['verification.sh'] == OLD_VERIFICATION)
         _, outcomes = run_in_image(image, [case for case in cases if case.gate != 'installed-check'])
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'FAIL image gates: {error}')

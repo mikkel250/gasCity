@@ -14,6 +14,7 @@ from unittest import mock
 import test_catalog_oracle as oracle
 import test_catalog_publisher as publisher
 import test_planner_preflight as planner
+import test_planner_schema2 as schema2
 
 ACCEPTED = 'accepted'
 NOT_RUN = 'did not run'
@@ -24,11 +25,11 @@ def digest(label):
     return hashlib.sha256(f'gate canary: {label}'.encode()).hexdigest()
 
 
-def preflight_outcome(result):
+def preflight_outcome(result, prefix='preflight: '):
     if result.returncode == 0 and not result.stderr:
         return ACCEPTED
-    if result.returncode == 2 and not result.stdout and result.stderr.startswith('preflight: '):
-        return result.stderr.removeprefix('preflight: ').rstrip('\n')
+    if result.returncode == 2 and not result.stdout and result.stderr.startswith(prefix):
+        return result.stderr.removeprefix(prefix).rstrip('\n')
     return f'inconsistent preflight: exit {result.returncode}, {result.stderr[-500:]!r}'
 
 
@@ -36,20 +37,30 @@ def empty_plan(test):
     return preflight_outcome(test.run_plan([]))
 
 
-def preflight_refusals(method):
-    """Run an existing planner test, which matches substrings, and return the full refusals."""
-    def case(test):
-        run, outcomes = test.run_preflight, []
+def preflight_refusals(method, runner='run_preflight'):
+    """Run an existing planner test, which matches substrings, and return the full refusals.
 
-        def record():
-            result = run()
-            outcomes.append(preflight_outcome(result))
+    `runner` is the test's method that runs the planner. The test itself checks what it accepts.
+    """
+    def case(test):
+        run, outcomes = getattr(test, runner), []
+
+        def record(*args, **kwargs):
+            result = run(*args, **kwargs)
+            if result.returncode:
+                script = kwargs.get('script')
+                prefix = 'render packs: ' if script == 'render_packs.py' else 'preflight: '
+                outcomes.append(preflight_outcome(result, prefix))
             return result
 
-        with mock.patch.object(test, 'run_preflight', record):
+        with mock.patch.object(test, runner, record):
             getattr(test, method)()
         return '; '.join(outcomes)
     return case
+
+
+def schema2_good_plan(test):
+    return preflight_outcome(test.run_plan(test.draft(schema2.bead())))
 
 
 def one_file_plan(path, describe):
@@ -161,6 +172,16 @@ CASES = {
         'duplicate-key': preflight_refusals('test_reject_duplicate_json_keys'),
         **{f'protected-path:{path}': one_file_plan(path, lambda pack: ACCEPTED) for path in PROTECTED_PATHS},
         **{f'risk:{path}': one_file_plan(path, lambda pack: pack['risk']['tier']) for path in RISKY_PATHS},
+    }),
+    'preflight-schema2': (schema2.PlannerSchema2Tests, {
+        'good-plan': schema2_good_plan,
+        **{name: preflight_refusals(method, 'run_plan') for name, method in {
+            'protected-paths-always-refused': 'test_protected_paths_always_refused',
+            'protected-paths-need-approval': 'test_protected_paths_require_declared_and_approved_flags',
+            'approvals-bound-to-plan': 'test_approvals_bind_to_plan_sha256',
+            'requirement-coverage': 'test_requirement_coverage_and_vague_warning',
+            'bead-and-test-bounds': 'test_limits_and_exact_cli_changes',
+        }.items()},
     }),
     'oracle': (oracle.DockerCanaries, {'empty-bundle': oracle_empty_bundle}),
     'secret-scan': (unittest.TestCase, {

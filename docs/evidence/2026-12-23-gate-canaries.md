@@ -14,13 +14,16 @@ An **open** case is a known false pass that still reproduces, so exit 0 does not
 
 The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`. The checkout's has `fae9de9c…`. The checkout image has no completion check (`pilot-run review` against the launch snapshot), so the F10 cases run only on Option C images such as the factory's.
 
-**Update, December 25:** [PR #58](https://github.com/mikkel250/gasCity/pull/58) closed the F5 and F11 preflight cases. The factory image rerun on this branch merged with `main` gives 118 cases: 89 closed, 29 open, 0 failed. The checkout image was not rerun.
+**Update, December 25:** [PR #58](https://github.com/mikkel250/gasCity/pull/58) closed the F5 and F11 preflight cases. It also added cases for the schema 2 planner preflight (`preflight-schema2`) and two completion cases (`forged-green-record`, `failed-workflow`). On the factory image this branch gives 126 cases: 96 closed, 30 open, 0 failed. On a disposable Option C image with the profile layer, built offline from this checkout and since removed, it gives 126 cases: 97 closed, 29 open, 0 failed. The stock checkout image was not rerun. The schema 2 cases need `infra/planner/requirements.txt` in the `python3` that runs the canaries.
+
+**Live image gap:** the factory image `fa60fe64…` has no `verify_green_gate`, so `pilot-run review` accepts a forged `green.json` for a disallowed commit. A stub that removes only that recheck therefore changes nothing there. The case is open for that exact `verification.sh` (`42d11082…`); any other Option C image must refuse the forgery. It closes when W9 installs an image built from the checkout.
 
 ## Open cases
 
 | Audit ID | Gate | Cases |
 |---|---|---|
 | F1, factory image only | installed check, `check-red` | `matches-checkout`, `baseline-skip-inserted`, `testmain-inserted` |
+| F1, factory image only | completion | `forged-green-record` (closes with W9) |
 | F2 | `check-green` | `skip-after-red`, `init-exit-zero`, `no-tests-in-export` |
 | F3 | `check-red` | `unconditional-fail`, `status-only`, `panic-with-marker` |
 | F3 | batch rehearsal | `stateful-golden`, `testmain-new-file` |
@@ -37,7 +40,7 @@ The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`.
 
 ## Closed audit cases
 
-- **F1, checkout image:** the three cases above.
+- **F1, checkout image:** the three `check` and `check-red` cases above, and `forged-green-record` on an Option C image.
 - **F3:** `stateful-golden` and `testmain-new-file` at `check-red`, which allows no new test file.
 - **F4:** `noop-candidate`, `wrong-suite` (oracle and publisher) and the `flagged-refactor` control. [PR #55](https://github.com/mikkel250/gasCity/pull/55) fixed these.
 - **F5, preflight:** `protected-path:` for the 15 paths the audit reproduced. W1 refuses them, some unless the plan has an approved risk flag.
