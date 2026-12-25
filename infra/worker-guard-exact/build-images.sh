@@ -14,10 +14,14 @@ docker image inspect "$alias" | jq -e --arg base "$base" '.[0] | .Id==$base and 
 # Reconstruct the old launcher from the reviewed rendered bytes, not HEAD's newer
 # launcher. Validate both directions of the patch and the independent review pins.
 mkdir "$out/context"
-cp "$p/Dockerfile" infra/experimental/cursor-guard "$out/context/"
+cp "$p/Dockerfile" "$out/context/"
+# This historical candidate used the Bash guard, not the current provider.
+git show c920dbe98441e7d2cdf898ae01e79a81b7ffb27407b70020e8cba05e1db147c9:infra/experimental/cursor-guard > "$out/context/cursor-guard"
+awk '$2=="infra/experimental/cursor-guard" {print $1 "  cursor-guard"}' "$review" |
+    (cd "$out/context" && shasum -a 256 -c) > "$out/reviewed-inputs.txt"
 reviewed=docs/evidence/2026-12-07-guard-diagnosis/final-pilot-run.txt
-awk -v f="$reviewed" '$2==f || $2=="infra/experimental/cursor-guard" || $2=="infra/experimental/pilot-run-native-cook.patch"' "$review" |
-    shasum -a 256 -c > "$out/reviewed-inputs.txt"
+awk -v f="$reviewed" '$2==f || $2=="infra/experimental/pilot-run-native-cook.patch"' "$review" |
+    shasum -a 256 -c >> "$out/reviewed-inputs.txt"
 cp "$reviewed" "$out/context/pilot-run"
 cp infra/experimental/pilot-run-native-cook.patch "$out/native-cook.patch"
 (

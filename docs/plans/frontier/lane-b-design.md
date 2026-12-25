@@ -1,6 +1,6 @@
 # Lane B design: native retries, one guard, one gate barrier
 
-December 22, 2026. Frontier design consult. Applies to Gas City 1.5.1, the Option C container (uid 10001, `cap_drop: ALL`, `no-new-privileges`, `init: true`) and the C1–C6 Catalog batch. Read-only consult: nothing here has been built or run. Claims are marked **[source]** (read in the v1.5.1 tag), **[evidence]** (existing repo or lane B run) or **[assumed: P*n*]** (settled by probe *n* in [Probes](#probes)).
+December 22, 2026. Frontier design consult. Applies to Gas City 1.5.1, the Option C container (uid 10001, `cap_drop: ALL`, `no-new-privileges`, `init: true`) and the C1–C6 Catalog batch. Read-only consult: nothing here had been built or run at consult time. Claims are marked **[source]** (read in the v1.5.1 tag), **[evidence]** (existing repo or lane B run) or **[assumed: P*n*]** (settled by probe *n* in [Probes](#probes)).
 
 Revised the same day after an adversarial check against the v1.5.1 source and the Lane B evidence. See [What the check changed](#what-the-check-changed). The build order and the other work items are in [README.md](README.md).
 
@@ -53,12 +53,20 @@ Four choices remove most of the outstanding lane B work:
 Same path and provider contract as today, rewritten in Python because Bash cannot call `prctl`. `python3` is already used by the installed profile validator. Per launch:
 
 1. Install the signal handlers, then take the seat lock (`flock`), retrying for up to 2 s because a gate may hold it for an instant. The lock descriptor is not inherited by Cursor. Refuse if `hold` or `inflight` exists, and attempt a bounded `gc suspend` as today, so GC does not keep relaunching.
-2. Create and fsync `inflight`, recording launch ID, start, budget and container incarnation (boot ID plus PID 1 start time).
-3. For a role the batch uses, run `batch-stage prepare`. It answers *run*, *decline* or *fail*. *Decline* removes `inflight` and exits 0 without starting Cursor. *Fail* becomes a hold.
-4. Become a subreaper. Spawn Cursor directly with the same terminal, process group and arguments, and `PR_SET_PDEATHSIG=SIGKILL`.
-5. Reap until Cursor has exited **and** `waitpid` reports `ECHILD`, or the monotonic deadline passes. Lingering children count against the deadline.
-6. Normal end: existing exit rules (0/130/137/143 release, others hold). Remove `inflight`, release the lock.
-7. HUP/TERM/INT: stop the tree (TERM, 400 ms, repeated KILL) and exit 143 inside GC's 2 s grace.
+2. Under the lock, warm the city and `pilot` Beads stores with fixed `gc bd list` commands, a clean environment and discarded output. A failure or timeout (10 s total) refuses launch with 75, without a provider hold. Do this **before** enabling subreaping: a shared proxy started here belongs to PID 1. Then become a subreaper and create and fsync `inflight`, recording launch ID, start, budget and container incarnation (boot ID plus PID 1 start time).
+3. For a role the batch uses, run `batch-stage prepare`. It answers *run*, *decline* or *fail*. *Decline* removes `inflight` and exits 0 without starting Cursor. *Fail* or a timeout becomes a `prepare_failed` hold. Preparation, including its descendants, has a separate 30-second limit to leave room in GC’s 60-second startup window. `status` uses this deadline during preparation and the worker deadline after launch.
+4. Spawn Cursor directly with the same terminal, process group and arguments, and `PR_SET_PDEATHSIG=SIGKILL`.
+5. Reap until Cursor has exited **and** `waitpid` reports `ECHILD`, or the monotonic deadline passes. Record Cursor's exit in `last-cli` and, while helpers remain, in `inflight`. Lingering children count against the deadline. Never exempt descendants by name.
+
+   **Known residual:** if a shared Beads proxy dies after warm-up and a worker restarts it, the replacement is a descendant of the guard:
+   - The guard kills it on stop or at the deadline.
+   - If Cursor exits 0 while the replacement is alive, the guard waits until the deadline and latches `worker_wall_time_exceeded`. A successful run can therefore end in a hold that needs clear and resume.
+   - The kill may interrupt other users of the shared store.
+   - The next permitted launch warms the stores again.
+
+   The frequency is unknown. Fix the proxy's idle lifetime outside the guard.
+6. Normal end: 0/130/137/143 release; others hold. A CLI death by HUP within 250 ms of a guard HUP is a pane stop, not an isolated 129. The correlation wait after `ECHILD` does not count against the deadline.
+7. HUP/TERM/INT: reap once before signaling, then stop the tree (TERM, 400 ms, repeated KILL) inside GC's 2 s grace. If cleanup is incomplete, hold `worker_stop_incomplete` and exit 143. Otherwise, a failure already observed before signaling still holds (CLI's code, or `prepare_failed` with 75). A stop with no prior failure releases and exits 143, even if a TERM handler exits nonzero.
 8. Deadline: rename `inflight` to `hold` **before** killing, write the incident (`class: worker_wall_time_exceeded`, `provider: null`, `reaped_all: false`), stop the tree, set `reaped_all` to true only at `ECHILD`, then attempt a bounded `gc suspend`. Kill first and suspend second: the hold already denies launches, so a slow `gc` must not extend the overrun. If a gate's hold already exists the rename fails: keep `inflight`, record the incident inside it, and still kill the tree.
 
 The budget comes from `worker_wall_time` in the root-owned profile, never from the environment. Missing, null or invalid means refuse. `composer-pilot-v1` has a null limit, so the new guard can't run under it: an image installs exactly one active profile, and the new one also covers the single-bead pilots. It starts at spawn, so it bounds claimed time from above.
@@ -148,7 +156,7 @@ The gate decides *when* to judge and *what to do* with the result. The rules for
 | Worker exceeds its wall time, including detached or late children | Hold, tree killed, `ECHILD` recorded | No | Clear, resume |
 | Kill cannot empty the tree (uninterruptible task) | Hold with `reaped_all: false` | No | Restart container, then clear |
 | Worker exits but leaves a background child | Guard keeps the seat until the child exits or the deadline kills it | No | Only at deadline |
-| GC or operator stops the session | Guard empties the tree and exits 143; same attempt relaunches clean | No; third launch holds | Only after the third: clear, resume |
+| GC or operator stops the session before a failure | Guard empties the tree and exits 143; same attempt relaunches clean | No; third launch holds | Only after the third: clear, resume |
 | GC stops the dispatcher while a gate runs | Gate outlives the dispatcher, writes no verdict; check rerun | No | No |
 | Guard is SIGKILLed during its own kill | Hold with `reaped_all: false`; barrier refuses to judge | No | Restart container, then clear |
 | Launch finds no ready bead | Declined; Cursor never starts | No | No |
@@ -187,7 +195,7 @@ All use fake Cursor, no factory volumes, credentials or network. Each negative c
 2. The CLI exits early but leaves a detached child: the seat stays held, then the deadline applies.
 3. Hold is written before the first kill, and survives a failing or hung `gc suspend`.
 4. Missing, zero, negative or malformed budget: no launch.
-5. Exit codes 0/130/137/143 release; 1 and 129 hold. `--help`, `--version` and `status` never reserve.
+5. Exit codes 0/130/137/143 release; 1 and 129 hold. A shared pane HUP releases with 143; a literal exit 129 does not. `--help`, `--version` and `status` never reserve.
 6. Guard SIGKILL: Cursor dies, the next launch is refused, `clear` is refused in the same container and accepted after restart.
 7. Terminal, resize, input and arguments are unchanged through the real tmux session, fresh launch only (the baseline uses `wake_mode = "fresh"`).
 8. Native session stop (P5).
@@ -407,7 +415,7 @@ After slice 3 merges, installation is W9 and the live batch is W10 in the roadma
 - A frozen guard leaves its worker unbounded until someone restarts the container.
 - Workers share the guard's uid and could tamper with its state or the shared Git directory. The charter accepts this until Phase 4.
 - How the real Cursor CLI behaves on a mid-session quota failure is still unknown. If it hangs, the deadline holds the factory; if it retries internally, usage is bounded by the deadline.
-- P1–P6 are unproven. P1 and P2 matter most. If P1 fails, the barrier needs the stated fallback before slice 2. If P2 fails even with the signal rule, native stops can spend attempts, and slice 2 must not start until the fallback is chosen.
+- The [Slice 0 evidence](../../evidence/2026-12-23-lane-b-slice-0.md) records P1–P5 and P6 decline passing; P6 refusal recovery remains unqualified. Slice 1 must qualify that guard path or adopt the documented fallback before owner merge, and slice 2 still needs an end-to-end check. If P1 or P2 fails in later verification, hold slice 2 until the design fallback is chosen.
 - A SIGKILL that hits only the gate, such as an out-of-memory kill, still spends an attempt.
 
 ## What the check changed

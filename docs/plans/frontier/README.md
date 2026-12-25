@@ -13,13 +13,15 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 23, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 25, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
-| 4 (W1) | Built: [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. Needs the owner's merge, which approves R1 to R8 |
+| 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal recovery is unproven: after clearing the hold and resuming, ready work wasn't claimed within 180 s. The owner merged slice 1 first, so its recovery or the design's P6 fallback must be qualified before slice 3 installs the guard; slice 2 still needs the end-to-end check |
+| 4 (W1) | Merged in [PR #58](https://github.com/mikkel250/gasCity/pull/58): [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. |
+| 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. Its recovery after a refused launch (P6) is still unqualified |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
@@ -37,7 +39,7 @@ Take the first item whose dependencies are met. Run at most three writers at onc
 | 2 | Lane B slice 0: probes P1 to P6 | `lane-b-design.md`, Slice 0 | Sol | Ordinary | 1 |
 | 3 | S3: bind the oracle to its suite | `gate-audit.md`, S3 | Sol | **Owner** | 1 |
 | 4 | W1: spec, schema 2 plan checks, protected paths, risk flags | `roadmap-phase-1b.md`, W1 | Sol | **Owner** | 1; decision 1 to merge |
-| 5 | Lane B slice 1: guard | `lane-b-design.md`, Slice 1 | **Astra** | **Owner** | 1 |
+| 5 | Lane B slice 1: guard; qualify P6 refusal recovery before owner merge | `lane-b-design.md`, Slice 1 and the [P6 evidence](../../evidence/2026-12-23-lane-b-slice-0.md) | **Astra** | **Owner** | 1 |
 | 6 | W2: judging rules for any bead | `roadmap-phase-1b.md`, W2 | **Astra** | **Owner** | 4 |
 | 7 | W5 part 1: canaries for today's gates | `roadmap-phase-1b.md`, W5 | Sol | Ordinary | 1 |
 | 8 | Lane B slice 2: prepare and gate | `lane-b-design.md`, Slice 2 | **Astra** | **Owner** | 2, 5, 6 |
@@ -56,7 +58,7 @@ Take the first item whose dependencies are met. Run at most three writers at onc
 
 **Critical path:** 4, 6, 8, 14, 15, 16, 17, 19.
 
-**If slice 0 fails P1 or P2, don't start slice 2.** Apply the fallback in the design's Probes table first, and record the choice there.
+**P6 refusal recovery is unqualified.** Qualify clear-and-resume recovery with the merged guard, or adopt the design's P6 fallback, before slice 3 installs it; slice 2 still needs an end-to-end check. If P1 or P2 fails in later verification, don't start slice 2; apply the design fallback and record the choice there.
 
 All owner-merge PRs and item 13 get a `--full` review. Pass `--author-family` for whichever family wrote the change, so the other one reviews it.
 
@@ -88,8 +90,8 @@ My answers to the owner decisions in that file: 1 yes (I approve Catalog spec R1
 
 Start here:
 1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Its Status section replaces all older handoffs, including the Lane B ones.
-2. Items 1, 3 and 12 are done. Don't redo them.
-3. Start Lane B slice 0, W1 and Lane B slice 1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
+2. Check Status before starting anything. Items marked done or merged there are finished; don't redo them. The slice 1 guard is not installed in the live factory until slice 3.
+3. Start the first unblocked queue items in parallel, at most three, each in its own clean worktree from origin/main.
 
 How to run it:
 - Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each. You keep the checks, the review, the PR and the merge.
@@ -97,7 +99,7 @@ How to run it:
 - Work without check-ins. Don't stop to report progress or wait for "proceed". Waiting for a review or a worker is not a stopping point: wait for it, handle the result and continue.
 - An unmerged owner-merge PR doesn't block the items that depend on it unless README.md says "merged". Branch from it, then rebase and rerun the affected checks after I merge.
 - When my merges are all that blocks you, first finish everything else that can proceed, then give me one list of PRs in merge order, one line each.
-- If slice 0 fails P1 or P2, hold slice 2, apply the design's fallback, and consult the reviewer before building it.
+- P6 refusal recovery is unqualified. Qualify clear-and-resume recovery with the merged guard, or adopt the design's P6 fallback, before slice 3 installs it; slice 2 still needs an end-to-end check. If P1 or P2 fails, hold slice 2, apply the design's fallback, and consult the reviewer before building it.
 - Reviews: pass --skip grok to review-pr, and hold the testing-review trial, until W10 ends. Pass --author-family openai when Astra wrote any of the change.
 - GitHub: the active gh account is mikkel250-alt, which is read-only here. Use the stored mikkel250 login per command (GH_TOKEN=$(gh auth token -u mikkel250)), and don't switch accounts or print the token.
 - Docker Desktop may be stopped. You may start it.
