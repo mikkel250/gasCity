@@ -539,6 +539,8 @@ Use `MAX_BEADS = 6`. "Traps" can leak the answer if the planner solves the task,
       "needs": ["B1"],
       "files": [{"path": "internal/ledger/hold.go", "action": "create | modify"}],
       "test_files": ["internal/ledger/hold_test.go"],
+      "cli_changes": [],
+      "protected_path_flags": [],
       "criteria": [
         {"id": "B2.1", "requirements": ["R3"], "given": "hold ttl=60s at 10:00:00Z, next event at 10:01:00Z", "expect": "the hold no longer reduces available quantity"}
       ],
@@ -557,14 +559,16 @@ A blocked plan has at least one question and no beads. A ready plan has no quest
 
 `red` generalizes today's per-task marker. The red gate requires that exactly these new tests fail, that existing tests still pass, and that any compile error names only `missing_symbols`. This changes a gate contract, so it needs `--full` review and an owner merge. W2 in the roadmap builds it.
 
-W1 also adds `cli_changes` to each bead: the exact argument lists whose behavior the bead may change. `stockroom` tasks change commands more broadly, so P4 must decide whether that field is enough for them.
+`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
+
+`protected_path_flags` is optional and defaults to `[]`. A flag declared by a bead only applies if the operator independently supplies the same grant for that bead ID. Inferred risk flags never grant write access.
 
 ### 5.5 Preflight additions
 
 Keep every check in `infra/planner/preflight.py`: duplicates, cycles, path safety, aliases, unordered overlap and risk flags. For schema 2, add:
 
 - All spec requirement IDs are covered and no unknown IDs appear.
-- `action` matches reality: `modify` files exist, `create` files do not exist and no ancestor bead creates them.
+- `action` matches reality: `modify` files exist in the base or are created by an ancestor; `create` files do not exist in the base and no ancestor creates them.
 - `files` and `test_files` do not overlap. `test_files` end in `_test.go`; `files` do not.
 - Every `reads` symbol exists in the base or in an ancestor's `produces`.
 - Every `consumes` matches a `produces` in an **ancestor**, with an identical declaration that parses as Go.
