@@ -1,0 +1,372 @@
+{
+ "schema": 1,
+ "task": "D3",
+ "cases": [
+  {
+   "id": "expires-at-the-instant-history",
+   "requirements": [
+    "R3",
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:04:59Z SHIP AB-123 7 W1\n2026-03-01T10:05:00Z SHIP AB-123 7 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 4\n2026-03-01T10:05:00Z EXPIRE W1 0 10 0\n2026-03-01T10:05:00Z SHIP W1 -7 3 0\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 6 available, need 7\n"
+  },
+  {
+   "id": "expires-at-the-instant-balance",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:04:59Z SHIP AB-123 7 W1\n2026-03-01T10:05:00Z SHIP AB-123 7 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 3 0 3\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 6 available, need 7\n"
+  },
+  {
+   "id": "open-until-an-event-reaches-expiry",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1h\n2026-03-01T10:59:59Z RECV AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 11 4 7\n",
+   "stderr": ""
+  },
+  {
+   "id": "no-expire-line-before-expiry",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1h\n2026-03-01T10:59:59Z RECV AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 4\n2026-03-01T10:59:59Z RECV W1 +1 11 4\n",
+   "stderr": ""
+  },
+  {
+   "id": "rejected-event-leaves-hold-open",
+   "requirements": [
+    "R3",
+    "R4"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:06:00Z SHIP AB-123 11 W1\n2026-03-01T10:03:00Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:03:00Z SHIP AB-123 7 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 4\n2026-03-01T10:03:00Z RELEASE W1 0 10 3\n2026-03-01T10:03:00Z SHIP W1 -7 3 3\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 10 available, need 11\n"
+  },
+  {
+   "id": "rejected-event-leaves-hold-open-balance",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:06:00Z SHIP AB-123 11 W1\n2026-03-01T10:03:00Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:03:00Z SHIP AB-123 7 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 3 3 0\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 10 available, need 11\n"
+  },
+  {
+   "id": "late-release-history",
+   "requirements": [
+    "R4",
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=90s\n2026-03-01T10:01:30Z RELEASE AB-123 4 W1 id=h1\n2026-03-01T10:01:29Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:02:00Z RECV AB-123 1 W1\n2026-03-01T10:03:00Z RELEASE AB-123 3 W1 id=h1\n2026-03-01T10:03:00Z RELEASE AB-123 3 W1 id=h9\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 4\n2026-03-01T10:01:29Z RELEASE W1 0 10 3\n2026-03-01T10:01:30Z EXPIRE W1 0 10 0\n2026-03-01T10:02:00Z RECV W1 +1 11 0\n",
+   "stderr": "line 3: hold \"h1\" expired at 2026-03-01T10:01:30Z\nline 6: hold \"h1\" expired at 2026-03-01T10:01:30Z\nline 7: unknown hold \"h9\"\n"
+  },
+  {
+   "id": "late-release-balance",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=90s\n2026-03-01T10:01:30Z RELEASE AB-123 4 W1 id=h1\n2026-03-01T10:01:29Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:02:00Z RECV AB-123 1 W1\n2026-03-01T10:03:00Z RELEASE AB-123 3 W1 id=h1\n2026-03-01T10:03:00Z RELEASE AB-123 3 W1 id=h9\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 11 0 11\n",
+   "stderr": "line 3: hold \"h1\" expired at 2026-03-01T10:01:30Z\nline 6: hold \"h1\" expired at 2026-03-01T10:01:30Z\nline 7: unknown hold \"h9\"\n"
+  },
+  {
+   "id": "id-free-at-expiry",
+   "requirements": [
+    "R5",
+    "R7"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1m\n2026-03-01T10:01:00Z HOLD AB-123 10 W1 id=h1\n2026-03-01T10:02:00Z RELEASE AB-123 2 W1 id=h1\n2026-03-01T11:00:00Z RELEASE AB-123 9 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 4\n2026-03-01T10:01:00Z EXPIRE W1 0 10 0\n2026-03-01T10:01:00Z HOLD W1 0 10 10\n2026-03-01T10:02:00Z RELEASE W1 0 10 8\n",
+   "stderr": "line 5: hold \"h1\" has only 8 left\n"
+  },
+  {
+   "id": "id-taken-before-expiry",
+   "requirements": [
+    "R3",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1m\n2026-03-01T10:00:59Z HOLD AB-123 1 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 4 6\n",
+   "stderr": "line 3: hold \"h1\" already open (line 2)\n"
+  },
+  {
+   "id": "ship-from-hold-history",
+   "requirements": [
+    "R2",
+    "R7"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 2 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W2 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W1 hold=h2\n2026-03-01T10:03:00Z SHIP AB-123 1 W1 hold=h1\n2026-03-01T10:04:00Z HOLD AB-123 4 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 6\n2026-03-01T10:01:00Z SHIP W1 -5 5 1\n2026-03-01T10:03:00Z SHIP W1 -1 4 0\n2026-03-01T10:04:00Z HOLD W1 0 4 4\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nline 5: hold \"h1\" has only 1 left\nline 6: hold \"h1\" is for AB-123 at W1\nline 7: unknown hold \"h2\"\n"
+  },
+  {
+   "id": "ship-from-hold-balance",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 2 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W2 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W1 hold=h2\n2026-03-01T10:03:00Z SHIP AB-123 1 W1 hold=h1\n2026-03-01T10:04:00Z HOLD AB-123 4 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 4 4 0\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nline 5: hold \"h1\" has only 1 left\nline 6: hold \"h1\" is for AB-123 at W1\nline 7: unknown hold \"h2\"\n"
+  },
+  {
+   "id": "ship-from-hold-report",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 2 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W2 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W1 hold=h2\n2026-03-01T10:03:00Z SHIP AB-123 1 W1 hold=h1\n2026-03-01T10:04:00Z HOLD AB-123 4 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "2026-03-01 AB-123 received=10 shipped=6 adjusted=0 moved=0\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nline 5: hold \"h1\" has only 1 left\nline 6: hold \"h1\" is for AB-123 at W1\nline 7: unknown hold \"h2\"\n"
+  },
+  {
+   "id": "ship-from-hold-find",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "kind=SHIP"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1\n2026-03-01T10:01:00Z SHIP AB-123 5 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 2 W1 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W2 hold=h1\n2026-03-01T10:02:00Z SHIP AB-123 1 W1 hold=h2\n2026-03-01T10:03:00Z SHIP AB-123 1 W1 hold=h1\n2026-03-01T10:04:00Z HOLD AB-123 4 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "4: 2026-03-01T10:01:00Z SHIP AB-123 5 W1 hold=h1\n8: 2026-03-01T10:03:00Z SHIP AB-123 1 W1 hold=h1\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nline 5: hold \"h1\" has only 1 left\nline 6: hold \"h1\" is for AB-123 at W1\nline 7: unknown hold \"h2\"\n"
+  },
+  {
+   "id": "ship-from-expired-hold",
+   "requirements": [
+    "R2",
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 6 W1 id=h1 ttl=2h\n2026-03-01T11:00:00Z SHIP AB-123 2 W1 hold=h1\n2026-03-01T12:00:00Z SHIP AB-123 1 W1 hold=h1\n2026-03-01T12:00:00Z SHIP AB-123 8 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 6\n2026-03-01T11:00:00Z SHIP W1 -2 8 4\n2026-03-01T12:00:00Z EXPIRE W1 0 8 0\n2026-03-01T12:00:00Z SHIP W1 -8 0 0\n",
+   "stderr": "line 4: hold \"h1\" expired at 2026-03-01T12:00:00Z\n"
+  },
+  {
+   "id": "expiries-in-order",
+   "requirements": [
+    "R1",
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:00:00Z HOLD AB-123 3 W2 id=b ttl=2d\n2026-03-01T10:00:00Z HOLD AB-123 2 W1 id=a ttl=48h\n2026-03-01T12:00:00Z HOLD AB-123 1 W1 id=c ttl=30s\n2026-03-04T00:00:00Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z RECV W2 +5 5 0\n2026-03-01T10:00:00Z HOLD W2 0 5 3\n2026-03-01T10:00:00Z HOLD W1 0 10 2\n2026-03-01T12:00:00Z HOLD W1 0 10 3\n2026-03-01T12:00:30Z EXPIRE W1 0 10 2\n2026-03-03T10:00:00Z EXPIRE W2 0 5 0\n2026-03-03T10:00:00Z EXPIRE W1 0 10 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "expiry-through-another-sku",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:00:00Z HOLD AB-123 3 W2 id=b ttl=2d\n2026-03-01T10:00:00Z HOLD AB-123 2 W1 id=a ttl=48h\n2026-03-01T12:00:00Z HOLD AB-123 1 W1 id=c ttl=30s\n2026-03-04T00:00:00Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 10 0 10\nAB-123 W2 5 0 5\nCD-456 W1 1 0 1\n",
+   "stderr": ""
+  },
+  {
+   "id": "expire-is-not-an-event",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:00:00Z HOLD AB-123 3 W2 id=b ttl=2d\n2026-03-01T10:00:00Z HOLD AB-123 2 W1 id=a ttl=48h\n2026-03-01T12:00:00Z HOLD AB-123 1 W1 id=c ttl=30s\n2026-03-04T00:00:00Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "applied=6 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "other-sku-history-has-no-expire",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:00:00Z HOLD AB-123 3 W2 id=b ttl=2d\n2026-03-01T10:00:00Z HOLD AB-123 2 W1 id=a ttl=48h\n2026-03-01T12:00:00Z HOLD AB-123 1 W1 id=c ttl=30s\n2026-03-04T00:00:00Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-04T00:00:00Z RECV W1 +1 1 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "syntax-diagnostics",
+   "requirements": [
+    "R1",
+    "R2",
+    "R8"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=5\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=0m\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=05m\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=5M\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=100000s\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=1h30m\n2026-03-01T10:00:00Z RELEASE AB-123 1 W1 id=a ttl=5m\n2026-03-01T10:00:00Z RECV AB-123 1 W1 hold=a\n2026-03-01T10:00:00Z SHIP AB-123 1 W1 id=a\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=5m ttl=x\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=a ttl=99999d\n2026-03-01T10:00:00Z EXPIRE AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=2 diagnostics=11\n",
+   "stderr": "line 2: bad ttl \"5\"\nline 3: bad ttl \"0m\"\nline 4: bad ttl \"05m\"\nline 5: bad ttl \"5M\"\nline 6: bad ttl \"100000s\"\nline 7: bad ttl \"1h30m\"\nline 8: attribute \"ttl\" not allowed for RELEASE\nline 9: attribute \"hold\" not allowed for RECV\nline 10: attribute \"id\" not allowed for SHIP\nline 11: duplicate attribute \"ttl\"\nline 13: unknown kind \"EXPIRE\"\n"
+  },
+  {
+   "id": "find-prints-ttl",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "kind=HOLD"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 ttl=5m note=x id=h1\n",
+   "exit": 0,
+   "stdout": "2: 2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 note=x ttl=5m\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-expire-kind",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "kind=EXPIRE"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:04:59Z SHIP AB-123 7 W1\n2026-03-01T10:05:00Z SHIP AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: unknown kind \"EXPIRE\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "find-hold-field",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "hold=h1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:04:59Z SHIP AB-123 7 W1\n2026-03-01T10:05:00Z SHIP AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: unknown field \"hold\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "find-ttl-field",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "ttl=5m"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=5m\n2026-03-01T10:04:59Z SHIP AB-123 7 W1\n2026-03-01T10:05:00Z SHIP AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: unknown field \"ttl\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "hold-without-ttl-never-expires",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1\n2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1\n9999-12-31T23:59:59Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 5 5 0\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "expiry-frees-stock-for-move",
+   "requirements": [
+    "R3",
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1\n2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=1s\n2026-03-01T10:00:01Z MOVE AB-123 5 W1>W2\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +5 5 0\n2026-03-01T10:00:00Z HOLD W1 0 5 5\n2026-03-01T10:00:01Z EXPIRE W1 0 5 0\n2026-03-01T10:00:01Z MOVE W1 -5 0 0\n2026-03-01T10:00:01Z MOVE W2 +5 5 0\n",
+   "stderr": ""
+  }
+ ]
+}
