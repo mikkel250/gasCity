@@ -389,9 +389,10 @@ func stubs() (any, error) {
 }
 
 // contract writes one blank declaration per planned declaration. It compiles
-// only if the package declares each name with the planned type. Generic
-// declarations are not checked, and a type defined from a named type is only
-// required to exist.
+// only if the package declares each name with the planned type, as a variable
+// or constant where the plan says so. Generic declarations are not checked, an
+// untyped value may have any type, and a type defined from a named type is
+// only required to exist.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -420,10 +421,15 @@ func contract() (any, error) {
 					if name.Name == "_" {
 						continue
 					}
-					if spec.Type == nil {
-						print(group.Tok.String()+" _ = %s\n", name)
-					} else {
-						print(group.Tok.String()+" _ %s = %s\n", spec.Type, name)
+					switch {
+					case group.Tok == token.CONST && spec.Type == nil:
+						print("const _ = %s\n", name)
+					case group.Tok == token.CONST:
+						print("const _ %s = %s\n", spec.Type, name)
+					case spec.Type == nil: // Only a variable has an address.
+						print("var _ = &%s\n", name)
+					default:
+						print("var _ *%s = &%s\n", spec.Type, name)
 					}
 				}
 			case *ast.TypeSpec:

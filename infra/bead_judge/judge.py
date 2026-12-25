@@ -623,13 +623,16 @@ class Judge:
 
         errors = self.compile_tests(self.export(self.tests, 'submission'))
         missing = self.bead['red']['missing_symbols']
+        stubs, stubbed = self.stubs()
         if errors:
             self.check_missing_symbols(errors, missing)
+            if not stubbed:
+                raise Infrastructure('input:plan', 'the plan declares no symbol that is missing')
+        elif unused := sorted(stubbed & set(missing)):
+            # A test that builds without them can only look at the source text or at older code.
+            raise Quality('red:missing-symbol-unused', f'the test uses none of the planned symbols {unused}')
         else:
             self.fails_twice('submission', None, accepted, 'test-passes-early')
-        stubs, stubbed = self.stubs()
-        if errors and not stubbed:
-            raise Infrastructure('input:plan', 'the plan declares no symbol that is missing')
         if stubs:
             source = self.export(self.tests, 'stubs', stubs)
             if output := self.compile_tests(source):
@@ -656,43 +659,62 @@ class Judge:
             if not name or name not in missing:
                 raise Quality('red:build', f'the build may fail only on the missing symbols {missing}', errors)
 
+    def planned_declarations(self):
+        """Return {directory prefix: declarations} for what the bead produces."""
+        by_directory = {}
+        for item in self.bead['produces']:
+            directory = '' if item['package'] == '.' else f'{item["package"]}/'
+            by_directory.setdefault(directory, []).append(item['declaration'])
+        return by_directory
+
+    @staticmethod
+    def package_sources(commit, directory):
+        """Return a directory's non-test Go files and its package name."""
+        sources = [path for path in commit.go
+                   if path.rpartition('/')[0] == directory.rstrip('/') and not path.endswith('_test.go')]
+        return sources, commit.go[sources[0]]['package'] if sources else directory.rstrip('/').rpartition('/')[2]
+
+    def planned_file(self, command, commit, directory, declarations, known):
+        """Have gosource write a file from declarations, importing what the commit's package imports."""
+        sources, name = self.package_sources(commit, directory)
+        return self.helper(command, {'package': name, 'declarations': declarations, 'known': known,
+                                     'sources': [commit.files[path].decode('ascii') for path in sources]}).encode()
+
     def stubs(self):
         """Return files with zero-value versions of what the plan adds to the parent, and the symbols in them."""
-        by_package, stubbed = {}, set()
-        for item in self.bead['produces']:
-            by_package.setdefault(item['package'], []).append(item['declaration'])
+        stubbed, checks, known = set(), {}, None
         existing = {(self.package(path), name) for path, parsed in self.parent.go.items()
                     if not path.endswith('_test.go') for name in parsed['symbols']}
-
-        def sources_in(directory):
-            sources = [path for path in self.parent.go
-                       if path.rpartition('/')[0] == directory and not path.endswith('_test.go')]
-            return sources, self.parent.go[sources[0]]['package'] if sources else directory.rpartition('/')[2]
-
         # Create the declared files too, so a test cannot pass or fail on their presence alone.
-        files = {path: f'package {sources_in(path.rpartition("/")[0])[1]}\n'.encode() if path.endswith('.go') else b'\n'
-                 for path in self.declared - self.parent.entries.keys()}
-        for package, declarations in by_package.items():
-            directory = '' if package == '.' else f'{package}/'
-            sources, name = sources_in(directory.rstrip('/'))
+        files = {path: f'package {self.package_sources(self.parent, path.rpartition("/")[0])[1]}\n'.encode()
+                 if path.endswith('.go') else b'\n' for path in self.declared - self.parent.entries.keys()}
+        for directory, declarations in self.planned_declarations().items():
             symbols = preflight.parse_go({item: {'Declaration': item} for item in declarations})
             new = [item for item in declarations
                    if not all((self.package(directory + 'x'), name) in existing for name in symbols[item]['symbols'])]
             stubbed.update(name for item in new for name in symbols[item]['symbols'])
             if not new:
                 continue
-            files[f'{directory}judge_stub_{secrets.token_hex(8)}.go'] = self.helper('stubs', {
-                'package': name, 'declarations': new, 'known': self.known_packages(),
-                'sources': [self.parent.files[path].decode('ascii') for path in sources]}).encode()
+            known = known or self.known_packages(self.parent)
+            # Stubs go in a file the bead creates, where an implementer would put them, so a test
+            # that searches the source text for a declaration finds it and passes on the stub.
+            created = sorted(path for path in files if path.endswith('.go') and not path.endswith('_test.go')
+                             and path.rpartition('/')[0] == directory.rstrip('/'))
+            target = created[0] if created else f'{directory}judge_stub_{secrets.token_hex(8)}.go'
+            files[target] = self.planned_file('stubs', self.parent, directory, new, known)
+            checks[f'{directory}judge_contract_{secrets.token_hex(8)}.go'] = self.planned_file(
+                'contract', self.parent, directory, new, known)
         if files:
-            # A stub that cannot compile alone is a plan fault, not a test fault.
-            if output := self.compile(self.export(self.parent, 'stub-check', files), 'build', '-mod=readonly',
-                                      '-buildvcs=false', '-o', f'{self.scratch("stub-packages")}/', './...'):
+            # Stubs that cannot compile alone, or that fail the check green will apply to the
+            # implementation, are a plan fault, not a test fault.
+            if output := self.compile(self.export(self.parent, 'stub-check', {**files, **checks}), 'build',
+                                      '-mod=readonly', '-buildvcs=false', '-o', f'{self.scratch("stub-packages")}/',
+                                      './...'):
                 raise Infrastructure('input:plan', 'the planned declarations do not compile at the parent', output)
         return files, stubbed
 
-    def known_packages(self):
-        source = self.export(self.parent, 'packages')
+    def known_packages(self, commit):
+        source = self.export(commit, 'packages')
         status, out, err = self.tool(self.go, 'list', '-mod=readonly', '-f', '{{.Name}} {{.ImportPath}}',
                                      'std', './...', cwd=source)
         if status:
@@ -776,6 +798,7 @@ class Judge:
         if output := self.compile(source, 'build', '-mod=readonly', '-buildvcs=false',
                                   '-o', f'{self.scratch("packages")}/', './...') or self.compile_tests(source):
             raise Quality('green:build', 'the commit does not compile', output)
+        self.check_produced()
         suite = self.suite_run_twice_if_slow(source)
         if suite.timed_out:
             raise Quality('green:test-timeout', f'the suite did not finish within {SUITE_TIMEOUT}', suite.output)
@@ -785,6 +808,21 @@ class Judge:
             raise Quality('green:modifies-checkout', f'the tests changed files in the checkout: {changed}')
         self.check_control(expected)
         self.compare_commands()
+
+    def check_produced(self):
+        """Refuse a commit that lacks a planned declaration or gives it another type.
+
+        A later bead's test is written against the plan, so its author would be blamed.
+        """
+        planned = self.planned_declarations()
+        if not planned:
+            return
+        known = self.known_packages(self.candidate)
+        checks = {f'{directory}judge_contract_{secrets.token_hex(8)}.go': self.planned_file(
+            'contract', self.candidate, directory, declarations, known) for directory, declarations in planned.items()}
+        if output := self.compile(self.export(self.candidate, 'produced', checks), 'build', '-mod=readonly',
+                                  '-buildvcs=false', '-o', f'{self.scratch("produced-packages")}/', './...'):
+            raise Quality('green:produces', 'a planned declaration is missing or has another type', output)
 
     def check_control(self, expected):
         """Prove the suite can still report a failure, by adding a test that must fail."""
@@ -816,23 +854,42 @@ class Judge:
             if not program.is_file():
                 raise Infrastructure('infra:build', 'go build wrote no program')
             programs.append(program)
-        for args, stdin in invocations(self.beads, self.bead, random.Random(self.seed)):
-            expected, actual = (self.invoke(program, args, stdin) for program in programs)
+        # The parent runs beside the candidate, so a slow machine slows both.
+        spent = [0.0, 0.0]
+
+        def both(args, stdin, held):
+            results = []
+            for index, program in enumerate(programs):
+                started = time.monotonic()
+                results.append(self.invoke(program, args, stdin, held))
+                spent[index] += time.monotonic() - started
+            return results
+
+        for args, stdin, held in invocations(self.beads, self.bead, random.Random(self.seed)):
+            expected, actual = both(args, stdin, held)
+            if spent[1] > max(CLI_SECONDS, CLI_SLOWDOWN * spent[0]):
+                raise Quality('green:cli-slow', f'the program took {spent[1]:.0f} seconds on calls that took the '
+                              f"parent's {spent[0]:.0f}; the limit is {CLI_SECONDS} seconds or {CLI_SLOWDOWN} times")
             if expected is None:
+                if held:
+                    continue  # The parent waits for input here, so there is nothing to compare.
                 raise Infrastructure('green:cli-parent', f'the parent did not finish for {list(args)!r}')
             if actual == expected:
                 continue
-            if [self.invoke(program, args, stdin) for program in programs] != [expected, actual]:
+            # A parent that changes its answer, or a candidate that matches once, shows nothing about the commit.
+            again = both(args, stdin, held)
+            if again[0] != expected or again[1] == expected:
                 raise Infrastructure('green:cli-unstable', f'results for {list(args)!r} differ between runs')
-            raise Quality('green:cli-changed', f'undeclared change for arguments {list(args)!r}',
+            waiting = ', with stdin left open' if held else ''
+            raise Quality('green:cli-changed', f'undeclared change for arguments {list(args)!r}{waiting}',
                           f'stdin {stdin!r}\n(status, stdout, stderr)\nexpected {expected!r}\nactual   {actual!r}\n')
 
-    def invoke(self, program, args, stdin):
+    def invoke(self, program, args, stdin, held=False):
         """Return status and both streams, or None if the program did not finish."""
         home, temp = self.private_dirs()
         try:
             result = run([str(program), *args], cwd=temp, env=self.environment(home, temp), seconds=5,
-                         limit=CLI_OUTPUT_LIMIT, stdin=stdin)
+                         limit=CLI_OUTPUT_LIMIT, stdin=stdin, hold_stdin=held, until=self.until)
         except (TimedOut, OutputLimit):
             return None
         if result[0] == -signal.SIGKILL:
@@ -845,10 +902,12 @@ def names(tests):
 
 
 def invocations(beads, bead, rng):
-    """Yield (arguments, stdin) pairs the bead must leave unchanged.
+    """Yield (arguments, stdin, held) calls the bead must leave unchanged.
 
     Flags come from the plan. The rest are generic: codes, common flags and
-    aliases a careless implementation might also accept.
+    aliases a careless implementation might also accept. held leaves stdin
+    open after its content, as a terminal does, so a program that newly reads
+    all of stdin first is seen to wait.
     """
     def code():
         letters = ''.join(rng.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ') for _ in range(2))
@@ -881,9 +940,12 @@ def invocations(beads, bead, rng):
     mixed = f'{code()}\nbad\n\n{code()}\r\n{code().lower()}\n{code()}'.encode()
     for call in dict.fromkeys(calls):
         if call not in declared:
-            yield call, mixed
+            yield call, mixed, False
             if call in planned:
-                yield from ((call, item) for item in (b'', f'{code()}\n{code()}\n'.encode(), b'\n', b'bad'))
+                yield from ((call, item, False) for item in (b'', f'{code()}\n{code()}\n'.encode(), b'\n', b'bad'))
+    for call in ((), (valid[0],), ('bad',)):
+        if call not in declared:
+            yield call, mixed, True
 
 
 def shorten(value, limit):
