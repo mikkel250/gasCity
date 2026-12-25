@@ -6,6 +6,7 @@ requested, 2 cannot review (a human must look), 3 the review failed, 4 the
 review failed on a provider, quota or model error and the caller must stop.
 """
 import argparse
+import contextlib
 import csv
 import hashlib
 import io
@@ -27,7 +28,6 @@ from infra.reviewer import findings as review_findings  # noqa: E402
 from infra.reviewer import packet as review_packet  # noqa: E402
 from infra.reviewer.repro import command_sandbox  # noqa: E402
 
-CHECKOUT = Path(__file__).resolve().parents[2]
 PROMPT_TEMPLATE = Path(__file__).with_name('prompt-v1.txt')
 DEFAULT_TIMEOUT_SECONDS = 300
 VERSION_TIMEOUT_SECONDS = 60
@@ -42,10 +42,14 @@ VOLUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 MODEL = re.compile(r'[a-z0-9][a-z0-9.-]*')
 # Wording is unverified against a live quota stop, so the match is broad. A
 # match only ever stops work; it never turns a failure into a result.
+# The gaps are bounded so that one long line cannot stall the search.
 PROVIDER_ERROR = re.compile(
     r'usage limit|quota|rate.?limit|too many requests|\b429\b|billing|payment'
-    r'|model\b[^\n]*\b(?:unavailable|not available|not found|unknown|invalid|unsupported)'
-    r'|(?:unavailable|unknown|invalid|unsupported)\b[^\n]*\bmodel', re.I)
+    r'|model\b[^\n]{0,200}\b(?:unavailable|not available|not found|unknown|invalid|unsupported)'
+    r'|(?:unavailable|unknown|invalid|unsupported)\b[^\n]{0,200}\bmodel', re.I)
+# Stream events that can quote the packet, so their words say nothing about the provider.
+CONTENT_EVENTS = ('user', 'assistant', 'thinking', 'tool_call')
+CONTENT_LINE = re.compile(r'\{\s*"type"\s*:\s*"(?:%s)"' % '|'.join(CONTENT_EVENTS))
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -153,17 +157,37 @@ def cli_version(args, scratch):
     return version
 
 
-def stream_events(path):
-    events = []
+def read_stream(path):
+    """The stream's events, and the lines that are not events."""
+    events, other = [], []
     with open(path, encoding='utf-8', errors='replace') as stream:
         for line in stream:
             try:
                 event = json.loads(line)
             except (ValueError, RecursionError):
-                continue
+                event = None
             if isinstance(event, dict):
                 events.append(event)
-    return events
+            elif not CONTENT_LINE.match(line):  # not an event cut off mid-line
+                other.append(line)
+    return events, other
+
+
+def event_complaint(event, result):
+    """The part of one event that could carry a provider error, or ''."""
+    kind = event.get('type')
+    if kind in CONTENT_EVENTS or (kind == 'system' and event.get('subtype') == 'init'):
+        return ''
+    # Counts, timings and IDs can read as 429. The final answer is judged on its own.
+    return json.dumps({key: value for key, value in event.items()
+                       if key != 'usage' and not key.endswith(('_id', '_ms'))
+                       and not (event is result and key == 'result')}, ensure_ascii=False)
+
+
+def is_review_text(text):
+    """Whether the result text reads as a review, valid or not, rather than an error."""
+    body = text.strip().removeprefix('```json').removeprefix('```').lstrip()
+    return body.startswith('{') and ('"coverage"' in body or '"findings"' in body)
 
 
 def token_counts(usage):
@@ -185,34 +209,36 @@ def attempt(args, prompt_file, output, number, record):
             status = run_container(review_command(name, args, prompt_file), name, stdout, stderr, args.timeout)
         entry['duration_ms'] = round((time.monotonic() - started) * 1000)
         entry['exit_code'] = status
-        if status is None:
-            raise Failed('timeout')
-        events = stream_events(output / entry['stream'])
+        # Stops are judged first: a timeout or a failed exit must not hide one.
+        events, other = read_stream(output / entry['stream'])
         result = next((event for event in reversed(events) if event.get('type') == 'result'), {})
         entry['tokens'] = token_counts(result.get('usage'))
         text = result.get('result')
-        with open(output / entry['stderr'], encoding='utf-8', errors='replace') as stderr:
-            complaint = stderr.read(65536)
         failed = status != 0 or result.get('is_error') not in (None, False)
-        if failed and isinstance(text, str):
-            complaint += '\n' + text
-        if PROVIDER_ERROR.search(complaint):
+        with open(output / entry['stderr'], encoding='utf-8', errors='replace') as stderr:
+            complaints = [stderr.read(), *other]
+        complaints.extend(event_complaint(event, result) for event in events)
+        # An error reported as an ordinary answer must not earn a rerun.
+        if isinstance(text, str) and (failed or not is_review_text(text)):
+            complaints.append(text)
+        if any(PROVIDER_ERROR.search(complaint) for complaint in complaints):
             raise Failed('provider_error', stop=True)
-        if failed:
-            raise Failed('cli_exit' if status else 'cli_error')
         models = [event.get('model') for event in events
                   if event.get('type') == 'system' and event.get('subtype') == 'init']
-        if len(models) != 1 or not isinstance(models[0], str) or not models[0].strip():
+        named = len(models) == 1 and isinstance(models[0], str) and bool(models[0].strip())
+        if named:
+            entry['reported_model'] = models[0]
+            if models[0] != args.reported_model:
+                # Another model answered. More calls would spend an unapproved route.
+                raise Failed('model_mismatch', stop=True)
+        if status is None:
+            raise Failed('timeout')
+        if failed:
+            raise Failed('cli_exit' if status else 'cli_error')
+        if not named:
             raise Failed('model_missing')
-        entry['reported_model'] = models[0]
-        if models[0] != args.reported_model:
-            # Another model answered. More calls would spend an unapproved route.
-            raise Failed('model_mismatch', stop=True)
         if not isinstance(text, str):
             raise review_findings.InvalidOutput('invalid_output', 'the stream has no result text')
-        if PROVIDER_ERROR.search(text) and not text.lstrip().startswith('{'):
-            # An error reported as an ordinary answer must not earn a rerun.
-            raise Failed('provider_error', stop=True)
         output_json = review_findings.parse(text)
         if output_json['status'] == 'reviewed':
             review_findings.check_coverage(output_json, record['requirements'])
@@ -263,14 +289,16 @@ def review(args, output, record):
         record.update(review_findings.post_process(answer, packet, sandbox))
     except review_findings.ReproFailed:
         raise Failed('repro_failed') from None
-    record['status'] = 'reviewed'
+    if record['verdict'] is None:
+        record.update(status='cannot_review', reason='unresolved_requirement')
+    else:
+        record['status'] = 'reviewed'
 
 
 def new_output_directory(path):
     try:
         parent = path.parent.resolve(strict=True)
-        # Compare directory identity, not spelling (e.g. case-folded APFS).
-        inside = any(directory.samefile(CHECKOUT) for directory in (parent, *parent.parents))
+        inside = review_packet.inside_checkout(parent)
         if not inside:
             (parent / path.name).mkdir(mode=0o700)
     except OSError:
@@ -342,6 +370,9 @@ def main(argv=None):
             record.update(reason=exc.reason, stop=exc.stop, **({'detail': exc.detail} if exc.detail else {}))
         except (OSError, subprocess.SubprocessError):
             record.update(reason='infra_error')
+        except Exception as exc:
+            # An uncaught exception would exit 1, which means "changes requested".
+            record.update(status='review_failed', reason='internal_error', detail=type(exc).__name__)
         record['tokens'] = total_tokens(record['attempts'])
         record['duration_ms'] = sum(entry['duration_ms'] or 0 for entry in record['attempts'])
         if record['status'] != 'reviewed':
@@ -354,6 +385,14 @@ def main(argv=None):
                 handle.write('\n')
     except Failed as exc:  # a stop signal while recording
         record.update(status='review_failed', reason=exc.reason, stop=True, verdict=None)
+    except Exception:  # findings.json could not be written
+        record.update(status='review_failed', verdict=None)
+        if not record['stop']:  # keep the reason for a stop
+            record['reason'] = 'internal_error'
+        if output is not None:
+            with contextlib.suppress(OSError):
+                (output / 'findings.json').unlink(missing_ok=True)
+            output = None
     summary = {key: record.get(key) for key in ('schema', 'status', 'reason', 'stop', 'verdict')}
     if record.get('reason') == 'invalid_arguments':
         summary['detail'] = record.get('detail', '')

@@ -43,8 +43,9 @@ steps = json.loads((state / 'scenario.json').read_text())
 number = len(list(state.glob('prompt-*.txt'))) + 1
 (state / f'prompt-{number}.txt').write_text(prompt if prompt is not None else '', encoding='utf-8')
 step = steps[number - 1]
-time.sleep(step.get('sleep', 0))
 for line in step.get('lines', []):
     print(line, flush=True)
 sys.stderr.write(step.get('stderr', ''))
+sys.stderr.flush()
+time.sleep(step.get('sleep', 0))  # after the output: a CLI can report an error and then hang
 raise SystemExit(step.get('exit', 0))

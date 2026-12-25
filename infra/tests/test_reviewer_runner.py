@@ -1,6 +1,8 @@
 """Reviewer runner checks with a fake `docker` and CLI. No container, no model, no login."""
+import contextlib
 import csv
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from infra.reviewer import packet, review
 from infra.tests.reviewer import fixture
@@ -214,6 +217,113 @@ class RunnerTests(unittest.TestCase):
                 # A second step exists, so a rerun would succeed and be seen.
                 self.assert_failed(self.run_review(quota, answered()), 'provider_error', status=4)
 
+    def test_quota_error_on_stdout_stops_without_a_rerun(self):
+        init = json.dumps(INIT)
+        error = json.dumps({'type': 'error', 'message': 'You have hit your usage limit'})
+        body = json.dumps({'error': {'code': 429, 'message': 'slow down'}})
+        for label, quota in {
+            'error event, exit 0': {'lines': [init, error]},
+            'error event, exit 1': {'lines': [init, error], 'exit': 1},
+            'numeric code in an event': {'lines': [init, json.dumps({'type': 'error', 'code': 429})]},
+            'plain text, exit 0': {'lines': [init, QUOTA.strip()]},
+            'plain text, exit 1': {'lines': [QUOTA.strip()], 'exit': 1},
+            'error field on the result': {'lines': [init, json.dumps(
+                {'type': 'result', 'subtype': 'error', 'is_error': True, 'error': 'rate limit exceeded'})]},
+            'JSON error body as the answer': step(body),
+            'fenced JSON error body': step(f'```json\n{body}\n```'),
+            'far into stderr': {'lines': [init], 'stderr': 'progress\n' * 9000 + QUOTA, 'exit': 1},
+        }.items():
+            with self.subTest(label):
+                self.setUp()
+                self.assert_failed(self.run_review(quota, answered()), 'provider_error', status=4)
+
+    def test_one_long_line_does_not_stall_the_error_search(self):
+        code = ('from infra.reviewer import review\n'
+                'assert not review.PROVIDER_ERROR.search("model unknow " * 100000)\n')
+        subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, timeout=30, check=True)
+
+    def test_packet_words_quoted_by_the_cli_are_not_a_quota_error(self):
+        words = 'the spec sets a rate limit and a payment quota'
+        clean = answered()
+        clean['lines'][1:1] = [
+            *(json.dumps({'type': kind, 'message': words}) for kind in ('user', 'assistant', 'thinking', 'tool_call')),
+            '{"type":"assistant","message":"usage limit',  # cut off mid-line
+            json.dumps({'type': 'status', 'session_id': 'x-429-y', 'duration_ms': 429, 'usage': {'quota': 429}}),
+        ]
+        code, summary, _ = self.run_review(clean)
+        self.assertEqual((code, summary['verdict']), (0, 'no_changes_requested'))
+
+    def test_review_that_mentions_quota_is_judged_as_a_review(self):
+        mentions = fixture.finding(line=429, title='The quota and payment limit is off by one')
+        code, summary, _ = self.run_review(answered(mentions))
+        self.assertEqual((code, summary['verdict']), (1, 'request_changes'))
+        self.setUp()
+        fenced = step('```json\n' + json.dumps(fixture.answer(mentions)) + '\n```')
+        code, summary, record = self.run_review(fenced, answered(mentions))
+        self.assertEqual((code, summary['verdict']), (1, 'request_changes'))
+        self.assertEqual([entry['outcome'] for entry in record['attempts']], ['invalid_output', 'ok'])
+
+    def test_timeout_or_failed_exit_does_not_hide_a_stop(self):
+        other = [json.dumps({**INIT, 'model': 'Other'})]
+        for label, fake, reason, timeout in (
+                ('quota then hang', {'lines': [json.dumps(INIT)], 'stderr': 'Error: HTTP 429\n', 'sleep': 60},
+                 'provider_error', '2'),
+                ('other model, exit 1', {'lines': other, 'exit': 1}, 'model_mismatch', '20'),
+                ('other model, hang', {'lines': other, 'sleep': 60}, 'model_mismatch', '2')):
+            with self.subTest(label):
+                self.setUp()
+                record = self.assert_failed(self.run_review(fake, answered(), timeout=timeout), reason, status=4)
+                if reason == 'model_mismatch':
+                    self.assertEqual(record['attempts'][0]['reported_model'], 'Other')
+
+    def test_unmet_requirement_without_a_finding_is_not_a_clean_review(self):
+        unmet = fixture.answer()
+        unmet['coverage'][1]['result'] = 'not_met'
+        code, summary, record = self.run_review(step(json.dumps(unmet)))
+        self.assertEqual((code, summary['status'], summary['reason'], summary['verdict']),
+                         (2, 'cannot_review', 'unresolved_requirement', None))
+        self.assertEqual(record['unresolved_requirements'], ['R2'])
+
+    def run_main(self):
+        """Run main() in this process, so that a fault can be injected into it."""
+        arguments = self.command()[3:]  # without the interpreter, -I and the script
+        handlers = {stop: signal.getsignal(stop) for stop in review.STOP_SIGNALS}
+        stdout = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout):
+                status = review.main(arguments)
+        finally:
+            for stop, handler in handlers.items():
+                signal.signal(stop, handler)
+        return status, json.loads(stdout.getvalue())
+
+    def test_runner_crash_is_not_a_request_for_changes(self):
+        with mock.patch.object(review, 'review', side_effect=RuntimeError('boom')):
+            status, summary = self.run_main()
+        self.assertEqual((status, summary['status'], summary['reason'], summary['verdict']),
+                         (3, 'review_failed', 'internal_error', None))
+        record = json.loads(Path(summary['findings']).read_text())
+        self.assertEqual((record['reason'], record['detail']), ('internal_error', 'RuntimeError'))
+
+    def test_findings_that_cannot_be_written_are_a_failure(self):
+        def changes_requested(_args, _output, record):
+            record.update(status='reviewed', verdict='request_changes')
+
+        def stopped(_args, _output, _record):
+            raise review.Failed('provider_error', stop=True)
+
+        for label, fake, expected in (('after a verdict', changes_requested, (3, 'internal_error')),
+                                      ('after a stop', stopped, (4, 'provider_error'))):
+            with self.subTest(label):
+                self.setUp()
+                with mock.patch.object(review, 'review', fake), \
+                        mock.patch.object(review.json, 'dump', side_effect=OSError(28, 'No space left')):
+                    status, summary = self.run_main()
+                self.assertEqual((status, summary['reason']), expected)
+                self.assertEqual((summary['status'], summary['verdict'], summary['findings']),
+                                 ('review_failed', None, None))
+                self.assertFalse((self.output / 'findings.json').exists())
+
     def test_oversized_packet_cannot_be_reviewed_and_calls_nothing(self):
         big = {'schema': 1, 'bead': 'B1', 'requirements': ['R1'], 'files': [
             {'source': 'spec', 'path': 'spec.md', 'text': fixture.SPEC},
@@ -299,8 +409,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(login, ['type=volume', 'source=review-test_city-home',
                                  'volume-subpath=.config/cursor/auth.json',
                                  'target=/home/factory/.config/cursor/auth.json', 'readonly', 'volume-nocopy'])
-        for flag in ('--rm', '--read-only', '--pull', '--cap-drop', '--security-opt'):
-            self.assertIn(flag, call)
+        for container in (version, call):
+            self.assertIn('--rm', container)
+            self.assertIn('--read-only', container)
+            for flag, value in (('--pull', 'never'), ('--cap-drop', 'ALL'),
+                                ('--security-opt', 'no-new-privileges'), ('--user', '10001:10001')):
+                self.assertEqual([container[index + 1] for index, item in enumerate(container) if item == flag],
+                                 [value], flag)
+            self.assertNotIn('--cap-add', container)
         text = ' '.join(call)
         for forbidden in ('-v', '--volume', '--volumes-from', '--privileged', '--env', '--env-file', '-e'):
             self.assertNotIn(forbidden, call)
@@ -372,6 +488,10 @@ class RunnerTests(unittest.TestCase):
                 *loaded['files'], {'source': 'code', 'path': 'cases.txt', 'text': suite}]}), 'oracle_file'),
             'transcript added by hand': (packet.canonical({**loaded, 'files': [
                 *loaded['files'], {'source': 'code', 'path': 'worker.jsonl', 'text': 'x\n'}]}), 'transcript'),
+            'requirement that is a list': (packet.canonical({**loaded, 'requirements': [['R1']]}), 'invalid_packet'),
+            'requirement that is an object': (packet.canonical({**loaded, 'requirements': [{}]}), 'invalid_packet'),
+            'lone surrogate': (json.dumps({**loaded, 'files': [
+                *loaded['files'], {'source': 'code', 'path': 'a.txt', 'text': '\ud800'}]}).encode(), 'invalid_packet'),
         }
         for label, (data, reason) in cases.items():
             with self.subTest(label):
@@ -409,7 +529,9 @@ class RunnerTests(unittest.TestCase):
         summary = json.loads(stdout)
         self.assertEqual((child.returncode, summary['status'], summary['reason'], summary['stop'], summary['verdict']),
                          (4, 'review_failed', 'interrupted', True, None))
-        self.assertIn('rm', [call[0] for call in self.calls()])
+        # Not just any removal: the version check's container is always removed too.
+        name = self.review_calls()[0][self.review_calls()[0].index('--name') + 1]
+        self.assertIn(['rm', '-f', name], self.calls())
 
 
 if __name__ == '__main__':

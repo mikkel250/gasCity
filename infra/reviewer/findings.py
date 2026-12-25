@@ -148,10 +148,13 @@ def check_coverage(output, requirements):
 def post_process(output, packet, sandbox):
     """Apply steps 3 to 7 to a validated output with complete coverage.
 
+    The verdict is None when a person must look: nothing requests changes, yet
+    a requirement is "not_met" and no standing finding names it.
+
     `sandbox` follows repro.py, or is None when no sandbox is configured; a
     repro is then recorded as not run and the finding stands on its quote.
     """
-    findings = []
+    findings, standing = [], set()
     for reported in output['findings']:
         finding = dict(reported)
         evidence = finding['evidence']
@@ -178,6 +181,8 @@ def post_process(output, packet, sandbox):
         if finding['fix_complexity'] == 'Routine' and not finding['specific_fix'].strip():
             finding['fix_complexity'] = 'Complex'
         stands = finding['quote_found'] and finding['repro_result'] != 'not_reproduced'
+        if stands:
+            standing.add(finding['requirement'])
         finding['requests_changes'] = stands and (
             finding['severity'] == 'P0' or (finding['severity'] == 'P1' and finding['confidence'] >= 75))
         if not finding['quote_found']:
@@ -190,8 +195,16 @@ def post_process(output, packet, sandbox):
             # P0 and P1 wait for triage and the fix round, which record fixed or declined.
             disposition = {'state': 'pending', 'reason': ''}
         finding['disposition'] = disposition
+    # "not_met" that no standing finding explains contradicts a clean verdict.
+    unresolved = [item['requirement'] for item in output['coverage']
+                  if item['result'] == 'not_met' and item['requirement'] not in standing]
+    if any(f['requests_changes'] for f in findings):
+        verdict = 'request_changes'
+    else:
+        verdict = None if unresolved else 'no_changes_requested'
     return {
-        'verdict': 'request_changes' if any(f['requests_changes'] for f in findings) else 'no_changes_requested',
+        'verdict': verdict,
+        'unresolved_requirements': unresolved,
         'coverage': output['coverage'],
         'findings': findings,
         'counts': {

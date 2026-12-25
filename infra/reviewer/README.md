@@ -22,15 +22,15 @@ python3 -I infra/reviewer/packet.py --spec "$task/spec.md" --plan "$task/plan.js
   --base "$base_export" --candidate "$candidate_export" --output "$private/packets"
 ```
 
-`--base` and `--candidate` are clean exports of the two commits: directories of regular files, with no `.git`, links or special files. The caller must verify that each export is the commit it claims. `--output` must not exist yet; it is created with mode `0700`.
+`--base` and `--candidate` are clean exports of the two commits: directories of regular files, with no `.git`, links or special files. The caller must verify that each export is the commit it claims. `--output` must not exist yet and must be outside this checkout; it is created with mode `0700`.
 
 The command prints one JSON line. Exit 0 is `built`, 2 is `cannot_review` (a human must look), 3 is `refused`. Nothing is written unless it exits 0.
 
-A packet holds `spec.md`; each bead's ID, title, criteria, `files` and `test_files` from the plan; one numbered diff per changed file; the full text of every changed file at the candidate; the plan's test files; and the unchanged files the plan lists under `reads`. It holds nothing else from the plan: no `traps`, `keep` or `red`.
+A packet holds `spec.md`; each bead's ID, title, criteria, `files` and `test_files` from the plan; one numbered diff per changed file; the full text of every changed file at the candidate; the plan's test files; and the unchanged files the plan lists under `reads`. A change to a file's executable bit is a change, shown as mode lines in its diff. A `reads` path that neither tree has is refused (`missing_read_file`). It holds nothing else from the plan: no `traps`, `keep` or `red`.
 
-- **Size.** The text sent to the model is at most 96 KiB. A larger change is split into one packet per bead (`packet-<bead>.json`). If one bead is still too large, or a changed file belongs to no bead, the result is `cannot_review`. Nothing is ever cut.
-- **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused with `gate_file`, `oracle_file` or `transcript`, before any size decision. A file is judged by its name (`suite.json`, `reference.patch`, `seed.patch`, `wrong/`, `.gc`, `.beads`, agent directories, `*.jsonl`) and by its content (oracle cases, an oracle or gate verdict, a findings file, a stream of events). The content check is a guard against mistakes, not proof: a gate result retyped as prose would pass it. Only files that would enter the packet are judged, so an unchanged file that the plan does not name is neither refused nor included.
-- **Same inputs, same bytes.** A packet is canonical JSON. `review.py` refuses one that was edited or reformatted.
+- **Size.** The text sent to the model is at most 96 KiB. A larger change is split into one packet per bead (`packet-<bead>.json`). If one bead is still too large, or a changed file belongs to no bead, or a bead changed none of its files, the result is `cannot_review`. Nothing is ever cut. A file with very many repeated lines gets a diff that is complete but may not be the shortest.
+- **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused with `gate_file`, `oracle_file` or `transcript`, before any size decision. A file is judged by its name (`suite.json`, `reference.patch`, `seed.patch`, `wrong/`, `.gc`, `.beads`, agent directories, `*.jsonl`) and by its content (oracle cases, an oracle or gate verdict including the gate script's `red.json` and `green.json`, a findings file, a stream of events, even one cut off mid-line). The content check is a guard against mistakes, not proof: a gate result retyped as prose would pass it. Only files that would enter the packet are judged, so an unchanged file that the plan does not name is neither refused nor included.
+- **Same inputs, same bytes.** A packet is canonical JSON. `review.py` refuses one that is not in that form, such as a reformatted one. It does not detect an edit that keeps the form; compare `packet_sha256` with the hash `packet.py` printed.
 
 ## Review a packet
 
@@ -53,11 +53,11 @@ The command prints one JSON line and writes `findings.json`, `stream-<n>.jsonl` 
 |---:|---|---|
 | 0 | `reviewed` | Verdict `no_changes_requested` |
 | 1 | `reviewed` | Verdict `request_changes`: a P0, or a P1 with confidence of at least 75, survived |
-| 2 | `cannot_review` | The packet is too large, or the reviewer declined. Flag for a human |
+| 2 | `cannot_review` | The packet is too large, the reviewer declined, or `unresolved_requirement`: a requirement is `not_met`, no standing finding names it and nothing requests changes. Flag for a human |
 | 3 | `review_failed` | No usable answer. `reason` says why |
 | 4 | `review_failed`, `stop: true` | Stop the whole run and keep the evidence: do not rerun or try another model |
 
-A failed review has `verdict: null` and no `findings` or `coverage`.
+A failed review has `verdict: null` and no `findings` or `coverage`. An `unresolved_requirement` result also has `verdict: null`, but keeps both, with `unresolved_requirements`, for the person who looks.
 
 | Reason | Exit | Cause |
 |---|---:|---|
@@ -65,10 +65,13 @@ A failed review has `verdict: null` and no `findings` or `coverage`.
 | `model_missing` | 3 | The stream does not report exactly one model |
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro` |
+| `internal_error` | 3 | The runner itself crashed or could not write `findings.json`; a call may already have been made |
 | `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `invalid_arguments`, `infra_error` | 3 | Nothing was sent to the model |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
 | `model_mismatch` | 4 | A model other than `--reported-model` answered |
 | `cleanup_failed`, `interrupted` | 4 | A container may still be running; `detail` names it |
+
+`provider_error` and `model_mismatch` are judged before `timeout` and `cli_exit`. The quota and model wording is searched in stderr, in stdout lines that are not events, in every event except `system`/`init` and those that can quote the packet (`user`, `assistant`, `thinking`, `tool_call`), and in a result text that does not read as a review.
 
 Only invalid output earns a rerun, once, with the same prompt. Both calls' tokens are counted. `tokens` is `null` when any call reported none, so a total never leaves a call out.
 

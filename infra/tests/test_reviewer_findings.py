@@ -235,6 +235,26 @@ class PostProcessTests(unittest.TestCase):
                 self.assertEqual(result['verdict'], 'no_changes_requested')
                 self.assertEqual(result['counts']['dropped_quote'], 1)
 
+    def test_unmet_requirement_needs_a_standing_finding(self):
+        def verdict(*reported, result='not_met', **options):
+            output = fixture.answer(*reported)
+            output['coverage'][1]['result'] = result  # R2
+            processed = findings.post_process(findings.parse(json.dumps(output)), self.packet,
+                                              options.get('sandbox'))
+            return processed['verdict'], processed['unresolved_requirements']
+
+        invented = {'source': 'code', 'file': 'x.go', 'quote': 'nope'}
+        self.assertEqual(verdict(), (None, ['R2']))
+        self.assertEqual(verdict(fixture.finding(severity='P0', evidence=invented)), (None, ['R2']))
+        self.assertEqual(verdict(fixture.finding(severity='P0', repro=fixture.REPRO), sandbox=sandbox('match')),
+                         (None, ['R2']))
+        self.assertEqual(verdict(fixture.finding(requirement='R1', severity='P2')), (None, ['R2']))
+        # A finding that stands explains it, and severity decides as usual.
+        self.assertEqual(verdict(fixture.finding(severity='P2')), ('no_changes_requested', []))
+        # Requested changes are not downgraded.
+        self.assertEqual(verdict(fixture.finding(requirement='R1')), ('request_changes', ['R2']))
+        self.assertEqual(verdict(result='not_shown'), ('no_changes_requested', []))
+
     def test_dropped_finding_does_not_hide_a_real_one(self):
         result = self.process(
             fixture.finding(id='F1', severity='P0', evidence={'source': 'code', 'file': 'x.go', 'quote': 'nope'}),
