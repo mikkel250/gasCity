@@ -9,7 +9,7 @@ December 22, 2026. Four designs take the factory from its current state to Phase
 | [gate-audit.md](gate-audit.md) | Reproduced false passes F1 to F14. Prompts S3 and A2 | What a gate must refuse |
 | [phase-2-design.md](phase-2-design.md) | Benchmark, experiments, reviewer, planner. Prompts P1 to P9 | Plan schema and Phase 2 |
 
-This file wins on order, dependencies and merge class.
+This file wins on order, dependencies and merge class. The [Haiku contingency plan](../2026-12-25-haiku-contingency.md) adds side work H1 to H6 and the restart script. Until Phase 1b acceptance, "Owner" merge class means host merge for the kinds of PR named in the [`AGENTS.md`](../../../AGENTS.md) temporary exception; W7, A2, S3 and the Compose snapshot change in W9 stay with the owner.
 
 ## Status
 
@@ -57,7 +57,7 @@ Take the first item whose dependencies are met. Run at most three writers at onc
 
 **If slice 0 fails P1 or P2, don't start slice 2.** Apply the fallback in the design's Probes table first, and record the choice there.
 
-All owner-merge PRs and item 13 get a `--full` review. Pass `--author-family openai` when Astra wrote any of the change. The reviewer is Claude, so it stays independent.
+All owner-merge PRs and item 13 get a `--full` review. Pass `--author-family` for whichever family wrote the change, so the other one reviews it.
 
 ### Replaced prompts
 
