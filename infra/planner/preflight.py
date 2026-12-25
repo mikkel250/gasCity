@@ -28,6 +28,8 @@ else:
     )
 
 
+# Per-bead limits and the length limit of every string. The planner prompt states them from here.
+MAX_FILES, MAX_CRITERIA, MAX_TRAPS, MAX_TEXT = 3, 8, 3, 600
 CATALOG_SPEC = Path(__file__).with_name('specs') / 'catalog-batch-v1.md'
 CATALOG_BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
 # SHA-256 of every file in the CATALOG_BASE commit.
@@ -280,8 +282,8 @@ def array(value, label, *, minimum=0, maximum=None):
 def field_text(value, label, *, blank=False):
     if not isinstance(value, str) or (not blank and not value.strip()):
         raise ValueError(f'{label} must be nonblank text' if not blank else f'{label} must be text')
-    if len(value) > 600:
-        raise ValueError(f'{label} must be at most 600 characters')
+    if len(value) > MAX_TEXT:
+        raise ValueError(f'{label} must be at most {MAX_TEXT} characters')
     if '\0' in value:
         raise ValueError(f'{label} must not contain NUL')
     if re.search(r'[\ud800-\udfff]', value):
@@ -450,9 +452,9 @@ def check_bead_fields(bead, bead_id, requirements, warnings):
     field_text(bead['title'], f'{bead_id}: title')
     texts(bead['needs'], f'{bead_id}: needs')
     texts(bead['keep'], f'{bead_id}: keep')
-    texts(bead['traps'], f'{bead_id}: traps', maximum=3)
+    texts(bead['traps'], f'{bead_id}: traps', maximum=MAX_TRAPS)
     criteria_ids, bead_requirements = set(), set()
-    for criterion in array(bead['criteria'], f'{bead_id}: criteria', minimum=1, maximum=8):
+    for criterion in array(bead['criteria'], f'{bead_id}: criteria', minimum=1, maximum=MAX_CRITERIA):
         shape(criterion, f'{bead_id}: criterion', ('id', 'requirements', 'given', 'expect'))
         id_ = field_text(criterion['id'], f'{bead_id}: criterion id')
         if id_ in criteria_ids:
@@ -734,7 +736,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 catalog_changes.add(flag)
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')
         approved = requested.intersection(grants.get(bead_id, ()))
-        for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=3):
+        for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=MAX_FILES):
             shape(entry, f'{bead_id}: files', ('path', 'action'))
             path = field_text(entry['path'], f'{bead_id}: files.path')
             parts = file_parts(checkout, bead_id, path)

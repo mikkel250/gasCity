@@ -20,9 +20,10 @@ import time
 import uuid
 
 if __package__:
-    from . import preflight
+    from . import preflight, scope
 else:
     import preflight
+    import scope
 
 
 HERE = Path(__file__).resolve().parent
@@ -50,6 +51,7 @@ IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 COMMIT = re.compile(r'[0-9a-f]{40}')
 VOLUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 UNSAFE_PATH = re.compile(r'[\\\x00-\x1f\x7f]')
+UNSENDABLE = re.compile(r'[\x00\ud800-\udfff]')
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -119,6 +121,10 @@ def export_commit(repo, commit, target):
         if UNSAFE_PATH.search(path) or any(part in ('', '.', '..') or part.casefold() == '.git'
                                            for part in path.split('/')):
             raise Refused('invalid_base', f'base commit has an unsafe path: {path!r}')
+        # The export is the CLI's working directory, and the CLI would load these as its own configuration
+        # and instructions. Refuse them here, before any container holds the login.
+        if scope.AGENT_CONFIGURATION.intersection(scope.normalized_parts(path)):
+            raise Refused('agent_configuration', f'base commit has an agent configuration file: {path!r}')
         entries.append((path, mode, blob))
     blobs = git(repo, 'cat-file', '--batch', stdin=''.join(f'{blob}\n' for _, _, blob in entries).encode('ascii'))
     target.mkdir()
@@ -162,7 +168,11 @@ def go_declarations(export, paths):
     parsed = preflight.parse_go({path: {'Path': str(export / path)} for path in sources})
     lines = []
     for path in sources:
-        if parsed[path].get('error'):
+        if error := parsed[path].get('error'):
+            # Preflight would refuse every plan for this package, and no answer can fix the base commit.
+            if not preflight.go_ignores_path(path):
+                where = error.replace(f'{export}/', '')
+                raise Refused('invalid_base', f'base commit has a Go file that does not parse: {where}')
             lines.append(f'{path}: does not parse')
         else:
             lines.append(f'{path} (package {parsed[path]["package"]}): {", ".join(parsed[path]["symbols"]) or "none"}')
@@ -196,8 +206,8 @@ def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maxi
         '',
         'Limits:',
         f'- {minimum} to {maximum} beads.',
-        '- 3 files, 8 criteria and 3 traps per bead.',
-        '- 600 characters per string.',
+        f'- {preflight.MAX_FILES} files, {preflight.MAX_CRITERIA} criteria and {preflight.MAX_TRAPS} traps per bead.',
+        f'- {preflight.MAX_TEXT} characters per string.',
         '',
         f'The repository is mounted read-only at {CHECKOUT}, exported from commit {base_commit}.',
         f'The specification is also at {SPEC}, and the schema at {SCHEMA}.',
@@ -253,7 +263,7 @@ def run_container(command, name, stdout_path, stderr_path, timeout):
         if stdout_path.stat().st_size > STREAM_LIMIT or stderr_path.stat().st_size > STDERR_LIMIT:
             raise Refused('output_limit', 'the CLI wrote more output than the runner keeps')
 
-    child = None
+    child = earlier = None
     try:
         # Finish the create request before honoring a stop signal, so cleanup can see the container.
         with defer_interrupts():
@@ -274,6 +284,9 @@ def run_container(command, name, stdout_path, stderr_path, timeout):
         if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != child.returncode:
             raise Refused('docker_failed', 'the container did not exit normally')
         return child.returncode
+    except BaseException as exc:
+        earlier = exc
+        raise
     finally:
         # Stopping the attached client leaves the container running, so remove it by name, and do that
         # before honoring a stop signal.
@@ -281,13 +294,24 @@ def run_container(command, name, stdout_path, stderr_path, timeout):
             if child is not None and child.poll() is None:
                 child.kill()
                 child.wait()
+            failure = None
             try:
                 removed = subprocess.run(['docker', 'rm', '-f', name], stdin=subprocess.DEVNULL, capture_output=True,
                                          timeout=60, check=False, start_new_session=True)
+                if removed.returncode and b'No such container' not in removed.stderr:
+                    failure = tail(removed.stderr) or f'exit status {removed.returncode}'
             except (OSError, subprocess.SubprocessError) as exc:
-                raise Refused('cleanup_failed', f'could not remove container {name}: {type(exc).__name__}') from None
-            if removed.returncode and b'No such container' not in removed.stderr:
-                raise Refused('cleanup_failed', f'could not remove container {name}')
+                failure = type(exc).__name__
+            if failure is not None:
+                # The record must name the container. Drop a stop signal that arrived during the removal,
+                # which would replace this refusal, and keep the reason the run was already stopping.
+                ignore_stop_signals()
+                detail = f'could not remove container {name}: {failure}'
+                if isinstance(earlier, Refused):
+                    detail += f'; after {earlier}'
+                elif earlier is not None:
+                    detail += f'; after {type(earlier).__name__}: {earlier}'
+                raise Refused('cleanup_failed', detail) from None
 
 
 def cli_version(image, output):
@@ -401,20 +425,20 @@ def run(args, record):
         spec_text = spec.decode('utf-8')
     except UnicodeDecodeError:
         raise Refused('invalid_spec', 'the spec is not UTF-8') from None
-    catalog = spec == preflight.CATALOG_SPEC.read_bytes()
-    minimum, maximum = preflight.bead_limits(catalog, args.min_beads, args.max_beads)
-    record.update(spec_sha256=sha256(spec), limits={'min_beads': minimum, 'max_beads': maximum})
+    record['spec_sha256'] = sha256(spec)
     with tempfile.TemporaryDirectory(prefix='gascity-planner-') as temp:
         staging = Path(temp).resolve()
         checkout = staging / 'checkout'
         paths = export_commit(args.repo, args.base_commit, checkout)
         # No answer can fix the spec, so check it before asking for one.
         try:
-            preflight.check_spec(spec, args.base_commit, checkout)
+            catalog, _ = preflight.check_spec(spec, args.base_commit, checkout)
         except preflight.CheckUnavailable:
             raise  # A host fault, which main reports as setup_failed.
         except ValueError as exc:
             raise Refused('invalid_spec', str(exc)) from None
+        minimum, maximum = preflight.bead_limits(catalog, args.min_beads, args.max_beads)
+        record['limits'] = {'min_beads': minimum, 'max_beads': maximum}
         for name, data in (('spec.md', spec), ('plan-schema.json', PLAN_SCHEMA.read_bytes())):
             (staging / name).write_bytes(data)
             (staging / name).chmod(0o644)
@@ -456,7 +480,8 @@ def run(args, record):
                         isinstance(exc, OSError) and exc.errno != errno.ENAMETOOLONG):
                     attempt['outcome'] = 'setup_failed'
                     raise
-                error = str(exc)[:RETRY_ERROR_LIMIT]
+                # The error can quote the answer. Escape what a prompt cannot carry: NUL and lone surrogates.
+                error = UNSENDABLE.sub(lambda found: ascii(found[0])[1:-1], str(exc))[:RETRY_ERROR_LIMIT]
                 attempt.update(outcome='invalid_plan', error=error)
                 continue
             # From here the run completes: a stop signal can no longer refuse a plan that is being kept.

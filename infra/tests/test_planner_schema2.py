@@ -406,11 +406,13 @@ class PlannerSchema2Tests(unittest.TestCase):
         requests = {'declaration': {'Declaration': 'func Read()'}}
         for error in (subprocess.TimeoutExpired('go', 60), subprocess.CalledProcessError(1, 'go')):
             with self.subTest(error=error), patch.object(preflight.subprocess, 'run', side_effect=error):
-                with self.assertRaisesRegex(ValueError, 'Go syntax checker unavailable'):
+                # A host fault, not a fault in the plan: the planner runner must not spend its retry on it.
+                with self.assertRaisesRegex(preflight.CheckUnavailable, 'Go syntax checker unavailable'):
                     preflight.parse_go(requests)
         failed = subprocess.CalledProcessError(1, 'go', stderr='failed to initialize build cache\n')
         with patch.object(preflight.subprocess, 'run', side_effect=failed):
-            with self.assertRaisesRegex(ValueError, 'exit status 1.*: failed to initialize build cache$'):
+            with self.assertRaisesRegex(preflight.CheckUnavailable,
+                                        'exit status 1.*: failed to initialize build cache$'):
                 preflight.parse_go(requests)
         malformed = subprocess.CompletedProcess(['go'], 0, stdout='not JSON')
         with patch.object(preflight.subprocess, 'run', return_value=malformed):
