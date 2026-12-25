@@ -206,7 +206,8 @@ def attempt(args, prompt_file, output, number, record):
             raise Failed('model_missing')
         entry['reported_model'] = models[0]
         if models[0] != args.reported_model:
-            raise Failed('model_mismatch')
+            # Another model answered. More calls would spend an unapproved route.
+            raise Failed('model_mismatch', stop=True)
         if not isinstance(text, str):
             raise review_findings.InvalidOutput('invalid_output', 'the stream has no result text')
         if PROVIDER_ERROR.search(text) and not text.lstrip().startswith('{'):
