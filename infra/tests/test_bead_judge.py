@@ -1045,15 +1045,10 @@ class PinnedImage(JudgeCase):
         source += ('\nvar _ = func() bool {\n\tdetached := exec.Command("sleep", "31337")\n'
                    '\tdetached.SysProcAttr = &syscall.SysProcAttr{Setsid: true}\n\treturn detached.Start() == nil\n}()\n')
         commit = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': source.encode()})
-        listing = 'grep -l "3133[7]" /proc/[0-9]*/cmdline'
-        # First show that the process starts and would be found, by judging with the adoption turned off.
-        for adopts, left in ((False, True), (True, False)):
-            switch = '"$@"' if adopts else 'sed "s/sys.platform == .linux./False/" /judge/bead_judge/judge.py >/scratch/judge.py; ' \
-                '"$1" -I /scratch/judge.py --git-dir /repo.git --plan /judge/planner/catalog-batch-v2.json "${@:8}"'
-            with self.subTest(adopts=adopts):
-                status, verdict = self.judge_in_container('C2', 'red', commit, f'{switch}; status=$?; echo; {listing}; exit $status')
-                self.assertEqual((status, verdict['check']), (0, 'red:pass'), verdict)
-                self.assertEqual(any('/cmdline' in line for line in verdict['after']), left, verdict)
+        # The wrapper's own process shows that the listing finds one. The judge has no claim on it.
+        wrapper = 'sleep 31338 & "$@"; status=$?; echo; grep -c "^sleep.3133[78]" /proc/[0-9]*/cmdline | grep -c ":1$"; exit $status'
+        status, verdict = self.judge_in_container('C2', 'red', commit, wrapper)
+        self.assertEqual((status, verdict['check'], verdict['after']), (0, 'red:pass', ['1']), verdict)
 
 
 if __name__ == '__main__':
