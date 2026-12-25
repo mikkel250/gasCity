@@ -109,6 +109,9 @@ docker exec "$container" bash -euc '
             test "$(grep -c -e '\''^provider = "cursor"$'\'' -e '\''^model = "composer-2.5"$'\'' "$agent")" -eq 2
             sed -i -e '\''s/^provider = "cursor"$/provider = "claude"/'\'' -e "s/^model = \"composer-2.5\"\$/model = \"$5\"/" "$agent"
         done
+        # Gas City writes its skills for a Claude worker under .claude/ in the rig. The rig
+        # ignores .cursor/ already; H4 must add .claude/. Until then, exclude it here only.
+        printf ".claude/\n" >> /factory/pilot/.git/info/exclude
     elif [[ $2 == command ]]; then
         sed -i '\''/^base = "builtin:cursor"$/a command = "/opt/factory/pilot-workflow/cursor-guard"'\'' /factory/city/city.toml
     elif [[ $2 == entrypoint ]]; then
