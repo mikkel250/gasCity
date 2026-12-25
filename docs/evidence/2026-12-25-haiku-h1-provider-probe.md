@@ -121,10 +121,10 @@ The fixture ran the first two events; all three commands exited 0 in the worker'
 
 ### H5: telemetry
 
-- Read `message.usage` from the transcript (or `gc session logs --json`) before retention removes it, and mark a missing transcript unavailable.
-- [`model-attribution.py:36`](../../infra/pilot-telemetry/model-attribution.py): accepts only `cursor`.
-- [`batch.py:79`](../../infra/pilot-telemetry/batch.py): quota comes from `cursor-agent usage --json`.
-- `batch.py:153-155`: `tool_versions` requires `cursor_agent`.
+[PR #66](https://github.com/mikkel250/gasCity/pull/66) added Claude quota snapshots, transcript usage and the `claude_code` tool version. Still to do:
+
+- Copy each session's transcript into the run evidence before retention removes it.
+- [`model-attribution.py:36`](../../infra/pilot-telemetry/model-attribution.py) accepts only `cursor`.
 
 ## Recommended next check
 
