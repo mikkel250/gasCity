@@ -1,6 +1,7 @@
 """Synthetic publisher canaries. No real GitHub transport or account access."""
 import base64
 from contextlib import redirect_stdout
+import dataclasses
 import hashlib
 import http.client
 import io
@@ -26,6 +27,11 @@ REAL_SANDBOX = pub.sandbox
 
 
 class Fixture(unittest.TestCase):
+    TARGET = pub.REHEARSAL
+
+    def seed(self):
+        (self.repo / 'README.md').write_text('Rehearsal\n')
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -33,9 +39,11 @@ class Fixture(unittest.TestCase):
         self.repo = self.root / 'repo'
         self.repo.mkdir()
         self.git('init', '-q', '-b', 'main', '--object-format=sha1')
-        (self.repo / 'README.md').write_text('Rehearsal\n')
+        self.seed()
         self.base = self.commit('seed')
-        self.enterContext(mock.patch.object(pub, 'BASE', self.base))
+        # The fixed targets, with a local repository standing in for one of them.
+        self.target = dataclasses.replace(self.TARGET, base=self.base, fork_id=pub.REHEARSAL.fork_id)
+        self.enterContext(mock.patch.dict(pub.TARGETS, {self.base: self.target}, clear=True))
         self.fork = self.root / 'fork.git'
         self.git('clone', '-q', '--bare', '.', self.fork)
         self.bundle = self.root / 'fixture.bundle'
@@ -49,9 +57,9 @@ class Fixture(unittest.TestCase):
         self.api = self.enterContext(mock.patch.object(pub, 'api', side_effect=self.github))
         self.posts = []
         self.account = dict(login=pub.ACTOR, id=pub.ACTOR_ID)
-        self.parent = pub.UPSTREAM_ID
-        self.upstream_id = pub.UPSTREAM_ID
-        self.fork_id = pub.FORK_ID
+        self.parent = self.target.upstream_id
+        self.upstream_id = self.target.upstream_id
+        self.fork_id = self.target.fork_id
         self.upstream = self.base
         self.pr_error = False
         self.drift_during_post = False
@@ -60,7 +68,7 @@ class Fixture(unittest.TestCase):
         self.existing = False
         self.race = False
         self.wrong_ref = False
-        self.enterContext(mock.patch.object(pub, 'FORK_URL', str(self.fork)))
+        self.enterContext(mock.patch.object(pub, 'fork_url', return_value=str(self.fork)))
 
     def git(self, *args):
         return subprocess.check_output([
@@ -79,11 +87,11 @@ class Fixture(unittest.TestCase):
         self.assertEqual(token, 'test-token')
         if path == '/user':
             return self.account
-        upstream, fork = f'/repos/{pub.UPSTREAM}', f'/repos/{pub.FORK}'
+        upstream, fork = f'/repos/{self.target.upstream}', f'/repos/{self.target.fork}'
         if path in (upstream, fork):
             is_fork = path == fork
             return dict(id=self.fork_id if is_fork else self.upstream_id,
-                        full_name=pub.FORK if is_fork else pub.UPSTREAM, default_branch='main',
+                        full_name=self.target.fork if is_fork else self.target.upstream, default_branch='main',
                         permissions=dict(push=is_fork), fork=is_fork, parent=dict(id=self.parent))
         if path == upstream + '/git/ref/heads/main':
             return dict(ref='refs/heads/main', object=dict(type='commit', sha=self.upstream))
@@ -107,8 +115,8 @@ class Fixture(unittest.TestCase):
             branch = self.posts[0]['head'].split(':')[1]
             head = self.git('--git-dir', self.fork, 'rev-parse', 'refs/heads/' + branch)
             return dict(number=42, state='open', merged=False, auto_merge=None, maintainer_can_modify=False,
-                        user=self.account, base=dict(ref='main', sha=self.base, repo=dict(id=pub.UPSTREAM_ID)),
-                        head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=pub.FORK_ID))) | self.pr_readback
+                        user=self.account, base=dict(ref='main', sha=self.base, repo=dict(id=self.target.upstream_id)),
+                        head=dict(ref=branch, sha=self.base if self.wrong_head else head, repo=dict(id=self.target.fork_id))) | self.pr_readback
         self.fail('unexpected API request')
 
     def run_publisher(self, *approved, publish=True, base=None, candidate=None, digest=None, suite_digest=None,
@@ -182,7 +190,7 @@ class PublisherTests(Fixture):
         self.assertEqual(self.posts[0]['head'], pub.ACTOR + ':' + branch)
         self.assertEqual(self.posts[0]['base'], 'main')
         self.assertIs(self.posts[0]['maintainer_can_modify'], False)
-        self.assertEqual(self.api.call_args_list[-1].args[1], f'/repos/{pub.UPSTREAM}/pulls/42')
+        self.assertEqual(self.api.call_args_list[-1].args[1], f'/repos/{self.target.upstream}/pulls/42')
         self.assertEqual(self.integrate.call_args.args[0]['main.go'], MAIN.encode())
         inputs = self.scan.call_args.args[0]
         self.assertIn(b'main.go', inputs)
@@ -408,11 +416,11 @@ class BoundaryTests(unittest.TestCase):
             sha = 'a' * 40
             output = f'*\t{sha}:refs/heads/test\t[new branch]\n'.encode()
             with mock.patch.object(pub, 'run_push', return_value=output) as git:
-                pub.push(Path('repo'), token, 'test', sha)
+                pub.push(Path('repo'), token, pub.REHEARSAL, 'test', sha)
             env = git.call_args.kwargs['env']
             basic = base64.b64encode(f'{pub.ACTOR}:{fake}'.encode()).decode()
             self.assertEqual(env['GIT_CONFIG_VALUE_0'], 'Authorization: Basic ' + basic)
-            self.assertEqual(env['GIT_CONFIG_KEY_0'], f'http.{pub.FORK_URL}.extraHeader')
+            self.assertEqual(env['GIT_CONFIG_KEY_0'], f'http.{pub.fork_url(pub.REHEARSAL)}.extraHeader')
             self.assertFalse({'GIT_TRACE', 'GITHUB_TOKEN', 'GH_TOKEN'}.intersection(env))
             self.assertNotIn(fake, str(git.call_args.args))
             self.assertNotIn(basic, str(git.call_args.args))

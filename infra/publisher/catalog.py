@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Check a synthetic Catalog bundle; optionally open one disposable cross-fork PR."""
+"""Check an exported Catalog bundle on the host; optionally open one cross-fork PR.
+
+The publish target is one of two fixed entries, chosen by the seed commit: the
+disposable rehearsal repository or the Catalog pilot.
+"""
 import base64
 from dataclasses import dataclass
 import hashlib
@@ -35,7 +39,12 @@ class Target:
     base: str  # Seed commit. Both `main` refs must still point to it.
     repo: str
     upstream_id: int
-    fork_id: int
+    fork_id: int | None  # None until the owner creates the fork and records its ID here.
+    seed_files: frozenset
+    # A factory batch takes its files from the accepted plan, and needs a lineage
+    # verdict and a branch ruleset on the fork. The rehearsal needs none of these.
+    batch: bool
+    branch_prefix: str
 
     @property
     def upstream(self):
@@ -46,9 +55,11 @@ class Target:
         return f'{ACTOR}/{self.repo}'
 
 
-REHEARSAL = Target('4fd72401957fad4bdd7677ab994d378e644ce267',
-                   'gascity-bootstrap-rehearsal-20261220212555-477a79', 1504844954, 1504879255)
-TARGETS = {target.base: target for target in (REHEARSAL,)}
+REHEARSAL = Target('4fd72401957fad4bdd7677ab994d378e644ce267', 'gascity-bootstrap-rehearsal-20261220212555-477a79',
+                   1504844954, 1504879255, frozenset({'README.md'}), False, 'synthetic-')
+CATALOG = Target('2aff2b21b6a5fb9d9b192013db169ab83738b9b6', 'gascity-catalog-pilot',
+                 1504823644, None, frozenset({'go.mod', 'main.go', 'main_test.go'}), True, 'catalog-batch-')
+TARGETS = {target.base: target for target in (REHEARSAL, CATALOG)}
 FILES = {'README.md', 'go.mod', 'main.go', 'main_test.go'}
 HISTORY_FILES = FILES | {'synthetic-canary.txt'}
 MAX_COMMITS = 16
@@ -149,7 +160,8 @@ def read_tree(repo, tree):
     return files
 
 
-def import_history(args, base, data, repo):
+def import_history(args, target, data, repo):
+    base = target.base
     objects = bundle_objects(data)
     repo.mkdir()
     git(repo, 'init', '--bare', '--template=', '--object-format=sha1', '-q')
@@ -167,7 +179,7 @@ def import_history(args, base, data, repo):
     if git(repo, 'fsck', '--strict', '--no-reflogs', '--unreachable', args.candidate):
         raise Refused('invalid_bundle')
     seed = read_tree(repo, base + '^{tree}')
-    if set(seed) != {'README.md'}:
+    if seed.keys() != target.seed_files:
         raise Refused('wrong_base')
     inputs = []
     for sha in args.approved:
@@ -372,12 +384,14 @@ def check(args, bundle, repo, result):
     if target is None:
         raise Refused('wrong_base')
     base = target.base
+    if args.publish and target.fork_id is None:
+        raise Refused('fork_not_provisioned')
     if (len(args.approved) > MAX_COMMITS or args.approved[-1] != args.candidate
             or len(set([base, *args.approved])) != len(args.approved) + 1):
         raise Refused('invalid_approval')
     result.update(base=base, candidate=args.candidate, approved=args.approved)
     data = stage_bundle(args, bundle)
-    tree, files, inputs = import_history(args, base, data, repo)
+    tree, files, inputs = import_history(args, target, data, repo)
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
     scan(inputs)
     result.update(scanner=SCANNER, scanned=len(inputs))
@@ -517,7 +531,7 @@ def publish(target, repo, result):
                 or metadata['permissions']['push'] is not is_fork
                 or is_fork and metadata['parent']['id'] != target.upstream_id):
             raise Refused('wrong_repository')
-    branch = 'synthetic-' + uuid.uuid4().hex
+    branch = target.branch_prefix + uuid.uuid4().hex
     if api(token, f'/repos/{fork}/git/ref/heads/{branch}') is not None:
         raise Refused('branch_exists')
     verify_ref(token, fork, 'main', base)
