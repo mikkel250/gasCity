@@ -84,10 +84,10 @@ def budget(data):
 def worker_cli(data):
     # The profile names the provider and the command Gas City launches it
     # through. Never infer either from the arguments, and never fall back.
-    try:
-        name, command = data['provider']['name'], data['provider']['command']
-    except (KeyError, TypeError):
-        name = command = None
+    provider = data.get('provider') if isinstance(data, dict) else None
+    if not isinstance(provider, dict):
+        provider = {}
+    name, command = provider.get('name'), provider.get('command')
     if not isinstance(name, str) or name not in CLIS:
         refuse('missing or unknown provider in profile')
     if command != ENTRY:
