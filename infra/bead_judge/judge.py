@@ -36,7 +36,7 @@ OBJECT_LIMIT = 8192
 TREE_LIMIT = 1000
 UNPUBLISHABLE = re.compile(rb'[^\t\n\r -~]')
 # The publisher runs the suite with these limits.
-SUITE_TIMEOUT = '10s'
+SUITE_TIMEOUT = '10s'  # Whole seconds.
 SUITE_OUTPUT_LIMIT = 256 * 1024
 OUTPUT_LIMIT = 1024 * 1024
 CLI_OUTPUT_LIMIT = 64 * 1024
@@ -50,16 +50,11 @@ STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PR_SET_CHILD_SUBREAPER = 36
 # Set by main() on Linux: processes orphaned below the judge become its children, so run() can stop them.
 adopts_orphans = False
-# Lines the go command prints when the source itself cannot build. Any other
-# line, such as a full disk or a killed compiler, is an infrastructure failure.
-SOURCE_ERROR = re.compile(
-    r'# |\t|(?:[^\s:]+/)?[^\s:/]+\.go:\d+(?::\d+)?: |found packages |FAIL(?:\t|$)|package \S+$'
-    r'|package \S+: build constraints exclude all Go files|runtime\.main_main·f: function main is undeclared')
-# The machine ran out of something, or a Go tool was killed. A test that reports
-# its own killed child, as in "run: signal: killed", does not match.
-RESOURCE_ERROR = re.compile(
-    r'no space left on device|cannot allocate memory|resource temporarily unavailable|too many open files'
-    r'|text file busy|\b(?:compile|link|asm|vet|cgo): signal: killed')
+# record-status.py kills a test binary that runs this long. go test's own kill comes a minute
+# after the test timeout, which would leave no time to run the tests again.
+BINARY_SECONDS = 20
+TEST_BUILD = ('test', '-c', '-vet=off', '-gcflags=-e', '-mod=readonly', '-buildvcs=false')
+BUILD = ('build', '-mod=readonly', '-buildvcs=false')
 
 
 class Refusal(Exception):
@@ -281,16 +276,49 @@ class ObjectStore:
 
 
 @dataclass
+class Binary:
+    """How one test binary ended, as record-status.py saw it."""
+    end: str              # 'exit', 'signal', 'hung', or 'unfinished' when there is no end record
+    code: int = 0         # exit status or signal number
+    seconds: float = 0.0
+
+
+@dataclass
 class Suite:
     outcomes: dict     # (package, test): actions in the order reported
-    binaries: list     # exit status of each test binary
+    binaries: list     # a Binary for each test binary that started
     status: int
     build_failed: bool
     output: str
 
     @property
     def timed_out(self):
-        return 'panic: test timed out after' in self.output
+        """A binary hung, or the test timeout stopped it, which is a panic no earlier than the timeout."""
+        limit = int(SUITE_TIMEOUT.removesuffix('s'))
+        return any(binary.end == 'hung' or (binary.end, binary.code) == ('exit', 2) and binary.seconds >= limit
+                   for binary in self.binaries)
+
+    @property
+    def abnormal(self):
+        """Say what happened if the run ended some other way than by a test binary's own exit."""
+        if self.timed_out:
+            return f'the tests did not finish within {SUITE_TIMEOUT}'
+        for binary in self.binaries:
+            if binary.end == 'signal':
+                return f'signal {binary.code} killed the test binary'
+            if binary.end == 'unfinished':
+                return 'the test binary left no record of how it ended'
+        if self.status not in (0, 1):
+            return f'go test exited {self.status}'
+        if self.status and not self.binaries and not self.build_failed:
+            return 'go test failed before a test binary started'
+        return None
+
+    @property
+    def clean(self):
+        """go test succeeded, and a test binary started and exited 0."""
+        return self.status == 0 and bool(self.binaries) and all(
+            (binary.end, binary.code) == ('exit', 0) for binary in self.binaries)
 
     def tests(self, action):
         """Top-level tests with an action on themselves or on a subtest."""
@@ -420,22 +448,32 @@ class Judge:
             raise Infrastructure('infra:gosource', f'{command} failed', text(err))
         return json.loads(out)
 
-    def compile(self, source, *command):
-        """Return compiler output if the source is at fault, or None if it builds."""
-        status, out, err = self.tool(self.go, *command, cwd=source)
+    def compile(self, source, command, packages='./...', program=None):
+        """Return the go command's output if the source does not build, or None if it does.
+
+        What the output says never decides whose fault a failure is. It is the
+        source's only if the parent then builds with the same command and the
+        source fails again. program is where to write a single package's binary.
+        """
+        def attempt(tree, target=None):
+            status, out, err = self.tool(self.go, *command, '-o', target or f'{self.scratch("built")}/', packages,
+                                         cwd=tree)
+            return status, text(out + err)
+
+        status, first = attempt(source, program)
         if status == 0:
             return None
-        output = text(out + err)
-        lines = [line for line in output.splitlines() if line]
-        explained = lines and all(SOURCE_ERROR.match(line) for line in lines)
-        if status != 1 or not explained or RESOURCE_ERROR.search(output):
-            raise Infrastructure('infra:build', f'go {command[0]} failed without a source error', output)
+        status, output = attempt(self.export(self.parent, 'parent-build'))
+        if status:
+            raise Infrastructure('infra:build', f'go {command[0]} fails on the parent too', output)
+        status, output = attempt(source)
+        if status == 0:
+            raise Infrastructure(f'{self.stage}:build-unstable', f'go {command[0]} failed once, then succeeded', first)
         return output
 
     def compile_tests(self, source):
         # -e lists every error. The suite runs vet. Nothing from the commit runs here.
-        return self.compile(source, 'test', '-c', '-vet=off', '-gcflags=-e', '-mod=readonly', '-buildvcs=false',
-                            '-o', f'{self.scratch("test-binaries")}/', './...')
+        return self.compile(source, TEST_BUILD)
 
     def private_dirs(self):
         root = self.scratch('private')
@@ -446,9 +484,10 @@ class Judge:
 
     def suite(self, source, private=None, only=None):
         home, temp = private or self.private_dirs()
-        statuses = self.scratch('status') / 'binaries'
+        records = self.scratch('status')
+        recorder = f'{sys.executable} -I {Path(__file__).with_name("record-status.py")} {records} {BINARY_SECONDS}'
         command = [self.go, 'test', '-json', '-count=1', f'-timeout={SUITE_TIMEOUT}', '-mod=readonly',
-                   '-buildvcs=false', f'-exec=/bin/sh {Path(__file__).with_name("record-status.sh")} {statuses}']
+                   '-buildvcs=false', f'-exec={recorder}']
         if only:
             command.append(f'-run=^({"|".join(only)})$')
         try:
@@ -467,19 +506,42 @@ class Judge:
                     outcomes.setdefault((event['Package'], event['Test']), []).append(action)
         except (ValueError, KeyError, TypeError):
             raise Infrastructure('infra:test-events', 'go test wrote something other than events', text(out)) from None
-        output = ''.join(output)
-        binaries = [int(line) for line in statuses.read_text().split()] if statuses.exists() else []
-        if status and (status != 1 or RESOURCE_ERROR.search(output) or max(binaries, default=0) >= 125
-                       or not binaries and not build_failed):
-            raise Infrastructure('infra:test-run', f'go test exited {status} for an unclear reason', output)
-        return Suite(outcomes, binaries, status, build_failed, output)
+        binaries = []
+        for record in sorted(records.iterdir()):
+            lines = record.read_text().split('\n')
+            end = len(lines) == 3 and lines[0] == 'started' and re.fullmatch(
+                r'(exit|signal|hung) (\d+) (\d+\.\d+)', lines[1])
+            binaries.append(Binary(end[1], int(end[2]), float(end[3])) if end else Binary('unfinished'))
+        return Suite(outcomes, binaries, status, build_failed, ''.join(output))
 
-    def suite_run_twice_if_slow(self, source, private=None, only=None):
-        """Run the suite, and once more if it timed out. One slow run could be the machine. Two are the commit."""
+    def suite_twice_if_abnormal(self, source, private=None, only=None):
+        """Run the suite, and once more if it ended abnormally: by a signal, a hang, a timeout or with no record.
+
+        One such end could be the machine. Two are the commit, if the parent's suite passes afterwards.
+        """
         suite = self.suite(source, private, only)
-        if suite.timed_out and not self.suite(source, private, only).timed_out:
-            raise Infrastructure(f'{self.stage}:suite-unstable', 'the tests timed out once, then finished', suite.output)
+        if suite.abnormal and not self.suite(source, private, only).abnormal:
+            raise Infrastructure(f'{self.stage}:suite-unstable',
+                                 f'the tests ended abnormally once, then finished: {suite.abnormal}', suite.output)
         return suite
+
+    def require_parent_suite(self, check, label):
+        """Raise an infrastructure failure unless the parent's suite passes now."""
+        try:
+            suite = self.suite(self.export(self.parent, label))
+        except Quality as exc:
+            raise Infrastructure(check, f'the parent suite is not green: {exc.reason}') from None
+        if problem := self.not_passing(suite, self.expected_tests(self.parent)):
+            raise Infrastructure(check, f'the parent suite is not green: {problem[1]}', suite.output)
+
+    @contextlib.contextmanager
+    def charged_after_control(self):
+        """Let a charge that rests on a test run stand only if the parent's suite, run afterwards, passes."""
+        try:
+            yield
+        except Quality:
+            self.require_parent_suite('infra:control', 'parent-again')
+            raise
 
     def not_passing(self, suite, expected):
         """Return (rule, reason) unless every expected test ran and passed with no skips."""
@@ -491,7 +553,7 @@ class Judge:
             return f'test:{min(failed)[1]}', f'failed: {names(failed)}'
         if missing := {key for key in expected if not suite.passed_once(key)}:
             return 'test-not-run', f'not exactly one run and one pass event: {names(missing)}'
-        if suite.status or any(suite.binaries):
+        if not suite.clean:
             return 'suite', 'the tests passed but the test binary did not'
         return None
 
@@ -503,8 +565,9 @@ class Judge:
         home, temp = self.private_dirs()
         self.tool_env = self.environment(home, temp)
         self.gosource = self.work / 'gosource'
-        status, _, err = self.tool(self.go, 'build', '-o', self.gosource, Path(__file__).with_name('gosource.go'),
-                                   cwd=self.work)
+        # Without modules, a go.mod left above the scratch directory is not read.
+        status, _, err = run([self.go, 'build', '-o', str(self.gosource), str(Path(__file__).with_name('gosource.go'))],
+                             cwd=self.work, env={**self.tool_env, 'GO111MODULE': 'off'}, seconds=100, until=self.until)
         if status:
             raise Infrastructure('infra:gosource', 'cannot build the source helper', text(err))
         self.read_plan()
@@ -654,13 +717,13 @@ class Judge:
 
     def red(self):
         accepted = self.expected_tests(self.parent)
-        suite = self.parent_suite(self.export(self.parent, 'parent-suite'))
-        if problem := self.not_passing(suite, accepted):
-            raise Infrastructure('red:parent-suite', f'the parent suite is not green: {problem[1]}', suite.output)
-
-        errors = self.compile_tests(self.export(self.tests, 'submission'))
+        self.require_parent_suite('red:parent-suite', 'parent-suite')
         missing = self.bead['red']['missing_symbols']
-        stubs, stubbed = self.stubs()
+        stubs, stubbed, present = self.stubs()
+        if early := sorted(present & set(missing)):
+            # An accepted commit declared it too soon, so no test of it can fail first.
+            raise Infrastructure('input:parent', f'the parent already declares the missing symbols {early}')
+        errors = self.compile_tests(self.export(self.tests, 'submission'))
         if errors:
             self.check_missing_symbols(errors, missing)
             if not stubbed:
@@ -669,32 +732,45 @@ class Judge:
             # A test that builds without them can only look at the source text or at older code.
             raise Quality('red:missing-symbol-unused', f'the test uses none of the planned symbols {unused}')
         else:
-            self.fails_twice('submission', None, accepted, 'test-passes-early')
+            # With no symbol to miss and no command to change, nothing at the parent shows whether
+            # the test is weak or an earlier bead already did this work.
+            known = missing or self.bead['cli_changes']
+            with self.charged_after_control():
+                self.fails_twice('submission', None, accepted, 'test-passes-early' if known else 'already-satisfied')
         if stubs:
             source = self.export(self.tests, 'stubs', stubs)
             if output := self.compile_tests(source):
                 raise Quality('red:build', 'the test does not compile against the planned declarations', output)
-            self.fails_twice('stubs', stubs, accepted, 'test-passes-on-stub')
+            with self.charged_after_control():
+                self.fails_twice('stubs', stubs, accepted, 'test-passes-on-stub')
         if self.bead['cli_changes']:
-            self.rejects_wrong_commands(stubs)
-
-    def parent_suite(self, source):
-        try:
-            return self.suite(source)
-        except Quality as exc:
-            raise Infrastructure('red:parent-suite', exc.reason) from None
+            with self.charged_after_control():
+                self.rejects_wrong_commands(stubs)
+        # A red pass rests on failures, and a machine fault can produce those too.
+        self.require_parent_suite('infra:control', 'parent-again')
 
     def check_missing_symbols(self, errors, missing):
-        test = re.escape(Path(self.test_file).name)
-        for line in errors.splitlines():
-            if not line or line.startswith(('# ', 'FAIL')):
-                continue
-            match = re.fullmatch(rf'(?:\S*/)?{test}:\d+:\d+: (?:undefined: (?:\w+\.)?(?P<name>\w+)'
-                                 r'|\S+ undefined \(type \*?(?:\w+\.)?(?P<type>\w+)(?:\[.*\])? has no field or method '
+        """Refuse a build that fails on anything but the missing symbols, in the test file."""
+        place = rf'(?P<place>(?:\S*/)?{re.escape(Path(self.test_file).name)}:\d+:\d+): '
+        lines = [line for line in errors.splitlines() if line and not line.startswith(('# ', 'FAIL'))]
+        accepted = set()
+        for line in lines:
+            match = re.fullmatch(place + r'(?:undefined: (?:\w+\.)?(?P<name>\w+)'
+                                 r'|.+ undefined \(type \*?(?:\w+\.)?(?P<type>\w+)(?:\[.*\])? has no field or method '
                                  r'(?P<method>\w+)(?:, but .*)?\))', line)
-            name = match and (match['name'] or f'{match["type"]}.{match["method"]}')
-            if not name or name not in missing:
+            if match and (match['name'] or f'{match["type"]}.{match["method"]}') in missing:
+                accepted.add(match['place'])
+        # The compiler reports more at the place of an undefined name, such as "not enough arguments
+        # in call to must" with indented detail. The build against the stubs refuses what remains.
+        follows = False
+        for line in lines:
+            if not line.startswith('\t'):
+                match = re.match(place, line)
+                follows = bool(match) and match['place'] in accepted
+            if not follows:
                 raise Quality('red:build', f'the build may fail only on the missing symbols {missing}', errors)
+        if not accepted:
+            raise Quality('red:build', f'the build names none of the missing symbols {missing}', errors)
 
     def planned_declarations(self):
         """Return {directory prefix: declarations} for what the bead produces."""
@@ -718,10 +794,10 @@ class Judge:
                                      'sources': [commit.files[path].decode('ascii') for path in sources]}).encode()
 
     def stubs(self):
-        """Return files with zero-value versions of what the plan adds to the parent, and the symbols in them."""
-        stubbed, checks, known = set(), {}, None
-        existing = {(self.package(path), name) for path, parsed in self.parent.go.items()
-                    if not path.endswith('_test.go') for name in parsed['symbols']}
+        """Return files with zero-value versions of what the plan adds to the parent, the symbols in
+        them, and the produced symbols the parent already declares."""
+        stubbed, present, checks, known = set(), set(), {}, None
+        existing = self.declared_symbols(self.parent)
         # Create the declared files too, so a test cannot pass or fail on their presence alone.
         files = {path: f'package {self.package_sources(self.parent, path.rpartition("/")[0])[1]}\n'.encode()
                  if path.endswith('.go') else b'\n' for path in self.declared - self.parent.entries.keys()}
@@ -730,6 +806,8 @@ class Judge:
             new = [item for item in declarations
                    if not all((self.package(directory + 'x'), name) in existing for name in symbols[item]['symbols'])]
             stubbed.update(name for item in new for name in symbols[item]['symbols'])
+            present.update(name for item in declarations for name in symbols[item]['symbols']
+                           if (self.package(directory + 'x'), name) in existing)
             if not new:
                 continue
             known = known or self.known_packages(self.parent)
@@ -744,11 +822,14 @@ class Judge:
         if files:
             # Stubs that cannot compile alone, or that fail the check green will apply to the
             # implementation, are a plan fault, not a test fault.
-            if output := self.compile(self.export(self.parent, 'stub-check', {**files, **checks}), 'build',
-                                      '-mod=readonly', '-buildvcs=false', '-o', f'{self.scratch("stub-packages")}/',
-                                      './...'):
+            if output := self.compile(self.export(self.parent, 'stub-check', {**files, **checks}), BUILD):
                 raise Infrastructure('input:plan', 'the planned declarations do not compile at the parent', output)
-        return files, stubbed
+        return files, stubbed, present
+
+    def declared_symbols(self, commit):
+        """Return {(package, name)} for the commit's non-test declarations."""
+        return {(self.package(path), name) for path, parsed in commit.go.items()
+                if not path.endswith('_test.go') for name in parsed['symbols']}
 
     def known_packages(self, commit):
         source = self.export(commit, 'packages')
@@ -769,7 +850,7 @@ class Judge:
         # the first time it sees a file is caught.
         source, private, final = self.export(self.tests, label, extra), self.private_dirs(), None
         for attempt in (1, 2):
-            suite = self.suite_run_twice_if_slow(source, private)
+            suite = self.suite_twice_if_abnormal(source, private)
             problem = self.not_failing(suite, accepted, passing_rule)
             if attempt == 2 and (problem or suite.final() != final):
                 raise Quality('red:not-repeatable', 'the second run differed: '
@@ -784,11 +865,11 @@ class Judge:
         """Return (rule, reason) unless exactly the planned tests fail, by assertion."""
         if suite.build_failed:
             return 'vet', 'go vet refused the package'
-        if suite.timed_out:
-            return 'test-timeout', f'the tests did not finish within {SUITE_TIMEOUT}'
+        if suite.abnormal:
+            return 'test-timeout' if suite.timed_out else 'test-killed', suite.abnormal
         if skipped := suite.tests('skip'):
             return 'test-skipped', f'skipped: {names(skipped)}'
-        if any(status not in (0, 1) for status in suite.binaries):
+        if any(binary.code not in (0, 1) for binary in suite.binaries):
             return 'panic', 'the test binary crashed; a panic is not a failed assertion'
         failed = suite.tests('fail')
         if regressed := failed - self.planned:
@@ -816,11 +897,13 @@ class Judge:
             source = self.export(replaced, f'wrong-{rule}', stubs)
             if output := self.compile_tests(source):
                 raise Infrastructure('infra:probe', 'the modified parent does not compile', output)
-            suite = self.suite_run_twice_if_slow(source, only=sorted(name for _, name in self.planned))
+            suite = self.suite_twice_if_abnormal(source, only=sorted(name for _, name in self.planned))
             if suite.build_failed:
                 raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.output)
-            if suite.timed_out:
-                raise Quality('red:test-timeout', f'the tests did not finish within {SUITE_TIMEOUT}', suite.output)
+            if suite.abnormal:
+                # A test that was stopped did not reject the answer, whatever it reported first.
+                raise Quality('red:test-timeout' if suite.timed_out else 'red:test-killed', suite.abnormal,
+                              suite.output)
             if not suite.tests('fail') & self.planned:
                 raise Quality('red:test-accepts-wrong-output',
                               f'no planned test failed when {self.bead["cli_changes"]} gave a wrong {rule}',
@@ -831,19 +914,41 @@ class Judge:
     def green(self):
         expected = self.expected_tests(self.candidate)
         source = self.export(self.candidate, 'candidate')
-        if output := self.compile(source, 'build', '-mod=readonly', '-buildvcs=false',
-                                  '-o', f'{self.scratch("packages")}/', './...') or self.compile_tests(source):
+        if output := self.compile(source, BUILD) or self.compile_tests(source):
             raise Quality('green:build', 'the commit does not compile', output)
+        self.check_produced_early()
         self.check_produced()
-        suite = self.suite_run_twice_if_slow(source)
-        if suite.timed_out:
-            raise Quality('green:test-timeout', f'the suite did not finish within {SUITE_TIMEOUT}', suite.output)
-        if problem := self.not_passing(suite, expected):
-            raise Quality(f'green:{problem[0]}', problem[1], suite.output)
-        if changed := self.differences(self.candidate, source):
-            raise Quality('green:modifies-checkout', f'the tests changed files in the checkout: {changed}')
-        self.check_control(expected)
+        with self.charged_after_control():
+            suite = self.suite_twice_if_abnormal(source)
+            if suite.abnormal:
+                raise Quality('green:test-timeout' if suite.timed_out else 'green:test-killed', suite.abnormal,
+                              suite.output)
+            if problem := self.not_passing(suite, expected):
+                raise Quality(f'green:{problem[0]}', problem[1], suite.output)
+            if changed := self.differences(self.candidate, source):
+                raise Quality('green:modifies-checkout', f'the tests changed files in the checkout: {changed}')
+            self.check_control(expected)
         self.compare_commands()
+
+    def check_produced_early(self):
+        """Refuse a declaration that the plan gives to another bead and the parent does not have.
+
+        That bead's test could then never fail first, and its author would be blamed.
+        """
+        produced = [(bead['id'], item) for bead in self.beads for item in bead['produces']]
+        symbols = preflight.parse_go(
+            {item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
+        owners = {}
+        for bead, item in produced:
+            directory = '' if item['package'] == '.' else f'{item["package"]}/'
+            for name in symbols[item['declaration']]['symbols']:
+                owners.setdefault((self.package(directory + 'x'), name), set()).add(bead)
+        added = self.declared_symbols(self.candidate) - self.declared_symbols(self.parent)
+        early = sorted(f'{name} ({min(beads)})' for (package, name), beads in owners.items()
+                       if (package, name) in added and self.bead['id'] not in beads)
+        if early:
+            raise Quality('green:produces-early',
+                          f'the plan gives these declarations to other beads: {", ".join(early)}')
 
     def check_produced(self):
         """Refuse a commit that lacks a planned declaration or gives it another type.
@@ -856,8 +961,7 @@ class Judge:
         known = self.known_packages(self.candidate)
         checks = {f'{directory}judge_contract_{secrets.token_hex(8)}.go': self.planned_file(
             'contract', self.candidate, directory, declarations, known) for directory, declarations in planned.items()}
-        if output := self.compile(self.export(self.candidate, 'produced', checks), 'build', '-mod=readonly',
-                                  '-buildvcs=false', '-o', f'{self.scratch("produced-packages")}/', './...'):
+        if output := self.compile(self.export(self.candidate, 'produced', checks), BUILD):
             raise Quality('green:produces', 'a planned declaration is missing or has another type', output)
 
     def check_control(self, expected):
@@ -873,8 +977,9 @@ class Judge:
                     f'func {name}(t *testing.T) {{ t.Fatal("{nonce}") }}\n').encode()
                 controls.add((package, name))
         suite = self.suite(self.export(self.candidate, 'control', extra))
-        if suite.timed_out:
-            raise Infrastructure('green:suite-unstable', 'the suite passed, then timed out', suite.output)
+        if suite.abnormal:
+            raise Infrastructure('green:suite-unstable', f'the suite passed, then ended abnormally: {suite.abnormal}',
+                                 suite.output)
         if (not controls or suite.status != 1 or suite.output.count(nonce) < len(controls)
                 or suite.tests('fail') != controls or expected - suite.tests('pass')):
             raise Quality('green:control', 'the suite did not report exactly the added failing test', suite.output)
@@ -884,8 +989,7 @@ class Judge:
         programs = []
         for commit, label in ((self.parent, 'parent-program'), (self.candidate, 'candidate-program')):
             program = self.scratch(label) / 'program'
-            if output := self.compile(self.export(commit, f'{label}-source'), 'build', '-mod=readonly', '-trimpath',
-                                      '-buildvcs=false', '-o', str(program), '.'):
+            if output := self.compile(self.export(commit, f'{label}-source'), (*BUILD, '-trimpath'), '.', str(program)):
                 self.refuser(commit.owner)('build', 'the program does not build', output)
             if not program.is_file():
                 raise Infrastructure('infra:build', 'go build wrote no program')
@@ -903,6 +1007,9 @@ class Judge:
 
         for args, stdin, held in invocations(self.beads, self.bead, random.Random(self.seed)):
             expected, actual = both(args, stdin, held)
+            if expected is not None and expected[0] < 0:
+                # Two killed programs would otherwise compare as equal.
+                raise Infrastructure('green:cli-parent', f'signal {-expected[0]} killed the parent for {list(args)!r}')
             if spent[1] > max(CLI_SECONDS, CLI_SLOWDOWN * spent[0]):
                 raise Quality('green:cli-slow', f'the program took {spent[1]:.0f} seconds on calls that took the '
                               f"parent's {spent[0]:.0f}; the limit is {CLI_SECONDS} seconds or {CLI_SLOWDOWN} times")
@@ -921,16 +1028,16 @@ class Judge:
                           f'stdin {stdin!r}\n(status, stdout, stderr)\nexpected {expected!r}\nactual   {actual!r}\n')
 
     def invoke(self, program, args, stdin, held=False):
-        """Return status and both streams, or None if the program did not finish."""
+        """Return status and both streams, or None if the program did not finish.
+
+        A status below zero is a signal. Only compare_commands can say whose fault that is.
+        """
         home, temp = self.private_dirs()
         try:
-            result = run([str(program), *args], cwd=temp, env=self.environment(home, temp), seconds=5,
-                         limit=CLI_OUTPUT_LIMIT, stdin=stdin, hold_stdin=held, until=self.until)
+            return run([str(program), *args], cwd=temp, env=self.environment(home, temp), seconds=5,
+                       limit=CLI_OUTPUT_LIMIT, stdin=stdin, hold_stdin=held, until=self.until)
         except (TimedOut, OutputLimit):
             return None
-        if result[0] == -signal.SIGKILL:
-            raise Infrastructure('infra:test-run', 'the program was killed')
-        return result
 
 
 def names(tests):

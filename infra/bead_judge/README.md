@@ -26,13 +26,13 @@ The command prints one JSON object.
 
 **Treat every other exit status, and any run without a verdict, as infrastructure.** Python exits 1 when it crashes, so 1 never means a quality failure. The caller must check that `plan_sha256` in the verdict is the digest it accepted.
 
-`check` is a stable identifier such as `red:scope`, `red:test-passes-early`, `green:test-modified` or `green:test:TestCatalogC2`. `reason` is one line, and `detail` holds at most 4 KiB of tool output for a retry. `seed` is always recorded.
+`check` is a stable identifier such as `red:scope`, `red:test-passes-early`, `green:test-modified` or `green:test:TestCatalogC2`. [Check identifiers](#check-identifiers) lists them all. `reason` is one line, and `detail` holds at most 4 KiB of tool output for a retry. `seed` is always recorded.
 
 ## What it checks
 
 **Inputs.** The plan goes through [preflight](../planner/README.md) again. The parent must be a short linear chain from the plan base.
 
-**Time.** One judgement has 110 seconds in all, and running out is infrastructure (`infra:deadline`). The caller's own limit must be longer.
+**Time.** One judgement has 110 seconds in all, and running out is infrastructure (`infra:deadline`). The caller's own limit must be longer. Preflight's own Go parser is not under that limit: each of its few calls has preflight's 60-second limit, so a stalled parser can carry a judgement past 110 seconds. Passing the deadline to it needs a change in `infra/planner`.
 
 **Git.** Objects are read by hash through an empty scratch repository and hashed again, starting from the commit ID. The target repository's config, attributes, hooks, grafts and replace refs are never loaded. Each run uses a fresh export whose paths and blob hashes match the commit.
 
@@ -41,27 +41,39 @@ The command prints one JSON object.
 **Red**
 
 1. One commit on the parent adds only the bead's test file. That file has exactly the planned tests, and no `TestMain`, `init`, `Skip` or test that always fails.
-2. The parent's suite is green. If not, the result is infrastructure.
-3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails. If the parent lacks a name in `missing_symbols`, a test that compiles without it is refused (`red:missing-symbol-unused`): it can only be reading source text or older code.
+2. The parent's suite is green, before the checks below and again after them. If not, the result is infrastructure (`red:parent-suite`, then `infra:control`). The parent must not already declare a name in `missing_symbols` (`input:parent`): an accepted commit added it too soon, and no test of it can fail first.
+3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails. At least one of those names must be reported. Other errors at the place of a missing name are allowed, because the compiler adds them there, as in `must(readRecords(input))`; step 4 refuses any that remain. If the parent lacks a name in `missing_symbols`, a test that compiles without it is refused (`red:missing-symbol-unused`): it can only be reading source text or older code.
 4. The tests run against zero-value stubs of the planned declarations. The stubs go in a file the bead creates in that package, if there is one, so a test that searches the source for a declaration finds it. The bead's other new files are created empty.
-5. Each run in steps 3 and 4 happens twice with the same checkout, `TMPDIR` and `HOME`. Exactly the planned tests must fail both times, by assertion. A crash or a timeout is not an assertion. The tests may not create, change or remove a file in the checkout.
-6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. This catches a test that only checks that the status changed. The judge checks one changed argument list per bead. Preflight refuses a plan whose bead declares more, and the judge's own check is the backstop, with the same `input:plan` result: at red the other lists are not implemented either, so the planned test fails whatever a single list answers, and a test that covers only one of them would pass. The general fix, which is not built, is to give each list a wrong answer at green and require an accepted test to fail.
+5. Each run in steps 3 and 4 happens twice with the same checkout, `TMPDIR` and `HOME`. Exactly the planned tests must fail both times, by assertion, and the same subtests each time. A crash, a kill or a timeout is not an assertion. The tests may not create, change or remove a file in the checkout.
+6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. A test that is stopped has not rejected the answer. This catches a test that only checks that the status changed, as long as the right status is 0. The two text answers come with status 0, so when the right status is something else, as for a C5 batch with an invalid line, a test that checks only the status fails on all three and passes red. The judge checks one changed argument list per bead and returns `input:plan` for a bead with more. That check is the only one until preflight has the same rule (PR #71), so such a plan is found when the judge reaches the bead. At red the other lists are not implemented either, so the planned test fails whatever a single list answers, and a test that covers only one of them would pass. The general fix for both limits, which is not built, is to corrupt the candidate's own answers at green, one channel at a time, and require an accepted test to fail.
+
+When the planned tests pass on the unchanged parent, the check is `red:test-passes-early`. For a bead with no `missing_symbols` and no `cli_changes` it is `red:already-satisfied`, because nothing at the parent shows whether the test is weak or an earlier bead already did the work.
 
 **Green**
 
 1. One commit on `--test-commit` changes only declared files and deletes none. The test commit is itself one commit on the parent that adds only the test file, checked again here.
-2. Every declaration the bead produces exists with the planned type. A struct may have more fields than planned.
+2. Every declaration the bead produces exists with the planned type. A struct may have more fields than planned. A declaration the plan gives to another bead may not appear before that bead (`green:produces-early`): its test could then never fail first.
 3. The suite passes with no skips. Every planned test and every test at the parent has exactly one run event and one pass event, as the publisher requires. The tests may not create, change or remove a file in the checkout.
 4. A test that fails with a random message is added, and the suite must report exactly that failure.
 5. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls in all, or five times the parent's time if that is longer.
 
-A test timeout counts against the commit only if it happens twice. One timeout followed by a finished run is infrastructure (`suite-unstable`), as is a command comparison whose results change between runs (`cli-unstable`). A command that a test stops itself, reported as `signal: killed`, is a failed test and not a failed tool.
+**Whose fault a failure is.** What a tool or a test prints never decides it. A failed build or test run counts against the commit only if the same step on the parent, run afterwards, succeeds:
+
+- **Builds.** When a go command fails, the judge runs it on the parent and then on the commit again. If the parent fails too, the result is `infra:build`. If the commit then builds, it is `build-unstable`.
+- **Test runs.** Before any charge that rests on a test run, the parent's suite must pass: go test succeeds, and a test binary starts and exits 0. If not, the result is `infra:control`. Red ends with the same run, because a red pass rests on failures and a machine fault can produce those.
+- **Abnormal ends.** `record-status.py` runs each test binary and records `exit N`, `signal N` or `hung`, with the time taken. It kills a binary after 20 seconds, because go test waits 70. A signal, a hang, a test timeout, a missing record, a go test status other than 0 and 1, or a failure before any test binary starts must happen twice. Once, followed by a finished run, is `suite-unstable`. Twice, with a passing parent afterwards, is `test-timeout` for a hang or a timeout and `test-killed` for the rest.
+- **Commands.** The parent's program runs beside the candidate's on every call. A candidate that is killed or does not finish, twice, while the parent answers the same both times, is `green:cli-changed`. A killed parent is `green:cli-parent`, and results that change between runs are `green:cli-unstable`.
+
+An exit status the code chose, such as 255 or 137, is an ordinary exit. So is a test that reports its own killed child as `signal: killed`, or quotes an error such as "no space left on device".
+
+Two costs remain. A machine fault that fails the commit's step, clears before the parent's and looks like an ordinary failure is charged to the worker. A fault that makes a planned test fail and clears before the last parent run can pass red.
 
 **Processes.** Each command is stopped with its process group. On Linux the judge also adopts and stops processes that left the group, so none outlives the verdict. Elsewhere a detached process can survive.
 
 ## What it can't prove
 
-- **That a test is strong.** A test that fails on a stub can still accept a wrong implementation. For example, a C3 or C4 test that checks only the exit status can pass red. The stubs reveal nothing about the right answer, so the host checks authored tests against correct and faulty implementations after the run (W8 in the [roadmap](../../docs/plans/frontier/roadmap-phase-1b.md)).
+- **That a test is strong.** A test that fails on a stub can still accept a wrong implementation. For example, a C3, C4 or C5 test that checks only the exit status can pass red, and a `--batch` that prints nothing then passes green. The stubs reveal nothing about the right answer, so the host checks authored tests against correct and faulty implementations after the run (W8 in the [roadmap](../../docs/plans/frontier/roadmap-phase-1b.md)), and the held-out oracle checks the output.
+- **That an earlier bead stopped where the plan says.** A C3 implementation that already handles failed writes passes green, and then even a correct C4 test passes on the parent. The judge can't tell that from a weak test, so the C4 author is charged (`red:already-satisfied`) until the attempts run out and the bead goes back to the planner. An early declaration is caught (`green:produces-early`), and so is an early command change. Early behavior behind an existing declaration is not.
 - **That a test can ever pass.** Only direct unconditional failures are found. A wrong expected value costs the implementer an attempt.
 - **That a declared CLI change is right.** Only the accepted tests check it here. The held-out oracle checks it on the host.
 - **That code is shared as the spec asks.** An unused `validCatalogCode` beside an old copy passes if behavior matches.
@@ -76,7 +88,7 @@ Run it in the pinned Go image, not with host Git. The scratch directory must all
 
 ```sh
 docker run --rm --pull never --network none --read-only --cap-drop ALL \
-  --security-opt no-new-privileges --user 65534:65534 --pids-limit 512 --memory 2g --cpus 2 \
+  --security-opt no-new-privileges --user 65534:65534 --pids-limit 512 --memory 2g --memory-swap 2g --cpus 2 \
   --tmpfs /scratch:rw,nosuid,nodev,exec,size=1g,mode=1777 --env TMPDIR=/scratch \
   --mount type=bind,src="$PWD/infra",dst=/judge,readonly \
   --mount type=bind,src=/path/to/repo.git,dst=/repo.git,readonly \
@@ -92,4 +104,21 @@ python3 -m unittest infra.tests.test_bead_judge
 BEAD_JUDGE_DOCKER=1 python3 -m unittest infra.tests.test_bead_judge.PinnedImage
 ```
 
-The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes several minutes. The second runs the good pairs through the host command above, prints each judgement's time, and checks that a process which leaves its session is stopped before the verdict.
+The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes about 20 minutes and ends by printing the slowest judgement. The second runs the good pairs through the host command above and prints each judgement's time. It also checks that a process which leaves its session is stopped before the verdict, and that a commit whose test binary the kernel kills at the memory limit is a quality failure.
+
+## Check identifiers
+
+`STAGE` is `red` or `green`. A rule that the judged commit breaks is `STAGE:RULE`. The same rule broken by a trusted input is infrastructure, as `input:parent`, `input:base` or `input:test-commit`.
+
+**Quality**
+
+- Either stage, from the commit's objects and paths: `git-object`, `text`, `object-size`, `tree-size`, `file-mode`, `syntax`, `format`, `lineage`, `scope`.
+- Either stage, from a test run: `vet`, `test-skipped`, `test-not-run`, `test-timeout`, `test-killed`, `test-output`, `modifies-checkout`.
+- Red only: `red:test-setup`, `red:test-skip`, `red:test-unconditional-failure`, `red:test-names`, `red:build`, `red:missing-symbol-unused`, `red:test-passes-early`, `red:already-satisfied`, `red:test-passes-on-stub`, `red:panic`, `red:regression`, `red:not-repeatable`, `red:test-accepts-wrong-output`.
+- Green only: `green:test-modified`, `green:protected-path`, `green:build`, `green:produces`, `green:produces-early`, `green:test:NAME` (the first failing test), `green:suite`, `green:control`, `green:cli-changed`, `green:cli-slow`.
+
+**Infrastructure**
+
+- Inputs: `input:arguments`, `input:git`, `input:plan`, `input:bead`, `input:base`, `input:parent`, `input:test-commit`.
+- The parent or the machine: `red:parent-suite`, `infra:control`, `infra:build`, `STAGE:build-unstable`, `STAGE:suite-unstable`, `green:cli-parent`, `green:cli-unstable`.
+- The judge and its tools: `infra:deadline`, `infra:timeout`, `infra:output-limit`, `infra:toolchain`, `infra:gosource`, `infra:export`, `infra:probe`, `infra:test-events`, `infra:orphans`, `infra:interrupted`, `infra:error`.
