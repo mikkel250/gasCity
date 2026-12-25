@@ -21,6 +21,7 @@ Updated December 25, 2026. Update this section in the PR that changes an item's 
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
 | 4 (W1) | Merged in [PR #58](https://github.com/mikkel250/gasCity/pull/58): [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. |
 | 7 (W5 part 1) | Canary command for today's gates implemented; see the [results, open cases and gaps](../../evidence/2026-12-23-gate-canaries.md) |
+| 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. Its recovery after a refused launch (P6) is still unqualified |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | All others | Not started |
 
@@ -89,8 +90,8 @@ My answers to the owner decisions in that file: 1 yes (I approve Catalog spec R1
 
 Start here:
 1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Its Status section replaces all older handoffs, including the Lane B ones.
-2. Items 1, 3 and 12 are done. Don't redo them.
-3. Start Lane B slice 0, W1 and Lane B slice 1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
+2. Items 1, 3, and 12 are done. Check whether PR #60 (item 5, slice 1 guard) has merged. If so, mark item 5 done in Status. Otherwise, track it for owner merge. Don't restart slice 1. The guard is not installed in the live factory until slice 3.
+3. Start Lane B slice 0 and W1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
 
 How to run it:
 - Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each. You keep the checks, the review, the PR and the merge.

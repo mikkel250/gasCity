@@ -21,9 +21,10 @@ cleanup() {
     printf 'Package rehearsal exit %s: %s\n' "$rc" "$d"; exit "$rc"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-# The current launcher and its patched output are pinned by the image build.
-# Check the unchanged inputs and reference output against the earlier checkpoint.
-awk '$2 != "infra/pilot-workflow/pilot-run"' docs/evidence/2026-12-07-worker-guard/sources.sha256 |
+# Check the historical patch and reference output that still apply to this package.
+reviewed=docs/evidence/2026-12-07-guard-diagnosis/final-pilot-run.txt
+awk -v f="$reviewed" '$2==f || $2=="infra/experimental/pilot-run-native-cook.patch"' \
+    docs/evidence/2026-12-07-worker-guard/sources.sha256 |
     shasum -a 256 -c > "$d/reviewed-inputs.txt"
 for target in factory worker-guard; do
     # The shared base may fetch the pinned build dependencies. Runtime is offline.
@@ -37,7 +38,8 @@ expected() { awk -v f="$1" '$2==f {print $1}' infra/worker-guard.sha256; }
 # Volumes are allocated by Docker (never selected by user input or a Compose name).
 mounts=()
 options=(--init --network none --cap-drop ALL --security-opt no-new-privileges:true)
-fixture_mounts=(--mount "type=bind,source=$PWD/infra/tests/cursor-agent-pilot-fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly")
+fixture_mounts=(--mount "type=bind,source=$PWD/infra/tests/cursor-agent-pilot-fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly"
+    --mount "type=bind,source=$PWD/infra/tests/cursor-guard/batch-stage,target=/opt/factory/pilot-workflow/batch-stage,readonly")
 start() {
     phase=$1; local image=$2 fixture=${3:-cursor-agent-error-fixture}
     printf 'Phase: %s\n' "$phase"
@@ -47,8 +49,10 @@ start() {
         all(.[]; if .Type=="volume" then
             (.Name==$data and .Destination=="/factory") or (.Name==$home and .Destination=="/home/factory")
         else .Type=="bind" and (.RW|not) and
-            (.Destination=="/opt/cursor-agent/cursor-agent" or .Destination=="/opt/guard-fixtures/cursor-agent-pilot-fixture") end)' > "$d/$phase.mounts-ok"
+            (.Destination=="/opt/cursor-agent/cursor-agent" or .Destination=="/opt/guard-fixtures/cursor-agent-pilot-fixture" or
+             .Destination=="/opt/factory/pilot-workflow/batch-stage") end)' > "$d/$phase.mounts-ok"
     test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$cid")" = none
+    python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
     docker start "$cid" >/dev/null
 }
 x() { docker exec "$cid" timeout -k 2 20 "$@"; }
@@ -238,11 +242,7 @@ stop_session() {
     printf '%s: %ss\n' "$label" "$((SECONDS - began))" >> "$d/native-wake.stop-times"
     poll 65 sleeping_session
     poll 15 x test ! -e "$state/inflight"
-    if x test -e "$state/hold"; then
-        x "$guard" status > "$d/$label.incident.json"
-        local token; token=$(jq -er 'select(.exit_code==129) | .id' "$d/$label.incident.json")
-        x "$guard" clear "$token" --reason 'verified offline terminal hangup' > "$d/$label.ack.txt"
-    fi
+    x test ! -e "$state/hold"
     paused; no_latch
 }
 # First-use hook materialization is separate from the measured session.

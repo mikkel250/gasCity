@@ -10,6 +10,8 @@ import signal
 import subprocess
 import sys
 import time
+import termios
+import tty
 from pathlib import Path
 
 probe = Path('/factory/guard-lifecycle')
@@ -27,6 +29,51 @@ def emit(file, value):
         out.write(json.dumps(dict(value, at_unix=time.time())) + '\n')
 
 
+PROXY = r'^/usr/local/bin/bd db-proxy-child --root /factory/pilot/\.beads/dolt '
+SERVER = r'^/usr/local/bin/dolt sql-server --config /factory/pilot/\.beads/dolt/config\.yaml$'
+
+
+def child_of(parent, pattern):
+    found = subprocess.run(['pgrep', '-P', str(parent), '-f', pattern], stdout=subprocess.PIPE)
+    return int(found.stdout) if found.returncode == 0 else None
+
+
+def query_pilot_store():
+    subprocess.run(['gc', '--city', '/factory/city', '--rig', 'pilot', 'bd', 'list'],
+                   stdout=subprocess.DEVNULL, check=True, timeout=10)
+
+
+def cmdline(pid):
+    return Path(f'/proc/{pid}/cmdline').read_bytes()
+
+
+def replace_proxy(guard):
+    # The supervisor uses this store too. If its query restarts the proxy first,
+    # PID 1 owns the replacement, so kill it and try again.
+    for _ in range(5):
+        for pattern in (PROXY, SERVER):
+            subprocess.run(['pkill', '-KILL', '-f', pattern])
+        query_pilot_store()
+        proxy = child_of(guard, PROXY)
+        if proxy:
+            return dict(proxy=identity(proxy), server=identity(child_of(proxy, SERVER)))
+    sys.exit('worker never owned the replacement proxy')
+
+
+def imitate_proxy(guard):
+    shared = child_of(1, PROXY)
+    argv = cmdline(shared).split(b'\0')[:-1]
+    # Bash reads its script name from argv[1], here db-proxy-child in the cwd.
+    (probe / 'db-proxy-child').write_text("trap '' TERM\nsleep infinity\n:\n")
+    if not os.fork():
+        subprocess.Popen(argv, executable='/bin/bash', cwd=probe, start_new_session=True)
+        os._exit(0)
+    os.wait()
+    imitator = child_of(guard, PROXY)
+    assert cmdline(imitator) == cmdline(shared)
+    return dict(proxy=identity(imitator), shared=identity(shared))
+
+
 args = sys.argv[1:]
 if args in (['--version'], ['--help']):
     print('offline-lifecycle-fixture')
@@ -35,6 +82,9 @@ if args in (['status'], ['login'], ['models']):
     print('offline-account:' + args[0])
     sys.exit(0)
 if args[:1] == ['fixture-child'] and len(args) == 2:
+    if Path('/test-pane.py').exists():
+        os.setsid()
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     grandchild = subprocess.Popen(['/bin/sleep', 'infinity'])
     emit('tree.jsonl', dict(call=args[1], child=identity(os.getpid()), grandchild=identity(grandchild.pid)))
     sys.exit(grandchild.wait())
@@ -43,11 +93,28 @@ call = str(os.getpid())
 start = (state / 'last-cli').read_text().splitlines()[0] if (state / 'last-cli').is_file() else ''
 parent = os.getppid()
 guarded = (state / 'inflight').is_dir() and start == f'start {parent}'
+if args == ['fixture-cold-proxy'] and guarded and not os.environ.get('GC_SESSION_ID'):
+    # The guard, not this worker query, must have started the shared proxy.
+    pid = child_of(1, PROXY)
+    if pid is None:
+        sys.exit('no shared proxy under PID 1')
+    (probe / 'warm-proxy').write_text(str(pid))
+    query_pilot_store()
+    sys.exit(0)
+if args[:1] == ['fixture-worker-proxy'] and guarded and not os.environ.get('GC_SESSION_ID'):
+    case = args[1]
+    emit('proxies.jsonl', dict((imitate_proxy if case == 'imitator' else replace_proxy)(parent), case=case, guard=parent))
+    if case == 'exit-0':
+        sys.exit(0)
+    while True:
+        time.sleep(60)
 if args == ['--model', 'composer-2.5', 'fixture-inject-quota'] and guarded and not os.environ.get('GC_SESSION_ID'):
-    emit('injected.jsonl', dict(guarded=True, mode='synthetic-operator-test', argv=args))
+    emit('injected.jsonl', dict(guarded=True, mode='synthetic-operator-test'))
     sys.exit(1)
 emit('calls.jsonl', dict(call=call, wrapper=identity(parent), cli=identity(os.getpid()), guarded=guarded,
-                        session=os.environ.get('GC_SESSION_ID'), argv=args, tty=all(os.isatty(i) for i in (0, 1, 2))))
+                        session=os.environ.get('GC_SESSION_ID'), tty=all(os.isatty(i) for i in (0, 1, 2)),
+                        argv=[a if a in ('--resume', conversation, '--model', 'composer-2.5') else '[omitted]'
+                              for a in args]))
 if not guarded or os.environ.get('GC_TEMPLATE') != 'cursor-smoke':
     sys.exit('unrecognized or unguarded lifecycle invocation')
 subprocess.run(['gc', '--city', '/factory/city', 'prime', '--hook'], check=True,
@@ -55,6 +122,19 @@ subprocess.run(['gc', '--city', '/factory/city', 'prime', '--hook'], check=True,
                stdout=subprocess.DEVNULL, timeout=15)
 subprocess.Popen([sys.executable, __file__, 'fixture-child', call])
 print('❯ ', flush=True)
+if Path('/test-pane.py').exists() and '--resume' not in args:
+    original = termios.tcgetattr(0)
+    tty.setraw(0)
+    try:
+        emit('raw.jsonl', dict(call=call, socket=os.environ['TMUX'].split(',')[0], pane=os.environ['TMUX_PANE'],
+                               width=os.get_terminal_size().columns, foreground=os.tcgetpgrp(0)))
+        data = b''
+        while b'input-test!' not in data:
+            data = (data + os.read(0, 256))[-512:]
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, original)
+    emit('input.jsonl', dict(call=call, width=os.get_terminal_size().columns,
+                             restored=termios.tcgetattr(0) == original))
 # Use real signal termination, not a made-up successful exit on tty teardown.
 for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
     signal.signal(sig, signal.SIG_DFL)
