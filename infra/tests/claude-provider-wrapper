@@ -1,0 +1,8 @@
+#!/bin/bash
+# Stands in for a guarded launcher in claude-provider-probe: like cursor-guard,
+# it keeps the CLI as a child process instead of exec'ing it, so Gas City must
+# find the CLI among the pane's descendants. The probe mounts exactly one of
+# these two paths.
+cli=/opt/claude/claude
+[[ -x $cli ]] || cli=/opt/claude/unrecognized-cli
+"$cli" "$@"

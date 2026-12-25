@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Probe Gas City 1.5.1's built-in Claude provider with a fake `claude`, offline.
+
+Step H1 of docs/plans/2026-12-25-haiku-contingency.md. Each case gets a
+disposable container with no network, read-only fixture mounts and no volumes.
+"""
+import argparse
+import json
+from pathlib import Path
+import signal
+import subprocess
+import sys
+from time import monotonic, sleep
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+IMAGE = 'gascity-pilot-rehearsal-city:latest'
+CITY = '/factory/city'
+AGENT = 'pilot-test-author'
+MODEL = 'claude-haiku-5-5'
+EFFORT = 'low'
+WRAPPER = '/rehearsal/claude-wrapper'
+CONFIG_DIR = '/factory/claude-config'
+OWNER_LABEL = 'io.gascity.claude-provider-probe-owner'
+CASES = ('resolve', 'worker', 'config-dir', 'idle-recognized', 'idle-unrecognized')
+# Seconds allowed from slinging the bead until the drained worker process is gone.
+STOP_LIMIT = 420
+# Seconds watched for a relaunch: at least two 30s controller patrols.
+WINDOW = 75
+BASE_BLOCK = '\n[providers.claude]\nbase = "builtin:claude"\n'
+SESSION_FIELDS = ('state', 'close_reason', 'provider', 'command', 'session_key', 'session_id_flag',
+                  'resume_flag', 'work_dir', 'wake_mode', 'generation')
+
+
+class Failure(Exception):
+    """The observation contradicts a pass condition."""
+
+
+class Inconclusive(Exception):
+    """The scenario or its observation did not complete."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Failure(reason)
+
+
+def wrapped_block(effort=None):
+    block = BASE_BLOCK + f'command = "{WRAPPER}"\n[providers.claude.option_defaults]\nmodel = "{MODEL}"\n'
+    return block + (f'effort = "{effort}"\n' if effort else '')
+
+
+def claude_agent(agent_toml):
+    """Point the city's test-author agent at the Claude provider and model."""
+    lines = agent_toml.splitlines()
+    changed = [f'provider = "claude"' if line.startswith('provider = ') else
+               f'model = "{MODEL}"' if line.startswith('model = ') else line for line in lines]
+    if sum(a != b for a, b in zip(lines, changed)) != 2:
+        raise Inconclusive('agent.toml did not have one provider and one model line to replace')
+    return '\n'.join(changed) + '\n'
+
+
+def session_history(events_jsonl, session_id):
+    """Last metadata of the session bead, and every session_key it ever held."""
+    last, keys, status = {}, [], None
+    for line in events_jsonl.splitlines():
+        row = json.loads(line)
+        if row.get('subject') != session_id or not row.get('type', '').startswith('bead.'):
+            continue
+        payload = row.get('payload') or {}
+        payload = payload.get('bead', payload)
+        last = payload.get('metadata') or last
+        status = payload.get('status', status)
+        if (key := last.get('session_key')) and key not in keys:
+            keys.append(key)
+    return {'id': session_id, 'status': status, 'session_keys': keys,
+            **{field: last.get(field) for field in SESSION_FIELDS}}
+
+
+def named(observations, event):
+    return [row for row in observations if row['event'] == event]
+
+
+def argv_value(argv, flag):
+    require(argv.count(flag) == 1 and argv.index(flag) + 1 < len(argv), f'launch argv needs one {flag}')
+    return argv[argv.index(flag) + 1]
+
+
+def judge_worker(evidence):
+    """Raise Failure unless one wrapped launch claimed, finished and drained the bead."""
+    observations, bead, session = evidence['observations'], evidence['bead'], evidence['session']
+    require(not named(observations, 'error'), f'fixture error: {named(observations, "error")}')
+    launches = named(observations, 'launch')
+    require(len(launches) == 1, f'expected one launch, saw {len(launches)}')
+    launch = launches[0]
+    argv = launch['argv']
+    require(argv_value(argv, '--model') == MODEL, 'launch did not pin the requested model')
+    require(argv_value(argv, '--effort') == EFFORT, 'launch did not take the configured effort')
+    argv_value(argv, '--settings')
+    require('--dangerously-skip-permissions' in argv, 'launch lacks the permission bypass flag')
+    require(launch['prompt_chars'], 'prompt was not delivered as the last argument')
+    require((launch['comm'], launch['parent_comm']) == ('claude', 'claude-wrapper'),
+            'CLI did not run as a child of the wrapper')
+    claims, drains = named(observations, 'claim'), named(observations, 'drain')
+    require(len(claims) == 1 and claims[0]['reply'].get('bead_id') == bead['id'], 'bead was not claimed once')
+    require(len(drains) == 1 and drains[0]['reply'].get('drain_acknowledged'), 'drain was not acknowledged')
+    metadata = bead.get('metadata') or {}
+    require(bead['status'] == 'closed' and metadata.get('gc.outcome') == 'pass', 'bead is not closed as passed')
+    require(metadata.get('gc.session_id') == session['id'] == claims[0]['reply'].get('assignee'),
+            'bead, claim and session disagree on the session ID')
+    require(session['status'] == 'closed', 'drained session was not closed')
+    require(session['session_key'] == argv_value(argv, '--session-id'),
+            'session_key is not the --session-id passed to the CLI')
+    require(not evidence['cli_processes'], f'CLI still running after drain: {evidence["cli_processes"]}')
+    hooks = named(observations, 'hook')
+    require({'SessionStart', 'UserPromptSubmit'} <= {row['hook_event'] for row in hooks} and
+            all(row['returncode'] == 0 for row in hooks), 'a configured hook did not run cleanly')
+
+
+def gc_reads_transcript(evidence):
+    """Whether `gc session logs` returned the fixture's transcript and its token counts."""
+    logs, written = evidence['session_logs'], named(evidence['observations'], 'transcript')
+    if not written or logs.get('transcript_path') != written[0]['path']:
+        return False
+    usage = [entry['message']['usage'] for entry in logs.get('entries', [])
+             if isinstance(entry.get('message'), dict) and 'usage' in entry['message']]
+    return usage == [{'input_tokens': 1111, 'output_tokens': 222,
+                      'cache_creation_input_tokens': 333, 'cache_read_input_tokens': 4444}]
+
+
+def command(*args, **kwargs):
+    kwargs.setdefault('timeout', 60)
+    kwargs.setdefault('stderr', subprocess.PIPE)
+    return subprocess.check_output(args, text=True, **kwargs).strip()
+
+
+class Probe:
+    def __init__(self, case, evidence_dir):
+        self.case = case
+        self.run_id = f'claude-probe-{case}-{uuid4().hex[:8]}'
+        self.log_path = evidence_dir / f'{self.run_id}.jsonl'
+        self.container_id = None
+
+    def log(self, event, **fields):
+        with self.log_path.open('a') as stream:
+            print(json.dumps(dict(event=event, **fields)), file=stream)
+
+    def x(self, *args, **kwargs):
+        return command('docker', 'exec', '-i', self.container_id, *args, **kwargs)
+
+    def gc(self, *args):
+        return self.x('gc', '--city', CITY, *args)
+
+    def write(self, path, text):
+        self.x('sh', '-ec', 'cat > "$1"', '_', path, input=text)
+
+    def read(self, path):
+        return self.x('sh', '-c', 'cat "$1" 2>/dev/null || true', '_', path)
+
+    def observations(self):
+        return [json.loads(line) for line in self.read('/tmp/observations.jsonl').splitlines()]
+
+    def start(self, image):
+        cli = '/opt/claude/unrecognized-cli' if self.case == 'idle-unrecognized' else '/opt/claude/claude'
+        mounts = [arg for source, target in ((HERE / 'claude-provider-fixture', cli),
+                                             (HERE / 'claude-provider-wrapper', WRAPPER))
+                  for arg in ('--mount', f'type=bind,source={source},target={target},readonly')]
+        # Marker values, not credentials: they show which names reach a worker.
+        env = ['-e', 'ANTHROPIC_API_KEY=probe-marker', '-e', 'CLAUDE_CODE_OAUTH_TOKEN=probe-marker']
+        if self.case == 'config-dir':
+            env += ['-e', f'CLAUDE_CONFIG_DIR={CONFIG_DIR}']
+        self.log('container', name=self.run_id, image=image)
+        self.container_id = command('docker', 'run', '-d', '--rm', '--name', self.run_id,
+                                    '--label', f'{OWNER_LABEL}={self.run_id}', '--pull', 'never',
+                                    '--network', 'none', '--init', '--cap-drop', 'ALL',
+                                    '--security-opt', 'no-new-privileges:true', *env, *mounts, image)
+        spec, = json.loads(command('docker', 'inspect', self.container_id))
+        host = spec['HostConfig']
+        if not (spec['Image'] == image and host['NetworkMode'] == 'none' and host['CapDrop'] == ['ALL'] and
+                not host['Privileged'] and all(m['Type'] == 'bind' and not m['RW'] for m in spec['Mounts'])):
+            raise Inconclusive('not the isolated probe container')
+        self.x('curl', '-fs', '--max-time', '2', '--retry', '90', '--retry-all-errors', '--retry-delay', '1',
+               'http://127.0.0.1:8372/v0/city/first-factory/status', timeout=120)
+        version, uid = self.x('gc', 'version'), self.x('id', '-u')
+        if (version, uid) != ('1.5.1', '10001'):
+            raise Inconclusive(f'expected Gas City 1.5.1 and uid 10001, saw {version} and {uid}')
+
+    def explain(self):
+        return json.loads(self.gc('config', 'explain', '--provider', 'claude', '--json'))
+
+    def resolve(self):
+        city_toml = self.x('cat', f'{CITY}/city.toml') + '\n'
+        specs = {}
+        for name, block in (('builtin', BASE_BLOCK), ('wrapped', wrapped_block(EFFORT))):
+            self.write(f'{CITY}/city.toml', city_toml + block)
+            specs[name] = self.explain()
+            self.log('provider', variant=name, spec=specs[name])
+        builtin, wrapped = specs['builtin']['resolved'], specs['wrapped']['resolved']
+        require(builtin['command'] == 'claude' and specs['builtin']['builtin_ancestor'] == 'claude',
+                'no built-in claude provider')
+        require(wrapped['command'] == WRAPPER and specs['wrapped']['builtin_ancestor'] == 'claude' and
+                wrapped['option_defaults']['model'] == MODEL,
+                'wrapper or model override did not keep the claude ancestry')
+        return (f'builtin command={builtin["command"]} prompt_mode={builtin["prompt_mode"]} '
+                f'defaults={builtin["option_defaults"]}; wrapper and {MODEL} accepted')
+
+    def configure(self, effort):
+        city_toml = self.x('cat', f'{CITY}/city.toml') + '\n'
+        self.write(f'{CITY}/city.toml', city_toml + wrapped_block(effort))
+        agent = f'{CITY}/agents/{AGENT}/agent.toml'
+        self.write(agent, claude_agent(self.x('cat', agent)))
+        self.gc('reload')
+        self.log('configured', provider=self.explain()['resolved'])
+
+    def show_bead(self, bead_id):
+        row, = json.loads(self.gc('bd', 'show', bead_id, '--json'))
+        return row
+
+    def sling(self):
+        created = json.loads(self.gc('bd', 'create', '--title', 'claude provider probe', '--json'))
+        bead_id = (created[0] if isinstance(created, list) else created)['id']
+        self.gc('sling', AGENT, bead_id, '--no-formula', '--json')
+        self.log('slung', bead=bead_id, agent=AGENT)
+        return bead_id
+
+    def cli_processes(self):
+        script = 'ps -eo pid=,comm= | awk \'$2 ~ /^(claude|unrecognized-cl)/\''
+        return self.x('sh', '-c', script).splitlines()
+
+    def supervisor_log(self):
+        return command('docker', 'logs', self.container_id, stderr=subprocess.STDOUT).splitlines()
+
+    def collect(self, bead_id):
+        observations, bead = self.observations(), self.show_bead(bead_id)
+        session_id = (bead.get('metadata') or {}).get('gc.session_id')
+        if not session_id:
+            raise Inconclusive('bead never recorded a session')
+        logs = subprocess.run(['docker', 'exec', self.container_id, 'gc', '--city', CITY, 'session', 'logs',
+                               session_id, '--json', '--tail', '0'], capture_output=True, text=True, timeout=60)
+        evidence = {
+            'observations': observations, 'bead': bead,
+            'session': session_history(self.read(f'{CITY}/.gc/events.jsonl'), session_id),
+            'session_logs': json.loads(logs.stdout) if logs.returncode == 0 else {'error': logs.stderr[-400:]},
+            'usage_facts': [json.loads(line) for line in self.read(f'{CITY}/.gc/usage.jsonl').splitlines()],
+            'cli_processes': self.cli_processes(),
+            'hook_settings': json.loads(self.read(f'{CITY}/.gc/settings.json') or '{}'),
+        }
+        self.log('evidence', **evidence, supervisor_tail=self.supervisor_log()[-60:])
+        return evidence
+
+    def worker(self):
+        self.configure(EFFORT)
+        bead_id = self.sling()
+        until, drained_at = monotonic() + STOP_LIMIT, None
+        while True:
+            bead = self.show_bead(bead_id)
+            observations = self.observations()
+            errors = named(observations, 'error')
+            require(not errors, f'fixture error: {errors}')
+            drained, running = bool(named(observations, 'drain')), self.cli_processes()
+            if drained and drained_at is None:
+                drained_at = monotonic()
+            self.log('poll', at=round(monotonic(), 1), bead=bead['status'], drained=drained, running=running)
+            if bead['status'] == 'closed' and drained and not running:
+                break
+            if monotonic() >= until:
+                self.collect(bead_id)
+                raise Inconclusive(f'no closed, drained and stopped worker in {STOP_LIMIT}s: bead {bead["status"]}, '
+                                   f'drain acknowledged {drained}, processes {running}')
+            sleep(3)
+        stop_seconds = round(monotonic() - drained_at)
+        self.log('stopped', seconds_after_drain_seen=stop_seconds,
+                 supervisor=[line for line in self.supervisor_log() if 'pilot-test-author' in line or 'drain' in line])
+        sleep(WINDOW)
+        evidence = self.collect(bead_id)
+        judge_worker(evidence)
+        found = gc_reads_transcript(evidence)
+        if self.case == 'worker':
+            require(found, 'gc session logs did not return the transcript written under ~/.claude')
+        model_facts = sum(row.get('kind') == 'model' for row in evidence['usage_facts'])
+        path = named(evidence['observations'], 'transcript')[0]['path']
+        return (f'one launch, claim, close and drain; process gone {stop_seconds}s after drain; '
+                f'no relaunch in {WINDOW}s; transcript {path}; '
+                f'gc session logs read it: {"yes" if found else "no"}; gc model usage facts: {model_facts}')
+
+    def idle(self):
+        self.x('touch', '/tmp/idle')
+        self.configure(None)
+        bead_id = self.sling()
+        sleep(WINDOW)
+        launches = named(self.observations(), 'launch')
+        bead = self.show_bead(bead_id)
+        sessions = json.loads(self.gc('session', 'list', '--state', 'all', '--json')).get('sessions') or []
+        states = sorted(row['state'] for row in sessions)
+        self.log('idle', launches=launches, bead=bead, session_states=states,
+                 cli_processes=self.cli_processes())
+        require(bead['status'] == 'open' and launches, 'bead changed or nothing launched')
+        if self.case == 'idle-recognized':
+            require(len(launches) == 1 and states == ['active'], f'{len(launches)} launches, states {states}')
+        else:
+            require(len(launches) > 1, 'an unrecognized process name was not relaunched')
+        return (f'{len(launches)} launch(es) in {WINDOW}s, session states {states}; '
+                f'default argv effort {argv_value(launches[0]["argv"], "--effort")}')
+
+    def remove(self):
+        """Remove this run's container, including one a cut-off `docker run` created late."""
+        attempts = 1 if self.container_id else 10
+        for attempt in range(attempts):
+            ids = command('docker', 'ps', '-aq', '--filter', f'label={OWNER_LABEL}={self.run_id}').split()
+            if ids:
+                removed = subprocess.run(['docker', 'rm', '-f', *ids], capture_output=True, text=True, timeout=40)
+                if removed.returncode and 'No such container' not in removed.stderr:
+                    raise Inconclusive(f'could not remove {self.run_id}: {removed.stderr.strip()}')
+                return
+            if attempt + 1 < attempts:
+                sleep(.3)
+
+    def run(self, image):
+        result, reason = 'inconclusive', 'interrupted'
+        try:
+            self.start(image)
+            reason = self.idle() if self.case.startswith('idle-') else \
+                self.resolve() if self.case == 'resolve' else self.worker()
+            result = 'pass'
+        except Failure as error:
+            result, reason = 'fail', str(error)
+        except subprocess.CalledProcessError as error:
+            reason = f'{error.cmd[-6:]} exited {error.returncode}: {(error.stderr or "")[-400:]}'
+        except (Inconclusive, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+            reason = f'{type(error).__name__}: {error}'
+        finally:
+            try:
+                self.remove()
+            except (Inconclusive, subprocess.SubprocessError, OSError) as error:
+                result, reason = 'inconclusive', f'{reason}; cleanup failed: {error}'
+        self.log('result', verdict=result, reason=reason)
+        print(f'{self.run_id}: {result}: {reason}', flush=True)
+        return result
+
+
+def interrupt(signum, _frame):
+    # Keep the cleanup path even if the caller repeats the interrupt.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence', required=True, type=Path, help='directory for per-run JSONL observations')
+    parser.add_argument('--image', default=IMAGE, help='local image tag or ID (default: %(default)s)')
+    parser.add_argument('cases', nargs='*', metavar='CASE', help=', '.join(CASES) + ' (default: all)')
+    args = parser.parse_args(argv)
+    if invalid := set(args.cases) - set(CASES):
+        parser.error(f'unknown cases: {sorted(invalid)}')
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image)
+    print(f'image {image}', flush=True)
+    results = [Probe(case, args.evidence).run(image) for case in args.cases or CASES]
+    return 0 if all(result == 'pass' for result in results) else 1
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    sys.exit(main())
