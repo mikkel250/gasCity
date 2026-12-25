@@ -108,6 +108,14 @@ Line numbers refer to the Python guard from PR #60.
 - [`worker-guard.sha256:2`](../../infra/worker-guard.sha256), [`worker-guard-exact/config-pair.py:21-22`](../../infra/worker-guard-exact/config-pair.py) and `:68`: Cursor-only hash and config pair.
 - [`pilot-run-native-cook.patch:8`](../../infra/experimental/pilot-run-native-cook.patch): guard state path.
 
+#### After H3: what the guard now expects from H2 and H4
+
+H3 made `cursor-guard` run either CLI. It reads `provider.name` and `provider.command` from the root-owned active profile (`/opt/factory/profiles/active.json`), the file it already reads `worker_wall_time` from. The seat lock, hold and state directory are shared, so a hold from either CLI stops both.
+
+- **H2:** install the pinned Claude Code so that `/opt/claude/claude` runs it. The file name must stay `claude`; a link to a versioned file is fine. The guard removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the Claude worker's environment and leaves `CLAUDE_CODE_OAUTH_TOKEN`. Other routes to metered billing (a base URL, Bedrock or Vertex switches) are not filtered: keep them out of the container.
+- **H4:** the active profile must name `cursor` or `claude` in `provider.name` and give the guard path Gas City launches in `provider.command`. The guard refuses any other name, and refuses when that path is not the one it was started through. Give the Claude provider its own command path (the suites use `/opt/factory/pilot-workflow/claude-guard`, the same file under a second name), so a session of the provider the profile does not name is refused. Pin `effort` in the provider: the guard passes arguments through unchanged and does not check them. Size `worker_wall_time` to include the two-minute slow stop.
+- **Unproven until a live run:** the real Claude CLI's exit code on a pane hangup or a quota error. Codes other than 0, 130, 137 and 143 hold, as for Cursor.
+
 ### H4: profile, validator and health check
 
 - [`validate-profile.py:14`](../../infra/pilot-profile/validate-profile.py): one fixed profile path.
