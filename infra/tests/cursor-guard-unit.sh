@@ -23,9 +23,13 @@ case "${1:-}" in --version|--help) echo fixture; exit 0 ;; esac
 if [[ ! -e /tmp/cli-calls ]]; then
     [[ $# == 5 && $1 == --model && $2 == "$GC_GUARD_UNIT_MODEL" && $3 == 'prompt with spaces' && $4 == --resume && $5 == session-id ]]
 fi
-# The name Gas City would see, and credential variable names (never values).
-{ cat "/proc/$$/comm"; compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)$' || true; } |
-    paste -sd ' ' - >> /tmp/cli-calls
+# The name Gas City would see, and credential variable names (never values). Builtins only:
+# a fork here delays the drain cases' hangup past the guard's first poll.
+read -r seen < "/proc/$$/comm"
+for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
+    [[ ! -v $name ]] || seen+=" $name"
+done
+printf '%s\n' "$seen" >> /tmp/cli-calls
 case "$(< /tmp/cli-mode)" in
     ok) exit 0 ;;
     fail) exit 1 ;;
