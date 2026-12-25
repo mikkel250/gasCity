@@ -58,6 +58,12 @@ class Fixture(unittest.TestCase):
         self.api = self.enterContext(mock.patch.object(pub, 'api', side_effect=self.github))
         self.posts = []
         self.account = dict(login=pub.ACTOR, id=pub.ACTOR_ID)
+        # The fork's branch rules as GitHub reports them: no update or deletion, creation allowed, no bypass.
+        self.rules = [dict(type=kind, ruleset_source_type='Repository', ruleset_source=self.target.fork, ruleset_id=7)
+                      for kind in ('update', 'deletion')]
+        self.rulesets = {7: dict(id=7, enforcement='active', target='branch', source_type='Repository',
+                                 source=self.target.fork, bypass_actors=[], current_user_can_bypass='never')}
+        self.ruleset_checks = []  # For each read of the branch rules: did the branch exist yet?
         self.parent = self.target.upstream_id
         self.upstream_id = self.target.upstream_id
         self.fork_id = self.target.fork_id
@@ -105,6 +111,12 @@ class Fixture(unittest.TestCase):
                 return None
             sha = self.base if self.existing or self.wrong_ref else self.git('--git-dir', self.fork, 'rev-parse', ref)
             return dict(ref=ref, object=dict(type='commit', sha=sha))
+        if path.startswith(fork + '/rules/branches/'):
+            branch = path.removeprefix(fork + '/rules/branches/').removesuffix('?per_page=100')
+            self.ruleset_checks.append('refs/heads/' + branch in self.fork_refs())
+            return self.rules(len(self.ruleset_checks)) if callable(self.rules) else self.rules
+        if path.startswith(fork + '/rulesets/'):
+            return self.rulesets.get(int(path.removeprefix(fork + '/rulesets/')))
         if path == upstream + '/pulls':
             self.posts.append(body)
             if self.pr_error:
@@ -569,6 +581,72 @@ class CatalogTests(Fixture):
         amend('go.mod', 'module other\n\ngo 1.23\n', 'unsupported_tree')
         amend('main_test.go', TEST.replace('Synthetic', 'Rewritten'), 'unsupported_tree')
         self.scan.assert_not_called()
+
+    def test_published_batch_checks_the_ruleset_twice_and_describes_the_run(self):
+        result = self.run_batch(publish=True)
+        self.assertEqual((result['reason'], result['state']), ('pass', 'open_pr'), result)
+        self.assertTrue(result['branch'].startswith('catalog-batch-'))
+        self.assertEqual(self.ruleset_checks, [False, True])  # Before the push, then before the PR.
+        (post,) = self.posts
+        self.assertEqual(post['title'], 'Catalog batch run-1')
+        body = post['body']
+        for value in ('run-1', 'catalog-batch-v1', 'c' * 64, result['plan_sha256'], self.base, result['candidate'],
+                      '1 of 1 cases passed', '## Needs human review', *(entry['commit'] for entry in self.commits)):
+            self.assertIn(value, body)
+        self.assertIn(f"| B1 | `{self.commits[0]['commit']}` | `{self.commits[1]['commit']}` | routine | none |", body)
+        for private in (str(self.root), str(Path.home()), tempfile.gettempdir(), 'test-token', 'suite'):
+            self.assertNotIn(private, body)
+
+    def test_pr_body_lists_risk_flags_as_review_items(self):
+        result = dict(run_id='run-1', profile='p', config_sha256='c' * 64, plan_sha256='d' * 64, base='a' * 40,
+                      candidate='b' * 40, oracle_passed=24, beads=[
+                          dict(bead='B1', red='1' * 40, green='2' * 40, risk='complex', flags=['shared-files']),
+                          dict(bead='B2', red='3' * 40, green='4' * 40, risk='routine', flags=[])])
+        _, body = pub.pull_request(self.target, result)
+        self.assertIn('| B1 | `' + '1' * 40 + '` | `' + '2' * 40 + '` | complex | shared-files |', body)
+        self.assertIn('- B1: rated complex (shared-files).', body)
+        self.assertNotIn('- B2:', body)
+        self.assertIn('24 of 24 cases passed', body)
+
+    def test_ruleset_that_cannot_be_verified_refuses_before_the_push(self):
+        rule, ruleset, refs = self.rules[0], self.rulesets[7], self.fork_refs()
+        full_page = [dict(self.rules[n % 2]) for n in range(100)]
+        for name, rules, rulesets in (
+                ('unreadable rules', None, None), ('no rules', [], None), ('not a list', dict(rules=self.rules), None),
+                ('deletion allowed', self.rules[:1], None), ('update allowed', self.rules[1:], None),
+                ('creation blocked', [*self.rules, dict(rule, type='creation')], None), ('full page', full_page, None),
+                ('organisation rule', [dict(rule, ruleset_source_type='Organization'), self.rules[1]], None),
+                ('another repository', [dict(rule, ruleset_source='someone/else'), self.rules[1]], None),
+                ('ruleset ID is not a number', [dict(rule, ruleset_id='7/../8'), self.rules[1]], None),
+                ('fork sync may update', [dict(rule, parameters=dict(update_allows_fetch_and_merge=True)),
+                                          self.rules[1]], None),
+                ('second ruleset unreadable', [rule, dict(self.rules[1], ruleset_id=8)], None),
+                ('unreadable ruleset', None, {}), ('other ruleset', None, {7: dict(ruleset, id=8)}),
+                ('not enforced', None, {7: dict(ruleset, enforcement='evaluate')}),
+                ('disabled', None, {7: dict(ruleset, enforcement='disabled')}),
+                ('tag ruleset', None, {7: dict(ruleset, target='tag')}),
+                ('inherited', None, {7: dict(ruleset, source_type='Organization')}),
+                ('bypass actor', None, {7: dict(ruleset, bypass_actors=[dict(actor_type='RepositoryRole')])}),
+                ('bypass list hidden', None, {7: {k: v for k, v in ruleset.items() if k != 'bypass_actors'}}),
+                ('publisher can bypass', None, {7: dict(ruleset, current_user_can_bypass='always')}),
+                ('bypass status hidden', None, {7: {k: v for k, v in ruleset.items()
+                                                    if k != 'current_user_can_bypass'}})):
+            # A case changes either the branch rules or the rulesets behind them.
+            with self.subTest(name=name), mock.patch.multiple(
+                    self, rules=rules if rulesets is None else self.rules,
+                    rulesets=self.rulesets if rulesets is None else rulesets, ruleset_checks=[]):
+                result = self.run_batch(publish=True)
+                self.assertEqual((result['reason'], result['state']), ('ruleset_unverified', 'not_published'), result)
+                self.assertEqual((self.ruleset_checks, self.posts, self.fork_refs()), ([False], [], refs))
+                self.assertNotIn('branch', result)
+
+    def test_ruleset_is_verified_again_before_the_pr(self):
+        good = self.rules
+        self.rules = lambda check: good if check == 1 else good[:1]
+        result = self.run_batch(publish=True)
+        self.assertEqual((result['reason'], result['state']), ('ruleset_unverified', 'branch_created'), result)
+        self.assertEqual((self.ruleset_checks, self.posts), ([False, True], []))
+        self.assertIn('refs/heads/' + result['branch'], self.fork_refs())
 
     def test_unprovisioned_fork_refuses_publication_before_any_credential(self):
         self.assertIsNone(pub.CATALOG.fork_id)  # Recorded by the owner once the fork exists.
