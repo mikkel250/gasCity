@@ -2,7 +2,7 @@
 """Fake Cursor CLI for planner runner tests. It never calls a model.
 
 The fake login file holds the script: {"attempts": [step, step]}. The first step answers the first
-prompt and the second answers a retry. A step may set model, api_key_source, preamble, text, usage,
+prompt and the second answers a retry. A step may set model, key_source, preamble, text, usage,
 sleep, exit, stderr and write. Each call also reports what it can see in a "fixture" event.
 """
 import errno
@@ -67,7 +67,7 @@ def main():
           'planner': listing('/planner'), 'opt_factory': listing('/opt/factory'),
           'usr_local_bin': listing('/usr/local/bin'),
           'writes': {path: try_write(path) for path in WRITE_TARGETS} if step.get('write') else {}})
-    emit({'type': 'system', 'subtype': 'init', 'apiKeySource': step.get('api_key_source', 'login'),
+    emit({'type': 'system', 'subtype': 'init', 'apiKeySource': step.get('key_source', 'login'),
           'cwd': os.getcwd(), 'session_id': session, 'model': step.get('model', 'Composer 2.5'),
           'permissionMode': 'default'})
     time.sleep(step.get('sleep', 0))
