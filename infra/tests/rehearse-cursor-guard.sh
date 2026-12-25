@@ -17,8 +17,19 @@ case "$layout:$mode" in
     builtin:fresh|command:*|entrypoint:*) ;;
     *) echo 'expected command|entrypoint, or builtin with fresh' >&2; exit 2 ;;
 esac
+# GUARD_TEST_CLI selects the worker CLI under the guard: cursor (default) or claude.
+cli=${GUARD_TEST_CLI:-cursor}
+wf=/opt/factory/pilot-workflow
+case "$cli" in
+    cursor) model=composer-2.5 wall_time=3m settle=180 ;;
+    # A drained Claude worker can stay up about two minutes and keeps the one seat; leave room for it.
+    claude) model=claude-haiku-5-5 wall_time=10m settle=420
+        [[ $layout == command ]] || { echo 'claude supports the command layout only' >&2; exit 2; } ;;
+    *) echo 'expected GUARD_TEST_CLI=cursor|claude' >&2; exit 2 ;;
+esac
+entry=$wf/$cli-guard
 cd "$(dirname "$0")/../.."
-container="gascity-cursor-guard-rehearsal-$$"
+container="gascity-$cli-guard-rehearsal-$$"
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/gascity-cursor-guard.XXXXXXXX")
 printf 'Guard rehearsal evidence: %s\n' "$evidence"
 created=false
@@ -64,6 +75,13 @@ fi
 if [[ $layout == entrypoint ]]; then
     mounts+=(--mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/usr/local/sbin/cursor-agent,readonly")
 fi
+if [[ $cli == claude ]]; then
+    # The Cursor fixture stays installed: a call that reached it would show in calls.jsonl.
+    # Marker values, not credentials: they show which names reach the worker.
+    mounts+=(--mount "type=bind,source=$PWD/infra/tests/claude-error-fixture,target=/opt/claude/claude,readonly"
+        --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$entry,readonly"
+        -e ANTHROPIC_API_KEY=fixture-marker -e ANTHROPIC_AUTH_TOKEN=fixture-marker -e CLAUDE_CODE_OAUTH_TOKEN=fixture-marker)
+fi
 docker create ${mounts[@]+"${mounts[@]}"} --pull never --init --name "$container" --network none \
     --security-opt no-new-privileges:true --cap-drop ALL \
     --mount "type=bind,source=$PWD/infra/tests/cursor-guard/batch-stage,target=/opt/factory/pilot-workflow/batch-stage,readonly" \
@@ -72,7 +90,7 @@ docker create ${mounts[@]+"${mounts[@]}"} --pull never --init --name "$container
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-pilot-fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly" \
     "$image" >/dev/null
 created=true
-python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$container:/opt/factory/"
+python3 -I infra/tests/cursor-guard/profile.py --cli "$cli" --wall-time "$wall_time" | docker cp - "$container:/opt/factory/"
 docker start "$container" >/dev/null
 wait_city() {
     docker exec "$container" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
@@ -82,7 +100,16 @@ wait_city
 # Enable only inside this disposable city. Production seed/config stays unchanged.
 docker exec "$container" bash -euc '
     test "$(grep -c '\''^base = "builtin:cursor"$'\'' /factory/city/city.toml)" -eq 1
-    if [[ $2 == command ]]; then
+    if [[ $3 == claude ]]; then
+        # Pin the model and the effort: the built-in Claude provider defaults to effort = max.
+        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
+            "$4" "$5" >> /factory/city/city.toml
+        for role in pilot-test-author pilot-implementer; do
+            agent=/factory/city/agents/$role/agent.toml
+            test "$(grep -c -e '\''^provider = "cursor"$'\'' -e '\''^model = "composer-2.5"$'\'' "$agent")" -eq 2
+            sed -i -e '\''s/^provider = "cursor"$/provider = "claude"/'\'' -e "s/^model = \"composer-2.5\"\$/model = \"$5\"/" "$agent"
+        done
+    elif [[ $2 == command ]]; then
         sed -i '\''/^base = "builtin:cursor"$/a command = "/opt/factory/pilot-workflow/cursor-guard"'\'' /factory/city/city.toml
     elif [[ $2 == entrypoint ]]; then
         test "$(command -v cursor-agent)" = /usr/local/sbin/cursor-agent
@@ -93,7 +120,7 @@ docker exec "$container" bash -euc '
     printf "%s\n" "$mode" > /factory/provider-error-probe/mode
     : > /factory/provider-error-probe/calls.jsonl
     touch /factory/provider-error-probe/snapshot-before-error
-' _ "$mode" "$layout"
+' _ "$mode" "$layout" "$cli" "$entry" "$model"
 snapshot() {
     local dest="$evidence/$1"
     mkdir "$dest"
@@ -119,12 +146,26 @@ until docker exec "$container" bash -euc '
     (( SECONDS < deadline )) || { echo 'Failure did not create native suspension and hold' >&2; exit 1; }
     sleep 1
 done
-docker exec "$container" /opt/factory/pilot-workflow/cursor-guard status > "$evidence/incident.json"
+docker exec "$container" "$entry" status > "$evidence/incident.json"
 id=$(jq -er .id "$evidence/incident.json")
+jq -e --arg cli "$cli" '.class == "cli_exit_failure" and .provider == $cli and .cli == $cli' "$evidence/incident.json" >/dev/null
 # The hold survives container/controller restart; resume-style CLI arguments
 # cannot bypass it. Only this disposable container is restarted.
 snapshot suspended
-if [[ $layout == command ]]; then
+if [[ $cli == claude ]]; then
+    # Worker arguments of any shape are refused while held, through either entry.
+    docker exec "$container" bash -euc '
+        for guarded in "$2" /opt/factory/pilot-workflow/cursor-guard; do
+            for sub in status models login --resume; do
+                rc=0; "$guarded" "$sub" --model "$3" prompt || rc=$?
+                test "$rc" = 75
+            done
+        done
+        test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
+        test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
+        printf "mixed worker arguments denied through both entries; incident unchanged\n"
+    ' _ "$id" "$entry" "$model" > "$evidence/accounts.txt"
+elif [[ $layout == command ]]; then
     # GC provider command only: no operator PATH shadow or account bypass in the guard.
     docker exec "$container" bash -euc '
         test "$(readlink -f "$(command -v cursor-agent)")" = /opt/cursor-agent/cursor-agent
@@ -157,10 +198,10 @@ docker exec "$container" bash -euc '
     jq -e ".city.suspended == true" /factory/city/.gc/runtime/suspension-state.json >/dev/null
     test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
     test "$(< /factory/provider-error-probe/injected-errors)" = "$3"
-    guarded=/opt/factory/pilot-workflow/cursor-guard
+    guarded=$5
     [[ $4 != entrypoint ]] || guarded=cursor-agent
     rc=0
-    "$guarded" --resume fixture-session --model composer-2.5 >/tmp/held.out 2>&1 || rc=$?
+    "$guarded" --resume fixture-session --model "$6" >/tmp/held.out 2>&1 || rc=$?
     test "$rc" -eq 75
     rc=0
     pilot-run launch "$2" >/tmp/launch-held.out 2>&1 || rc=$?
@@ -169,7 +210,7 @@ docker exec "$container" bash -euc '
     test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
     test -z "$(find /factory/pilot-runs -path "*/artifacts/*.json" -print)"
     printf "recovery\n" > /factory/provider-error-probe/mode
-' _ "$id" "$run" "$mode" "$layout"
+' _ "$id" "$run" "$mode" "$layout" "$entry" "$model"
 if [[ $construction == cook ]]; then
     # A different prepared run must also be refused, without a launch marker.
     other=$(docker exec "$container" pilot-run prepare)
@@ -179,7 +220,7 @@ if [[ $construction == cook ]]; then
         test ! -e "/factory/pilot-runs/$1/dispatch.json"
     ' _ "$other"
 fi
-docker exec "$container" /opt/factory/pilot-workflow/cursor-guard clear "$id" --reason 'isolated fixture recovery' > "$evidence/recovery.txt"
+docker exec "$container" "$entry" clear "$id" --reason 'isolated fixture recovery' > "$evidence/recovery.txt"
 docker exec "$container" bash -euc '
     test ! -e /factory/city/.gc/runtime/cursor-guard/hold
     jq -e ".city.suspended == true" /factory/city/.gc/runtime/suspension-state.json >/dev/null
@@ -191,11 +232,11 @@ snapshot resumed
 }
 if [[ $mode != fresh ]]; then exercise_hold; fi
 # Wait on the ORIGINAL queued workflow, never launch a replacement.
-docker exec "$container" pilot-run wait "$run" --timeout 180s > "$evidence/wait.txt"
+docker exec "$container" pilot-run wait "$run" --timeout "${settle}s" > "$evidence/wait.txt"
 docker exec "$container" pilot-run review "$run" > "$evidence/review.txt"
 # Workflow close may precede the implementer's terminal teardown. Don't call
 # a run recovered if the next seat is still denied by a leftover reservation.
-deadline=$((SECONDS + 180))
+deadline=$((SECONDS + settle))
 while docker exec "$container" test -d /factory/city/.gc/runtime/cursor-guard/inflight; do
     (( SECONDS < deadline )) || { echo 'final guarded invocation did not drain' >&2; exit 1; }
     sleep 2
@@ -224,10 +265,18 @@ docker exec "$container" bash -euc '
     suspension=/factory/city/.gc/runtime/suspension-state.json
     if [[ -e $suspension ]]; then jq -e ".city.suspended != true" "$suspension" >/dev/null; fi
 ' _ "$run" "$main_before"
-docker exec "$container" jq -es --arg mode "$mode" \
+# One launch per role and per failure: a second worker beside a live one would add a call.
+docker exec "$container" jq -es --arg mode "$mode" --arg model "$model" \
     '(if $mode == "fresh" then length == 2 and all(.[]; .mode == "recovery")
       else length == 3 and .[0].mode == $mode and all(.[1:][]; .mode == "recovery") end) and all(.[];
      .argv as $a | [$a | keys[] | select($a[.] == "--model")] as $i |
-     ($i | length) == 1 and $a[$i[0]+1] == "composer-2.5")' \
+     ($i | length) == 1 and $a[$i[0]+1] == $model)' \
     /factory/provider-error-probe/calls.jsonl > "$evidence/call-check.txt"
-printf 'Guard rehearsal passed: layout=%s mode=%s cycle=%s; original workflow pass.\n' "$layout" "$mode" "$cycle"
+if [[ $cli == claude ]]; then
+    # Every call reached the Claude fixture under the name Gas City watches for, at the
+    # pinned effort, with the API credentials removed and the subscription token kept.
+    docker exec "$container" jq -es 'all(.[]; .comm == "claude" and .credentials == ["CLAUDE_CODE_OAUTH_TOKEN"] and
+        (.argv as $a | [$a | keys[] | select($a[.] == "--effort")] as $i | ($i | length) == 1 and $a[$i[0]+1] == "low"))' \
+        /factory/provider-error-probe/calls.jsonl > "$evidence/claude-call-check.txt"
+fi
+printf 'Guard rehearsal passed: cli=%s layout=%s mode=%s cycle=%s; original workflow pass.\n' "$cli" "$layout" "$mode" "$cycle"
