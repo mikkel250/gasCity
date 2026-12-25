@@ -11,7 +11,7 @@ python3 -I infra/lineage/catalog.py --bundle-sha256 "$bundle_sha256" \
 - `--plan-sha256` is the digest of the plan the operator accepted, recorded outside the factory. The plan file is refused before the bundle is opened if it differs.
 - The base commit comes from the plan's `base_commit`.
 
-It needs Python 3.11, Git and a local Docker daemon with the pinned Go image in `../oracle/catalog.py` already cached. A full run of a six-bead plan takes about five minutes.
+It needs Python 3.11, Git and a local Docker daemon with the pinned Go image in `../oracle/catalog.py` already cached. A full run of the six-bead reference plan took 272 s on a ten-core host that other containers kept at a load average of 14 to 30; [timings](#measurements) depend heavily on that load.
 
 ## What it checks
 
@@ -76,22 +76,41 @@ The judge runs with the same isolation as the publisher's integration sandbox: n
 
 **It differs from the publisher sandbox only in executable scratch (512 MB instead of 128 MB) and memory (1 GB instead of 512 MB).** This is a deviation from "reuse the existing sandbox" for the owner to judge at merge:
 
-- The judge's green stage keeps its Go build cache in executable scratch and uses about 150 MB. In the unchanged publisher sandbox every green judgement failed with `no space left on device`.
-- A tmpfs is charged to the container's memory. With 256 MB of scratch, memory peaked at about 405 MB on beads C1 to C6, which leaves too little of 512 MB for an eight-bead plan.
-- With 256 MB of scratch and the publisher's other limits, each judgement took about 23 s and used 27 processes.
+- The judge's green stage keeps its Go build cache in executable scratch and uses up to 163 MB. In the unchanged publisher sandbox every green judgement failed with `no space left on device`.
+- A tmpfs is charged to the container's memory. Memory peaked at 444 MB on beads C1 to C6, which leaves too little of 512 MB for an eight-bead plan.
 
-A test compares this module's `docker create` arguments with the publisher's and fails if anything else differs.
+A test compares this module's whole `docker create` argument list with the publisher's, in order, and fails if anything else differs.
+
+### Measurements
+
+Taken on December 25, 2026 with the final bead judge (PR #69), in this container, on a ten-core host that other sessions' containers were loading. All twelve judgements of the reference chain passed.
+
+| Host load average | Judgements | Wall time each |
+|---|---|---|
+| About 44 | C1 red to C3 green | 36 to 76 s |
+| About 22 | C4 red to C6 green | 21 to 29 s |
+
+Peaks over all twelve: 27 of 128 processes, 444 MB of 1 GB memory, 163 MB of 512 MB scratch, and no out-of-memory kill. The container's start, the tar and the bundle import added 0.4 to 4.8 s to the judge's own time. No measurement was taken on an idle host.
+
+### Time limits
+
+The judge allows itself 110 s for a judgement and reports running out as its own verdict (`infra:deadline`, exit 3). The container is stopped after 150 s, so that verdict can arrive: with the CPU limit lowered to 0.15 for one run, the verdict arrived after 111 s. Either limit ends the run with `judge_infrastructure`, never with a refusal of the candidate.
+
+### Out of memory
+
+A container in which the kernel killed any process for memory gives no verdict, whatever the judge printed. This matters for one case. The judge reports a killed test binary as infrastructure itself. A program that a test starts is different: when the kernel kills it, the test reports `signal: killed` and fails, and the judge blames the commit (exit 10). Docker sets `OOMKilled` for that container, and the verifier answers `judge_infrastructure`. A canary runs this case in a real container with a C5 program that takes memory until it is killed; without the `OOMKilled` check that canary reports `green_failed`. This was observed on Docker Desktop for macOS only.
 
 ## Gaps
 
 - **`publisher.catalog.sandbox` has fixed sizes**, so this module repeats its create, start, inspect and remove sequence. Once the publisher's sandbox takes sizes, call it and delete the copy here.
-- **The judge's own host flags exist only as prose** in its README, and they are larger (2 GB, 1 GB of scratch, 2 CPUs, 512 processes; about 13 s a judgement). Adopting them means changing two constants here and the CPU and process limits.
+- **The judge's own host flags exist only as prose** in its README, and they are larger (2 GB, 1 GB of scratch, 2 CPUs, 512 processes; about 13 s a judgement before the judge's last fixes, not measured since). Adopting them means changing two constants here and the CPU and process limits.
 - **The publisher's import limits belong to its rehearsal target**: 119 objects of at most 8 KiB each. The six-bead reference chain has 42 objects. An eight-bead candidate with nested directories could exceed the count and would be refused as `invalid_bundle`.
 - **A hostile candidate can attack its own judgement.** Test code from the commit runs as the judge's user inside the container and could forge that judgement's output. The commit checks in steps 2 to 4 run on the host and can't be reached this way. The charter accepts this until Phase 4.
 - **Bead order is the planner's order.** Where `needs` leaves two beads unordered, the factory must run them in the order preflight writes, or the candidate is refused as `bead_out_of_order`.
 - **Only Catalog plans work**, because the judge checks every plan against the approved Catalog spec.
 - **No retries.** One unclear judgement ends the run with exit 3; run it again.
-- **A slow host can be blamed on the candidate.** The judge runs on 1 CPU. If its test suite times out twice for lack of CPU, the judge reports a quality failure and the candidate is refused as `green_failed`.
+- **A slow host can be blamed on the candidate.** The judge runs on 1 CPU. If its test suite times out twice for lack of CPU, the judge reports a quality failure and the candidate is refused as `green_failed`. This was not seen, but the margin is thin on a busy host: at a load average of about 44, three of the twelve reference judgements took more than half of the judge's 110 s (63 to 72 s by its own clock).
+- **Out-of-memory detection rests on Docker's `OOMKilled` flag.** It was set in every kill tried here (a child, a test binary and a program a test started), on one Docker version. If a runtime did not set it, a memory-killed program that a test runs would be refused as `green_failed`.
 - The limits of the judge itself are listed in [its README](../bead_judge/README.md#what-it-cant-prove).
 
 ## Tests
@@ -101,4 +120,4 @@ python3 -m unittest infra.tests.test_catalog_lineage
 CATALOG_LINEAGE_DOCKER=1 python3 -m unittest infra.tests.test_catalog_lineage.DockerCanaries
 ```
 
-The first command uses real Git commits with the bundle import and the judge modelled. The second imports real bundles and runs the real judge in the pinned image; it takes about ten minutes. Both build the reference chain from the bead judge's tests.
+The first command uses real Git commits with the bundle import and the judge modelled. The second imports real bundles and runs the real judge in the pinned image; it took 427 s on the loaded host described above, and the first took 127 s. Both build the reference chain from the bead judge's tests.

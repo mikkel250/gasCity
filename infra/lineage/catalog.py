@@ -36,14 +36,15 @@ PLAN_LIMIT = 256 * 1024
 VERDICT_LIMIT = 64 * 1024
 # The judge allows itself 110 seconds for one judgement (JUDGEMENT_SECONDS) and
 # reports its own deadline as a verdict. This limit covers that plus the
-# container's start and the bundle setup, so that verdict can arrive.
+# container's start and the bundle setup, so that verdict can arrive. Those
+# took up to 5 s on a loaded host, and a judge starved of CPU answered in 111 s.
 JUDGE_SECONDS = 150
 CHECK = re.compile(r'[a-z]+:[A-Za-z0-9_.:-]{1,120}')
 # The judge's container differs from the publisher's integration sandbox in
 # these two sizes only. Its green stage keeps the Go build cache in executable
-# scratch and needs about 150 MB there, so the publisher's 128 MB runs out of
-# space. A tmpfs is charged to the container's memory: with 256 MB of scratch
-# the peak was about 405 MB on beads C1 to C6, too close to 512 MB.
+# scratch and needs up to 163 MB there, so the publisher's 128 MB runs out of
+# space. A tmpfs is charged to the container's memory: the peak was 444 MB on
+# beads C1 to C6, too close to 512 MB.
 JUDGE_EXEC_SCRATCH = '512m'
 JUDGE_MEMORY = '1g'
 # The bundle is opened only here, inside the container. A setup failure exits
