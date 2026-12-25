@@ -1,14 +1,17 @@
 """Planner runner tests. No test calls a model.
 
 The Docker scenarios run a fake CLI in real containers. They need PLANNER_RUNNER_DOCKER=1 and the pinned
-Go image, and create only resources with generated names, which they remove.
+Go image. They create an image with a generated name and a volume whose ID Docker assigns. They remove the
+image and containers and keep the volume, whose ID they print.
 """
 import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +30,52 @@ SPEC = preflight.CATALOG_SPEC
 USAGE = {'inputTokens': 900, 'outputTokens': 300, 'cacheReadTokens': 50, 'cacheWriteTokens': 10}
 IMAGE = 'sha256:' + '0' * 64
 QUESTION = {'requirements': ['R5'], 'question': 'Which stream reports a failed write?', 'choices': ['stderr', 'none']}
+# Stands in for the docker client. It logs each request and plays the container's part; it runs nothing.
+# script.json may set stdout, sleep and exit for the model call, create_sleep and rm_sleep for its container,
+# and rm_exit with rm_stderr. Log lines are "request kind name", where kind is version or model.
+STUB_DOCKER = r'''
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+state = Path(os.environ['PLANNER_STUB_DOCKER'])
+script = json.loads((state / 'script.json').read_text(encoding='utf-8'))
+verb, name = sys.argv[1], sys.argv[-1]
+
+
+def log(text):
+    with (state / 'log').open('a', encoding='utf-8') as file:
+        file.write(text + '\n')
+
+
+if verb == 'create':
+    name = sys.argv[sys.argv.index('--name') + 1]
+    (state / name).write_text('version' if sys.argv[-1] == '--version' else 'model', encoding='utf-8')
+kind = (state / name).read_text(encoding='utf-8')
+model = script if kind == 'model' else {}
+log(f'{verb} {kind} {name}')
+if verb == 'create':
+    time.sleep(model.get('create_sleep', 0))
+    log(f'created {kind} {name}')
+elif verb == 'start' and kind == 'version':
+    print('stub-docker')
+elif verb == 'start':
+    sys.stdout.write(model.get('stdout', ''))
+    sys.stdout.flush()
+    time.sleep(model.get('sleep', 0))
+    sys.exit(model.get('exit', 0))
+elif verb == 'inspect':
+    print(json.dumps({'Status': 'exited', 'Error': '', 'ExitCode': model.get('exit', 0)}))
+elif verb == 'rm':
+    time.sleep(model.get('rm_sleep', 0))
+    log(f'removed {kind} {name}')
+    sys.stderr.write(script.get('rm_stderr', ''))
+    sys.exit(script.get('rm_exit', 0))
+else:
+    sys.exit(f'stub docker: unexpected {verb}')
+'''
 
 
 def catalog_plan(beads=5):
@@ -58,6 +107,17 @@ def seed_repo(directory):
     directory.mkdir()
     for name in preflight.CATALOG_SEED_FILES:
         shutil.copyfile(ROOT / 'pilot' / name, directory / name)
+    return commit_all(directory)
+
+
+def other_repo(directory):
+    """Commit a repository that is not the Catalog seed and return its head."""
+    directory.mkdir()
+    (directory / 'main.go').write_text('package main\n\nfunc main() {}\n', encoding='utf-8')
+    return commit_all(directory)
+
+
+def commit_all(directory):
     env = {'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
     for command in (['init', '-q', '-b', 'main'], ['add', '-A'],
                     ['-c', 'user.name=Planner test', '-c', 'user.email=planner@example.invalid',
@@ -67,14 +127,26 @@ def seed_repo(directory):
                                    timeout=60).strip()
 
 
-def stream(text, *, model='Composer 2.5', source='login', preamble=None, usage=USAGE):
+def stream(text, *, model='Composer 2.5', source='login', preamble=None, usage=USAGE, **result):
+    """A CLI transcript. Extra fields change the result event; a text of None leaves out the assistant message."""
     events = [{'type': 'system', 'subtype': 'init', 'apiKeySource': source, 'model': model}]
     texts = [item for item in (preamble, text) if item is not None]
     events += [{'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': item}]}}
                for item in texts]
     events.append({'type': 'result', 'subtype': 'success', 'is_error': False, 'duration_ms': 1200,
-                   'result': ''.join(texts), 'usage': usage})
+                   'result': ''.join(texts), 'usage': usage, **result})
     return ''.join(json.dumps(event) + '\n' for event in events).encode('utf-8')
+
+
+def create_options(name, network):
+    """Every `docker create` option the runner passes before the mounts. A weaker value must fail a test."""
+    return ['docker', 'create', '--name', name, '--pull', 'never', '--label', f'org.gascity.planner.pid={os.getpid()}',
+            '--network', network, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--user', '10001:10001', '--env', 'HOME=/home/factory', '--pids-limit', '1024', '--log-driver', 'none',
+            '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
+            '--tmpfs', '/home/factory:rw,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700',
+            '--tmpfs', '/opt/factory:ro,size=4k', '--tmpfs', '/usr/local/bin:ro,size=4k',
+            '--entrypoint', '/opt/cursor-agent/cursor-agent']
 
 
 class PlannerRunnerTests(unittest.TestCase):
@@ -87,7 +159,7 @@ class PlannerRunnerTests(unittest.TestCase):
         self.output = self.work / 'output'
         self.commands, self.staged, self.modes = [], [], []
 
-    def plan(self, streams, *extra, spec=SPEC, effect=None):
+    def plan(self, streams, *extra, spec=SPEC, effect=None, repo=None, head=None):
         """Run the runner in-process. Each model call gets the next canned stream."""
         streams = iter(streams)
 
@@ -106,8 +178,8 @@ class PlannerRunnerTests(unittest.TestCase):
             stdout_path.write_bytes(next(streams))
             return 0
 
-        arguments = ['--repo', str(self.repo), '--base-commit', self.head, '--spec', str(spec), '--image', IMAGE,
-                     '--login-volume', 'test-home', '--output', str(self.output), *extra]
+        arguments = ['--repo', str(repo or self.repo), '--base-commit', head or self.head, '--spec', str(spec),
+                     '--image', IMAGE, '--login-volume', 'test-home', '--output', str(self.output), *extra]
         with mock.patch.object(runner, 'run_container', run_container), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
             status = runner.main(arguments)
@@ -143,24 +215,23 @@ class PlannerRunnerTests(unittest.TestCase):
         # The container user reads the export; other host users are stopped at the staging directory.
         self.assertEqual(self.modes, [[0o700, 0o755]])
         version, call = self.commands
-        self.assertNotIn('--mount', version)
-        self.assertEqual(version[version.index('--network') + 1], 'none')
-        mounts = [call[index + 1] for index, part in enumerate(call) if part == '--mount']
-        staging = mounts[0].split('=', 2)[2].split(',')[0].removesuffix('/checkout')
-        self.assertEqual(mounts, [
-            f'type=bind,src={staging}/checkout,dst=/planner/checkout,readonly',
-            f'type=bind,src={staging}/spec.md,dst=/planner/spec.md,readonly',
-            f'type=bind,src={staging}/plan-schema.json,dst=/planner/plan-schema.json,readonly',
-            'type=volume,src=test-home,volume-subpath=.config/cursor/auth.json,'
-            'dst=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy',
-        ])
-        for option in ('-v', '--volume', '--volumes-from', '--privileged', '--env-file', '--device'):
-            self.assertNotIn(option, call)
-        self.assertEqual([call[index + 1] for index, part in enumerate(call) if part == '--env'],
-                         ['HOME=/home/factory'])
-        for option in ('--read-only', '--pull', '--cap-drop', '--security-opt'):
-            self.assertIn(option, call)
+        # The version check has no mounts and no network. Both calls are compared whole, so a dropped or
+        # weakened option, or an added one such as --cap-add or --privileged, fails here.
+        self.assertRegex(version[3], r'^gascity-planner-[0-9a-f]{32}$')
+        self.assertEqual(version, [*create_options(version[3], 'none'), IMAGE, '--version'])
+        self.assertRegex(call[3], r'^gascity-planner-[0-9a-f]{32}$')
+        self.assertNotEqual(call[3], version[3])
+        staging = call[call.index('--mount') + 1].split('=', 2)[2].split(',')[0].removesuffix('/checkout')
         image = call.index(IMAGE)
+        self.assertEqual(call[:image], [
+            *create_options(call[3], 'bridge'),
+            '--mount', f'type=bind,src={staging}/checkout,dst=/planner/checkout,readonly',
+            '--mount', f'type=bind,src={staging}/spec.md,dst=/planner/spec.md,readonly',
+            '--mount', f'type=bind,src={staging}/plan-schema.json,dst=/planner/plan-schema.json,readonly',
+            '--mount', 'type=volume,src=test-home,volume-subpath=.config/cursor/auth.json,'
+                       'dst=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy',
+            '--workdir', '/planner/checkout',
+        ])
         self.assertEqual(call[image + 1:-1], ['--print', '--mode', 'ask', '--model', 'composer-2.5',
                                               '--output-format', 'stream-json', '--trust'])
         self.assertEqual(call[call.index('--entrypoint') + 1], '/opt/cursor-agent/cursor-agent')
@@ -184,9 +255,10 @@ class PlannerRunnerTests(unittest.TestCase):
     def test_other_specs_keep_the_phase_2_limit(self):
         spec = self.work / 'spec.md'
         spec.write_text('# Other\n\n- **R1.** Print `record`.\n', encoding='utf-8')
-        status, record = self.plan([stream('{}'), stream('{}')], spec=spec)
-        self.assertEqual((status, record['reason'], record['limits']),
-                         (2, 'invalid_plan', {'min_beads': 1, 'max_beads': 6}))
+        repo = self.work / 'other'
+        status, record = self.plan([stream('{}'), stream('{}')], spec=spec, repo=repo, head=other_repo(repo))
+        self.assertEqual((status, record['reason'], record['limits'], len(record['attempts'])),
+                         (2, 'invalid_plan', {'min_beads': 1, 'max_beads': 6}, 2))
         self.assertIn('- At most 6 beads. Prefer fewer. One bead is a good plan for a small\n  change.',
                       (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8'))
 
@@ -232,8 +304,14 @@ class PlannerRunnerTests(unittest.TestCase):
             ('no model', stream(good, model=None), 'model_mismatch'),
             ('no init event', b''.join(stream(good).splitlines(keepends=True)[1:]), 'model_mismatch'),
             ('two models', stream(good, model='GPT-6.2 Sol') + stream(good), 'model_mismatch'),
+            ('model is not text', stream(good, model={'id': 'composer-2.5'}), 'model_mismatch'),
             ('API key', stream(good, source='env'), 'api_key_route'),
             ('no result', no_result, 'no_result'),
+            # A provider failure can arrive as a result event with exit status 0.
+            ('error result', stream(good, is_error=True), 'no_result'),
+            ('result without is_error', stream(good, is_error=None), 'no_result'),
+            ('result that is not a success', stream(good, subtype='error_during_execution'), 'no_result'),
+            ('no assistant message', stream(None), 'no_result'),
         ):
             with self.subTest(name):
                 shutil.rmtree(self.output, ignore_errors=True)
@@ -244,6 +322,79 @@ class PlannerRunnerTests(unittest.TestCase):
         shutil.rmtree(self.output)
         status, record = self.plan([stream(good, model='composer-2.5', usage=None)])
         self.assertEqual((status, record['tokens']), (0, None))
+
+    def test_total_tokens_need_usage_from_every_attempt(self):
+        status, record = self.plan([stream('Here is the plan.', usage=None), stream(json.dumps(catalog_plan()))])
+        self.assertEqual((status, record['tokens']), (0, None))
+        self.assertEqual([attempt['tokens'] for attempt in record['attempts']], [None, USAGE])
+
+    def test_spec_faults_are_refused_before_any_call(self):
+        other = self.work / 'other'
+        other_head = other_repo(other)
+        good = [stream(json.dumps(catalog_plan()))] * 2
+        for name, text, base, reason, detail in (
+            ('malformed requirement', '# Other\n\n- [R1] Print x.\n', (other, other_head), 'invalid_spec',
+             'malformed requirement'),
+            ('no requirements', '# Other\n\nPrint a record.\n', (other, other_head), 'invalid_spec',
+             'spec has no requirement IDs'),
+            ('another spec on the Catalog seed', '# Other\n\n- **R1.** Print `record`.\n', (self.repo, self.head),
+             'invalid_spec', 'Catalog spec does not match the approved version'),
+            ('changed Catalog spec', SPEC.read_text(encoding='utf-8') + '\n', (other, other_head), 'invalid_spec',
+             'Catalog spec does not match the approved version'),
+            ('no Markdown parser', '# Other\n\n- **R1.** Print `record`.\n', (other, other_head), 'setup_failed',
+             'install infra/planner/requirements.txt'),
+        ):
+            with self.subTest(name), mock.patch.dict(sys.modules, {'markdown_it': None} if 'parser' in name else {}):
+                shutil.rmtree(self.output, ignore_errors=True)
+                spec = self.work / 'spec.md'
+                spec.write_text(text, encoding='utf-8')
+                self.commands.clear()
+                status, record = self.plan(good, spec=spec, repo=base[0], head=base[1])
+                self.assertEqual((status, record['reason'], record['attempts']), (2, reason, []))
+                self.assertIn(detail, record['detail'])
+                # Not even the CLI version check ran.
+                self.assertEqual(self.commands, [])
+
+    def test_host_faults_after_the_answer_are_not_retried(self):
+        good = json.dumps(catalog_plan())
+
+        def block_the_copy(_staging):
+            (self.output / 'attempt-1.plan.json').mkdir()
+
+        status, record = self.plan([stream(good), stream(good)], effect=block_the_copy)
+        self.assertEqual((status, record['reason'], len(record['attempts'])), (2, 'setup_failed', 1))
+        self.assertIn('cannot store the answer', record['detail'])
+        self.assertEqual(record['attempts'][0]['outcome'], 'setup_failed')
+
+        shutil.rmtree(self.output)
+        parse_go, calls = preflight.parse_go, []
+
+        def checker_fails_after_the_prompt(requests):
+            calls.append(requests)
+            if len(calls) == 1:
+                return parse_go(requests)
+            raise preflight.CheckUnavailable('Go syntax checker unavailable: test')
+
+        with mock.patch.object(preflight, 'parse_go', checker_fails_after_the_prompt):
+            status, record = self.plan([stream(good), stream(good)])
+        self.assertEqual((status, record['reason'], record['detail'], len(record['attempts'])),
+                         (2, 'setup_failed', 'Go syntax checker unavailable: test', 1))
+        self.assertEqual(record['attempts'][0]['outcome'], 'setup_failed')
+        self.assertFalse((self.output / 'plan.json').exists())
+
+        shutil.rmtree(self.output)
+        with mock.patch.object(preflight, 'is_operator_input', side_effect=OSError(errno.EIO, 'Input/output error')):
+            status, record = self.plan([stream(good), stream(good)])
+        self.assertEqual((status, record['reason'], len(record['attempts'])), (2, 'setup_failed', 1))
+        self.assertEqual(record['attempts'][0]['outcome'], 'setup_failed')
+
+    def test_file_name_the_file_system_refuses_is_a_plan_fault(self):
+        long_name = catalog_plan()
+        long_name['beads'][0]['files'][0]['path'] = 'a' * 300 + '.go'
+        status, record = self.plan([stream(json.dumps(long_name)), stream(json.dumps(catalog_plan()))])
+        self.assertEqual((status, record['outcome']), (0, 'ready'))
+        self.assertEqual([attempt['outcome'] for attempt in record['attempts']], ['invalid_plan', 'accepted'])
+        self.assertIn('File name too long', record['attempts'][0]['error'])
 
     def test_changed_checkout_is_refused(self):
         def edit(staging):
@@ -291,6 +442,191 @@ class PlannerRunnerTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
 
 
+class PlannerRunnerStubDockerTests(unittest.TestCase):
+    """The runner's own container handling, with a stub in place of the docker client."""
+
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo = self.work / 'repo'
+        self.head = seed_repo(self.repo)
+        self.output = self.work / 'output'
+        self.state = self.work / 'state'
+        self.temp = self.work / 'tmp'
+        for directory in (self.state, self.temp, self.work / 'bin'):
+            directory.mkdir()
+        stub = self.work / 'bin' / 'docker'
+        stub.write_text(f'#!{sys.executable} -B{STUB_DOCKER}', encoding='utf-8')
+        stub.chmod(0o755)
+        self.environment = {'PATH': f'{stub.parent}{os.pathsep}{os.environ["PATH"]}',
+                            'PLANNER_STUB_DOCKER': str(self.state), 'TMPDIR': str(self.temp)}
+        self.arguments = ['--repo', str(self.repo), '--base-commit', self.head, '--spec', str(SPEC), '--image',
+                          IMAGE, '--login-volume', 'test-home', '--output', str(self.output)]
+
+    def script(self, **steps):
+        (self.state / 'script.json').write_text(json.dumps(steps), encoding='utf-8')
+        (self.state / 'log').write_text('', encoding='utf-8')
+
+    def log(self):
+        return (self.state / 'log').read_text(encoding='utf-8').splitlines()
+
+    def plan(self, **steps):
+        """Run the runner in-process against the stub and return its status and record."""
+        self.script(**steps)
+        shutil.rmtree(self.output, ignore_errors=True)
+        with mock.patch.dict(os.environ, self.environment), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+            status = runner.main(self.arguments)
+        record = json.loads(stdout.getvalue())
+        self.assertEqual(record, json.loads((self.output / 'planner-run.json').read_text(encoding='utf-8')))
+        return status, record
+
+    def assert_model_container_removed(self):
+        log = self.log()
+        name = next(line.split()[2] for line in log if line.startswith('create model '))
+        self.assertEqual(log[-1], f'removed model {name}')
+        return name
+
+    def wait_for(self, prefix, child):
+        deadline = time.monotonic() + 120
+        while not any(line.startswith(prefix) for line in self.log()):
+            self.assertIsNone(child.poll(), 'the runner ended early')
+            self.assertLess(time.monotonic(), deadline, f'no {prefix!r} request')
+            time.sleep(0.02)
+
+    def stop(self, stop, after, **steps):
+        """Start the runner as a process, send it a stop signal once the stub logs a request and return the result."""
+        self.script(**steps)
+        shutil.rmtree(self.output, ignore_errors=True)
+        child = subprocess.Popen([sys.executable, '-B', str(RUNNER), *self.arguments], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, env={**os.environ, **self.environment})
+        try:
+            self.wait_for(after, child)
+            child.send_signal(stop)
+            stdout, stderr = child.communicate(timeout=120)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertEqual(child.returncode, 2, stderr)
+        record = json.loads((self.output / 'planner-run.json').read_text(encoding='utf-8'))
+        self.assertEqual(record, json.loads(stdout))
+        self.assertEqual((record['outcome'], record['reason'], record['detail']),
+                         ('refused', 'interrupted', f'stopped by {stop.name}'))
+        self.assertEqual(list(self.temp.glob('gascity-planner-*')), [], 'the staging directory was left behind')
+        return record
+
+    def test_stop_signal_removes_the_container_and_writes_the_record(self):
+        for stop in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(stop.name):
+                record = self.stop(stop, 'start model ', stdout=stream(json.dumps(catalog_plan())).decode(),
+                                   sleep=120)
+                self.assert_model_container_removed()
+                attempt, = record['attempts']
+                self.assertEqual((attempt['outcome'], attempt['reported_model']), ('interrupted', 'Composer 2.5'))
+                self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_stop_signal_during_create_waits_for_the_container(self):
+        self.stop(signal.SIGTERM, 'create model ', create_sleep=2)
+        name = self.assert_model_container_removed()
+        # The create request finished, so the removal could see the container. The call never started.
+        self.assertEqual(self.log()[-3:], [f'created model {name}', f'rm model {name}', f'removed model {name}'])
+
+    def test_stop_signal_during_removal_waits_for_it(self):
+        # The call has failed and the container is being removed when the signal arrives.
+        record = self.stop(signal.SIGTERM, 'rm model ', exit=1, rm_sleep=2)
+        self.assert_model_container_removed()
+        self.assertEqual(record['attempts'][0]['outcome'], 'interrupted')
+
+    def test_failed_cleanup_is_a_recorded_refusal(self):
+        good = stream(json.dumps(catalog_plan())).decode()
+        status, record = self.plan(stdout=good, rm_exit=1, rm_stderr='Error response from daemon: busy\n')
+        self.assertEqual((status, record['reason'], record['attempts']), (2, 'cleanup_failed', []))
+        self.assertRegex(record['detail'], r'^could not remove container gascity-planner-[0-9a-f]{32}$')
+
+        # A removed container is not an error, and a stalled removal is one.
+        status, record = self.plan(stdout=good, rm_exit=1, rm_stderr='Error: No such container: gone\n')
+        self.assertEqual((status, record['outcome']), (0, 'ready'))
+        run, stalled = subprocess.run, []
+
+        def stall_the_model_container(command, **options):
+            if command[:2] == ['docker', 'rm'] and (self.state / command[-1]).read_text(encoding='utf-8') == 'model':
+                stalled.append(command[-1])
+                raise subprocess.TimeoutExpired(command, options['timeout'])
+            return run(command, **options)
+
+        with mock.patch.object(subprocess, 'run', stall_the_model_container):
+            status, record = self.plan(stdout=good)
+        self.assertEqual((status, record['reason'], record['detail']),
+                         (2, 'cleanup_failed', f'could not remove container {stalled[0]}: TimeoutExpired'))
+        attempt, = record['attempts']
+        self.assertEqual((attempt['outcome'], attempt['reported_model'], attempt['tokens']),
+                         ('cleanup_failed', 'Composer 2.5', USAGE))
+        self.assertEqual(record['tokens'], USAGE)
+        self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_nonzero_exit_is_refused_without_a_retry(self):
+        status, record = self.plan(stdout=stream(json.dumps(catalog_plan())).decode(), exit=1)
+        self.assertEqual((status, record['reason'], len(record['attempts'])), (2, 'cli_failed', 1))
+        self.assertEqual(record['attempts'][0]['exit_status'], 1)
+        self.assert_model_container_removed()
+        self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_output_limit_also_applies_after_the_container_exits(self):
+        *events, result = stream(json.dumps(catalog_plan())).splitlines(keepends=True)
+        limit = len(b''.join(events)) + len(result)
+        # Valid events with padding between them: over the limit, and the result lies beyond it.
+        written = b''.join(events) + b'\n' * limit + result
+        popen, started = subprocess.Popen, []
+
+        class Exited:
+            """A client whose container wrote everything and exited before the runner looked."""
+            returncode = 0
+
+            def __init__(self, stdout):
+                stdout.write(written)
+                stdout.flush()
+
+            def poll(self):
+                return 0
+
+        def start(command, **options):
+            if command[:2] == ['docker', 'start']:
+                started.append(command)
+                if len(started) == 2:  # The first start is the version check.
+                    return Exited(options['stdout'])
+            return popen(command, **options)
+
+        with mock.patch.object(runner, 'STREAM_LIMIT', limit), mock.patch.object(subprocess, 'Popen', start):
+            status, record = self.plan()
+        self.assertEqual((status, record['reason'], len(record['attempts'])), (2, 'output_limit', 1))
+        self.assert_model_container_removed()
+        # The record is built from no more than the limit, so the result beyond it is not read.
+        attempt, = record['attempts']
+        self.assertEqual((attempt['reported_model'], attempt['tokens'], attempt['duration_ms']),
+                         ('Composer 2.5', None, None))
+        self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_docker_scenarios_keep_their_volume(self):
+        requests, volume = [], 'f' * 64
+
+        def run(command, **_options):
+            requests.append(command)
+            return mock.Mock(returncode=0)
+
+        def check_output(command, **_options):
+            requests.append(command)
+            return f'{volume}\n' if command[1] == 'volume' else f'{IMAGE}\n'
+
+        with mock.patch.object(subprocess, 'run', run), mock.patch.object(subprocess, 'check_output', check_output), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            PlannerRunnerDockerTests.setUpClass()
+            PlannerRunnerDockerTests.doClassCleanups()
+        # Docker picks the volume, and nothing removes it or any other volume.
+        self.assertEqual([request for request in requests if 'volume' in request], [['docker', 'volume', 'create']])
+        self.assertEqual([request for request in requests if 'prune' in request], [])
+        self.assertEqual(PlannerRunnerDockerTests.volume, volume)
+        self.assertIn(f'Retained rehearsal volume: home={volume} ', stderr.getvalue())
+
+
 @unittest.skipUnless(os.getenv('PLANNER_RUNNER_DOCKER') == '1', 'opt-in Docker scenarios')
 class PlannerRunnerDockerTests(unittest.TestCase):
     """The eight acceptance scenarios, with the fake CLI in real containers and the network off."""
@@ -298,10 +634,7 @@ class PlannerRunnerDockerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tag = f'gascity-planner-fixture:{uuid.uuid4().hex}'
-        cls.volume = f'gascity-planner-test-{uuid.uuid4().hex}'
         cls.addClassCleanup(subprocess.run, ['docker', 'image', 'rm', '-f', cls.tag], capture_output=True,
-                            timeout=120, check=False)
-        cls.addClassCleanup(subprocess.run, ['docker', 'volume', 'rm', '-f', cls.volume], capture_output=True,
                             timeout=120, check=False)
         # Baked-in copies stand in for the factory files and tools the runner must hide.
         dockerfile = (f'FROM {GO_IMAGE}\n'
@@ -315,7 +648,11 @@ class PlannerRunnerDockerTests(unittest.TestCase):
                            capture_output=True, timeout=180)
         cls.image = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', cls.tag],
                                             text=True, timeout=60).strip()
-        subprocess.run(['docker', 'volume', 'create', cls.volume], check=True, capture_output=True, timeout=60)
+        # Docker assigns the volume ID, so no argument can select an existing volume. Tests don't delete
+        # volumes: this one holds only the fake CLI's script and is left for the operator.
+        cls.volume = subprocess.check_output(['docker', 'volume', 'create'], text=True, timeout=60).strip()
+        cls.addClassCleanup(print, f'Retained rehearsal volume: home={cls.volume} (see docs/OPERATOR_POLICY.md'
+                            '#back-up-retained-rehearsal-volumes before deletion)', file=sys.stderr)
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))

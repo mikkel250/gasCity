@@ -2,13 +2,16 @@
 """Ask the pinned planner model for a schema 2 plan and keep it only if preflight accepts it."""
 
 import argparse
+from contextlib import contextmanager
 import csv
+import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -47,12 +50,34 @@ IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 COMMIT = re.compile(r'[0-9a-f]{40}')
 VOLUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 UNSAFE_PATH = re.compile(r'[\\\x00-\x1f\x7f]')
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class Refused(Exception):
     def __init__(self, reason, detail):
         super().__init__(f'{reason}: {detail}')
         self.reason, self.detail = reason, detail
+
+
+@contextmanager
+def defer_interrupts():
+    """Hold stop signals back until the block ends, so a Docker request that has started also finishes."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+def ignore_stop_signals():
+    for stop in STOP_SIGNALS:
+        signal.signal(stop, signal.SIG_IGN)
+
+
+def interrupted(signum, _frame):
+    # Only the first stop signal refuses the run. Removing the container and writing the record must then finish.
+    ignore_stop_signals()
+    raise Refused('interrupted', f'stopped by {signal.Signals(signum).name}')
 
 
 def sha256(data):
@@ -88,6 +113,7 @@ def export_commit(repo, commit, target):
             path = raw.decode('utf-8')
         except UnicodeDecodeError:
             raise Refused('invalid_base', 'base commit has a path that is not UTF-8') from None
+        # Host tools read the export and would follow a link out of it; a submodule's files are not in this repo.
         if kind != 'blob' or mode not in ('100644', '100755'):
             raise Refused('invalid_base', f'base commit has a symlink or submodule: {path!r}')
         if UNSAFE_PATH.search(path) or any(part in ('', '.', '..') or part.casefold() == '.git'
@@ -215,7 +241,7 @@ def container_command(name, image, network, arguments, staging=None, login_volum
 def docker(*args):
     try:
         return subprocess.run(['docker', *args], stdin=subprocess.DEVNULL, capture_output=True, check=True,
-                              timeout=60).stdout
+                              timeout=60, start_new_session=True).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         detail = tail(getattr(exc, 'stderr', None) or b'')
         raise Refused('docker_failed', f'docker {args[0]}: {type(exc).__name__} {detail}'.strip()) from None
@@ -223,9 +249,15 @@ def docker(*args):
 
 def run_container(command, name, stdout_path, stderr_path, timeout):
     """Run a created container to its exit and return the status. The container is always removed."""
+    def check_output_size():
+        if stdout_path.stat().st_size > STREAM_LIMIT or stderr_path.stat().st_size > STDERR_LIMIT:
+            raise Refused('output_limit', 'the CLI wrote more output than the runner keeps')
+
     child = None
     try:
-        docker(*command[1:])
+        # Finish the create request before honoring a stop signal, so cleanup can see the container.
+        with defer_interrupts():
+            docker(*command[1:])
         with stdout_path.open('xb') as stdout, stderr_path.open('xb') as stderr:
             child = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL, stdout=stdout,
                                      stderr=stderr, start_new_session=True)
@@ -233,23 +265,29 @@ def run_container(command, name, stdout_path, stderr_path, timeout):
             while child.poll() is None:
                 if time.monotonic() >= deadline:
                     raise Refused('timeout', f'no result within {timeout} seconds')
-                if stdout_path.stat().st_size > STREAM_LIMIT or stderr_path.stat().st_size > STDERR_LIMIT:
-                    raise Refused('output_limit', 'the CLI wrote more output than the runner keeps')
+                check_output_size()
                 time.sleep(0.05)
+        # The CLI can write past the limit and exit between two polls.
+        check_output_size()
         # Do not count a Docker client failure as the CLI's exit status.
         state = json.loads(docker('inspect', '--format', '{{json .State}}', name))
         if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != child.returncode:
             raise Refused('docker_failed', 'the container did not exit normally')
         return child.returncode
     finally:
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.wait()
-        # Stopping the attached client leaves the container running, so remove it by name.
-        removed = subprocess.run(['docker', 'rm', '-f', name], stdin=subprocess.DEVNULL, capture_output=True,
-                                 timeout=60, check=False)
-        if removed.returncode and b'No such container' not in removed.stderr:
-            raise Refused('cleanup_failed', f'could not remove container {name}')
+        # Stopping the attached client leaves the container running, so remove it by name, and do that
+        # before honoring a stop signal.
+        with defer_interrupts():
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait()
+            try:
+                removed = subprocess.run(['docker', 'rm', '-f', name], stdin=subprocess.DEVNULL, capture_output=True,
+                                         timeout=60, check=False, start_new_session=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise Refused('cleanup_failed', f'could not remove container {name}: {type(exc).__name__}') from None
+            if removed.returncode and b'No such container' not in removed.stderr:
+                raise Refused('cleanup_failed', f'could not remove container {name}')
 
 
 def cli_version(image, output):
@@ -297,7 +335,8 @@ def read_stream(data):
 def judge_call(stream, status):
     """Return the model's answer, or refuse a call that cannot be trusted. None of these is retried."""
     models = stream['models']
-    if models and (len(set(map(repr, models))) > 1 or models[0] not in REPORTED_MODELS):
+    if models and (len(set(map(repr, models))) > 1 or not isinstance(models[0], str)
+                   or models[0] not in REPORTED_MODELS):
         raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {MODEL}')
     if status:
         raise Refused('cli_failed', f'the CLI exited with status {status}')
@@ -325,7 +364,12 @@ def ask(args, staging, sealed, number, prompt, attempt):
                                args.timeout_seconds)
     finally:
         attempt['wall_ms'] = round((time.monotonic() - started) * 1000)
-        stream = read_stream(stream_path.read_bytes() if stream_path.exists() else b'')
+        data = b''
+        if stream_path.exists():
+            # Read no more than the limit, also when the call was refused for writing more.
+            with stream_path.open('rb') as file:
+                data = file.read(STREAM_LIMIT)
+        stream = read_stream(data)
         result = stream['result'] or {}
         duration = result.get('duration_ms')
         attempt.update(reported_model=stream['models'][0] if stream['models'] else None,
@@ -364,6 +408,13 @@ def run(args, record):
         staging = Path(temp).resolve()
         checkout = staging / 'checkout'
         paths = export_commit(args.repo, args.base_commit, checkout)
+        # No answer can fix the spec, so check it before asking for one.
+        try:
+            preflight.check_spec(spec, args.base_commit, checkout)
+        except preflight.CheckUnavailable:
+            raise  # A host fault, which main reports as setup_failed.
+        except ValueError as exc:
+            raise Refused('invalid_spec', str(exc)) from None
         for name, data in (('spec.md', spec), ('plan-schema.json', PLAN_SCHEMA.read_bytes())):
             (staging / name).write_bytes(data)
             (staging / name).chmod(0o644)
@@ -384,18 +435,32 @@ def run(args, record):
             except Refused as exc:
                 attempt['outcome'] = exc.reason
                 raise
+            # Only a fault in the answer earns the retry. A host fault would fail the next answer too.
             try:
                 plan, data = fill_plan(answer, record['spec_sha256'], args.base_commit)
                 candidate = args.output / f'attempt-{number}.plan.json'
-                candidate.write_bytes(data)
+                try:
+                    candidate.write_bytes(data)
+                except OSError as exc:
+                    raise Refused('setup_failed', f'cannot store the answer: {exc}') from None
                 checked, _, warnings = preflight.preflight_schema2(
                     plan, checkout, spec, plan_sha256=sha256(data), min_beads=args.min_beads,
                     max_beads=args.max_beads, input_paths=[staging / 'spec.md', candidate],
                 )
+            except Refused as exc:
+                attempt['outcome'] = exc.reason
+                raise
             except (OSError, ValueError, RecursionError) as exc:
+                # A file name the file system refuses is the plan's fault. Any other host error is not.
+                if isinstance(exc, preflight.CheckUnavailable) or (
+                        isinstance(exc, OSError) and exc.errno != errno.ENAMETOOLONG):
+                    attempt['outcome'] = 'setup_failed'
+                    raise
                 error = str(exc)[:RETRY_ERROR_LIMIT]
                 attempt.update(outcome='invalid_plan', error=error)
                 continue
+            # From here the run completes: a stop signal can no longer refuse a plan that is being kept.
+            ignore_stop_signals()
             attempt['outcome'] = 'accepted'
             (args.output / 'plan.json').write_bytes(data)
             record.update(outcome=checked['status'], plan='plan.json', plan_sha256=sha256(data), warnings=warnings)
@@ -438,6 +503,16 @@ def main(argv=None):
         args.output.mkdir(mode=0o700)
     except OSError as exc:
         parser.exit(2, f'planner: cannot create the output directory: {exc}\n')
+    handlers = {stop: signal.getsignal(stop) for stop in STOP_SIGNALS}
+    try:
+        return plan_and_record(args)
+    finally:
+        for stop, handler in handlers.items():
+            signal.signal(stop, signal.SIG_DFL if handler is None else handler)
+
+
+def plan_and_record(args):
+    """Run the planner, write planner-run.json whatever happened and return the exit status."""
     record = {
         'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'requested_model': MODEL,
         'image': args.image, 'network': args.network, 'cli_version': None, 'base_commit': args.base_commit,
@@ -445,13 +520,19 @@ def main(argv=None):
         'plan_sha256': None, 'warnings': [], 'attempts': [], 'tokens': None, 'duration_ms': None,
     }
     try:
-        run(args, record)
+        try:
+            for stop in STOP_SIGNALS:
+                signal.signal(stop, interrupted)
+            run(args, record)
+        finally:
+            ignore_stop_signals()
     except Refused as exc:
         record.update(reason=exc.reason, detail=exc.detail)
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
         record.update(reason='setup_failed', detail=str(exc))
-    reported = [attempt['tokens'] for attempt in record['attempts'] if attempt.get('tokens')]
-    if reported:
+    reported = [attempt.get('tokens') for attempt in record['attempts']]
+    # A total that left out an attempt would understate the run, so give none.
+    if reported and all(reported):
         record['tokens'] = {key: sum(tokens.get(key, 0) for tokens in reported)
                             for key in sorted(set().union(*reported))}
     record['duration_ms'] = sum(attempt.get('wall_ms', 0) for attempt in record['attempts'])

@@ -310,11 +310,15 @@ def heading_text(tokens):
     return ''.join(parts)
 
 
+class CheckUnavailable(ValueError):
+    """A tool the check needs is missing or failed. No change to the spec or plan fixes that."""
+
+
 def has_catalog_heading(spec):
     try:
         from markdown_it import MarkdownIt
     except ImportError as exc:
-        raise ValueError('cannot check spec headings: install infra/planner/requirements.txt') from exc
+        raise CheckUnavailable('cannot check spec headings: install infra/planner/requirements.txt') from exc
     # The parser silently skips content nested deeper than maxNesting.
     markdown = MarkdownIt('commonmark', {'maxNesting': sys.maxsize}).enable('strikethrough')
     source = spec.decode('utf-8', errors='replace').removeprefix('\ufeff')
@@ -385,6 +389,14 @@ def spec_requirements(spec):
     if not requirements:
         raise ValueError('spec has no requirement IDs')
     return requirements
+
+
+def check_spec(spec, base_commit, checkout):
+    """Return whether this is the approved Catalog spec, and its requirements. No plan can change the result."""
+    catalog = spec == CATALOG_SPEC.read_bytes()
+    if not catalog and (base_commit == CATALOG_BASE or is_catalog_seed(checkout) or has_catalog_heading(spec)):
+        raise ValueError('Catalog spec does not match the approved version')
+    return catalog, spec_requirements(spec)
 
 
 def requirement_ids(value, label, requirements):
@@ -488,7 +500,7 @@ def parse_go(requests):
                                 cwd=helper.parent, capture_output=True, text=True, check=True, timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
-        raise ValueError(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
+        raise CheckUnavailable(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
     return dict(zip(requests, json.loads(result.stdout), strict=True))
 
 
@@ -673,11 +685,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         raise ValueError('spec_sha256 does not match the spec')
     if not isinstance(draft['base_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', draft['base_commit']):
         raise ValueError('base_commit must be a full Git commit ID')
-    catalog = spec == CATALOG_SPEC.read_bytes()
-    if not catalog and (draft['base_commit'] == CATALOG_BASE or is_catalog_seed(checkout)
-                        or has_catalog_heading(spec)):
-        raise ValueError('Catalog spec does not match the approved version')
-    requirements = spec_requirements(spec)
+    catalog, requirements = check_spec(spec, draft['base_commit'], checkout)
     min_beads, max_beads = bead_limits(catalog, min_beads, max_beads)
     grants_body = parse_approvals(approvals, plan_sha256)
     if catalog and grants_body:
