@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check a synthetic Catalog bundle; optionally open one disposable cross-fork PR."""
 import base64
+from dataclasses import dataclass
 import hashlib
 import http.client
 import io
@@ -25,12 +26,29 @@ from oracle.catalog import (  # noqa: E402
     bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
 )
 
-BASE = '4fd72401957fad4bdd7677ab994d378e644ce267'
 ACTOR, ACTOR_ID = 'mikkel250-alt', 371598472
-REPO = 'gascity-bootstrap-rehearsal-20261220212555-477a79'
-UPSTREAM, UPSTREAM_ID = f'mikkel250/{REPO}', 1504844954
-FORK, FORK_ID = f'{ACTOR}/{REPO}', 1504879255
-FORK_URL = f'https://github.com/{FORK}.git'
+
+
+@dataclass(frozen=True)
+class Target:
+    """One fixed publish destination, chosen by its seed commit. No option can set or change one."""
+    base: str  # Seed commit. Both `main` refs must still point to it.
+    repo: str
+    upstream_id: int
+    fork_id: int
+
+    @property
+    def upstream(self):
+        return f'mikkel250/{self.repo}'
+
+    @property
+    def fork(self):
+        return f'{ACTOR}/{self.repo}'
+
+
+REHEARSAL = Target('4fd72401957fad4bdd7677ab994d378e644ce267',
+                   'gascity-bootstrap-rehearsal-20261220212555-477a79', 1504844954, 1504879255)
+TARGETS = {target.base: target for target in (REHEARSAL,)}
 FILES = {'README.md', 'go.mod', 'main.go', 'main_test.go'}
 HISTORY_FILES = FILES | {'synthetic-canary.txt'}
 MAX_COMMITS = 16
@@ -40,6 +58,10 @@ TEXT_LIMIT = 8192
 MAX_OBJECTS = (MAX_COMMITS + 1) * (2 + len(HISTORY_FILES))
 OBJECT_STREAM_LIMIT = MAX_OBJECTS * (TEXT_LIMIT + 64)  # batch header and trailing LF
 SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
+
+
+def fork_url(target):
+    return f'https://github.com/{target.fork}.git'
 
 
 def git_env(home):
@@ -127,24 +149,24 @@ def read_tree(repo, tree):
     return files
 
 
-def import_history(args, data, repo):
+def import_history(args, base, data, repo):
     objects = bundle_objects(data)
     repo.mkdir()
     git(repo, 'init', '--bare', '--template=', '--object-format=sha1', '-q')
     for oid, (kind, content) in objects.items():
         if git(repo, 'hash-object', '-w', '-t', kind, '--stdin', data=content) != oid + b'\n':
             raise Refused('invalid_bundle')
-    for sha in (BASE, *args.approved):
+    for sha in (base, *args.approved):
         if git(repo, 'cat-file', '-t', sha, reason='sha_mismatch') != b'commit\n':
             raise Refused('sha_mismatch')
     history = git(repo, 'rev-list', '--reverse', '--parents', f'--max-count={MAX_COMMITS + 1}',
-                  f'{BASE}..{args.candidate}').decode().splitlines()
-    parents = [BASE, *args.approved[:-1]]
+                  f'{base}..{args.candidate}').decode().splitlines()
+    parents = [base, *args.approved[:-1]]
     if history != [f'{sha} {parent}' for sha, parent in zip(args.approved, parents)]:
         raise Refused('unapproved_history')
     if git(repo, 'fsck', '--strict', '--no-reflogs', '--unreachable', args.candidate):
         raise Refused('invalid_bundle')
-    seed = read_tree(repo, BASE + '^{tree}')
+    seed = read_tree(repo, base + '^{tree}')
     if set(seed) != {'README.md'}:
         raise Refused('wrong_base')
     inputs = []
@@ -346,21 +368,23 @@ def oracle_verdict(bundle, suite, base, candidate, suite_sha256, expect_base_pas
 def check(args, bundle, repo, result):
     if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate, *args.approved)):
         raise Refused('invalid_sha')
-    if args.base != BASE:
+    target = TARGETS.get(args.base)
+    if target is None:
         raise Refused('wrong_base')
+    base = target.base
     if (len(args.approved) > MAX_COMMITS or args.approved[-1] != args.candidate
-            or len(set([BASE, *args.approved])) != len(args.approved) + 1):
+            or len(set([base, *args.approved])) != len(args.approved) + 1):
         raise Refused('invalid_approval')
-    result.update(base=BASE, candidate=args.candidate, approved=args.approved)
+    result.update(base=base, candidate=args.candidate, approved=args.approved)
     data = stage_bundle(args, bundle)
-    tree, files, inputs = import_history(args, data, repo)
+    tree, files, inputs = import_history(args, base, data, repo)
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
     scan(inputs)
     result.update(scanner=SCANNER, scanned=len(inputs))
     integrate(files)
     result.update(integration=IMAGE)
-    verdict = oracle_verdict(bundle, args.suite, BASE, args.candidate, args.suite_sha256, args.expect_base_pass)
-    if (not isinstance(verdict, dict) or verdict.get('reason') != 'pass' or verdict.get('base') != BASE
+    verdict = oracle_verdict(bundle, args.suite, base, args.candidate, args.suite_sha256, args.expect_base_pass)
+    if (not isinstance(verdict, dict) or verdict.get('reason') != 'pass' or verdict.get('base') != base
             or verdict.get('candidate') != args.candidate or verdict.get('tree') != tree
             or type(verdict.get('total')) is not int or not 0 < verdict['total'] <= 24
             or type(verdict.get('passed')) is not int or verdict['passed'] != verdict['total']
@@ -369,6 +393,7 @@ def check(args, bundle, repo, result):
         raise Refused('oracle_failed')
     result.update(oracle_passed=verdict['total'], suite_sha256=args.suite_sha256,
                   expect_base_pass=args.expect_base_pass)
+    return target
 
 
 def publisher_token():
@@ -464,46 +489,48 @@ def run_push(repo, command, *, env, timeout=45):
     return out
 
 
-def push(repo, token, branch, candidate):
+def push(repo, token, target, branch, candidate):
     # Use exactly the token just verified against /user. Git reads this scoped
     # header from its private environment, not argv, a helper or a config file.
+    url = fork_url(target)
     basic = base64.b64encode(f'{ACTOR}:{token}'.encode()).decode()
     env = dict(git_env(repo.parent), GIT_CONFIG_COUNT='1',
-               GIT_CONFIG_KEY_0=f'http.{FORK_URL}.extraHeader',
+               GIT_CONFIG_KEY_0=f'http.{url}.extraHeader',
                GIT_CONFIG_VALUE_0='Authorization: Basic ' + basic)
     ref = 'refs/heads/' + branch
     command = ['git', '-c', 'credential.helper=', '-c', 'http.followRedirects=false',
                'push', '--porcelain', '--no-follow-tags', '--no-recurse-submodules',
-               f'--force-with-lease={ref}:', FORK_URL, f'{candidate}:{ref}']
+               f'--force-with-lease={ref}:', url, f'{candidate}:{ref}']
     out = run_push(repo, command, env=env)
     if f'*\t{candidate}:{ref}\t[new branch]'.encode() not in out.splitlines():
         raise Refused('creation_unconfirmed')
 
 
-def publish(repo, result):
+def publish(target, repo, result):
+    upstream, fork, base = target.upstream, target.fork, target.base
     token = publisher_token()
     verify_actor(api(token, '/user'))
-    for name, repo_id, fork in ((UPSTREAM, UPSTREAM_ID, False), (FORK, FORK_ID, True)):
+    for name, repo_id, is_fork in ((upstream, target.upstream_id, False), (fork, target.fork_id, True)):
         metadata = api(token, f'/repos/{name}')
         if (not metadata or metadata['id'] != repo_id or metadata['full_name'] != name
-                or metadata['default_branch'] != 'main' or metadata['fork'] is not fork
-                or metadata['permissions']['push'] is not fork
-                or fork and metadata['parent']['id'] != UPSTREAM_ID):
+                or metadata['default_branch'] != 'main' or metadata['fork'] is not is_fork
+                or metadata['permissions']['push'] is not is_fork
+                or is_fork and metadata['parent']['id'] != target.upstream_id):
             raise Refused('wrong_repository')
     branch = 'synthetic-' + uuid.uuid4().hex
-    if api(token, f'/repos/{FORK}/git/ref/heads/{branch}') is not None:
+    if api(token, f'/repos/{fork}/git/ref/heads/{branch}') is not None:
         raise Refused('branch_exists')
-    verify_ref(token, FORK, 'main', BASE)
-    verify_ref(token, UPSTREAM, 'main', BASE)
+    verify_ref(token, fork, 'main', base)
+    verify_ref(token, upstream, 'main', base)
     verify_actor(api(token, '/user'))
-    result.update(actor=ACTOR, fork=FORK, upstream=UPSTREAM, branch=branch, state='push_unconfirmed')
+    result.update(actor=ACTOR, fork=fork, upstream=upstream, branch=branch, state='push_unconfirmed')
     candidate = result['candidate']
-    push(repo, token, branch, candidate)
+    push(repo, token, target, branch, candidate)
     result['state'] = 'branch_created'
-    verify_ref(token, FORK, branch, candidate)
-    verify_ref(token, UPSTREAM, 'main', BASE)
+    verify_ref(token, fork, branch, candidate)
+    verify_ref(token, upstream, 'main', base)
     result['state'] = 'pr_unconfirmed'
-    created = api(token, f'/repos/{UPSTREAM}/pulls', {
+    created = api(token, f'/repos/{upstream}/pulls', {
         'head': f'{ACTOR}:{branch}', 'base': 'main', 'maintainer_can_modify': False,
         'title': 'Synthetic Catalog publisher rehearsal',
         'body': 'Disposable integration check. Leave this PR open and unmerged.',
@@ -512,17 +539,17 @@ def publish(repo, result):
     if type(number) is not int or number <= 0:
         raise Refused('pr_mismatch')
     result['number'] = number
-    verify_ref(token, UPSTREAM, 'main', BASE)
-    verify_ref(token, FORK, 'main', BASE)
-    pr = api(token, f'/repos/{UPSTREAM}/pulls/{number}')
+    verify_ref(token, upstream, 'main', base)
+    verify_ref(token, fork, 'main', base)
+    pr = api(token, f'/repos/{upstream}/pulls/{number}')
     verify_actor(pr['user'])
-    base, head = pr['base'], pr['head']
+    pr_base, head = pr['base'], pr['head']
     if (pr['number'] != number or pr['state'] != 'open' or pr['merged'] is not False
             or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False
-            or base['repo']['id'] != UPSTREAM_ID or base['ref'] != 'main' or base['sha'] != BASE
-            or head['repo']['id'] != FORK_ID or head['ref'] != branch or head['sha'] != candidate):
+            or pr_base['repo']['id'] != target.upstream_id or pr_base['ref'] != 'main' or pr_base['sha'] != base
+            or head['repo']['id'] != target.fork_id or head['ref'] != branch or head['sha'] != candidate):
         raise Refused('pr_mismatch')
-    result.update(state='open_pr', url=f'https://github.com/{UPSTREAM}/pull/{number}')
+    result.update(state='open_pr', url=f'https://github.com/{upstream}/pull/{number}')
 
 
 def run(argv):
@@ -544,10 +571,10 @@ def run(argv):
         with tempfile.TemporaryDirectory(prefix='gascity-publisher-') as scratch:
             root = Path(scratch).resolve()
             repo = root / 'repo'
-            check(args, root / 'input.bundle', repo, result)
+            target = check(args, root / 'input.bundle', repo, result)
             if args.publish:
                 failure = 'transport_error'
-                publish(repo, result)
+                publish(target, repo, result)
             else:
                 result['state'] = 'checked'
         result['reason'] = 'pass'
