@@ -111,9 +111,9 @@ No profile may change these. Only the owner can, by explicit instruction.
 5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
 6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
 7. **The factory stops at an open PR.** No merge or push to `main`, no auto-merge. PR publishing runs outside the worker container so workers never hold push credentials. Low-risk auto-merge is Future and requires explicit owner approval of a documented policy based on measured escape/revert rates.
-8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms.
+8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms. *Temporary exception (owner, December 25, 2026): until Phase 1b acceptance, the host may merge gate, planner-check, guard, restart-script and factory-profile PRs under the conditions in `AGENTS.md`. Credentials, worker isolation, oracle access, the oracle runner, the publisher and security scans are not covered.*
 9. **Hidden/held-out oracles live outside the worker container.** Workers must never have filesystem access to evaluation holdout tests.
-10. **No unapproved spend, provider, key, or subscription.** No silent model, harness, or skill-pack substitution. No model tier-up or fallback on quota, rate-limit, or unavailable-model errors. No `*-fast` or floating aliases.
+10. **No unapproved spend, provider, key, or subscription.** No silent model, harness, or skill-pack substitution. No model tier-up or fallback on quota, rate-limit, or unavailable-model errors. No `*-fast` or floating aliases. *Approved second profile (owner, December 25, 2026): `haiku-pilot-v1`, `claude-haiku-5-5` on the Claude subscription. The host may select it for new runs or batches under its [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules). Nothing switches inside a run, and nothing switches without a recorded profile name.*
 11. **Every run must record its profile name and config hash** read from versioned profile configuration (never hardcoded literals), with verification required at both launch and completion. Versioned profiles and completion verification are Phase 1a exit gates (§13).
 
 ### 4.2 Profile axes
@@ -227,7 +227,7 @@ Classify at the higher tier when a bead sits between two.
 - **Quality failure:** retry within the profile's attempt cap using gate output and error class. Never mutate tests or expand scope. After the cap, mark blocked and state what decision or information is needed.
 - **Repeated failure stop (Proposed approach):** gate records carry a stable check identifier (for example `check-green:test:TestListQuiet`, not only the gate name). A bead stops at the earlier of the profile's attempt cap or two consecutive quality failures with the same check identifier, then is marked blocked with its dependents (§8) for the planner to redesign or escalate. Infrastructure failures don't count. A replacement bead inherits its predecessor's lineage and count, so re-creating a bead can't reset the budget. This is an early stop inside the §4.3 cap, never a larger cap or a model escalation.
 - **Escalation policy (Phase 1b, written before unattended batches):** list what a worker may decide (implementation choices inside its bead's `Files`, always subject to invariants 3 and 6: never edit accepted tests, the spec, the plan or factory config, and never create beads), what the planner may decide (bead splits, integration beads, fix beads, deduplication), and what blocks for the owner (the `AGENTS.md` hard stops, scope changes to an approved spec, edits to accepted tests, and changes to gates or profiles). New tests from the test-author step are normal work, not an escalation. Keep it as short and explicit as the `AGENTS.md` hard-stop list.
-- **Quota, rate-limit, unavailable model:** never tier up or switch providers. Back off/hold via deterministic guard + native `gc suspend`, require explicit incident acknowledgement and separate `gc resume`. Real mid-session quota/429 behavior remains to be verified when encountered.
+- **Quota, rate-limit, unavailable model:** never tier up, and never switch providers inside a run or batch. Hold via the deterministic guard + native `gc suspend`. When the provider's quota data confirms a rate limit, a deterministic host script may clear the hold and run `gc resume` after the reset, at most twice per task ([rules](docs/plans/2026-12-25-haiku-contingency.md#part-4-automatic-restart-after-a-rate-limit)). Any other hold requires explicit incident acknowledgement and a separate `gc resume`. Real mid-session quota/429 behavior remains to be verified when encountered.
 - **Infrastructure failure (Proposed approach):** bounded retry with backoff, logged, not counted against the quality attempt cap.
 - **Controls required before any unattended batch:**
   - **Working kill switch:** `gc suspend` (blocks new starts) **plus** `gc session suspend <id>` or `gc stop` / `docker compose stop` (terminates active pinned sessions—verified that `gc suspend` alone does not stop an active CLI).
@@ -302,15 +302,16 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - [Option C](docs/evidence/2026-12-08-option-c/README.md) and the [versioned profile](docs/evidence/2026-12-08-pilot-profile/README.md) passed the live `help` pilot `run-w91FG31z` (`ff-cq3`) on fresh volumes. Both deterministic gates passed and `pilot-run wait` and `review` accepted the result. This establishes the configured profile and accepted artifacts, not independent server model or billing attribution.
 
 **Phase 1b — Planner, multi-bead batch, external PR queue (started).**
-- **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps with the same-contract stop (§9); written escalation policy (§9); gate canaries for critical contracts (§8); external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container) with the secret scan (§10); minimal replay (`--from-test-commit`) + compare script. **Do not add:** second provider, paid service, reviewer swarm, dashboard, or auto-merge.
+- **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps with the same-contract stop (§9); written escalation policy (§9); gate canaries for critical contracts (§8); external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container) with the secret scan (§10); minimal replay (`--from-test-commit`) + compare script. The approved Haiku profile may be built alongside, without delaying this list. **Do not add:** any other provider, paid service, reviewer swarm, dashboard, or auto-merge.
 - **Exit gates:**
   1. Pilot batch of ~5–10 non-trivial beads on a chosen target workload, with tests authored before implementation, all gates enforced mechanically, and external oracle unreachable from the worker container.
   2. Factory stops at an open PR prepared outside the worker container and never merges to `main`.
-  3. Measured `% quota per bead` and baseline failure variance recorded from the batch (plus small A/A check).
+  3. Measured `% quota per bead` and baseline failure variance recorded from the batch (plus small A/A check). One complete batch on either approved profile satisfies this, in that provider's own quota units. Never pool results from two profiles.
   4. Second profile (§4.4) written on paper and validated against the profile schema.
   5. Each gate passes its control, fails each critical-contract canary with the expected reason, and fails closed when it inspects nothing (§8).
 
 **Phase 2 — Reviewer & first controlled comparisons.**
+- **Scope limit (owner, December 25, 2026), Phases 2 and 3:** run only comparisons that can change a default. Start with five paired tasks, one rep each, and repeat only when the result is unclear.
 - Add one read-only `composer-2.5` reviewer (`--print --output-format stream-json` + timeout, isolated container). Run quota-calibrated shadow/paired comparisons one variable at a time on the held-out set against the external oracle. Optionally evaluate CodeRabbit's free tier on factory PRs. Run the cross-family reviewer comparison and bounded rechecks (§10), extend canaries to every check and add the broader security scans, and measure mutation survival on accepted beads (§11.4). Add a scheduled CI job that builds the factory image and runs the no-model rehearsals (`gates`, `isolation`, `catalog`) and canary suites. Start weekly observational digest.
 - **Exit gate:** Written comparison report separating artifact quality from downstream oracle outcomes + owner-reviewed decision on defaults.
 
@@ -318,7 +319,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - Compare Superpowers vs. one defined CE capability variant (e.g., CE review) holding model, tasks, base commits, and gates constant. Add at least one alternate selectable profile without changing core orchestration.
 
 **Phase 4 — Hardening & measured autonomy.**
-- Circuit breaker, daily cap, daily digest, bounded recovery, optional per-worker OS sandboxing if untrusted repos/inputs are introduced. Optional per-bead attempt-budget classifier feeding §7 risk tiers, set only through a versioned profile (the host's per-turn effort judge is the model; low priority, and it never authorizes a model tier-up). Re-evaluate low-risk auto-merge only with explicit owner approval of a documented policy.
+- Circuit breaker, daily cap, daily digest, bounded recovery. Per-worker OS sandboxing and a per-bead attempt-budget classifier are out of scope unless untrusted repos or inputs are admitted. Re-evaluate low-risk auto-merge only with explicit owner approval of a documented policy.
 
 ## 14. Open verification checklist
 
@@ -336,7 +337,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 
 Invariants live in §4.1. The owner-selected host session supervises the work. `AGENTS.md` governs host models, delegation and frontier consults. These are process rules:
 - Do not add providers, API keys, subscriptions, or paid overages without owner approval.
-- Keep `composer-2.5` as baseline across all factory LLM roles; never use `*-fast` or floating aliases; never silently substitute models on error.
+- Keep `composer-2.5` as baseline across all factory LLM roles, with `haiku-pilot-v1` as the approved second profile; never use `*-fast` or floating aliases; never silently substitute models on error.
 - Start with Superpowers only; do not activate CE as a launch dependency or run `/lfg` inside workers.
 - Keep model routing, caps, and concurrency in versioned profiles—never hardcoded into scripts or prompts.
 - Do not create backlog automatically; workers/reviewers propose, planner decides.
