@@ -18,7 +18,6 @@ case "$layout:$mode" in
     *) echo 'expected command|entrypoint, or builtin with fresh' >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")/../.."
-project=gascity-pilot-rehearsal
 container="gascity-cursor-guard-rehearsal-$$"
 evidence=$(mktemp -d "${TMPDIR:-/tmp}/gascity-cursor-guard.XXXXXXXX")
 printf 'Guard rehearsal evidence: %s\n' "$evidence"
@@ -50,8 +49,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city > "$evidence/build.log" 2>&1
-image=$(docker image inspect "$project-city" --format '{{.Id}}')
+image=$(bash infra/tests/cursor-guard/image)
 printf '%s %s %s %s %s %s\n' "$image" "$layout" "$mode" "$cycle" "$construction" "$task" > "$evidence/control.txt"
 # Shadow the builtin executable name without replacing the fake underlying CLI.
 mounts=()
@@ -66,13 +64,16 @@ fi
 if [[ $layout == entrypoint ]]; then
     mounts+=(--mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/usr/local/sbin/cursor-agent,readonly")
 fi
-docker run ${mounts[@]+"${mounts[@]}"} --detach --name "$container" --network none \
+docker create ${mounts[@]+"${mounts[@]}"} --pull never --init --name "$container" --network none \
     --security-opt no-new-privileges:true --cap-drop ALL \
+    --mount "type=bind,source=$PWD/infra/tests/cursor-guard/batch-stage,target=/opt/factory/pilot-workflow/batch-stage,readonly" \
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-error-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-pilot-fixture,target=/opt/guard-fixtures/cursor-agent-pilot-fixture,readonly" \
     "$image" >/dev/null
 created=true
+python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$container:/opt/factory/"
+docker start "$container" >/dev/null
 wait_city() {
     docker exec "$container" curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 \
         --retry-delay 1 --max-time 2 http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null 2>/dev/null

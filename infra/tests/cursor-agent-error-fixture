@@ -19,7 +19,7 @@ case "$mode" in
 esac
 jq -nc --arg mode "$mode" --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" \
     --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --args \
-    '{mode: $mode, role: $role, at: $time, argv: $ARGS.positional}' -- "$@" >> "$probe/calls.jsonl"
+    '{mode: $mode, role: $role, at: $time, argv: ($ARGS.positional | map(if . == "--model" or . == "composer-2.5" then . else "[omitted]" end))}' -- "$@" >> "$probe/calls.jsonl"
 if [[ $mode == recovery ]]; then
     # Keep this script's cursor-agent process identity for GC's liveness checks.
     # Offline diagnostic: record both hook results, including the post-close
