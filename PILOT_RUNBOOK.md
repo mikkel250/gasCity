@@ -74,7 +74,7 @@ Before each batch, run the canaries against the image ID in the [current factory
 infra/tests/gate-canaries sha256:IMAGE_ID
 ```
 
-This needs the pinned Go and Gitleaks images locally. Don't dispatch unless it exits 0. Exit 0 means every case behaved as recorded, including the `open` ones, which are known false passes that no gate catches yet. See the [open cases and gaps](docs/evidence/2026-12-23-gate-canaries.md). If a gate fix makes an open case fail, move that case to closed in the fix's PR.
+This needs the pinned Go and Gitleaks images locally, and a Python environment with [`infra/planner/requirements.txt`](infra/planner/requirements.txt) installed. Don't dispatch unless it exits 0. Exit 0 means every case behaved as recorded, including the `open` ones, which are known false passes that no gate catches yet. See the [open cases and gaps](docs/evidence/2026-12-23-gate-canaries.md). If a gate fix makes an open case fail, move that case to closed in the fix's PR.
 
 The disposable run exercises the `pilot-run` helper baked into the image. Completion coverage uses that copy; it does not read the running city's writable layer. An [operator-only helper replacement](#operator-only-helper-rollout-and-rollback) can change live bytes without changing the image ID. Before dispatch on the live factory, check both:
 
