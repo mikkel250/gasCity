@@ -7,6 +7,7 @@ infrastructure failure.
 """
 import argparse
 import contextlib
+import ctypes
 from dataclasses import dataclass, field, replace
 import json
 import os
@@ -46,6 +47,9 @@ CLI_SECONDS = 30
 CLI_SLOWDOWN = 5
 DETAIL_LIMIT = 4096
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+PR_SET_CHILD_SUBREAPER = 36
+# Set by main() on Linux: processes orphaned below the judge become its children, so run() can stop them.
+adopts_orphans = False
 # Lines the go command prints when the source itself cannot build. Any other
 # line, such as a full disk or a killed compiler, is an infrastructure failure.
 SOURCE_ERROR = re.compile(
@@ -116,13 +120,44 @@ def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b'', hold_stdin
         return collect(child, deadline, late, limit, label, ended)
 
 
+def adopt_orphans():
+    """Become the parent of every process orphaned below this one. Only Linux can."""
+    global adopts_orphans
+    if sys.platform == 'linux':
+        adopts_orphans = ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0
+    return adopts_orphans
+
+
+def stop_orphans(seconds=5):
+    """Kill and reap every child, which includes what a command detached with setsid."""
+    children = Path(f'/proc/{os.getpid()}/task/{os.getpid()}/children')
+    deadline = time.monotonic() + seconds
+    while True:
+        for pid in map(int, children.read_text().split()):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        if time.monotonic() > deadline:
+            raise Infrastructure('infra:orphans', 'a process left by a command could not be stopped')
+        time.sleep(0.01)
+
+
 def collect(child, deadline, late, limit, label, ended):
-    """Return the child's status and output, and leave none of its process group running."""
-    def kill_group():
+    """Return the child's status and output, and leave none of its processes running."""
+    def stop():
         try:
             os.killpg(child.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):  # macOS reports EPERM for a group of zombies.
             pass
+        child.wait()
+        if adopts_orphans:
+            stop_orphans()  # The group kill misses a process that left the group.
 
     try:
         buffers = {child.stdout: bytearray(), child.stderr: bytearray()}
@@ -134,7 +169,7 @@ def collect(child, deadline, late, limit, label, ended):
                     raise late
                 if not ended and child.poll() is not None:
                     ended = True
-                    kill_group()  # A leftover child may still hold the output open.
+                    stop()  # A leftover process may still hold the output open.
                 for key, _ in selector.select(0.05):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
@@ -149,12 +184,11 @@ def collect(child, deadline, late, limit, label, ended):
             raise late from None
         if not ended:
             ended = True
-            kill_group()
+            stop()
         return status, bytes(buffers[child.stdout]), bytes(buffers[child.stderr])
     finally:
         if not ended:
-            kill_group()
-            child.wait()
+            stop()
         child.stdout.close()
         child.stderr.close()
 
@@ -1015,6 +1049,7 @@ def main(argv):
         keep = {name: os.environ[name] for name in ('PATH', 'TMPDIR') if name in os.environ}
         os.environ.clear()
         os.environ.update(keep, PATH='/usr/local/go/bin:' + keep.get('PATH', os.defpath))
+        adopt_orphans()
         with tempfile.TemporaryDirectory(prefix='bead-judge-', ignore_cleanup_errors=True) as scratch:
             work, cache = Path(scratch) / 'work', Path(scratch) / 'go-build'
             work.mkdir()
