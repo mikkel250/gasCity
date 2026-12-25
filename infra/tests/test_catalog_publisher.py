@@ -1054,7 +1054,7 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(self.scan_reason(b'package main\n', text.encode()), 'secret_found')
 
     def test_publisher_rules_allow_verified_object_ids_and_ordinary_source(self):
-        sha, tree = hashlib.sha1(os.urandom(20)).hexdigest(), hashlib.sha1(os.urandom(20)).hexdigest()
+        sha, tree = os.urandom(20).hex(), os.urandom(20).hex()  # Shaped like Git object IDs.
         commit = f'tree {tree}\nparent {sha}\nauthor A <a@example.invalid> 1 +0000\n\nAdd tests\n'.encode()
         allowed = frozenset({sha.encode(), tree.encode()})
         sources = [path.read_bytes() for path in sorted((ROOT / 'pilot').iterdir()) if path.is_file()]
@@ -1213,10 +1213,21 @@ func init() {
 	}
 }
 ''')
-        with mock.patch.object(pub, 'check_events', wraps=pub.check_events) as events:
+        runs = []
+
+        def sandbox(*args):
+            runs.append((args[3], *REAL_SANDBOX(*args)))
+            return runs[-1][1:]
+
+        with mock.patch.object(pub, 'sandbox', side_effect=sandbox):
             self.refused_batch('integration_failed')
-        # The forged tip run is accepted on its own; the control run is what refuses it.
-        self.assertEqual(events.call_count, 2)
+        gate, status, out, _ = runs[-1]
+        header, _, body = out.partition(b'\n')
+        tip, tip_size, control, _ = header.split()
+        self.assertEqual((gate, status), ('integration', 0))
+        # On its own the forged tip run is a pass. The control run gives it away: it exits 0 as well.
+        pub.check_events(body[:int(tip_size)], ['TestSynthetic', *(f'TestB{n}' for n in range(1, 6))])
+        self.assertEqual((tip, control), (b'0', b'0'))
 
     def test_failure_in_a_later_test_file_is_refused(self):
         self.amend_tip('b5_test.go', TEST.replace('Synthetic', 'B5').replace('{}', '{ t.Fail() }'))
