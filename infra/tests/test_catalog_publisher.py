@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -720,47 +721,124 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(sent.call_args.args[:2], (method, '/test'))
                 self.assertEqual(sent.call_args.args[3]['Authorization'], 'Bearer test_token')
 
-    def test_integrate_lists_tests_separately_before_running_candidate(self):
+    @staticmethod
+    def events(*tests, control=None, forged=False):
+        """Event stream for one `go test -json` run. `forged`: the candidate printed its own passes and exited 0."""
+        lines = [dict(Action=action, Test=test) for test in tests for action in ('run', 'pass')]
+        if control and not forged:
+            name, nonce = control
+            lines += [dict(Action='run', Test=name), dict(Action='output', Test=name, Output=f'    x.go:5: {nonce}\n'),
+                      dict(Action='fail', Test=name)]
+        lines.append(dict(Action='fail' if control and not forged else 'pass'))
+        return b''.join(json.dumps(line).encode() + b'\n' for line in lines)
+
+    def integration(self, tip=None, control=None, statuses=(0, 1), tests=('TestOne', 'TestOther'), header=None):
+        """Stand in for the integration sandbox. `tip` and `control` build each run's output from the control test."""
+        def sandbox(files, image, script, gate):
+            self.assertEqual((image, script, gate), (pub.IMAGE, pub.INTEGRATE, 'integration'))
+            source = files['.control'].decode()
+            name, nonce = re.search(r'func (\w+)\(', source)[1], re.search(r'Fatal\("(\w+)"\)', source)[1]
+            self.assertNotIn(pub.CONTROL_TEST, files)
+            first = self.events(*tests) if tip is None else tip(name, nonce)
+            second = self.events(*tests, control=(name, nonce)) if control is None else control(name, nonce)
+            line = b'%d %d %d %d\n' % (statuses[0], len(first), statuses[1], len(second))
+            return 0, (line if header is None else header(first, second)) + first + second, b''
+        return sandbox
+
+    def integrate(self, listing=(0, b'main_test.go TestOne\nmain_test.go TestOther\n', b''), **kwargs):
         files = {'main.go': MAIN.encode(), 'main_test.go': TEST.encode(), 'go.mod': b'module catalog\n'}
-        events = (b'{"Action":"run","Test":"TestSynthetic"}\n'
-                  b'{"Action":"pass","Test":"TestSynthetic"}\n{"Action":"pass"}\n')
-        with mock.patch.object(pub, 'sandbox', side_effect=[(0, b'TestSynthetic\n', b''), (0, events, b'')]) as sandbox:
+        run = self.integration(**kwargs)
+        with mock.patch.object(pub, 'sandbox', side_effect=lambda *args: listing if args[3] == 'list_tests'
+                               else run(*args)) as sandbox:
+            try:
+                pub.integrate(files)
+            except pub.Refused as refusal:
+                return refusal.reason, sandbox
+        return 'pass', sandbox
+
+    def test_integrate_lists_every_test_file_separately_before_running_candidate(self):
+        files = {'main.go': MAIN.encode(), 'main_test.go': TEST.encode(), 'extra_test.go': TEST.encode(),
+                 'go.mod': b'module catalog\n'}
+        listed = (0, b'extra_test.go TestOther\nmain_test.go TestOne\n', b'')
+        run = self.integration()
+        with mock.patch.object(pub, 'sandbox', side_effect=lambda *args: listed if args[3] == 'list_tests'
+                               else run(*args)) as sandbox:
             pub.integrate(files)
         listing, integration = sandbox.call_args_list
-        self.assertEqual(listing.args[0], {'main_test.go': TEST.encode(),
+        self.assertEqual(listing.args[0], {'main_test.go': TEST.encode(), 'extra_test.go': TEST.encode(),
                                           'list-tests.go': (ROOT / 'infra/publisher/list-tests.go').read_bytes()})
         self.assertEqual(listing.args[1:], (pub.IMAGE, pub.LIST_TESTS, 'list_tests'))
-        self.assertEqual(integration.args, (files, pub.IMAGE, pub.INTEGRATE, 'integration'))
+        self.assertEqual(integration.args[0].keys(), files.keys() | {'.control'})
+        self.assertIn('gofmt -l ./*.go', pub.INTEGRATE)
 
     def test_integrate_refuses_invalid_test_list_before_execution(self):
-        too_many = b''.join(b'Test%d\n' % i for i in range(257))
-        for status, names in ((1, b'TestOne\n'), (0, b''), (0, b'TestMain\n'), (0, b'TestOne\nTestOne\n'), (0, too_many),
-                              (0, b'not a test\n'), (0, b'Testing\n'), (0, b'TestOne/child\n')):
-            with self.subTest(names=names), mock.patch.object(pub, 'sandbox', return_value=(status, names, b'')) as sandbox:
-                with self.assertRaises(pub.Refused) as refusal:
-                    pub.integrate({'main_test.go': TEST.encode()})
-                self.assertEqual(refusal.exception.reason, 'integration_failed')
+        too_many = b''.join(b'main_test.go Test%d\n' % i for i in range(257))
+        for status, names in ((1, b'main_test.go TestOne\n'), (0, b''), (0, b'main_test.go TestMain\n'),
+                              (0, b'main_test.go TestOne\nmain_test.go TestOne\n'), (0, too_many),
+                              (0, b'TestOne\n'), (0, b'main_test.go not a test\n'), (0, b'main_test.go Testing\n'),
+                              (0, b'main_test.go TestOne/child\n'), (0, b'other_test.go TestOne\n'),
+                              (0, b'main_test.go TestOne\nother_test.go TestTwo\n')):
+            with self.subTest(names=names):
+                reason, sandbox = self.integrate(listing=(status, names, b''))
+                self.assertEqual(reason, 'integration_failed')
                 sandbox.assert_called_once()
 
+    def test_integrate_needs_a_listed_test_in_every_test_file(self):
+        files = {'main_test.go': TEST.encode(), 'quiet_test.go': b'package main\n'}
+        with mock.patch.object(pub, 'sandbox', return_value=(0, b'main_test.go TestOne\n', b'')) as sandbox:
+            with self.assertRaises(pub.Refused) as refusal:
+                pub.integrate(files)
+        self.assertEqual(refusal.exception.reason, 'integration_failed')
+        sandbox.assert_called_once()
+
     def test_integrate_requires_run_then_pass_for_every_listed_test(self):
+        self.assertEqual(self.integrate()[0], 'pass')
         run = b'{"Action":"run","Test":"TestOne"}\n'
         passed = b'{"Action":"pass","Test":"TestOne"}\n'
         other = b'{"Action":"run","Test":"TestOther"}\n{"Action":"pass","Test":"TestOther"}\n'
         package = b'{"Action":"pass"}\n'
         complete = run + passed + other + package
-        for status, events in ((1, complete), (0, other + package), (0, run + other + package),
-                               (0, complete.replace(b'TestOne', b'TestUndeclared')),
-                               (0, passed + other + package), (0, passed + run + other + package),
-                               (0, run + passed + other), (0, b'not JSON\n' + complete),
-                               (0, b'{"Action":"fail","Action":"pass"}\n' + complete),
-                               (0, b'{"Action":"fail","Test":"TestOne"}\n' + complete),
-                               (0, b'{"Action":"fail"}\n' + complete), (0, b'{"Action":"build-fail"}\n' + complete),
-                               (0, b'{"Action":"skip","Test":"TestOne"}\n' + complete)):
-            with self.subTest(status=status, events=events), mock.patch.object(
-                    pub, 'sandbox', side_effect=[(0, b'TestOne\nTestOther\n', b''), (status, events, b'')]):
-                with self.assertRaises(pub.Refused) as refusal:
-                    pub.integrate({'main_test.go': TEST.encode()})
-                self.assertEqual(refusal.exception.reason, 'integration_failed')
+        for events in (other + package, run + other + package, complete.replace(b'TestOne', b'TestUndeclared'),
+                       passed + other + package, passed + run + other + package, run + passed + other,
+                       b'not JSON\n' + complete, b'[]\n' + complete, b'{"Action":"fail","Action":"pass"}\n' + complete,
+                       b'{"Action":"fail","Test":"TestOne"}\n' + complete, b'{"Action":"fail"}\n' + complete,
+                       b'{"Action":"build-fail"}\n' + complete, b'{"Action":"skip","Test":"TestOne"}\n' + complete):
+            with self.subTest(events=events):
+                self.assertEqual(self.integrate(tip=lambda name, nonce: events)[0], 'integration_failed')
+        self.assertEqual(self.integrate(statuses=(1, 1))[0], 'integration_failed')
+
+    def test_integrate_refuses_forged_passes_because_the_control_test_must_fail(self):
+        tests = ('TestOne', 'TestOther')
+        # Audit F9: the candidate prints its own events and exits 0 in both runs.
+        self.assertEqual(self.integrate(
+            statuses=(0, 0), control=lambda name, nonce: self.events(*tests, control=(name, nonce), forged=True))[0],
+            'integration_failed')
+        for name, control in (
+                ('forged stream, failing status', lambda name, nonce: self.events(*tests, control=(name, nonce), forged=True)),
+                ('another nonce', lambda name, nonce: self.events(*tests, control=(name, 'f' * 32))),
+                ('another test fails', lambda name, nonce: self.events(*tests, control=('TestOne', nonce))),
+                ('control passes', lambda name, nonce: self.events(*tests, name)),
+                ('control skipped', lambda name, nonce: json.dumps(dict(Action='skip', Test=name)).encode() + b'\n'
+                 + self.events(*tests, control=(name, nonce))),
+                ('a listed test is missing', lambda name, nonce: self.events('TestOne', control=(name, nonce))),
+                ('a listed test fails too', lambda name, nonce: b'{"Action":"fail","Test":"TestOther"}\n'
+                 + self.events(*tests, control=(name, nonce))),
+                ('build failure', lambda name, nonce: b'{"Action":"build-fail"}\n{"Action":"fail"}\n')):
+            with self.subTest(name=name):
+                self.assertEqual(self.integrate(control=control)[0], 'integration_failed')
+        for status in (0, 2):
+            with self.subTest(status=status):
+                self.assertEqual(self.integrate(statuses=(0, status))[0], 'integration_failed')
+
+    def test_integrate_refuses_output_that_does_not_match_the_run_sizes(self):
+        for name, header in (('no header', lambda tip, control: b''),
+                             ('short', lambda tip, control: b'0 %d 1 %d\n' % (len(tip), len(control) - 1)),
+                             ('long', lambda tip, control: b'0 %d 1 %d\n' % (len(tip), len(control) + 1)),
+                             ('signed', lambda tip, control: b'0 %d 1 +%d\n' % (len(tip), len(control))),
+                             # The whole of both streams presented as the tip run.
+                             ('one run', lambda tip, control: b'0 %d 1 0\n' % (len(tip) + len(control)))):
+            with self.subTest(name=name):
+                self.assertEqual(self.integrate(header=header)[0], 'integration_failed')
 
     def test_oracle_command_carries_digest_and_flag_only_when_given(self):
         for flag in (False, True):
