@@ -30,6 +30,7 @@ from oracle.catalog import (  # noqa: E402
     IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
     bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
 )
+from planner.scope import protected_path_reason, risk  # noqa: E402
 from publisher import secret_rules  # noqa: E402
 
 ACTOR, ACTOR_ID = 'mikkel250-alt', 371598472
@@ -78,6 +79,15 @@ TREE_LIMIT = MAX_PATHS * (28 + NAME_LIMIT)  # Per entry: mode, space, name, NUL 
 # At most a commit, a flat tree and one blob per allowed path per revision.
 MAX_OBJECTS = (MAX_COMMITS + 1) * (2 + MAX_PATHS)
 OBJECT_STREAM_LIMIT = MAX_OBJECTS * (TEXT_LIMIT + 64)  # batch header and trailing LF
+PLAN_LIMIT = 256 * 1024
+RECORD_LIMIT = 64 * 1024  # Approved chain or lineage verdict.
+NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,%d}' % (NAME_LIMIT - 1))  # Root level: no directory, dotfile or option.
+BEAD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,31}')
+RUN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+PROFILE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
+DIGEST = re.compile(r'[0-9a-f]{64}')
+CONTROL_TEST = 'publisher_control_test.go'  # Added by the publisher's control run; no plan may use it.
+Plan = namedtuple('Plan', 'beads scope risks')  # Bead IDs in plan order, the tree scope and each bead's risk.
 SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
 
 
@@ -170,7 +180,116 @@ def read_tree(repo, tree, allowed):
     return files
 
 
-def import_history(args, target, scope, data, repo):
+def read_json(path, limit):
+    with open_regular(path) as source:
+        raw = source.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('too large')
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+
+
+def accepted_plan(args, target):
+    """Read the operator's accepted plan: the only source of the files a batch may change.
+
+    The digest binds these bytes to the plan the planner's checks accepted. This
+    validates only what the publisher uses, and refuses a plan it cannot enforce.
+    """
+    try:
+        with open_regular(args.plan) as source:
+            raw = source.read(PLAN_LIMIT + 1)
+    except (ValueError, OSError):
+        raise Refused('invalid_plan') from None
+    if len(raw) > PLAN_LIMIT:
+        raise Refused('invalid_plan')
+    if hashlib.sha256(raw).hexdigest() != args.plan_sha256:
+        raise Refused('plan_mismatch')
+    try:
+        plan = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
+        beads = plan['beads']
+        if (type(plan['schema']) is not int or plan['schema'] != 2 or plan['status'] != 'ready'
+                or plan['base_commit'] != target.base or not isinstance(beads, list) or not 5 <= len(beads) <= 8):
+            raise ValueError('not a ready Catalog plan on this base')
+        owned, tests = {}, {}
+        for bead in beads:
+            bead_id = bead['id']
+            files = [entry['path'] for entry in bead['files']]
+            (test,) = bead['test_files']  # Exactly one new test file per bead.
+            # No grant applies here: a protected path is refused even if the plan lists it.
+            if (not isinstance(bead_id, str) or not BEAD.fullmatch(bead_id) or bead_id in owned
+                    or not files or len(set(files)) != len(files)
+                    or not all(isinstance(path, str) and NAME.fullmatch(path) and not protected_path_reason(path)
+                               for path in files)
+                    or not isinstance(test, str) or not NAME.fullmatch(test) or not test.endswith('_test.go')
+                    or test in target.seed_files or test == CONTROL_TEST or test in tests.values()):
+                raise ValueError('unsupported bead')
+            owned[bead_id], tests[bead_id] = files, test
+        paths = {path for files in owned.values() for path in files}
+        allowed = target.seed_files | paths | set(tests.values())
+        if len(allowed) > MAX_PATHS:
+            raise ValueError('too many paths')
+        # The planner's risk inputs, from the plan alone. A bead counts as a public
+        # interface when another bead consumes from it or reads a file it owns.
+        producers = set()
+        for bead in beads:
+            producers.update(item['from'] for item in bead.get('consumes', ()))
+            for item in bead.get('reads', ()):
+                producers.update(other for other, files in owned.items()
+                                 if other != bead['id'] and item['path'] in files)
+        risks = {bead_id: risk(files, any(path in other for name, other in owned.items() if name != bead_id
+                                           for path in files), bead_id in producers)
+                 for bead_id, files in owned.items()}
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Refused('invalid_plan') from None
+    required = target.seed_files | set(tests.values())
+    return Plan(list(owned), Scope(allowed, allowed, required, target.seed_files - paths), risks)
+
+
+def approved_chain(args, target, plan):
+    """Read the operator's approved chain: red then green for every plan bead, oldest first."""
+    try:
+        chain = read_json(args.chain, RECORD_LIMIT)
+        commits = chain['commits']
+        if (chain.keys() != {'schema', 'base', 'plan_sha256', 'profile', 'config_sha256', 'commits'}
+                or type(chain['schema']) is not int or chain['schema'] != 1 or chain['base'] != target.base
+                or chain['plan_sha256'] != args.plan_sha256
+                or not isinstance(chain['profile'], str) or not PROFILE.fullmatch(chain['profile'])
+                or not isinstance(chain['config_sha256'], str) or not DIGEST.fullmatch(chain['config_sha256'])
+                or not isinstance(commits, list) or len(commits) != 2 * len(plan.beads)):
+            raise ValueError('not an approved chain for this plan')
+        for entry in commits:
+            if (entry.keys() != {'bead', 'stage', 'commit'} or not isinstance(entry['commit'], str)
+                    or not SHA.fullmatch(entry['commit'])):
+                raise ValueError('invalid commit entry')
+        beads = [entry['bead'] for entry in commits[::2]]
+        if ([(entry['bead'], entry['stage']) for entry in commits]
+                != [(bead, stage) for bead in beads for stage in ('red', 'green')] or set(beads) != set(plan.beads)):
+            raise ValueError('not one red then green commit per plan bead')
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Refused('invalid_approval') from None
+    return chain
+
+
+def lineage_verdict(args, target, commits, tree):
+    """Require the host lineage verifier's pass for this bundle, plan, candidate and commit map.
+
+    The publisher does not repeat that commit-by-commit check; it only refuses to proceed without it.
+    """
+    try:
+        verdict = read_json(args.lineage, RECORD_LIMIT)
+        if type(verdict['schema']) is not int or verdict['schema'] != 1 or verdict['reason'] != 'pass':
+            raise ValueError('not a pass')
+        judged = [(entry['bead'], entry['stage'], entry['commit']) for entry in verdict['commits']]
+        bound = dict(base=verdict['base'], candidate=verdict['candidate'], plan_sha256=verdict['plan_sha256'],
+                     bundle_sha256=verdict['bundle_sha256'], tree=verdict['tree'])
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
+        raise Refused('lineage_failed') from None
+    if (bound != dict(base=target.base, candidate=args.candidate, plan_sha256=args.plan_sha256,
+                      bundle_sha256=args.bundle_sha256, tree=tree)
+            or judged != [(entry['bead'], entry['stage'], entry['commit']) for entry in commits]):
+        raise Refused('lineage_mismatch')
+
+
+def import_history(target, scope, approved, candidate, data, repo):
     base = target.base
     objects = bundle_objects(data)
     repo.mkdir()
@@ -178,23 +297,23 @@ def import_history(args, target, scope, data, repo):
     for oid, (kind, content) in objects.items():
         if git(repo, 'hash-object', '-w', '-t', kind, '--stdin', data=content) != oid + b'\n':
             raise Refused('invalid_bundle')
-    for sha in (base, *args.approved):
+    for sha in (base, *approved):
         if git(repo, 'cat-file', '-t', sha, reason='sha_mismatch') != b'commit\n':
             raise Refused('sha_mismatch')
     history = git(repo, 'rev-list', '--reverse', '--parents', f'--max-count={MAX_COMMITS + 1}',
-                  f'{base}..{args.candidate}').decode().splitlines()
-    parents = [base, *args.approved[:-1]]
-    if history != [f'{sha} {parent}' for sha, parent in zip(args.approved, parents)]:
+                  f'{base}..{candidate}').decode().splitlines()
+    parents = [base, *approved[:-1]]
+    if history != [f'{sha} {parent}' for sha, parent in zip(approved, parents)]:
         raise Refused('unapproved_history')
-    if git(repo, 'fsck', '--strict', '--no-reflogs', '--unreachable', args.candidate):
+    if git(repo, 'fsck', '--strict', '--no-reflogs', '--unreachable', candidate):
         raise Refused('invalid_bundle')
     seed = read_tree(repo, base + '^{tree}', target.seed_files)
     if seed.keys() != target.seed_files:
         raise Refused('wrong_base')
     inputs = []
     # A raw commit names its tree and parent. Only these verified IDs are exempt from the secret rules.
-    object_ids = {base.encode(), *(sha.encode() for sha in args.approved)}
-    for sha in args.approved:
+    object_ids = {base.encode(), *(sha.encode() for sha in approved)}
+    for sha in approved:
         inputs.append(text_object(repo, 'commit', sha))
         tree = git(repo, 'rev-parse', sha + '^{tree}').decode().strip()
         object_ids.add(tree.encode())
@@ -408,22 +527,44 @@ def oracle_verdict(bundle, suite, base, candidate, suite_sha256, expect_base_pas
 
 
 def check(args, bundle, repo, result):
-    if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate, *args.approved)):
+    if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate, *(args.approved or ()))):
         raise Refused('invalid_sha')
     target = TARGETS.get(args.base)
     if target is None:
         raise Refused('wrong_base')
     base = target.base
+    batch_inputs = (args.plan, args.plan_sha256, args.chain, args.run_id)
+    chain = None
+    if target.batch:
+        # The commit list comes only from the operator's approved chain, never from `--approved` or the bundle.
+        if args.approved or None in batch_inputs or not RUN_ID.fullmatch(args.run_id):
+            raise Refused('invalid_arguments')
+        if args.lineage is None:
+            raise Refused('lineage_required')
+        plan = accepted_plan(args, target)
+        chain = approved_chain(args, target, plan)
+        approved, scope = [entry['commit'] for entry in chain['commits']], plan.scope
+    else:
+        if not args.approved or any(value is not None for value in (*batch_inputs, args.lineage)):
+            raise Refused('invalid_arguments')
+        approved, scope = args.approved, REHEARSAL_SCOPE
     if args.publish and target.fork_id is None:
         raise Refused('fork_not_provisioned')
-    if (len(args.approved) > MAX_COMMITS or args.approved[-1] != args.candidate
-            or len(set([base, *args.approved])) != len(args.approved) + 1):
+    if (len(approved) > MAX_COMMITS or approved[-1] != args.candidate
+            or len(set([base, *approved])) != len(approved) + 1):
         raise Refused('invalid_approval')
-    result.update(base=base, candidate=args.candidate, approved=args.approved)
+    result.update(base=base, candidate=args.candidate, approved=approved)
     data = stage_bundle(args, bundle)
-    scope = REHEARSAL_SCOPE
-    tree, files, inputs, object_ids = import_history(args, target, scope, data, repo)
+    tree, files, inputs, object_ids = import_history(target, scope, approved, args.candidate, data, repo)
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
+    if chain:
+        lineage_verdict(args, target, chain['commits'], tree)
+        commits = chain['commits']
+        result.update(run_id=args.run_id, plan_sha256=args.plan_sha256, profile=chain['profile'],
+                      config_sha256=chain['config_sha256'], beads=[
+                          dict(bead=red['bead'], red=red['commit'], green=green['commit'],
+                               risk=plan.risks[red['bead']]['tier'], flags=plan.risks[red['bead']]['flags'])
+                          for red, green in zip(commits[::2], commits[1::2])])
     result.update(scanner=SCANNER, scanned=scan(inputs, object_ids))
     integrate(files)
     result.update(integration=IMAGE)
@@ -602,7 +743,13 @@ def run(argv):
     parser.add_argument('--suite-sha256', required=True, help='approved suite digest')
     parser.add_argument('--expect-base-pass', action='store_true',
                         help='accept an oracle verdict where the base may pass the suite')
-    parser.add_argument('--approved', action='append', required=True, help='one trusted SHA per commit, oldest first')
+    parser.add_argument('--approved', action='append',
+                        help='rehearsal target only: one trusted SHA per commit, oldest first')
+    parser.add_argument('--plan', type=Path, help='Catalog target: the accepted schema 2 plan, held by the operator')
+    parser.add_argument('--plan-sha256', help='Catalog target: digest of the accepted plan')
+    parser.add_argument('--chain', type=Path, help="Catalog target: the operator's approved chain")
+    parser.add_argument('--lineage', type=Path, help='Catalog target: the host lineage verdict for this candidate')
+    parser.add_argument('--run-id', help='Catalog target: the factory run this batch came from')
     parser.add_argument('--publish', action='store_true', help='create a fork branch and open one PR')
     parser.add_argument('bundle', type=Path)
     parser.add_argument('suite', type=Path, help='private file with public synthetic cases only')
