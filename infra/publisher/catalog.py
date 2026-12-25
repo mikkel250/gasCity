@@ -671,6 +671,63 @@ def verify_ref(token, repository, branch, sha):
         raise Refused('base_drift' if branch == 'main' else 'head_mismatch')
 
 
+def verify_ruleset(token, target, branch):
+    """Refuse unless the fork lets `branch` be created but never updated or deleted, by anyone.
+
+    Read from the rules GitHub applies to this branch name, then from each ruleset behind them.
+    """
+    try:
+        rules = api(token, f'/repos/{target.fork}/rules/branches/{branch}?per_page=100')
+        if not isinstance(rules, list) or len(rules) >= 100:  # A full page may be incomplete.
+            raise ValueError('unreadable rules')
+        kinds = {rule['type'] for rule in rules}
+        if 'creation' in kinds or not {'update', 'deletion'} <= kinds:
+            raise ValueError('creation blocked, or update or deletion allowed')
+        rulesets = set()
+        for rule in rules:
+            if rule['type'] not in ('update', 'deletion'):
+                continue
+            # A fork-sync exception would let the branch move to match the upstream.
+            if (rule['ruleset_source_type'] != 'Repository' or rule['ruleset_source'] != target.fork
+                    or type(rule['ruleset_id']) is not int
+                    or rule.get('parameters', {}).get('update_allows_fetch_and_merge', False) is not False):
+                raise ValueError('not a plain rule of this repository')
+            rulesets.add(rule['ruleset_id'])
+        for ruleset_id in sorted(rulesets):
+            ruleset = api(token, f'/repos/{target.fork}/rulesets/{ruleset_id}')
+            # GitHub omits the two bypass fields without write access: absent is not verified.
+            if (ruleset['id'] != ruleset_id or ruleset['enforcement'] != 'active' or ruleset['target'] != 'branch'
+                    or ruleset['source_type'] != 'Repository' or ruleset['source'] != target.fork
+                    or ruleset['bypass_actors'] != [] or ruleset['current_user_can_bypass'] != 'never'):
+                raise ValueError('inactive or bypassable ruleset')
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Refused('ruleset_unverified') from None
+
+
+def pull_request(target, result):
+    """Title and body for the one PR. Every value was validated by `check`; none is candidate text or a path."""
+    if not target.batch:
+        return 'Synthetic Catalog publisher rehearsal', 'Disposable integration check. Leave this PR open and unmerged.'
+    lines = [f'Factory batch `{result["run_id"]}`, opened by the host-side publisher. Review and merge are the owner\'s.',
+             '', f'- Run: `{result["run_id"]}`', f'- Profile: `{result["profile"]}`',
+             f'- Config SHA-256: `{result["config_sha256"]}`', f'- Plan SHA-256: `{result["plan_sha256"]}`',
+             f'- Base: `{result["base"]}`', f'- Candidate: `{result["candidate"]}`',
+             f'- Held-out oracle: {result["oracle_passed"]} of {result["oracle_passed"]} cases passed',
+             '', '| Bead | Tests commit | Implementation commit | Risk | Flags |', '| --- | --- | --- | --- | --- |']
+    review = []
+    for bead in result['beads']:
+        flags = ', '.join(bead['flags']) or 'none'
+        lines.append(f'| {bead["bead"]} | `{bead["red"]}` | `{bead["green"]}` | {bead["risk"]} | {flags} |')
+        if bead['risk'] != 'routine' or bead['flags']:
+            review.append(f'- {bead["bead"]}: rated {bead["risk"]} ({flags}).')
+    lines += ['', '## Needs human review', '', *review,
+              '- The secret scan does not detect a secret split across strings or lines.',
+              "- Test results come from the candidate's own test binary; the held-out oracle count above is the "
+              'independent check.',
+              '- The scope, lineage and oracle checks passed on the host; they do not judge design or readability.']
+    return f'Catalog batch {result["run_id"]}', '\n'.join(lines) + '\n'
+
+
 def run_push(repo, command, *, env, timeout=45):
     cancelled = False
 
@@ -747,6 +804,8 @@ def publish(target, repo, result):
         raise Refused('branch_exists')
     verify_ref(token, fork, 'main', base)
     verify_ref(token, upstream, 'main', base)
+    if target.batch:
+        verify_ruleset(token, target, branch)
     verify_actor(api(token, '/user'))
     result.update(actor=ACTOR, fork=fork, upstream=upstream, branch=branch, state='push_unconfirmed')
     candidate = result['candidate']
@@ -754,11 +813,13 @@ def publish(target, repo, result):
     result['state'] = 'branch_created'
     verify_ref(token, fork, branch, candidate)
     verify_ref(token, upstream, 'main', base)
+    if target.batch:
+        # Again: the PR must not open on a branch that could since be moved.
+        verify_ruleset(token, target, branch)
+    title, body = pull_request(target, result)
     result['state'] = 'pr_unconfirmed'
     created = api(token, f'/repos/{upstream}/pulls', {
-        'head': f'{ACTOR}:{branch}', 'base': 'main', 'maintainer_can_modify': False,
-        'title': 'Synthetic Catalog publisher rehearsal',
-        'body': 'Disposable integration check. Leave this PR open and unmerged.',
+        'head': f'{ACTOR}:{branch}', 'base': 'main', 'maintainer_can_modify': False, 'title': title, 'body': body,
     })
     number = created['number']
     if type(number) is not int or number <= 0:
