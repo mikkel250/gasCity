@@ -1,5 +1,6 @@
 """Deterministic wait boundaries and unkillable child controls in the private test container."""
 from contextlib import redirect_stderr
+import errno
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from io import StringIO
@@ -117,7 +118,25 @@ def incomplete(operation):
     guard.guard_signals.clear()
 
 
+def failed_record_write():
+    # A full disk during a record update must not strand the seat at release.
+    data = guard.reserve('write-failure', 60)
+    before = (guard.INFLIGHT / 'incident.json').read_text()
+    with patch.object(os, 'fsync', side_effect=OSError(errno.ENOSPC, 'fixture')):
+        try:
+            guard.record(guard.INFLIGHT, dict(data, cli_exit_code=0))
+        except OSError as error:
+            assert error.errno == errno.ENOSPC
+        else:
+            raise AssertionError('failed write was not reported')
+    assert [p.name for p in guard.INFLIGHT.iterdir()] == ['incident.json']
+    assert (guard.INFLIGHT / 'incident.json').read_text() == before
+    guard.release(data)
+    assert not guard.INFLIGHT.exists() and not (guard.STATE / data['id']).exists()
+
+
 wait_boundaries()
+failed_record_write()
 with patch.object(guard, 'warm_stores', return_value=True):
     for operation in ('prepare', 'launch'):
         failed_before_signal(operation)

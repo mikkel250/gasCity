@@ -47,6 +47,17 @@ def gone(pid):
     return not Path(f'/proc/{pid}').exists()
 
 
+def lock_held_by(pid):
+    # A /proc fd can vanish between listing and resolving; treat that as not held and retry.
+    for fd in Path(f'/proc/{pid}/fd').iterdir():
+        try:
+            if fd.resolve() == STATE / 'lock':
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
 def wait(test):
     end = monotonic() + 3
     while monotonic() < end:
@@ -104,7 +115,7 @@ def release_controls():
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         p = subprocess.Popen([GUARD, '0'])
-        wait(lambda: any(fd.resolve() == STATE / 'lock' for fd in Path(f'/proc/{p.pid}/fd').iterdir()))
+        wait(lambda: lock_held_by(p.pid))
         sleep(.1)
         assert p.poll() is None and not INFLIGHT.exists() and not events()
     assert p.wait(timeout=2) == 0 and len(EVENTS.read_text().splitlines()) == 1 and 'cli' in events()
@@ -255,7 +266,9 @@ def deadline(case, suspend=None, gate=False):
         assert gone(int(suspended.read_text()))
     if gate:
         assert marker()['class'] == 'gate_infrastructure'
-        assert {m['guard']: m['id'] for m in status()['markers']} == {'hold': 'gate-id', 'inflight': data['id']}
+        report = status()
+        assert (report['id'], report['class'], report['guard']) == ('gate-id', 'gate_infrastructure', 'hold')
+        assert [(m['guard'], m['id']) for m in report['markers']] == [('inflight', data['id']), ('hold', 'gate-id')]
         clear('gate-id')
         assert marker(INFLIGHT) == incident and not HOLD.exists()
         run('0', expected=75, reason='abandoned reservation')

@@ -90,11 +90,15 @@ def sync_dir(path):
 
 def record(marker, data, name='incident.json'):
     tmp = marker / (name + '.tmp')
-    with tmp.open('w') as out:
-        print(json.dumps(data), file=out)
-        out.flush()
-        os.fsync(out.fileno())
-    tmp.replace(marker / name)
+    try:
+        with tmp.open('w') as out:
+            print(json.dumps(data), file=out)
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(marker / name)
+    except OSError:
+        tmp.unlink(missing_ok=True)  # A leftover would block release()'s rmdir.
+        raise
     sync_dir(marker)
 
 
@@ -150,7 +154,8 @@ def status():
                                monotonic() >= data['deadline'])
         entries.append(dict(data, guard=path.name))
     # Preserve the single-incident fields used by existing operator commands.
-    result = entries[0] if entries else {'guard': 'clear', 'note': 'does not imply city is resumed'}
+    # markers() yields the hold last, so it outranks a retained reservation.
+    result = entries[-1] if entries else {'guard': 'clear', 'note': 'does not imply city is resumed'}
     print(json.dumps(dict(result, markers=entries)))
     return 75 if incomplete else 0
 
