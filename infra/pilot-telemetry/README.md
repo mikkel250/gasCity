@@ -1,22 +1,94 @@
 # Phase 1b batch telemetry
 
-`batch.py` is a host tool. `validate` and `compare` use only local JSON files;
-`quota-snapshot` runs the host's `cursor-agent usage --json`, never a model prompt.
-None of the commands reads factory state or verifies the underlying gate,
-oracle, plan, or PR. Keep run evidence outside Git unless it is synthetic.
+`batch.py` is a host tool for runs on `composer-pilot-v1` (Cursor) and
+`haiku-pilot-v1` (Claude). `validate`, `compare` and `usage` read only local
+files. `quota-snapshot` asks the provider's host CLI. None of the commands reads
+factory state or verifies the underlying gate, oracle, plan, or PR. Keep run
+evidence outside Git unless it is synthetic.
 
 ```sh
 python3 -I infra/pilot-telemetry/batch.py quota-snapshot /private/run-a/quota-before.json
+python3 -I infra/pilot-telemetry/batch.py quota-snapshot --provider claude /private/run-b/quota-before.json
+python3 -I infra/pilot-telemetry/batch.py usage --run-id run-b /private/run-b/sessions > /private/run-b/usage.json
 python3 -I infra/pilot-telemetry/batch.py validate /private/run-a/batch.json
 python3 -I infra/pilot-telemetry/batch.py compare /private/run-a/batch.json /private/run-b/batch.json
 ```
 
-The snapshot command uses the host login with only `HOME`, `PATH`, `USER` and
-`TMPDIR` inherited and a 30-second timeout. It requires the CLI to report
-`payAsYouGo.mode: "disabled"`. It saves only the local UTC `captured_at`, numeric
-`usedPercent`, UTC `resetsAt` and `payAsYouGo: {"mode": "disabled"}` in a **new**
-0600 file. Raw output and diagnostics are never printed or saved. The validator is
-silent on success; refusals exit 2. A rejected comparison does not print a table.
+The validator is silent on success. Refusals exit 2, and a rejected comparison
+does not print a table.
+
+## Quota snapshots
+
+Both providers' commands inherit only `HOME`, `PATH`, `USER` and `TMPDIR`, so
+API keys and base-URL overrides never reach them. Each snapshot goes to a **new**
+0600 file. Raw output and diagnostics are never printed or saved by this tool.
+
+**Cursor** (the default) runs `cursor-agent usage --json`, never a model prompt,
+with a 30-second timeout. It requires the CLI to report
+`payAsYouGo.mode: "disabled"` and saves the local UTC `captured_at`, numeric
+`usedPercent`, UTC `resetsAt` and `payAsYouGo: {"mode": "disabled"}`. A Cursor
+snapshot has no provider tag.
+
+**Claude** has no usage command, so it makes one small model call on the
+subscription, from an empty temporary directory, with a 60-second timeout:
+
+```sh
+claude -p 'Reply OK' --model claude-haiku-5-5 --output-format stream-json --verbose
+```
+
+It saves `provider: "claude"`, `captured_at`, and `usedPercent` and `resetsAt`
+for `five_hour` and `weekly`, read from the `rate_limit_event`
+(`unifiedWindows.five_hour` and `.seven_day`: a `utilization` fraction and epoch
+seconds). It refuses if a window is missing or malformed, if `isUsingOverage` is
+anything but `false`, if `overageStatus` is anything but `rejected` (paid extra
+usage must be off), if the CLI reports an API key source, or if the call fails.
+So an exhausted window that makes the call fail gives no snapshot. Claude Code
+itself still loads the host user's settings and hooks, and writes its own
+transcript of the call under `~/.claude/projects/`. The call counts against the
+quota it measures. Event shape checked with Claude Code 2.1.351.
+
+## Claude token usage
+
+`usage --run-id ID PATH...` totals Claude Code session JSONL files and prints one
+JSON object to put in that run's manifest as `usage`. Pass every session file of
+**one run** and no others; the tool can't attribute a file to a run. A directory
+is read recursively. A named file also brings in
+`<file name without .jsonl>/subagents/`. A message ID is counted once across all
+files, using its last finished record (one with a `stop_reason`), so streamed
+repeats and copied history don't add up. The output holds counts and costs, never
+message contents.
+
+Whether interactive Gas City workers leave these files is not yet established
+(step H1 of the
+[Haiku contingency plan](../../docs/plans/2026-12-25-haiku-contingency.md)), so
+the files are an input here and nothing collects them from a container. Without
+them, leave `usage` out or record the `unavailable` result; compare runs on the
+account percentages.
+
+```json
+{"run_id": "run-b", "status": "available", "price_table": "2026-12-25",
+ "models": {"claude-haiku-5-5": {"input_tokens": 2, "output_tokens": 4,
+            "cache_write_tokens": 11998, "cache_read_tokens": 9682, "cost_usd": 0.00249862}},
+ "cost_usd": 0.00249862}
+```
+
+`cost_usd` is the API list-price equivalent from
+[claude-prices.json](claude-prices.json), which cites Anthropic's
+[pricing page](https://platform.claude.com/docs/en/about-claude/pricing) and the
+date read. It is not a charge. Haiku 5.5 is priced per request by prompt length,
+so cost is computed message by message. Change the table's `version` whenever
+its prices change.
+
+The result is `{"run_id": ..., "status": "unavailable", "reason": ...}` (exit 0),
+never zero, for a model without a price, a missing, unreadable, empty or
+truncated file, no assistant usage, a message with no finished record, or a
+usage shape the table can't price (fast or batch tier, web search, advisor or
+other extra iterations).
+
+Treat available totals as a lower bound. Model calls that Claude Code doesn't
+record as assistant messages (such as titles or summaries) are not counted, and
+the tool can't tell that a whole session or subagent file is absent. The
+subagent layout is covered only by synthetic fixtures.
 
 ## Manifest version 1
 
@@ -30,17 +102,19 @@ manifests: [clean](../tests/pilot-telemetry/clean.json),
 | Field | Value |
 |---|---|
 | `schema_version` | Integer `1`. |
-| `run_id`, `workflow_id`, `profile` | Factory run, native workflow and profile IDs. |
+| `run_id`, `workflow_id`, `profile` | Factory run, native workflow and profile IDs. The profile sets the quota provider: `haiku-pilot-v1` is Claude, any other is Cursor. |
 | `config_sha256`, `plan_sha256`, `spec_sha256`, `base_commit` | Recorded config digest, accepted plan and spec digests, and trusted base commit. Digests are 64 lowercase hex characters; Git commits are 40. |
-| `tool_versions` | Nonblank version strings keyed by tool, including `gas_city` and `cursor_agent`. Record the skill revision here if applicable. |
-| `requested_models` | Exact requested slugs keyed by `red` and `green`, not inferred served models. |
+| `tool_versions` | Nonblank version strings keyed by tool, including `gas_city` and `cursor_agent` (Cursor) or `claude_code` (Claude). Record the skill revision here if applicable. |
+| `requested_models` | Exact requested slugs keyed by `red` and `green`, not inferred served models. `composer-pilot-v1` requires `composer-2.5` and `haiku-pilot-v1` requires `claude-haiku-5-5` for both. |
 | `beads` | All plan bead IDs in dispatch order, without duplicates, including beads not reached. |
 | `ledger` | Array of judged attempts in order; see below. Empty if no verdict was recorded. |
 | `outcome`, `block_reason` | `complete` for a batch with all gates passed (`block_reason: null`), or `blocked` with a nonblank reason (including a hold after gates finished). |
-| `quota` | `before` and `after` are the saved snapshot objects, or `null` for a missing reading. `usedPercent` is finite, from 0 to 100. |
+| `quota` | `before` and `after` are the saved snapshot objects of the profile's provider, or `null` for a missing reading. `usedPercent` is finite, from 0 to 100. |
+| `usage` | Optional, Claude only: the object printed by `usage`, with the same `run_id`. |
 | `oracle` | `suite_sha256` identifies the approved suite. `batch` is `pass`, `fail`, `not_run`, or `inconclusive`. `beads` maps accepted green bead IDs to independently recorded `pass` or `fail`; omit a bead with no verdict. Never substitute a batch verdict or a gate verdict for a per-bead oracle. |
 | `pr` | Opened GitHub pull request URL, or `null` if none. |
 
+Schema version 1 covers both providers; existing Cursor manifests are unchanged.
 Use the named fields only. IDs are ASCII tokens (letters, digits, `.`, `_`, `-`,
 starting with a letter or digit). Times use `YYYY-MM-DDTHH:MM:SS[.fraction]Z`
 with up to six fractional digits.
@@ -68,6 +142,12 @@ Use distinct runs with the same plan, bead order, base, spec and approved
 oracle suite. A paired test changes only the intended variable; the tool can't
 verify that the two runs are a controlled experiment.
 
+Runs on different profiles compare on the bead table: gates, first-pass, attempts,
+time and oracle. Each run's quota is printed separately with its provider.
+Percentages from different providers are never subtracted, averaged or pooled.
+When either run is Claude, a `usage` line per run shows its token totals and
+cost, or `unavailable` with the reason.
+
 - First-pass `pass` means both stages passed at iteration 1. `fail` means a
   judged failure or an observed retry; `incomplete` means the first stage has
   evidence but green has not yet passed. `unreached` means no judged evidence,
@@ -91,13 +171,18 @@ verify that the two runs are a controlled experiment.
   same account is in use, avoid concurrent Cursor workloads, and allow for
   reporting lag before taking the after snapshot. The figure is not attribution
   to a batch, model, or bead.
+- Claude quota reports `five_hour` and `weekly` separately under the same rules,
+  so a five-hour window that resets during a batch leaves only the weekly figure.
+  The provider reports whole percentage points (as observed), so small batches
+  can show 0. Keep other Claude use idle during a measured batch, the host
+  session included.
 
 Batch `model-attribution.py` support waits for copied per-attempt worktree
 paths and CLI launch windows tied to native attempt IDs. The single-bead
 helper's two fixed paths and gate mtimes cannot separate retries or relaunched
-sessions in a batch. Interactive token usage remains unavailable.
+sessions in a batch. Interactive Cursor token usage remains unavailable.
 
-Offline checks (including a fake Cursor CLI):
+Offline checks (including fake Cursor and Claude CLIs and synthetic transcripts):
 
 ```sh
 python3 -B infra/tests/test_batch_telemetry.py

@@ -1,0 +1,30 @@
+#!/bin/bash
+# Stand-in only. No bead or worktree operations.
+set -eu
+[[ $# == 3 && $1 == prepare && $2 == "$GC_TEMPLATE" ]]
+state=/factory/city/.gc/runtime/cursor-guard
+[[ $(jq -er .id "$state/inflight/incident.json") == "$3" ]]
+if flock -n "$state/lock" true; then exit 1; fi
+publish_pid() {
+    echo "$$" >/tmp/prepare-pid.tmp
+    mv /tmp/prepare-pid.tmp /tmp/prepare-pid
+}
+case ${FIXTURE_PREPARE:-run} in
+    signal)
+        publish_pid
+        sleep 60 ;;
+    failed-orphan)
+        publish_pid
+        sleep 60 &
+        echo fail
+        exit 1 ;;
+    blocked)
+        (while [[ ! -e /tmp/prepare-release ]]; do sleep .02; done) &
+        child=$!
+        echo "$$ $child" >/tmp/prepare-ready
+        wait "$child"
+        echo run ;;
+    orphan) sleep 60 & echo $! >/tmp/prepare-child; echo run ;;
+    error) echo run; exit 1 ;;
+    *) printf '%s\n' "${FIXTURE_PREPARE:-run}" ;;
+esac
