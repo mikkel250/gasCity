@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/format"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"sort"
 	"strconv"
@@ -18,9 +20,9 @@ import (
 )
 
 func main() {
-	commands := map[string]func() (any, error){"inspect": inspect, "stubs": stubs, "probe": probe}
+	commands := map[string]func() (any, error){"inspect": inspect, "stubs": stubs, "contract": contract, "probe": probe}
 	if len(os.Args) != 2 || commands[os.Args[1]] == nil {
-		fatal(errors.New("usage: gosource inspect|stubs|probe"))
+		fatal(errors.New("usage: gosource inspect|stubs|contract|probe"))
 	}
 	result, err := commands[os.Args[1]]()
 	if err == nil {
@@ -41,10 +43,11 @@ func input(request any) error {
 }
 
 type inspection struct {
-	Error         string `json:"error"`         // syntax error
-	Formatted     bool   `json:"formatted"`     // gofmt would not change it
-	Skip          string `json:"skip"`          // position of a Skip selector
-	Unconditional string `json:"unconditional"` // position of a failure no result can avoid
+	Error         string   `json:"error"`         // syntax error
+	Formatted     bool     `json:"formatted"`     // gofmt would not change it
+	Functions     []string `json:"functions"`     // top-level functions; only these can be tests
+	Skip          string   `json:"skip"`          // position of a Skip selector
+	Unconditional string   `json:"unconditional"` // position of a failure no result can avoid
 }
 
 func inspect() (any, error) {
@@ -60,9 +63,14 @@ func inspect() (any, error) {
 			results[path] = inspection{Error: err.Error()}
 			continue
 		}
-		var result inspection
+		result := inspection{Functions: []string{}}
 		formatted, err := format.Source([]byte(source))
 		result.Formatted = err == nil && string(formatted) == source
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+				result.Functions = append(result.Functions, fn.Name.Name)
+			}
+		}
 		position := func(pos token.Pos) string {
 			if !pos.IsValid() {
 				return ""
@@ -145,16 +153,29 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 				p.literals[ident.Name] = nonemptyLiteral(stmt.Rhs[i])
 			}
 		}
+	case *ast.DeclStmt:
+		if decl, ok := stmt.Decl.(*ast.GenDecl); ok && decl.Tok == token.VAR {
+			for _, spec := range decl.Specs {
+				value := spec.(*ast.ValueSpec)
+				for i, name := range value.Names {
+					p.literals[name.Name] = len(value.Names) == len(value.Values) && nonemptyLiteral(value.Values[i])
+				}
+			}
+		}
 	case *ast.IfStmt:
 		body, other := p.branch(stmt.Body), token.NoPos
 		if stmt.Else != nil {
 			other = p.branch(stmt.Else)
 		}
-		if body.IsValid() && (alwaysTrue(stmt.Cond) || other.IsValid()) {
+		// A constant condition picks its branch. Otherwise both branches must fail.
+		if value, constant := constantCondition(stmt.Cond); constant && !value || !constant && !other.IsValid() {
+			body = other
+		}
+		if body.IsValid() {
 			return body
 		}
 	case *ast.ForStmt:
-		if stmt.Cond == nil || alwaysTrue(stmt.Cond) {
+		if value, constant := constantCondition(stmt.Cond); stmt.Cond == nil || constant && value {
 			if pos := p.branch(stmt.Body); pos.IsValid() {
 				return pos
 			}
@@ -216,21 +237,17 @@ func nonemptyLiteral(expr ast.Expr) bool {
 	return ok && len(literal.Elts) > 0
 }
 
-// alwaysTrue recognizes conditions such as true and 1 == 1 that use no value
-// from the test. It treats every constant comparison as true.
-func alwaysTrue(expr ast.Expr) bool {
-	constant := true
-	ast.Inspect(expr, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case nil, *ast.BasicLit, *ast.BinaryExpr, *ast.ParenExpr:
-		case *ast.Ident:
-			constant = constant && n.Name == "true"
-		default:
-			constant = false
-		}
-		return constant
-	})
-	return constant
+// constantCondition evaluates conditions such as true and 1 == 2 that use no
+// value from the test. Any name but true and false makes a condition variable.
+func constantCondition(expr ast.Expr) (value, ok bool) {
+	if expr == nil {
+		return false, false
+	}
+	result, err := types.Eval(token.NewFileSet(), nil, token.NoPos, types.ExprString(expr))
+	if err != nil || result.Value == nil || result.Value.Kind() != constant.Bool {
+		return false, false
+	}
+	return constant.BoolVal(result.Value), true
 }
 
 // leaves reports whether stmt may skip the statements after it.
@@ -268,15 +285,18 @@ func leaves(node ast.Node, breaks, continues bool) bool {
 	return found
 }
 
-// stubs writes planned declarations that compile but return zero values.
-func stubs() (any, error) {
-	var request struct {
-		Package      string
-		Declarations []string
-		Sources      []string            // package files whose imports name the packages used
-		Known        map[string][]string // package name to import paths, used when no source imports it
-	}
-	if err := input(&request); err != nil {
+// planned is a request to write a file from a package's planned declarations.
+type planned struct {
+	Package      string
+	Declarations []string
+	Sources      []string            // package files whose imports name the packages used
+	Known        map[string][]string // package name to import paths, used when no source imports it
+}
+
+// write parses each declaration, lets emit print source for it, and returns a
+// file that imports every package the printed nodes name.
+func (request *planned) write(emit func(decl ast.Decl, print func(format string, nodes ...any)) error) (any, error) {
+	if err := input(request); err != nil {
 		return nil, err
 	}
 	imports := map[string]string{}
@@ -307,22 +327,33 @@ func stubs() (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		var failed error
+		print := func(text string, nodes ...any) {
+			printed := make([]any, len(nodes))
+			for i, node := range nodes {
+				ast.Inspect(node.(ast.Node), func(n ast.Node) bool {
+					if sel, ok := n.(*ast.SelectorExpr); ok {
+						if ident, ok := sel.X.(*ast.Ident); ok {
+							used[ident.Name] = true
+						}
+					}
+					return true
+				})
+				var source bytes.Buffer
+				if err := format.Node(&source, files, node); err != nil && failed == nil {
+					failed = err
+				}
+				printed[i] = source.String()
+			}
+			fmt.Fprintf(&body, text, printed...)
+		}
 		for _, decl := range file.Decls {
-			if err := zero(decl); err != nil {
+			if err := emit(decl, print); err != nil {
 				return nil, fmt.Errorf("%s: %w", declaration, err)
 			}
-			ast.Inspect(decl, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok {
-					if ident, ok := sel.X.(*ast.Ident); ok {
-						used[ident.Name] = true
-					}
-				}
-				return true
-			})
-			if err := format.Node(&body, files, decl); err != nil {
-				return nil, err
+			if failed != nil {
+				return nil, failed
 			}
-			body.WriteString("\n")
 		}
 	}
 	var source bytes.Buffer
@@ -344,6 +375,117 @@ func stubs() (any, error) {
 	}
 	source.Write(body.Bytes())
 	return source.String(), nil
+}
+
+// stubs writes planned declarations that compile but return zero values.
+func stubs() (any, error) {
+	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
+		if err := zero(decl); err != nil {
+			return err
+		}
+		print("%s\n", decl)
+		return nil
+	})
+}
+
+// contract writes blank declarations that compile only if the package declares
+// each planned name with the planned type, as a variable or constant where the
+// plan says so. A struct must have the planned fields and may have more.
+// Generic declarations are not checked, an untyped value may have any type,
+// and a type defined from a named type is only required to exist.
+func contract() (any, error) {
+	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			signature := &ast.FuncType{Params: unnamed(fn.Type.Params), Results: unnamed(fn.Type.Results)}
+			switch {
+			case fn.Type.TypeParams != nil:
+			case fn.Recv == nil:
+				print("var _ %s = %s\n", signature, fn.Name)
+			default:
+				receiver := fn.Recv.List[0].Type
+				if pointer, ok := receiver.(*ast.StarExpr); ok {
+					receiver = pointer.X
+				}
+				if _, ok := receiver.(*ast.Ident); ok { // Not a generic type.
+					signature.Params.List = append(unnamed(fn.Recv).List, signature.Params.List...)
+					print("var _ %s = (%s).%s\n", signature, fn.Recv.List[0].Type, fn.Name)
+				}
+			}
+			return nil
+		}
+		group := decl.(*ast.GenDecl)
+		for _, spec := range group.Specs {
+			switch spec := spec.(type) {
+			case *ast.ValueSpec:
+				for _, name := range spec.Names {
+					if name.Name == "_" {
+						continue
+					}
+					switch {
+					case group.Tok == token.CONST && spec.Type == nil:
+						print("const _ = %s\n", name)
+					case group.Tok == token.CONST:
+						print("const _ %s = %s\n", spec.Type, name)
+					case spec.Type == nil: // Only a variable has an address.
+						print("var _ = &%s\n", name)
+					default:
+						print("var _ *%s = &%s\n", spec.Type, name)
+					}
+				}
+			case *ast.TypeSpec:
+				if spec.TypeParams != nil {
+					continue
+				}
+				switch planned := spec.Type.(type) {
+				case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr, *ast.ParenExpr:
+					print("var _ *%s\n", spec.Name)
+				case *ast.StructType:
+					print("var _ *%s\n", spec.Name)
+					for _, field := range planned.Fields.List {
+						names := field.Names
+						if len(names) == 0 {
+							names = []*ast.Ident{embedded(field.Type)}
+						}
+						for _, name := range names {
+							if name != nil && name.Name != "_" {
+								print("var _ *%s = &new(%s).%s\n", field.Type, spec.Name, name)
+							}
+						}
+					}
+				default: // Another type literal, which the declared type must be assignable to.
+					print("var _ %s = *new(%s)\n", spec.Type, spec.Name)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// embedded returns the field name of an embedded type, or nil for a generic one.
+func embedded(expr ast.Expr) *ast.Ident {
+	switch expr := expr.(type) {
+	case *ast.StarExpr:
+		return embedded(expr.X)
+	case *ast.SelectorExpr:
+		return expr.Sel
+	case *ast.Ident:
+		return expr
+	}
+	return nil
+}
+
+// unnamed returns the parameters or results as one unnamed field each.
+func unnamed(fields *ast.FieldList) *ast.FieldList {
+	list := &ast.FieldList{}
+	if fields == nil {
+		return list
+	}
+	for _, field := range fields.List {
+		for range max(1, len(field.Names)) {
+			list.List = append(list.List, &ast.Field{Type: field.Type})
+		}
+	}
+	return list
 }
 
 func zero(decl ast.Decl) error {
@@ -373,14 +515,34 @@ func zero(decl ast.Decl) error {
 		if len(value.Values) == 0 {
 			return errors.New("no zero value for a constant without a literal")
 		}
-		for _, expr := range value.Values {
-			literal, ok := expr.(*ast.BasicLit)
-			if !ok {
+		for i, expr := range value.Values {
+			literal := zeroLiteral(expr)
+			if literal == nil {
 				return errors.New("no zero value for an initializer that is not a literal")
 			}
-			literal.Value = map[token.Token]string{token.INT: "0", token.FLOAT: "0.0", token.IMAG: "0i",
-				token.CHAR: `'\x00'`, token.STRING: `""`}[literal.Kind]
+			value.Values[i] = literal
 		}
+	}
+	return nil
+}
+
+// zeroLiteral returns the zero value of a literal's kind, or nil for any other
+// expression. Signs, negations and parentheses around a literal are dropped.
+func zeroLiteral(expr ast.Expr) ast.Expr {
+	switch expr := expr.(type) {
+	case *ast.ParenExpr:
+		return zeroLiteral(expr.X)
+	case *ast.UnaryExpr:
+		if expr.Op == token.ADD || expr.Op == token.SUB || expr.Op == token.NOT {
+			return zeroLiteral(expr.X)
+		}
+	case *ast.Ident:
+		if expr.Name == "true" || expr.Name == "false" {
+			return ast.NewIdent("false")
+		}
+	case *ast.BasicLit:
+		return &ast.BasicLit{Kind: expr.Kind, Value: map[token.Token]string{token.INT: "0", token.FLOAT: "0.0",
+			token.IMAG: "0i", token.CHAR: `'\x00'`, token.STRING: `""`}[expr.Kind]}
 	}
 	return nil
 }

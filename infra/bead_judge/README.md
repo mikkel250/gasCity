@@ -32,27 +32,32 @@ The command prints one JSON object.
 
 **Inputs.** The plan goes through [preflight](../planner/README.md) again. The parent must be a short linear chain from the plan base.
 
+**Time.** One judgement has 110 seconds in all, and running out is infrastructure (`infra:deadline`). The caller's own limit must be longer.
+
 **Git.** Objects are read by hash through an empty scratch repository and hashed again, starting from the commit ID. The target repository's config, attributes, hooks, grafts and replace refs are never loaded. Each run uses a fresh export whose paths and blob hashes match the commit.
 
-**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 8 KiB; anything but regular non-executable files; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths.
+**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 8 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths.
 
 **Red**
 
 1. One commit on the parent adds only the bead's test file. That file has exactly the planned tests, and no `TestMain`, `init`, `Skip` or test that always fails.
 2. The parent's suite is green. If not, the result is infrastructure.
-3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails.
-4. The tests run against zero-value stubs of the planned declarations, with the bead's new files created empty.
-5. Each run in steps 3 and 4 happens twice with the same checkout, `TMPDIR` and `HOME`. Exactly the planned tests must fail both times, by assertion. A crash or a timeout is not an assertion.
-6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. This catches a test that only checks that the status changed.
+3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails. If the parent lacks a name in `missing_symbols`, a test that compiles without it is refused (`red:missing-symbol-unused`): it can only be reading source text or older code.
+4. The tests run against zero-value stubs of the planned declarations. The stubs go in a file the bead creates in that package, if there is one, so a test that searches the source for a declaration finds it. The bead's other new files are created empty.
+5. Each run in steps 3 and 4 happens twice with the same checkout, `TMPDIR` and `HOME`. Exactly the planned tests must fail both times, by assertion. A crash or a timeout is not an assertion. The tests may not create, change or remove a file in the checkout.
+6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. This catches a test that only checks that the status changed. The judge checks one changed argument list per bead. Preflight refuses a plan whose bead declares more, and the judge's own check is the backstop, with the same `input:plan` result: at red the other lists are not implemented either, so the planned test fails whatever a single list answers, and a test that covers only one of them would pass. The general fix, which is not built, is to give each list a wrong answer at green and require an accepted test to fail.
 
 **Green**
 
-1. One commit on `--test-commit` changes only declared files. The test commit is itself one commit on the parent that adds only the test file, checked again here.
-2. The suite passes with no skips. Every planned test and every test at the parent has a run event and a pass event.
-3. A test that fails with a random message is added, and the suite must report exactly that failure.
-4. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes.
+1. One commit on `--test-commit` changes only declared files and deletes none. The test commit is itself one commit on the parent that adds only the test file, checked again here.
+2. Every declaration the bead produces exists with the planned type. A struct may have more fields than planned.
+3. The suite passes with no skips. Every planned test and every test at the parent has exactly one run event and one pass event, as the publisher requires. The tests may not create, change or remove a file in the checkout.
+4. A test that fails with a random message is added, and the suite must report exactly that failure.
+5. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls in all, or five times the parent's time if that is longer.
 
-A test timeout counts against the commit only if it happens twice.
+A test timeout counts against the commit only if it happens twice. One timeout followed by a finished run is infrastructure (`suite-unstable`), as is a command comparison whose results change between runs (`cli-unstable`). A command that a test stops itself, reported as `signal: killed`, is a failed test and not a failed tool.
+
+**Processes.** Each command is stopped with its process group. On Linux the judge also adopts and stops processes that left the group, so none outlives the verdict. Elsewhere a detached process can survive.
 
 ## What it can't prove
 
@@ -87,4 +92,4 @@ python3 -m unittest infra.tests.test_bead_judge
 BEAD_JUDGE_DOCKER=1 python3 -m unittest infra.tests.test_bead_judge.PinnedImage
 ```
 
-The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes several minutes. The second runs the good pairs through the host command above and prints each judgement's time.
+The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes several minutes. The second runs the good pairs through the host command above, prints each judgement's time, and checks that a process which leaves its session is stopped before the verdict.
