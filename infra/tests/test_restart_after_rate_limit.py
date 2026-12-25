@@ -894,6 +894,25 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual((self.held(), self.suspended()), (held, True))
                 self.assertEqual(self.state()['resume_counts'], {'C1': 1})
 
+    def test_owner_is_notified_through_one_function_once_per_incident(self):
+        incident = self.marker()
+        self.cursor(40, NOW + HOUR)
+        module = load_script()
+        argv = ['--provider', 'cursor', '--state-dir', str(self.state_dir),
+                '--project-directory', str(self.root / 'checkout')]
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr') as stderr, \
+                patch.object(module, 'notify_owner') as notify:
+            for later in (0, 300, 600):
+                self.assertEqual(module.main(argv, now=NOW + later), 0)
+        self.assertEqual(notify.call_count, 1)
+        state_dir, name, message = notify.call_args.args
+        self.assertEqual(state_dir, self.state_dir)
+        self.assertIn(incident, name)
+        self.assertIn(f'incident {incident}: not a confirmed rate limit', message)
+        # With the function replaced, nothing else told the owner.
+        self.assertEqual(self.notices(), [])
+        self.assertNotIn('OWNER', ''.join(str(call) for call in stderr.mock_calls))
+
     def test_crash_between_the_decision_and_its_notice_still_notifies_once(self):
         incident = self.marker()
         self.cursor(40, NOW + HOUR)
