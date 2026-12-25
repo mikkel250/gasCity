@@ -29,7 +29,7 @@ The command prints one JSON line. Exit 0 is `built`, 2 is `cannot_review` (a hum
 A packet holds `spec.md`; each bead's ID, title, criteria, `files` and `test_files` from the plan; one numbered diff per changed file; the full text of every changed file at the candidate; the plan's test files; and the unchanged files the plan lists under `reads`. It holds nothing else from the plan: no `traps`, `keep` or `red`.
 
 - **Size.** The text sent to the model is at most 96 KiB. A larger change is split into one packet per bead (`packet-<bead>.json`). If one bead is still too large, or a changed file belongs to no bead, the result is `cannot_review`. Nothing is ever cut.
-- **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused with `gate_file`, `oracle_file` or `transcript`, before any size decision. A file is judged by its name (`suite.json`, `reference.patch`, `seed.patch`, `wrong/`, `.gc`, `.beads`, agent directories, `*.jsonl`) and by its content (oracle cases, an oracle or gate verdict, a findings file, a stream of events). The content check is a guard against mistakes, not proof: a gate result retyped as prose would pass it. Only files that would enter the packet are read.
+- **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused with `gate_file`, `oracle_file` or `transcript`, before any size decision. A file is judged by its name (`suite.json`, `reference.patch`, `seed.patch`, `wrong/`, `.gc`, `.beads`, agent directories, `*.jsonl`) and by its content (oracle cases, an oracle or gate verdict, a findings file, a stream of events). The content check is a guard against mistakes, not proof: a gate result retyped as prose would pass it. Only files that would enter the packet are judged, so an unchanged file that the plan does not name is neither refused nor included.
 - **Same inputs, same bytes.** A packet is canonical JSON. `review.py` refuses one that was edited or reformatted.
 
 ## Review a packet
@@ -65,7 +65,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`.
 | `model_missing` | 3 | The stream does not report exactly one model |
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro` |
-| `cli_version_unavailable`, `invalid_packet`, `invalid_arguments`, `infra_error` | 3 | Nothing was sent to the model |
+| `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `invalid_arguments`, `infra_error` | 3 | Nothing was sent to the model |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
 | `model_mismatch` | 4 | A model other than `--reported-model` answered |
 | `cleanup_failed`, `interrupted` | 4 | A container may still be running; `detail` names it |
