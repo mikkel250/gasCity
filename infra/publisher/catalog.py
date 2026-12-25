@@ -345,11 +345,21 @@ export HOME=/tmp GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off 
 export GOTMPDIR=/exec
 '''
 LIST_TESTS = GO_SETUP + 'exec go run list-tests.go\n'
+# Two runs in one sandbox: the exact tip, then the tip plus the publisher's control
+# test. The script, not the candidate, writes the first line: each run's exit
+# status and output size, so neither run's output can pose as the other's.
 INTEGRATE = GO_SETUP + r'''
-gofmt -l main.go main_test.go > /tmp/unformatted
+gofmt -l ./*.go > /tmp/unformatted
 [ ! -s /tmp/unformatted ]
-exec go test -json -count=1 -timeout=10s -mod=readonly -buildvcs=false .
+tip=0
+go test -json -count=1 -timeout=10s -mod=readonly -buildvcs=false . > /tmp/tip.json || tip=$?
+mv .control ''' + CONTROL_TEST + r'''
+control=0
+go test -json -count=1 -timeout=10s -mod=readonly -buildvcs=false . > /tmp/control.json || control=$?
+echo "$tip $(wc -c < /tmp/tip.json) $control $(wc -c < /tmp/control.json)"
+cat /tmp/tip.json /tmp/control.json
 '''
+INTEGRATION_LIMIT = 1024 * 1024  # Two event streams for up to 256 tests.
 
 
 class CleanupFailed(Refused):
@@ -391,7 +401,7 @@ def sandbox(files, image, script, gate, *, exec_scratch=None, memory='512m'):
                 subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                check=True, timeout=15, start_new_session=True)
                 created = True
-            limit = OBJECT_STREAM_LIMIT if gate == 'bundle' else 256 * 1024
+            limit = {'bundle': OBJECT_STREAM_LIMIT, 'integration': INTEGRATION_LIMIT}.get(gate, 256 * 1024)
             output = bounded_output(['docker', 'start', '-ai', name], source, 100, limit,
                                     (gate + '_timeout', 3), (gate + '_failed', 3))
             state = json.loads(subprocess.check_output(
@@ -443,36 +453,66 @@ def scan(inputs, allowed=frozenset()):
     return len(inputs)
 
 
-def declared_tests(source):
+def declared_tests(sources):
+    """Return the test names declared across `sources`; every test file must declare at least one."""
     # Only the publisher's parser runs here. Do not include the candidate module.
     parser = Path(__file__).with_name('list-tests.go').read_bytes()
-    status, out, _ = sandbox({'list-tests.go': parser, 'main_test.go': source}, IMAGE, LIST_TESTS, 'list_tests')
-    names = out.splitlines()
-    if (status or not 1 <= len(names) <= 256 or len(set(names)) != len(names) or b'TestMain' in names
-            or not all(re.fullmatch(rb'Test(?:[A-Z0-9_]\w*)?', name) for name in names)):
+    status, out, _ = sandbox({'list-tests.go': parser, **sources}, IMAGE, LIST_TESTS, 'list_tests')
+    lines = [re.fullmatch(rb'(\S+) (Test(?:[A-Z0-9_]\w*)?)', line) for line in out.splitlines()]
+    names = [line[2] for line in lines if line]
+    if (status or not sources or not 1 <= len(lines) <= 256 or len(names) != len(lines)
+            or len(set(names)) != len(names) or b'TestMain' in names
+            or {line[1] for line in lines} != {name.encode() for name in sources}):
         raise Refused('integration_failed')
     return {name.decode('ascii') for name in names}
 
 
-def integrate(files):
-    expected = {name: 'run' for name in declared_tests(files['main_test.go'])}
-    status, out, _ = sandbox(files, IMAGE, INTEGRATE, 'integration')
-    if status:
-        raise Refused('integration_failed')
+def check_events(out, tests, control=None):
+    """Refuse unless every listed test ran and passed; with `control`, also unless that test alone failed.
+
+    `control` is the control test's name and the nonce it fails with.
+    """
     # Candidate events can veto publication, not establish which tests exist.
-    try:
-        events = [json.loads(line, object_pairs_hook=unique_object) for line in out.splitlines()]
-        for event in events:
-            action, test = event['Action'], event.get('Test')
-            if action in ('fail', 'build-fail', 'skip'):
+    expected = dict.fromkeys(tests, 'run')
+    failed = reported = False
+    events = [json.loads(line, object_pairs_hook=unique_object) for line in out.splitlines()]
+    for event in events:
+        action, test = event['Action'], event.get('Test')
+        if control and test == control[0]:
+            if action in ('pass', 'skip'):
                 raise Refused('integration_failed')
-            if test in expected and action in ('run', 'pass'):
-                if action != expected[test]:
-                    raise Refused('integration_failed')
-                expected[test] = 'pass' if action == 'run' else None
-        if not events or events[-1]['Action'] != 'pass' or 'Test' in events[-1] or any(expected.values()):
+            failed = failed or action == 'fail'
+            reported = reported or (action == 'output' and control[1] in event.get('Output', ''))
+        elif action in ('build-fail', 'skip') or (action == 'fail' and (test is not None or not control)):
             raise Refused('integration_failed')
-    except (ValueError, KeyError, TypeError, RecursionError):
+        elif test in expected and action in ('run', 'pass'):
+            if action != expected[test]:
+                raise Refused('integration_failed')
+            expected[test] = 'pass' if action == 'run' else None
+    if (not events or events[-1]['Action'] != ('fail' if control else 'pass') or 'Test' in events[-1]
+            or any(expected.values()) or (control and not (failed and reported))):
+        raise Refused('integration_failed')
+
+
+def integrate(files):
+    tests = declared_tests({name: data for name, data in files.items() if name.endswith('_test.go')})
+    # Audit F9: a candidate that prints its own pass events and exits 0 also hides
+    # this test's failure. Its name and message are random, so they cannot be prepared in advance.
+    name, nonce = 'TestPublisherControl_' + uuid.uuid4().hex, uuid.uuid4().hex
+    source = f'package main\n\nimport "testing"\n\nfunc {name}(t *testing.T) {{ t.Fatal("{nonce}") }}\n'
+    status, out, _ = sandbox(files | {'.control': source.encode()}, IMAGE, INTEGRATE, 'integration')
+    header, _, body = out.partition(b'\n')
+    sizes = re.fullmatch(rb'(\d{1,3}) (\d{1,7}) (\d{1,3}) (\d{1,7})', header)
+    if status or not sizes or int(sizes[2]) + int(sizes[4]) != len(body):
+        raise Refused('integration_failed')
+    tip, control = body[:int(sizes[2])], body[int(sizes[2]):]
+    # go test exits 1 when a test fails; a build failure or timeout is also 1 and is caught by the events.
+    if int(sizes[1]) != 0 or int(sizes[3]) != 1:
+        raise Refused('integration_failed')
+    try:
+        check_events(tip, tests)
+        check_events(control, tests, (name, nonce))
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise Refused('integration_failed') from None
 
 
