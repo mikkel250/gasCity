@@ -201,6 +201,12 @@ the run's evidence. Keep the reports out of the factory, its prompts and its
 beads: they name faults the workers' tests missed, and the fixture implementations
 behind them are answers.
 
+The candidate's code and tests run in the same container that writes the results,
+so a hostile candidate can forge a report. Treat a clean report as information
+from an honest candidate, not as proof. Each `go test` run has its own temporary
+directory, which keeps honest tests from meeting each other's files and nothing
+more.
+
 `test-quality` asks whether the tests the workers wrote mean anything (audit F3).
 It takes the root-level `*_test.go` files the candidate added or changed since the
 base and runs them against the known-good fixture implementation and each faulty
@@ -208,9 +214,17 @@ one, including faults only a failing stream or an open pipe can show. It reports
 
 - `reference.tests_rejecting_reference`: tests that fail on a correct
   implementation. Either the test is wrong or it demands more than the spec.
+- `reference.tests_unfinished`: tests that started on the known-good
+  implementation and never reported: they hung until the 60-second limit or
+  ended the test process. `reference.tests_not_run` names declared tests that
+  never started, such as those queued behind a hung one.
 - `faults.uncaught`: faulty implementations no test caught. Only a test that
-  passes on the known-good implementation counts.
-- `faults.inconclusive`: runs that timed out or broke.
+  passes on the known-good implementation counts, and each of those ran to an end.
+- `faults.inconclusive`: runs that timed out or broke, and runs where no such
+  test failed but one hung or never started. That test may have caught the fault.
+
+A hanging test costs a minute per run it hangs in, so a report can take about
+ten minutes instead of one.
 
 Reason `tests_do_not_run_with_reference` means the tests don't compile or start
 against the known-good implementation; `files_not_running_alone` names the files
@@ -223,7 +237,9 @@ from the candidate, adds the public C2 to C6 fixture tests, and reports
 `tests.failed` and `tests.not_run`. Those tests inject a failing reader and
 failing writers, and hold a pipe open for `--help`. Reason
 `candidate_does_not_build_with_fixture_tests` means the candidate lacks the
-functions the spec names, or doesn't compile.
+functions the spec names, or doesn't compile. `fixture_tests_did_not_run` means
+it built and then ended before any test started, as a panic in `init` does. A
+fixture test that hung is listed under `tests.not_run`.
 
 Both refuse the same bundle problems as the evaluator (`invalid_bundle`,
 `sha_mismatch`, `not_descendant`, `no_change`, `unsupported_tree`).

@@ -25,6 +25,11 @@ import implementations  # noqa: E402
 NOTE = 'Diagnostic only. Not a gate: it neither accepts nor rejects a candidate.'
 TREE_LIMIT = 16 * 1024 * 1024
 JOB_OUTPUT_LIMIT = 2 * 1024 * 1024
+JOBS_AT_ONCE = 4
+# go test's own limit ends a hanging test first, so its output still names the tests that ran.
+GO_TEST_SECONDS = 60
+# Also covers the build. timeout(1) kills the job 5 s after this.
+JOB_SECONDS = 120
 TEST_FUNCTION = re.compile(r'(?m)^func\s+((?:Test|Fuzz|Example)\w*)\s*\(')
 # Git only: no checkout, hooks, attributes or configuration from the bundle are used.
 EXTRACT = r'''
@@ -76,21 +81,24 @@ RUN_JOBS = r'''
 set -u
 export HOME=/tmp/home GOCACHE=/tmp/cache GOPATH=/tmp/gopath
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=-mod=readonly
-limit=$1
-mkdir /tmp/home /tmp/jobs /tmp/results
+limit=$1 go_seconds=$2 job_seconds=$3 at_once=$4
+mkdir /tmp/home /tmp/jobs /tmp/results /tmp/scratch
 tar -xf - -C /tmp/jobs || exit 30
 run_job() {
     cd "/tmp/jobs/$1" || exit 30
-    timeout --kill-after=5s 240s go test -json -count=1 -timeout 180s . 2> /dev/null |
+    # A test that builds into a fixed path under the temporary directory must not meet another job's files.
+    export TMPDIR="/tmp/scratch/$1"
+    mkdir "$TMPDIR" || exit 30
+    timeout --kill-after=5s "${job_seconds}s" go test -json -count=1 -timeout "${go_seconds}s" . 2> /dev/null |
         head -c "$limit" > "/tmp/results/$1.json"
     printf '%s %s\n' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" > "/tmp/results/$1.status"
 }
 export -f run_job
-export limit
+export limit go_seconds job_seconds
 ls /tmp/jobs > /tmp/order
 # run_job changes directory, so each call gets its own shell.
 (run_job "$(head -n 1 /tmp/order)")
-tail -n +2 /tmp/order | xargs -r -P 4 -I '{}' bash -c 'run_job "$1"' job '{}' || exit 30
+tail -n +2 /tmp/order | xargs -r -P "$at_once" -I '{}' bash -c 'run_job "$1"' job '{}' || exit 30
 exec tar -cf - -C /tmp/results .
 '''
 EXTRACT_FAILURES = {20: 'invalid_bundle', 21: 'sha_mismatch', 22: 'not_descendant',
@@ -145,7 +153,10 @@ def tar_members(data):
                 parts = member.name.removeprefix('./').split('/')
                 if member.isdir():
                     continue
-                if not member.isfile() or any(part in ('', '.', '..') for part in parts):
+                plain = member.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and member.sparse is None
+                # Code under test can reach the sandbox's output, and a sparse
+                # member may declare far more data than the archive holds.
+                if not plain or member.size > len(data) or any(part in ('', '.', '..') for part in parts):
                     raise Refused('unsupported_tree')
                 yield '/'.join(parts), archive.extractfile(member).read()
     except tarfile.TarError:
@@ -178,10 +189,17 @@ def is_test(path):
     return path.endswith('_test.go')
 
 
+def jobs_deadline(count):
+    """Seconds in which every job can use its whole limit, so a hanging test cannot cost the report."""
+    rounds = 1 + -(-(count - 1) // JOBS_AT_ONCE)
+    return rounds * (JOB_SECONDS + 5) + 60
+
+
 def run_jobs(jobs):
     """Run `go test` on each {path: bytes} package in one sandbox; return {job: (status, tests)}.
 
-    `tests` maps a test name to pass, fail or skip, or is None if no test could report.
+    `tests` maps a test name to pass, fail, skip or unfinished (it started and
+    never reported), or is None if no test could start.
     """
     order = {f'{index:03d}': name for index, name in enumerate(jobs)}
     with tempfile.TemporaryFile() as stdin:
@@ -194,7 +212,8 @@ def run_jobs(jobs):
         stdin.seek(0)
         print(f'running go test on {len(jobs)} packages in one sandbox; this can take several minutes',
               file=sys.stderr, flush=True)
-        status, output = sandbox(stdin, RUN_JOBS, [str(JOB_OUTPUT_LIMIT)], seconds=1500,
+        limits = [JOB_OUTPUT_LIMIT, GO_TEST_SECONDS, JOB_SECONDS, JOBS_AT_ONCE]
+        status, output = sandbox(stdin, RUN_JOBS, list(map(str, limits)), seconds=jobs_deadline(len(jobs)),
                                  limit=len(jobs) * (JOB_OUTPUT_LIMIT + 4096) + 65536,
                                  scratch='exec,size=2g', memory='4g', cpus='4')
     if status:
@@ -218,27 +237,38 @@ def job_result(exit_status, head_status, raw):
     for line in raw.splitlines():
         try:
             event = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if isinstance(event, dict):
             events.append(event)
     if any(event.get('Action') == 'build-fail' for event in events):
         return 'build_failed', None
-    tests = {event['Test']: event['Action'] for event in events
-             if event.get('Action') in ('pass', 'fail', 'skip') and isinstance(event.get('Test'), str)}
+    tests = {}
+    for event in events:
+        if not isinstance(event.get('Test'), str):
+            continue
+        if event.get('Action') == 'run':
+            # Stays if the test hangs or the process ends under it: go test then reports only the package.
+            tests[event['Test']] = 'unfinished'
+        elif event.get('Action') in ('pass', 'fail', 'skip'):
+            tests[event['Test']] = event['Action']
     if exit_status in (124, 137):
         return 'timeout', tests
     if exit_status not in (0, 1):
         return 'error', tests
     if exit_status and not tests:
-        # The package failed before any test reported, e.g. in TestMain or init.
+        # The package failed before any test started, e.g. in TestMain or init.
         return 'no_test_results', None
     return ('pass' if exit_status == 0 else 'fail'), tests
 
 
+def test_names(files):
+    return {name for body in files.values() for name in TEST_FUNCTION.findall(body.decode(errors='replace'))}
+
+
 def declared(tests, files):
     """Keep the results of tests declared in `files`, including their subtests."""
-    names = {name for body in files.values() for name in TEST_FUNCTION.findall(body.decode(errors='replace'))}
+    names = test_names(files)
     return {name: outcome for name, outcome in tests.items() if name.partition('/')[0] in names}
 
 
@@ -268,6 +298,8 @@ def test_quality(args, result):
         'tests_passing': len(trusted),
         'tests_rejecting_reference': sorted(name for name, outcome in outcomes.items() if outcome == 'fail'),
         'tests_skipped': sorted(name for name, outcome in outcomes.items() if outcome == 'skip'),
+        'tests_unfinished': sorted(name for name, outcome in outcomes.items() if outcome == 'unfinished'),
+        'tests_not_run': sorted(test_names(written) - set(outcomes)),
     }
     caught, uncaught, inconclusive = [], [], []
     for name in implementations.FAULTS:
@@ -275,7 +307,9 @@ def test_quality(args, result):
         # Only a test the reference passes says anything by failing.
         if fault_outcomes is not None and any(fault_outcomes.get(test) == 'fail' for test in trusted):
             caught.append(name)
-        elif fault_status in ('pass', 'fail'):
+        # A trusted test that hung or never ran on the fault might have caught it.
+        elif fault_status in ('pass', 'fail') and all(
+                fault_outcomes.get(test, 'unfinished') != 'unfinished' for test in trusted if '/' not in test):
             uncaught.append(name)
         else:
             inconclusive.append(name)
@@ -292,9 +326,11 @@ def public_checks(args, result):
     status, outcomes = run_jobs({'candidate': source | fixtures})['candidate']
     result['outcome'] = status
     if outcomes is None:
-        return 'candidate_does_not_build_with_fixture_tests'
+        # no_test_results: it built, then ended before any test started, as from a panic in init.
+        return ('fixture_tests_did_not_run' if status == 'no_test_results'
+                else 'candidate_does_not_build_with_fixture_tests')
     outcomes = declared(outcomes, fixtures)
-    expected = {name for body in fixtures.values() for name in TEST_FUNCTION.findall(body.decode())}
+    expected = test_names(fixtures)
     result['tests'] = {
         'passed': sum(outcome == 'pass' for outcome in outcomes.values()),
         'failed': sorted(name for name, outcome in outcomes.items() if outcome == 'fail'),

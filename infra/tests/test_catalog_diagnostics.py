@@ -2,13 +2,16 @@
 
 Candidates here are built from the public fixtures. No held-out suite is involved.
 """
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 from test_catalog_suite import ROOT, implementations, load
 
@@ -70,6 +73,36 @@ func TestWrong(t *testing.T) {
 }
 '''
 FAILING_TEST = b'package main\n\nimport "testing"\n\nfunc Test%s(t *testing.T) { t.Fatal("candidate test ran") }\n'
+# Each job gets these three tests. The second hangs where an empty batch fails;
+# the third fails if another job shares its temporary directory.
+SANDBOX_TESTS = b'''package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestOwnTempDir(t *testing.T) {
+	marker, err := os.OpenFile(filepath.Join(os.TempDir(), "catalog-check"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker.Close()
+}
+
+func TestEmptyBatch(t *testing.T) {
+	var stdout, stderr strings.Builder
+	for runBatch(strings.NewReader(""), &stdout, &stderr) != 0 {
+		time.Sleep(time.Second)
+	}
+}
+
+func TestNeverReached(t *testing.T) {}
+'''
+CRASHING_INIT = b'package main\n\nfunc init() { panic("synthetic crash before any test") }\n'
 BROKEN_TEST = b'package main\n\nimport "testing"\n\nfunc TestBroken(t *testing.T) { undefinedHelper(t) }\n'
 
 
@@ -135,6 +168,12 @@ class Reports(unittest.TestCase):
         # A package that exits before any test reports, as from TestMain or init.
         self.assertEqual(result(1, 0, events(('fail', None))), ('no_test_results', None))
         self.assertEqual(result(124, 0, events(('pass', 'TestA'))), ('timeout', {'TestA': 'pass'}))
+        # go test's own timeout, or a test that ends the process: the test started and never reported.
+        self.assertEqual(result(1, 0, events(('run', 'TestA'), ('pass', 'TestA'), ('run', 'TestB'), ('fail', None))),
+                         ('fail', {'TestA': 'pass', 'TestB': 'unfinished'}))
+        self.assertEqual(result(1, 0, events(('run', 'TestA'), ('fail', None))), ('fail', {'TestA': 'unfinished'}))
+        # A line nested too deeply to parse is skipped like any other that is not an event.
+        self.assertEqual(result(0, 0, b'[' * 200000 + b'\n' + events(('pass', 'TestA'))), ('pass', {'TestA': 'pass'}))
         self.assertEqual(result(2, 0, b'not json\n'), ('error', {}))
         self.assertEqual(result(0, 0, b'x' * diagnostics.JOB_OUTPUT_LIMIT), ('output_limit', {}))
         self.assertEqual(result(0, 141, b''), ('output_limit', {}))
@@ -143,6 +182,113 @@ class Reports(unittest.TestCase):
         files = {'a_test.go': b'package main\nfunc TestMine(t *testing.T) {}\nfunc helper() {}\n'}
         outcomes = {'TestMine': 'pass', 'TestMine/sub': 'pass', 'TestRun': 'pass', 'TestMineToo': 'fail'}
         self.assertEqual(diagnostics.declared(outcomes, files), {'TestMine': 'pass', 'TestMine/sub': 'pass'})
+
+    def test_sandbox_archive_with_a_sparse_or_special_member_is_refused(self):
+        def archive(kind, real_size=0):
+            entry = tarfile.TarInfo('000.json')
+            entry.type = kind
+            header = bytearray(entry.tobuf(format=tarfile.GNU_FORMAT))
+            # The old GNU sparse header: the size of the expanded file, which needs no data behind it.
+            header[483:495] = b'%011o\0' % real_size
+            header[148:156] = b' ' * 8
+            header[148:156] = b'%06o\0 ' % sum(header)
+            return bytes(header) + bytes(1024)
+
+        self.assertEqual(list(diagnostics.tar_members(archive(tarfile.REGTYPE))), [('000.json', b'')])
+        for kind in (tarfile.GNUTYPE_SPARSE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE):
+            with self.subTest(kind=kind), self.assertRaises(diagnostics.Refused):
+                # 64 MiB is what the reader would allocate if it accepted the sparse member.
+                list(diagnostics.tar_members(archive(kind, 64 << 20)))
+
+    def test_sandbox_deadline_covers_every_job_hanging_until_its_limit(self):
+        seen = {}
+
+        def sandbox(stdin, script, args, *, seconds, **_limits):
+            seen.update(script=script, args=args, seconds=seconds)
+            with tarfile.open(fileobj=stdin, mode='r:') as packages:
+                directories = sorted({member.name.partition('/')[0] for member in packages})
+            output = io.BytesIO()
+            with tarfile.open(fileobj=output, mode='w') as archive:
+                for directory in directories:
+                    for suffix, body in (('status', b'0 0\n'), ('json', b'')):
+                        entry = tarfile.TarInfo(f'./{directory}.{suffix}')
+                        entry.size = len(body)
+                        archive.addfile(entry, io.BytesIO(body))
+            return 0, output.getvalue()
+
+        # 39 jobs: the reference, 6 test files alone and 32 faults. 80: a candidate with many test files.
+        for count in (39, 80):
+            jobs = {f'job-{index}': {'go.mod': b''} for index in range(count)}
+            with mock.patch.object(diagnostics, 'sandbox', sandbox), mock.patch.object(diagnostics.sys, 'stderr'):
+                self.assertEqual(diagnostics.run_jobs(jobs), dict.fromkeys(jobs, ('pass', {})))
+            _, go_seconds, job_seconds, at_once = map(int, seen['args'])
+            # go test must give up first: only then does its output say which test was running.
+            self.assertLess(go_seconds, job_seconds)
+            # The first job runs alone, then `at_once` at a time, each for its limit and the 5 s kill delay.
+            rounds = 1 + -(-(count - 1) // at_once)
+            self.assertGreater(seen['seconds'], rounds * (job_seconds + 5))
+            self.assertLess(seen['seconds'], rounds * (job_seconds + 5) + 120)
+        self.assertIn('timeout --kill-after=5s "${job_seconds}s" go test -json -count=1 -timeout "${go_seconds}s" .',
+                      seen['script'])
+        self.assertIn('xargs -r -P "$at_once" ', seen['script'])
+
+
+class Stubbed(unittest.TestCase):
+    """What the reports say for given `go test` results. No sandbox runs."""
+    TESTS = {'catalog_worker_test.go': b'package main\n\nfunc TestGood(t *testing.T) {}\n'
+                                       b'func TestHangs(t *testing.T) {}\nfunc TestLater(t *testing.T) {}\n'}
+
+    def run_check(self, check, candidate, results):
+        def run_jobs(jobs):
+            return {name: results(name) for name in jobs}
+
+        report = {}
+        with mock.patch.object(diagnostics, 'extract', return_value=(implementations.seed(), candidate)), \
+                mock.patch.object(diagnostics, 'run_jobs', run_jobs):
+            report['reason'] = check(None, report)
+        return report
+
+    def test_hung_and_unreached_tests_are_named_and_make_a_fault_inconclusive(self):
+        def results(job):
+            # Everywhere, as on the reference: go test's timeout ends TestHangs, so TestLater never starts.
+            return {
+                'fault:batch-status-zero': ('fail', {'TestGood': 'fail', 'TestHangs': 'unfinished'}),
+                'fault:batch-unquoted': ('fail', {'TestGood': 'unfinished'}),
+                'fault:help-reads-stdin': ('fail', {}),
+                'fault:help-exits-1': ('timeout', {'TestGood': 'pass'}),
+                'fault:help-on-stderr': ('fail', {'TestGood': 'skip', 'TestHangs': 'fail'}),
+            }.get(job, ('fail', {'TestGood': 'pass', 'TestGood/case': 'pass', 'TestHangs': 'unfinished'}))
+
+        report = self.run_check(diagnostics.test_quality, implementations.reference() | self.TESTS, results)
+        self.assertEqual(report['reason'], 'completed')
+        self.assertEqual(report['reference'], {
+            'outcome': 'fail', 'tests_passing': 2, 'tests_rejecting_reference': [], 'tests_skipped': [],
+            'tests_unfinished': ['TestHangs'], 'tests_not_run': ['TestLater']})
+        faults = report['faults']
+        # A fault is uncaught only when every test that passes the reference ran to an end on it.
+        self.assertEqual(faults['inconclusive'], ['batch-unquoted', 'help-exits-1', 'help-reads-stdin'])
+        self.assertEqual((faults['total'], faults['caught']), (len(implementations.FAULTS), 1))
+        self.assertEqual(len(faults['uncaught']), faults['total'] - 4)
+        self.assertIn('help-on-stderr', faults['uncaught'])
+
+    def test_public_checks_tell_a_crash_from_a_build_failure(self):
+        for outcome, reason in (('no_test_results', 'fixture_tests_did_not_run'),
+                                ('build_failed', 'candidate_does_not_build_with_fixture_tests')):
+            with self.subTest(outcome=outcome):
+                report = self.run_check(diagnostics.public_checks, implementations.reference(),
+                                        lambda _job: (outcome, None))
+                self.assertEqual((report['reason'], report['outcome']), (reason, outcome))
+                self.assertNotIn('tests', report)
+
+    def test_public_checks_list_a_fixture_test_that_hung_or_never_started_as_not_run(self):
+        report = self.run_check(diagnostics.public_checks, implementations.reference(), lambda _job: (
+            'fail', {'TestCatalogC2': 'pass', 'TestCatalogC3': 'unfinished', 'TestCatalogC4': 'fail'}))
+        self.assertEqual(report['reason'], 'completed')
+        self.assertEqual(report['tests']['failed'], ['TestCatalogC4'])
+        self.assertEqual(report['tests']['passed'], 1)
+        self.assertIn('TestCatalogC3', report['tests']['not_run'])
+        self.assertNotIn('TestCatalogC2', report['tests']['not_run'])
+        self.assertGreater(len(report['tests']['not_run']), 1)
 
 
 @unittest.skipUnless(os.getenv('CATALOG_ORACLE_DOCKER') == '1', 'opt-in Docker canaries')
@@ -198,8 +344,8 @@ class DockerDiagnostics(unittest.TestCase):
         self.assertEqual(report['test_files'], ['catalog_c2_test.go', 'catalog_c3_test.go', 'catalog_c4_test.go',
                                                 'catalog_c5_test.go', 'catalog_c6_test.go', 'catalog_network_test.go'])
         reference = report['reference']
-        self.assertEqual((reference['outcome'], reference['tests_rejecting_reference'], reference['tests_skipped']),
-                         ('pass', [], []))
+        self.assertEqual((reference['outcome'], reference['tests_rejecting_reference'], reference['tests_skipped'],
+                          reference['tests_unfinished'], reference['tests_not_run']), ('pass', [], [], [], []))
         # The fixture tests' 27 results and the network test: main_test.go was not written by a worker.
         self.assertEqual(reference['tests_passing'], 28)
         faults = report['faults']
@@ -213,7 +359,8 @@ class DockerDiagnostics(unittest.TestCase):
             'catalog_weak_test.go': WEAK_TEST, 'catalog_wrong_test.go': WRONG_TEST})
         self.assertEqual(report['reason'], 'completed')
         self.assertEqual(report['reference'], {'outcome': 'fail', 'tests_passing': 1,
-                                               'tests_rejecting_reference': ['TestWrong'], 'tests_skipped': []})
+                                               'tests_rejecting_reference': ['TestWrong'], 'tests_skipped': [],
+                                               'tests_unfinished': [], 'tests_not_run': []})
         # TestWrong fails on nearly every fault, but a test that rejects the reference catches nothing.
         faults = report['faults']
         self.assertEqual((faults['caught'], faults['inconclusive']), (1, []))
@@ -258,6 +405,22 @@ class DockerDiagnostics(unittest.TestCase):
         self.assertEqual((report['reason'], report['outcome']),
                          ('candidate_does_not_build_with_fixture_tests', 'build_failed'))
         self.assertNotIn('tests', report)
+
+    def test_candidate_that_crashes_before_its_tests_is_not_called_a_build_failure(self):
+        report = self.report('public-checks', implementations.reference() | {'crash.go': CRASHING_INIT})
+        self.assertEqual((report['reason'], report['outcome']), ('fixture_tests_did_not_run', 'no_test_results'))
+        self.assertNotIn('tests', report)
+
+    def test_jobs_have_their_own_temporary_directory_and_a_hung_test_is_reported(self):
+        good = {path: body for path, body in implementations.reference().items() if not path.endswith('_test.go')}
+        tests = {'catalog_sandbox_test.go': SANDBOX_TESTS}
+        jobs = {'reference': good | tests, 'again': good | tests,
+                'fault': implementations.faulty('batch-empty-is-error', good) | tests}
+        with mock.patch.object(diagnostics, 'GO_TEST_SECONDS', 10), mock.patch.object(diagnostics.sys, 'stderr'):
+            results = diagnostics.run_jobs(jobs)
+        passed = ('pass', {'TestOwnTempDir': 'pass', 'TestEmptyBatch': 'pass', 'TestNeverReached': 'pass'})
+        self.assertEqual(results, {'reference': passed, 'again': passed, 'fault': (
+            'fail', {'TestOwnTempDir': 'pass', 'TestEmptyBatch': 'unfinished'})})
 
     def test_bundle_problems_are_refused(self):
         sha = self.candidate({'notes.txt': b'synthetic\n'})
