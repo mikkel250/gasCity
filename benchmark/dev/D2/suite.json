@@ -1,0 +1,355 @@
+{
+ "schema": 1,
+ "task": "D2",
+ "cases": [
+  {
+   "id": "packs-balance",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 19 0 19\nAB-123 W2 10 2 8\n",
+   "stderr": ""
+  },
+  {
+   "id": "packs-history",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +36 36 0\n2026-03-01T10:01:00Z SHIP W1 -12 24 0\n2026-03-01T10:02:00Z ADJUST W1 -6 18 0\n2026-03-01T10:03:00Z ADJUST W1 +4 22 0\n2026-03-01T10:04:00Z MOVE W1 -10 12 0\n2026-03-01T10:04:00Z MOVE W2 +10 10 0\n2026-03-01T10:05:00Z HOLD W2 0 10 2\n2026-03-01T10:06:00Z RECV W1 +7 19 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "packs-report",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=43 shipped=12 adjusted=-2 moved=10 notes=found\n",
+   "stderr": ""
+  },
+  {
+   "id": "packs-report-csv",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,43,12,-2,10,found\n",
+   "stderr": ""
+  },
+  {
+   "id": "packs-check",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "applied=7 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "units-in-ledger-diagnostic",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1\n2026-03-01T10:01:00Z SHIP AB-123 2x6 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 5 0 5\n",
+   "stderr": "line 2: insufficient stock: AB-123 at W1 has 5 available, need 12\n"
+  },
+  {
+   "id": "find-prints-packs",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "qty>=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2: 2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n4: 2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n5: 2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n6: 2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n7: 2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-prints-signed-packs",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "kind=ADJUST"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n4: 2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-single-pack",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1x1 W1\n2026-03-01T10:01:00Z RECV AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 1x1 W1\n2: 2026-03-01T10:01:00Z RECV AB-123 1 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "query-pack-at-least",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "qty>=2x5"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2: 2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n5: 2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n",
+   "stderr": ""
+  },
+  {
+   "id": "query-pack-negative",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "qty=-1x6"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "query-pack-plus-sign",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "qty<+1x3"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n6: 2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n",
+   "stderr": ""
+  },
+  {
+   "id": "query-pack-count",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "qty=6x6"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "query-units-still-work",
+   "requirements": [
+    "R5",
+    "R7"
+   ],
+   "args": [
+    "find",
+    "qty>=10"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2: 2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n5: 2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n",
+   "stderr": ""
+  },
+  {
+   "id": "overflow-is-a-diagnostic",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4294967297x4294967297 W1\n2026-03-01T10:00:01Z RECV AB-123 9223372036854775807x2 W1\n2026-03-01T10:00:02Z RECV AB-123 5 W1\n2026-03-01T10:00:03Z ADJUST AB-123 -3037000500x3037000500 W1\n2026-03-01T10:00:04Z RECV CD-456 9223372036854775807x1 W1\n2026-03-01T10:00:05Z RECV EF-789 3037000499x3037000499 W2\n2026-03-01T10:00:06Z RECV AB-123 4294967296x4294967296 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 5 0 5\nCD-456 W1 9223372036854775807 0 9223372036854775807\nEF-789 W2 9223372030926249001 0 9223372030926249001\n",
+   "stderr": "line 1: quantity overflow \"4294967297x4294967297\"\nline 2: quantity overflow \"9223372036854775807x2\"\nline 4: quantity overflow \"-3037000500x3037000500\"\nline 7: quantity overflow \"4294967296x4294967296\"\n"
+  },
+  {
+   "id": "bad-pack-forms",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3X12 W1\n2026-03-01T10:00:00Z RECV AB-123 3x W1\n2026-03-01T10:00:00Z RECV AB-123 x12 W1\n2026-03-01T10:00:00Z RECV AB-123 0x5 W1\n2026-03-01T10:00:00Z RECV AB-123 3x012 W1\n2026-03-01T10:00:00Z RECV AB-123 3x4x5 W1\n2026-03-01T10:00:00Z RECV AB-123 +3x4 W1\n2026-03-01T10:00:00Z RECV AB-123 3x-4 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775808x1 W1\n2026-03-01T10:00:00Z RECV AB-123 3x0 W1\n2026-03-01T10:00:00Z RECV AB-123 03x4 W1\n2026-03-01T10:00:00Z ADJUST AB-123 3x4 W1\n2026-03-01T10:00:00Z RECV AB-123 2x3 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=12\n",
+   "stderr": "line 1: bad quantity \"3X12\"\nline 2: bad quantity \"3x\"\nline 3: bad quantity \"x12\"\nline 4: bad quantity \"0x5\"\nline 5: bad quantity \"3x012\"\nline 6: bad quantity \"3x4x5\"\nline 7: bad quantity \"+3x4\"\nline 8: bad quantity \"3x-4\"\nline 9: bad quantity \"9223372036854775808x1\"\nline 10: bad quantity \"3x0\"\nline 11: bad quantity \"03x4\"\nline 12: bad quantity \"3x4\"\n"
+  },
+  {
+   "id": "query-overflow",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "qty=4294967297x4294967297"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: quantity overflow \"4294967297x4294967297\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "query-negative-overflow",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "qty>-9223372036854775807x2"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: quantity overflow \"-9223372036854775807x2\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "query-bad-pack-0",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=3x"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"3x\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "query-bad-pack-1",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=3X12"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"3X12\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "query-bad-pack-2",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=--2x3"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"--2x3\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "query-bad-pack-3",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=2x03"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"2x03\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "query-bad-pack-4",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=x"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1\n2026-03-01T10:01:00Z SHIP AB-123 1x12 W1\n2026-03-01T10:02:00Z ADJUST AB-123 -2x3 W1\n2026-03-01T10:03:00Z ADJUST AB-123 +1x4 W1 note=found\n2026-03-01T10:04:00Z MOVE AB-123 2x5 W1>W2\n2026-03-01T10:05:00Z HOLD AB-123 1x2 W2 id=h1\n2026-03-01T10:06:00Z RECV AB-123 7 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"x\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "plain-log-unchanged",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "qty<0"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1\n2026-03-01T10:01:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "2: 2026-03-01T10:01:00Z ADJUST AB-123 -3 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "x-in-text-query-unchanged",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "note~x"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=box\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 12 W1 note=box\n",
+   "stderr": ""
+  }
+ ]
+}
