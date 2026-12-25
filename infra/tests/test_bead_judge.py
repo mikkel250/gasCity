@@ -1046,7 +1046,8 @@ class PinnedImage(JudgeCase):
                    '\tdetached.SysProcAttr = &syscall.SysProcAttr{Setsid: true}\n\treturn detached.Start() == nil\n}()\n')
         commit = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': source.encode()})
         # The wrapper's own process shows that the listing finds one. The judge has no claim on it.
-        wrapper = 'sleep 31338 & "$@"; status=$?; echo; grep -c "^sleep.3133[78]" /proc/[0-9]*/cmdline | grep -c ":1$"; exit $status'
+        wrapper = ('sleep 31338 & "$@"; status=$?; echo; for process in /proc/[0-9]*/cmdline; do tr "\\0" " " <"$process"; echo; done'
+                   ' 2>/dev/null | grep -c "^sleep 3133[78]"; exit $status')
         status, verdict = self.judge_in_container('C2', 'red', commit, wrapper)
         self.assertEqual((status, verdict['check'], verdict['after']), (0, 'red:pass', ['1']), verdict)
 
