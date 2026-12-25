@@ -1,0 +1,251 @@
+#!/usr/bin/python3
+"""Disposable stand-ins for the Slice 0 provider, worker, and gate."""
+import ctypes
+import fcntl
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+from time import monotonic, sleep
+from uuid import uuid4
+
+CITY = Path('/factory/city')
+RUN = Path('/factory/catalog-rehearsals/lane-b')
+TREE = RUN / 'C1/red'
+STOPS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+
+
+def identity(pid):
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return {'pid': pid, 'start': int(fields[19]), 'ppid': int(fields[1])}
+
+
+def record(event, **fields):
+    line = dict(event=event, at=monotonic(), process=identity(os.getpid()),
+                boot=identity(1)['start'], **fields)
+    with (RUN / 'observations.jsonl').open('ab', buffering=0) as stream:
+        stream.write((json.dumps(line) + '\n').encode())
+
+
+def gc(*args, **kwargs):
+    return subprocess.run(['gc', '--city', str(CITY), *args], check=True,
+                          stdout=subprocess.PIPE, text=True, timeout=30, **kwargs).stdout
+
+
+def worker(case):
+    session = os.environ['GC_SESSION_ID']
+    record('worker', session=session)
+    gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart',
+                                           'conversation_id': str(uuid4())}))
+    print('❯ ', flush=True)
+    hook = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
+    record('claim', session=session, reply=hook)
+    bead = hook.get('bead_id')
+    if not bead:
+        return 2
+    if case == 'p5':
+        if os.fork() == 0:
+            os.setsid()
+            with open('/dev/null', 'rb+') as null:
+                for fd in (0, 1, 2):
+                    os.dup2(null.fileno(), fd)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            record('detached')
+            while True:
+                signal.pause()
+        while True:
+            signal.pause()
+    if case in ('p4', 'p6-decline', 'p6-refuse'):
+        while not (RUN / 'submit').exists():
+            sleep(.1)
+    source, = json.loads(gc('bd', 'show', bead, '--json'))
+    # Reuse the Catalog marker edit, not its check: the gate here tests GC's
+    # lifecycle, not application correctness. Later iterations reuse the edit.
+    if not (TREE / 'catalog_c1_test.go').exists():
+        subprocess.run(['/rehearsal/fixture', '--edit'], cwd=TREE, check=True,
+                       env=dict(os.environ, CATALOG_FILES=source['metadata']['catalog.files']))
+    gc('bd', 'update', bead, '--set-metadata', 'gc.outcome=pass')
+    gc('bd', 'close', bead, '--reason', 'Offline Lane B submission')
+    if case == 'p1' and source['metadata']['gc.iteration'] == '1':
+        # Synchronize the post-close hook so the gate proves the lock was
+        # busy before native GC stops the drained worker.
+        while not (RUN / 'barrier-waiting').exists():
+            sleep(.05)
+    drain = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
+    record('drain', session=session, reply=drain)
+    # Do not release the seat ourselves on drain; let native GC stop the tty.
+    while True:
+        signal.pause()
+
+
+def child_exit_code(status):
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    return 1
+
+
+def reap_all(failures):
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return True
+        if pid == 0:
+            return False
+        code = child_exit_code(status)
+        if code:
+            failures.append(code)
+
+
+def provider():
+    if sys.argv[1:2] in (['--help'], ['--version'], ['status'], ['models']):
+        return subprocess.call(['/rehearsal/fixture', *sys.argv[1:2]])
+    case = (RUN / 'case').read_text().strip()
+    session = os.environ.get('GC_SESSION_ID')
+    record('launch', session=session)
+    stopped = None
+
+    def stop(sig, _frame):
+        nonlocal stopped
+        if stopped is None:
+            stopped = (monotonic(), sig)
+
+    for sig in STOPS:
+        signal.signal(sig, stop)
+    with (RUN / 'seat').open('a') as seat:
+        fcntl.flock(seat, fcntl.LOCK_EX)
+        if (RUN / 'hold').exists():
+            record('refused', session=session)
+            try:
+                subprocess.run(['gc', '--city', str(CITY), 'suspend', '--json'],
+                               check=True, stdout=subprocess.DEVNULL, timeout=3)
+            except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                record('suspend-error', error=str(error))
+            return 75
+        if case.startswith('p6-'):
+            ready = json.loads(gc('bd', 'ready', '--limit', '0', '--json'))
+            if not any((b.get('metadata') or {}).get('gc.work_dir') == str(TREE) for b in ready):
+                record('declined', session=session)
+                return 0
+        if case == 'p4':
+            gc('bd', 'list', '--all', '--limit', '0', '--json')
+            seed = json.loads(Path('/opt/factory/pilot-workflow/catalog-v1.json').read_text())['base']
+            subprocess.run(['git', '-C', '/factory/pilot', 'worktree', 'add', '-qb',
+                            'lane-b', str(TREE), seed], check=True, timeout=30)
+            record('prepared', session=session, seed=seed)
+        if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER')
+        inflight = RUN / 'inflight'
+        inflight.touch(exist_ok=False)
+        worker_args = ['/rehearsal/lane-b-fixture', 'worker', case]
+        os.posix_spawn(worker_args[0], worker_args, os.environ)
+        sent = set()
+        failures = []
+        while not reap_all(failures):
+            if stopped:
+                start, _ = stopped
+                elapsed = monotonic() - start
+                if elapsed >= 1.8:
+                    record('cleanup-timeout', session=session)
+                    return 75  # Keep the marker when ECHILD was not observed.
+                sig = signal.SIGTERM if elapsed < .4 else signal.SIGKILL
+                pid = os.getpid()
+                for child in map(int, Path(f'/proc/{pid}/task/{pid}/children').read_text().split()):
+                    if (child, sig) not in sent:
+                        try:
+                            os.kill(child, sig)  # Only our unreaped direct children.
+                            sent.add((child, sig))
+                        except ProcessLookupError:
+                            pass
+            sleep(.02)
+        inflight.unlink()
+        record('seat-releasing', session=session, signal=stopped[1] if stopped else None,
+               reaped_all=True)
+    if stopped:
+        return 143
+    if failures:
+        record('child-failure', session=session, exit_codes=failures)
+        return failures[0]
+    return 0
+
+
+def gate():
+    case = (RUN / 'case').read_text().strip()
+    parent = os.getppid()
+    ancestry = []
+    process = identity(parent)
+    while process and process['pid'] > 1:
+        ancestry.append(process)
+        process = identity(process['ppid'])
+    raw = subprocess.run(['tmux', '-L', 'first-factory', 'list-panes', '-a', '-F',
+                          '#{session_name} #{pane_pid}'], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, timeout=3).stdout
+    panes = {int(pid): name for name, pid in (line.split() for line in raw.splitlines())}
+    context = dict(attempt=os.environ['GC_BEAD_ID'], iteration=int(os.environ['GC_ITERATION']),
+                   parent=ancestry[0], pane=next((panes[p['pid']] for p in ancestry if p['pid'] in panes), None))
+    stopping = None
+
+    def stop(sig, _frame):
+        nonlocal stopping
+        if stopping is None:
+            stopping = sig
+
+    if case != 'p2-hup':
+        for sig in STOPS:
+            signal.signal(sig, stop)
+    record('gate-enter', **context)
+    saw_stop = saw_busy = False
+    while True:
+        if os.getppid() != parent:
+            record('gate-orphan-exit', signal=int(stopping) if stopping is not None else None, **context)
+            return 143
+        if stopping is not None:
+            if not saw_stop:
+                record('gate-signal', signal=int(stopping), **context)
+                saw_stop = True
+            sleep(.05)
+            continue
+        # Observe availability, but use the host marker to keep the check
+        # waiting after the seat frees. No check work runs in child processes.
+        with (RUN / 'seat').open('a') as seat:
+            try:
+                fcntl.flock(seat, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if not saw_busy:
+                    record('gate-seat-busy', **context)
+                    (RUN / 'barrier-waiting').touch()
+                    saw_busy = True
+            else:
+                if not (RUN / 'inflight').exists():
+                    record('gate-seat-free', **context)
+                    break
+        sleep(.05)
+    iteration = context['iteration']
+    while True:
+        if os.getppid() != parent:
+            record('gate-orphan-exit', signal=int(stopping) if stopping is not None else None, **context)
+            return 143
+        if stopping is not None:
+            if not saw_stop:
+                record('gate-signal', signal=int(stopping), **context)
+                saw_stop = True
+        elif iteration > 1 or (RUN / 'verdict').exists():
+            code = int((RUN / 'verdict').read_text()) if iteration == 1 else 0
+            record('gate-verdict', code=code, **context)
+            return code
+        sleep(.05)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['gate']:
+        sys.exit(gate())
+    if sys.argv[1:2] == ['worker']:
+        sys.exit(worker(sys.argv[2]))
+    sys.exit(provider())
