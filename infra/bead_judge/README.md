@@ -53,7 +53,7 @@ The command prints one JSON object.
 2. Every declaration the bead produces exists with the planned type. A struct may have more fields than planned.
 3. The suite passes with no skips. Every planned test and every test at the parent has exactly one run event and one pass event, as the publisher requires. The tests may not create, change or remove a file in the checkout.
 4. A test that fails with a random message is added, and the suite must report exactly that failure.
-5. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls, or longer if the parent is as slow.
+5. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls in all, or five times the parent's time if that is longer.
 
 A test timeout counts against the commit only if it happens twice. One timeout followed by a finished run is infrastructure (`suite-unstable`), as is a command comparison whose results change between runs (`cli-unstable`). A command that a test stops itself, reported as `signal: killed`, is a failed test and not a failed tool.
 
