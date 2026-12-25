@@ -143,10 +143,12 @@ class JudgeCase(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             return bead_judge.judge(request, work, CACHE)
 
-    def refused(self, verdict, check, reason=None, result='quality'):
+    def refused(self, verdict, check, reason=None, result='quality', detail=None):
         self.assertEqual((verdict['result'], verdict['check']), (result, check), verdict)
         if reason:
             self.assertRegex(verdict['reason'], reason)
+        if detail:
+            self.assertRegex(verdict['detail'], detail)
 
     def red(self, bead, source, **kwargs):
         """Judge a replacement test file for the bead."""
@@ -474,7 +476,80 @@ class GreenRules(JudgeCase):
         source += hijack % f'os.Stdout.WriteString("{frames}\\x16PASS\\n")\n\t\t'
         self.refused(self.green('C5', {'main.go': source.encode()}), 'green:control')
 
-    def test_skip_after_red_is_refused(self):  # Audit F2.
+    def test_repeated_events_are_refused(self):
+        # The publisher wants one run and one pass for each test, so frames printed beside the real ones count.
+        frames = 'os.Stdout.WriteString("\\x16=== RUN   TestRun\\n\\x16--- PASS: TestRun (0.00s)\\n")'
+        code = edit(self.reference('C2', 'batch.go'), '\t"io"\n', '\t"io"\n\t"os"\n') + UNDER_TEST % frames
+        self.refused(self.green('C2', {'batch.go': code.encode()}), 'green:test-not-run', 'TestRun')
+
+    def test_killed_test_binary_is_infrastructure(self):
+        code = edit(self.reference('C2', 'batch.go'), '\t"io"\n', '\t"io"\n\t"os"\n')
+        code = edit(code, '\t"strings"\n', '\t"strings"\n\t"syscall"\n')
+        code += UNDER_TEST % 'syscall.Kill(os.Getpid(), syscall.SIGKILL)'
+        self.refused(self.green('C2', {'batch.go': code.encode()}), 'infra:test-run', result='infrastructure')
+
+    def test_one_timeout_is_not_blamed_on_the_commit(self):
+        with slow_once(1):
+            self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:suite-unstable', result='infrastructure')
+
+    def test_control_must_be_the_only_failure(self):
+        original = bead_judge.Judge.suite
+
+        def no_message(suite):
+            suite.output = re.sub('[0-9a-f]{32}', '', suite.output)
+
+        def second_failure(suite):
+            suite.outcomes[next(key for key in suite.outcomes if key[1] == 'TestRun')].append('fail')
+
+        def lost_pass(suite):
+            for key, actions in suite.outcomes.items():
+                if key[1].split('/')[0] == 'TestRun':
+                    actions.remove('pass')
+
+        for change in (no_message, second_failure, lost_pass):
+            def suite(self, source, *args, change=change, **kwargs):
+                result = original(self, source, *args, **kwargs)
+                if source.name.endswith('-control'):
+                    change(result)
+                return result
+            with self.subTest(change.__name__), mock.patch.object(bead_judge.Judge, 'suite', suite):
+                self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:control')
+
+    def test_produced_declarations_must_match_the_plan(self):
+        # The accepted C3 test passes its own writers, so only the plan shows that C4 needs any io.Writer.
+        code = edit(self.reference('C3', 'batch.go'), 'stdout, stderr io.Writer', 'stdout, stderr *strings.Builder')
+        self.refused(self.green('C3', {'batch.go': code.encode()}), 'green:produces', detail='runBatch')
+
+    def test_produced_types_methods_and_values_must_match_the_plan(self):
+        def change(plan):
+            plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in (
+                'type Tally struct { Count int; Seen map[string]time.Time }',
+                'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"')]
+        plan = changed_plan(self, change)
+        parent = CHAIN.beads['C2'][0]
+        test = RedRules.c2(self, 'var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
+                           '\t\tt.Fatal(total, err, Limit, Label)\n\t}')
+        red = self.repo.commit([parent], {'catalog_c2_test.go': test.encode()})
+        good = edit(self.reference('C2', 'batch.go'), '\t"strings"\n', '\t"strings"\n\t"time"\n') + (
+            '\ntype Tally struct {\n\tCount int\n\tSeen  map[string]time.Time\n\tnote  string\n}\n'
+            '\nfunc (t *Tally) Add(codes ...string) (total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil\n}\n'
+            '\nvar Limit int = 9\n\nconst Label = "tally"\n')
+
+        def green(code):
+            return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
+        # A struct may gain fields.
+        self.assertEqual(green(good)['result'], 'pass')
+        for name, old, new in (
+            ('field-type', 'Seen  map[string]time.Time', 'Seen  map[string]time.Duration'),
+            ('method-result', '(total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil',
+             '(total int64, err error) {\n\tt.Count += len(codes)\n\treturn int64(t.Count), nil'),
+            ('constant-for-variable', 'var Limit int = 9', 'const Limit int = 9'),
+            ('variable-for-constant', 'const Label = "tally"', 'var Label = "tally"'),
+        ):
+            with self.subTest(name):
+                self.refused(green(edit(good, old, new)), 'green:produces')
+
+
         # Red refuses the selector, so reach Skip by reflection on a hand-made accepted test.
         source = """package main
 
@@ -522,6 +597,12 @@ func TestCatalogC2(t *testing.T) {
         with mock.patch.object(bead_judge, 'SUITE_TIMEOUT', '1s'):
             self.refused(self.green('C2', {'batch.go': code.encode()}), 'green:test-timeout')
 
+    def test_hanging_command_is_a_quality_failure(self):
+        # The accepted C5 test stops the command after five seconds and reports "run: signal: killed".
+        main = edit(self.reference('C5', 'main.go'), 'os.Exit(runBatch(os.Stdin, os.Stdout, os.Stderr))',
+                    'status := runBatch(os.Stdin, os.Stdout, os.Stderr)\n\t\tfor status == 1 {\n\t\t}\n\t\tos.Exit(status)')
+        self.refused(self.green('C5', {'main.go': main.encode()}), 'green:test:TestCatalogC5', detail='signal: killed')
+
     def test_vet_and_noise(self):
         code = self.reference('C2', 'batch.go')
         vet = edit(code, '\t"bufio"\n', '\t"bufio"\n\t"fmt"\n') + '\nfunc report() { fmt.Printf("%d", "text") }\n'
@@ -567,6 +648,39 @@ func TestCatalogC2(t *testing.T) {
         hang = edit(main, 'func main() {\n', 'func main() {\n\tif len(os.Args) == 1 {\n\t\tfor {\n\t\t}\n\t}\n')
         self.refused(self.green('C1', {'code.go': self.reference('C1', 'code.go').encode(), 'main.go': hang.encode()}),
                      'green:cli-changed')
+
+    def test_program_that_waits_for_stdin_is_refused(self):
+        # With a file as stdin this program answers as before. A terminal or a waiting caller never ends its input.
+        main = edit(self.reference('C5', 'main.go'), 'func main() {\n', 'func main() {\n\tinput, _ := io.ReadAll(os.Stdin)\n')
+        main = edit(main, 'runBatch(os.Stdin,', 'runBatch(bytes.NewReader(input),')
+        main = edit(main, '\t"fmt"\n', '\t"bytes"\n\t"fmt"\n')
+        self.refused(self.green('C5', {'main.go': main.encode()}), 'green:cli-changed', 'stdin left open')
+
+    def test_program_whose_wrong_answer_varies_is_refused(self):
+        main = edit(self.reference('C6', 'main.go'), 'func main() {\n', 'func main() {\n\tif len(os.Args) == 3 && '
+                    'os.Args[1] == "--help" {\n\t\tfmt.Println(os.Getpid())\n\t\treturn\n\t}\n')
+        self.refused(self.green('C6', {'main.go': main.encode()}), 'green:cli-changed', r"\['--help', ")
+
+    def test_unsteady_comparison_is_infrastructure(self):
+        original = bead_judge.Judge.invoke
+        for unsteady in ('parent-program', 'candidate-program'):
+            calls = itertools.count()
+
+            def invoke(self, program, *args, unsteady=unsteady, calls=calls):
+                status, out, err = original(self, program, *args)
+                # The parent never repeats an answer. The candidate is wrong once, then right.
+                if unsteady in str(program) and (next(calls) == 0 or unsteady == 'parent-program'):
+                    out += b'%d\n' % next(calls)
+                return status, out, err
+            with self.subTest(unsteady), mock.patch.object(bead_judge.Judge, 'invoke', invoke):
+                self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:cli-unstable', result='infrastructure')
+
+    def test_slow_program_is_refused(self):
+        main = edit(self.reference('C1', 'main.go'), 'func main() {\n', 'func main() {\n\ttime.Sleep(150 * time.Millisecond)\n')
+        main = edit(main, '\t"os"\n', '\t"os"\n\t"time"\n')
+        with mock.patch.object(bead_judge, 'CLI_SECONDS', 2):
+            verdict = self.green('C1', {'code.go': self.reference('C1', 'code.go').encode(), 'main.go': main.encode()})
+        self.refused(verdict, 'green:cli-slow')
 
     def test_green_scope(self):
         batch = self.reference('C2', 'batch.go').encode()
