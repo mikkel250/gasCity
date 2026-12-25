@@ -5,9 +5,13 @@ these tests only: infra/bead_judge must not contain or read them.
 """
 import argparse
 import importlib.util
+import inspect
+import itertools
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -22,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / 'infra/tests/catalog-c1'), str(ROOT / 'infra/tests/catalog-batch')]
 from infra.bead_judge import judge as bead_judge  # noqa: E402
 from infra.oracle.catalog import IMAGE  # noqa: E402
+from infra.publisher import catalog as publisher  # noqa: E402
 import replay  # noqa: E402
 
 JUDGE = ROOT / 'infra/bead_judge/judge.py'
@@ -164,6 +169,29 @@ def edit(source, old, new):
     return source.replace(old, new)
 
 
+def changed_plan(case, change):
+    plan = json.loads(PLAN.read_text())
+    change(plan)
+    path = Path(case.enterContext(tempfile.TemporaryDirectory())) / 'plan.json'
+    path.write_text(json.dumps(plan))
+    return path
+
+
+def slow_once(index):
+    """Make only the index-th suite run of a judgement report a timeout."""
+    original, calls = bead_judge.Judge.suite, itertools.count(1)
+
+    def suite(self, *args, **kwargs):
+        if next(calls) == index:
+            return bead_judge.Suite({}, [2], 1, False, 'panic: test timed out after 10s\n')
+        return original(self, *args, **kwargs)
+    return mock.patch.object(bead_judge.Judge, 'suite', suite)
+
+
+# Runs only while the package is under test.
+UNDER_TEST = '\nfunc init() {\n\tif len(os.Args) > 1 && strings.HasPrefix(os.Args[1], "-test.") {\n\t\t%s\n\t}\n}\n'
+
+
 class ReferenceBeads(JudgeCase):
     def test_every_bead_shape_passes_red_and_green(self):
         for bead in BEADS:
@@ -200,7 +228,7 @@ class RedRules(JudgeCase):
         return f'package main\n\nimport (\n\t{imports}\n)\n{extra}\nfunc TestCatalogC2(t *testing.T) {{\n\t{body}\n}}\n'
 
     def test_meaningless_tests_are_refused(self):  # Audit F3.
-        for name, body, check in (
+        for name, body, check, *reason in (
             ('unconditional-fail', 't.Fatal("PILOT_HELP_FAILED", status)', 'red:test-unconditional-failure'),
             ('unconditional-after-setup', 'if out.Len() > 9000 {\n\t\tt.Fatal("large")\n\t}\n\tt.Error("no", status)',
              'red:test-unconditional-failure'),
@@ -214,13 +242,51 @@ class RedRules(JudgeCase):
             ('unconditional-in-helper', 'fail(t, status)', 'red:test-unconditional-failure'),
             ('status-only', 'if status == 1 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}', 'red:test-accepts-wrong-output'),
             ('stdout-ignored', 'if status != 0 || errOut.Len() != 0 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}',
-             'red:test-accepts-wrong-output'),
+             'red:test-accepts-wrong-output', 'wrong stdout'),
+            ('stderr-ignored', 'if status != 0 || out.Len() != 0 {\n\t\tt.Fatal(status)\n\t}',
+             'red:test-accepts-wrong-output', 'wrong stderr'),
+            ('status-ignored', 'if out.Len() != 0 || errOut.Len() != 0 {\n\t\tt.Fatal(status)\n\t}',
+             'red:test-accepts-wrong-output', 'wrong status'),
             ('panic-with-marker', 't.Log("checking PILOT_HELP_FAILED", status)\n\tvar missing *int\n\t_ = *missing',
              'red:panic'),
             ('asserts-nothing', '_ = status', 'red:test-passes-early'),
         ):
             with self.subTest(name):
-                self.refused(self.red('C6', HELP_TEST % body + HELPER), check)
+                self.refused(self.red('C6', HELP_TEST % body + HELPER), check, *reason)
+
+    def test_each_declared_argument_list_needs_a_test(self):
+        def fold(plan):  # One bead adds both flags.
+            batch, usage = plan['beads'][4:]
+            for number, criterion in enumerate(usage['criteria'], len(batch['criteria']) + 1):
+                batch['criteria'].append({**criterion, 'id': f'C5.{number}'})
+            batch['cli_changes'] += usage['cli_changes']
+            del plan['beads'][5]
+        plan = changed_plan(self, fold)
+        # The accepted C5 test never passes --help.
+        self.refused(self.judge('C5', 'red', CHAIN.beads['C5'][1], plan=plan), 'red:test-accepts-wrong-output',
+                     r"\['--help'\] gave a wrong stdout")
+
+    def test_one_timeout_is_not_blamed_on_the_commit(self):
+        # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
+        # then a suite for each wrong answer.
+        for bead, run in (('C2', 2), ('C2', 3), ('C6', 4)):
+            with self.subTest(bead=bead, run=run), slow_once(run):
+                self.refused(self.judge(bead, 'red', CHAIN.beads[bead][1]), 'red:suite-unstable', result='infrastructure')
+
+    def test_source_text_tests_are_refused(self):
+        source = ('package main\n\nimport (\n\t"os"\n\t"strings"\n\t"testing"\n)\n\nfunc TestCatalogC1(t *testing.T) {\n'
+                  '\tsource, _ := os.ReadFile("code.go")\n'
+                  '\tif !strings.Contains(string(source), "func validCatalogCode(code string) bool") {\n'
+                  '\t\tt.Fatal("not declared")\n\t}%s\n}\n')
+        self.refused(self.red('C1', source % ''), 'red:missing-symbol-unused', 'validCatalogCode')
+        # Naming the function is not calling it. The stub is declared where the implementation will be.
+        self.refused(self.red('C1', source % '\n\t_ = validCatalogCode'), 'red:test-passes-on-stub')
+
+    def test_skipped_subtest_is_refused(self):
+        # Red refuses the selector, so reach Skip by reflection.
+        body = ('t.Run("later", func(t *testing.T) {\n\t\treflect.ValueOf(t).MethodByName("SkipNow").Call(nil)\n\t})\n'
+                '\tif records, _ := readRecords(strings.NewReader("a")); len(records) != 1 {\n\t\tt.Fatal(records)\n\t}')
+        self.refused(self.red('C2', self.c2(body, '"reflect"\n\t"strings"\n\t"testing"')), 'red:test-skipped')
 
     def test_adequate_in_process_test_passes(self):
         # The control for the cases above, in the same shape.
@@ -276,8 +342,10 @@ class RedRules(JudgeCase):
         use = 'if records, err := readRecords(strings.NewReader("")); len(records) != 0 || err != nil {\n\t\tt.Fatal()\n\t}'
         self.refused(self.red('C2', self.c2(use, '"strings"\n\t"testing"')), 'red:test-passes-on-stub')
         # C1's zero value is false, so a test of an invalid code alone passes too.
+        # A test of a declared file's presence passes too, because the file is created.
         exists = 'if _, err := os.Stat("batch.go"); err != nil {\n\t\tt.Fatal(err)\n\t}'
-        self.refused(self.red('C2', self.c2(exists, '"os"\n\t"testing"')), 'red:test-passes-on-stub')
+        plan = changed_plan(self, lambda plan: plan['beads'][1]['red'].update(missing_symbols=[]))
+        self.refused(self.red('C2', self.c2(exists, '"os"\n\t"testing"'), plan=plan), 'red:test-passes-on-stub')
         source = 'package main\n\nimport "testing"\n\nfunc TestCatalogC1(t *testing.T) {\n\tif validCatalogCode("%s") {\n\t\tt.Fatal()\n\t}\n}\n'
         self.refused(self.red('C1', source % 'bad'), 'red:test-passes-on-stub')
 
@@ -289,7 +357,7 @@ class RedRules(JudgeCase):
                 'var Limit int = 9', 'const Label = "tally"', 'const Enabled = true', 'var Strict = !false',
                 'const Floor = -(1)', 'var Offset = +2.5')]
             bead['red']['missing_symbols'] += ['Tally', 'Tally.Add', 'Limit', 'Label', 'Enabled', 'Strict', 'Floor', 'Offset']
-        plan = Inputs.plan(self, change)
+        plan = changed_plan(self, change)
         body = ('var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
                 '\t\tt.Fatal(total, err, Limit, Label, Enabled, Strict, Floor, Offset)\n\t}')
         verdict = self.red('C2', self.c2(body), plan=plan)
@@ -348,10 +416,15 @@ class RedRules(JudgeCase):
 
     def test_accepted_tests_must_keep_passing(self):
         source = HELP_TEST % 'if status != 0 {\n\t\tt.Fatal(out.String(), errOut.String())\n\t}'
-        source = source.replace('func Test', 'var _ = func() bool { catalogCode = nil; return true }()\n\nfunc Test')
-        verdict = self.red('C6', source)
-        self.assertNotEqual(verdict['result'], 'pass', verdict)
-        self.assertIn(verdict['check'], ('red:regression', 'red:panic'))
+        for package, change, reason in (
+            # The accepted tests fail by assertion, or do not run at all.
+            ('regexp', 'catalogCode = regexp.MustCompile("^x$")', 'accepted tests failed: .*TestCatalogC1'),
+            ('os', 'os.Args = append(os.Args, "-test.run=TestCatalogC6")', 'accepted tests did not pass: .*TestRun'),
+        ):
+            with self.subTest(package):
+                changed = edit(source, '\t"bytes"\n', f'\t"bytes"\n\t"{package}"\n').replace(
+                    'func Test', f'var _ = func() bool {{ {change}; return true }}()\n\nfunc Test')
+                self.refused(self.red('C6', changed), 'red:regression', reason)
 
     def test_exit_and_hang_are_not_assertions(self):
         imports = '"os"\n\t"testing"'
@@ -360,8 +433,7 @@ class RedRules(JudgeCase):
         body = 'if got, _ := readRecords(nil); len(got) != 1 {\n\t\tselect {}\n\t}\n\tt.Log()'
         with mock.patch.object(bead_judge, 'SUITE_TIMEOUT', '1s'):
             verdict = self.red('C2', self.c2(body))
-        # Go reports a lone blocked goroutine as a deadlock panic, or the timer stops it.
-        self.assertIn(verdict['check'], ('red:test-timeout', 'red:panic'), verdict)
+        self.refused(verdict, 'red:test-timeout')
 
     def test_red_scope(self):
         parent = CHAIN.beads['C2'][0]
@@ -375,6 +447,10 @@ class RedRules(JudgeCase):
         ):
             with self.subTest(sorted(changes)):
                 self.refused(self.judge('C2', 'red', self.repo.commit([parent], changes)), check)
+        # The test file must be new.
+        accepted = CHAIN.beads['C2'][2]
+        again = self.repo.commit([accepted], {'catalog_c2_test.go': fixture_test('C2') + b'\n// Again.\n'})
+        self.refused(self.judge('C2', 'red', again, parent=accepted), 'red:scope', 'already exists')
 
     def test_red_lineage(self):
         parent, red, _ = CHAIN.beads['C2']

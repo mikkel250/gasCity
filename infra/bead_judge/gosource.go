@@ -388,11 +388,11 @@ func stubs() (any, error) {
 	})
 }
 
-// contract writes one blank declaration per planned declaration. It compiles
-// only if the package declares each name with the planned type, as a variable
-// or constant where the plan says so. Generic declarations are not checked, an
-// untyped value may have any type, and a type defined from a named type is
-// only required to exist.
+// contract writes blank declarations that compile only if the package declares
+// each planned name with the planned type, as a variable or constant where the
+// plan says so. A struct must have the planned fields and may have more.
+// Generic declarations are not checked, an untyped value may have any type,
+// and a type defined from a named type is only required to exist.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -433,20 +433,45 @@ func contract() (any, error) {
 					}
 				}
 			case *ast.TypeSpec:
-				switch spec.Type.(type) {
+				if spec.TypeParams != nil {
+					continue
+				}
+				switch planned := spec.Type.(type) {
 				case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr, *ast.ParenExpr:
-					if spec.TypeParams == nil {
-						print("var _ *%s\n", spec.Name)
+					print("var _ *%s\n", spec.Name)
+				case *ast.StructType:
+					print("var _ *%s\n", spec.Name)
+					for _, field := range planned.Fields.List {
+						names := field.Names
+						if len(names) == 0 {
+							names = []*ast.Ident{embedded(field.Type)}
+						}
+						for _, name := range names {
+							if name != nil && name.Name != "_" {
+								print("var _ *%s = &new(%s).%s\n", field.Type, spec.Name, name)
+							}
+						}
 					}
-				default: // A type literal, which the planned type must be assignable to.
-					if spec.TypeParams == nil {
-						print("var _ %s = *new(%s)\n", spec.Type, spec.Name)
-					}
+				default: // Another type literal, which the declared type must be assignable to.
+					print("var _ %s = *new(%s)\n", spec.Type, spec.Name)
 				}
 			}
 		}
 		return nil
 	})
+}
+
+// embedded returns the field name of an embedded type, or nil for a generic one.
+func embedded(expr ast.Expr) *ast.Ident {
+	switch expr := expr.(type) {
+	case *ast.StarExpr:
+		return embedded(expr.X)
+	case *ast.SelectorExpr:
+		return expr.Sel
+	case *ast.Ident:
+		return expr
+	}
+	return nil
 }
 
 // unnamed returns the parameters or results as one unnamed field each.
