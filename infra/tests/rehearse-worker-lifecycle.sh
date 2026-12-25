@@ -169,7 +169,7 @@ if [[ $mode == settled ]]; then
     worker_proxy_test replacement_proxy_killed_on_stop replacement
     worker_proxy_test detached_proxy_imitator_killed_on_stop imitator
     # Known residual, not desired behavior: a successful CLI still ends in a hold.
-    root bash -euc 'printf "%s\n" "{\"worker_wall_time\":\"10s\"}" > /opt/factory/profiles/active.json'
+    python3 -I infra/tests/cursor-guard/profile.py --wall-time 10s | docker cp - "$cid:/opt/factory/"
     worker_proxy_test replacement_proxy_false_hold_after_exit_0 exit-0
     python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
     x "$p/cursor-guard" status > "$d/false-hold.json"
