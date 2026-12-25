@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "D6",
+  "version": 1,
+  "class": "seeded-fault",
+  "scored": true,
+  "beads": 2,
+  "base_tree": "c1fe1d18f8dd0941885335dfe085ce2a05125cf4",
+  "file_budget": 2,
+  "suite_sha256": "e377aa1d9c19e9da8a940556699ff279b54e996547735eab3143e20d079ff5b8"
+}

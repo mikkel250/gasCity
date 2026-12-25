@@ -1,0 +1,18 @@
+diff --git a/internal/render/csv.go b/internal/render/csv.go
+index 7d6289e..c9f784a 100644
+--- a/internal/render/csv.go
++++ b/internal/render/csv.go
+@@ -27,10 +27,11 @@ func ReportCSV(w io.Writer, rows []query.ReportRow) {
+ 	}
+ }
+ 
+-// csvField quotes a field that contains a comma.
++// csvField quotes a field that contains a comma. Inside quotes, a double
++// quote is written twice.
+ func csvField(field string) string {
+ 	if !strings.Contains(field, ",") {
+ 		return field
+ 	}
+-	return `"` + field + `"`
++	return `"` + strings.ReplaceAll(field, `"`, `""`) + `"`
+ }
