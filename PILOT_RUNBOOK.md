@@ -76,7 +76,12 @@ infra/tests/gate-canaries sha256:IMAGE_ID
 
 This needs the pinned Go and Gitleaks images locally. Don't dispatch unless it exits 0. Exit 0 means every case behaved as recorded, including the `open` ones, which are known false passes that no gate catches yet. See the [open cases and gaps](docs/evidence/2026-12-23-gate-canaries.md). If a gate fix makes an open case fail, move that case to closed in the fix's PR.
 
-The disposable run exercises the `pilot-run` helper baked into the image. Completion coverage uses that copy; it does not read the running city's writable layer. An [operator-only helper replacement](#operator-only-helper-rollout-and-rollback) can change live bytes without changing the image ID. Before dispatch on the live factory, verify `docker compose exec -T city sha256sum /opt/factory/pilot-workflow/pilot-run` matches the `pilot-run` hash printed at the start of the canary run for that image ID. Repeat this check after any helper install, rollback, or container recreate. A prior exit 0 does not cover a newly installed helper. If the hashes differ, rerunning the canaries on the same image can't clear it: don't dispatch a batch until you restore the matching helper or replace the city with an image that contains the new one and passes the canaries.
+The disposable run exercises the `pilot-run` helper baked into the image. Completion coverage uses that copy; it does not read the running city's writable layer. An [operator-only helper replacement](#operator-only-helper-rollout-and-rollback) can change live bytes without changing the image ID. Before dispatch on the live factory, check both:
+
+1. `docker inspect --format '{{.Image}}' "$(docker compose ps -q city)"` equals the image ID you ran the canaries on.
+2. `docker compose exec -T city sha256sum FILE` matches the hash the canary run printed just before its results, for every gate file it lists.
+
+Repeat this check after any helper install, rollback, or container recreate. A prior exit 0 does not cover a newly installed helper. If the hashes differ, rerunning the canaries on the same image can't clear it: don't dispatch a batch until you restore the matching helper or replace the city with an image that contains the new one and passes the canaries.
 
 After changing the canaries, run their self-test: `GATE_CANARIES_IMAGE=sha256:IMAGE_ID python3 -B infra/tests/test_gate_canaries.py`.
 
