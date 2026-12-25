@@ -34,7 +34,10 @@ from publisher.catalog import CleanupFailed  # noqa: E402
 INFRA = Path(__file__).resolve().parents[1]
 PLAN_LIMIT = 256 * 1024
 VERDICT_LIMIT = 64 * 1024
-JUDGE_SECONDS = 100
+# The judge allows itself 110 seconds for one judgement (JUDGEMENT_SECONDS) and
+# reports its own deadline as a verdict. This limit covers that plus the
+# container's start and the bundle setup, so that verdict can arrive.
+JUDGE_SECONDS = 150
 CHECK = re.compile(r'[a-z]+:[A-Za-z0-9_.:-]{1,120}')
 # The judge's container differs from the publisher's integration sandbox in
 # these two sizes only. Its green stage keeps the Go build cache in executable

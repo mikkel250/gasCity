@@ -91,6 +91,7 @@ A test compares this module's `docker create` arguments with the publisher's and
 - **Bead order is the planner's order.** Where `needs` leaves two beads unordered, the factory must run them in the order preflight writes, or the candidate is refused as `bead_out_of_order`.
 - **Only Catalog plans work**, because the judge checks every plan against the approved Catalog spec.
 - **No retries.** One unclear judgement ends the run with exit 3; run it again.
+- **A slow host can be blamed on the candidate.** The judge runs on 1 CPU. If its test suite times out twice for lack of CPU, the judge reports a quality failure and the candidate is refused as `green_failed`.
 - The limits of the judge itself are listed in [its README](../bead_judge/README.md#what-it-cant-prove).
 
 ## Tests
