@@ -173,6 +173,8 @@ def docker():
             print('not json')
             return 0
         code = status()
+        if faults.get('status_exit') is not None:
+            code = faults['status_exit']  # The guard answered, but the command did not end as status does.
     elif command == 'clear':
         code = clear(rest[2:], faults)
     else:
@@ -512,6 +514,9 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             (dict(drop=('seven_day',), **exhausted), 'seven_day rate limit window'),
             (dict(five=('1.0', NOW + HOUR)), 'five_hour rate limit window'),
             (dict(five=(1.0, 'soon')), 'five_hour rate limit window'),
+            (dict(five=(-0.1, NOW + HOUR)), 'five_hour rate limit window'),
+            (dict(five=(1.0, 0)), 'five_hour rate limit window'),
+            (dict(week=(1.0, 10 ** 12)), 'seven_day rate limit window'),
             (dict(five=(1.0, NOW - 5)), 'no future reset time'),
         )
         for changes, text in cases:
@@ -731,14 +736,15 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         incident = self.confirmed_stop()
         self.cursor(3, NOW + 30 * 24 * HOUR)
         before = self.state()
-        for fault in (dict(docker_exit=1), dict(docker_exit=137), dict(status_garbage=True)):
+        for fault in (dict(docker_exit=1), dict(docker_exit=137), dict(status_garbage=True),
+                      dict(status_exit=1), dict(status_exit=137)):
             with self.subTest(fault=fault):
                 self.faults(**fault)
                 result = self.run_pass(NOW + HOUR + 60, check=False)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('no usable answer', result.stderr)
         self.assertEqual(self.state(), before)
-        self.assertEqual(self.commands(), ['status', 'quota', 'status', 'status', 'status'])
+        self.assertEqual(self.commands(), ['status', 'quota', 'status', 'status', 'status', 'status', 'status'])
         self.assertEqual(self.stage(incident), 'waiting')
 
     def test_hold_cleared_by_the_owner_while_waiting_is_closed_without_action(self):
