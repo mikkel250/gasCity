@@ -403,8 +403,10 @@ def cli_changes(value, bead_id):
     for args in values:
         for arg in args:
             field_text(arg, label, blank=True)
-    if len({tuple(args) for args in values}) != len(values):
-        raise ValueError(f'{bead_id}: duplicate cli_changes')
+    if len(values) > 1:
+        # The bead judge can check only one changed list per bead: at red every declared list is
+        # still unimplemented, so a test of one list hides a missing test of another.
+        raise ValueError(f'{bead_id}: cli_changes allows one changed argument list per bead')
     return values
 
 

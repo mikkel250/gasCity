@@ -32,9 +32,10 @@ Rules for beads:
 - Each criterion states an input and the exact observable result. Avoid words
   like "properly", "correctly" or "handles".
 - Copy limits, message text and exit codes from the specification exactly.
-- Under "cli_changes", list each exact argument list, without the program name,
-  whose behavior the bead changes. Every other invocation must behave as before.
-  Use [] when the bead changes no command-line behavior.
+- Under "cli_changes", give the one exact argument list, without the program
+  name, whose behavior the bead changes. A bead may change at most one; put each
+  further changed invocation in its own bead. Every other invocation must behave
+  as before. Use [] when the bead changes no command-line behavior.
 - Under "keep", list existing behavior near this change that must not change.
 - Under "reads", name only files and symbols the workers need. Do not paste
   code; it is copied in for you.
