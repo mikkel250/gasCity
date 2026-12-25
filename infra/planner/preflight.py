@@ -28,6 +28,8 @@ else:
     )
 
 
+# Per-bead limits and the length limit of every string. The planner prompt states them from here.
+MAX_FILES, MAX_CRITERIA, MAX_TRAPS, MAX_TEXT = 3, 8, 3, 600
 CATALOG_SPEC = Path(__file__).with_name('specs') / 'catalog-batch-v1.md'
 CATALOG_BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
 # SHA-256 of every file in the CATALOG_BASE commit.
@@ -280,8 +282,8 @@ def array(value, label, *, minimum=0, maximum=None):
 def field_text(value, label, *, blank=False):
     if not isinstance(value, str) or (not blank and not value.strip()):
         raise ValueError(f'{label} must be nonblank text' if not blank else f'{label} must be text')
-    if len(value) > 600:
-        raise ValueError(f'{label} must be at most 600 characters')
+    if len(value) > MAX_TEXT:
+        raise ValueError(f'{label} must be at most {MAX_TEXT} characters')
     if '\0' in value:
         raise ValueError(f'{label} must not contain NUL')
     if re.search(r'[\ud800-\udfff]', value):
@@ -310,11 +312,15 @@ def heading_text(tokens):
     return ''.join(parts)
 
 
+class CheckUnavailable(ValueError):
+    """A tool the check needs is missing or failed. No change to the spec or plan fixes that."""
+
+
 def has_catalog_heading(spec):
     try:
         from markdown_it import MarkdownIt
     except ImportError as exc:
-        raise ValueError('cannot check spec headings: install infra/planner/requirements.txt') from exc
+        raise CheckUnavailable('cannot check spec headings: install infra/planner/requirements.txt') from exc
     # The parser silently skips content nested deeper than maxNesting.
     markdown = MarkdownIt('commonmark', {'maxNesting': sys.maxsize}).enable('strikethrough')
     source = spec.decode('utf-8', errors='replace').removeprefix('\ufeff')
@@ -387,6 +393,14 @@ def spec_requirements(spec):
     return requirements
 
 
+def check_spec(spec, base_commit, checkout):
+    """Return whether this is the approved Catalog spec, and its requirements. No plan can change the result."""
+    catalog = spec == CATALOG_SPEC.read_bytes()
+    if not catalog and (base_commit == CATALOG_BASE or is_catalog_seed(checkout) or has_catalog_heading(spec)):
+        raise ValueError('Catalog spec does not match the approved version')
+    return catalog, spec_requirements(spec)
+
+
 def requirement_ids(value, label, requirements):
     ids = texts(value, f'{label} requirements', minimum=1)
     for id_ in ids:
@@ -403,8 +417,10 @@ def cli_changes(value, bead_id):
     for args in values:
         for arg in args:
             field_text(arg, label, blank=True)
-    if len({tuple(args) for args in values}) != len(values):
-        raise ValueError(f'{bead_id}: duplicate cli_changes')
+    if len(values) > 1:
+        # The bead judge can check only one changed list per bead: at red every declared list is
+        # still unimplemented, so a test of one list hides a missing test of another.
+        raise ValueError(f'{bead_id}: cli_changes allows one changed argument list per bead')
     return values
 
 
@@ -436,9 +452,9 @@ def check_bead_fields(bead, bead_id, requirements, warnings):
     field_text(bead['title'], f'{bead_id}: title')
     texts(bead['needs'], f'{bead_id}: needs')
     texts(bead['keep'], f'{bead_id}: keep')
-    texts(bead['traps'], f'{bead_id}: traps', maximum=3)
+    texts(bead['traps'], f'{bead_id}: traps', maximum=MAX_TRAPS)
     criteria_ids, bead_requirements = set(), set()
-    for criterion in array(bead['criteria'], f'{bead_id}: criteria', minimum=1, maximum=8):
+    for criterion in array(bead['criteria'], f'{bead_id}: criteria', minimum=1, maximum=MAX_CRITERIA):
         shape(criterion, f'{bead_id}: criterion', ('id', 'requirements', 'given', 'expect'))
         id_ = field_text(criterion['id'], f'{bead_id}: criterion id')
         if id_ in criteria_ids:
@@ -486,7 +502,7 @@ def parse_go(requests):
                                 cwd=helper.parent, capture_output=True, text=True, check=True, timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
-        raise ValueError(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
+        raise CheckUnavailable(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
     return dict(zip(requests, json.loads(result.stdout), strict=True))
 
 
@@ -648,6 +664,17 @@ def is_operator_input(path, input_paths):
                                  for input_path in input_paths)
 
 
+def bead_limits(catalog, min_beads=None, max_beads=None):
+    """Return the bead count bounds for a ready plan, defaulting by spec."""
+    if min_beads is None:
+        min_beads = 5 if catalog else 1
+    if max_beads is None:
+        max_beads = 8 if catalog else 6
+    if not 1 <= min_beads <= max_beads or (catalog and not 5 <= min_beads <= max_beads <= 8):
+        raise ValueError('invalid bead limits (Catalog limits must stay within 5 to 8)')
+    return min_beads, max_beads
+
+
 def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None,
                       input_paths=()):
     """Return the checked plan, serialized context packs and warnings."""
@@ -660,17 +687,8 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         raise ValueError('spec_sha256 does not match the spec')
     if not isinstance(draft['base_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', draft['base_commit']):
         raise ValueError('base_commit must be a full Git commit ID')
-    catalog = spec == CATALOG_SPEC.read_bytes()
-    if not catalog and (draft['base_commit'] == CATALOG_BASE or is_catalog_seed(checkout)
-                        or has_catalog_heading(spec)):
-        raise ValueError('Catalog spec does not match the approved version')
-    requirements = spec_requirements(spec)
-    if min_beads is None:
-        min_beads = 5 if catalog else 1
-    if max_beads is None:
-        max_beads = 8 if catalog else 6
-    if not 1 <= min_beads <= max_beads or (catalog and not 5 <= min_beads <= max_beads <= 8):
-        raise ValueError('invalid bead limits (Catalog limits must stay within 5 to 8)')
+    catalog, requirements = check_spec(spec, draft['base_commit'], checkout)
+    min_beads, max_beads = bead_limits(catalog, min_beads, max_beads)
     grants_body = parse_approvals(approvals, plan_sha256)
     if catalog and grants_body:
         raise ValueError('Catalog does not allow protected path approvals')
@@ -718,7 +736,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 catalog_changes.add(flag)
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')
         approved = requested.intersection(grants.get(bead_id, ()))
-        for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=3):
+        for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=MAX_FILES):
             shape(entry, f'{bead_id}: files', ('path', 'action'))
             path = field_text(entry['path'], f'{bead_id}: files.path')
             parts = file_parts(checkout, bead_id, path)

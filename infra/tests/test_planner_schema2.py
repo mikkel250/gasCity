@@ -343,8 +343,9 @@ class PlannerSchema2Tests(unittest.TestCase):
              'B1: red.tests must not be empty'),
             ('title', 'x' * 600, 'x' * 601, 'at most 600 characters'),
             ('title', '\U0001f600', '\ud83d', 'B1: title must be Unicode text'),
-            ('cli_changes', [['--flag'], [], ['two words', '']], ['--flag'], 'argument lists'),
-            ('cli_changes', [['--flag']], [['--flag'], ['--flag']], 'duplicate cli_changes'),
+            ('cli_changes', [['two words', '']], ['--flag'], 'argument lists'),
+            ('cli_changes', [[]], [['--flag'], []], 'B1: cli_changes allows one changed argument list per bead'),
+            ('cli_changes', [['--flag']], [['--flag'], ['--flag']], 'one changed argument list per bead'),
             ('cli_changes', [['--flag']], [[1]], 'argument lists'),
             ('cli_changes', [['']], [['\x00']], 'NUL'),
         ):
@@ -405,11 +406,13 @@ class PlannerSchema2Tests(unittest.TestCase):
         requests = {'declaration': {'Declaration': 'func Read()'}}
         for error in (subprocess.TimeoutExpired('go', 60), subprocess.CalledProcessError(1, 'go')):
             with self.subTest(error=error), patch.object(preflight.subprocess, 'run', side_effect=error):
-                with self.assertRaisesRegex(ValueError, 'Go syntax checker unavailable'):
+                # A host fault, not a fault in the plan: the planner runner must not spend its retry on it.
+                with self.assertRaisesRegex(preflight.CheckUnavailable, 'Go syntax checker unavailable'):
                     preflight.parse_go(requests)
         failed = subprocess.CalledProcessError(1, 'go', stderr='failed to initialize build cache\n')
         with patch.object(preflight.subprocess, 'run', side_effect=failed):
-            with self.assertRaisesRegex(ValueError, 'exit status 1.*: failed to initialize build cache$'):
+            with self.assertRaisesRegex(preflight.CheckUnavailable,
+                                        'exit status 1.*: failed to initialize build cache$'):
                 preflight.parse_go(requests)
         malformed = subprocess.CompletedProcess(['go'], 0, stdout='not JSON')
         with patch.object(preflight.subprocess, 'run', return_value=malformed):
@@ -940,14 +943,21 @@ class PlannerSchema2Tests(unittest.TestCase):
             with self.subTest(flag=flag):
                 self.reject(draft, 'Catalog limits must stay within 5 to 8', args=(flag, limit), checkout=checkout)
         five = copy.deepcopy(draft)
-        help_bead = five['beads'].pop()
-        cli_bead = five['beads'][-1]
-        cli_bead['title'] = 'Route batch and help invocations'
+        errors_bead = five['beads'].pop(3)
+        records_bead = five['beads'][2]
+        records_bead['title'] = 'Validate batch records and report reader or writer errors'
+        records_bead['criteria'].extend(errors_bead['criteria'])
+        records_bead['red']['tests'].extend(errors_bead['red']['tests'])
+        five['beads'][3]['needs'] = [records_bead['id']]
+        self.assertEqual(len(self.accept(five, checkout=checkout)['beads']), 5)
+        self.reject({**five, 'beads': five['beads'][1:]}, 'requires 5 to 8 beads', checkout=checkout)
+        two_lists = copy.deepcopy(draft)
+        help_bead = two_lists['beads'].pop()
+        cli_bead = two_lists['beads'][-1]
         cli_bead['criteria'].extend(help_bead['criteria'])
         cli_bead['red']['tests'].extend(help_bead['red']['tests'])
         cli_bead['cli_changes'].extend(help_bead['cli_changes'])
-        self.assertEqual(len(self.accept(five, checkout=checkout)['beads']), 5)
-        self.reject({**five, 'beads': five['beads'][1:]}, 'requires 5 to 8 beads', checkout=checkout)
+        self.reject(two_lists, 'C5: cli_changes allows one changed argument list per bead', checkout=checkout)
         extra = [bead(f'C{i}', f'file{i}.go', red={'tests': [f'TestExtra{i}'], 'missing_symbols': []})
                  for i in range(7, 10)]
         self.accept({**draft, 'beads': draft['beads'] + extra[:2]}, checkout=checkout)

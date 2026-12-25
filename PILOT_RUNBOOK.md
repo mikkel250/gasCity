@@ -66,6 +66,25 @@ Follow [charter §9](gas_city_software_factory_setup_brief.md#9-failure-handling
 - The planner can split, deduplicate, or propose fix and integration beads within the approved scope. Keep replacement lineage and the existing attempt budget. Stop the bead and its dependents when the qualified gate policy says to stop; do not create a new bead to repeat the same work with a fresh budget.
 - Escalate changes to an approved spec, accepted tests, gates or profiles to the owner, along with any operator hard stop. On a provider or quota error, stop dispatch and preserve the evidence; do not switch models or providers. Follow the separate acknowledgement and recovery steps below before any resume.
 
+### Plan a batch
+
+The [planner runner](infra/planner/README.md#planner-runner) makes one `composer-2.5` call on the included Cursor allowance, in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
+
+```sh
+mkdir -p ~/.local/state/gascity/planner
+IMAGE=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q city)")
+python3 infra/planner/runner.py \
+  --repo /path/to/gascity-catalog-pilot \
+  --base-commit 2aff2b21b6a5fb9d9b192013db169ab83738b9b6 \
+  --spec infra/planner/specs/catalog-batch-v1.md \
+  --image "$IMAGE" --login-volume gascity-factory-clean-v1_city-home \
+  --output ~/.local/state/gascity/planner/"$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+Use the login volume of the [current factory](FACTORY_SETUP.md#current-factory). Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
+
+The runner retries once, and only when the answer is not valid JSON or fails preflight. After a timeout, a nonzero CLI exit, a wrong reported model or a non-login key source, keep the output directory, treat it as a provider failure and don't rerun to get past it. If the live planner is refused twice, the [roadmap fallback](docs/plans/frontier/roadmap-phase-1b.md#what-can-wait) is the hand-written plan, and the planner build item stays open.
+
 ### Gate canaries
 
 Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes, and take about five minutes:
