@@ -1,0 +1,26 @@
+{
+  "version": "2026-12-25",
+  "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "retrieved": "2026-12-25",
+  "unit": "USD per million tokens, first-party Claude API, standard tier and speed",
+  "us_inference_multiplier": 1.1,
+  "models": {
+    "claude-haiku-5-5": {
+      "long_prompt_over_tokens": 100000,
+      "short_prompt": {
+        "input": 0.1,
+        "output": 0.5,
+        "cache_write_5m": 0.125,
+        "cache_write_1h": 0.2,
+        "cache_read": 0.01
+      },
+      "long_prompt": {
+        "input": 0.5,
+        "output": 2.5,
+        "cache_write_5m": 0.625,
+        "cache_write_1h": 1.0,
+        "cache_read": 0.05
+      }
+    }
+  }
+}
