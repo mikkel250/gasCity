@@ -265,13 +265,29 @@ class RedRules(JudgeCase):
             del plan['beads'][5]
         plan = changed_plan(self, fold)
         # The accepted C5 test and implementation know nothing of --help, and nothing at red can show it.
+        # Preflight may refuse the plan first, so only the check and its class are fixed here.
         _, red, green = CHAIN.beads['C5']
         for stage, commit in (('red', red), ('green', green)):
             with self.subTest(stage):
-                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan',
-                             'one changed argument list per bead', 'infrastructure')
-        # The same plan's other beads are judged as before.
-        self.assertEqual(self.judge('C2', 'red', CHAIN.beads['C2'][1], plan=plan)['result'], 'pass')
+                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan', result='infrastructure')
+
+    def test_judge_refuses_two_argument_lists_without_preflight(self):
+        # The judge's own rule, for a plan that preflight accepted.
+        original = bead_judge.preflight.preflight_schema2
+
+        def accepted(*args, **kwargs):
+            plan, *rest = original(*args, **kwargs)
+            bead, = (bead for bead in plan['beads'] if bead['id'] == 'C5')
+            bead['cli_changes'] = [*bead['cli_changes'], ['--help']]
+            return plan, *rest
+        _, red, green = CHAIN.beads['C5']
+        with mock.patch.object(bead_judge.preflight, 'preflight_schema2', accepted):
+            for stage, commit in (('red', red), ('green', green)):
+                with self.subTest(stage):
+                    self.refused(self.judge('C5', stage, commit), 'input:plan', 'one changed argument list per bead',
+                                 'infrastructure')
+            # A bead that changes no argument list is judged as before.
+            self.assertEqual(self.judge('C2', 'red', CHAIN.beads['C2'][1])['result'], 'pass')
 
     def test_one_timeout_is_not_blamed_on_the_commit(self):
         # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
