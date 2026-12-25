@@ -240,6 +240,12 @@ class PublisherTests(Fixture):
         self.refused('bundle_timeout', sha)
         self.scan.assert_not_called()
 
+    def test_file_of_exactly_the_size_limit_is_accepted(self):
+        (self.repo / 'main.go').write_text(MAIN + '//' + 'x' * (pub.TEXT_LIMIT - len(MAIN) - 3) + '\n')
+        self.assertEqual((self.repo / 'main.go').stat().st_size, pub.TEXT_LIMIT)
+        result = self.run_publisher(self.commit('fixture'), publish=False)
+        self.assertEqual((result['reason'], result['state']), ('pass', 'checked'), result)
+
     def test_exported_object_identity_must_match(self):
         sha = self.commit('fixture')
         self.sandbox.side_effect = None
@@ -1236,6 +1242,14 @@ func init() {
         # On its own the forged tip run is a pass. The control run gives it away: it exits 0 as well.
         pub.check_events(body[:int(tip_size)], ['TestSynthetic', *(f'TestB{n}' for n in range(1, 6))])
         self.assertEqual((tip, control), (b'0', b'0'))
+
+    def test_file_larger_than_the_rehearsal_limit_is_accepted(self):
+        # 8 KiB was the rehearsal's limit per file; a batch file may be up to 64 KiB.
+        text = 'package main\n\nvar b5 = 5\n' + ''.join(f'\n// Line {n} of a long comment.\n' for n in range(700))
+        self.assertTrue(16 * 1024 < len(text) < pub.TEXT_LIMIT)
+        self.amend_tip('b5.go', text)
+        result = self.run_batch('--expect-base-pass')
+        self.assertEqual((result['reason'], result['state']), ('pass', 'checked'), result)
 
     def test_failure_in_a_later_test_file_is_refused(self):
         self.amend_tip('b5_test.go', TEST.replace('Synthetic', 'B5').replace('{}', '{ t.Fail() }'))

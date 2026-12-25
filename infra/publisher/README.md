@@ -110,7 +110,10 @@ Limits of these checks:
   mostly outside three-letter same-case words. Measured on generated values, it
   refuses nearly all hex, about 95% of base62 and base64 and about 90% of
   base32 tokens of 32 characters, and no letters-only token. A secret split
-  across strings or lines is not detected. Human review covers both.
+  across strings or lines is not detected. Human review covers both. It can
+  also refuse ordinary text: on this repository's rehearsal fixtures it flags
+  no Go file, but three other files for a slash-separated path that contains a
+  date or a port number.
 - The factory's own gates do not apply the publisher's added secret rules, so
   a batch can pass them and be refused here.
 
@@ -179,8 +182,9 @@ For the Catalog target:
   and each ruleset behind them. It needs an `update` and a `deletion` rule, no
   `creation` rule, no fork-sync exception, and for each ruleset: active,
   defined on the fork itself, an empty bypass list, and no bypass for the
-  publishing account. Anything else, including a field GitHub does not show, is
-  `ruleset_unverified`. The publisher never changes a ruleset.
+  publishing account. Anything else, including a missing ruleset or a field
+  GitHub does not show, is `ruleset_unverified`; a request that fails for
+  another reason is `transport_error`. The publisher never changes a ruleset.
 - The PR body lists the run ID, profile, config and plan hashes, base and
   candidate, the oracle pass count, each bead's test and implementation commits
   with its risk rating and flags, and the items that need human review. Every

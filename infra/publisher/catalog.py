@@ -145,7 +145,7 @@ def bundle_objects(data):
     stream = io.BytesIO(batch)
     objects = {}
     while header := stream.readline(64):
-        match = re.fullmatch(rb'([0-9a-f]{40}) (commit|tree|blob) ([0-9]{1,4})\n', header)
+        match = re.fullmatch(rb'([0-9a-f]{40}) (commit|tree|blob) ([0-9]{1,5})\n', header)
         if not match or len(objects) >= MAX_OBJECTS or match[1] in objects:
             raise Refused('invalid_bundle')
         size = int(match[3])
