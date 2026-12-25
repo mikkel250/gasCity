@@ -1,0 +1,119 @@
+{
+ "schema": 1,
+ "task": "D5",
+ "cases": [
+  {
+   "id": "reported-log-history",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:05:00Z SHIP AB-123 4 W1\n2026-03-01T10:05:00Z RECV AB-123 20 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:05:00Z SHIP W1 -4 6 0\n2026-03-01T10:05:00Z RECV W1 +20 26 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "reported-log-balance",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:05:00Z SHIP AB-123 4 W1\n2026-03-01T10:05:00Z RECV AB-123 20 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 26 0 26\n",
+   "stderr": ""
+  },
+  {
+   "id": "same-instant-two-warehouses",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:00:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W2 +5 5 0\n2026-03-01T10:00:00Z RECV W1 +7 7 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "same-instant-find",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:00:00Z RECV AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 5 W2\n2: 2026-03-01T10:00:00Z RECV AB-123 7 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "move-source-first",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z MOVE AB-123 3 W2>W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W2 +5 5 0\n2026-03-01T10:01:00Z MOVE W2 -3 2 0\n2026-03-01T10:01:00Z MOVE W1 +3 3 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "same-instant-hold-cycle",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:00Z RELEASE AB-123 4 W1 id=h1\n2026-03-01T10:00:00Z SHIP AB-123 9 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +9 9 0\n2026-03-01T10:00:00Z HOLD W1 0 9 4\n2026-03-01T10:00:00Z RELEASE W1 0 9 0\n2026-03-01T10:00:00Z SHIP W1 -9 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "same-instant-two-skus",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV ZZ-900 1 W1\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n2026-03-01T10:00:00Z ADJUST AB-123 -1 W1\n2026-03-01T10:00:00Z ADJUST AB-123 +5 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +2 2 0\n2026-03-01T10:00:00Z ADJUST W1 -1 1 0\n2026-03-01T10:00:00Z ADJUST W1 +5 6 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "report-unchanged",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:05:00Z SHIP AB-123 4 W1\n2026-03-01T10:05:00Z RECV AB-123 20 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=30 shipped=4 adjusted=0 moved=0\n",
+   "stderr": ""
+  }
+ ]
+}
