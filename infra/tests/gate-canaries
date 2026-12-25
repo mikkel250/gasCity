@@ -248,8 +248,10 @@ HOST_CASES = [
          test='test_catalog_publisher.ScannerTests.test_timeout_failure_empty_skipped_or_malformed_scan'),
     Case('secret-scan', 'unscanned-bytes', 'scanner_failed',
          test='test_catalog_publisher.BoundaryTests.test_scanner_must_report_every_byte'),
-    # The audit accepts split-token as a risk for human review; the rest should close.
-    *(Case('secret-scan', name, 'secret_found', 'F12', ACCEPTED) for name in host_cases.SECRETS_MISSED),
+    # The publisher's own rules refuse these after Gitleaks passes them. The audit
+    # accepts split-token as a risk for human review.
+    *(Case('secret-scan', name, 'secret_found', 'F12', ACCEPTED if name == 'split-token' else '')
+      for name in host_cases.SECRETS_MISSED),
 
     Case('publisher', 'good-bundle', ACCEPTED, test=PUBLISHER_DOCKER + 'test_clean_control_offline'),
     Case('publisher', 'empty-bundle', 'invalid_bundle'),
@@ -267,7 +269,7 @@ HOST_CASES = [
     Case('publisher', 'skipped-test', 'integration_failed',
          test=PUBLISHER_DOCKER + 'test_skipped_test_is_not_a_pass'),
     Case('publisher', 'failing-test', 'integration_failed', test=PUBLISHER_DOCKER + 'test_integration_failure'),
-    Case('publisher', 'forged-test2json', 'integration_failed', 'F9', ACCEPTED),
+    Case('publisher', 'forged-test2json', 'integration_failed', 'F9'),
 ]
 
 

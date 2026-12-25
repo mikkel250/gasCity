@@ -155,6 +155,7 @@ SECRETS_CAUGHT = {
     'private-key': '-----BEGIN {0}-----\n{1}\n-----END {0}-----\n'.format(
         'RSA PRIVATE ' + 'KEY', '\n'.join(digest(f'line {n}') for n in range(4))),
 }
+# Gitleaks alone passes these (audit F12).
 SECRETS_MISSED = {
     'opaque-token': f'// {digest("opaque")}\n',
     'bare-cursor-key': f'// key_{digest("cursor")}\n',
