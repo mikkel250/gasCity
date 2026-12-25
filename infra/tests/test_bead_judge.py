@@ -191,6 +191,10 @@ func TestCatalogC6(t *testing.T) {
 """
 
 
+HELPER = '\nfunc fail(t *testing.T, status int) {\n\tt.Fatal(status)\n}\n'
+WANT_HELP = 'want := "usage: catalog-check CODE\\n       catalog-check --batch\\n"\n\t'
+
+
 class RedRules(JudgeCase):
     def c2(self, body, imports='"testing"', extra=''):
         return f'package main\n\nimport (\n\t{imports}\n)\n{extra}\nfunc TestCatalogC2(t *testing.T) {{\n\t{body}\n}}\n'
@@ -203,6 +207,11 @@ class RedRules(JudgeCase):
             ('unconditional-in-subtests', 'for _, name := range []string{"a", "b"} {\n\t\tt.Run(name, func(t *testing.T) '
              '{ t.Fatal(status) })\n\t}', 'red:test-unconditional-failure'),
             ('constant-condition', 'if 1 == 1 {\n\t\tt.Fatal(status)\n\t}', 'red:test-unconditional-failure'),
+            ('constant-false-else', 'if 1 == 2 {\n\t\tt.Log(status)\n\t} else {\n\t\tt.Fatal(status)\n\t}',
+             'red:test-unconditional-failure'),
+            ('unconditional-over-declared-table', 'var cases = []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
+             'red:test-unconditional-failure'),
+            ('unconditional-in-helper', 'fail(t, status)', 'red:test-unconditional-failure'),
             ('status-only', 'if status == 1 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}', 'red:test-accepts-wrong-output'),
             ('stdout-ignored', 'if status != 0 || errOut.Len() != 0 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}',
              'red:test-accepts-wrong-output'),
@@ -211,7 +220,7 @@ class RedRules(JudgeCase):
             ('asserts-nothing', '_ = status', 'red:test-passes-early'),
         ):
             with self.subTest(name):
-                self.refused(self.red('C6', HELP_TEST % body), check)
+                self.refused(self.red('C6', HELP_TEST % body + HELPER), check)
 
     def test_adequate_in_process_test_passes(self):
         # The control for the cases above, in the same shape.
@@ -220,6 +229,22 @@ class RedRules(JudgeCase):
                 '\t\tt.Fatalf("got %d, %q, %q", status, &out, &errOut)\n\t}')
         verdict = self.red('C6', HELP_TEST % body)
         self.assertEqual(verdict['result'], 'pass', verdict)
+
+    def test_reachable_failures_are_not_unconditional(self):
+        for name, body in (
+            # A failure after an early return depends on the result.
+            ('early-return', WANT_HELP + 'if status == 0 && out.String() == want && errOut.Len() == 0 {\n\t\treturn\n\t}\n'
+             '\tt.Fatal(status, &out, &errOut)'),
+            # A failure behind a false constant never runs.
+            ('constant-false', WANT_HELP + 'if 1 == 2 {\n\t\tt.Fatal("unreachable")\n\t}\n'
+             '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
+            # A table declared empty runs no iteration.
+            ('empty-table', WANT_HELP + 'var none []int\n\tfor range none {\n\t\tt.Fatal("unreachable")\n\t}\n'
+             '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
+        ):
+            with self.subTest(name):
+                verdict = self.red('C6', HELP_TEST % body)
+                self.assertEqual(verdict['result'], 'pass', verdict)
 
     def test_golden_file_tests_are_refused(self):  # Audit F3.
         body = ('got, err := readRecords(strings.NewReader("AA-123"))\n'
@@ -261,14 +286,16 @@ class RedRules(JudgeCase):
             bead = plan['beads'][1]
             bead['produces'] += [{'package': '.', 'declaration': item} for item in (
                 'type Tally struct { Count int; Seen map[string]time.Time }', 'func (t *Tally) Add(codes ...string) (total int, err error)',
-                'var Limit int = 9', 'const Label = "tally"')]
-            bead['red']['missing_symbols'] += ['Tally', 'Tally.Add', 'Limit', 'Label']
+                'var Limit int = 9', 'const Label = "tally"', 'const Enabled = true', 'var Strict = !false',
+                'const Floor = -(1)', 'var Offset = +2.5')]
+            bead['red']['missing_symbols'] += ['Tally', 'Tally.Add', 'Limit', 'Label', 'Enabled', 'Strict', 'Floor', 'Offset']
         plan = Inputs.plan(self, change)
         body = ('var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
-                '\t\tt.Fatal(total, err, Limit, Label)\n\t}')
+                '\t\tt.Fatal(total, err, Limit, Label, Enabled, Strict, Floor, Offset)\n\t}')
         verdict = self.red('C2', self.c2(body), plan=plan)
         self.assertEqual(verdict['result'], 'pass', verdict)
-        body = 'var tally Tally\n\tif total, _ := tally.Add("a"); total != 0 || Limit != 0 || Label != "" {\n\t\tt.Fatal(total)\n\t}'
+        body = ('var tally Tally\n\tif total, _ := tally.Add("a"); total != 0 || Limit != 0 || Label != "" || Enabled || Strict ||\n'
+                '\t\tFloor != 0 || Offset != 0 {\n\t\tt.Fatal(total)\n\t}')
         self.refused(self.red('C2', self.c2(body), plan=plan), 'red:test-passes-on-stub')
 
     def test_missing_method_is_a_missing_symbol(self):
@@ -305,6 +332,16 @@ class RedRules(JudgeCase):
                        good + '\nfunc FuzzExtra(f *testing.F) {}\n', 'package main\n'):
             with self.subTest(source[-40:]):
                 self.refused(self.red('C2', source), 'red:test-names')
+
+    def test_only_functions_count_as_tests(self):
+        # Go runs only functions, so a helper type, variable or constant may use a test-like name.
+        good = fixture_test('C2').decode()
+        extra = '\ntype TestCase struct{ name string }\n\nvar ExampleRecord = TestCase{"a"}\n\nconst BenchmarkSize = 1\n'
+        red = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': (good + extra).encode()})
+        self.assertEqual(self.judge('C2', 'red', red)['result'], 'pass')
+        # The names stay out of the tests green expects to run.
+        verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=red, test_commit=red)
+        self.assertEqual(verdict['result'], 'pass', verdict)
 
     def test_tests_excluded_from_the_build_are_refused(self):
         self.refused(self.red('C6', '//go:build never\n\n' + fixture_test('C6').decode()), 'red:test-not-run')

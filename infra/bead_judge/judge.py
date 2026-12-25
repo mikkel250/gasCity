@@ -138,6 +138,7 @@ class Commit:
     entries: dict = field(default_factory=dict)  # path: (mode, object ID)
     files: dict = field(default_factory=dict)    # path: bytes
     go: dict = field(default_factory=dict)       # path: package name and declared symbols
+    functions: dict = field(default_factory=dict)  # path: top-level function names
 
     def changes(self, other):
         return {path for path in self.entries.keys() | other.entries.keys()
@@ -496,6 +497,7 @@ class Judge:
                 refuse('syntax', f'{path!r} does not parse', self.findings[path]['error'])
             if not self.findings[path]['formatted']:
                 refuse('format', f'{path!r} is not formatted with gofmt')
+        commit.functions = {path: self.findings[path]['functions'] for path in paths}
         source = self.export(commit, commit.owner)
         try:
             commit.go = preflight.parse_go({path: {'Path': str(source / path)} for path in paths})
@@ -504,7 +506,8 @@ class Judge:
 
     @staticmethod
     def declared_tests(commit, path):
-        return [name for name in commit.go[path]['symbols'] if preflight.go_test_func_name(name)]
+        # Go runs only functions, so a type or variable named like a test is not one.
+        return [name for name in commit.functions[path] if preflight.go_test_func_name(name)]
 
     def expected_tests(self, commit):
         return {(self.package(path), name) for path in commit.go if path.endswith('_test.go')
@@ -525,16 +528,16 @@ class Judge:
             refuse('scope', f'{self.test_file!r} already exists')
         self.load_files(commit)
         self.inspect(commit)
-        symbols = commit.go[self.test_file]['symbols']
+        functions = commit.functions[self.test_file]
         for name in ('TestMain', 'init'):
-            if name in symbols:
+            if name in functions:
                 refuse('test-setup', f'the test file must not define {name}')
         if position := self.findings[self.test_file]['skip']:
             refuse('test-skip', f'{position}: the test file must not call Skip')
         if position := self.findings[self.test_file]['unconditional']:
             refuse('test-unconditional-failure', f'{position}: the test fails whatever the code returns')
         planned = sorted(self.bead['red']['tests'])
-        runnable = sorted(name for name in symbols
+        runnable = sorted(name for name in functions
                           if name.startswith(('Benchmark', 'Example', 'Fuzz')) or preflight.go_test_func_name(name))
         if runnable != planned:
             refuse('test-names', f'expected exactly the planned tests {planned}, found {runnable}')
