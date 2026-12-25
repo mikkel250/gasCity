@@ -756,8 +756,8 @@ class DockerCanaries(Fixture):
         self.assertRegex(verdict['check'], r'^green:')
 
     def test_memory_hog_is_infrastructure_not_a_failed_implementation(self):
-        # The kernel kills the test binary, a child of the judge, and the judge reads a killed
-        # test as a failed one. The container's own record of the kill must win.
+        # The kernel kills the test binary itself. The judge reports that as infrastructure, and
+        # the container's record of the kill says the same. Through the whole command.
         steps = self.steps()
         steps[1]['code.go'] += (b'\nvar lineageCanaryHog = hogMemory()\n\nfunc hogMemory() [][]byte {\n'
                                 b'\tvar hog [][]byte\n\tfor i := 0; i < 4096; i++ {\n'
@@ -767,6 +767,39 @@ class DockerCanaries(Fixture):
         commits = self.build(steps)
         self.refused('judge_infrastructure', 3, commits[-1],
                      dict(bead='C1', stage='green', commit=commits[1], judged=1))
+        self.assertEqual(containers(f'org.gascity.lineage.pid={os.getpid()}'), [])
+
+    def test_out_of_memory_in_a_program_the_test_runs_is_infrastructure_not_a_failed_test(self):
+        # The accepted C5 test runs the built program. When the kernel kills that program the test
+        # reports "run: signal: killed" and the judge blames the commit. Only the container's own
+        # record of the kill keeps the candidate from being refused for the host's limit. This
+        # judges C5 alone; through the command the nine judgements before it would run first.
+        parent, red, green = CHAIN.beads['C5']
+        entry = b'\t\tos.Exit(runBatch(os.Stdin, os.Stdout, os.Stderr))\n'
+        main = self.repo.read(green, 'main.go')
+        self.assertEqual(main.count(entry), 1)
+        hog = (b'\t\thog := make([][]byte, 0, 4096)\n\t\tfor len(hog) < cap(hog) {\n'
+               b'\t\t\tblock := make([]byte, 1<<20)\n\t\t\tfor i := range block {\n\t\t\t\tblock[i] = 1\n\t\t\t}\n'
+               b'\t\t\thog = append(hog, block)\n\t\t}\n')
+        commit = self.repo.commit([red], {'main.go': main.replace(entry, hog + entry)})
+        self.arguments(commit)
+        files = {**lineage.judge_files(), 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN}
+        started, result, bounded_output = [], dict(judged=0), lineage.bounded_output
+
+        def start(*arguments):
+            started.append(bounded_output(*arguments))
+            return started[-1]
+        with mock.patch.object(lineage, 'bounded_output', side_effect=start), \
+                self.assertRaises(lineage.Refused) as refusal:
+            lineage.judge(files, digest(PLAN), parent, red, dict(bead='C5', stage='green', parent=red, commit=commit),
+                          result)
+        self.assertEqual((refusal.exception.reason, refusal.exception.status), ('judge_infrastructure', 3), result)
+        self.assertEqual((result['judged'], result['bead'], result['commit']), (0, 'C5', commit))
+        # The judge alone called it a failed test. If it ever reports the kill itself, this canary
+        # no longer shows that the container's record is what protects the candidate.
+        (status, out, _), = started
+        self.assertEqual((status, json.loads(out)['result'], json.loads(out)['check']),
+                         (10, 'quality', 'green:test:TestCatalogC5'), out)
         self.assertEqual(containers(f'org.gascity.lineage.pid={os.getpid()}'), [])
 
     def test_scratch_or_memory_exhaustion_is_infrastructure(self):
