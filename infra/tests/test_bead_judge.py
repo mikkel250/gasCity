@@ -753,6 +753,25 @@ class PublisherRules(JudgeCase):
         commit = self.repo.git('commit-tree', tree, '-p', red, data=b'Submodule\n')
         self.refused(self.judge('C2', 'green', commit), 'green:file-mode')
 
+    def test_limits_match_the_publisher(self):
+        # The judge keeps its own copies, so that it needs nothing from the publisher to run.
+        source = inspect.getsource(publisher)
+        self.assertEqual(bead_judge.OBJECT_LIMIT, publisher.TEXT_LIMIT)
+        self.assertIn(f"re.search(rb'{bead_judge.UNPUBLISHABLE.pattern.decode()}', raw)", source)
+        self.assertIn(f' -timeout={bead_judge.SUITE_TIMEOUT} ', publisher.INTEGRATE)
+        self.assertIn(f'else {bead_judge.SUITE_OUTPUT_LIMIT // 1024} * 1024\n', source)
+
+    def test_tree_that_repeats_a_directory_is_refused(self):
+        # Three small objects name 40,000 files.
+        _, red, _ = CHAIN.beads['C2']
+        blob = self.repo.git('hash-object', '-w', '--stdin', data=b'x\n')
+        tree = self.repo.git('mktree', data=f'100644 blob {blob}\tfile\n'.encode())
+        for _ in range(2):
+            tree = self.repo.git('mktree', data=''.join(f'040000 tree {tree}\t{n:03}\n' for n in range(200)).encode())
+        listing = self.repo.git('ls-tree', red) + f'\n040000 tree {tree}\tdeep\n'
+        commit = self.repo.git('commit-tree', self.repo.git('mktree', data=listing.encode()), '-p', red, data=b'Many\n')
+        self.refused(self.judge('C2', 'green', commit), 'green:tree-size')
+
     def test_malformed_commit_is_refused(self):
         parent, red, _ = CHAIN.beads['C2']
         raw = subprocess.run(['git', 'cat-file', 'commit', red], cwd=self.repo.path, check=True, capture_output=True,
@@ -816,11 +835,7 @@ class GitState(JudgeCase):  # Audit F7.
 
 class Inputs(JudgeCase):
     def plan(self, change):
-        plan = json.loads(PLAN.read_text())
-        change(plan)
-        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'plan.json'
-        path.write_text(json.dumps(plan))
-        return path
+        return changed_plan(self, change)
 
     def infrastructure(self, check, reason=None, bead='C2', **kwargs):
         self.refused(self.judge(bead, 'red', CHAIN.beads['C2'][1], **kwargs), check, reason, 'infrastructure')
@@ -852,10 +867,19 @@ class Inputs(JudgeCase):
         self.infrastructure('input:parent', parent=unrelated)
         blob = self.repo.git('rev-parse', f'{SEED}:main.go')
         self.infrastructure('input:git', parent=blob)
+        # Six beads put at most ten commits between the base and a parent.
+        tip = SEED
+        for number in range(11):
+            tip = self.repo.commit([tip], {}, f'Step {number}')
+        self.infrastructure('input:parent', 'short linear chain', parent=tip)
 
     def test_broken_parent_suite_is_infrastructure(self):
         broken = self.repo.commit([SEED], {'main.go': (ROOT / 'pilot/main.go').read_bytes().replace(b'return 2', b'return 3')})
         self.refused(self.red('C2', fixture_test('C2'), parent=broken), 'red:parent-suite', result='infrastructure')
+        # Too much output is the worker's fault only when the judged commit prints it.
+        noise = '\nfunc init() {\n\tfor range 9000 {\n\t\tos.Stdout.WriteString("a line of about forty characters here\\n")\n\t}\n}\n'
+        noisy = self.repo.commit([SEED], {'main.go': (ROOT / 'pilot/main.go').read_bytes() + noise.encode()})
+        self.refused(self.red('C2', fixture_test('C2'), parent=noisy), 'red:parent-suite', 'bytes', 'infrastructure')
 
     def test_plan_that_cannot_be_stubbed_is_infrastructure(self):
         def change(plan):
@@ -865,25 +889,37 @@ class Inputs(JudgeCase):
                         item['declaration'] = 'func readRecords(input nowhere.Reader) ([]string, error)'
         self.infrastructure('infra:gosource', plan=self.plan(change))
 
+        def unknown_type(plan):
+            for bead in plan['beads']:
+                for item in bead['produces'] + bead['consumes']:
+                    item['declaration'] = item['declaration'].replace('readRecords(input io.Reader)', 'readRecords(input Reader)')
+        self.infrastructure('input:plan', 'do not compile', plan=self.plan(unknown_type))
+
+    def test_judgement_has_one_deadline(self):
+        with mock.patch.object(bead_judge, 'JUDGEMENT_SECONDS', 2):
+            verdict = self.judge('C2', 'red', CHAIN.beads['C2'][1])
+        self.refused(verdict, 'infra:deadline', result='infrastructure')
+        self.assertLess(verdict['seconds'], 10)
+
     def test_resource_and_unexpected_errors_are_infrastructure(self):
         red = CHAIN.beads['C2'][1]
         with mock.patch.object(bead_judge.Judge, 'red', side_effect=ZeroDivisionError('bug')):
             self.infrastructure('infra:error', 'ZeroDivisionError')
         original = bead_judge.run
 
-        def fail(command, **kwargs):
-            if 'test' in command:
-                return 1, b'', b'write /tmp/x: no space left on device\n'
-            return original(command, **kwargs)
-        with mock.patch.object(bead_judge, 'run', side_effect=fail):
-            self.refused(self.judge('C2', 'red', red), 'infra:test-run', result='infrastructure')
-
-        def killed(command, **kwargs):
-            if '-gcflags=-e' in command:
-                return 1, b'', b'# catalog\ncompile: signal: killed\n'
-            return original(command, **kwargs)
-        with mock.patch.object(bead_judge, 'run', side_effect=killed):
-            self.refused(self.judge('C2', 'red', red), 'infra:build', result='infrastructure')
+        # Each fake result would otherwise read as a fault in the source: a vet refusal, a suite
+        # that ran nothing, and two compile errors.
+        full = b'write /tmp/x: no space left on device\n'
+        for name, flag, result, check in (
+            ('suite-resource', '-json', (1, b'{"Action":"build-fail"}\n', full), 'infra:test-run'),
+            ('suite-nothing-ran', '-json', (1, b'', b'exit status 1\n'), 'infra:test-run'),
+            ('compile-resource', '-gcflags=-e', (1, b'', b'# catalog\n./main.go:1:1: ' + full), 'infra:build'),
+            ('compile-unexplained', '-gcflags=-e', (1, b'', b'# catalog\ncompile: signal: killed\n'), 'infra:build'),
+        ):
+            def fake(command, flag=flag, result=result, **kwargs):
+                return result if flag in command else original(command, **kwargs)
+            with self.subTest(name), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                self.refused(self.judge('C2', 'red', red), check, result='infrastructure')
 
 
 class Command(JudgeCase):
@@ -919,6 +955,30 @@ class Command(JudgeCase):
             out, _ = child.communicate(timeout=20)
             self.assertEqual((child.returncode, json.loads(out)['check']), (3, 'infra:interrupted'))
             self.assertEqual(os.listdir(temp), [])
+
+
+class Processes(unittest.TestCase):
+    def run_shell(self, script, **kwargs):
+        return bead_judge.run(['/bin/sh', '-c', script], cwd=tempfile.gettempdir(), env={'PATH': os.defpath}, **kwargs)
+
+    def test_leftover_process_cannot_hold_a_command_open(self):
+        started = time.monotonic()
+        self.assertEqual(self.run_shell('sleep 30 & echo done', seconds=20), (0, b'done\n', b''))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_stdin_can_stay_open(self):
+        self.assertEqual(self.run_shell('cat', seconds=5, stdin=b'a\n'), (0, b'a\n', b''))
+        self.assertEqual(self.run_shell('read line; echo "$line"', seconds=5, stdin=b'a\n', hold_stdin=True), (0, b'a\n', b''))
+        with self.assertRaises(bead_judge.TimedOut):
+            self.run_shell('cat', seconds=1, stdin=b'a\n', hold_stdin=True)
+
+    def test_no_command_outlasts_the_deadline(self):
+        for until in (time.monotonic() + 0.5, time.monotonic() - 1):
+            started = time.monotonic()
+            with self.assertRaises(bead_judge.Deadline) as caught:
+                self.run_shell('sleep 20', seconds=20, until=until)
+            self.assertEqual((caught.exception.check, caught.exception.result), ('infra:deadline', 'infrastructure'))
+            self.assertLess(time.monotonic() - started, 5)
 
 
 class ModuleContents(unittest.TestCase):
