@@ -40,7 +40,8 @@ It saves `provider: "claude"`, `captured_at`, and `usedPercent` and `resetsAt`
 for `five_hour` and `weekly`, read from the `rate_limit_event`
 (`unifiedWindows.five_hour` and `.seven_day`: a `utilization` fraction and epoch
 seconds). It refuses if a window is missing or malformed, if `isUsingOverage` is
-anything but `false`, if the CLI reports an API key source, or if the call fails.
+anything but `false`, if `overageStatus` is anything but `rejected` (paid extra
+usage must be off), if the CLI reports an API key source, or if the call fails.
 So an exhausted window that makes the call fail gives no snapshot. Claude Code
 itself still loads the host user's settings and hooks, and writes its own
 transcript of the call under `~/.claude/projects/`. The call counts against the

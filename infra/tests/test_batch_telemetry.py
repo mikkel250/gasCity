@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -55,8 +56,9 @@ class BatchTelemetryTest(unittest.TestCase):
         self.assertIn('C3\tpass\t2\t-\t13.000\tnot_run\tpass\t2\t-\t13.000\tpass\ttie\n', out)
         self.assertIn('batch oracle: pass', out)
         self.assertIn('A vs B: 2 wins, 0 losses, 3 ties', out)
-        self.assertIn('quota (account-level estimate): 2.5 pp / 5 judged beads; average 0.5 pp/bead', out)
+        self.assertIn('; quota (account-level estimate): 2.5 pp / 5 judged beads; average 0.5 pp/bead', out)
         self.assertIn('quota (account-level estimate): 3.25 pp / 5 judged beads; average 0.65 pp/bead', out)
+        self.assertNotIn('usage:', out)
 
     def test_compare_blocked_and_unreached_without_oracle_inference(self):
         out = self.success('compare', self.clean, self.blocked)
@@ -414,12 +416,39 @@ class BatchTelemetryTest(unittest.TestCase):
                 self.assertEqual(total, {'input_tokens': 6, 'output_tokens': 12, 'cache_write_tokens': 35994,
                                          'cache_read_tokens': 29046, 'cost_usd': 0.00749586})
 
+    def test_usage_keeps_the_last_finished_record_of_a_message(self):
+        path = self.session('session.jsonl', self.reply(output_tokens=3), self.reply(output_tokens=4),
+                            self.reply(stop=None, output_tokens=1))
+        self.assertEqual(self.usage(path)['models']['claude-haiku-5-5']['output_tokens'], 4)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read any directory')
+    def test_usage_is_unavailable_when_subagent_transcripts_cannot_be_read(self):
+        main = self.session('logs/session.jsonl', self.reply())
+        subagents = self.session('logs/session/subagents/agent-a.jsonl', self.reply('msg-2')).parent
+        subagents.chmod(0)
+        self.addCleanup(subagents.chmod, 0o700)
+        for path in (main, self.root / 'logs'):
+            with self.subTest(path=path):
+                usage = self.usage(path)
+                self.assertEqual((usage['status'], usage['reason']),
+                                 ('unavailable', 'cannot read directory subagents'))
+
+    def test_claude_quota_snapshot_refuses_enabled_paid_overage(self):
+        output = self.root / 'snapshot.json'
+        for status in ('allowed', 'allowed_warning', None):
+            with self.subTest(status=status):
+                info = self.rate_limit_info() | {'overageStatus': status}
+                result = self.claude_snapshot(output, self.fake_claude(self.claude_stream(info)))
+                self.refusal(result, 'paid overage must be disabled')
+                self.assertFalse(output.exists())
+
     def test_usage_prices_each_request_by_prompt_length_cache_lifetime_and_geography(self):
         counts = {'output_tokens': 1_000_000, 'cache_read_input_tokens': 0,
                   'cache_creation_input_tokens': 2000,
                   'cache_creation': {'ephemeral_5m_input_tokens': 1000, 'ephemeral_1h_input_tokens': 1000}}
         for changes, cost in (({'input_tokens': 98_000}, 0.510125), ({'input_tokens': 98_001}, 2.5506255),
-                              ({'input_tokens': 98_000, 'inference_geo': 'us'}, 0.5611375)):
+                              ({'input_tokens': 98_000, 'inference_geo': 'us'}, 0.5611375),
+                              ({'input_tokens': 1, 'cache_read_input_tokens': 98_000}, 2.5065255)):
             with self.subTest(changes=changes):
                 path = self.session('session.jsonl', self.reply(**counts | changes))
                 self.assertAlmostEqual(self.usage(path)['cost_usd'], cost, places=9)

@@ -150,6 +150,8 @@ def claude_quota():
     limits = [event.get('rate_limit_info') for event in events if event.get('type') == 'rate_limit_event']
     require(limits and all(isinstance(info, dict) for info in limits), 'missing or malformed rate_limit_event')
     require(all(info.get('isUsingOverage') is False for info in limits), 'paid overage must not be in use')
+    # Any other status means paid extra usage would cover work past the included window.
+    require(all(info.get('overageStatus') == 'rejected' for info in limits), 'paid overage must be disabled')
     windows = limits[-1].get('unifiedWindows')
     snapshot = {'provider': 'claude', 'captured_at': utc_text(datetime.now(timezone.utc))}
     for name, key in CLAUDE_WINDOWS.items():
@@ -173,15 +175,23 @@ def load_prices():
     return parse_json(CLAUDE_PRICES.read_text(encoding='utf-8'))
 
 
+def jsonl_files(directory):
+    def refuse(error):
+        raise ValueError(f'cannot read directory {Path(error.filename).name}') from None
+    return sorted(Path(root) / name for root, _, names in os.walk(directory, onerror=refuse)
+                  for name in names if name.endswith('.jsonl'))
+
+
 def session_files(paths):
     """Expand directories, and add the subagent transcripts stored beside a session file."""
     found = {}
     for path in paths:
         if path.is_dir():
-            candidates = sorted(path.rglob('*.jsonl'))
+            candidates = jsonl_files(path)
             require(candidates, f'no JSONL files in {path.name}')
         else:
-            candidates = [path, *sorted((path.with_suffix('') / 'subagents').rglob('*.jsonl'))]
+            subagents = path.with_suffix('') / 'subagents'
+            candidates = [path, *(jsonl_files(subagents) if subagents.exists() else [])]
         found.update((candidate.resolve(), candidate) for candidate in candidates)
     return list(found.values())
 
