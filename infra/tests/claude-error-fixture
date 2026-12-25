@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Synthetic Claude Code startup failures only: never invokes a model.
+# Mount it as /opt/claude/claude, so Gas City sees the process name `claude`.
+set -euo pipefail
+if [[ $# == 1 ]]; then
+    case "$1" in
+        --version) echo offline-claude-error-fixture; exit 0 ;;
+        --help) exit 0 ;;
+    esac
+fi
+probe=/factory/provider-error-probe
+mode=$(<"$probe/mode")
+case "$mode" in
+    quota) message='Error: usage limit reached.' ;;
+    rate-limit) message='Error: HTTP 429 Too Many Requests.' ;;
+    model-unavailable) message='Error: model claude-haiku-5-5 is unavailable.' ;;
+    recovery) message= ;;
+    *) printf 'Unknown fixture mode: %s\n' "$mode" >&2; exit 2 ;;
+esac
+settings=
+for ((i = 1; i < $#; i++)); do
+    if [[ ${!i} == --settings ]]; then j=$((i + 1)); settings=${!j}; fi
+done
+# Flags and the pinned model and effort only; never the prompt or a session ID.
+# Credential variables by name, never by value.
+jq -nc --arg mode "$mode" --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm")" \
+    --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)$' | paste -sd ' ' - || true)" \
+    --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --args \
+    '{mode: $mode, role: $role, comm: $comm, credentials: ($credentials | split(" ")), at: $time,
+      argv: ($ARGS.positional | map(if test("^(--model|--effort|claude-haiku-5-5|low|medium|high|xhigh|max)$") then . else "[omitted]" end))}' \
+    -- "$@" >> "$probe/calls.jsonl"
+if [[ $mode == recovery ]]; then
+    # The pilot fixture reports a Cursor session-start hook through `gc prime`.
+    # Claude Code runs the SessionStart hooks from --settings instead.
+    gc() {
+        if [[ ${3:-} == hook && ${4:-} == --claim ]]; then
+            command gc "$@" | tee -a "$probe/claims.${GC_SESSION_ID:-unknown}.$$.jsonl"
+        elif [[ ${3:-} == prime ]]; then
+            cat >/dev/null
+            [[ -n $settings ]] || return 0
+            jq -r '.hooks.SessionStart[]?.hooks[]?.command' "$settings" | while IFS= read -r hook; do
+                printf '{"hook_event_name":"SessionStart","source":"startup"}\n' | sh -c "$hook"
+            done
+        else
+            command gc "$@"
+        fi
+    }
+    source /opt/guard-fixtures/cursor-agent-pilot-fixture
+    exit 0
+fi
+if [[ -f $probe/snapshot-before-error ]]; then
+    gc --city /factory/city session list --state all --json > "$probe/pre-error-sessions.json"
+    gc --city /factory/city bd list --all --limit 0 --json > "$probe/pre-error-beads.json"
+    printf '%s\n' "$mode" >> "$probe/injected-errors"
+fi
+printf '%s\n' "$message" >&2
+exit 1
