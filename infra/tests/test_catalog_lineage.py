@@ -755,6 +755,20 @@ class DockerCanaries(Fixture):
         verdict = self.refused('green_failed', 1, commits[-1], dict(bead='C1', stage='green', commit=commits[1], judged=1))
         self.assertRegex(verdict['check'], r'^green:')
 
+    def test_memory_hog_is_infrastructure_not_a_failed_implementation(self):
+        # The kernel kills the test binary, a child of the judge, and the judge reads a killed
+        # test as a failed one. The container's own record of the kill must win.
+        steps = self.steps()
+        steps[1]['code.go'] += (b'\nvar lineageCanaryHog = hogMemory()\n\nfunc hogMemory() [][]byte {\n'
+                                b'\tvar hog [][]byte\n\tfor i := 0; i < 4096; i++ {\n'
+                                b'\t\tblock := make([]byte, 1<<20)\n\t\tfor j := range block {\n'
+                                b'\t\t\tblock[j] = 1\n\t\t}\n\t\thog = append(hog, block)\n\t}\n'
+                                b'\treturn hog\n}\n')
+        commits = self.build(steps)
+        self.refused('judge_infrastructure', 3, commits[-1],
+                     dict(bead='C1', stage='green', commit=commits[1], judged=1))
+        self.assertEqual(containers(f'org.gascity.lineage.pid={os.getpid()}'), [])
+
     def test_scratch_or_memory_exhaustion_is_infrastructure(self):
         for constant, value in (('JUDGE_EXEC_SCRATCH', '8m'), ('JUDGE_MEMORY', '24m')):
             with self.subTest(constant=constant), mock.patch.object(lineage, constant, value):
