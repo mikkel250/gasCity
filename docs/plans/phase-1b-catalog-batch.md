@@ -1,14 +1,14 @@
 # Phase 1b kickoff: Catalog CLI batch
 
-Use the existing dependency-free Go Catalog CLI and the same frozen seed as the live help pilot (`2aff2b21b6a5fb9d9b192013db169ab83738b9b6`). Do not integrate the Phase 1a branches. This workload exercises both overlapping file ownership and independent work. It is the initial planner fixture, not an approved dispatch manifest.
+Use the existing dependency-free Go Catalog CLI and the same frozen seed as the live help pilot (`2aff2b21b6a5fb9d9b192013db169ab83738b9b6`). Do not integrate the Phase 1a branches. This workload exercises both overlapping file ownership and independent work. The plans below are offline fixtures, not approved dispatch manifests.
 
 ## Workload spec
 
-The existing `catalog-check CODE` command must continue to print a valid code and reject invalid input. Add `catalog-check --batch` to read one code per line from stdin. Validate the full stream and emit results without relying on external dependencies or data. An invalid record must not prevent later valid records from producing output. Diagnostics go to stderr with line numbers. Return 0 on success, 1 for invalid records or stream errors, and 2 for invalid command usage. Keep command behavior deterministic across empty input, LF, CRLF and a final line without a newline.
+[Catalog CLI batch v1](../../infra/planner/specs/catalog-batch-v1.md) defines R1–R8, including exact output and exit statuses. The [schema 2 fixture](../../infra/planner/catalog-batch-v2.json) covers all eight requirements. The [schema 1 fixture](../../infra/planner/catalog-batch.json) remains the input to the offline queue rehearsal. See [planner preflight](../../infra/planner/README.md) for validation and pack-rendering commands.
 
 ## Expected decomposition
 
-`Files` below are implementation paths. Test authors get a separate test-only scope; the implementation worker cannot edit accepted tests. The planner must be able to express these dependencies and produce one context pack per bead.
+`Files` below are implementation paths. Test authors get a separate test-only scope; the implementation worker cannot edit accepted tests. The schema 2 plan expresses these dependencies and renders one pack per bead for each of the two roles.
 
 | ID | Needs | Files | Acceptance and relevant context |
 |---|---|---|---|
