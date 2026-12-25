@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "D7",
+  "version": 1,
+  "class": "refactor-under-a-limit",
+  "scored": true,
+  "beads": 3,
+  "base_tree": "52390f4490bc566a0a3d444246d54a0ec28e192c",
+  "file_budget": 6,
+  "suite_sha256": "d17aa674bb42edf98767b5d9791416262b750431ae00d1db8ffc98bb6d11df5c",
+  "preserves_output": true
+}
