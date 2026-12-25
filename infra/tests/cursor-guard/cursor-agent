@@ -1,0 +1,77 @@
+#!/usr/bin/python3 -I
+"""Finite fake lifecycle tree. No account, agent or worktree operations."""
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+from time import monotonic
+
+state = Path('/factory/city/.gc/runtime/cursor-guard')
+if sys.argv[1:] in (['--help'], ['--version']):
+    assert not (state / 'inflight').exists()
+    sys.exit(0)
+
+
+def emit(name, **details):
+    with Path('/tmp/events').open('a') as out:
+        print(json.dumps(dict(name=name, pid=os.getpid(), sid=os.getsid(0), at=monotonic(), **details)), file=out)
+
+
+def linger(name):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    emit(name)
+    while True:
+        signal.pause()
+
+
+def on_term(*_):
+    if case == 'interrupted':
+        os.kill(os.getppid(), signal.SIGSTOP)
+    receipts = [json.loads(p.read_text()) for p in state.glob('*/incident.json')]
+    published = any(d['class'] == 'worker_wall_time_exceeded' and d['reaped_all'] is False for d in receipts)
+    emit('term', published=published)
+    if not os.fork():
+        os.setsid()
+        linger('late')
+    os._exit(0)
+
+
+# The worker must not be a second owner of the guard's seat.
+for fd in Path('/proc/self/fd').iterdir():
+    if fd.exists():
+        assert not fd.samefile(state / 'lock')
+case, = sys.argv[1:]
+emit('cli')
+if case.isdigit():
+    sys.exit(int(case))
+if case == 'release':
+    if not os.fork():
+        os.setsid()
+        signal.signal(signal.SIGUSR1, lambda *_: os._exit(0))
+        emit('helper')
+        signal.pause()
+    sys.exit(0)
+if case == 'term-failure':
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(1))
+    emit('ready')
+    while True:
+        signal.pause()
+if case == 'abandoned':
+    linger('ready')
+intermediate = os.fork()
+if not intermediate:
+    emit('intermediate')
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    if not os.fork():
+        linger('leaf')
+    linger('detached')
+os.waitpid(intermediate, 0)
+if case in ('orphan', 'failed-orphan', 'exit129-orphan'):
+    sys.exit({'orphan': 0, 'failed-orphan': 1, 'exit129-orphan': 129}[case])
+signal.signal(signal.SIGTERM, on_term)
+emit('ready')
+while True:
+    signal.pause()

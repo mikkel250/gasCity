@@ -20,12 +20,13 @@ cleanup() {
     printf 'Lifecycle exit %s: %s\n' "$rc" "$d"; exit "$rc"
 }
 trap cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM
-project=gascity-pilot-rehearsal
-docker compose -p "$project" -f compose.yaml -f infra/compose-bootstrap.yaml build city > "$d/build.log" 2>&1
-image=$(docker image inspect "$project-city" --format '{{.Id}}'); echo "$image" > "$d/image.txt"
-cid=$(docker run -d --network none --cap-drop ALL --security-opt no-new-privileges:true \
+image=$(bash infra/tests/cursor-guard/image); echo "$image" > "$d/image.txt"
+cid=$(docker create --pull never --init --network none --cap-drop ALL --security-opt no-new-privileges:true \
+    --mount "type=bind,source=$PWD/infra/tests/cursor-guard/test_pane.py,target=/test-pane.py,readonly" \
     --mount "type=bind,source=$PWD/infra/tests/cursor-agent-lifecycle-fixture,target=/opt/cursor-agent/cursor-agent,readonly" \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/test-input/cursor-guard,readonly" "$image")
+python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
+docker start "$cid" >/dev/null
 x() { docker exec "$cid" "$@"; }
 gc_test() { docker exec -w /factory/city "$cid" timeout -k 2 55 gc "$@"; }
 x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 --max-time 2 \
@@ -71,7 +72,7 @@ route > "$d/guarded-route.json"; jq -e --arg cmd "$p/cursor-guard" '.command==$c
 # Require a matching start record AND all four identities before signalling.
 processes() {
     docker exec -i "$cid" python3 - "$1" "$2" <<'PY'
-import json, sys, os, signal
+import json, sys
 from pathlib import Path
 p=Path('/factory/guard-lifecycle'); n=int(sys.argv[1]); action=sys.argv[2]
 calls=[json.loads(l) for l in (p/'calls.jsonl').read_text().splitlines()]
@@ -85,11 +86,9 @@ for name,obj in [('wrapper',c['wrapper']),('cli',c['cli']),('child',t['child']),
     states[name]=fields[0] if fields and fields[19]==obj['start'] else 'gone'
     if states[name] not in ('gone','Z','X'): live.append(name)
 print(json.dumps(states))
-if action=='term-wrapper':
-    assert len(live)==4
-    os.kill(c['wrapper']['pid'],signal.SIGTERM)
-elif action=='alive': assert len(live)==4
-else: assert not live, live
+if action=='alive':
+    assert len(live)==4 and t['child']['sid']==t['grandchild']['sid']!=c['wrapper']['sid']
+else: assert set(states.values())=={'gone'}, states
 PY
 }
 wait_start() {
@@ -99,6 +98,7 @@ wait_start() {
         (( SECONDS < until_time )) || { echo 'session did not start as expected' >&2; return 1; }; sleep 1
     done
     processes "$n" alive
+    x python3 -I /test-pane.py "$id"
 }
 check_stop() {
     local n=$1 started=$2
@@ -107,14 +107,9 @@ check_stop() {
     done
     (( SECONDS-started <= 60 )) || return 1
     printf '%s: %ss\n' "$n" "$((SECONDS-started))" >> "$d/stop-times.txt"
-    # The process may have exited on HUP: keep the current fail-closed policy.
+    # A native pane stop is no longer an isolated CLI HUP.
     x test ! -e "$city/.gc/runtime/cursor-guard/inflight"
-    if x test -e "$city/.gc/runtime/cursor-guard/hold"; then
-        x "$p/cursor-guard" status > "$d/stop-incident-$n.json"
-        token=$(jq -er 'select(.exit_code==129) | .id' "$d/stop-incident-$n.json")
-        x "$p/cursor-guard" clear "$token" --reason 'fixture terminal hangup inspected' > "$d/stop-ack-$n.txt"
-        x jq -e '.city.suspended == true' "$city/.gc/runtime/suspension-state.json" >/dev/null
-    fi
+    x test ! -e "$city/.gc/runtime/cursor-guard/hold"
 }
 quiesce_session() {
     local number=$1 label=$2 start=$SECONDS
@@ -126,8 +121,67 @@ quiesce_session() {
     fi
     check_stop "$number" "$start"
 }
+# A proxy that the worker starts is an ordinary descendant. Compare PID + start
+# ticks: the supervisor may start another shared proxy once this one is gone.
+worker_proxy_test() {
+    x bash -euc '
+        guard=$1/cursor-guard probe=$2 state=$3/.gc/runtime/cursor-guard name=$4 case=$5
+        start() { awk "{print \$22}" "/proc/$1/stat" 2>/dev/null || true; }
+        same() { test "$(start "$(jq -er ".$1.pid" "$probe/$case.json")")" = "$(jq -er ".$1.start" "$probe/$case.json")"; }
+        gone() { if same "$1"; then echo "$name: $1 survived" >&2; exit 1; fi; }
+        record() { jq -ce --arg case "$case" "select(.case == \$case)" "$probe/proxies.jsonl" > "$probe/$case.json" 2>/dev/null; }
+        if [[ $case == exit-0 ]]; then
+            rc=0; timeout --preserve-status 45 "$guard" fixture-worker-proxy "$case" || rc=$?
+            record; test "$rc" = 124; gone proxy; gone server
+            "$guard" status | jq -e ".class == \"worker_wall_time_exceeded\" and .exit_code == 124 and
+                .cli_exit_code == 0 and .reaped_all == true and .guard == \"hold\""
+            test ! -e "$state/inflight"
+        else
+            "$guard" fixture-worker-proxy "$case" & pid=$!
+            until record; do
+                kill -0 "$pid"; (( SECONDS < 40 )) || { kill "$pid"; exit 1; }; sleep .1
+            done
+            same proxy; test "$(jq -r .guard "$probe/$case.json")" = "$pid"
+            test "$(ps -o ppid= -p "$(jq -r .proxy.pid "$probe/$case.json")" | tr -d " ")" = "$pid"
+            rc=0; kill -TERM "$pid"; wait "$pid" || rc=$?
+            test "$rc" = 143; gone proxy
+            # Only the imitator belongs to the seat. The real proxy has the same arguments.
+            if [[ $case == imitator ]]; then same shared; else gone server; fi
+            test ! -e "$state/inflight"; test ! -e "$state/hold"
+        fi
+        echo "PASS $name"
+    ' _ "$p" "$probe" "$city" "$1" "$2" | tee -a "$d/worker-proxy-tests.txt"
+}
 n=1; expected=2
 if [[ $mode == settled ]]; then
+    # Cold rig store in this newly created, suspended, network-none city only.
+    x bash -euc '
+        proxy="^/usr/local/bin/bd db-proxy-child --root /factory/pilot/\.beads/dolt "
+        server="^/usr/local/bin/dolt sql-server --config /factory/pilot/\.beads/dolt/config.yaml$"
+        pkill -KILL -f "$proxy"
+        pkill -KILL -f "$server" || true
+        ! pgrep -f "$proxy" || exit 1
+        timeout 25 "$1/cursor-guard" fixture-cold-proxy
+        test "$(pgrep -P 1 -f "$proxy")" = "$(cat "$2/warm-proxy")"
+        test ! -e "$3/.gc/runtime/cursor-guard/hold"
+        test ! -e "$3/.gc/runtime/cursor-guard/inflight"
+    ' _ "$p" "$probe" "$city"
+    worker_proxy_test replacement_proxy_killed_on_stop replacement
+    worker_proxy_test detached_proxy_imitator_killed_on_stop imitator
+    # Known residual, not desired behavior: a successful CLI still ends in a hold.
+    root bash -euc 'printf "%s\n" "{\"worker_wall_time\":\"10s\"}" > /opt/factory/profiles/active.json'
+    worker_proxy_test replacement_proxy_false_hold_after_exit_0 exit-0
+    python3 -I infra/tests/cursor-guard/profile.py | docker cp - "$cid:/opt/factory/"
+    x "$p/cursor-guard" status > "$d/false-hold.json"
+    x "$p/cursor-guard" clear "$(jq -er .id "$d/false-hold.json")" --reason 'false-hold test complete; no work left' > "$d/false-hold-ack.txt"
+    x bash -euc '
+        rm "$2/warm-proxy"
+        timeout 25 "$1/cursor-guard" fixture-cold-proxy
+        test "$(pgrep -P 1 -f "^/usr/local/bin/bd db-proxy-child --root /factory/pilot/\.beads/dolt ")" = "$(cat "$2/warm-proxy")"
+        test ! -e "$3/.gc/runtime/cursor-guard/hold"
+        test ! -e "$3/.gc/runtime/cursor-guard/inflight"
+        echo "PASS launch_after_clear_warms_shared_proxy"
+    ' _ "$p" "$probe" "$city" | tee -a "$d/worker-proxy-tests.txt"
     # First-use comparison: let native GC materialize its own hook in the
     # scratch workdir. Never invent a hook or warm a real account this way.
     gc_test resume --json > "$d/calibration-resume.json"
@@ -144,9 +198,7 @@ if [[ $mode != rollback-only ]]; then
     gc_test session new cursor-smoke --no-attach --alias lifecycle-only --title 'Offline stop test' --json > "$d/new.json"
     id=$(jq -er '.session_id' "$d/new.json")
     wait_start "$n"; gc_test session pin "$id" --json > "$d/pin.json"
-    # Diagnostic control: SIGTERM to the wrapper PID alone is NOT a supported
-    # stop. Bound the observation and immediately use the native stop below.
-    processes "$n" term-wrapper; sleep 1; processes "$n" alive > "$d/wrapper-only.json"
+    # Do not signal the guard first: this measures native session stop itself.
     started=$SECONDS; gc_test session suspend "$id" --json > "$d/session-suspend.json"; check_stop "$n" "$started"
     # Runtime death precedes the reconciler's terminal sleep observation.
     deadline=$((SECONDS+65))

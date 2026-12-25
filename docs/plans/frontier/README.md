@@ -13,7 +13,7 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 23, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 24, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
@@ -88,8 +88,8 @@ My answers to the owner decisions in that file: 1 yes (I approve Catalog spec R1
 
 Start here:
 1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Its Status section replaces all older handoffs, including the Lane B ones.
-2. Items 1, 3 and 12 are done. Don't redo them.
-3. Start Lane B slice 0, W1 and Lane B slice 1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
+2. Items 1, 3, and 12 are done. Check whether PR #60 (item 5, slice 1 guard) has merged. If so, mark item 5 done in Status. Otherwise, track it for owner merge. Don't restart slice 1. The guard is not installed in the live factory until slice 3.
+3. Start Lane B slice 0 and W1 in parallel, each in its own clean worktree from origin/main. As lanes free up, take W5 part 1, then whatever the queue unblocks.
 
 How to run it:
 - Give each worker its prompt from the named file as written, plus its worktree path. Astra items go to the critical profile as one scoped task each. You keep the checks, the review, the PR and the merge.

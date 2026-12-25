@@ -39,7 +39,7 @@ RUN set -eu; cd /tmp/worker-guard; \
     cp pilot-run.preimage pilot-run; \
     git apply -p0 pilot-run-native-cook.patch; \
     sha256sum -c worker-guard.sha256; \
-    bash -n pilot-run; bash -n cursor-guard; \
+    bash -n pilot-run; python3 -I -B -c 'from pathlib import Path; compile(Path("cursor-guard").read_bytes(), "cursor-guard", "exec")'; \
     install -m 0755 pilot-run cursor-guard "$p/"; \
     rm -rf /tmp/worker-guard; \
     seed=/opt/factory/city-template/city.toml; \
