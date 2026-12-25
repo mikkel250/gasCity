@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Host diagnostics for an exported Catalog candidate. They inform a person; they are never a gate."""
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from catalog import (  # noqa: E402
+    IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
+    bounded_output, defer_interrupts, interrupted, open_regular,
+)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests/catalog-batch'))
+import implementations  # noqa: E402
+
+NOTE = 'Diagnostic only. Not a gate: it neither accepts nor rejects a candidate.'
+TREE_LIMIT = 16 * 1024 * 1024
+JOB_OUTPUT_LIMIT = 2 * 1024 * 1024
+TEST_FUNCTION = re.compile(r'(?m)^func\s+((?:Test|Fuzz|Example)\w*)\s*\(')
+# Git only: no checkout, hooks, attributes or configuration from the bundle are used.
+EXTRACT = r'''
+set -eu
+export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1
+base=$1
+candidate=$2
+mkdir /tmp/repo /tmp/out
+git init --bare --object-format=sha1 -q /tmp/repo
+cd /tmp/repo
+head -c 16777217 > /tmp/candidate.bundle
+[ "$(wc -c < /tmp/candidate.bundle)" -le 16777216 ] || exit 20
+git bundle unbundle /tmp/candidate.bundle >/dev/null 2>&1 || exit 20
+for sha in "$base" "$candidate"; do
+    [ "$(git rev-parse --verify "$sha^{commit}" 2>/dev/null)" = "$sha" ] || exit 21
+done
+git fsck --strict --no-reflogs --no-dangling "$candidate" >/dev/null 2>&1 || exit 20
+if git merge-base --is-ancestor "$base" "$candidate"; then
+    :
+else
+    [ "$?" = 1 ] && exit 22
+    exit 20
+fi
+[ "$(git rev-parse "$candidate^{tree}")" != "$(git rev-parse "$base^{tree}")" ] || exit 23
+for name in base candidate; do
+    if [ "$name" = base ]; then sha=$base; else sha=$candidate; fi
+    tree=$(git rev-parse "$sha^{tree}")
+    git ls-tree -r -z "$tree" > /tmp/paths
+    while IFS= read -r -d '' entry; do
+        meta=${entry%%$'\t'*}
+        path=${entry#*$'\t'}
+        case "$meta" in
+            '100644 blob '*|'100755 blob '*) ;;
+            *) exit 24 ;;
+        esac
+        case "/$path" in
+            */.gitattributes) exit 24 ;;
+        esac
+    done < /tmp/paths
+    mkdir "/tmp/out/$name"
+    git archive --format=tar "$tree" > /tmp/tree.tar
+    tar -xf /tmp/tree.tar -C "/tmp/out/$name"
+done
+exec tar -cf - -C /tmp/out base candidate
+'''
+# Each job is one directory holding a complete Go package. The first job runs
+# alone, which also compiles the standard library once for the others.
+RUN_JOBS = r'''
+set -u
+export HOME=/tmp/home GOCACHE=/tmp/cache GOPATH=/tmp/gopath
+export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=-mod=readonly
+limit=$1
+mkdir /tmp/home /tmp/jobs /tmp/results
+tar -xf - -C /tmp/jobs || exit 30
+run_job() {
+    cd "/tmp/jobs/$1" || exit 30
+    timeout --kill-after=5s 240s go test -json -count=1 -timeout 180s . 2> /dev/null |
+        head -c "$limit" > "/tmp/results/$1.json"
+    printf '%s %s\n' "${PIPESTATUS[0]}" "${PIPESTATUS[1]}" > "/tmp/results/$1.status"
+}
+export -f run_job
+export limit
+ls /tmp/jobs > /tmp/order
+# run_job changes directory, so each call gets its own shell.
+(run_job "$(head -n 1 /tmp/order)")
+tail -n +2 /tmp/order | xargs -r -P 4 -I '{}' bash -c 'run_job "$1"' job '{}' || exit 30
+exec tar -cf - -C /tmp/results .
+'''
+EXTRACT_FAILURES = {20: 'invalid_bundle', 21: 'sha_mismatch', 22: 'not_descendant',
+                    23: 'no_change', 24: 'unsupported_tree'}
+
+
+def sandbox(stdin, script, args, *, seconds, limit, scratch, memory, cpus):
+    """Run a script in a networkless container whose only input is stdin."""
+    name = f'gascity-diagnostic-{uuid.uuid4().hex}'
+    command = [
+        'docker', 'create', '-i', '--name', name, '--pull', 'never',
+        '--label', f'org.gascity.diagnostic.pid={os.getpid()}',
+        '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+        '--security-opt', 'no-new-privileges', '--user', '65534:65534',
+        '--pids-limit', '512', '--memory', memory, '--memory-swap', memory, '--cpus', cpus,
+        '--tmpfs', f'/tmp:rw,nosuid,nodev,{scratch},mode=1777', '--log-driver', 'none',
+        '--entrypoint', '/bin/bash',
+    ]
+    # Docker otherwise injects proxies from the operator's client config.
+    for key in PROXIES:
+        command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
+    command.extend([IMAGE, '-c', script, 'diagnostic', *args])
+    try:
+        # Finish the create request before handling a stop signal, so cleanup
+        # can see the resulting container even if the operator interrupted us.
+        with defer_interrupts():
+            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           check=True, timeout=15, start_new_session=True)
+        status, stdout, _ = bounded_output(['docker', 'start', '-ai', name], stdin, seconds, limit,
+                                           ('sandbox_timeout',), ('sandbox_output_limit',))
+        state = json.loads(subprocess.check_output(
+            ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15))
+        if state['Status'] != 'exited' or state['Error'] or state['OOMKilled'] or state['ExitCode'] != status:
+            raise Refused('infra_error')
+        return status, stdout
+    finally:
+        with defer_interrupts():
+            cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                     timeout=15, start_new_session=True)
+            if cleanup.returncode and b'No such container' not in cleanup.stderr:
+                raise Refused('cleanup_failed')
+
+
+def tar_members(data):
+    """Yield (name, bytes) for the regular files of a tar the sandbox produced.
+
+    Nothing is written to the host: the contents stay in memory.
+    """
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as archive:
+            for member in archive:
+                parts = member.name.removeprefix('./').split('/')
+                if member.isdir():
+                    continue
+                if not member.isfile() or any(part in ('', '.', '..') for part in parts):
+                    raise Refused('unsupported_tree')
+                yield '/'.join(parts), archive.extractfile(member).read()
+    except tarfile.TarError:
+        raise Refused('infra_error') from None
+
+
+def extract(args):
+    """Return the base and candidate trees as {path: bytes}, checked as the oracle checks them."""
+    try:
+        bundle = open_regular(args.bundle)
+    except (OSError, ValueError):
+        raise Refused('invalid_bundle') from None
+    with bundle:
+        status, output = sandbox(bundle, EXTRACT, [args.base, args.candidate], seconds=90, limit=TREE_LIMIT,
+                                 scratch='noexec,size=256m', memory='512m', cpus='1')
+    if status in EXTRACT_FAILURES:
+        raise Refused(EXTRACT_FAILURES[status])
+    if status:
+        raise Refused('infra_error')
+    trees = {'base': {}, 'candidate': {}}
+    for name, body in tar_members(output):
+        side, _, path = name.partition('/')
+        if side not in trees or not path:
+            raise Refused('infra_error')
+        trees[side][path] = body
+    return trees['base'], trees['candidate']
+
+
+def is_test(path):
+    return path.endswith('_test.go')
+
+
+def run_jobs(jobs):
+    """Run `go test` on each {path: bytes} package in one sandbox; return {job: (status, tests)}.
+
+    `tests` maps a test name to pass, fail or skip, or is None if no test could report.
+    """
+    order = {f'{index:03d}': name for index, name in enumerate(jobs)}
+    with tempfile.TemporaryFile() as stdin:
+        with tarfile.open(fileobj=stdin, mode='w') as archive:
+            for directory, name in order.items():
+                for path, body in jobs[name].items():
+                    entry = tarfile.TarInfo(f'{directory}/{path}')
+                    entry.size, entry.mode = len(body), 0o644
+                    archive.addfile(entry, io.BytesIO(body))
+        stdin.seek(0)
+        print(f'running go test on {len(jobs)} packages in one sandbox; this can take several minutes',
+              file=sys.stderr, flush=True)
+        status, output = sandbox(stdin, RUN_JOBS, [str(JOB_OUTPUT_LIMIT)], seconds=1500,
+                                 limit=len(jobs) * (JOB_OUTPUT_LIMIT + 4096) + 65536,
+                                 scratch='exec,size=2g', memory='4g', cpus='4')
+    if status:
+        raise Refused('infra_error')
+    files = dict(tar_members(output))
+    results = {}
+    for directory, name in order.items():
+        try:
+            exit_status, head_status = map(int, files[f'{directory}.status'].split())
+            raw = files[f'{directory}.json']
+        except (KeyError, ValueError):
+            raise Refused('infra_error') from None
+        results[name] = job_result(exit_status, head_status, raw)
+    return results
+
+
+def job_result(exit_status, head_status, raw):
+    if head_status or len(raw) >= JOB_OUTPUT_LIMIT:
+        return 'output_limit', {}
+    events = []
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            events.append(event)
+    if any(event.get('Action') == 'build-fail' for event in events):
+        return 'build_failed', None
+    tests = {event['Test']: event['Action'] for event in events
+             if event.get('Action') in ('pass', 'fail', 'skip') and isinstance(event.get('Test'), str)}
+    if exit_status in (124, 137):
+        return 'timeout', tests
+    if exit_status not in (0, 1):
+        return 'error', tests
+    if exit_status and not tests:
+        # The package failed before any test reported, e.g. in TestMain or init.
+        return 'no_test_results', None
+    return ('pass' if exit_status == 0 else 'fail'), tests
+
+
+def declared(tests, files):
+    """Keep the results of tests declared in `files`, including their subtests."""
+    names = {name for body in files.values() for name in TEST_FUNCTION.findall(body.decode(errors='replace'))}
+    return {name: outcome for name, outcome in tests.items() if name.partition('/')[0] in names}
+
+
+def test_quality(args, result):
+    base, candidate = extract(args)
+    tests = {path: body for path, body in candidate.items() if '/' not in path and is_test(path)}
+    written = {path: body for path, body in tests.items() if base.get(path) != body}
+    result['test_files'] = sorted(written)
+    if not written:
+        raise Refused('no_worker_tests')
+    good = {path: body for path, body in implementations.reference().items() if not is_test(path)}
+    kept = {path: body for path, body in tests.items() if path not in written}
+    jobs = {'reference': good | tests}
+    # Used only to name the file at fault if the tests do not run together.
+    jobs.update((f'alone:{path}', good | kept | {path: body}) for path, body in written.items())
+    jobs.update((f'fault:{name}', implementations.faulty(name, good) | tests) for name in implementations.FAULTS)
+    results = run_jobs(jobs)
+    status, outcomes = results['reference']
+    if outcomes is None:
+        result['reference'] = {'outcome': status, 'files_not_running_alone': sorted(
+            path for path in written if results[f'alone:{path}'][1] is None)}
+        return 'tests_do_not_run_with_reference'
+    outcomes = declared(outcomes, written)
+    trusted = {name for name, outcome in outcomes.items() if outcome == 'pass'}
+    result['reference'] = {
+        'outcome': status,
+        'tests_passing': len(trusted),
+        'tests_rejecting_reference': sorted(name for name, outcome in outcomes.items() if outcome == 'fail'),
+        'tests_skipped': sorted(name for name, outcome in outcomes.items() if outcome == 'skip'),
+    }
+    caught, uncaught, inconclusive = [], [], []
+    for name in implementations.FAULTS:
+        fault_status, fault_outcomes = results[f'fault:{name}']
+        # Only a test the reference passes says anything by failing.
+        if fault_outcomes is not None and any(fault_outcomes.get(test) == 'fail' for test in trusted):
+            caught.append(name)
+        elif fault_status in ('pass', 'fail'):
+            uncaught.append(name)
+        else:
+            inconclusive.append(name)
+    result['faults'] = {'total': len(implementations.FAULTS), 'caught': len(caught),
+                        'uncaught': uncaught, 'inconclusive': inconclusive}
+    return 'completed'
+
+
+def public_checks(args, result):
+    _, candidate = extract(args)
+    fixtures = implementations.fixture_tests()
+    source = {path: body for path, body in candidate.items() if not is_test(path)}
+    result['fixture_tests'] = sorted(fixtures)
+    status, outcomes = run_jobs({'candidate': source | fixtures})['candidate']
+    result['outcome'] = status
+    if outcomes is None:
+        return 'candidate_does_not_build_with_fixture_tests'
+    outcomes = declared(outcomes, fixtures)
+    expected = {name for body in fixtures.values() for name in TEST_FUNCTION.findall(body.decode())}
+    result['tests'] = {
+        'passed': sum(outcome == 'pass' for outcome in outcomes.values()),
+        'failed': sorted(name for name, outcome in outcomes.items() if outcome == 'fail'),
+        'not_run': sorted(name for name in expected if outcomes.get(name) not in ('pass', 'fail')),
+    }
+    return 'completed'
+
+
+def main():
+    parser = VerdictParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('check', choices=('test-quality', 'public-checks'))
+    parser.add_argument('bundle', type=Path)
+    parser.add_argument('base', help='trusted base commit SHA')
+    parser.add_argument('candidate', help='candidate commit SHA')
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, interrupted)
+    result = {'schema': 1, 'gate': False, 'note': NOTE, 'image': IMAGE}
+    status = 3
+    try:
+        args = parser.parse_args()
+        result['check'] = args.check
+        if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate)):
+            raise Refused('invalid_sha')
+        result.update(base=args.base, candidate=args.candidate)
+        reason = (test_quality if args.check == 'test-quality' else public_checks)(args, result)
+        # The diagnostic ran. What it found is in the report, never in the exit status.
+        status = 0
+    except Refused as exc:
+        reason = exc.reason
+    except (OSError, ValueError, subprocess.SubprocessError):
+        reason = 'infra_error'
+    print(json.dumps(dict(result, reason=reason), sort_keys=True))
+    return status
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
