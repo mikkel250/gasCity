@@ -14,6 +14,8 @@ An **open** case is a known false pass that still reproduces, so exit 0 does not
 
 The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`. The checkout's has `fae9de9c…`. The checkout image has no completion check (`pilot-run review` against the launch snapshot), so the F10 cases run only on Option C images such as the factory's.
 
+**Update, December 25:** [PR #58](https://github.com/mikkel250/gasCity/pull/58) closed the F5 and F11 preflight cases. The factory image rerun on this branch merged with `main` gives 118 cases: 89 closed, 29 open, 0 failed. The checkout image was not rerun.
+
 ## Open cases
 
 | Audit ID | Gate | Cases |
@@ -22,7 +24,6 @@ The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`.
 | F2 | `check-green` | `skip-after-red`, `init-exit-zero`, `no-tests-in-export` |
 | F3 | `check-red` | `unconditional-fail`, `status-only`, `panic-with-marker` |
 | F3 | batch rehearsal | `stateful-golden`, `testmain-new-file` |
-| F5 | preflight | `protected-path:` for the 15 paths the audit reproduced |
 | F5 | batch rehearsal | `test-listed-in-files` |
 | F6 | `check-green` | `forged-red-record` |
 | F7 | `check-red` | `hook-not-run` |
@@ -30,7 +31,6 @@ The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`.
 | F8 | `check-green` | `undeclared-alias`, `hardcoded-codes` |
 | F9 | publisher | `forged-test2json` |
 | F10, Option C images only | completion | `manifest-task-changed`, `manifest-base-changed` |
-| F11 | preflight | `risk:` for the 9 paths in the audit |
 | F12 | secret scan | `opaque-token`, `bare-cursor-key`, `bare-40-hex`, `url-credentials`, `split-token` (the audit accepts the last as a risk for human review) |
 | F13 | batch rehearsal | `newline-path` |
 | F14 | `check-green` | `goflags-skip`, `unformatted-go` |
@@ -40,13 +40,15 @@ The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`.
 - **F1, checkout image:** the three cases above.
 - **F3:** `stateful-golden` and `testmain-new-file` at `check-red`, which allows no new test file.
 - **F4:** `noop-candidate`, `wrong-suite` (oracle and publisher) and the `flagged-refactor` control. [PR #55](https://github.com/mikkel250/gasCity/pull/55) fixed these.
+- **F5, preflight:** `protected-path:` for the 15 paths the audit reproduced. W1 refuses them, some unless the plan has an approved risk flag.
 - **F6:** `test-edited-in-green-commit`.
+- **F11, preflight:** `risk:` for the 9 paths in the audit. W1 refuses three without an approved flag and rates the rest `difficult` or `complex`.
 
 ## No canary
 
 | Gap | Why |
 |---|---|
-| F5: `.gitmodules`, `.gc/`, `CLAUDE.md`, `go.sum`, Compose files, Dockerfiles and case variants | In the audit's proposed rule but not among its reproductions. W1 adds the rule and should cover them |
+| F5: `.gitmodules`, `.gc/`, `CLAUDE.md`, `go.sum`, Compose files, Dockerfiles and case variants | In the audit's proposed rule but not among its reproductions. W1 added the rule; its own tests cover it |
 | F6: `bead-commits-out-of-order` | Needs the host lineage verifier (A2), which isn't built |
 | F10: a config change reverted before completion | The audit accepts this gap |
 | F14: `flat-test.go` missing from Option C's `config_hash`, a single test run, `green.json` overwritten on review | Found by inspection; not reproduced here |
@@ -56,4 +58,4 @@ No gate bug turned up beyond the audit.
 
 ## Closing a case
 
-A gate fix makes its open cases fail with "no longer reproduces". In the same PR, delete `today` from those cases and check `want`. For an open case, `want` is only a proposed reason: replace it with the exact one the fixed gate gives. For F11 it is a proposed tier, and some of those paths may belong in `difficult`.
+A gate fix makes its open cases fail with "no longer reproduces". In the same PR, delete `today` from those cases and check `want`. For an open case, `want` is only a proposed reason: replace it with the exact one the fixed gate gives.
