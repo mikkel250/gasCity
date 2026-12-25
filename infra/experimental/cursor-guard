@@ -1,5 +1,8 @@
 #!/usr/bin/python3 -I
-"""One Linux subreaper owns the Cursor seat until its entire tree has exited."""
+"""One Linux subreaper owns the worker seat until its entire tree has exited.
+
+The worker is the Cursor or the Claude Code CLI, whichever the profile names.
+"""
 import ctypes
 from datetime import datetime, timezone
 import fcntl
@@ -18,7 +21,12 @@ CITY = Path('/factory/city')
 STATE = CITY / '.gc/runtime/cursor-guard'
 HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 PROFILE = Path('/opt/factory/profiles/active.json')
-CLI = '/opt/cursor-agent/cursor-agent'
+# Each file name is a process name Gas City expects for that provider. Under
+# any other name it does not see the worker and starts a second one.
+CLIS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
+# Claude Code prefers either of these to the subscription login.
+CLAUDE_API_CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
+ENTRY = sys.argv[0]
 BATCH_STAGE = '/opt/factory/pilot-workflow/batch-stage'
 RELEASE = (0, 130, 137, 143)
 INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
@@ -49,22 +57,45 @@ def refuse(message):
     sys.exit(75)
 
 
-def budget():
+def profile():
     try:
         fd = os.open(PROFILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd) as src:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                 refuse('untrusted worker_wall_time profile')
-            value = json.load(src)['worker_wall_time']
-        match = re.fullmatch(r'([1-9][0-9]*)([smh])', value)
+            return json.load(src)
+    except (OSError, ValueError):
+        return None
+
+
+def budget(data):
+    try:
+        match = re.fullmatch(r'([1-9][0-9]*)([smh])', data['worker_wall_time'])
         if match:
             seconds = int(match[1]) * {'s': 1, 'm': 60, 'h': 3600}[match[2]]
             if seconds <= (2**63 - 1) // 10**9:  # Go duration range
                 return seconds
-    except (OSError, KeyError, TypeError, ValueError):
+    except (KeyError, TypeError):
         pass
     refuse('missing or invalid worker_wall_time')
+
+
+def worker_cli(data):
+    # The profile names the provider and the command Gas City launches it
+    # through. Never infer either from the arguments, and never fall back.
+    try:
+        name, command = data['provider']['name'], data['provider']['command']
+    except (KeyError, TypeError):
+        name = command = None
+    if not isinstance(name, str) or name not in CLIS:
+        refuse('missing or unknown provider in profile')
+    if command != ENTRY:
+        refuse(f'profile launches {name} through another command')
+    if name == 'claude':
+        for variable in CLAUDE_API_CREDENTIALS:
+            os.environ.pop(variable, None)
+    return name, CLIS[name]
 
 
 def incarnation():
@@ -102,11 +133,11 @@ def record(marker, data, name='incident.json'):
     sync_dir(marker)
 
 
-def reserve(role, seconds):
+def reserve(role, seconds, cli=None):
     # The first published record doubles as recovery evidence even if killed
     # between the deadline rename and the incident update.
     start = monotonic()
-    data = {'id': str(uuid4()), 'role': role, 'incarnation': incarnation(),
+    data = {'id': str(uuid4()), 'role': role, 'cli': cli, 'incarnation': incarnation(),
             'start': start, 'budget_seconds': seconds, 'at': now(),
             'phase': 'prepare', 'deadline': start + PREPARE_LIMIT,
             'class': 'reservation', 'provider': None, 'reaped_all': False,
@@ -346,7 +377,7 @@ def suspend(marker=None, recovery=False):
 def latch(data, kind, code, tree=None):
     marker = INFLIGHT
     data.update({'class': kind, 'at': now(), 'exit_code': code,
-                 'provider': 'cursor' if kind == 'cli_exit_failure' else None})
+                 'provider': data.get('cli') if kind == 'cli_exit_failure' else None})
     try:
         # A concurrent gate publishes a nonempty directory. rename cannot
         # replace it; the worker's own reservation then remains its latch.
@@ -401,9 +432,11 @@ def launch(args):
         if path.exists():
             suspend(path)
             refuse('abandoned reservation' if path == INFLIGHT else 'route held; inspect cursor-guard status')
-    if not os.access(CLI, os.X_OK):
+    active = profile()
+    seconds = budget(active)
+    name, cli = worker_cli(active)
+    if not os.access(cli, os.X_OK):
         refuse('CLI unavailable')
-    seconds = budget()
     role = os.getenv('GC_TEMPLATE') or os.getenv('GC_AGENT') or 'unknown'
     try:
         if not warm_stores():
@@ -411,7 +444,7 @@ def launch(args):
                 return 143
             refuse('beads store warm-up failed')
         prctl(PR_SET_CHILD_SUBREAPER, 1)
-        data = reserve(role, seconds)
+        data = reserve(role, seconds, name)
         if stop_deadline is None and role in ('pilot-test-author', 'pilot-implementer'):
             result = prepare(data)
             if result is not None:
@@ -428,7 +461,7 @@ def launch(args):
         if stop_deadline is not None:
             release(data)
             return 143
-        tree = Tree([CLI, *args], shared_signals=(signal.SIGHUP,))
+        tree = Tree([cli, *args], shared_signals=(signal.SIGHUP,))
     except OSError:
         suspend()
         refuse('cannot prepare guarded invocation')
@@ -474,7 +507,8 @@ def launch(args):
 
 def main(args):
     if args in (['--help'], ['--version']):
-        os.execv(CLI, [CLI, *args])
+        _, cli = worker_cli(profile())
+        os.execv(cli, [cli, *args])
     if args[:1] == ['status']:
         if len(args) != 1:
             refuse('usage: cursor-guard status')

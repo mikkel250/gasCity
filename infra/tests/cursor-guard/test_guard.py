@@ -8,20 +8,34 @@ import subprocess
 import sys
 from time import monotonic, sleep
 
-GUARD = '/opt/factory/pilot-workflow/cursor-guard'
+CLI, PHASE = sys.argv[1:]
+OTHER = {'cursor': 'claude', 'claude': 'cursor'}[CLI]
+ENTRIES = {name: f'/opt/factory/pilot-workflow/{name}-guard' for name in (CLI, OTHER)}
+GUARD = ENTRIES[CLI]
+PATHS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
+# The process name Gas City looks for under each provider's pane.
+COMM = {'cursor': 'cursor-agent', 'claude': 'claude'}
+# Only the Claude worker loses the API credentials; its subscription login stays.
+CREDENTIALS = {'cursor': ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'],
+               'claude': ['CLAUDE_CODE_OAUTH_TOKEN']}
 STATE = Path('/factory/city/.gc/runtime/cursor-guard')
 HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 EVENTS = Path('/tmp/events')
-assert Path('/.dockerenv').exists() and Path('/opt/cursor-agent/cursor-agent').samefile('/fixtures/cursor-agent')
+assert Path('/.dockerenv').exists() and all(Path(p).samefile('/fixtures/cursor-agent') for p in PATHS.values())
 os.environ.update(WORKER_WALL_TIME='30m', GC_RIG='untrusted')
+os.environ.update(dict.fromkeys(CREDENTIALS['cursor'], 'fixture-marker'))
 
 
-def run(*args, expected=0, reason=None, **env):
-    p = subprocess.run([GUARD, *args], env=os.environ | env, capture_output=True, timeout=35)
+def run(*args, expected=0, reason=None, guard=GUARD, **env):
+    p = subprocess.run([guard, *args], env=os.environ | env, capture_output=True, timeout=35)
     assert p.returncode == expected, (expected, p.returncode)
     if reason:
         assert reason.encode() in p.stderr, reason
     return p.stdout
+
+
+def identity(seen, cli=CLI):
+    return (seen['comm'], seen['credentials']) == (COMM[cli], CREDENTIALS[cli])
 
 
 def status():
@@ -104,7 +118,7 @@ def release_controls():
     EVENTS.write_text('')
     p = subprocess.Popen([GUARD, 'release'])
     wait(lambda: 'helper' in events() and gone(events()['cli']['pid']))
-    assert marker(INFLIGHT)['budget_seconds'] == 180
+    assert marker(INFLIGHT)['budget_seconds'] == 180 and marker(INFLIGHT)['cli'] == CLI
     helper = events()['helper']
     assert helper['sid'] != events()['cli']['sid'] and barrier() == 'busy'
     os.kill(helper['pid'], signal.SIGUSR1)
@@ -277,9 +291,36 @@ def deadline(case, suspend=None, gate=False):
     print('deadline passed:', case, suspend, 'gate:', gate, flush=True)
 
 
+def drained_worker_controls():
+    # A drained worker can stay at its prompt for minutes before Gas City stops it.
+    # Until then it keeps the seat, and nothing else starts beside it.
+    p = start('drained')
+    assert identity(events()['cli']) and barrier() == 'busy'
+    before = EVENTS.read_text()
+    run('0', expected=75, reason='another guarded invocation or recovery is active')
+    assert EVENTS.read_text() == before and not status()['overdue'] and not HOLD.exists()
+    # Gas City's stop hangs up the pane: the guard and the CLI both get HUP.
+    os.kill(events()['cli']['pid'], signal.SIGHUP)
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(timeout=2) == 143 and gone(events()['cli']['pid'])
+    assert not HOLD.exists() and not INFLIGHT.exists() and barrier() == 'ready'
+    run('0')
+
+
+def drained_worker_deadline():
+    # The same worker past the limit is an overrun like any other, not a provider failure.
+    p = start('drained')
+    assert p.wait(timeout=5) == 124 and gone(events()['cli']['pid'])
+    incident = marker()
+    assert incident['class'] == 'worker_wall_time_exceeded' and incident['reaped_all'] is True
+    assert incident['provider'] is None and incident['cli'] == CLI
+    clear(incident['id'])
+
+
 def controls():
     for arg in ('--help', '--version', 'status'):
-        run(arg)
+        out = run(arg)
+        assert arg == 'status' or identity(json.loads(out))
         assert not INFLIGHT.exists() and not HOLD.exists() and not EVENTS.exists()
     fault_file = Path('/tmp/warmup-fault')
     for fault in ('city', 'pilot', 'hung'):
@@ -306,7 +347,7 @@ def controls():
             clear(marker()['id'])
     prepare_stop_controls()
     pane_hangup_race_controls()
-    subprocess.run([sys.executable, '-I', '/fixtures/test_tree.py', GUARD], check=True, timeout=15)
+    subprocess.run([sys.executable, '-I', '/fixtures/test_tree.py', GUARD, CLI], check=True, timeout=15)
     signal_controls()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         p = start('tree')
@@ -314,6 +355,7 @@ def controls():
         p.send_signal(sig)
         assert p.wait(timeout=2) == 143 and monotonic() - started < 2
         assert all(gone(e['pid']) for e in events().values()) and 'late' in events()
+        assert all(identity(e) for e in events().values())
         assert not HOLD.exists() and not INFLIGHT.exists()
     p = start('term-failure')
     p.terminate()
@@ -327,8 +369,9 @@ def controls():
         assert (STATE / 'last-cli').read_text().splitlines() == [f'start {p.pid}', f'returned {code}']
         p.terminate()
         assert p.wait(timeout=2) == code and marker()['exit_code'] == code and marker()['reaped_all']
-        assert marker()['class'] == 'cli_exit_failure' and marker()['provider'] == 'cursor'
+        assert marker()['class'] == 'cli_exit_failure' and marker()['provider'] == marker()['cli'] == CLI
         clear(marker()['id'])
+    drained_worker_controls()
 
 
 def deadlines():
@@ -338,6 +381,7 @@ def deadlines():
     deadline('orphan')
     deadline('failed-orphan')
     deadline('tree', gate=True)
+    drained_worker_deadline()
     EVENTS.write_text('')
     run('0', GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='orphan', expected=75, reason='prepare_failed')
     assert not events() and gone(int(Path('/tmp/prepare-child').read_text())) and marker()['reaped_all']
@@ -374,11 +418,34 @@ def fault(case):
     Path('/tmp/old-id').write_text(d['id'])
 
 
-phase, = sys.argv[1:]
+phase = PHASE
 if phase in ('missing', 'untrusted'):
     reason = 'untrusted' if phase == 'untrusted' else 'missing or invalid'
     run('0', expected=75, reason=reason + ' worker_wall_time')
     assert not EVENTS.exists() and not INFLIGHT.exists()
+elif phase in ('unknown', 'mismatch'):
+    reason = 'missing or unknown provider in profile' if phase == 'unknown' else 'through another command'
+    for arg in ('0', '--version', '--help'):
+        run(arg, expected=75, reason=reason)
+    assert not EVENTS.exists() and not INFLIGHT.exists() and not HOLD.exists()
+elif phase == 'named-by-profile':
+    # This entry launches the other CLI when the profile says so; its own name decides nothing.
+    assert identity(json.loads(run('--version')), OTHER)
+    run('0')
+    assert identity(events()['cli'], OTHER) and not INFLIGHT.exists() and not HOLD.exists()
+    EVENTS.unlink()
+elif phase == 'hold':
+    run('1', expected=1)
+    assert marker()['provider'] == CLI
+elif phase == 'held-for-other':
+    before = EVENTS.read_text()
+    run('0', expected=75, reason='route held', guard=ENTRIES[OTHER])
+    assert EVENTS.read_text() == before and marker()['provider'] == CLI
+    assert json.loads(run('status', guard=ENTRIES[OTHER]))['provider'] == CLI
+elif phase == 'hold-clear':
+    clear(marker()['id'])
+    assert status()['guard'] == 'clear'
+    EVENTS.unlink()
 elif phase == 'release':
     release_controls()
 elif phase == 'controls':
