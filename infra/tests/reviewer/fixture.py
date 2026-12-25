@@ -83,6 +83,7 @@ def write_tree(root, files):
 def write_inputs(work, *, base=None, candidate=None, beads=None, spec=SPEC):
     """Write spec.md, plan.json and both trees under `work`; return their paths."""
     work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
     spec_path = work / 'spec.md'
     spec_path.write_text(spec, encoding='utf-8')
     plan = {'schema': 2, 'status': 'ready', 'spec_sha256': hashlib.sha256(spec.encode()).hexdigest(),

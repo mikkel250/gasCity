@@ -120,17 +120,18 @@ def tree_files(root):
     return files
 
 
-def read_text(file, path):
+BINARY = object()
+
+
+def read_text(file):
+    """Text of a file, None if it is absent, or BINARY if it is not UTF-8 text."""
     if file is None:
         return None
-    data = file.read_bytes()
     try:
-        text = data.decode('utf-8')
+        text = file.read_bytes().decode('utf-8')
     except UnicodeDecodeError:
-        text = '\0'
-    if '\0' in text:
-        raise CannotReview('binary_file', path)
-    return text
+        return BINARY
+    return BINARY if '\0' in text else text
 
 
 def numbered_diff(path, old, new):
@@ -255,43 +256,27 @@ def plan_beads(plan, spec, requirements):
     return result
 
 
-def _assemble(spec_text, requirements, beads, changed, base, candidate, bead_id):
-    """One packet for these beads and changed paths. Raises rather than leave anything out."""
+def _assemble(spec_text, requirements, beads, changed, before, after, bead_id):
+    """One packet for these beads and changed paths, from texts that build() has checked."""
     plan_view = {'beads': [{key: bead[key] for key in ('id', 'title', 'criteria', 'files', 'test_files')}
                            for bead in beads]}
     files = [{'source': 'spec', 'path': SPEC_PATH, 'text': spec_text},
              {'source': 'plan', 'path': PLAN_PATH, 'text': json.dumps(plan_view, indent=2, sort_keys=True) + '\n'}]
-    current = {}
-
-    def add_current(path):
-        if path in current or path not in candidate:
-            return
-        text = read_text(candidate[path], path)
-        check_allowed(path, text)
-        current[path] = {'source': 'test' if path.endswith('_test.go') else 'code', 'path': path, 'text': text}
-
     for path in changed:
-        old, new = read_text(base.get(path), path), read_text(candidate.get(path), path)
-        for text in (old, new):
-            check_allowed(path, text or '')
+        old, new = before.get(path), after.get(path)
         # Either bound alone already makes the packet too large. Checking first
         # keeps a huge file out of the quadratic line matcher.
         if len(old or '') > 2 * PACKET_LIMIT_BYTES or len(new or '') > PACKET_LIMIT_BYTES:
             raise CannotReview('packet_too_large', path)
         files.append({'source': 'diff', 'path': path, 'text': numbered_diff(path, old, new)})
-    for path in changed:
-        add_current(path)
-    for bead in beads:
-        for path in bead['test_files']:
-            if path not in candidate:
-                raise Refused('missing_test_file', path)
-            add_current(path)
-    for bead in beads:
-        for path in bead['reads']:
-            if reason := forbidden_name(path):
-                raise Refused(reason, path)
-            add_current(path)
-    files.extend(current.values())
+    # Full text at the candidate: changed files, accepted tests, then the plan's reads.
+    current = list(changed)
+    for key in ('test_files', 'reads'):
+        current.extend(path for bead in beads for path in bead[key])
+    for path in dict.fromkeys(current):
+        if after.get(path) is not None:
+            files.append({'source': 'test' if path.endswith('_test.go') else 'code', 'path': path,
+                          'text': after[path]})
     listed = requirements if bead_id is None else beads[0]['requirements']
     return {'schema': 1, 'bead': bead_id, 'requirements': list(listed), 'files': files}
 
@@ -328,12 +313,33 @@ def build(spec_path, plan_path, base_root, candidate_root):
                      or base[path].read_bytes() != candidate[path].read_bytes())
     if not changed:
         raise Refused('no_change')
+    # Judge every file that would enter a packet before any size decision, so a
+    # forbidden input is always refused as such, whatever else is wrong.
+    tests = [path for bead in beads for path in bead['test_files']]
+    entering = list(dict.fromkeys(changed + tests + [path for bead in beads for path in bead['reads']]))
+    for path in entering:
+        if reason := forbidden_name(path):
+            raise Refused(reason, path)
+    for path in tests:
+        if path not in candidate:
+            raise Refused('missing_test_file', path)
+    before = {path: read_text(base.get(path)) for path in changed}
+    after = {path: read_text(candidate.get(path)) for path in entering}
+    binary = None
+    for path in entering:
+        for text in (before.get(path), after[path]):
+            if text is BINARY:
+                binary = binary or path
+            elif text is not None and (reason := forbidden_content(text)):
+                raise Refused(reason, path)
+    if binary:
+        raise CannotReview('binary_file', binary)
     try:
-        whole = _assemble(spec_text, requirements, beads, changed, base, candidate, None)
+        whole = _assemble(spec_text, requirements, beads, changed, before, after, None)
         if rendered_bytes(whole) <= PACKET_LIMIT_BYTES:
             return [whole]
-    except CannotReview as exc:
-        if exc.reason != 'packet_too_large' or len(beads) == 1:
+    except CannotReview:
+        if len(beads) == 1:
             raise
     if len(beads) == 1:
         raise CannotReview('packet_too_large', beads[0]['id'])
@@ -346,7 +352,7 @@ def build(spec_path, plan_path, base_root, candidate_root):
     for bead in beads:
         try:
             packet = _assemble(spec_text, requirements, [bead], [path for path in changed if path in owned[bead['id']]],
-                               base, candidate, bead['id'])
+                               before, after, bead['id'])
         except CannotReview as exc:
             raise CannotReview(exc.reason, f'{bead["id"]}: {exc.detail}') from None
         if rendered_bytes(packet) > PACKET_LIMIT_BYTES:
