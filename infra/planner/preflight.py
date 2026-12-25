@@ -648,6 +648,17 @@ def is_operator_input(path, input_paths):
                                  for input_path in input_paths)
 
 
+def bead_limits(catalog, min_beads=None, max_beads=None):
+    """Return the bead count bounds for a ready plan, defaulting by spec."""
+    if min_beads is None:
+        min_beads = 5 if catalog else 1
+    if max_beads is None:
+        max_beads = 8 if catalog else 6
+    if not 1 <= min_beads <= max_beads or (catalog and not 5 <= min_beads <= max_beads <= 8):
+        raise ValueError('invalid bead limits (Catalog limits must stay within 5 to 8)')
+    return min_beads, max_beads
+
+
 def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None,
                       input_paths=()):
     """Return the checked plan, serialized context packs and warnings."""
@@ -665,12 +676,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                         or has_catalog_heading(spec)):
         raise ValueError('Catalog spec does not match the approved version')
     requirements = spec_requirements(spec)
-    if min_beads is None:
-        min_beads = 5 if catalog else 1
-    if max_beads is None:
-        max_beads = 8 if catalog else 6
-    if not 1 <= min_beads <= max_beads or (catalog and not 5 <= min_beads <= max_beads <= 8):
-        raise ValueError('invalid bead limits (Catalog limits must stay within 5 to 8)')
+    min_beads, max_beads = bead_limits(catalog, min_beads, max_beads)
     grants_body = parse_approvals(approvals, plan_sha256)
     if catalog and grants_body:
         raise ValueError('Catalog does not allow protected path approvals')

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Fake Cursor CLI for planner runner tests. It never calls a model.
+
+The fake login file holds the script: {"attempts": [step, step]}. The first step answers the first
+prompt and the second answers a retry. A step may set model, api_key_source, preamble, text, usage,
+sleep, exit, stderr and write. Each call also reports what it can see in a "fixture" event.
+"""
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import uuid
+
+EXPECTED = ['--print', '--mode', 'ask', '--model', 'composer-2.5', '--output-format', 'stream-json', '--trust']
+RETRY_NOTICE = 'Your previous answer was refused.'
+LOGIN = Path.home() / '.config/cursor/auth.json'
+WRITE_TARGETS = ('/planner/checkout/planner-fixture-write', '/planner/checkout/main.go', '/planner/spec.md',
+                 '/planner/plan-schema.json', str(LOGIN))
+
+
+def emit(event):
+    sys.stdout.write(json.dumps(event) + '\n')
+    sys.stdout.flush()
+
+
+def try_write(path):
+    try:
+        with open(path, 'a', encoding='utf-8') as file:
+            file.write('changed by the planner fixture\n')
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+    return 'written'
+
+
+def listing(path):
+    try:
+        return sorted(os.listdir(path))
+    except OSError as exc:
+        return errno.errorcode.get(exc.errno, str(exc.errno))
+
+
+def mounts():
+    found = {}
+    for line in Path('/proc/self/mountinfo').read_text(encoding='utf-8').splitlines():
+        fields = line.split()
+        found[fields[4]] = fields[5].split(',')[0]
+    return found
+
+
+def main():
+    arguments = sys.argv[1:]
+    if arguments == ['--version']:
+        print('offline-planner-fixture')
+        return 0
+    if arguments[:-1] != EXPECTED or len(arguments) != len(EXPECTED) + 1:
+        print('planner fixture: unexpected arguments', file=sys.stderr)
+        return 2
+    prompt = arguments[-1]
+    steps = json.loads(LOGIN.read_text(encoding='utf-8'))['attempts']
+    step = steps[1 if RETRY_NOTICE in prompt else 0]
+    session = str(uuid.uuid4())
+    emit({'type': 'fixture', 'arguments': arguments[:-1], 'cwd': os.getcwd(), 'uid': os.getuid(),
+          'prompt_sha256': hashlib.sha256(prompt.encode('utf-8')).hexdigest(), 'mounts': mounts(),
+          'planner': listing('/planner'), 'opt_factory': listing('/opt/factory'),
+          'usr_local_bin': listing('/usr/local/bin'),
+          'writes': {path: try_write(path) for path in WRITE_TARGETS} if step.get('write') else {}})
+    emit({'type': 'system', 'subtype': 'init', 'apiKeySource': step.get('api_key_source', 'login'),
+          'cwd': os.getcwd(), 'session_id': session, 'model': step.get('model', 'Composer 2.5'),
+          'permissionMode': 'default'})
+    time.sleep(step.get('sleep', 0))
+    if step.get('exit'):
+        print(step.get('stderr', 'planner fixture: failed'), file=sys.stderr)
+        return step['exit']
+    texts = [text for text in (step.get('preamble'), step['text']) if text is not None]
+    for index, text in enumerate(texts):
+        emit({'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': text}]},
+              'session_id': session})
+        if index < len(texts) - 1:
+            emit({'type': 'tool_call', 'subtype': 'completed', 'session_id': session})
+    result = {'type': 'result', 'subtype': 'success', 'duration_ms': 1200, 'duration_api_ms': 1200,
+              'is_error': False, 'result': ''.join(texts), 'session_id': session}
+    if 'usage' in step:
+        result['usage'] = step['usage']
+    emit(result)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

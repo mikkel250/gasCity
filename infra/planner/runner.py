@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Ask the pinned planner model for a schema 2 plan and keep it only if preflight accepts it."""
+
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+if __package__:
+    from . import preflight
+else:
+    import preflight
+
+
+HERE = Path(__file__).resolve().parent
+PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
+PLAN_SCHEMA = HERE / 'plan-schema.json'
+MODEL = 'composer-2.5'
+# The CLI's init event reports the display name, not the requested slug.
+REPORTED_MODELS = frozenset({'Composer 2.5', MODEL})
+CLI = '/opt/cursor-agent/cursor-agent'
+CLI_ARGUMENTS = ('--print', '--mode', 'ask', '--model', MODEL, '--output-format', 'stream-json', '--trust')
+CONTAINER_UID = 10001
+CONTAINER_HOME = '/home/factory'
+LOGIN_FILE = '.config/cursor/auth.json'
+CHECKOUT = '/planner/checkout'
+SPEC = '/planner/spec.md'
+SCHEMA = '/planner/plan-schema.json'
+# Linux passes at most 128 KiB in one argument; leave room for the retry notice.
+PROMPT_LIMIT = 96 * 1024
+RETRY_ERROR_LIMIT = 4096
+STREAM_LIMIT = 8 * 1024 * 1024
+STDERR_LIMIT = 1024 * 1024
+RETRY_NOTICE = 'Your previous answer was refused. The plan check reported:'
+RETRY_REQUEST = 'Return a corrected JSON object that matches the schema. No other text, no code fence.'
+IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
+COMMIT = re.compile(r'[0-9a-f]{40}')
+VOLUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
+UNSAFE_PATH = re.compile(r'[\\\x00-\x1f\x7f]')
+
+
+class Refused(Exception):
+    def __init__(self, reason, detail):
+        super().__init__(f'{reason}: {detail}')
+        self.reason, self.detail = reason, detail
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def tail(data):
+    return data[-300:].decode('utf-8', errors='replace').strip()
+
+
+def git(repo, *args, stdin=None):
+    # No replace refs or user configuration; these plumbing commands run no hooks, filters or attributes.
+    env = {'PATH': os.environ.get('PATH', os.defpath), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
+           'LC_ALL': 'C'}
+    try:
+        return subprocess.run(['git', '--no-replace-objects', '-C', str(repo), *args], input=stdin,
+                              capture_output=True, check=True, timeout=120, env=env).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refused('invalid_base', f'git {args[0]} failed: {tail(getattr(exc, "stderr", None) or b"")}') from None
+
+
+def export_commit(repo, commit, target):
+    """Write the commit's files to a new directory and return their paths."""
+    if git(repo, 'rev-parse', '--verify', '--end-of-options', f'{commit}^{{commit}}').strip() != commit.encode():
+        raise Refused('invalid_base', 'base commit does not name a commit')
+    entries = []
+    for entry in git(repo, 'ls-tree', '-r', '-z', '--full-tree', commit).split(b'\0'):
+        if not entry:
+            continue
+        meta, _, raw = entry.partition(b'\t')
+        mode, kind, blob = meta.decode('ascii').split(' ')
+        try:
+            path = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raise Refused('invalid_base', 'base commit has a path that is not UTF-8') from None
+        if kind != 'blob' or mode not in ('100644', '100755'):
+            raise Refused('invalid_base', f'base commit has a symlink or submodule: {path!r}')
+        if UNSAFE_PATH.search(path) or any(part in ('', '.', '..') or part.casefold() == '.git'
+                                           for part in path.split('/')):
+            raise Refused('invalid_base', f'base commit has an unsafe path: {path!r}')
+        entries.append((path, mode, blob))
+    blobs = git(repo, 'cat-file', '--batch', stdin=''.join(f'{blob}\n' for _, _, blob in entries).encode('ascii'))
+    target.mkdir()
+    offset = 0
+    for path, mode, blob in entries:
+        end = blobs.index(b'\n', offset)
+        name, kind, size = blobs[offset:end].decode('ascii').split(' ')
+        if name != blob or kind != 'blob':
+            raise Refused('invalid_base', f'cannot read {path!r} from the base commit')
+        offset = end + 1 + int(size) + 1
+        destination = target / path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open('xb') as file:
+            file.write(blobs[end + 1:offset - 1])
+        destination.chmod(0o755 if mode == '100755' else 0o644)
+    # The container user is not the operator, so every directory must be listable whatever the umask.
+    for directory, _, _ in os.walk(target):
+        os.chmod(directory, 0o755)
+    return [path for path, _, _ in entries]
+
+
+def tree_digest(root):
+    """Hash every name, mode and content under root, without following symlinks."""
+    digest = hashlib.sha256()
+    for directory, names, files in os.walk(root):
+        names.sort()
+        for name in sorted(names + files):
+            path = Path(directory, name)
+            info = path.lstat()
+            digest.update(f'{path.relative_to(root)}\0{info.st_mode:o}\0'.encode('utf-8', errors='surrogateescape'))
+            if stat.S_ISREG(info.st_mode):
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+            elif stat.S_ISLNK(info.st_mode):
+                digest.update(os.readlink(path).encode('utf-8', errors='surrogateescape'))
+    return digest.hexdigest()
+
+
+def go_declarations(export, paths):
+    sources = [path for path in paths if path.endswith('.go')]
+    parsed = preflight.parse_go({path: {'Path': str(export / path)} for path in sources})
+    lines = []
+    for path in sources:
+        if parsed[path].get('error'):
+            lines.append(f'{path}: does not parse')
+        else:
+            lines.append(f'{path} (package {parsed[path]["package"]}): {", ".join(parsed[path]["symbols"]) or "none"}')
+    return lines
+
+
+def bead_rules(catalog, minimum, maximum):
+    if minimum == 1:
+        rules = [f'- At most {maximum} beads. Prefer fewer. One bead is a good plan for a small\n  change.']
+    else:
+        rules = [f'- Between {minimum} and {maximum} beads. Prefer fewer.']
+    if catalog:
+        rules += ['- Each bead has exactly one test file: a new *_test.go file in the repository\n'
+                  '  root that no other bead uses.',
+                  '- Beads run one at a time. Order them as one chain: each bead after the first\n'
+                  '  needs the bead before it.']
+    return '\n'.join(rules)
+
+
+def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maximum):
+    rules = PROMPT_TEMPLATE.read_text(encoding='utf-8').rstrip('\n')
+    rules = rules.replace('{BEAD_LIMITS}', bead_rules(catalog, minimum, maximum))
+    rules = rules.replace('{SCHEMA}', PLAN_SCHEMA.read_text(encoding='utf-8').rstrip('\n'))
+    return '\n'.join([
+        rules, '',
+        'Schema notes:',
+        '- A blocked plan has at least one question and no beads. A ready plan has no\n  questions.',
+        '- "package" is a directory relative to the repository root, or "." for the root.',
+        '- A "declaration" is one Go declaration without a body.',
+        '- Leave "spec_sha256" and "base_commit" as shown. The runner fills them.',
+        '',
+        'Limits:',
+        f'- {minimum} to {maximum} beads.',
+        '- 3 files, 8 criteria and 3 traps per bead.',
+        '- 600 characters per string.',
+        '',
+        f'The repository is mounted read-only at {CHECKOUT}, exported from commit {base_commit}.',
+        f'The specification is also at {SPEC}, and the schema at {SCHEMA}.',
+        '',
+        '----- BEGIN SPECIFICATION -----', spec.rstrip('\n'), '----- END SPECIFICATION -----',
+        '',
+        'Files:', *paths,
+        '',
+        'Top-level Go declarations by file:', *declarations,
+    ]) + '\n'
+
+
+def mount(*fields):
+    row = io.StringIO()
+    csv.writer(row, lineterminator='').writerow(fields)
+    return row.getvalue()
+
+
+def container_command(name, image, network, arguments, staging=None, login_volume=None):
+    """Build `docker create` for one CLI call. Without staging, nothing is mounted."""
+    command = [
+        'docker', 'create', '--name', name, '--pull', 'never', '--label', f'org.gascity.planner.pid={os.getpid()}',
+        '--network', network, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+        '--user', f'{CONTAINER_UID}:{CONTAINER_UID}', '--env', f'HOME={CONTAINER_HOME}', '--pids-limit', '1024',
+        '--log-driver', 'none',
+        '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
+        '--tmpfs', f'{CONTAINER_HOME}:rw,nosuid,nodev,size=256m,uid={CONTAINER_UID},gid={CONTAINER_UID},mode=0700',
+        # Hide the factory files and tools baked into the image.
+        '--tmpfs', '/opt/factory:ro,size=4k', '--tmpfs', '/usr/local/bin:ro,size=4k',
+        '--entrypoint', CLI,
+    ]
+    if staging is not None:
+        for source, target in (('checkout', CHECKOUT), ('spec.md', SPEC), ('plan-schema.json', SCHEMA)):
+            command += ['--mount', mount('type=bind', f'src={staging / source}', f'dst={target}', 'readonly')]
+        command += ['--mount', mount('type=volume', f'src={login_volume}', f'volume-subpath={LOGIN_FILE}',
+                                     f'dst={CONTAINER_HOME}/{LOGIN_FILE}', 'readonly', 'volume-nocopy'),
+                    '--workdir', CHECKOUT]
+    return [*command, image, *arguments]
+
+
+def docker(*args):
+    try:
+        return subprocess.run(['docker', *args], stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                              timeout=60).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = tail(getattr(exc, 'stderr', None) or b'')
+        raise Refused('docker_failed', f'docker {args[0]}: {type(exc).__name__} {detail}'.strip()) from None
+
+
+def run_container(command, name, stdout_path, stderr_path, timeout):
+    """Run a created container to its exit and return the status. The container is always removed."""
+    child = None
+    try:
+        docker(*command[1:])
+        with stdout_path.open('xb') as stdout, stderr_path.open('xb') as stderr:
+            child = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL, stdout=stdout,
+                                     stderr=stderr, start_new_session=True)
+            deadline = time.monotonic() + timeout
+            while child.poll() is None:
+                if time.monotonic() >= deadline:
+                    raise Refused('timeout', f'no result within {timeout} seconds')
+                if stdout_path.stat().st_size > STREAM_LIMIT or stderr_path.stat().st_size > STDERR_LIMIT:
+                    raise Refused('output_limit', 'the CLI wrote more output than the runner keeps')
+                time.sleep(0.05)
+        # Do not count a Docker client failure as the CLI's exit status.
+        state = json.loads(docker('inspect', '--format', '{{json .State}}', name))
+        if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != child.returncode:
+            raise Refused('docker_failed', 'the container did not exit normally')
+        return child.returncode
+    finally:
+        if child is not None and child.poll() is None:
+            child.kill()
+            child.wait()
+        # Stopping the attached client leaves the container running, so remove it by name.
+        removed = subprocess.run(['docker', 'rm', '-f', name], stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=60, check=False)
+        if removed.returncode and b'No such container' not in removed.stderr:
+            raise Refused('cleanup_failed', f'could not remove container {name}')
+
+
+def cli_version(image, output):
+    name = f'gascity-planner-{uuid.uuid4().hex}'
+    path = output / 'cli-version.txt'
+    status = run_container(container_command(name, image, 'none', ['--version']), name, path,
+                           output / 'cli-version.stderr', 60)
+    version = path.read_text(encoding='utf-8', errors='replace').strip()
+    if status or not re.fullmatch(r'[\w .()\[\]+-]{1,100}', version):
+        raise Refused('cli_failed', 'the CLI did not report a version')
+    return version
+
+
+def token_counts(usage):
+    if not isinstance(usage, dict):
+        return None
+    counts = {key: value for key, value in usage.items() if type(value) is int and value >= 0}
+    return counts if {'inputTokens', 'outputTokens'} <= counts.keys() else None
+
+
+def read_stream(data):
+    """Collect what one stream-json transcript reports. Lines that are not JSON objects are skipped."""
+    seen = {'models': [], 'api_key_sources': [], 'text': None, 'result': None}
+    for line in data.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get('type') == 'system' and event.get('subtype') == 'init':
+            seen['models'].append(event.get('model'))
+            seen['api_key_sources'].append(event.get('apiKeySource'))
+        elif event.get('type') == 'assistant':
+            # The result event concatenates every message of the run, so the answer is the last message.
+            message = event.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            parts = [part.get('text') for part in content if isinstance(part, dict)] if isinstance(content, list) else []
+            seen['text'] = ''.join(part for part in parts if isinstance(part, str))
+        elif event.get('type') == 'result':
+            seen['result'] = event
+    return seen
+
+
+def judge_call(stream, status):
+    """Return the model's answer, or refuse a call that cannot be trusted. None of these is retried."""
+    models = stream['models']
+    if models and (len(set(map(repr, models))) > 1 or models[0] not in REPORTED_MODELS):
+        raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {MODEL}')
+    if status:
+        raise Refused('cli_failed', f'the CLI exited with status {status}')
+    if not models:
+        raise Refused('model_mismatch', 'the CLI reported no model')
+    if set(stream['api_key_sources']) != {'login'}:
+        raise Refused('api_key_route', 'the CLI did not use the saved subscription login')
+    result = stream['result']
+    if result is None or result.get('subtype') != 'success' or result.get('is_error') is not False:
+        raise Refused('no_result', 'the CLI ended without a success result')
+    if stream['text'] is None:
+        raise Refused('no_result', 'the CLI returned no assistant message')
+    return stream['text']
+
+
+def ask(args, staging, sealed, number, prompt, attempt):
+    """Make one CLI call in a disposable container and return the model's answer."""
+    name = f'gascity-planner-{uuid.uuid4().hex}'
+    stream_path = args.output / f'attempt-{number}.stream.jsonl'
+    command = container_command(name, args.image, args.network, [*CLI_ARGUMENTS, prompt], staging,
+                                args.login_volume)
+    started = time.monotonic()
+    try:
+        status = run_container(command, name, stream_path, args.output / f'attempt-{number}.stderr',
+                               args.timeout_seconds)
+    finally:
+        attempt['wall_ms'] = round((time.monotonic() - started) * 1000)
+        stream = read_stream(stream_path.read_bytes() if stream_path.exists() else b'')
+        result = stream['result'] or {}
+        duration = result.get('duration_ms')
+        attempt.update(reported_model=stream['models'][0] if stream['models'] else None,
+                       tokens=token_counts(result.get('usage')),
+                       duration_ms=duration if type(duration) is int else None)
+    attempt['exit_status'] = status
+    if tree_digest(staging) != sealed:
+        raise Refused('checkout_modified', 'the mounted checkout, spec or schema changed during the call')
+    return judge_call(stream, status)
+
+
+def fill_plan(answer, spec_sha256, base_commit):
+    try:
+        plan = json.loads(answer, object_pairs_hook=preflight.unique_json_object)
+    except RecursionError:
+        raise ValueError('answer is nested too deeply') from None
+    except ValueError as exc:
+        raise ValueError(f'answer is not one JSON object with no other text: {exc}') from None
+    if not isinstance(plan, dict):
+        raise ValueError('answer must be one JSON object')
+    # Section 5.4: the runner fills these two fields, whatever the model wrote.
+    plan.update(spec_sha256=spec_sha256, base_commit=base_commit)
+    return plan, (json.dumps(plan, indent=2) + '\n').encode('ascii')
+
+
+def run(args, record):
+    spec = args.spec.read_bytes()
+    try:
+        spec_text = spec.decode('utf-8')
+    except UnicodeDecodeError:
+        raise Refused('invalid_spec', 'the spec is not UTF-8') from None
+    catalog = spec == preflight.CATALOG_SPEC.read_bytes()
+    minimum, maximum = preflight.bead_limits(catalog, args.min_beads, args.max_beads)
+    record.update(spec_sha256=sha256(spec), limits={'min_beads': minimum, 'max_beads': maximum})
+    with tempfile.TemporaryDirectory(prefix='gascity-planner-') as temp:
+        staging = Path(temp).resolve()
+        checkout = staging / 'checkout'
+        paths = export_commit(args.repo, args.base_commit, checkout)
+        for name, data in (('spec.md', spec), ('plan-schema.json', PLAN_SCHEMA.read_bytes())):
+            (staging / name).write_bytes(data)
+            (staging / name).chmod(0o644)
+        prompt = render_prompt(spec_text, args.base_commit, paths, go_declarations(checkout, paths), catalog,
+                               minimum, maximum)
+        if len(prompt.encode('utf-8')) > PROMPT_LIMIT:
+            raise Refused('prompt_too_large', f'the prompt exceeds {PROMPT_LIMIT} bytes')
+        sealed = tree_digest(staging)
+        record['cli_version'] = cli_version(args.image, args.output)
+        error = None
+        for number in (1, 2):
+            text = prompt if error is None else f'{prompt}\n{RETRY_NOTICE}\n{error}\n{RETRY_REQUEST}\n'
+            attempt = {'attempt': number, 'prompt_sha256': sha256(text.encode('utf-8')), 'outcome': None}
+            record['attempts'].append(attempt)
+            (args.output / f'attempt-{number}.prompt.txt').write_text(text, encoding='utf-8')
+            try:
+                answer = ask(args, staging, sealed, number, text, attempt)
+            except Refused as exc:
+                attempt['outcome'] = exc.reason
+                raise
+            try:
+                plan, data = fill_plan(answer, record['spec_sha256'], args.base_commit)
+                candidate = args.output / f'attempt-{number}.plan.json'
+                candidate.write_bytes(data)
+                checked, _, warnings = preflight.preflight_schema2(
+                    plan, checkout, spec, plan_sha256=sha256(data), min_beads=args.min_beads,
+                    max_beads=args.max_beads, input_paths=[staging / 'spec.md', candidate],
+                )
+            except (OSError, ValueError, RecursionError) as exc:
+                error = str(exc)[:RETRY_ERROR_LIMIT]
+                attempt.update(outcome='invalid_plan', error=error)
+                continue
+            attempt['outcome'] = 'accepted'
+            (args.output / 'plan.json').write_bytes(data)
+            record.update(outcome=checked['status'], plan='plan.json', plan_sha256=sha256(data), warnings=warnings)
+            return
+        raise Refused('invalid_plan', f'two answers failed the plan check; the last error was: {error}')
+
+
+def pattern(regex, description):
+    def parse(value):
+        if not regex.fullmatch(value):
+            raise argparse.ArgumentTypeError(f'must be {description}')
+        return value
+    return parse
+
+
+def timeout_seconds(value):
+    seconds = int(value)
+    if not 1 <= seconds <= 3600:
+        raise argparse.ArgumentTypeError('must be between 1 and 3600')
+    return seconds
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', type=Path, required=True, help='local Git repository that has the base commit')
+    parser.add_argument('--base-commit', type=pattern(COMMIT, 'a full Git commit ID'), required=True)
+    parser.add_argument('--spec', type=Path, required=True, help='approved spec Markdown')
+    parser.add_argument('--image', type=pattern(IMAGE_ID, 'an image ID such as sha256:...'), required=True,
+                        help='ID of the local factory image that holds the Cursor CLI')
+    parser.add_argument('--login-volume', type=pattern(VOLUME, 'a Docker volume name'), required=True,
+                        help='home volume of the current factory; only its CLI login file is mounted')
+    parser.add_argument('--output', type=Path, required=True, help='new directory for the plan and run record')
+    parser.add_argument('--timeout-seconds', type=timeout_seconds, default=600, help='limit for each model call')
+    parser.add_argument('--network', choices=('bridge', 'none'), default='bridge',
+                        help='container network; "none" only suits rehearsals with a fake CLI')
+    parser.add_argument('--min-beads', type=int, help='minimum beads in a ready plan')
+    parser.add_argument('--max-beads', type=int, help='maximum beads in a ready plan')
+    args = parser.parse_args(argv)
+    try:
+        args.output.mkdir(mode=0o700)
+    except OSError as exc:
+        parser.exit(2, f'planner: cannot create the output directory: {exc}\n')
+    record = {
+        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'requested_model': MODEL,
+        'image': args.image, 'network': args.network, 'cli_version': None, 'base_commit': args.base_commit,
+        'spec_sha256': None, 'limits': None, 'timeout_seconds': args.timeout_seconds, 'plan': None,
+        'plan_sha256': None, 'warnings': [], 'attempts': [], 'tokens': None, 'duration_ms': None,
+    }
+    try:
+        run(args, record)
+    except Refused as exc:
+        record.update(reason=exc.reason, detail=exc.detail)
+    except (OSError, ValueError, RecursionError) as exc:
+        record.update(reason='setup_failed', detail=str(exc))
+    reported = [attempt['tokens'] for attempt in record['attempts'] if attempt.get('tokens')]
+    if reported:
+        record['tokens'] = {key: sum(tokens.get(key, 0) for tokens in reported)
+                            for key in sorted(set().union(*reported))}
+    record['duration_ms'] = sum(attempt.get('wall_ms', 0) for attempt in record['attempts'])
+    text = json.dumps(record, indent=2, sort_keys=True) + '\n'
+    (args.output / 'planner-run.json').write_text(text, encoding='utf-8')
+    sys.stdout.write(text)
+    if record['outcome'] == 'refused':
+        print(f'planner: refused: {record["reason"]}: {record["detail"]}', file=sys.stderr)
+        return 2
+    for warning in record['warnings']:
+        print(f'planner: warning: {warning}', file=sys.stderr)
+    if record['outcome'] == 'blocked':
+        print('planner: blocked: the plan lists questions for the owner', file=sys.stderr)
+        return 3
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
