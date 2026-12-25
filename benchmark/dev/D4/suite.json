@@ -1,0 +1,673 @@
+{
+ "schema": 1,
+ "task": "D4",
+ "cases": [
+  {
+   "id": "or-joins",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 or kind=MOVE"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "and-binds-tighter-than-or",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "kind=RECV or sku=AB-123 qty<5"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n2: 2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "explicit-and-binds-tighter-than-or",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "kind=RECV or sku=AB-123 and qty<5"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n2: 2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "and-before-or",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 qty<5 or kind=RECV"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n2: 2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "parentheses-group",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "(kind=RECV or sku=AB-123) qty<5"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-negates",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "not sku=AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "2: 2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-binds-tightest",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "not kind=RECV wh=W2"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-binds-tighter-than-and",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "not kind=RECV and wh=W2"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-twice",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "not not kind=MOVE"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-group",
+   "requirements": [
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "find",
+    "not (kind=RECV or kind=SHIP)"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "nested-parentheses",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "((sku=CD-456))"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "2: 2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "parentheses-need-no-spaces",
+   "requirements": [
+    "R3",
+    "R5"
+   ],
+   "args": [
+    "find",
+    "(kind=MOVE)or(kind=HOLD)"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-value-with-space",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "note=\"first pallet\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-value-with-escapes",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "note~\"\\\"hi\\\"\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-value-with-parentheses",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "note~\"(dock)\" or kind=MOVE"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n5: 2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-keyword",
+   "requirements": [
+    "R4",
+    "R5"
+   ],
+   "args": [
+    "find",
+    "note=\"and\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "keyword-inside-term",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "note=and or note~or"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-number",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "qty=\"20\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "2: 2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n",
+   "stderr": ""
+  },
+  {
+   "id": "tabs-separate",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "kind=MOVE\tor\tkind=HOLD"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "arguments-are-joined",
+   "requirements": [
+    "R1",
+    "R9"
+   ],
+   "args": [
+    "find",
+    "kind=MOVE",
+    "or",
+    "kind=HOLD"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n6: 2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "stderr": ""
+  },
+  {
+   "id": "count-with-expression",
+   "requirements": [
+    "R9"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "kind=RECV or kind=SHIP"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "3\n",
+   "stderr": ""
+  },
+  {
+   "id": "old-query-unchanged",
+   "requirements": [
+    "R9"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 qty>=4"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "empty-query",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    ""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: empty query\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "blank-query",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "  "
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: empty query\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "starts-with-or",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "or sku=AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "ends-with-and",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 and"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 15: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "or-twice",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 or or qty>1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 15: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "empty-parentheses",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "()"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 2: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "not-alone",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "not"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 4: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "close-without-open",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123)"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 11: unbalanced \")\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "open-without-close",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "(sku=AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 12: missing \")\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "inner-closed-outer-open",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "(sku=AB-123 or (qty>1)"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 23: missing \")\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "term-wanted-before-parenthesis",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "(sku=AB-123 or"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 15: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "unterminated-quote",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "note=\"open"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 6: unterminated quote\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "unterminated-quote-later",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 note~\"a b"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 17: unterminated quote\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "bad-escape",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "note=\"a\\nb\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 8: bad escape\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "unknown-field",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 foo=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 12: unknown field \"foo\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "operator-not-allowed",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 qty~5"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 15: operator \"~\" not allowed for qty\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "bad-number",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "kind=RECV qty>=abc"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 16: bad number \"abc\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "unknown-kind",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "(kind=BOGUS)"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 7: unknown kind \"BOGUS\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "upper-case-is-not-a-keyword",
+   "requirements": [
+    "R5",
+    "R7"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 AND qty>=4"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 12: bad term \"AND\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "text-after-closing-quote",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 note=\"a\"b"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 12: bad term \"note=\\\"a\\\"b\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "missing-value",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "sku="
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: bad term \"sku=\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "field-checked-before-escape",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "foo=\"a\\nb\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: unknown field \"foo\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "escape-checked-before-number",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "qty=\"1\\n\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 7: bad escape\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "first-error-wins",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123 ) note=\"x"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 12: unbalanced \")\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "first-error-wins-term",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "foo=1 or ("
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: unknown field \"foo\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  }
+ ]
+}

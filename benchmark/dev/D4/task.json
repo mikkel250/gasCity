@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "D4",
+  "version": 1,
+  "class": "grammar",
+  "scored": true,
+  "beads": 2,
+  "base_tree": "52390f4490bc566a0a3d444246d54a0ec28e192c",
+  "file_budget": 3,
+  "suite_sha256": "81016de93a606527072f2150cc86ca6eb7622dfaa77b14112a3f36a0a7cafe74"
+}
