@@ -42,8 +42,8 @@ The command prints one JSON object.
 
 1. One commit on the parent adds only the bead's test file. That file has exactly the planned tests, and no `TestMain`, `init`, `Skip` or test that always fails.
 2. The parent's suite is green. If not, the result is infrastructure.
-3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails.
-4. The tests run against zero-value stubs of the planned declarations, with the bead's new files created empty.
+3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails. If the parent lacks a name in `missing_symbols`, a test that compiles without it is refused (`red:missing-symbol-unused`): it can only be reading source text or older code.
+4. The tests run against zero-value stubs of the planned declarations. The stubs go in a file the bead creates in that package, if there is one, so a test that searches the source for a declaration finds it. The bead's other new files are created empty.
 5. Each run in steps 3 and 4 happens twice with the same checkout, `TMPDIR` and `HOME`. Exactly the planned tests must fail both times, by assertion. A crash or a timeout is not an assertion. The tests may not create, change or remove a file in the checkout.
 6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. This catches a test that only checks that the status changed. The judge checks one changed argument list per bead. Preflight refuses a plan whose bead declares more, and the judge's own check is the backstop, with the same `input:plan` result: at red the other lists are not implemented either, so the planned test fails whatever a single list answers, and a test that covers only one of them would pass. The general fix, which is not built, is to give each list a wrong answer at green and require an accepted test to fail.
 
@@ -92,4 +92,4 @@ python3 -m unittest infra.tests.test_bead_judge
 BEAD_JUDGE_DOCKER=1 python3 -m unittest infra.tests.test_bead_judge.PinnedImage
 ```
 
-The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes several minutes. The second runs the good pairs through the host command above and prints each judgement's time.
+The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes several minutes. The second runs the good pairs through the host command above, prints each judgement's time, and checks that a process which leaves its session is stopped before the verdict.
