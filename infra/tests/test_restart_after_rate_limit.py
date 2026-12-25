@@ -2,29 +2,37 @@
 """Offline tests for infra/operator/restart-after-rate-limit.py.
 
 Nothing here reaches Docker, Gas City, Cursor or Claude. The script's child
-commands resolve through a PATH that holds only the fakes below:
+commands resolve through a PATH that holds only the fakes in
+restart-after-rate-limit/fake-commands.py:
 
-- `docker` accepts exactly the three factory commands the script may run and
-  answers them as the real programs do. `status` and `clear` follow
-  infra/experimental/cursor-guard (PR #60): the same marker walk, JSON shape,
-  messages, refusal rules and exit codes (0, or 75 for a refusal or incomplete
-  evidence). `gc resume --json` prints Gas City 1.5.1's reply.
+- `docker` accepts exactly the three factory commands the script may run.
+  `status` and `clear` run the real guard's own functions, loaded from
+  infra/experimental/cursor-guard, over a guard state directory in the test's
+  temporary directory. The guard's `main` (seat lock, procfs check) and its
+  `gc suspend` call are Linux- and container-only and are not run.
+  `gc resume --json` prints Gas City 1.5.1's reply.
 - `cursor-agent usage --json` and the one-line `claude` call print whatever
   quota fixture the test saved.
 
-The fake guard adds one field the real guard does not have yet: `task`.
+Markers are written by `marker()`, with the fields the real guard latches (one
+test holds the two equal) plus one the guard does not have yet: `task`.
 """
 
+from contextlib import redirect_stderr
+from importlib.machinery import SourceFileLoader
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -32,9 +40,13 @@ from uuid import uuid4
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / 'infra/operator/restart-after-rate-limit.py'
+GUARD = REPO / 'infra/experimental/cursor-guard'
+FAKE = Path(__file__).with_name('restart-after-rate-limit') / 'fake-commands.py'
+BATCH = REPO / 'infra/pilot-telemetry/batch.py'
 PLIST = REPO / 'infra/operator/restart-after-rate-limit.plist.example'
 NOW = 1_800_000_000  # An arbitrary fixed clock; every pass is told the time.
 HOUR = 3600
+TODAYS_GUARD = object()  # marker(): record the provider the way today's guard does.
 
 DRIVER = '''
 import importlib.util, sys
@@ -44,185 +56,22 @@ spec.loader.exec_module(module)
 sys.exit(module.main(sys.argv[3:], now=float(sys.argv[2])))
 '''
 
-FAKE = r'''
-import json, os, re, signal, sys, time
-from datetime import datetime, timezone
-from pathlib import Path
-
-ROOT = Path(os.environ['HOME'])
-NAME = Path(sys.argv[0]).name
-ARGS = sys.argv[1:]
-GUARD = '/opt/factory/pilot-workflow/cursor-guard'
-STATE = ROOT / 'guard'
-HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
-
-
-def record(command):
-    with (ROOT / 'calls.jsonl').open('a') as out:
-        out.write(json.dumps({'command': command, 'argv': [NAME, *ARGS], 'env': sorted(os.environ),
-                              'cwd': os.listdir('.') if NAME == 'claude' else None}) + '\n')
-
-
-def fault(point, command):
-    """Kill the calling script, or hold this command open, as the test asked."""
-    path = ROOT / 'faults.json'
-    faults = json.loads(path.read_text())
-    if faults.get('kill_' + point) == command:
-        if faults.get('skip', 0):
-            faults['skip'] -= 1
-            path.write_text(json.dumps(faults))
-            return faults
-        del faults['kill_' + point]
-        path.write_text(json.dumps(faults))
-        os.kill(os.getppid(), signal.SIGKILL)
-        sys.exit(0)
-    if point == 'before' and faults.get('block') == command:
-        (ROOT / 'blocked').write_text('')
-        deadline = time.monotonic() + 30
-        while not (ROOT / 'release').exists() and time.monotonic() < deadline:
-            time.sleep(.02)
-    return faults
-
-
-def refuse(message):
-    print('cursor-guard:', message, file=sys.stderr)
-    sys.exit(75)
-
-
-def incarnation():
-    return (ROOT / 'incarnation').read_text()
-
-
-def markers():
-    for path in (INFLIGHT, HOLD):
-        if not path.exists():
-            continue
-        try:
-            data = json.loads((path / 'incident.json').read_text())
-            if isinstance(data, dict) and re.fullmatch('[a-zA-Z0-9-]+', data.get('id', '')):
-                yield path, data
-                continue
-        except (OSError, ValueError, TypeError):
-            pass
-        yield path, None
-
-
-def status():
-    entries = []
-    incomplete = False
-    for path, data in markers():
-        if data is None:
-            incomplete = True
-            data = {'error': 'incomplete evidence'}
-        elif path == INFLIGHT:
-            data['overdue'] = (data['incarnation'] != incarnation() or
-                               float((ROOT / 'monotonic').read_text()) >= data['deadline'])
-        entries.append(dict(data, guard=path.name))
-    result = entries[-1] if entries else {'guard': 'clear', 'note': 'does not imply city is resumed'}
-    print(json.dumps(dict(result, markers=entries)))
-    return 75 if incomplete else 0
-
-
-def clear(args, faults):
-    if len(args) != 4 or args[2] != '--reason' or not args[3].strip():
-        refuse('usage: cursor-guard clear INCIDENT_ID --reason TEXT')
-    incident = args[1]
-    found = [(path, data) for path, data in markers() if data and data['id'] == incident]
-    if len(found) != 1:
-        refuse('incident ID mismatch or incomplete evidence')
-    path, data = found[0]
-    gate = path == HOLD and data.get('class') == 'gate_infrastructure'
-    if not gate and (data.get('class') == 'reservation' or data.get('reaped_all') is not True):
-        if data.get('incarnation') == incarnation():
-            refuse('containment unproven; restart container before clearing')
-    if faults.get('suspend_fails'):
-        refuse('could not confirm native city suspension; marker retained')
-    (ROOT / 'city.json').write_text(json.dumps({'suspended': True}))
-    history = STATE / 'history'
-    history.mkdir(exist_ok=True)
-    if (history / incident).exists():
-        refuse('incident already archived; marker retained')
-    (path / 'recovery.json').write_text(json.dumps(dict(
-        acknowledged_at=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'), reason=args[3],
-        city_left_suspended=True)))
-    path.rename(history / incident)
-    if faults.get('marker_after_clear'):
-        INFLIGHT.mkdir()
-    print(f'Acknowledged {incident}. City remains suspended; inspect work and use gc resume explicitly.')
-    return 0
-
-
-def docker():
-    prefix = ['compose', '--project-directory', str(ROOT / 'checkout'), 'exec', '-T']
-    rest = ARGS[len(prefix):] if ARGS[:len(prefix)] == prefix else None
-    if rest == ['city', GUARD, 'status']:
-        command = 'status'
-    elif rest and rest[:3] == ['city', GUARD, 'clear']:
-        command = 'clear'
-    elif rest == ['-w', '/factory/city', 'city', 'gc', 'resume', '--json']:
-        command = 'resume'
-    else:
-        record('unexpected')
-        return 97
-    record(command)
-    faults = fault('before', command)
-    if faults.get('docker_exit') is not None:
-        return faults['docker_exit']  # For example: the service is not running.
-    if command == 'status':
-        if faults.get('status_garbage'):
-            print('not json')
-            return 0
-        code = status()
-        if faults.get('status_exit') is not None:
-            code = faults['status_exit']  # The guard answered, but the command did not end as status does.
-    elif command == 'clear':
-        code = clear(rest[2:], faults)
-    else:
-        if faults.get('resume_fails'):
-            return 1
-        (ROOT / 'city.json').write_text(json.dumps({'suspended': False}))
-        with (ROOT / 'resumed').open('a') as out:
-            out.write('resumed\n')
-        print('{"schema_version":"1","ok":true,"command":"resume","action":"resume",'
-              '"message":"City resumed.","city_path":"/factory/city"}')
-        code = 0
-    fault('after', command)
-    return code
-
-
-def quota(expected):
-    if ARGS != expected:
-        record('unexpected')
-        return 91
-    record('quota')
-    fault('before', 'quota')
-    fixture = json.loads((ROOT / (NAME + '.json')).read_text())
-    print('private diagnostics', file=sys.stderr)
-    sys.stdout.write(fixture['stdout'])
-    sys.stdout.flush()
-    fault('after', 'quota')
-    return fixture['exit']
-
-
-if NAME == 'docker':
-    sys.exit(docker())
-if NAME == 'cursor-agent':
-    sys.exit(quota(['usage', '--json']))
-if NAME == 'claude':
-    sys.exit(quota(['-p', 'Reply OK', '--model', 'claude-haiku-5-5', '--output-format', 'stream-json', '--verbose']))
-sys.exit(98)
-'''
 
 
 def utc(epoch):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
 
 
-def load_script():
-    spec = importlib.util.spec_from_file_location('restart_after_rate_limit', SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+def load_source(path):
+    loader = SourceFileLoader(path.stem.replace('-', '_'), str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    with patch.object(sys, 'dont_write_bytecode', True):  # The guard has no .py suffix; leave nothing beside it.
+        loader.exec_module(module)
     return module
+
+
+def load_script():
+    return load_source(SCRIPT)
 
 
 class RestartAfterRateLimitTest(unittest.TestCase):
@@ -232,10 +81,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.root = Path(temporary.name).resolve()
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        for name in ('docker', 'cursor-agent', 'claude'):
-            fake = self.bin / name
-            fake.write_text(f'#!{sys.executable} -I\n{FAKE}', encoding='utf-8')
-            fake.chmod(0o700)
+        self.install_fakes(GUARD)
         self.guard = self.root / 'guard'
         self.guard.mkdir()
         self.state_dir = self.root / 'state'
@@ -253,6 +99,13 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                     'ANTHROPIC_BASE_URL': 'https://example.invalid'}
 
     # Fixtures
+
+    def install_fakes(self, guard_source):
+        for name in ('docker', 'cursor-agent', 'claude'):
+            fake = self.bin / name
+            fake.write_text(f'#!{sys.executable} -I\nGUARD_SOURCE = {str(guard_source)!r}\n'
+                            + FAKE.read_text(encoding='utf-8'), encoding='utf-8')
+            fake.chmod(0o700)
 
     def faults(self, **faults):
         (self.root / 'faults.json').write_text(json.dumps(faults))
@@ -279,22 +132,34 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         stdout = ''.join(json.dumps(event, ensure_ascii=False) + '\n' for event in events) if raw is None else raw
         (self.root / 'claude.json').write_text(json.dumps({'exit': exit_code, 'stdout': stdout}))
 
-    def marker(self, name='hold', kind='cli_exit_failure', provider='cursor', task='C1', reaped_all=True,
-               incarnation=None, deadline=100):
-        """Publish a guard marker with the fields the real guard records, and return its incident ID."""
+    def marker(self, name='hold', kind='cli_exit_failure', provider=TODAYS_GUARD, task='C1', reaped_all=True,
+               incarnation=None, deadline=100, at=NOW - 60):
+        """Publish a guard marker with the fields the real guard records, and return its incident ID.
+
+        Unless a test names one, the provider is what today's guard writes: 'cursor' on
+        every CLI exit and null otherwise. 'claude' is what a two-CLI guard (H3) would write.
+        """
         incident = str(uuid4())
+        if provider is TODAYS_GUARD:
+            provider = 'cursor' if kind == 'cli_exit_failure' else None
         data = {'id': incident, 'role': 'pilot-implementer', 'incarnation': incarnation or self.incarnation,
-                'start': 10.0, 'budget_seconds': 1800, 'at': utc(NOW - 60), 'phase': 'worker',
-                'deadline': deadline, 'class': kind, 'provider': provider, 'reaped_all': reaped_all,
-                'recovery': 'explicit_acknowledgement_and_native_resume'}
+                'start': 10.0, 'budget_seconds': 1800, 'at': utc(at) if isinstance(at, int) else at,
+                'phase': 'worker', 'deadline': deadline, 'class': kind, 'provider': provider,
+                'reaped_all': reaped_all, 'recovery': 'explicit_acknowledgement_and_native_resume'}
         if kind != 'reservation':
             data['exit_code'] = 124 if kind == 'worker_wall_time_exceeded' else 1
+        if kind == 'cli_exit_failure':
+            data['cli_exit_code'] = 1
         if task is not None:
             data['task'] = task
         path = self.guard / name
         path.mkdir()
         (path / 'incident.json').write_text(json.dumps(data))
         return incident
+
+    def rewrite_marker(self, **changes):
+        record = self.guard / 'hold' / 'incident.json'
+        record.write_text(json.dumps(dict(json.loads(record.read_text()), **changes)))
 
     # Running and observing
 
@@ -306,6 +171,13 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         if check:
             self.assertEqual(result.returncode, 0, result.stderr)
         return result
+
+    def run_in_process(self, module, now, provider='cursor'):
+        """One pass inside this process, so a test can replace one of the script's functions."""
+        argv = ['--provider', provider, '--state-dir', str(self.state_dir),
+                '--project-directory', str(self.root / 'checkout')]
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr'):
+            return module.main(argv, now=now)
 
     def calls(self, start=0):
         path = self.root / 'calls.jsonl'
@@ -355,7 +227,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
 
     def resume_once(self, task, start):
         """One whole incident for a task: confirmed, then resumed or refused after the reset."""
-        incident = self.marker(task=task)
+        incident = self.marker(task=task, at=start - 60)
         self.cursor(100, start + HOUR)
         self.run_pass(start)
         self.cursor(40, start + 30 * 24 * HOUR)
@@ -522,7 +394,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         for changes, text in cases:
             with self.subTest(changes=changes):
                 self.setUp()
-                incident = self.marker(provider=None)
+                incident = self.marker(provider='claude')
                 self.claude(**changes)
                 result = self.run_pass(NOW, 'claude')
                 self.assert_owner(incident, 'not a confirmed rate limit: claude quota data is unreadable')
@@ -530,7 +402,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertNotIn('private', result.stderr + self.notices()[0])
 
     def test_claude_call_that_fails_on_an_exhausted_window_is_a_confirmation(self):
-        incident = self.marker(provider=None)
+        incident = self.marker(provider='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1, status='rejected')
         self.run_pass(NOW, 'claude')
         saved = self.state()['incidents'][incident]
@@ -548,23 +420,28 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         for windows, reset in cases:
             with self.subTest(windows=windows):
                 self.setUp()
-                incident = self.marker(provider=None)
+                incident = self.marker(provider='claude')
                 self.claude(**windows)
                 self.run_pass(NOW, 'claude')
                 self.assertEqual(self.state()['incidents'][incident]['reset_at'], utc(reset))
 
     def test_claude_resumes_after_the_five_hour_reset(self):
-        incident = self.marker(provider=None)
-        self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1)
-        self.run_pass(NOW, 'claude')
-        self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.74, NOW + 100 * HOUR))
-        self.run_pass(NOW + 2 * HOUR + 60, 'claude')
-        self.assertEqual(self.stage(incident), 'resumed')
-        self.assertFalse(self.suspended())
-        self.assertIn('confirmed claude rate limit', self.calls()[-3]['argv'][-1])
+        # A CLI exit the guard recorded for Claude (after H3), and a time overrun, which today's
+        # guard already records with no provider.
+        for marker in (dict(provider='claude'), dict(kind='worker_wall_time_exceeded')):
+            with self.subTest(marker=marker):
+                self.setUp()
+                incident = self.marker(**marker)
+                self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1)
+                self.run_pass(NOW, 'claude')
+                self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.74, NOW + 100 * HOUR))
+                self.run_pass(NOW + 2 * HOUR + 60, 'claude')
+                self.assertEqual(self.stage(incident), 'resumed')
+                self.assertFalse(self.suspended())
+                self.assertIn('confirmed claude rate limit', self.calls()[-3]['argv'][-1])
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
-        incident = self.marker(provider=None)
+        incident = self.marker(provider='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR))
         self.run_pass(NOW, 'claude')
         self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.75, NOW + 100 * HOUR))
@@ -580,7 +457,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.run_pass(NOW - 300, 'claude')
         self.assertEqual(model_calls(), [])  # Healthy: no model call.
         (self.guard / 'inflight').rename(self.guard / 'released')
-        self.marker(provider=None)
+        self.marker(provider='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1)
         self.run_pass(NOW, 'claude')
         self.assertEqual(len(model_calls()), 1)  # The stop is first seen.
@@ -643,7 +520,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual(self.commands(), ['status'])
 
     def test_hold_recorded_for_another_provider_goes_to_the_owner(self):
-        incident = self.marker(provider='cursor')
+        incident = self.marker()  # Today's guard records 'cursor' on every CLI exit, whatever the profile.
         self.claude(five=(1.0, NOW + HOUR))
         self.run_pass(NOW, 'claude')
         self.assert_owner(incident, 'the guard recorded provider cursor, not claude')
@@ -743,7 +620,9 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 result = self.run_pass(NOW + HOUR + 60, check=False)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn('no usable answer', result.stderr)
-        self.assertEqual(self.state(), before)
+        self.assertEqual(self.state(), dict(before, guard_silent={'since': utc(NOW + HOUR + 60), 'notified': False}))
+        self.assertEqual(self.notices(), [])
+        self.assertTrue(self.held())
         self.assertEqual(self.commands(), ['status', 'quota', 'status', 'status', 'status', 'status', 'status'])
         self.assertEqual(self.stage(incident), 'waiting')
 
@@ -756,6 +635,271 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertEqual(self.commands(), ['status', 'quota', 'status'])
         self.assertEqual(self.notices(), [])
         self.assertTrue(self.suspended())
+
+    # Evidence must belong to the stop it releases
+
+    def test_incident_is_never_resumed_under_another_provider_than_the_one_that_confirmed_it(self):
+        # A time overrun carries no provider on its marker, so only the saved incident can tell.
+        incident = self.confirmed_stop(kind='worker_wall_time_exceeded')
+        self.assertEqual(self.state()['incidents'][incident]['provider'], 'cursor')
+        self.claude(five=(0.01, NOW + 7 * HOUR))  # Claude has room; Cursor is still exhausted.
+        before = len(self.calls())
+        self.run_pass(NOW + HOUR + 60, 'claude')
+        self.assert_owner(incident, 'confirmed as a cursor rate limit, but this job now runs with --provider claude')
+        self.assertEqual(self.commands(before), ['status'])  # No Claude call either.
+        self.assertTrue(self.held())
+        self.assertEqual(self.state()['resume_counts'], {})
+
+    def test_hold_that_changed_while_waiting_is_judged_again_before_the_resume(self):
+        cases = ((dict(reaped_all=False), 'containment is unproven'),
+                 ({'class': 'gate_infrastructure'}, 'is not a provider stop'),
+                 (dict(provider='claude'), 'the guard recorded provider claude, not cursor'))
+        for change, text in cases:
+            with self.subTest(change=change):
+                self.setUp()
+                incident = self.confirmed_stop()
+                self.rewrite_marker(**change)
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                before = len(self.calls())
+                self.run_pass(NOW + HOUR + 60)
+                self.assert_owner(incident, text)
+                self.assertEqual(self.commands(before), ['status'])
+
+    def test_stop_first_seen_long_after_it_happened_is_never_confirmed(self):
+        cases = ((NOW - 15 * 60 - 1, 'more than 15 minutes before it was first seen'),
+                 (NOW - 30 * 24 * HOUR, 'more than 15 minutes before it was first seen'),
+                 (NOW + 61, 'a stop time in the future'),
+                 (None, 'no valid stop time'),
+                 ('yesterday', 'no valid stop time'),
+                 ('2026-13-45T99:99:99Z', 'no valid stop time'))
+        for at, text in cases:
+            with self.subTest(at=at):
+                self.setUp()
+                incident = self.marker(at=at)
+                self.cursor(100, NOW + HOUR)  # Exhausted now, which says nothing about an old stop.
+                self.run_pass(NOW)
+                self.assert_owner(incident, 'not a confirmed rate limit: ')
+                self.assertIn(text, self.notices()[0])
+                self.assertEqual(self.commands(), ['status'])
+        for at in (NOW - 15 * 60, NOW + 60):
+            with self.subTest(at=at):
+                self.setUp()
+                self.confirmed_stop(at=at)
+
+    def test_hold_present_again_after_the_script_finished_with_it_goes_to_the_owner(self):
+        # A snapshot taken while held, restored later, brings the hold back under the same incident ID.
+        for finished in ('resumed', 'closed'):
+            with self.subTest(finished=finished):
+                self.setUp()
+                incident = self.confirmed_stop()
+                shutil.copytree(self.guard / 'hold', self.root / 'snapshot')
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                if finished == 'closed':
+                    (self.guard / 'hold').rename(self.guard / 'archived-by-owner')
+                self.run_pass(NOW + HOUR + 60)
+                self.assertEqual((self.stage(incident), self.notices()), (finished, []))
+                shutil.copytree(self.root / 'snapshot', self.guard / 'hold')
+                (self.root / 'city.json').write_text(json.dumps({'suspended': True}))
+                before = len(self.calls())
+                for later in (2 * HOUR, 2 * HOUR + 300):
+                    self.run_pass(NOW + later)
+                self.assertEqual(self.stage(incident), 'owner')
+                self.assertEqual(len(self.notices()), 1)
+                self.assertIn('present again after this script recorded it as finished', self.notices()[0])
+                self.assertEqual(self.commands(before), ['status', 'status'])
+                self.assertEqual((self.held(), self.suspended()), (True, True))
+
+    # The operator's pause
+
+    def test_pause_file_stops_automatic_resume_until_it_is_removed(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        (self.state_dir / 'pause').write_text('')
+        before = len(self.calls())
+        result = self.run_pass(NOW + HOUR + 60)
+        self.assertIn('automatic resume is paused', result.stderr)
+        self.assertEqual(self.commands(before), ['status'])  # Not even a quota read.
+        self.assertEqual((self.stage(incident), self.state()['resume_counts']), ('waiting', {}))
+        self.assertEqual((self.held(), self.suspended(), self.notices()), (True, True, []))
+        (self.state_dir / 'pause').unlink()
+        self.run_pass(NOW + HOUR + 360)
+        self.assertEqual(self.stage(incident), 'resumed')
+
+    def test_pause_file_created_during_a_pass_stops_it_before_the_next_step(self):
+        def then_pause(function):
+            def wrapped(*args):
+                result = function(*args)
+                (self.state_dir / 'pause').write_text('')
+                return result
+            return wrapped
+
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        module = load_script()
+        with patch.dict(module.QUOTA_READERS, cursor=then_pause(module.cursor_quota)):
+            self.assertEqual(self.run_in_process(module, NOW + HOUR + 60), 0)
+        self.assertEqual(self.commands(), ['status', 'quota', 'status', 'quota'])  # Paused before the charge.
+        self.assertEqual((self.stage(incident), self.state()['resume_counts']), ('waiting', {}))
+        (self.state_dir / 'pause').unlink()
+        with patch.object(module.Factory, 'clear', then_pause(module.Factory.clear)):
+            self.assertEqual(self.run_in_process(module, NOW + HOUR + 360), 0)
+        self.assertEqual(self.stage(incident), 'owner')
+        self.assertIn('the hold was cleared, then', self.notices()[0])
+        self.assertNotIn('resume', self.commands())
+        self.assertEqual((self.held(), self.suspended(), self.state()['resume_counts']), (False, True, {'C1': 1}))
+
+    # When the guard gives no answer
+
+    def test_interrupted_resume_reaches_the_owner_while_guard_status_gives_no_answer(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        self.faults(kill_before='clear')
+        self.assertEqual(self.run_pass(NOW + HOUR + 60, check=False).returncode, -signal.SIGKILL)
+        self.faults(docker_exit=1)  # The container did not come back.
+        for later in (HOUR + 360, HOUR + 660):
+            self.assertEqual(self.run_pass(NOW + later, check=False).returncode, 1)
+        self.assertEqual(self.stage(incident), 'owner')
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn('cursor-guard status gives no answer, so the state of the hold is unknown', self.notices()[0])
+        self.assertEqual(self.commands(), ['status', 'quota', 'status', 'quota', 'clear', 'status', 'status'])
+        self.assertEqual((self.resumes(), self.state()['resume_counts']), (0, {'C1': 1}))
+
+    def test_saved_notice_is_delivered_while_guard_status_gives_no_answer(self):
+        incident = self.marker()
+        self.cursor(40, NOW + HOUR)
+        module = load_script()
+        with patch.object(module, 'notify_owner', side_effect=OSError('killed')):
+            self.assertEqual(self.run_in_process(module, NOW), 1)
+        self.assertEqual(self.notices(), [])
+        self.faults(status_garbage=True)
+        self.assertEqual(self.run_pass(NOW + 300, check=False).returncode, 1)
+        self.assert_owner(incident, 'not a confirmed rate limit')
+
+    def test_guard_status_unanswered_for_fifteen_minutes_notifies_the_owner_once(self):
+        self.faults(docker_exit=1)
+        for later in (0, 300, 899):
+            self.assertEqual(self.run_pass(NOW + later, check=False).returncode, 1)
+        self.assertEqual(self.notices(), [])
+        for later in (900, 1200, 6 * HOUR):
+            self.assertEqual(self.run_pass(NOW + later, check=False).returncode, 1)
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn(f'cursor-guard status has given no usable answer since {utc(NOW)}', self.notices()[0])
+        self.faults()
+        self.run_pass(NOW + 7 * HOUR)  # It answers again, so the next silence is a new one.
+        self.assertIsNone(self.state()['guard_silent'])
+        self.faults(status_exit=1)
+        for later in (8 * HOUR, 8 * HOUR + 899):
+            self.run_pass(NOW + later, check=False)
+        self.assertEqual(len(self.notices()), 1)
+        self.run_pass(NOW + 8 * HOUR + 900, check=False)
+        self.assertEqual(len(self.notices()), 2)
+        self.assertEqual(set(self.commands()), {'status'})
+
+    def test_notice_for_an_unreadable_marker_survives_the_markers_disappearance(self):
+        (self.guard / 'hold').mkdir()
+        module = load_script()
+        with patch.object(module, 'notify_owner', side_effect=OSError('killed')):
+            self.assertEqual(self.run_in_process(module, NOW), 1)
+        self.assertEqual(self.notices(), [])
+        (self.guard / 'hold').rmdir()  # Repaired or removed before the next pass.
+        self.run_pass(NOW + 300)
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn('incomplete evidence for its hold marker', self.notices()[0])
+        self.run_pass(NOW + 600)
+        self.assertEqual(self.state()['incidents'], {})  # Delivered, then forgotten: the next one is new.
+        (self.guard / 'hold').mkdir()
+        self.run_pass(NOW + 900)
+        self.assertEqual(len(self.notices()), 2)
+
+    def test_waiting_incident_stays_open_while_its_marker_is_unreadable(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        record = self.guard / 'hold' / 'incident.json'
+        record.rename(self.root / 'incident.json')
+        before = len(self.calls())
+        result = self.run_pass(NOW + HOUR + 60)
+        self.assertEqual(self.stage(incident), 'waiting')  # Still held: not "cleared outside this script".
+        self.assertNotIn('no longer held', result.stderr)
+        self.assertEqual(self.commands(before), ['status'])
+        self.assertEqual(len(self.notices()), 1)
+        self.assertIn('incomplete evidence for its hold marker', self.notices()[0])
+        (self.root / 'incident.json').rename(record)
+        self.run_pass(NOW + HOUR + 360)
+        self.assertEqual(self.stage(incident), 'resumed')
+
+    def test_no_quota_call_while_the_state_file_cannot_be_written(self):
+        module = load_script()
+        self.marker()
+        self.cursor(100, NOW + HOUR)
+        with patch.object(module, 'save_state', side_effect=OSError('read-only')):
+            for later in (0, 300):
+                self.assertEqual(self.run_in_process(module, NOW + later), 1)
+        self.assertEqual(self.commands(), ['status', 'status'])  # One read per stop, not one per pass.
+        self.run_pass(NOW + 600)
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        before = len(self.calls())
+        with patch.object(module, 'save_state', side_effect=OSError('read-only')):
+            self.assertEqual(self.run_in_process(module, NOW + HOUR + 60), 1)
+        self.assertEqual(self.commands(before), ['status'])
+        self.assertTrue(self.held())
+
+    # The fakes stand for the real programs
+
+    def test_fake_guard_runs_the_real_guards_code(self):
+        # A change to the guard's status output must reach this suite, not a copy of it.
+        source = GUARD.read_text(encoding='utf-8')
+        self.assertEqual(source.count('markers=entries'), 1)
+        changed = self.root / 'cursor-guard'
+        changed.write_text(source.replace('markers=entries', 'incidents=entries'), encoding='utf-8')
+        self.install_fakes(changed)
+        self.marker()
+        result = self.run_pass(NOW, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('no usable answer', result.stderr)
+        self.assertEqual(self.commands(), ['status'])
+
+    def test_marker_fixture_has_the_fields_the_real_guard_latches(self):
+        guard = load_source(GUARD)
+        guard.STATE = self.root / 'real-guard'
+        guard.HOLD, guard.INFLIGHT = guard.STATE / 'hold', guard.STATE / 'inflight'
+        guard.STATE.mkdir()
+        guard.incarnation = lambda: self.incarnation
+        guard.suspend = lambda marker=None, recovery=False: True
+        module = load_script()
+        for kind, code in (('cli_exit_failure', 1), ('worker_wall_time_exceeded', 124)):
+            with self.subTest(kind=kind):
+                data = guard.reserve('pilot-implementer', 1800)
+                data.update(phase='worker')  # launch() records this when the CLI starts,
+                if kind == 'cli_exit_failure':
+                    data['cli_exit_code'] = code  # and this when it exits.
+                with redirect_stderr(StringIO()):
+                    guard.latch(data, kind, code, SimpleNamespace(empty=True))  # The whole tree was reaped.
+                latched = json.loads((guard.HOLD / 'incident.json').read_text())
+                self.marker(kind=kind, task=None)
+                fixture = json.loads((self.guard / 'hold' / 'incident.json').read_text())
+                self.assertEqual(sorted(fixture), sorted(latched))
+                for field in ('class', 'provider', 'reaped_all', 'exit_code', 'recovery', 'phase', 'role',
+                              'budget_seconds'):
+                    self.assertEqual(fixture[field], latched[field], field)
+                # The script accepts the guard's own record as a stop the quota data may confirm.
+                latched['guard'] = 'hold'
+                self.assertIsNone(module.unconfirmable(latched, True, 'cursor'))
+                self.assertIsNone(module.stale_stop(latched, time.time()))
+                shutil.rmtree(guard.HOLD)
+                shutil.rmtree(self.guard / 'hold')
+
+    def test_claude_call_and_windows_match_the_batch_telemetry_reader(self):
+        module, batch = load_script(), load_source(BATCH)
+        self.assertEqual(module.CLAUDE_PROBE_COMMAND, batch.CLAUDE_QUOTA_COMMAND)
+        self.assertEqual(module.CLAUDE_WINDOWS, batch.CLAUDE_WINDOWS)
+
+    def test_missing_provider_cli_is_reported_before_any_stop(self):
+        (self.bin / 'cursor-agent').unlink()
+        result = self.run_pass(NOW, check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('not found on PATH: cursor-agent', result.stderr)
+        self.assertEqual(self.commands(), ['status'])  # The pass still runs: a stop would still reach the owner.
+        self.assertEqual(self.run_pass(NOW, 'claude').stderr, '')
 
     # The cap
 
@@ -823,7 +967,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 first = self.run_pass(NOW, check=False)
                 if first.returncode:
                     self.assertEqual(first.returncode, -signal.SIGKILL)
-                    self.assertFalse((self.state_dir / 'state.json').exists())
+                    if (self.state_dir / 'state.json').exists():  # Written before the quota read, still empty.
+                        self.assertEqual(self.state()['incidents'], {})
                     self.run_pass(NOW)
                 self.assertEqual(self.stage(incident), 'waiting')
                 self.cursor(3, NOW + 30 * 24 * HOUR)
@@ -965,6 +1110,9 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             json.dumps(dict(state, resume_counts={'C1': True})).encode(),
             json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident], stage='new')})).encode(),
             json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident], reset_at=None)})).encode(),
+            json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident], provider='openai')})).encode(),
+            json.dumps(dict(state, guard_silent={'since': 'yesterday', 'notified': False})).encode(),
+            json.dumps(dict(state, guard_silent={'since': utc(NOW)})).encode(),
             json.dumps({key: state[key] for key in ('version', 'incidents')}).encode(),
         )
         for raw in corrupt:
@@ -1021,7 +1169,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         healthy = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                  timeout=120)
         self.assertEqual((healthy.returncode, healthy.stdout, healthy.stderr), (0, '', ''))
-        incident = self.marker()
+        incident = self.marker(at=int(time.time()))
         reset = int(time.time()) + HOUR
         self.cursor(100, reset)
         for _ in range(2):
@@ -1051,13 +1199,31 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertFalse(job.get('RunAtLoad', False))
         arguments = job['ProgramArguments']
         self.assertEqual(arguments[:2], ['/usr/bin/python3', '-I'])
-        self.assertTrue(arguments[2].endswith('/infra/operator/restart-after-rate-limit.py'))
+        # A worktree kept for the job at a merged commit, never the checkout where branches are developed.
+        self.assertEqual(arguments[2], '/ABSOLUTE/PATH/TO/RESTART-JOB-WORKTREE/infra/operator/'
+                                       'restart-after-rate-limit.py')
         self.assertEqual(arguments[3], '--provider')
         self.assertIn(arguments[4], ('cursor', 'claude'))
         self.assertEqual(set(job['EnvironmentVariables']), {'PATH'})
+        # Where this host keeps cursor-agent and claude.
+        self.assertIn('/ABSOLUTE/PATH/TO/HOME/.local/bin', job['EnvironmentVariables']['PATH'].split(':'))
+
+    def test_runbook_keeps_the_job_on_reviewed_code_under_the_cap_and_pausable(self):
         runbook = (REPO / 'PILOT_RUNBOOK.md').read_text(encoding='utf-8')
-        self.assertIn('infra/operator/restart-after-rate-limit.py', runbook)
-        self.assertIn('infra/operator/restart-after-rate-limit.plist.example', runbook)
+        section = runbook.split('\n## Automatic restart after a rate limit\n')[1].split('\n## ')[0]
+        self.assertIn('infra/operator/restart-after-rate-limit.py', section)
+        self.assertIn('infra/operator/restart-after-rate-limit.plist.example', section)
+        # The job runs from its own worktree at a merged commit, not the development checkout.
+        self.assertIn('git worktree add --detach', section)
+        self.assertIn('Never run the job from the checkout where branches are developed', section)
+        # Nothing tells the operator to lower a count, which would let a task pass the cap of two.
+        self.assertIn('Never edit `resume_counts`', section)
+        self.assertNotIn('by hand. Stops', section)
+        # The stop procedure pauses the job, which cannot tell a guard hold from `gc suspend`.
+        stop = next(line for line in runbook.splitlines() if line.startswith('**Stop and verify.**'))
+        self.assertIn('touch ~/.local/state/gascity/restart-after-rate-limit/pause', stop)
+        # Today's guard never records a Claude CLI exit as Claude's.
+        self.assertIn('needs a guard that records provider `claude`', section)
 
 
 if __name__ == '__main__':

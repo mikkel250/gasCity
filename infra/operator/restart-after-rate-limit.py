@@ -5,6 +5,27 @@ One pass per invocation; launchd runs it every 5 minutes. Rules: Part 4 of
 docs/plans/2026-12-25-haiku-contingency.md. It reaches the factory only through
 `cursor-guard status`, `cursor-guard clear` and `gc resume`, and makes no quota
 or model call unless the guard reports a stop.
+
+Where Part 4 leaves a case open, the script takes the reading that leaves the
+factory held and tells the owner:
+
+- Only a hold of class `cli_exit_failure` or `worker_wall_time_exceeded`, alone,
+  with complete evidence and `reaped_all: true`, can be a rate limit. Any other
+  class, a second marker or unproven containment goes to the owner unread.
+- The quota reading must explain the stop: a hold first seen more than 15
+  minutes after the guard recorded it goes to the owner, whatever the quota says.
+- An incident belongs to the provider whose quota confirmed it. A run under
+  another `--provider` hands it to the owner.
+- Stops for which the guard names no task share one budget of two resumes, so no
+  task can pass its cap by being unnamed. The script never lowers a count.
+- A resume is counted before `clear` runs. A failed or interrupted resume keeps
+  its count and is never repeated.
+- A reset more than 6 hours away is handed to the owner for good: the host
+  session may start runs on the other profile, so the script does not resume later.
+- A hold that is present again after the script finished with it (a restored
+  snapshot) goes to the owner.
+- While `STATE_DIR/pause` exists the script clears and resumes nothing.
+- If `cursor-guard status` gives no usable answer for 15 minutes, the owner is told once.
 """
 
 import argparse
@@ -15,6 +36,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,6 +46,12 @@ import time
 MAX_AUTO_RESUMES = 2
 RESET_MARGIN_SECONDS = 60
 FAR_RESET_SECONDS = 6 * 3600
+# Three launchd intervals. A stop first seen later than this is not explained by a quota reading now.
+STALE_STOP_SECONDS = 15 * 60
+# How far the guard's clock in the container may run ahead of this host's.
+CLOCK_SKEW_SECONDS = 60
+# How long `cursor-guard status` may go unanswered before the owner is told.
+GUARD_SILENCE_SECONDS = 15 * 60
 # Switching rule 6: Haiku dispatch pauses at this share of the Claude week.
 CLAUDE_WEEKLY_PAUSE_PERCENT = 75
 # Guard hold classes a provider limit can produce: the CLI exited, or it hung until the deadline.
@@ -33,6 +61,8 @@ UNIDENTIFIED_TASK = 'unidentified-task'
 
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CURSOR_USAGE_COMMAND = ['cursor-agent', 'usage', '--json']
+# The same call and billing checks as CLAUDE_QUOTA_COMMAND and claude_quota() in
+# infra/pilot-telemetry/batch.py; the tests hold the command and windows equal.
 CLAUDE_PROBE_COMMAND = ['claude', '-p', 'Reply OK', '--model', 'claude-haiku-5-5',
                         '--output-format', 'stream-json', '--verbose']
 # Window name to its key in rate_limit_event unifiedWindows.
@@ -165,6 +195,7 @@ def claude_quota():
 
 
 QUOTA_READERS = {'cursor': cursor_quota, 'claude': claude_quota}
+QUOTA_COMMANDS = {'cursor': CURSOR_USAGE_COMMAND, 'claude': CLAUDE_PROBE_COMMAND}
 
 
 def exhausted_reset(windows, now):
@@ -248,21 +279,42 @@ def unconfirmable(marker, sole_hold, provider):
     return None
 
 
+def stale_stop(marker, now):
+    """Why a quota reading taken now cannot explain this stop, or None if the stop is recent."""
+    try:
+        age = now - utc_epoch(marker.get('at'))
+    except ValueError:
+        return 'the guard recorded no valid stop time'
+    if age > STALE_STOP_SECONDS:
+        return (f'the stop was recorded at {marker["at"]}, more than {STALE_STOP_SECONDS // 60} minutes '
+                'before it was first seen, so quota data read now cannot confirm it')
+    if age < -CLOCK_SKEW_SECONDS:
+        return f'the guard recorded a stop time in the future ({marker["at"]})'
+    return None
+
+
 # Durable state: one file, replaced atomically.
 
 def load_state(path):
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        return {'version': STATE_VERSION, 'resume_counts': {}, 'incidents': {}}
+        return {'version': STATE_VERSION, 'resume_counts': {}, 'incidents': {}, 'guard_silent': None}
     try:
         state = parse_json(raw)
-        valid = (isinstance(state, dict) and state.keys() == {'version', 'resume_counts', 'incidents'}
+        valid = (isinstance(state, dict)
+                 and state.keys() == {'version', 'resume_counts', 'incidents', 'guard_silent'}
                  and state['version'] == STATE_VERSION
                  and isinstance(state['resume_counts'], dict) and isinstance(state['incidents'], dict)
                  and all(type(count) is int and count >= 0 for count in state['resume_counts'].values()))
+        silence = state['guard_silent'] if valid else None
+        if silence is not None:
+            valid = (isinstance(silence, dict) and silence.keys() == {'since', 'notified'}
+                     and type(silence['notified']) is bool)
+            utc_epoch(silence.get('since') if valid else None)
         for incident in state['incidents'].values() if valid else ():
             valid = (valid and isinstance(incident, dict) and incident.get('stage') in STAGES
+                     and incident.get('provider') in QUOTA_READERS
                      and isinstance(incident.get('task'), str) and type(incident.get('notified')) is bool
                      and isinstance(incident.get('notice'), (str, type(None))))
             utc_epoch(incident.get('first_seen'))
@@ -308,6 +360,7 @@ class Run:
     def __init__(self, state_dir, factory, provider, now):
         self.state_dir = state_dir
         self.state_path = state_dir / 'state.json'
+        self.pause_path = state_dir / 'pause'
         self.factory = factory
         self.provider = provider
         self.now = now
@@ -325,13 +378,21 @@ class Run:
         self.incidents[key].update(stage='owner', notice=f'incident {key}: {message}', notified=False)
         self.save()
 
+    def paused(self):
+        """Whether the operator has paused automatic resumes by creating STATE_DIR/pause."""
+        return os.path.lexists(self.pause_path)
+
+    def notify_once(self, record, since, subject, message):
+        """Deliver a saved decision, unless its record says it was delivered."""
+        if not record['notified']:
+            notify_owner(self.state_dir, f'{since.replace(":", "").replace("-", "")}-{subject}', message)
+            record['notified'] = True
+            self.save()
+
     def deliver_notices(self):
         for key, incident in self.incidents.items():
-            if incident['stage'] == 'owner' and not incident['notified']:
-                stamp = incident['first_seen'].replace(':', '').replace('-', '')
-                notify_owner(self.state_dir, f'{stamp}-{key}', incident['notice'])
-                incident['notified'] = True
-                self.save()
+            if incident['stage'] == 'owner':
+                self.notify_once(incident, incident['first_seen'], key, incident['notice'])
 
     def reconcile(self, present):
         """Settle tracked incidents whose last run died or whose marker is gone."""
@@ -343,10 +404,16 @@ class Run:
                          else 'the hold is cleared and the city may still be suspended')
                 self.hand_to_owner(key, f'an automatic resume was interrupted; {where}. '
                                         'Check the city and finish or abandon the resume by hand.')
-            elif key not in present and key.startswith('unidentified_'):
-                del self.incidents[key]
-                self.save()
-            elif key not in present and incident['stage'] == 'waiting':
+            elif key in present:
+                continue
+            elif key.startswith('unidentified_'):
+                # Forget the occurrence so the next one is reported, but not before its notice is out.
+                if incident['stage'] != 'owner' or incident['notified']:
+                    del self.incidents[key]
+                    self.save()
+            elif incident['stage'] == 'waiting' and not any(
+                    other.startswith('unidentified_') for other in present):
+                # An unreadable marker may be this very hold, so only a readable answer closes it.
                 incident['stage'] = 'closed'
                 self.save()
                 self.log(f'incident {key} is no longer held; cleared outside this script')
@@ -358,9 +425,10 @@ class Run:
 
     def first_sight(self, key, marker, sole_hold):
         """Newly held: read quota once; save the cause, reset time and incident ID."""
-        cause = unconfirmable(marker, sole_hold, self.provider)
+        cause = unconfirmable(marker, sole_hold, self.provider) or stale_stop(marker, self.now)
         reset = None
         if cause is None:
+            self.save()  # A state file that cannot be written must stop the pass before the provider is called.
             try:
                 reset = exhausted_reset(QUOTA_READERS[self.provider](), self.now)
                 if reset is None:
@@ -369,6 +437,7 @@ class Run:
                 cause = f'{self.provider} quota data is unreadable ({error})'
         self.incidents[key] = {
             'task': task_key(marker), 'class': label(marker.get('class')), 'first_seen': utc_text(self.now),
+            'provider': self.provider,
             'cause': 'rate_limit' if cause is None else cause,
             'reset_at': None if reset is None else utc_text(reset),
             'stage': 'waiting', 'notice': None, 'notified': False}
@@ -380,12 +449,19 @@ class Run:
             self.save()
             self.log(f'incident {key}: confirmed {self.provider} rate limit; waiting for the reset at {utc_text(reset)}')
 
-    def after_reset(self, key, sole_hold):
+    def after_reset(self, key, marker, sole_hold):
         incident = self.incidents[key]
+        if incident['provider'] != self.provider:
+            return self.hand_to_owner(key, f'confirmed as a {incident["provider"]} rate limit, but this job now '
+                                           f'runs with --provider {self.provider}. Left held.')
         if self.now < utc_epoch(incident['reset_at']) + RESET_MARGIN_SECONDS:
             return
-        if not sole_hold:
-            return self.hand_to_owner(key, 'the guard now reports other markers or incomplete evidence. Left held.')
+        if self.paused():
+            return self.log(f'incident {key}: {self.pause_path} exists; automatic resume is paused')
+        cause = unconfirmable(marker, sole_hold, self.provider)
+        if cause is not None:
+            return self.hand_to_owner(key, f'no longer a hold this script may clear: {cause}. Left held.')
+        self.save()  # As at first sight: no provider call unless the state file can be written.
         try:
             windows = QUOTA_READERS[self.provider]()
             reset = exhausted_reset(windows, self.now)
@@ -409,6 +485,8 @@ class Run:
 
     def resume(self, key, task, number):
         incident = self.incidents[key]
+        if self.paused():  # Created while quota was being read.
+            return self.log(f'incident {key}: {self.pause_path} exists; automatic resume is paused')
         # Charge the resume before acting: a crash from here on can over-count but never double-resume.
         self.state['resume_counts'][task] = number
         incident.update(stage='resuming', resume_number=number)
@@ -421,6 +499,9 @@ class Run:
         if self.factory.markers() != ([], True):
             return self.hand_to_owner(key, 'the hold was cleared but the guard does not report clear. '
                                            'City left suspended; the resume was counted.')
+        if self.paused():
+            return self.hand_to_owner(key, f'the hold was cleared, then {self.pause_path} appeared. '
+                                           'City left suspended; the resume was counted.')
         if not self.factory.resume():
             return self.hand_to_owner(key, 'the hold was cleared but gc resume did not succeed. '
                                            'The city may still be suspended; the resume was counted.')
@@ -428,11 +509,35 @@ class Run:
         self.save()
         self.log(f'incident {key}: hold cleared and city resumed ({number} of {MAX_AUTO_RESUMES} for task {task})')
 
+    def guard_silent(self):
+        """No answer from `cursor-guard status`: clear and resume nothing, but keep the owner informed."""
+        self.log('cursor-guard status gave no usable answer; nothing cleared or resumed')
+        for key, incident in self.incidents.items():
+            if incident['stage'] == 'resuming':
+                self.hand_to_owner(key, 'an automatic resume was interrupted, and cursor-guard status gives no '
+                                        'answer, so the state of the hold is unknown. Check the container, the '
+                                        'guard and the city by hand.')
+        if self.state['guard_silent'] is None:
+            self.state['guard_silent'] = {'since': utc_text(self.now), 'notified': False}
+            self.save()
+        silence = self.state['guard_silent']
+        if self.now - utc_epoch(silence['since']) >= GUARD_SILENCE_SECONDS:
+            self.notify_once(silence, silence['since'], 'guard_silent',
+                             f'cursor-guard status has given no usable answer since {silence["since"]}. Until it '
+                             'answers, no hold can be seen, reported or cleared. Check Docker and the city container.')
+        self.deliver_notices()
+        return 1
+
     def once(self):
+        missing = [name for name in ('docker', QUOTA_COMMANDS[self.provider][0]) if shutil.which(name) is None]
+        if missing:
+            self.log(f'not found on PATH: {", ".join(missing)}. No stop can be confirmed until this is fixed')
         answer = self.factory.markers()
         if answer is None:
-            self.log('cursor-guard status gave no usable answer; nothing done')
-            return 1
+            return self.guard_silent()
+        if self.state['guard_silent'] is not None:
+            self.state['guard_silent'] = None
+            self.save()
         markers, complete = answer
         present = {marker_key(marker): marker for marker in markers if not running_worker(marker)}
         self.reconcile(present)
@@ -441,9 +546,12 @@ class Run:
             if key not in self.incidents:
                 self.first_sight(key, marker, sole_hold)
             elif self.incidents[key]['stage'] == 'waiting':
-                self.after_reset(key, sole_hold)
+                self.after_reset(key, marker, sole_hold)
+            elif self.incidents[key]['stage'] in ('resumed', 'closed'):
+                self.hand_to_owner(key, 'the hold is present again after this script recorded it as finished; '
+                                        'the factory may have been restored from a snapshot. Left held.')
         self.deliver_notices()
-        return 0
+        return 1 if missing else 0
 
 
 def main(argv=None, now=None):
