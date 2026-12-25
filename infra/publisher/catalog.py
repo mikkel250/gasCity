@@ -5,6 +5,7 @@ The publish target is one of two fixed entries, chosen by the seed commit: the
 disposable rehearsal repository or the Catalog pilot.
 """
 import base64
+from collections import namedtuple
 from dataclasses import dataclass
 import hashlib
 import http.client
@@ -61,13 +62,21 @@ REHEARSAL = Target('4fd72401957fad4bdd7677ab994d378e644ce267', 'gascity-bootstra
 CATALOG = Target('2aff2b21b6a5fb9d9b192013db169ab83738b9b6', 'gascity-catalog-pilot',
                  1504823644, None, frozenset({'go.mod', 'main.go', 'main_test.go'}), True, 'catalog-batch-')
 TARGETS = {target.base: target for target in (REHEARSAL, CATALOG)}
-FILES = {'README.md', 'go.mod', 'main.go', 'main_test.go'}
-HISTORY_FILES = FILES | {'synthetic-canary.txt'}
+# Which root-level names the outgoing trees may hold. `history`: allowed in any
+# tree. `tip`: allowed in the last tree. `required`: the last tree must have
+# them. `frozen`: present in every tree with the seed's exact bytes.
+Scope = namedtuple('Scope', 'history tip required frozen')
+FILES = frozenset({'README.md', 'go.mod', 'main.go', 'main_test.go'})
+# `synthetic-canary.txt` is allowed only in earlier trees, for the deletion canary.
+REHEARSAL_SCOPE = Scope(FILES | {'synthetic-canary.txt'}, FILES, FILES, frozenset({'README.md'}))
+MAX_PATHS = 24  # An 8-bead plan: three seed files, eight test files and room for thirteen more.
+NAME_LIMIT = 64
 MAX_COMMITS = 16
 BUNDLE_LIMIT = 16 * 1024 * 1024
 TEXT_LIMIT = 8192
+TREE_LIMIT = MAX_PATHS * (28 + NAME_LIMIT)  # Per entry: mode, space, name, NUL and a 20-byte ID.
 # At most a commit, a flat tree and one blob per allowed path per revision.
-MAX_OBJECTS = (MAX_COMMITS + 1) * (2 + len(HISTORY_FILES))
+MAX_OBJECTS = (MAX_COMMITS + 1) * (2 + MAX_PATHS)
 OBJECT_STREAM_LIMIT = MAX_OBJECTS * (TEXT_LIMIT + 64)  # batch header and trailing LF
 SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
 
@@ -147,21 +156,21 @@ def text_object(repo, kind, oid):
     return raw
 
 
-def read_tree(repo, tree):
+def read_tree(repo, tree, allowed):
     # Flat allowlist: even an empty directory, executable bit or Git metadata
     # in an intermediate tree is outside this exercise.
-    if int(git(repo, 'cat-file', '-s', tree)) > 512:
+    if int(git(repo, 'cat-file', '-s', tree)) > TREE_LIMIT:
         raise Refused('unsupported_tree')
     files = {}
     for entry in git(repo, 'ls-tree', '-z', tree).split(b'\0')[:-1]:
-        match = re.fullmatch(rb'100644 blob ([0-9a-f]{40})\t([a-zA-Z_.-]+)', entry)
-        if not match or (name := match[2].decode()) not in HISTORY_FILES:
+        match = re.fullmatch(rb'100644 blob ([0-9a-f]{40})\t([A-Za-z0-9_.-]{1,%d})' % NAME_LIMIT, entry)
+        if not match or (name := match[2].decode()) not in allowed:
             raise Refused('unsupported_tree')
         files[name] = text_object(repo, 'blob', match[1].decode())
     return files
 
 
-def import_history(args, target, data, repo):
+def import_history(args, target, scope, data, repo):
     base = target.base
     objects = bundle_objects(data)
     repo.mkdir()
@@ -179,7 +188,7 @@ def import_history(args, target, data, repo):
         raise Refused('unapproved_history')
     if git(repo, 'fsck', '--strict', '--no-reflogs', '--unreachable', args.candidate):
         raise Refused('invalid_bundle')
-    seed = read_tree(repo, base + '^{tree}')
+    seed = read_tree(repo, base + '^{tree}', target.seed_files)
     if seed.keys() != target.seed_files:
         raise Refused('wrong_base')
     inputs = []
@@ -189,12 +198,12 @@ def import_history(args, target, data, repo):
         inputs.append(text_object(repo, 'commit', sha))
         tree = git(repo, 'rev-parse', sha + '^{tree}').decode().strip()
         object_ids.add(tree.encode())
-        files = read_tree(repo, tree)
-        if files.get('README.md') != seed['README.md']:
+        files = read_tree(repo, tree, scope.history)
+        if any(files.get(name) != seed[name] for name in scope.frozen):
             raise Refused('unsupported_tree')
         for name, data in files.items():
             inputs.extend((name.encode(), data))
-    if files.keys() != FILES:
+    if not scope.required <= files.keys() <= scope.tip:
         raise Refused('incomplete_fixture')
     return tree, files, inputs, frozenset(object_ids)
 
@@ -412,7 +421,8 @@ def check(args, bundle, repo, result):
         raise Refused('invalid_approval')
     result.update(base=base, candidate=args.candidate, approved=args.approved)
     data = stage_bundle(args, bundle)
-    tree, files, inputs, object_ids = import_history(args, target, data, repo)
+    scope = REHEARSAL_SCOPE
+    tree, files, inputs, object_ids = import_history(args, target, scope, data, repo)
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
     result.update(scanner=SCANNER, scanned=scan(inputs, object_ids))
     integrate(files)

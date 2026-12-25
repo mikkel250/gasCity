@@ -214,7 +214,7 @@ class PublisherTests(Fixture):
         sha = self.commit('fixture')
         header = b'a' * 40 + b' blob '
         oversized = b'x' * (pub.TEXT_LIMIT + 1)
-        many = b''.join(b'%040x blob 1\nx\n' % i for i in range(129))
+        many = b''.join(b'%040x blob 1\nx\n' % i for i in range(pub.MAX_OBJECTS + 1))
         for status, batch in ((1, b''), (0, b''), (0, header + b'4\nx\n'), (0, many),
                               (0, header + str(len(oversized)).encode() + b'\n' + oversized + b'\n')):
             with self.subTest(status=status, size=len(batch)), mock.patch.object(pub, 'git') as git:
