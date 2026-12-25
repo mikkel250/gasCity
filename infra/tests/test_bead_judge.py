@@ -999,11 +999,16 @@ class ModuleContents(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('BEAD_JUDGE_DOCKER') == '1', 'opt-in Docker canaries')
 class PinnedImage(JudgeCase):
-    def judge_in_container(self, bead, stage, commit):
-        """Run the documented host command: no network, no capabilities, read-only inputs."""
+    def judge_in_container(self, bead, stage, commit, wrapper=None):
+        """Run the documented host command: no network, no capabilities, read-only inputs.
+
+        wrapper is a shell script that runs the same command as "$@", so that the judge is not the
+        container's first process and its exit stops nothing.
+        """
         parent, red, _ = CHAIN.beads[bead]
         name = f'gascity-bead-judge-{uuid.uuid4().hex}'
         test = ['--test-commit', red] if stage == 'green' else []
+        entry = ['/bin/sh', IMAGE, '-c', wrapper, 'sh', '/usr/bin/python3'] if wrapper else ['/usr/bin/python3', IMAGE]
         try:
             done = subprocess.run([
                 'docker', 'run', '--name', name, '--label', 'org.gascity.bead-judge.test=1', '--pull', 'never',
@@ -1012,12 +1017,13 @@ class PinnedImage(JudgeCase):
                 '--tmpfs', '/scratch:rw,nosuid,nodev,exec,size=1g,mode=1777', '--env', 'TMPDIR=/scratch',
                 '--mount', f'type=bind,src={ROOT}/infra,dst=/judge,readonly',
                 '--mount', f'type=bind,src={self.repo.path},dst=/repo.git,readonly',
-                '--entrypoint', '/usr/bin/python3', IMAGE, '-I', '/judge/bead_judge/judge.py', '--git-dir', '/repo.git',
+                '--entrypoint', *entry, '-I', '/judge/bead_judge/judge.py', '--git-dir', '/repo.git',
                 '--plan', '/judge/planner/catalog-batch-v2.json', '--bead', bead, '--stage', stage,
                 '--parent', parent, *test, '--commit', commit], capture_output=True, text=True, timeout=240, check=False)
         finally:
             subprocess.run(['docker', 'rm', '-f', name], capture_output=True, check=False)
-        verdict = json.loads(done.stdout)
+        verdict = json.loads(done.stdout.splitlines()[0])
+        verdict['after'] = done.stdout.splitlines()[1:]
         print(f'{bead} {stage}: {verdict["check"]} in {verdict["seconds"]} s', file=sys.stderr)
         self.assertLess(verdict['seconds'], 120)
         return done.returncode, verdict
@@ -1031,6 +1037,23 @@ class PinnedImage(JudgeCase):
                     self.assertEqual((status, verdict['check']), (0, f'{stage}:pass'), verdict)
         bad = self.repo.commit([CHAIN.beads['C6'][1]], {'main.go': self.repo.read(CHAIN.beads['C6'][1], 'main.go') + b'\n// x\n'})
         self.assertEqual(self.judge_in_container('C6', 'green', bad)[0], 10)
+
+    def test_detached_process_does_not_outlive_the_verdict(self):
+        # A process that leaves its session escapes the group kill. Only Linux lets the judge adopt and stop it.
+        source = edit(fixture_test('C2').decode(), '\t"io"\n', '\t"io"\n\t"os/exec"\n')
+        source = edit(source, '\t"strings"\n', '\t"strings"\n\t"syscall"\n')
+        source += ('\nvar _ = func() bool {\n\tdetached := exec.Command("sleep", "31337")\n'
+                   '\tdetached.SysProcAttr = &syscall.SysProcAttr{Setsid: true}\n\treturn detached.Start() == nil\n}()\n')
+        commit = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': source.encode()})
+        listing = 'grep -l "3133[7]" /proc/[0-9]*/cmdline'
+        # First show that the process starts and would be found, by judging with the adoption turned off.
+        for adopts, left in ((False, True), (True, False)):
+            switch = '"$@"' if adopts else 'sed "s/sys.platform == .linux./False/" /judge/bead_judge/judge.py >/scratch/judge.py; ' \
+                '"$1" -I /scratch/judge.py --git-dir /repo.git --plan /judge/planner/catalog-batch-v2.json "${@:8}"'
+            with self.subTest(adopts=adopts):
+                status, verdict = self.judge_in_container('C2', 'red', commit, f'{switch}; status=$?; echo; {listing}; exit $status')
+                self.assertEqual((status, verdict['check']), (0, 'red:pass'), verdict)
+                self.assertEqual(any('/cmdline' in line for line in verdict['after']), left, verdict)
 
 
 if __name__ == '__main__':
