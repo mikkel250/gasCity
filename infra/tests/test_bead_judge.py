@@ -179,12 +179,12 @@ def changed_plan(case, change):
     return path
 
 
-def slow_once(index):
-    """Make only the index-th suite run of a judgement report a timeout."""
+def slow_runs(*indexes):
+    """Make only the suite runs of a judgement with these numbers report a timeout."""
     original, calls = bead_judge.Judge.suite, itertools.count(1)
 
     def suite(self, *args, **kwargs):
-        if next(calls) == index:
+        if next(calls) in indexes:
             return bead_judge.Suite({}, [2], 1, False, 'panic: test timed out after 10s\n')
         return original(self, *args, **kwargs)
     return mock.patch.object(bead_judge.Judge, 'suite', suite)
@@ -203,7 +203,6 @@ class ReferenceBeads(JudgeCase):
                     verdict = self.judge(bead, stage, commit)
                     self.assertEqual((verdict['result'], verdict['check']), ('pass', f'{stage}:pass'), verdict)
                     self.assertEqual(verdict['seed'], 7)
-
 
 
 HELP_TEST = """package main
@@ -293,8 +292,11 @@ class RedRules(JudgeCase):
         # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
         # then a suite for each wrong answer.
         for bead, run in (('C2', 2), ('C2', 3), ('C6', 4)):
-            with self.subTest(bead=bead, run=run), slow_once(run):
+            with self.subTest(bead=bead, run=run), slow_runs(run):
                 self.refused(self.judge(bead, 'red', CHAIN.beads[bead][1]), 'red:suite-unstable', result='infrastructure')
+        # A wrong answer that makes the tests time out twice in a row is the test's fault.
+        with slow_runs(4, 5):
+            self.refused(self.judge('C6', 'red', CHAIN.beads['C6'][1]), 'red:test-timeout')
 
     def test_source_text_tests_are_refused(self):
         source = ('package main\n\nimport (\n\t"os"\n\t"strings"\n\t"testing"\n)\n\nfunc TestCatalogC1(t *testing.T) {\n'
@@ -510,7 +512,7 @@ class GreenRules(JudgeCase):
         self.refused(self.green('C2', {'batch.go': code.encode()}), 'infra:test-run', result='infrastructure')
 
     def test_one_timeout_is_not_blamed_on_the_commit(self):
-        with slow_once(1):
+        with slow_runs(1):
             self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:suite-unstable', result='infrastructure')
 
     def test_control_must_be_the_only_failure(self):
@@ -570,7 +572,7 @@ class GreenRules(JudgeCase):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
 
-
+    def test_skip_after_red_is_refused(self):  # Audit F2.
         # Red refuses the selector, so reach Skip by reflection on a hand-made accepted test.
         source = """package main
 
