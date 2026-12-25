@@ -1,0 +1,475 @@
+{
+ "schema": 1,
+ "task": "D9",
+ "cases": [
+  {
+   "id": "week-across-new-year",
+   "requirements": [
+    "R4",
+    "R5"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week"
+   ],
+   "stdin": "2026-12-27T10:00:00Z RECV AB-123 5 W1\n2026-12-28T10:00:00Z RECV AB-123 7 W1\n2027-01-01T10:00:00Z RECV AB-123 1 W1\n2027-01-03T23:59:59Z SHIP AB-123 2 W1\n2027-01-04T00:00:00Z SHIP AB-123 3 W1\n",
+   "exit": 0,
+   "stdout": "2026-W52 AB-123 received=5 shipped=0 adjusted=0 moved=0\n2026-W53 AB-123 received=8 shipped=2 adjusted=0 moved=0\n2027-W01 AB-123 received=0 shipped=3 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "week-year-ahead-of-calendar",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week"
+   ],
+   "stdin": "2024-12-29T12:00:00Z RECV AB-123 1 W1\n2024-12-30T12:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2024-W52 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2025-W01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "week-first-days-of-year",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week"
+   ],
+   "stdin": "2025-12-29T00:00:00Z RECV AB-123 1 W1\n2026-01-01T00:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-W01 AB-123 received=3 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-east-moves-date",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+05:30"
+   ],
+   "stdin": "2026-03-01T18:29:59Z RECV AB-123 1 W1\n2026-03-01T18:30:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2026-03-02 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-west-moves-date",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "-08:00"
+   ],
+   "stdin": "2026-03-01T07:59:59Z RECV AB-123 1 W1\n2026-03-01T08:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-02-28 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2026-03-01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-moves-week",
+   "requirements": [
+    "R3",
+    "R4"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week",
+    "--offset",
+    "+05:30"
+   ],
+   "stdin": "2026-03-01T18:29:59Z RECV AB-123 1 W1\n2026-03-01T18:30:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-W09 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2026-W10 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-moves-week-year",
+   "requirements": [
+    "R3",
+    "R4"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+05:30",
+    "--by",
+    "week"
+   ],
+   "stdin": "2027-01-03T18:29:59Z RECV AB-123 1 W1\n2027-01-03T20:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-W53 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2027-W01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-limits",
+   "requirements": [
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+14:00"
+   ],
+   "stdin": "2026-03-01T09:59:59Z RECV AB-123 1 W1\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2026-03-02 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-lower-limit",
+   "requirements": [
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "-14:00"
+   ],
+   "stdin": "2026-03-01T13:59:59Z RECV AB-123 1 W1\n2026-03-01T14:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-02-28 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2026-03-01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "offset-negative-zero",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "-00:00"
+   ],
+   "stdin": "2026-03-01T18:29:59Z RECV AB-123 1 W1\n2026-03-01T18:30:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=3 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "week-groups-days-text",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-W10 AB-123 received=0 shipped=2 adjusted=0 moved=0\n2026-W10 AB-123 received=11 shipped=0 adjusted=0 moved=0 ref=po-7 notes=\"first pallet; second\"\n2026-W10 CD-456 received=4 shipped=0 adjusted=0 moved=0 ref=po-8 notes=late\n2026-W11 AB-123 received=0 shipped=1 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "week-groups-days-csv",
+   "requirements": [
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-W10,AB-123,,0,2,0,0,\n2026-W10,AB-123,po-7,11,0,0,0,first pallet; second\n2026-W10,CD-456,po-8,4,0,0,0,late\n2026-W11,AB-123,,0,1,0,0,\n",
+   "stderr": ""
+  },
+  {
+   "id": "by-bad-value-0",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "month"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --by needs day or week\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "by-bad-value-1",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "Week"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --by needs day or week\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "by-bad-value-2",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "weeks"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --by needs day or week\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "by-missing-value",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "report",
+    "--by"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --by needs day or week\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-0",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "05:30"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-1",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+5:30"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-2",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+0530"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-3",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+14:01"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-4",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+15:00"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-5",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+05:60"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-6",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+05:3x"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-bad-value-7",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "Z"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-missing-value",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week",
+    "--offset"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --offset needs +HH:MM or -HH:MM\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "by-twice",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week",
+    "--by",
+    "day"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--by\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "offset-twice",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+01:00",
+    "--format",
+    "csv",
+    "--offset",
+    "+01:00"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--offset\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "default-unchanged",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-02 CD-456 received=4 shipped=0 adjusted=0 moved=0 ref=po-8 notes=late\n2026-03-03 AB-123 received=5 shipped=0 adjusted=0 moved=0 ref=po-7 notes=\"first pallet\"\n2026-03-05 AB-123 received=6 shipped=0 adjusted=0 moved=0 ref=po-7 notes=second\n2026-03-08 AB-123 received=0 shipped=2 adjusted=0 moved=0\n2026-03-09 AB-123 received=0 shipped=1 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "by-day-is-default",
+   "requirements": [
+    "R1",
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "day",
+    "--offset",
+    "+00:00"
+   ],
+   "stdin": "2026-03-02T09:00:00Z RECV CD-456 4 W1 ref=po-8 note=late\n2026-03-03T09:00:00Z RECV AB-123 5 W1 ref=po-7 note=\"first pallet\"\n2026-03-05T09:00:00Z RECV AB-123 6 W1 ref=po-7 note=second\n2026-03-08T23:00:00Z SHIP AB-123 2 W1\n2026-03-09T00:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-02 CD-456 received=4 shipped=0 adjusted=0 moved=0 ref=po-8 notes=late\n2026-03-03 AB-123 received=5 shipped=0 adjusted=0 moved=0 ref=po-7 notes=\"first pallet\"\n2026-03-05 AB-123 received=6 shipped=0 adjusted=0 moved=0 ref=po-7 notes=second\n2026-03-08 AB-123 received=0 shipped=2 adjusted=0 moved=0\n2026-03-09 AB-123 received=0 shipped=1 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "week-keeps-diagnostics",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--by",
+    "week"
+   ],
+   "stdin": "oops\n2026-03-02T09:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "",
+   "stderr": "line 1: expected at least 5 fields\nline 2: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  }
+ ]
+}
