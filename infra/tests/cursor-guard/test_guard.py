@@ -57,6 +57,12 @@ def events():
     return {e['name']: e for e in map(json.loads, EVENTS.read_text().splitlines())}
 
 
+def started():
+    # Every event but `late`: the stopped CLI's last fork may report itself at any time
+    # after the CLI exits, or never if the CLI was killed first. A new launch reports `cli`.
+    return [line for line in EVENTS.read_text().splitlines() if json.loads(line)['name'] != 'late']
+
+
 def gone(pid):
     return not Path(f'/proc/{pid}').exists()
 
@@ -409,9 +415,9 @@ def fault(case):
         (INFLIGHT / 'incident.json').write_text(json.dumps(data))
         assert not status()['overdue']
     assert barrier() == 'unproven'
-    before = EVENTS.read_text()
+    before = started()
     run('0', expected=75, reason='abandoned reservation' if case == 'abandoned' else 'route held')
-    assert EVENTS.read_text() == before
+    assert started() == before
     d = status()
     assert d['guard'] == ('inflight' if case == 'abandoned' else 'hold')
     clear(d['id'], restart=True)
