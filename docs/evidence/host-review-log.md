@@ -2,6 +2,18 @@
 
 This log tracks whether frontier reviews (Astra, Opus from December 17, and the reviewer role from `~/.pi/agent/frontier.json` from December 18) find defects worth the cost and time of an extra host-side review. Required reviews are defined in [`AGENTS.md`](../../AGENTS.md#models-and-routing-host-side). This log does not change reviewer eligibility, model routing, spending limits, or factory worker settings. For approved Cursor reviews, use the [pinned host commands](../HOST_CURSOR_CLI.md#read-only-reviews).
 
+## Ledger and triage (from December 24, 2026)
+
+`review-pr` appends one row per reviewer and per finding to `~/.local/state/pi-reviews/ledger.jsonl` when a run finishes. The receipt folders stay the raw record; the ledger is the queryable one. Use `~/.pi/agent/bin/review-ledger`:
+
+- `show <run-id>` lists findings with fingerprints and their triage state.
+- `triage --run <run-id> --issue <id> --status fixed|declined|false_positive|open --finding <fp> [--commit SHA] [--reason TEXT]` records what happened to each finding. Give duplicates across reviewers the same `--issue` ID; overlap is then recorded, not inferred from titles.
+- `missed --pr N --commit SHA --description TEXT [--run <run-id>] --caught-by frontier,coderabbit,grok|none` records a post-merge bug and which reviewers would have caught it.
+- `report` prints totals by reviewer and requested model, the Grok-versus-frontier split by served depth, overlap for triaged issues, and missed links.
+- `check [--log FILE]` lists receipt folders this log does not cite, or that are missing from the ledger. It exits nonzero when any are missing. Run it before adding rows.
+
+Each run now records the author family (when `--author-family` is passed), requested and served depth, and a failure class (`quota`, `timeout`, `network`, `no_output`, `other`). Runs before December 24 have no author family, and their dispositions are unknown unless a row below says so.
+
 ## Reviews from December 18, 2026
 
 One row per `review-pr` run, per `AGENTS.md`. Findings are by severity (P0/P1/P2/P3); "—" means that reviewer did not run. The first three rows are separate trial runs before the reviewers were combined; the fourth is the first combined run. "Missed" records bugs found after merge that the review should have caught.
@@ -74,6 +86,19 @@ Times are the longest reviewer duration in `meta.json` for each run. A failed re
 | 2026-12-23 | #60 | Astra worker; Luna follow-up | `pi-claude-cli/claude-opus-5-6:high` | full recheck at `25a8733` | 0/0/7/1 / 0/1/0/0 / 0/2/1/1 | 0; redesign stop and exit handling and the packaged guard before owner merge | 1620s | `~/.local/state/pi-reviews/gasCity-pr60-20261223T200847/` | |
 | 2026-12-23 | #61 | Sol worker; Luna follow-up | `pi-claude-cli/claude-opus-5-6:high` | auto → lite at `0e62cac` | 0/0/1/2 / 0/0/1/0 / 0/0/0/0 | 4 of 4: image selection, cleanup, evidence-write failures, and provenance (`0602b0e`, `74abcc1`) | 519s | `~/.local/state/pi-reviews/gasCity-pr61-20261223T201321/` | |
 | 2026-12-23 | #58 | Sol worker | `pi-claude-cli/claude-opus-5-6:high` | full recheck at `db7adac` | Failed: five-hour limit / 0/0/1/0 / 0/3/3/0 | 0; outstanding findings and no completed independent recheck | 1328s | `~/.local/state/pi-reviews/gasCity-pr58-20261223T201344/` | |
+
+### December 24, 2026 backfill
+
+Rows for receipt folders that were missing from this log. Author and disposition were not recorded at the time, so those columns say so; findings and times come from `summary.json` and `meta.json`. Time is the longest reviewer duration.
+
+| Date | PR | Author | Frontier model | Depth | Findings (frontier / CodeRabbit / Grok) | Fixed | Time | Output | Missed |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-24 | #58 | not recorded | `pi-claude-cli/claude-opus-5-6:high` | full at `6d23d6a` | 0/0/7/4 / 0/1/1/0 / 0/1/0/0 | not recorded | 1609s | `~/.local/state/pi-reviews/gasCity-pr58-20261224T012837/` | |
+| 2026-12-24 | #60 | not recorded | `pi-claude-cli/claude-opus-5-6:high` | full at `4863ed1` | 0/0/7/3 / 0/0/0/0 / 0/0/3/0 | not recorded | 1476s | `~/.local/state/pi-reviews/gasCity-pr60-20261224T012837/` | |
+| 2026-12-24 | #58 | not recorded | `openai-codex-account-2/gpt-6.3-astra:high` | full at `4e46b5e` | 0/0/2/1 / 0/2/0/0 / 0/2/0/0 | not recorded | 1141s | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-20261224T143645/` | |
+| 2026-12-24 | #58 | not recorded | `openai-codex-account-2/gpt-6.3-astra:high` | full at `c0c5c07` | 0/0/3/4 / 0/0/1/0 / not run | not recorded | 1159s | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-20261224T162700/` | |
+| 2026-12-23 | #59 | not recorded | `openai-codex/gpt-6.3-astra:high` | auto (lite) at `439f55c` | 0/0/5/0 / not run / not run | not recorded | 261s | `~/.local/state/pi-reviews/gasCity-w5-pr59-20261223T121628/` | |
+| 2026-12-20 | #39 | not recorded | `pi-claude-cli/claude-opus-5-5:high` | auto (focused) at `d6223cc` | 0/0/0/0 / not run / not run (frontier verdict: Ready to merge) | not recorded | 552s | `~/.local/state/pi-reviews/gasCity-pr39-20261220T083117/` | |
 
 ## History before December 18, 2026
 
@@ -233,3 +258,19 @@ The Compose check took four rounds because each fix patched a deny list and the 
 | 2026-12-19 | #31 | Opus session | `openai-codex/gpt-6.3-astra:high` (manual frontier-only run; `review-pr` model name is ambiguous) | full | 0/2/5/0 (unanswered cross-unit items advance baseline; merge-failure stop path untested; failed skill `git status` counts as clean; cross-unit dispatched after missing unit verdicts; orphan container overlaps a new run; unbounded network Git under the lock; same-second run dirs collide) / — / — | 7 of 7 (`21f86da`) | 19m 23s | `~/.local/state/pi-reviews/gasCity-secaudit-pr31-20261219T182413/` | |
 | 2026-12-19 | #31 | Opus session | `openai-codex/gpt-6.3-astra:high` (manual) | focused recheck of `324728c..21f86da` (lite) | 0/0/3/1 (no TERM kill grace; askpass prompts; orphan check misses older builds; empty INCOMPLETE marker) + 1 testing gap (collision test didn't freeze the clock) / — / — | 4 of 4 and the gap (next commit) | 3m 15s | `~/.local/state/pi-reviews/gasCity-secaudit-pr31-20261219T184903/` | |
 | 2026-12-23 | #57 | Sol session | `pi-claude-cli/claude-opus-5-6:high` | auto → full | 0/0/3/0 (batch failure scoring, missing oracle coverage bias, validator test gaps) / 0/0/1/0 (stale resume prompt, GitHub app) / skipped (factory allowance) | 4 of 4 | frontier 14m 58s; CodeRabbit 7m 46s | `~/.local/state/pi-reviews/gasCity-phase1b-w6-pr57-20261223T104429/` | |
+
+## December 24–25, 2026: PR #58 and #60 fix rounds
+
+Both PRs were written by both families (OpenAI and Claude workers), so the author-conflict rule means a reviewer from neither author family is needed. Astra was out of quota for the later rounds, and the Claude reviews below don't meet that rule for either PR. The final heads (PR #58 `1272854`, PR #60 `a49d99a`) got no cross-family review; the owner decided to merge. Grok runs were manual `cursor-agent` runs of the tiered command, not `review-pr`. Grok was skipped after that, by owner decision, to save quota.
+
+| Date | PR | Author | Frontier model | Depth | Findings (frontier / CodeRabbit / Grok) | Fixed | Time | Output | Missed |
+|---|---|---|---|---|---|---|---|---|---|
+| 2026-12-24 | #58 | Opus worker (fixes) | — | full at `c0c5c07` (Grok only) | — / — / 0/1/4/0 (fake `base_commit` skips Catalog freeze; quadratic HTML scan; six-bead cap untested; empty fields untested; dependent beads alias a test file) | 5 of 5 (`66c753a`) | ~33m | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-grok-20261224T193832/` | |
+| 2026-12-24 | #58 | Opus worker (fixes) | `pi-claude-cli/claude-opus-5-6:high` (manual subagent, not `review-pr`) | full at `66c753a` | 0/0/1/1 / — / — (scanner config unprotected; directory aliases bypass symbol uniqueness) | 2 of 2 (`1272854`) | not recorded | no receipt; subagent artifact `e40bd55b-ca9d-4251-90f9-858f14aa20b1_reviewer_0_output.md` | |
+| 2026-12-24 | #58 | Opus worker (fixes) | `openai-codex-account-2/gpt-6.3-astra:high` (focused recheck, manual) | round 3 at `66c753a` | failed: OpenAI usage limit / — / — | — | — | no receipt | |
+| 2026-12-24 | #58 | Opus worker (fixes) | — (Grok rerun, manual) | round 3 at `66c753a` | failed: no review output (`grok.out` empty; stderr shows only a hooks warning) | — | — | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-grok-r3-20261224T224912/` | |
+| 2026-12-24 | #60 | OpenAI worker (guard code); Opus worker (docs, tests) | `pi-claude-cli/claude-opus-5-6:high` (manual subagent, not `review-pr`) | full at `3dd3e10` | 0/0/0/2 / — / — (dual-marker status hides hold id; temp file left after failed write) | 2 of 2 (`a49d99a`) | not recorded | no receipt; subagent artifact `0e9034fc-0369-49e4-a033-ba8f3ca7d187_reviewer_0_output.md` | |
+| 2026-12-24 | #60 | OpenAI worker (guard code); Opus worker (docs, tests) | — (Grok, manual) | full at `3dd3e10` | — / — / 0/0/1/0 (one P2 confirmed; one rejected: missing coverage without a demonstrated regression) | 1 of 1 (`a49d99a`) | ~16m | `~/.local/state/pi-reviews/gasCity-lane-b-pr60-grok-20261224T224922/` | |
+| 2026-12-24 | #58 | Opus worker (fixes) | — (Grok rerun, manual) | round 3 at `66c753a` (second attempt) | failed: no review output (`grok.out` empty) | — | — | `~/.local/state/pi-reviews/gasCity-phase1b-w1-pr58-grok-r3b-20261224T235019/` | |
+
+A Grok run on PR #58 head `1272854` was started and then aborted before output, so it isn't logged. The final PR #58 head has no independent review of its fixes beyond the planner suite (65 tests, passing). The final PR #58 head has no independent review of its fixes beyond the planner suite (65 tests, passing).
