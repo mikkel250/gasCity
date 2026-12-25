@@ -545,6 +545,9 @@ class Judge:
         if len(found) != 1:
             raise Infrastructure('input:bead', f'the plan has no bead {self.request.bead!r}')
         self.bead, = found
+        if len(self.bead['cli_changes']) > 1:
+            # At red the other lists are not implemented either, so the planned test fails whatever one list answers.
+            raise Infrastructure('input:plan', 'the judge checks one changed argument list per bead')
         self.test_file, = self.bead['test_files']
         self.declared = {entry['path'] for entry in self.bead['files']}
         self.module = re.search(rb'(?m)^module[ \t]+"?([^\s"]+)', self.base.files.get('go.mod', b''))
@@ -804,25 +807,24 @@ class Judge:
         sources = {path: self.parent.files[path].decode('ascii') for path in self.parent.go
                    if '/' not in path and not path.endswith('_test.go')}
         status = secrets.randbelow(50) + 64
-        # One list at a time, or a test of one flag would stand in for all of them.
-        for args in self.bead['cli_changes']:
-            for rule, answer in (('stdout', (0, nonce + '\n', '')), ('stderr', (0, '', nonce + '\n')),
-                                 ('status', (status, '', ''))):
-                probe = self.helper('probe', {'sources': sources, 'suffix': nonce, 'args': [args],
-                                              'status': answer[0], 'stdout': answer[1], 'stderr': answer[2]})
-                modified = {path: source.encode() for path, source in probe.items()}
-                replaced = replace(self.tests, files={**self.tests.files, **modified})
-                source = self.export(replaced, f'wrong-{rule}', stubs)
-                if output := self.compile_tests(source):
-                    raise Infrastructure('infra:probe', 'the modified parent does not compile', output)
-                suite = self.suite_run_twice_if_slow(source, only=sorted(name for _, name in self.planned))
-                if suite.build_failed:
-                    raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.output)
-                if suite.timed_out:
-                    raise Quality('red:test-timeout', f'the tests did not finish within {SUITE_TIMEOUT}', suite.output)
-                if not suite.tests('fail') & self.planned:
-                    raise Quality('red:test-accepts-wrong-output',
-                                  f'no planned test failed when {args} gave a wrong {rule}', suite.output)
+        for rule, answer in (('stdout', (0, nonce + '\n', '')), ('stderr', (0, '', nonce + '\n')),
+                             ('status', (status, '', ''))):
+            probe = self.helper('probe', {'sources': sources, 'suffix': nonce, 'args': self.bead['cli_changes'],
+                                          'status': answer[0], 'stdout': answer[1], 'stderr': answer[2]})
+            modified = {path: source.encode() for path, source in probe.items()}
+            replaced = replace(self.tests, files={**self.tests.files, **modified})
+            source = self.export(replaced, f'wrong-{rule}', stubs)
+            if output := self.compile_tests(source):
+                raise Infrastructure('infra:probe', 'the modified parent does not compile', output)
+            suite = self.suite_run_twice_if_slow(source, only=sorted(name for _, name in self.planned))
+            if suite.build_failed:
+                raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.output)
+            if suite.timed_out:
+                raise Quality('red:test-timeout', f'the tests did not finish within {SUITE_TIMEOUT}', suite.output)
+            if not suite.tests('fail') & self.planned:
+                raise Quality('red:test-accepts-wrong-output',
+                              f'no planned test failed when {self.bead["cli_changes"]} gave a wrong {rule}',
+                              suite.output)
 
     # Green
 

@@ -43,7 +43,7 @@ The command prints one JSON object.
 3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails.
 4. The tests run against zero-value stubs of the planned declarations, with the bead's new files created empty.
 5. Each run in steps 3 and 4 happens twice with the same checkout, `TMPDIR` and `HOME`. Exactly the planned tests must fail both times, by assertion. A crash or a timeout is not an assertion.
-6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. This catches a test that only checks that the status changed.
+6. If the bead has `cli_changes`, a planned test must fail when the parent gives each of three wrong answers to those arguments: random text on stdout, random text on stderr, and a random exit status. This catches a test that only checks that the status changed. The judge checks one changed argument list per bead and refuses a bead that declares more as `input:plan`: at red the other lists are not implemented either, so the planned test fails whatever a single list answers, and a test that covers only one of them would pass. The general fix, which is not built, is to give each list a wrong answer at green and require an accepted test to fail.
 
 **Green**
 

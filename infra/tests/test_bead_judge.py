@@ -256,7 +256,7 @@ class RedRules(JudgeCase):
             with self.subTest(name):
                 self.refused(self.red('C6', HELP_TEST % body + HELPER), check, *reason)
 
-    def test_each_declared_argument_list_needs_a_test(self):
+    def test_bead_that_changes_two_argument_lists_is_refused(self):
         def fold(plan):  # One bead adds both flags.
             batch, usage = plan['beads'][4:]
             for number, criterion in enumerate(usage['criteria'], len(batch['criteria']) + 1):
@@ -264,9 +264,14 @@ class RedRules(JudgeCase):
             batch['cli_changes'] += usage['cli_changes']
             del plan['beads'][5]
         plan = changed_plan(self, fold)
-        # The accepted C5 test never passes --help.
-        self.refused(self.judge('C5', 'red', CHAIN.beads['C5'][1], plan=plan), 'red:test-accepts-wrong-output',
-                     r"\['--help'\] gave a wrong stdout")
+        # The accepted C5 test and implementation know nothing of --help, and nothing at red can show it.
+        _, red, green = CHAIN.beads['C5']
+        for stage, commit in (('red', red), ('green', green)):
+            with self.subTest(stage):
+                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan',
+                             'one changed argument list per bead', 'infrastructure')
+        # The same plan's other beads are judged as before.
+        self.assertEqual(self.judge('C2', 'red', CHAIN.beads['C2'][1], plan=plan)['result'], 'pass')
 
     def test_one_timeout_is_not_blamed_on_the_commit(self):
         # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
