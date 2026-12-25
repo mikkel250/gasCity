@@ -2,7 +2,7 @@
 artifact_contract: "ce-handoff/v1"
 created_at: "2026-12-25T03:04:06Z"
 title: "Phase 1b roadmap: handoff to a Fable session"
-summary: "H1, H5, W5 part 1 and slice 0 merged. W2 is in PR #69 awaiting its full review and one unverified CodeRabbit major finding. Slice 2, W4, W7, W8 and H2 to H4 come next."
+summary: "H1, H5, W5 part 1 and slice 0 merged. W2 is in PR #69 reviewed, with 2 P1 and 16 P2 findings to triage and fix. Slice 2, W4, W7, W8 and H2 to H4 come next."
 keywords: ["phase-1b", "fable", "W2", "bead-judge", "slice-2", "haiku", "needs-cross-review"]
 cwd: "/Users/mikkel250/coding/gasCity"
 branch: "main"
@@ -29,17 +29,18 @@ This replaces the [kickoff handoff](2026-12-25-faster-roadmap-kickoff.md). Its "
 |---|---|
 | Slice 0 (#61), W5 part 1 (#59), H1 (#68), H5 (#66) | Merged |
 | W1 (#58), slice 1 guard (#60), rules (#65, #67) | Merged by the owner |
-| **W2, bead judge ([#69](https://github.com/mikkel250/gasCity/pull/69))** | Open at `9e48ef0d`, worktree `gasCity-w2`. Built and tested; review not finished |
+| **W2, bead judge ([#69](https://github.com/mikkel250/gasCity/pull/69))** | Open at `9e48ef0d`, worktree `gasCity-w2`. Built, tested and fully reviewed; findings not fixed |
 | Everything else | Not started. No worker is running |
 
 ### W2: what remains
 
-- The full Opus review started at 02:38 UTC and was still running at handoff. Results: `~/.local/state/pi-reviews/gasCity-w2-pr69-20261225T023828/` (machine-local); done when `meta.json` exists. The head has only taken merges from `main` since.
-- CodeRabbit finished, with three findings that nobody has checked against the source or fixed, all in `infra/bead_judge/gosource.go`:
-  - **major, line 142:** a test that always fails is accepted at red when its loop data comes from a `var` declaration. This is a false pass, the costly kind.
-  - minor, line 233: `if 1 == 2 { t.Fatal() }` counts as an unconditional failure.
-  - minor, lines 377 to 379: stubs can't handle Boolean constants or negative numbers that preflight accepts.
-- It may merge under the host-merge exception once P0 to P2 findings are fixed. Label it `needs-cross-review`, add its row to the review log and mark item 6 merged in Status.
+- **The full review is done and its findings are not fixed.** Opus gave 1 P1, 14 P2 and 6 P3; CodeRabbit gave 1 major and 2 minor. I have not checked them against the source. Details and reproductions: `~/.local/state/pi-reviews/gasCity-w2-pr69-20261225T023828/` (machine-local; `summary.json`, `frontier.out`, `coderabbit.out`). It reviewed `ae0efcfb`; the head has only taken merges since.
+- The two at P1 level:
+  - `judge.py:395` (Opus): a hanging implementation is called an infrastructure failure when the test prints "signal: killed". That holds the city and gives the worker no retry.
+  - `gosource.go:142` (CodeRabbit): red accepts a test that always fails when its loop data comes from a `var` declaration.
+- The P2s fall into four groups: false passes (duplicate events, source-text tests, incompatible signatures, reading stdin), single timeouts blamed on the commit, rules with no test that would notice their removal, and no total deadline.
+- P1 fixes need one focused recheck.
+- It may merge under the host-merge exception once P0 to P2 findings are fixed. Label it `needs-cross-review`, and mark item 6 merged in Status.
 - **Contract for slice 2 and A2:** green takes both `--parent` (the commit the bead starts from) and `--test-commit` (the accepted red commit). Lane B's ledger uses the red commit as green's parent, so slice 2 must pass both. Exit 0 is pass, 10 is quality failure, anything else is infrastructure.
 
 ## What is unblocked
