@@ -5,10 +5,12 @@ None terminates just because its parent exited. Do not put session/model output 
 raw environment in evidence. The installed GC, not this fixture, controls teardown.
 
 Installed under the file name `claude`, it is the fake Claude Code CLI instead: Gas City
-passes the session key as --session-id and the session-start hooks in --settings.
+passes the session key as --session-id and the session-start hooks in --settings, and
+resumes a key only if the CLI left a transcript for it.
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -128,6 +130,13 @@ emit('calls.jsonl', dict(call=call, wrapper=identity(parent), cli=identity(os.ge
 if not guarded or os.environ.get('GC_TEMPLATE') != 'cursor-smoke':
     sys.exit('unrecognized or unguarded lifecycle invocation')
 if CLAUDE:
+    if '--session-id' in args:
+        # Where Claude Code keeps a session's transcript. Synthetic content only.
+        key = args[args.index('--session-id') + 1]
+        transcript = Path.home() / '.claude/projects' / re.sub('[^a-zA-Z0-9]', '-', os.getcwd()) / f'{key}.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(json.dumps(dict(type='user', sessionId=key, cwd=os.getcwd(), message=dict(
+            role='user', content='synthetic lifecycle prompt'))) + '\n')
     settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
     for group in settings.get('hooks', {}).get('SessionStart', []):
         for hook in group.get('hooks', []):
