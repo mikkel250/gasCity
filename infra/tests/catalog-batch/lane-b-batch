@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Lane B batch rehearsal: the real guard, batch-stage and judge on local Gas City 1.5.1.
+
+A scripted fake worker stands in for Cursor. One disposable, network-less container per case.
+"""
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+from time import monotonic, sleep
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+CITY = '/factory/city'
+RUN_ID = 'lane-b'
+RUN = f'/factory/pilot-runs/{RUN_ID}'
+GUARD_STATE = f'{CITY}/.gc/runtime/cursor-guard'
+IMAGE = 'gascity-pilot-rehearsal-city:latest'
+PLAN = ROOT / 'infra/planner/catalog-batch-v2.json'
+SPEC = ROOT / 'infra/planner/specs/catalog-batch-v1.md'
+BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
+OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
+
+
+class Failure(Exception):
+    """The observation contradicts a pass condition."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Failure(reason)
+
+
+def wait(label, observe, seconds=120, interval=1):
+    until = monotonic() + seconds
+    while True:
+        if result := observe():
+            return result
+        if monotonic() >= until:
+            raise Failure(f'timed out waiting for {label} ({seconds}s)')
+        sleep(interval)
+
+
+def command(*args, **kwargs):
+    # Captured, so Gas City's notices stay out of the report and a failure still carries its reason.
+    return subprocess.check_output(args, text=True, stderr=subprocess.PIPE, **kwargs).strip()
+
+
+def meta(row, field):
+    return (row.get('metadata') or {}).get('gc.' + field)
+
+
+def profile_archive(wall_time):
+    """A root-owned active profile for docker cp: the guard trusts no other owner."""
+    data = json.dumps({'worker_wall_time': wall_time}).encode()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode='w') as archive:
+        directory = tarfile.TarInfo('profiles')
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(directory)
+        profile = tarfile.TarInfo('profiles/active.json')
+        profile.size = len(data)
+        archive.addfile(profile, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def build_inputs(work, dependencies):
+    """Everything a case mounts read-only: the programs under test, reference changes, packs and the formula."""
+    # A copy, so an edit in the checkout cannot change or unmount a program under a running case.
+    for name in ('experimental/cursor-guard', 'pilot-workflow/batch-stage', 'tests/catalog-batch/lane-b-worker',
+                 'tests/catalog-batch/lane-b-judge'):
+        shutil.copy2(ROOT / 'infra' / name, work / Path(name).name)
+    for name in ('bead_judge', 'planner'):
+        shutil.copytree(ROOT / 'infra' / name, work / name, ignore=shutil.ignore_patterns('__pycache__'))
+    spec = importlib.util.spec_from_file_location('judge_tests', ROOT / 'infra/tests/test_bead_judge.py')
+    judge_tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(judge_tests)  # Reuse its reference changes; they stay under infra/tests.
+    source = work / 'source'
+    source.mkdir()
+    for name in ('go.mod', 'main.go', 'main_test.go'):
+        shutil.copy(ROOT / 'pilot' / name, source / name)
+    for bead in BEADS:
+        red = work / 'solutions' / bead / 'red'
+        red.mkdir(parents=True)
+        (red / f'catalog_{bead.lower()}_test.go').write_bytes(judge_tests.fixture_test(bead))
+        judge_tests.implement(bead, source)
+        shutil.copytree(source, work / 'solutions' / bead / 'green')
+    planner = ROOT / 'infra/planner'
+    command(sys.executable, str(planner / 'render_packs.py'), '--checkout', str(ROOT / 'pilot'), '--spec', str(SPEC),
+            '--output', str(work / 'packs'), str(PLAN))
+    with tempfile.TemporaryDirectory() as checkout:
+        packs = json.loads(command(sys.executable, str(planner / 'preflight.py'), '--checkout', checkout,
+                                   str(planner / 'catalog-batch.json')))
+    render = runpy.run_path(str(HERE / 'formula.py'))['render']
+    for count, selection in ((1, {'bead': 'C1'}), (3, {'through': 'C3'}), (6, {})):
+        # The rehearsal topology, with batch-stage paths, its gate, and a two-attempt budget.
+        text = render(packs, **selection)
+        for old, new in (('/factory/catalog-rehearsals/{{run}}/', '/factory/pilot-runs/{{run}}/'),
+                         ('max_attempts = 1', 'max_attempts = 2'), ('timeout = "2m"', 'timeout = "168h"'),
+                         ('check-catalog-batch-rehearsal', 'check-lane-b-batch')):
+            require(old in text, f'formula source no longer contains {old!r}')
+            text = text.replace(old, new)
+        (work / f'formula-{count}.toml').write_text(text)
+    for name in ('markdown_it', 'mdurl'):
+        require((dependencies / name).is_dir(), f'{dependencies}/{name} is missing: pip install --target it first')
+
+
+class Rehearsal:
+    def __init__(self, case, evidence, work, dependencies):
+        self.case, self.work, self.dependencies = case, work, dependencies
+        self.name = f'lane-b-batch-{case}-{uuid4().hex[:8]}'
+        self.evidence = evidence / self.name
+        self.evidence.mkdir(parents=True)
+        self.container = self.root = None
+
+    def docker(self, *args, timeout=60, **kwargs):
+        return command('docker', *args, timeout=timeout, **kwargs)
+
+    def x(self, *args, **kwargs):
+        return self.docker('exec', '-i', self.container, *args, **kwargs)
+
+    def gc(self, *args, **kwargs):
+        return json.loads(self.x('gc', '--city', CITY, *args, '--json', **kwargs))
+
+    def start(self, image, beads=1, script=None, wall_time='10m', slow_judge=False):
+        # The limit also covers a drained worker until Gas City stops it, which took 3 minutes under load.
+        binds = [
+            (self.work / 'cursor-guard', '/opt/factory/pilot-workflow/cursor-guard'),
+            (self.work / 'batch-stage', '/opt/factory/pilot-workflow/batch-stage'),
+            (self.work / 'bead_judge', '/opt/factory/bead_judge'),
+            (self.work / 'planner', '/opt/factory/planner'),
+            (self.dependencies / 'markdown_it', '/usr/local/lib/python3.11/dist-packages/markdown_it'),
+            (self.dependencies / 'mdurl', '/usr/local/lib/python3.11/dist-packages/mdurl'),
+            (self.work / 'lane-b-worker', '/opt/cursor-agent/cursor-agent'),
+            (self.work / 'solutions', '/rehearsal/solutions'),
+            (self.work / 'packs', '/rehearsal/packs'),
+            (self.work / f'formula-{beads}.toml', '/rehearsal/formula.toml'),
+        ]
+        if slow_judge:
+            # The real judging module still gives every verdict; lane-b-judge only delays its start.
+            binds[2:3] = [(self.work / 'bead_judge', '/opt/factory/judge-under-test/bead_judge'),
+                          (self.work / 'planner', '/opt/factory/judge-under-test/planner'),
+                          (self.work / 'lane-b-judge', '/opt/factory/bead_judge/judge.py')]
+        mounts = [arg for path, target in binds
+                  for arg in ('--mount', f'type=bind,source={path},target={target},readonly')]
+        self.container = self.docker('create', '--name', self.name, '--label', f'{OWNER_LABEL}={self.name}',
+                                     '--pull', 'never', '--network', 'none', '--init', '--cap-drop', 'ALL',
+                                     '--security-opt', 'no-new-privileges:true', *mounts, image)
+        spec, = json.loads(self.docker('inspect', self.container))
+        cfg = spec['HostConfig']
+        require(spec['Image'] == image and cfg['NetworkMode'] == 'none' and cfg['CapDrop'] == ['ALL']
+                and not cfg['Privileged'] and all(m['Type'] == 'bind' and not m['RW'] for m in spec['Mounts']),
+                'not the isolated rehearsal container')
+        self.wall_time(wall_time)
+        self.docker('start', self.container)
+        self.wait_city()
+        require(self.x('gc', 'version') == '1.5.1' and self.x('id', '-u') == '10001',
+                'expected Gas City 1.5.1 and uid 10001')
+        self.x('bash', '-euc', '''
+            run=$1 city=$2
+            test "$(grep -c '^base = "builtin:cursor"$' "$city/city.toml")" -eq 1
+            sed -i '/^base = "builtin:cursor"$/a command = "/opt/factory/pilot-workflow/cursor-guard"' "$city/city.toml"
+            mkdir -p "$run" /tmp/lane-b
+            cp /opt/factory/planner/catalog-batch-v2.json "$run/plan.json"
+            cp -r /rehearsal/packs "$run/packs"
+            : > "$run/ledger.jsonl"
+            base=$(jq -er .base_commit "$run/plan.json")
+            test "$(git -C /factory/pilot rev-parse "$base^{commit}")" = "$base"
+            jq -n --arg run "$(basename "$run")" --arg base "$base" \
+                --arg plan "$(sha256sum < "$run/plan.json" | cut -d" " -f1)" \
+                --arg config "$(sha256sum < /rehearsal/formula.toml | cut -d" " -f1)" \
+                --argjson beads "$(jq -c "[.beads[].id]" "$run/plan.json")" \
+                '{schema: 1, kind: "batch", run: $run, base: $base, profile: "lane-b-rehearsal",
+                  config_sha256: $config, plan_sha256: $plan, beads: $beads}' > "$run/manifest.json"
+            printf '%s\n' '#!/bin/sh' 'exec /opt/factory/pilot-workflow/batch-stage gate' \
+                > "$city/assets/pilot/check-lane-b-batch"
+            chmod 555 "$city/assets/pilot/check-lane-b-batch"
+            cp /rehearsal/formula.toml "$city/formulas/catalog-batch-rehearsal.formula.toml"
+            gc --city "$city" reload --timeout 45s >/dev/null
+        ''', '_', RUN, CITY, timeout=120)
+        self.script(script or {})
+
+    def wall_time(self, value):
+        """Install the root-owned active profile. The guard reads it at every launch."""
+        subprocess.run(['docker', 'cp', '-', f'{self.container}:/opt/factory/'], input=profile_archive(value),
+                       check=True, timeout=30)
+
+    def wait_city(self):
+        # Generous: several cities booting at once on a busy host took more than two minutes.
+        self.x('curl', '-fs', '--retry', '300', '--retry-all-errors', '--retry-max-time', '360', '--retry-delay', '1',
+               '--max-time', '2', '-o', '/dev/null', 'http://127.0.0.1:8372/v0/city/first-factory/status', timeout=400)
+
+    def script(self, actions):
+        """Tell the fake worker what to do: {"BEAD/STAGE/ITERATION": ACTION}; anything else is a good change."""
+        self.x('sh', '-ec', 'cat > /tmp/lane-b/script.tmp; mv /tmp/lane-b/script.tmp /tmp/lane-b/script.json',
+               input=json.dumps(actions))
+
+    def cook(self):
+        self.root = self.gc('formula', 'cook', 'catalog-batch-rehearsal', '--var', f'run={RUN_ID}',
+                            timeout=100)['root_id']
+        return self.root
+
+    def lines(self, path):
+        text = self.x('sh', '-c', 'cat "$1" 2>/dev/null || true', '_', path)
+        return [json.loads(line) for line in text.splitlines()]
+
+    def ledger(self, kind=None):
+        return [row for row in self.lines(f'{RUN}/ledger.jsonl') if kind in (None, row['type'])]
+
+    def stage_log(self, event=None):
+        return [row for row in self.lines(f'{RUN}/stage.log') if event in (None, row['event'])]
+
+    def worker(self, event=None):
+        return [row for row in self.lines('/tmp/lane-b/worker.jsonl') if event in (None, row['event'])]
+
+    def marker(self, name):
+        text = self.x('sh', '-c', 'cat "$1/incident.json" 2>/dev/null || true', '_', f'{GUARD_STATE}/{name}')
+        return json.loads(text) if text else None
+
+    def held(self):
+        return self.marker('hold')
+
+    def running(self, pid):
+        return self.x('sh', '-c', 'test -d "/proc/$1" && echo yes || echo no', '_', str(pid)) == 'yes'
+
+    def beads(self):
+        rows = self.gc('bd', 'list', '--all', '--limit', '0')
+        return [b for b in rows if b['id'] == self.root or meta(b, 'root_bead_id') == self.root]
+
+    def attempts(self):
+        """Worker attempt beads as {step: [bead, ...]} in iteration order."""
+        found = {}
+        for bead in self.beads():
+            work_dir = meta(bead, 'work_dir') or ''
+            if work_dir.startswith(RUN + '/') and meta(bead, 'iteration') and meta(bead, 'routed_to'):
+                found.setdefault(work_dir.removeprefix(RUN + '/'), []).append(bead)
+        return {step: sorted(rows, key=lambda b: int(meta(b, 'iteration'))) for step, rows in found.items()}
+
+    def finished(self, outcome, seconds=1200):
+        def closed():
+            root = next(b for b in self.beads() if b['id'] == self.root)
+            if root['status'] != 'closed':
+                return False
+            require(meta(root, 'outcome') == outcome, f"workflow ended {meta(root, 'outcome')}, expected {outcome}")
+            return root
+        return wait('the workflow to close', closed, seconds=seconds, interval=3)
+
+    def verdicts(self):
+        return [(row['bead'], row['stage'], row['iteration'], row['class'], row['check'])
+                for row in self.ledger('verdict')]
+
+    def tree(self, path, *args):
+        return self.x('git', '-C', f'{RUN}/{path}', *args)
+
+    def save_evidence(self):
+        for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/stage.log', 'stage.log'),
+                             ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'), (f'{GUARD_STATE}/.', 'guard')):
+            subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
+                           capture_output=True, timeout=60)
+        try:
+            (self.evidence / 'beads.json').write_text(json.dumps(self.beads(), indent=1))
+        except (subprocess.SubprocessError, ValueError, StopIteration):
+            pass
+
+    def run(self, image):
+        result = 'fail'
+        try:
+            getattr(self, 'case_' + self.case.replace('-', '_'))(image)
+            result = 'pass'
+        except Exception as error:  # A fault in this driver is a failed case too, and the next case still runs.
+            detail = getattr(error, 'stderr', None) or getattr(error, 'output', None) or ''
+            print(f'{self.case}: FAILED: {type(error).__name__}: {error} {detail}'.rstrip(), flush=True)
+        finally:
+            if self.container:
+                self.save_evidence()
+                subprocess.run(['docker', 'rm', '-f', self.container], capture_output=True, timeout=60)
+        print(f'{self.case}: {result} (evidence: {self.evidence})', flush=True)
+        return result
+
+    # Canary: the known-good control. One launch and one passing verdict per stage.
+    def case_good(self, image):
+        self.start(image)
+        self.cook()
+        self.finished('pass')
+        require(self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')],
+                f'unexpected verdicts: {self.verdicts()}')
+        launches = self.ledger('launch')
+        require([(row['bead'], row['stage'], row['n']) for row in launches] == [('C1', 'red', 1), ('C1', 'green', 1)]
+                and len(self.worker('launch')) == 2 and not self.held(), 'expected exactly one launch per stage')
+        red = self.ledger('verdict')[0]['commit']
+        require(self.tree('C1/green', 'rev-parse', 'HEAD~1') == red, 'green did not start from the accepted red commit')
+
+    # Test 9: quality failure then pass.
+    def case_retry(self, image):
+        self.start(image, script={'C1/red/1': 'out-of-scope'})
+        self.cook()
+        self.finished('pass')
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope'), ('C1', 'red', 2, 'pass', 'red:pass'),
+                                    ('C1', 'green', 1, 'pass', 'green:pass')], f'unexpected verdicts: {self.verdicts()}')
+        work = self.worker('work')
+        launches = self.worker('launch')
+        require(len(launches) == 3 and len({row['pid'] for row in launches}) == 3
+                and len({row['session'] for row in launches[:2]}) == 2, 'the retry was not a new worker process')
+        base = json.loads(PLAN.read_text())['base_commit']
+        second = self.ledger('launch')[1]
+        require(second['parent'] == base and second['iteration'] == 2, 'attempt 2 did not start at the accepted parent')
+        require(self.x('test', '-e', f'{RUN}/C1/attempts/red-1/batch.go') == ''
+                and self.tree('C1/red', 'ls-files', 'batch.go') == '', 'first tree not retained, or residue remained')
+        retry = work[1]['pack_retry']
+        require(work[0]['pack_retry'] is None and retry['check'] == 'red:scope'
+                and len(retry['output'].encode()) <= 4096 and 'package main' not in retry['output'],
+                f'attempt 2 pack: {retry}')
+
+    def stops_at_two(self, image, first, second, checks):
+        """Two quality failures spend the budget: no third launch, and the dependent stage is never claimed."""
+        self.start(image, script={'C1/red/1': first, 'C1/red/2': second})
+        self.cook()
+        self.finished('fail')
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', checks[0]), ('C1', 'red', 2, 'quality', checks[1])],
+                f'unexpected verdicts: {self.verdicts()}')
+        sleep(75)  # A third launch or a claim of the dependent would show within a patrol.
+        attempts = self.attempts()
+        require(len(self.worker('launch')) == 2 and len(self.ledger('launch')) == 2 and not self.held()
+                and len(attempts['C1/red']) == 2
+                and all(not bead.get('assignee') for bead in attempts.get('C1/green', [])),
+                'a third launch, a hold, or a claimed dependent followed two failures')
+        require(self.x('sh', '-c', f'test ! -e {RUN}/C1/green && echo absent') == 'absent',
+                'the dependent stage got a worktree')
+
+    # Test 10, and the canaries for an empty diff and no tests found.
+    def case_two_different_failures(self, image):
+        self.stops_at_two(image, 'empty-commit', 'package-only', ('red:scope', 'red:test-names'))
+
+    # Test 10, and the out-of-scope canary.
+    def case_two_same_failures(self, image):
+        self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
+
+    def submitted(self, key):
+        return wait(f'{key} to be submitted',
+                    lambda: [row for row in self.worker('submitted') if row['key'] == key], seconds=600)
+
+    def suspended(self):
+        return self.x('sh', '-c', f'jq -r .city.suspended {CITY}/.gc/runtime/suspension-state.json 2>/dev/null'
+                      ' || true') == 'true'
+
+    # Tests 11 and 12, and the canaries for a missing manifest and a missing ledger.
+    def case_gate_faults(self, image):
+        self.start(image)
+        # The worker keeps the seat until told, so each fault is in place before the gate can judge.
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.cook()
+        # Transient: the manifest is missing for the gate's first try only.
+        self.submitted('C1/red/1')
+        self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        fault = wait('the first gate fault', lambda: self.stage_log('infrastructure'), seconds=180)[0]
+        require(fault['check'] == 'infra:manifest' and fault['number'] == 1, f'unexpected fault: {fault}')
+        self.x('sh', '-ec', f'touch /tmp/lane-b/hold-seat; mv {RUN}/manifest.away {RUN}/manifest.json')
+        wait('the red verdict', lambda: self.ledger('verdict'), seconds=180)
+        require(self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass')] and not self.held()
+                and len(self.worker('launch')) == 1 and len(self.attempts()['C1/red']) == 1,
+                f'a transient fault cost an attempt, a launch or a hold: {self.verdicts()}')
+        # Persistent: the ledger is missing until the operator restores it.
+        self.submitted('C1/green/1')
+        head = self.tree('C1/green', 'rev-parse', 'HEAD')
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        hold = wait('the gate hold', self.held, seconds=240)
+        require((hold['class'], hold['check'], hold['bead'], hold['stage']) ==
+                ('gate_infrastructure', 'infra:ledger', 'C1', 'green'), f'unexpected hold: {hold}')
+        wait('the city to suspend', self.suspended, seconds=60)
+        sleep(30)
+        attempts = self.attempts()
+        require(len(attempts['C1/green']) == 1 and len(self.worker('launch')) == 2
+                and self.x('sh', '-c', f'test ! -e {RUN}/ledger.jsonl && echo absent') == 'absent',
+                'a persistent fault spent an attempt, launched a worker or created a ledger')
+        self.x('mv', f'{RUN}/ledger.away', f'{RUN}/ledger.jsonl')
+        require(len(self.ledger('verdict')) == 1, 'a verdict was written under the hold')
+        self.x('/opt/factory/pilot-workflow/cursor-guard', 'clear', hold['id'], '--reason', 'rehearsal: ledger restored')
+        self.gc('resume')
+        self.finished('pass')
+        require(self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')]
+                and self.ledger('verdict')[1]['commit'] == head and len(self.worker('launch')) == 2
+                and len(self.attempts()['C1/green']) == 1,
+                f'after clear and resume the original commit did not pass without a new worker: {self.verdicts()}')
+
+    def exists(self, path):
+        return self.x('sh', '-c', 'test -e "$1" && echo yes || echo no', '_', f'{RUN}/{path}') == 'yes'
+
+    def clear_and_resume(self, hold, reason):
+        self.x('/opt/factory/pilot-workflow/cursor-guard', 'clear', hold['id'], '--reason', reason)
+        require(not self.held() and self.suspended(), 'clear must remove the hold and leave the city suspended')
+        self.gc('resume')
+
+    def quiet(self, seconds, launches):
+        """No new launch or claim for this long (two patrols at the rehearsal's cadence)."""
+        claims = len(self.worker('claim'))
+        sleep(seconds)
+        require(len(self.worker('launch')) == launches and len(self.worker('claim')) == claims
+                and len(self.ledger('launch')) == launches, 'a worker was launched or claimed under the hold')
+
+    # Test 14: a worker that overruns its wall time.
+    def case_overrun(self, image):
+        self.start(image, script={'C1/red/1': 'hang'}, wall_time='60s')
+        self.cook()
+        hold = wait('the wall-time hold', self.held, seconds=300)
+        require(hold['class'] == 'worker_wall_time_exceeded' and hold['reaped_all'] is True, f'unexpected hold: {hold}')
+        wait('the city to suspend', self.suspended, seconds=60)
+        self.quiet(75, 1)
+        self.docker('restart', '--timeout', '10', self.container, timeout=120)
+        self.wait_city()
+        require(self.held() == hold and self.suspended(), 'the hold or the suspension did not survive a restart')
+        self.quiet(75, 1)
+        require(not self.ledger('verdict') and len(self.attempts()['C1/red']) == 1, 'the overrun spent an attempt')
+        self.script({})
+        # A drained worker lingers until Gas City stops it, which can take longer than this case's 60 s limit.
+        self.wall_time('5m')
+        self.clear_and_resume(hold, 'rehearsal: overrun reviewed')
+        self.finished('pass', seconds=1500)
+        launches = [row for row in self.ledger('launch') if row['stage'] == 'red']
+        require([(row['attempt'], row['iteration'], row['n']) for row in launches] == [(launches[0]['attempt'], 1, 1)] * 2
+                and launches[1]['parent'] == launches[0]['parent'] and self.every_launch_claimed('overrun')
+                and self.exists('C1/attempts/red-1/half-written.go') and not self.exists('C1/red/half-written.go')
+                and self.verdicts()[0] == ('C1', 'red', 1, 'pass', 'red:pass') and len(self.attempts()['C1/red']) == 1,
+                f'the same attempt did not get a clean tree after clear and resume: {launches}')
+
+    def every_launch_claimed(self, case):
+        """A replacement session can start before Gas City reopens the dead session's claim. Prepare waits for the
+        reopen or declines, so no worker may find its claim empty. Prints how often prepare declined."""
+        declined = [row['n'] for row in self.ledger('refused') if row['class'] == 'claim_held']
+        print(f'{case}: launches declined while a dead session still held the claim: {len(declined)}', flush=True)
+        return all(row['attempt'] for row in self.worker('claim'))
+
+    # Test 15: a session that dies after claiming. Also observes recovery after a refused launch (P6).
+    def case_crash_relaunch(self, image):
+        self.start(image, script={'C1/red/1': 'die'})
+        self.cook()
+        hold = wait('the relaunch hold', self.held, seconds=900, interval=3)
+        require(hold['class'] == 'relaunch_limit', f'unexpected hold: {hold}')
+        launches = self.ledger('launch')
+        refused = [row for row in self.ledger('refused') if row['class'] != 'claim_held']
+        require([row['n'] for row in launches] == [1, 2] and len({row['attempt'] for row in launches}) == 1
+                and launches[1]['parent'] == launches[0]['parent'] and len(self.worker('launch')) == 2
+                and len(refused) == 1 and refused[0]['class'] == 'relaunch_limit'
+                and refused[0]['launch'] == hold['id'] and self.exists('C1/attempts/red-1/half-written.go')
+                and self.exists('C1/red/half-written.go') and not self.exists('C1/attempts/red-2'),
+                f'expected two clean launches and a refused third: {launches} {refused}')
+        wait('the city to suspend', self.suspended, seconds=60)
+        self.quiet(75, 2)
+        self.script({})
+        self.clear_and_resume(hold, 'rehearsal: relaunch limit reviewed')
+        self.finished('pass', seconds=900)
+        third = self.ledger('launch')[2]
+        require((third['attempt'], third['n'], third['iteration']) == (launches[0]['attempt'], 1, 1)
+                and self.exists('C1/attempts/red-2/half-written.go') and len(self.attempts()['C1/red']) == 1
+                and self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')]
+                and self.every_launch_claimed('crash-relaunch'),
+                f'the same attempt did not launch again after clear and resume: {third}')
+
+    # Test 17: a worker that sets gc.outcome=fail against instructions, then one that reports itself blocked.
+    def case_worker_reports(self, image):
+        self.start(image, script={'C1/red/1': 'self-fail', 'C1/red/2': 'blocked'})
+        self.cook()
+        self.finished('fail', seconds=900)
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'worker:self-failed'),
+                                    ('C1', 'red', 2, 'quality', 'worker:blocked')],
+                f'unexpected verdicts: {self.verdicts()}')
+        sleep(75)
+        work = self.worker('work')
+        launches = self.ledger('launch')
+        require(len(self.worker('launch')) == 2 and len(launches) == 2 and len(self.attempts()['C1/red']) == 2
+                and launches[1]['parent'] == launches[0]['parent'] and work[1]['pack_retry']['check'] == 'worker:self-failed'
+                and self.exists('C1/attempts/red-1/abandoned.go') and not self.exists('C1/red/abandoned.go')
+                and not self.exists('C1/green') and not self.held(),
+                'expected two attempts at most, each from a clean tree')
+
+    # Tests 18 and 22: all six beads, one quality failure and one transient gate fault.
+    def case_full(self, image):
+        self.start(image, beads=6, script={'C3/green/1': 'undeclared'})
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.cook()
+        first = wait('the first launch', lambda: self.ledger('launch'), seconds=300)[0]
+        attempts = self.attempts()
+        require(len(attempts) == 12 and all(len(rows) == 1 for rows in attempts.values())
+                and sum(bead['status'] == 'open' for rows in attempts.values() for bead in rows) >= 11
+                and (first['bead'], first['stage']) == ('C1', 'red'),
+                'prepare did not pick the one unblocked bead among the twelve first attempts')
+        self.submitted('C1/red/1')
+        self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)
+        self.x('mv', f'{RUN}/manifest.away', f'{RUN}/manifest.json')
+        self.finished('pass', seconds=3000)
+        verdicts = self.verdicts()
+        accepted = [(bead, stage) for bead, stage, _, result, _ in verdicts if result == 'pass']
+        require(accepted == [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
+                and [row for row in verdicts if row[3] != 'pass'] == [('C3', 'green', 1, 'quality', 'green:scope')]
+                and len(self.worker('launch')) == 13 and len(self.ledger('launch')) == 13
+                and len(self.stage_log('infrastructure')) == 1 and not self.held(),
+                f'expected 12 accepted stages from 13 launches: {verdicts}')
+
+    def await_verdicts(self, count):
+        wait(f'verdict {count}', lambda: len(self.ledger('verdict')) >= count, seconds=420)
+
+    def one_verdict_each(self, expected):
+        """The expected verdicts, one per attempt bead, with no other attempt or worker launch."""
+        rows, attempts = self.ledger('verdict'), self.attempts()
+        judged = {step: sum(f'{bead}/{stage}' == step for bead, stage, *_ in expected) for step in attempts}
+        require(self.verdicts() == expected and len({row['attempt'] for row in rows}) == len(rows)
+                and all(len(attempts[step]) == max(count, 1) for step, count in judged.items())
+                and len(self.worker('launch')) == len(expected) == len(self.ledger('launch')),
+                f'an attempt or a launch was spent, or a verdict repeated: {self.verdicts()}')
+
+    # Test 13: container restarts while a worker runs and a gate waits, and under a gate hold.
+    def case_restarts(self, image):
+        self.start(image)
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.cook()
+        head = self.submitted('C1/red/1')[0]['head']
+        wait('the gate to reach the barrier', lambda: self.stage_log('barrier-wait'), seconds=180)
+        reservation = self.marker('inflight')
+        # Killed outright: on an orderly stop Gas City ends the session and the guard releases its seat.
+        self.docker('kill', self.container)
+        self.docker('start', self.container)
+        self.wait_city()
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        # The reservation outlives its guard and denies launches; the submitted commit is still judged.
+        require(self.marker('inflight') == reservation and reservation['class'] == 'reservation',
+                f'the reservation did not survive the restart: {self.marker("inflight")}')
+        self.await_verdicts(1)
+        self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass')])
+        require(self.ledger('verdict')[0]['commit'] == head and len(self.stage_log('gate-start')) >= 2,
+                'the check was not rerun on the commit submitted before the restart')
+        wait('the refused green launch to suspend the city', self.suspended, seconds=420)
+        self.quiet(30, 1)
+        status = json.loads(self.x('/opt/factory/pilot-workflow/cursor-guard', 'status'))
+        require(status['id'] == reservation['id'] and status['overdue'] is True, f'unexpected status: {status}')
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.x('/opt/factory/pilot-workflow/cursor-guard', 'clear', reservation['id'], '--reason',
+               'rehearsal: container restarted under a worker')
+        require(not self.marker('inflight') and self.suspended(), 'clear must remove the reservation')
+        self.gc('resume')
+        # Under a gate hold: the hold and the suspension persist, and nothing is judged or launched.
+        green = self.submitted('C1/green/1')[0]['head']
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        hold = wait('the gate hold', self.held, seconds=240)
+        require(hold['class'] == 'gate_infrastructure', f'unexpected hold: {hold}')
+        wait('the city to suspend', self.suspended, seconds=60)
+        wait('the green worker to leave', lambda: not self.marker('inflight'), seconds=420)
+        self.docker('restart', '--timeout', '10', self.container, timeout=120)
+        self.wait_city()
+        require(self.held() == hold and self.suspended(), 'the gate hold or the suspension did not survive a restart')
+        # With its cause gone the hold still stands: nothing is judged or launched until it is cleared.
+        self.x('mv', f'{RUN}/ledger.away', f'{RUN}/ledger.jsonl')
+        self.quiet(45, 2)
+        require(len(self.ledger('verdict')) == 1, 'a verdict was written under the hold')
+        self.clear_and_resume(hold, 'rehearsal: ledger restored after a restart')
+        self.finished('pass', seconds=900)
+        self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
+        require(self.ledger('verdict')[1]['commit'] == green, 'green was not judged on the commit it submitted')
+
+    # Test 16: a worker that lingers after closing, writes to the tree, and asks for more work.
+    def case_lingering_worker(self, image):
+        self.start(image, script={'C1/red/1': 'late-write'})
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.cook()
+        first = self.submitted('C1/red/1')[0]
+        wait('the gate to reach the barrier', lambda: self.stage_log('barrier-wait'), seconds=180)
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        reply = wait('the old session to ask for more work', lambda: self.worker('drain'), seconds=60)[0]
+        # The worker still holds the seat: the gate has neither passed the barrier nor judged.
+        require(self.worker('late-write') and reply['reply'].get('ok') is True and not reply['reply'].get('bead_id')
+                and not self.stage_log('barrier-pass') and not self.ledger('judging') and not self.ledger('verdict'),
+                f'the gate did not wait for the lingering worker, or the old session got more work: {reply}')
+        self.finished('pass', seconds=900)
+        self.one_verdict_each([('C1', 'red', 1, 'quality', 'red:scope'), ('C1', 'red', 2, 'pass', 'red:pass'),
+                                       ('C1', 'green', 1, 'pass', 'green:pass')])
+        launches, claims = self.worker('launch'), self.worker('claim')
+        retry = self.ledger('launch')[1]
+        require(self.ledger('verdict')[0]['commit'] == first['head']
+                and self.exists('C1/attempts/red-1/late.go') and not self.exists('C1/red/late.go')
+                and self.tree('C1/red', 'ls-files', 'late.go', 'batch.go') == ''
+                and retry['parent'] == json.loads(PLAN.read_text())['base_commit']
+                and launches[1]['pid'] != launches[0]['pid'] and launches[1]['session'] != launches[0]['session']
+                and [row['attempt'] for row in claims] == [row['attempt'] for row in self.ledger('launch')]
+                and claims[1]['session'] == launches[1]['session'],
+                'the late write had an effect, or attempt 2 did not go to a new process')
+
+    def submit_near_deadline(self, key):
+        """Release a worker paused before submitting, about ten seconds before its wall time ends.
+
+        Gas City stops a session some 17 s after its bead closes, and the check starts within that time. So
+        only a deadline this close to the submission finds both the worker and a gate still running.
+        """
+        reservation = self.marker('inflight')
+        left = reservation['deadline'] - float(self.x('python3', '-c', 'import time; print(time.monotonic())'))
+        require(reservation['class'] == 'reservation' and left > 15, f'too late to submit before the deadline: {left}')
+        sleep(left - 12)
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        return reservation, self.submitted(key)[0]['head']
+
+    def dispatcher(self):
+        found = [row for row in self.gc('session', 'list', '--state', 'all').get('sessions') or []
+                 if row.get('template') == 'core.control-dispatcher' and row.get('state') == 'active']
+        require(len(found) == 1, f'expected one active dispatcher session, found {found}')
+        return found[0]['id']
+
+    def stop_dispatcher(self, stops, suspended=False):
+        """Stop the dispatcher session natively under a running gate. The gate must outlive it, then leave.
+
+        A gate that holds has just suspended the city, and Gas City then stops the dispatcher itself within
+        seconds. With suspended=True that stop may come first; it is a native stop too.
+        """
+        gate = self.stage_log('gate-start')[-1]
+        try:
+            require(self.running(gate['pid']) and self.running(gate['parent']), 'no gate is running under a dispatcher')
+            self.gc('session', 'kill', self.dispatcher())
+            stopper = 'the driver'
+        except (Failure, subprocess.CalledProcessError):
+            if not suspended:
+                raise
+            stopper = "Gas City, after the gate's suspension"
+        if suspended:
+            print(f'{self.case}: the dispatcher was stopped under the hold by {stopper}', flush=True)
+        wait('the gate to leave after its dispatcher', lambda: len(self.stage_log('gate-orphan-exit')) >= stops,
+             seconds=60)
+        require(self.x('sh', '-c', 'pgrep -f "[b]ead_judge/judge.py" || true') == ''
+                and not self.running(gate['pid']) and not self.running(gate['parent'])
+                and self.stage_log('gate-orphan-exit')[-1]['pid'] == gate['pid'],
+                'the gate, its dispatcher or its judge survived the stop')
+        return gate
+
+    # Test 19: native stops of the dispatcher session at the barrier, during judging and during a hold poll.
+    def case_dispatcher_stops(self, image):
+        self.start(image, slow_judge=True)
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/judge-wait')
+        self.cook()
+        self.submitted('C1/red/1')
+        wait('the gate to reach the barrier', lambda: self.stage_log('barrier-wait'), seconds=180)
+        first = self.stop_dispatcher(1)
+        second = wait('the check to be rerun', lambda: self.stage_log('gate-start')[1:], seconds=420)[0]
+        # Gas City may stop the submitted worker meanwhile, so the rerun may pass the barrier at once.
+        require((second['attempt'], second['iteration']) == (first['attempt'], 1) and second['pid'] != first['pid']
+                and not [row for row in self.stage_log() if row['pid'] == first['pid']
+                         and row['event'] in ('barrier-pass', 'judging', 'verdict')],
+                'the rerun was not the same attempt, or the stopped gate went past the barrier')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        wait('judging to begin', lambda: self.stage_log('judging'), seconds=420)
+        self.stop_dispatcher(2)
+        require(not self.ledger('verdict'), 'a verdict was written by a stopped gate')
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.x('rm', '/tmp/lane-b/judge-wait')
+        self.await_verdicts(1)
+        self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass')])
+        judged = self.stage_log('judging')
+        require(len(self.ledger('judging')) == 1 and len(judged) >= 2
+                and len({(row['commit'], row['seed']) for row in judged}) == 1,
+                'the rerun did not judge the same commit with the same seed')
+        self.submitted('C1/green/1')
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        hold = wait('the gate hold', self.held, seconds=240)
+        wait('the gate to poll the hold', lambda: self.stage_log('hold-poll'), seconds=60)
+        self.stop_dispatcher(3, suspended=True)
+        self.x('mv', f'{RUN}/ledger.away', f'{RUN}/ledger.jsonl')
+        require(self.held() == hold and len(self.ledger('verdict')) == 1, 'the hold changed, or a verdict appeared')
+        wait('the green worker to leave', lambda: not self.marker('inflight'), seconds=420)
+        self.clear_and_resume(hold, 'rehearsal: ledger restored')
+        self.finished('pass', seconds=900)
+        self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
+        require(self.x('sh', '-c', 'pgrep -f "[b]atch-stage gate" || true') == '', 'a gate outlived the workflow')
+
+    # Test 20: the guard is SIGKILLed after writing its hold, before it empties the tree; a descendant survives.
+    def case_guard_killed(self, image):
+        self.start(image, script={'C1/red/1': 'kill-guard'}, wall_time='120s')
+        self.x('touch', '/tmp/lane-b/hold-submit')
+        self.cook()
+        wait('the worker to start', lambda: self.worker('work'), seconds=300)
+        reservation, head = self.submit_near_deadline('C1/red/1')
+        killed = wait('the survivor to kill the guard', lambda: self.worker('guard-killed'), seconds=60)[0]
+        hold = wait('the guard hold', self.held, seconds=30)
+        require(hold['reaped_all'] is False and hold['class'] in ('reservation', 'worker_wall_time_exceeded')
+                and hold['id'] == reservation['id'] and not self.marker('inflight')
+                and not self.running(killed['guard']) and self.running(killed['pid']),
+                f'expected an unproven hold, a dead guard and a live survivor: {hold}')
+        # The seat lock is free, but the barrier refuses: three tries, then it waits under the guard's hold.
+        waiting = wait('the gate to give up on the barrier', lambda: self.stage_log('hold'), seconds=120)[0]
+        faults = self.stage_log('infrastructure')
+        require([row['check'] for row in faults] == ['infra:barrier'] * 3 and waiting['incident'] is None
+                and waiting['existing'] == hold['id'] and self.held()['id'] == hold['id'],
+                f'the gate did not refuse at the barrier and leave the guard hold in place: {faults} {waiting}')
+        wait('the city to suspend', self.suspended, seconds=60)
+        refused = subprocess.run(['docker', 'exec', self.container, '/opt/factory/pilot-workflow/cursor-guard', 'clear',
+                                  hold['id'], '--reason', 'rehearsal: too early'], capture_output=True, timeout=60)
+        self.quiet(30, 1)
+        require(refused.returncode == 75 and self.held()['id'] == hold['id'] and not self.ledger('judging')
+                and not self.ledger('verdict') and len(self.attempts()['C1/red']) == 1,
+                'the hold was cleared without a restart, or the gate judged beside a survivor')
+        self.docker('restart', '--timeout', '10', self.container, timeout=120)
+        self.wait_city()
+        require(self.held()['id'] == hold['id'] and self.suspended()
+                and self.x('sh', '-c', 'pgrep -f "[c]ursor-agent/cursor-agent" || true') == '',
+                'the hold or the suspension did not survive the restart, or a worker process did')
+        self.wall_time('5m')
+        self.clear_and_resume(hold, 'rehearsal: container restarted, survivor gone')
+        self.finished('pass', seconds=900)
+        self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
+        require(self.ledger('verdict')[0]['commit'] == head, 'red was not judged on the commit it submitted')
+
+    # Test 21: a gate that gives up and the guard's deadline arrive together, in either order.
+    def case_two_holds(self, image):
+        guard = '/opt/factory/pilot-workflow/cursor-guard'
+        self.start(image, script={'C1/red/1': 'overstay'}, wall_time='120s')
+        self.x('touch', '/tmp/lane-b/hold-submit')
+        self.cook()
+        launch = wait('the worker to start', lambda: self.worker('work'), seconds=300)[0]
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        reservation, head = self.submit_near_deadline('C1/red/1')
+        # The guard's suspension stops the dispatcher 12 to 19 s later, which can end the gate's retries first.
+        wait('the gate to give up or be stopped',
+             lambda: self.stage_log('hold') or self.stage_log('gate-orphan-exit'), seconds=180)
+        wait('the city to suspend', self.suspended, seconds=60)
+        waiting = (self.stage_log('hold') or [None])[0]
+        faults = self.stage_log('infrastructure')
+        status = json.loads(self.x(guard, 'status'))
+        markers = [(row['guard'], row['id'], row['class'], row.get('reaped_all')) for row in status['markers']]
+        overrun = (reservation['id'], 'worker_wall_time_exceeded', True)
+        # The first to arrive owns `hold`. A later deadline keeps its reservation; a later gate logs its reason.
+        gate_first = [('inflight', *overrun), ('hold', waiting and waiting['incident'], 'gate_infrastructure', None)]
+        require(markers in ([('hold', *overrun)], gate_first)
+                and faults and all(row['check'] == 'infra:ledger' for row in faults)
+                and (waiting is None or (waiting['existing'] == markers[-1][1]
+                                         and (waiting['incident'] is None) == (len(markers) == 1)))
+                and (waiting is not None or len(markers) == 1) and not self.running(launch['pid'])
+                and self.x('sh', '-c', f'ls -d {GUARD_STATE}/gate-* 2>/dev/null || true') == '',
+                f'expected one hold, the overrun and the gate failure both on record, and a dead worker: '
+                f'{status} {waiting} {faults}')
+        print(f'two-holds: order observed: ' + ('gate hold first' if len(markers) == 2 else 'guard hold first, gate '
+              + ('gave up under it' if waiting else 'stopped by the suspension before giving up')), flush=True)
+        # With its cause gone the hold still stands: nothing is judged or launched until it is cleared.
+        self.x('mv', f'{RUN}/ledger.away', f'{RUN}/ledger.jsonl')
+        self.quiet(30, 1)
+        require(len(self.ledger()) == 1, 'something was written to the ledger under the hold')
+        self.wall_time('5m')
+        # Each marker is cleared by its own ID, the reservation first: a gate that found it alone would hold again.
+        for _, incident, *_ in markers:
+            self.x(guard, 'clear', incident, '--reason', 'rehearsal: overrun reviewed, ledger restored')
+        require(not self.held() and not self.marker('inflight') and self.suspended(),
+                'clear must remove both markers and leave the city suspended')
+        self.gc('resume')
+        self.finished('pass', seconds=900)
+        self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
+        require(self.ledger('verdict')[0]['commit'] == head, 'red was not judged on the commit it submitted')
+
+
+CASES = tuple(name.removeprefix('case_').replace('_', '-') for name in vars(Rehearsal) if name.startswith('case_'))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--evidence', required=True, type=Path, help='directory for per-case evidence')
+    parser.add_argument('--image', default=IMAGE, help='local Docker image tag or ID (default: %(default)s)')
+    parser.add_argument('--python-dependencies', required=True, type=Path,
+                        help='directory holding markdown_it and mdurl for the judge (pip install --target)')
+    parser.add_argument('cases', nargs='*', metavar='CASE', help=', '.join(CASES) + ' (default: all)')
+    args = parser.parse_args(argv)
+    if invalid := set(args.cases) - set(CASES):
+        parser.error(f'unknown cases: {sorted(invalid)}')
+    args.evidence.mkdir(parents=True, exist_ok=True)
+    image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image, timeout=15)
+    with tempfile.TemporaryDirectory(prefix='lane-b-batch-', dir=os.environ.get('TMPDIR', '/tmp')) as scratch:
+        work = Path(scratch).resolve()
+        build_inputs(work, args.python_dependencies.resolve())
+        results = [Rehearsal(case, args.evidence.resolve(), work, args.python_dependencies.resolve()).run(image)
+                   for case in args.cases or CASES]
+    return 0 if all(result == 'pass' for result in results) else 1
+
+
+def interrupt(signum, _frame):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+if __name__ == '__main__':
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupt)
+    sys.exit(main())

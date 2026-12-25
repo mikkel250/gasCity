@@ -111,3 +111,55 @@ This mode does not use live dispatch or the held-out oracle.
 ## Earlier marker rehearsal evidence
 
 Verified all four cases on 2026-12-18: `good` (`ff-9oe`) passed with 12/12 claims/accepted stages; `red` (`ff-ysw`), `green` (`ff-9uh`), and `timeout` (`ff-987`) failed as expected with 3/2, 4/3, and 3/2. Removing scope from the formula caused `good` (`ff-6ax`) to fail with a missing-scope error from the worker. These results do not qualify the live gate contracts or the external oracle.
+
+## Lane B batch rehearsal: prepare and gate
+
+`lane-b-batch` runs the real `cursor-guard`, `batch-stage` and [bead judge](../../bead_judge/README.md) on local Gas City 1.5.1 with `max_attempts = 2`. `lane-b-worker` is a scripted fake Cursor: it claims, commits a reference or faulty change, closes its bead and lingers like the real CLI. Each case gets a fresh container with no network, no capabilities and read-only mounts of a private copy of the programs under test. Nothing is installed in the image, and no factory volume, credential or model is used.
+
+```sh
+docker compose -p gascity-pilot-rehearsal -f compose.yaml -f infra/compose-bootstrap.yaml build city
+python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence \
+    --python-dependencies /tmp/lane-b-deps [CASE ...]
+```
+
+The judge needs `markdown-it-py`, which the image doesn't have yet, so the driver mounts it. Each case prints `CASE: pass` or `CASE: fail` and saves the ledger, the gate's log, the guard's markers, the beads and the worker's record under the evidence directory. The exit status is 0 only if every case passed. Cases are independent and can run in parallel as separate commands. A case takes 5 to 12 minutes, and `full` about 30.
+
+The numbers are the qualification tests in [`lane-b-design.md`](../../../docs/plans/frontier/lane-b-design.md#offline-qualification).
+
+| Case | Test | What must happen |
+| --- | --- | --- |
+| `good` | Canary | One launch and one passing verdict per stage. Green starts from the accepted red commit |
+| `retry` | 9 | `red:scope`, then a pass from a second process. The second tree starts at the accepted parent with no residue, the first tree is kept, the pack names the failed check, and green runs |
+| `two-different-failures` | 10 | An empty commit (`red:scope`), then a test file with no tests (`red:test-names`). The workflow fails after two launches and green is never claimed |
+| `two-same-failures` | 10 | An out-of-scope file twice (`red:scope`). Same stop |
+| `gate-faults` | 11, 12 | A missing manifest for one try (`infra:manifest`): no hold, one attempt, one launch. A missing ledger (`infra:ledger`): hold and suspension, no attempt spent. After clear and resume, the commit already submitted passes with no new worker |
+| `restarts` | 13 | The container is killed under a worker with a gate at the barrier: the reservation survives and denies the next launch, the submitted commit is still judged, and `clear` accepts the new incarnation. An orderly restart under a gate hold keeps the hold and the suspension |
+| `overrun` | 14 | A worker that never finishes: wall-time hold with `reaped_all`, one launch, and no new claim for 75 s before and after a restart. After clear and resume, the same attempt gets a clean tree |
+| `crash-relaunch` | 15 | A session that dies after claiming: the second launch is clean and the third is refused as `relaunch_limit`. After clear and resume the same attempt launches again |
+| `lingering-worker` | 16 | A worker that stays after closing, writes to the tree and asks for more work: the gate waits at the barrier, the old session gets nothing, the write is in no judged commit and no later tree, and attempt 2 goes to a new process |
+| `worker-reports` | 17 | `gc.outcome=fail` against instructions (`worker:self-failed`, recorded by the next gate) and `factory.blocked` (`worker:blocked`): two attempts at most, each from a clean tree |
+| `dispatcher-stops` | 19 | `gc session kill` on the dispatcher at the barrier, during judging and during a hold poll: the gate outlives the dispatcher and then leaves, no judge survives, the rerun judges the same commit with the same seed, and each attempt has one verdict. Under the hold, Gas City's own stop after the gate's suspension may come first; the case accepts either and prints which |
+| `guard-killed` | 20 | A descendant kills the guard between its hold and its cleanup: the barrier refuses three times, the gate judges nothing beside the survivor, and `clear` is refused until the container restarts |
+| `two-holds` | 21 | The guard's deadline arrives while a gate is failing: one hold, the worker tree is dead, the overrun and the gate's failure are both on record, nothing is judged or launched, and after clearing the same commit passes |
+| `full` | 18, 22 | C1 to C6 with an undeclared file at C3 green and a missing manifest at C1 red: prepare picks the one unblocked bead of twelve, and 12 stages are accepted from 13 launches |
+
+### What only the offline suites cover
+
+`infra/tests/batch-stage/run` drives `batch-stage` alone, with real Git and stand-ins for Gas City and the judge. Four things can't be forced through a real city, so they are checked only there or in `infra/tests/cursor-guard/run`:
+
+- **Test 18, second half.** A launch with no ready bead is declined, and `prepare` killed after each of its steps still leaves the next launch a clean tree.
+- **A claim that stays held.** A real city reopens a dead session's claim within seconds, so the wait that ends in a launch, the declines, the hold on the fourth and the fresh count after a launch or a clear are forced only in the offline suite. These waits take about two minutes of the suite's run.
+- **Test 21, gate first.** A gate hold that is already in place when the deadline arrives, so the guard keeps its reservation beside it. Gas City usually stops a worker about 17 s after its bead closes, and the gate needs 25 s of retries before it holds, so a live worker never meets a gate hold here. `two-holds` releases its worker 12 s before the deadline and accepts either order; so far the guard's hold has arrived first. Its suspension then stops the dispatcher 12 to 19 s later, sometimes before the gate's third try, so the gate either finds the guard's hold in place and logs its own reason, or is stopped with its failures logged. The case prints which happened. The other order is `deadline(gate=True)` in the guard suite.
+- **Judge output the gate must refuse.** A verdict for another request, a pass with a failure's identifier, a different plan digest, no output and a timeout all become infrastructure failures.
+
+### What the rehearsal showed about Gas City 1.5.1
+
+- A retry's attempt bead has `gc.kind=task`. A first attempt has no `gc.kind`.
+- A finished worker's session is usually stopped 15 to 40 s after its bead closes, whether or not it asked to drain, and the gate waits at the barrier for that long. With four cases running at once it took 3 minutes, which ended a passing stage in a wall-time hold under a 3-minute limit. A live wall time has to cover this wait as well as the work.
+- An orderly `docker restart` ends the session first, so the guard releases its seat. Only a killed container leaves a reservation behind.
+- After a refused launch, clear and resume, the same attempt launched again 261 s later. Slice 0 had watched for 180 s.
+- After a worker dies or is killed, Gas City can start the replacement session before it reopens the dead session's claim. A worker launched then finds no work. Gas City neither stopped nor replaced it for 10 minutes, so the launch ended in a wall-time hold. Seen twice on December 25, in about ten relaunches, with a host load of 50 to 127: `crash-relaunch` launched at 19:12:04 and the claim was reopened at 19:12:17; `overrun` launched at 18:22:23 and the claim was reopened at 18:22:31. Both evidence directories were lost in a reboot the same day.
+- `prepare` therefore waits up to 15 s for the reopen (`REOPEN_WAIT`, half of the guard's 30-second `PREPARE_LIMIT`) and otherwise declines: Cursor never starts, the ledger gets a `refused` record with class `claim_held` instead of a launch, and nothing counts toward `RELAUNCH_LIMIT`. `HELD_CLAIM_LIMIT` is what ends a claim that is never reopened: after three declines in a row for one attempt, the fourth launch fails and the guard holds with `prepare_failed`, so it stops for a person. A launch or a cleared incident starts the count again. `overrun` and `crash-relaunch` meet the race as it comes, with a fake worker that asks for its claim once and never waits for it: they require that no worker found its claim empty and print how many launches were declined.
+- After a gate holds and suspends the city, Gas City stops the dispatcher about 4 s later (two runs on December 25 and 26). After the guard's suspension it took 12 to 19 s.
+- Five declined or failed session starts in a row make Gas City quarantine the pool for a few minutes.

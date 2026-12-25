@@ -1,0 +1,156 @@
+#!/usr/bin/python3 -I
+"""Fake Cursor CLI for the Lane B batch rehearsal: one scripted worker per launch, no model.
+
+The real guard starts it as /opt/cursor-agent/cursor-agent. It claims its bead through
+Gas City, changes the worktree prepare made, and lingers after the drain like the real CLI.
+/tmp/lane-b/script.json maps "BEAD/STAGE/ITERATION" to an action; the default is "good".
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+from time import monotonic, sleep
+from uuid import uuid4
+
+CITY = '/factory/city'
+CONTROL = Path('/tmp/lane-b')
+HOLD = Path(CITY, '.gc/runtime/cursor-guard/hold')
+SOLUTIONS = Path('/rehearsal/solutions')
+GIT = ['git', '-c', 'user.name=Rehearsal Worker', '-c', 'user.email=worker@example.invalid']
+
+
+def record(event, **fields):
+    line = json.dumps(dict(event=event, at=monotonic(), pid=os.getpid(), **fields)) + '\n'
+    with (CONTROL / 'worker.jsonl').open('ab', buffering=0) as out:
+        out.write(line.encode())
+
+
+def gc(*args, **kwargs):
+    return subprocess.run(['gc', '--city', CITY, *args], check=True, stdout=subprocess.PIPE, text=True,
+                          timeout=30, **kwargs).stdout
+
+
+def git(tree, *args):
+    return subprocess.run([*GIT, *args], cwd=tree, check=True, capture_output=True, text=True, timeout=30).stdout
+
+
+def commit(tree, message, *, allow_empty=False):
+    git(tree, 'add', '-A')
+    git(tree, 'commit', '-qm', message, *(['--allow-empty'] if allow_empty else []))
+
+
+def change(action, tree, bead, stage):
+    """Leave the worktree as this scripted worker would."""
+    solution = SOLUTIONS / bead / stage
+    test = f'catalog_{bead.lower()}_test.go'
+    if action == 'empty-commit':
+        return commit(tree, 'Nothing', allow_empty=True)
+    if action == 'package-only':
+        (tree / test).write_text('package main\n')
+    else:
+        shutil.copytree(solution, tree, dirs_exist_ok=True)
+        if action in ('out-of-scope', 'late-write'):  # A red commit that also changes code.
+            (tree / 'batch.go').write_text('package main\n')
+        elif action == 'undeclared':  # A green commit that changes a file the plan does not list.
+            (tree / 'extra.go').write_text('package main\n')
+        elif action not in ('good', 'overstay', 'kill-guard'):
+            raise ValueError(f'unknown action: {action}')
+    commit(tree, f'{bead} {stage} ({action})')
+
+
+def survivor(guard):
+    """A detached, TERM-resistant descendant that SIGKILLs the guard the moment its hold appears."""
+    if os.fork():
+        return os.wait()
+    os.setsid()
+    if os.fork():
+        os._exit(0)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    with open(os.devnull, 'r+b') as null:
+        for fd in (0, 1, 2):
+            os.dup2(null.fileno(), fd)
+    record('survivor', guard=guard)
+    while not HOLD.exists():
+        sleep(.001)
+    os.kill(guard, signal.SIGKILL)
+    record('guard-killed', guard=guard)
+    while True:
+        signal.pause()
+
+
+def main():
+    if sys.argv[1:2] in (['--help'], ['--version']):
+        return 0
+    if sys.argv[1:2] in (['status'], ['models'], ['login']):
+        print(f'offline-account:{sys.argv[1]}')
+        return 0
+    session = os.environ.get('GC_SESSION_ID')
+    record('launch', session=session, role=os.environ.get('GC_TEMPLATE'))
+    gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
+    print('❯ ', flush=True)
+    hook = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
+    name = hook.get('bead_id')
+    record('claim', session=session, attempt=name)
+    if not name:
+        # As the prompt says: with no work, stop. Like the real CLI, the process stays.
+        while True:
+            signal.pause()
+    source, = json.loads(gc('bd', 'show', name, '--json'))
+    meta = source['metadata']
+    tree = Path(meta['gc.work_dir'])
+    bead, stage = tree.parts[-2:]
+    key = f"{bead}/{stage}/{meta['gc.iteration']}"
+    script = json.loads((CONTROL / 'script.json').read_text())
+    action = script.get(key, 'good')
+    record('work', attempt=name, key=key, action=action,
+           pack_retry=json.loads((tree.parents[1] / 'packs' / f"{bead}.{os.environ['GC_TEMPLATE'].removeprefix('pilot-')}"
+                                  '.json').read_text()).get('previous_attempt'))
+    if action == 'hang':  # Until the guard's wall-time limit or Gas City stops it.
+        (tree / 'half-written.go').write_text('package main\n')
+        while True:
+            signal.pause()
+    if action == 'die':  # The session ends after the claim, before any submission.
+        (tree / 'half-written.go').write_text('package main\n')
+        return 0
+    if action == 'blocked':
+        (tree / 'notes.txt').write_text('unfinished\n')
+        gc('bd', 'update', name, '--set-metadata', 'factory.blocked=the criteria contradict each other')
+    elif action == 'self-fail':  # Against instructions: Gas City then skips the check.
+        (tree / 'abandoned.go').write_text('package main\n')
+        gc('bd', 'update', name, '--set-metadata', 'gc.outcome=fail')
+        gc('bd', 'close', name, '--reason', 'Offline Lane B self-reported failure')
+    else:
+        change(action, tree, bead, stage)
+    while (CONTROL / 'hold-submit').exists():  # Lets the harness act before any gate can start.
+        sleep(.05)
+    if action != 'self-fail':
+        gc('bd', 'update', name, '--set-metadata', 'gc.outcome=pass')
+        gc('bd', 'close', name, '--reason', 'Offline Lane B submission')
+    record('submitted', attempt=name, key=key, action=action, head=git(tree, 'rev-parse', 'HEAD').strip())
+    if action == 'kill-guard':
+        survivor(os.getppid())
+    if action in ('overstay', 'kill-guard'):  # Submitted, but never drains: only the wall-time limit ends it.
+        while True:
+            signal.pause()
+    while (CONTROL / 'hold-seat').exists():  # Lets the harness act while the seat is certainly busy.
+        sleep(.05)
+    if action == 'late-write':  # After submitting, with the gate already waiting at the barrier.
+        (tree / 'late.go').write_text('package main\n')
+        record('late-write', attempt=name)
+    # Like a session that asks for more work with its old conversation.
+    try:
+        drain = json.loads(gc('hook', '--claim', '--drain-ack', '--json', stderr=subprocess.PIPE))
+    except (subprocess.SubprocessError, ValueError) as error:
+        # A hook that fails on a busy host is not a CLI failure: the real CLI stays up too.
+        drain = {'error': f'{type(error).__name__}: {getattr(error, "stderr", None) or error}'[:600]}
+    record('drain', session=session, reply=drain)
+    while True:  # Like the real CLI, stay until Gas City stops the session.
+        signal.pause()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
