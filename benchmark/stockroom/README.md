@@ -151,11 +151,12 @@ empty. Query errors read `stockroom: query: MESSAGE`.
 | Status | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | The log has at least one diagnostic |
+| 1 | The log has at least one diagnostic, or an I/O failure prevented success |
 | 2 | Bad command line |
 | 3 | `history` found no applied event for the SKU |
 
-When more than one applies, the order is 2, then 1, then 3.
+For command-line and log diagnostics, the order is 2, then 1, then 3. A write failure does not replace an already
+nonzero status. A failed standard output write is reported on standard error when it is writable.
 
 ## Layout
 

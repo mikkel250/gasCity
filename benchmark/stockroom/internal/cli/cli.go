@@ -16,7 +16,7 @@ import (
 // usage, then diagnostics, then not found.
 const (
 	ExitOK          = 0
-	ExitDiagnostics = 1 // the log has at least one diagnostic
+	ExitDiagnostics = 1 // the log has a diagnostic or an I/O error
 	ExitUsage       = 2 // bad command line; standard input is not read
 	ExitNotFound    = 3 // history: no applied event has the SKU
 )
@@ -26,9 +26,19 @@ const usage = "usage: stockroom COMMAND [ARGUMENTS] < LOG"
 // Run executes one command and returns the exit status.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	out, errOut := bufio.NewWriter(stdout), bufio.NewWriter(stderr)
-	defer out.Flush()
-	defer errOut.Flush()
+	status := runCommand(args, stdin, out, errOut)
+	// Buffered writers retain earlier write errors, including those from renderers.
+	outErr, errErr := out.Flush(), errOut.Flush()
+	if outErr != nil && errErr == nil {
+		fmt.Fprintf(stderr, "stockroom: write error: %v\n", outErr)
+	}
+	if status == ExitOK && (outErr != nil || errErr != nil) {
+		return ExitDiagnostics
+	}
+	return status
+}
 
+func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
 	cmd, err := parseArgs(args)
 	if err != nil {
 		fmt.Fprintf(errOut, "stockroom: %v\n%s\n", err, usage)

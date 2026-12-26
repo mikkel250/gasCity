@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -119,6 +121,25 @@ func TestHelp(t *testing.T) {
 	stdout, stderr, status := run("oops\n", "help")
 	if stdout != usageLine+"commands: check balance history find report help\n" || stderr != "" || status != 0 {
 		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
+	}
+}
+
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("test write failed") }
+
+func TestOutputWriteFailure(t *testing.T) {
+	for _, args := range [][]string{{"help"}, {"report"}, {"report", "--format", "csv"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			var stderr strings.Builder
+			status := Run(args, strings.NewReader(sample), failingWriter{}, &stderr)
+			if status != ExitDiagnostics || stderr.String() != "stockroom: write error: test write failed\n" {
+				t.Fatalf("status %d, stderr %q", status, stderr.String())
+			}
+		})
+	}
+	if status := Run(nil, strings.NewReader(""), io.Discard, failingWriter{}); status != ExitUsage {
+		t.Fatalf("failed diagnostic write changed usage exit status to %d", status)
 	}
 }
 
