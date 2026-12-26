@@ -104,7 +104,7 @@ func unconditionalFailure(file *ast.File) token.Pos {
 			if !ok || fn.Recv != nil || fn.Body == nil || failing[fn.Name.Name].IsValid() {
 				continue
 			}
-			path := path{failing: failing, literals: map[string]bool{}}
+			path := path{failing: failing, literals: map[string]bool{}, assigned: assignments(fn.Body)}
 			if pos := path.block(fn.Body.List); pos.IsValid() {
 				failing[fn.Name.Name] = pos
 				changed = true
@@ -124,7 +124,30 @@ func unconditionalFailure(file *ast.File) token.Pos {
 type path struct {
 	failing  map[string]token.Pos
 	literals map[string]bool // local names holding a nonempty composite literal
+	assigned map[string]int  // how often the function sets each name
 	left     bool            // an earlier branch may have left this path
+}
+
+// assignments counts how often a function body sets each name. A name set twice may hold
+// its literal on one branch only, so it is not followed as a nonempty table.
+func assignments(body *ast.BlockStmt) map[string]int {
+	counts := map[string]int{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, name := range n.Lhs {
+				if ident, ok := name.(*ast.Ident); ok {
+					counts[ident.Name]++
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				counts[name.Name]++
+			}
+		}
+		return true
+	})
+	return counts
 }
 
 func (p *path) block(list []ast.Stmt) token.Pos {
@@ -150,7 +173,7 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 	case *ast.AssignStmt:
 		for i, name := range stmt.Lhs {
 			if ident, ok := name.(*ast.Ident); ok && len(stmt.Lhs) == len(stmt.Rhs) {
-				p.literals[ident.Name] = nonemptyLiteral(stmt.Rhs[i])
+				p.literals[ident.Name] = nonemptyLiteral(stmt.Rhs[i]) && p.assigned[ident.Name] == 1
 			}
 		}
 	case *ast.DeclStmt:
@@ -158,7 +181,8 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 			for _, spec := range decl.Specs {
 				value := spec.(*ast.ValueSpec)
 				for i, name := range value.Names {
-					p.literals[name.Name] = len(value.Names) == len(value.Values) && nonemptyLiteral(value.Values[i])
+					p.literals[name.Name] = len(value.Names) == len(value.Values) && nonemptyLiteral(value.Values[i]) &&
+						p.assigned[name.Name] == 1
 				}
 			}
 		}

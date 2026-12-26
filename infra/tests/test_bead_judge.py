@@ -273,6 +273,8 @@ class RedRules(JudgeCase):
              'red:test-unconditional-failure'),
             ('unconditional-over-declared-table', 'var cases = []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
              'red:test-unconditional-failure'),
+            ('unconditional-over-assigned-table', 'cases := []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
+             'red:test-unconditional-failure'),
             ('unconditional-in-helper', 'fail(t, status)', 'red:test-unconditional-failure'),
             # A break leaves only its switch, and a break or continue only its own loop.
             ('unconditional-after-switch-break', 'switch {\n\tcase status == 0:\n\t\tbreak\n\t}\n\tt.Fatal(status)',
@@ -528,6 +530,10 @@ class RedRules(JudgeCase):
              '\t\tt.Fatal(status, &out, &errOut)\n\t}'),
             ('return-in-switch', WANT_HELP + 'switch {\n\tcase status == 0 && out.String() == want && errOut.Len() == 0:\n'
              '\t\treturn\n\t}\n\tt.Fatal(status, &out, &errOut)'),
+            # A table filled on one branch only may be empty.
+            ('table-set-in-a-branch', WANT_HELP + 'var problems []string\n'
+             '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tproblems = []string{"wrong help"}\n\t}\n'
+             '\tfor _, problem := range problems {\n\t\tt.Error(problem, status, &out, &errOut)\n\t}'),
             # A table declared empty runs no iteration.
             ('empty-table', WANT_HELP + 'var none []int\n\tfor range none {\n\t\tt.Fatal("unreachable")\n\t}\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
