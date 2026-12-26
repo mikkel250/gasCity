@@ -30,6 +30,7 @@ PROBES = tuple(
 SKIPPED_DIRS = {'.git', 'node_modules', '.venv', '__pycache__'}
 CONTAINER_FILE = re.compile(r'(?:.*\.)?(?:Dockerfile|Containerfile)(?:\..*)?')
 COMPOSE_FILE = re.compile(r'(?:.*[.-])?compose(?:[.-].*)?\.ya?ml')
+COMPOSE_BLOCK_KEY = re.compile(r"""(?:[A-Za-z_][\w-]*|'[^']+'|"[^"]+"):(?:\s|$)""")
 
 
 def is_private(path):
@@ -138,7 +139,7 @@ def compose_contexts(text):
         if build_indent is not None:
             if indent > build_indent:
                 # An indented scalar is also valid YAML, but is not a build mapping.
-                if is_list_item or not re.match(r'^[^:]+:(?:\s|$)', entry):
+                if is_list_item or not COMPOSE_BLOCK_KEY.match(entry):
                     unsupported(number)
             build_indent = None
         if extra_indent is not None:
@@ -298,7 +299,8 @@ class PlantedLeaks(unittest.TestCase):
                       'context: >-\n  benchmark', 'additional_contexts: {tasks: benchmark}',
                       'additional_contexts: [tasks=benchmark]', '?\n  build\n: benchmark',
                       'context:\n  benchmark/dev/D1', 'build:\n  benchmark/dev/D1',
-                      'build:\n  # comment\n  "benchmark/dev/D1"', 'build:\n  https://example.invalid/repo.git'):
+                      'build:\n  # comment\n  "benchmark/dev/D1"', 'build:\n  "benchmark/dev/D1: answers"',
+                      'build:\n  https://example.invalid/repo.git'):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, 'cannot be resolved'):
                 compose_contexts(entry)
         infra = ROOT / 'infra'
