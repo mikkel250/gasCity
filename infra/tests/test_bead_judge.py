@@ -274,6 +274,11 @@ class RedRules(JudgeCase):
             ('unconditional-over-declared-table', 'var cases = []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
              'red:test-unconditional-failure'),
             ('unconditional-in-helper', 'fail(t, status)', 'red:test-unconditional-failure'),
+            # A break leaves only its switch, and a break or continue only its own loop.
+            ('unconditional-after-switch-break', 'switch {\n\tcase status == 0:\n\t\tbreak\n\t}\n\tt.Fatal(status)',
+             'red:test-unconditional-failure'),
+            ('unconditional-after-inner-loop', 'for i := 0; i < status; i++ {\n\t\tif i == 1 {\n\t\t\tcontinue\n\t\t}\n'
+             '\t\tbreak\n\t}\n\tt.Fatal(status)', 'red:test-unconditional-failure'),
             ('status-only', 'if status == 1 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}', 'red:test-accepts-wrong-output'),
             ('stdout-ignored', 'if status != 0 || errOut.Len() != 0 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}',
              'red:test-accepts-wrong-output', 'wrong stdout'),
@@ -515,6 +520,14 @@ class RedRules(JudgeCase):
             # A failure behind a false constant never runs.
             ('constant-false', WANT_HELP + 'if 1 == 2 {\n\t\tt.Fatal("unreachable")\n\t}\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
+            # A continue or a break skips the rest of the loop body, and a return in a switch the rest of the test.
+            ('continue-in-table', WANT_HELP + 'for _, ok := range []bool{status == 0, out.String() == want, errOut.Len() == 0} {\n'
+             '\t\tif ok {\n\t\t\tcontinue\n\t\t}\n\t\tt.Error(status, &out, &errOut)\n\t}'),
+            ('break-in-loop', WANT_HELP + 'for range []int{1} {\n'
+             '\t\tif status == 0 && out.String() == want && errOut.Len() == 0 {\n\t\t\tbreak\n\t\t}\n'
+             '\t\tt.Fatal(status, &out, &errOut)\n\t}'),
+            ('return-in-switch', WANT_HELP + 'switch {\n\tcase status == 0 && out.String() == want && errOut.Len() == 0:\n'
+             '\t\treturn\n\t}\n\tt.Fatal(status, &out, &errOut)'),
             # A table declared empty runs no iteration.
             ('empty-table', WANT_HELP + 'var none []int\n\tfor range none {\n\t\tt.Fatal("unreachable")\n\t}\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
