@@ -50,6 +50,6 @@ def finding(data, allowed=frozenset()):
             continue
         # `/`, `_` and `-` join a token to a URL path or an identifier, whose words
         # would dilute it. So judge every stretch of a longer run as well as the whole.
-        if opaque(run) or any(opaque(run[start:start + WINDOW]) for start in range(1, len(run) - WINDOW + 1)):
+        if opaque(run) or any(opaque(run[start:start + WINDOW]) for start in range(len(run) - WINDOW + 1)):
             return 'opaque-string'
     return None

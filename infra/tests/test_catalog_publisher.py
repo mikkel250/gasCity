@@ -1237,6 +1237,17 @@ class BoundaryTests(unittest.TestCase):
                            ('inside a path', f'services/webhooks/incoming/{token}/catalog/production/records')):
             with self.subTest(name=name):
                 self.assertEqual(pub.secret_rules.finding(f'// {text}\n'.encode()), 'opaque-string')
+        # The first and the last 32 characters of a run are judged like any others. Each value here has its
+        # four digits in that stretch alone, so no other stretch, and not the whole run, is refused.
+        first, last = '7catalog3service5records9readers', 'catalog7service3records5readers9'
+        for name, text, alone in (('first stretch', f'{first}_for_the_catalog', first),
+                                  ('last stretch', f'for_the_catalog_{last}', last)):
+            with self.subTest(name=name):
+                self.assertEqual(pub.secret_rules.finding(text.encode()), 'opaque-string')
+                self.assertEqual(sum(pub.secret_rules.opaque(text[start:start + 32].encode())
+                                     for start in range(len(text) - 31)), 1)
+                self.assertTrue(pub.secret_rules.opaque(alone.encode()))
+                self.assertFalse(pub.secret_rules.opaque(text.encode()))
         for name, text in (('long path', 'infra/tests/catalog-batch/implementations/records-reader'),
                            ('long identifier', 'catalog_service_production_access_token_for_the_records_reader'),
                            ('long test name', 'TestCatalogC6HelpPrintsUsageToStdoutAndNeverReadsStdin')):
