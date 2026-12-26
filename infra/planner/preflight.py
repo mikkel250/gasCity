@@ -734,6 +734,11 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 if requirement not in bead_requirements:
                     raise ValueError(f'{bead_id}: Catalog cli_changes for {flag} must cover {requirement}')
                 catalog_changes.add(flag)
+        if changes and bead['red']['missing_symbols']:
+            # At red the judge stubs the missing symbol, so the planned test fails whatever the command
+            # answers, and a test that runs the command and ignores its answer would pass.
+            raise ValueError(f'{bead_id}: a bead with cli_changes cannot have red.missing_symbols; '
+                             'put the command change in its own bead')
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')
         approved = requested.intersection(grants.get(bead_id, ()))
         for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=MAX_FILES):

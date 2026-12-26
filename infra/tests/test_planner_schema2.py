@@ -362,6 +362,26 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.accept(self.draft(*seven[:6]))
         self.reject(self.draft(*seven), 'requires 1 to 6 beads')
 
+    def test_cli_change_and_missing_symbols_need_separate_beads(self):
+        # The bead judge stubs a missing symbol at red, so the planned test fails whatever the command answers.
+        produces = [{'package': '.', 'declaration': 'func newRecord()'}]
+        red = {'tests': ['TestRecord'], 'missing_symbols': ['newRecord']}
+        reason = 'a bead with cli_changes cannot have red.missing_symbols; put the command change in its own bead'
+        self.accept(self.draft(bead(produces=produces, red=red)))
+        self.accept(self.draft(bead(produces=produces, cli_changes=[['--record']])))
+        self.reject(self.draft(bead(produces=produces, red=red, cli_changes=[['--record']])), f'B1: {reason}')
+        # The Catalog plan with --batch folded into the bead that adds runBatch.
+        folded = self.catalog_draft()
+        records_bead, _, cli_bead, help_bead = folded['beads'][2:]
+        records_bead['criteria'].extend(cli_bead['criteria'])
+        records_bead['files'].extend(cli_bead['files'])
+        records_bead['cli_changes'] = cli_bead['cli_changes']
+        help_bead['needs'] = cli_bead['needs']
+        folded['beads'].remove(cli_bead)
+        self.reject(folded, f'C3: {reason}', checkout=ROOT / 'pilot')
+        records_bead['red']['missing_symbols'] = []
+        self.accept(folded, checkout=ROOT / 'pilot')
+
     def test_reads_and_exact_ancestor_interfaces(self):
         (self.checkout / 'base.go').write_text('package p\ntype Entry struct{}\nfunc (*Entry) Show() {}\n',
                                                encoding='utf-8')
@@ -588,9 +608,9 @@ class PlannerSchema2Tests(unittest.TestCase):
     def test_pack_roles_verbatim_requirements_and_approved_flags(self):
         first = bead(files=[{'path': name, 'action': 'create'} for name in ('go.mod', 'record.go')],
                      protected_path_flags=['dependencies'],
-                     red={'tests': ['TestRecord'], 'missing_symbols': ['newRecord']}, cli_changes=[['--record']],
+                     red={'tests': ['TestRecord'], 'missing_symbols': ['newRecord']},
                      produces=[{'package': '.', 'declaration': 'func newRecord()'}])
-        second = bead('B2', 'src.go', needs=['B1'],
+        second = bead('B2', 'src.go', needs=['B1'], cli_changes=[['--record']],
                       consumes=[{'from': 'B1', **first['produces'][0]}])
         self.spec.write_bytes(b'- **R1.** Print `record`.\r\n  This is verbatim.\r\n')
         output = self.work / 'packs'
@@ -613,13 +633,14 @@ class PlannerSchema2Tests(unittest.TestCase):
             self.assertEqual(pack['may_edit'], editable)
             self.assertEqual(pack['red'], first['red'])
             self.assertEqual(pack['interfaces']['must_provide'], first['produces'])
-            self.assertEqual(pack['cli_changes'], [['--record']])
+            self.assertEqual(pack['cli_changes'], [])
             self.assertEqual(pack['protected_path_flags'], ['dependencies'])
             self.assertIn('public-interface', pack['risk']['flags'])
             self.assertIn('dependencies', pack['risk']['flags'])
             self.assertNotIn('excerpts', pack)
         pack = json.loads((output / 'B2.implementer.json').read_text(encoding='utf-8'))
         self.assertEqual(pack['interfaces']['available'], second['consumes'])
+        self.assertEqual(pack['cli_changes'], [['--record']])
         self.assertEqual(pack['protected_path_flags'], [])
         self.assertNotIn('public-interface', pack['risk']['flags'])
 
