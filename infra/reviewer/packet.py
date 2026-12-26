@@ -40,10 +40,12 @@ FORBIDDEN_NAMES = {
     '.pi': 'transcript', '.agents': 'transcript',
 }
 ORACLE_CASE_KEYS = frozenset({'args', 'stdin', 'exit', 'stdout', 'stderr'})
-# Top-level keys of an oracle verdict, a gate ledger, a batch manifest or
-# another review's findings file.
+# Keys of an oracle verdict, a gate ledger, a batch manifest or another review's findings file.
 RESULT_KEYS = frozenset({'suite_sha256', 'gate', 'gates', 'verdict', 'findings', 'attempts', 'oracle'})
-TRANSCRIPT_KEYS = frozenset({'type', 'role', 'session_id'})
+JSON_OBJECT_START = re.compile(r'\{[ \t\r\n]*"')
+JSON_START = re.compile(r'(?P<object>\{)[ \t\r\n]*"|(?m:^[ \t]*\ufeff?(?P<array>\[)[ \t\r\n]*(?=[{"\[]))')
+JSON_DECODER = json.JSONDecoder(object_pairs_hook=preflight.unique_json_object)
+DIFF_ROW = re.compile(r'^(?: {6}-|(?P<current>[ 0-9]{5}[0-9]* [ +]))')
 
 
 class Refused(Exception):
@@ -68,43 +70,120 @@ def forbidden_name(path):
     return None
 
 
-def _parsed(text):
-    try:
-        return json.loads(text)
-    except (ValueError, RecursionError):
-        return None
+def json_nodes(value):
+    pending = [value]
+    while pending:
+        node = pending.pop()
+        yield node
+        if isinstance(node, dict):
+            pending.extend(reversed(node.values()))
+        elif isinstance(node, list):
+            pending.extend(reversed(node))
 
 
-def _is_oracle_cases(value):
-    return (isinstance(value, list) and bool(value)
-            and all(isinstance(case, dict) and ORACLE_CASE_KEYS <= set(case) for case in value))
-
-
-def forbidden_content(text):
-    """Name the forbidden kind of file this text is, judged by its shape, or None."""
-    stripped = text.strip()
-    if not stripped.startswith(('[', '{')):
-        return None
-    value = _parsed(stripped)
-    if _is_oracle_cases(value) or (isinstance(value, dict) and _is_oracle_cases(value.get('cases'))):
-        return 'oracle_file'
-    if isinstance(value, dict):
-        # The second test is the shape of red.json and green.json from the gate script.
-        if RESULT_KEYS & set(value) or {'stage', 'result'} <= set(value):
+def protected_json_kind(value):
+    for node in json_nodes(value):
+        if not isinstance(node, dict):
+            continue
+        keys = node.keys()
+        if ORACLE_CASE_KEYS <= keys:
+            return 'oracle_file'
+        if RESULT_KEYS & keys or {'stage', 'result'} <= keys or {'Action', 'Package'} <= keys:
             return 'gate_file'
-        if 'type' in value and {'subtype', 'message', 'session_id'} & set(value):
-            return 'transcript'
-    if value is None:
-        events = [_parsed(line) for line in stripped.split('\n') if line.strip()]
-        keyed = sum(isinstance(event, dict) and bool(TRANSCRIPT_KEYS & set(event)) for event in events)
-        # A stream cut off mid-line still has its whole events.
-        if keyed > 1 or (keyed and len(events) > 1 and all(isinstance(event, dict) for event in events)):
+        if ({'role', 'content'} <= keys
+                or ('type' in keys and {'subtype', 'message', 'session_id'} & keys)):
             return 'transcript'
     return None
 
 
-def check_allowed(path, text):
-    reason = forbidden_name(path) or forbidden_content(text)
+def forbidden_content(text):
+    """Refuse JSON-shaped material even when it cannot be decoded or identified."""
+    text = text.lstrip('\ufeff \t\r\n')
+    offset = 0
+    if not text.startswith(('[', '{')):
+        match = JSON_START.search(text)
+        if match is None:
+            return None
+        offset = match.start(match.lastgroup)
+    while True:
+        try:
+            value, end = JSON_DECODER.raw_decode(text, offset)
+        except (ValueError, RecursionError):
+            # A truncated array may still contain a complete first object. Try
+            # it once for a diagnostic; do not retry every nested start.
+            if text[offset] == '[' and (match := JSON_OBJECT_START.search(text, offset + 1)):
+                try:
+                    value, _ = JSON_DECODER.raw_decode(text, match.start())
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    if reason := protected_json_kind(value):
+                        return reason
+            return 'unclassified_content'
+        if reason := protected_json_kind(value):
+            return reason
+        match = JSON_OBJECT_START.search(text, end)
+        if match is None:
+            return 'unclassified_content'
+        offset = match.start()
+
+
+def check_plan_text(text):
+    """Only the builder's public plan fields are safe to send as JSON."""
+    try:
+        plan = JSON_DECODER.decode(text.strip())
+    except (ValueError, RecursionError):
+        return 'unclassified_content'
+    if reason := protected_json_kind(plan):
+        return reason
+    try:
+        preflight.shape(plan, 'plan', ('beads',))
+        for bead in preflight.array(plan['beads'], 'beads', minimum=1):
+            preflight.shape(bead, 'bead', ('id', 'title', 'criteria', 'files', 'test_files'))
+            for key in ('id', 'title'):
+                preflight.field_text(bead[key], key)
+            preflight.texts(bead['test_files'], 'test_files')
+            for file in preflight.array(bead['files'], 'files'):
+                preflight.shape(file, 'file', ('path', 'action'))
+                for key in ('path', 'action'):
+                    preflight.field_text(file[key], key)
+            for criterion in preflight.array(bead['criteria'], 'criteria', minimum=1):
+                preflight.shape(criterion, 'criterion', ('id', 'requirements', 'given', 'expect'))
+                for key in ('id', 'given', 'expect'):
+                    preflight.field_text(criterion[key], key)
+                preflight.texts(criterion['requirements'], 'requirements', minimum=1)
+    except ValueError:
+        return 'unclassified_content'
+    for node in json_nodes(plan):
+        if isinstance(node, str) and (reason := forbidden_content(node)):
+            return reason
+    return None
+
+
+def diff_content(text):
+    """Check both sides of each numbered hunk, without the diff columns."""
+    before, after = [], []
+    for line in LINE.findall(text):
+        if match := DIFF_ROW.match(line):
+            if not match[0].endswith('+'):
+                before.append(line[match.end():])
+            if match['current']:
+                after.append(line[match.end():])
+        elif line.startswith('@@ '):
+            if reason := forbidden_content(''.join(before)) or forbidden_content(''.join(after)):
+                return reason
+            before, after = [], []
+    return forbidden_content(''.join(before)) or forbidden_content(''.join(after))
+
+
+def check_allowed(path, text, source=None):
+    reason = forbidden_name(path)
+    if not reason:
+        if (source, path) == ('plan', PLAN_PATH):
+            reason = check_plan_text(text)
+        else:
+            reason = (forbidden_content(text) or (source == 'diff' and diff_content(text))
+                      or (path.casefold().endswith('.json') and 'unclassified_content'))
     if reason:
         raise Refused(reason, path)
 
@@ -362,8 +441,8 @@ def build(spec_path, plan_path, base_root, candidate_root):
         for text in (before.get(path), after[path]):
             if text is BINARY:
                 binary = binary or path
-            elif text is not None and (reason := forbidden_content(text)):
-                raise Refused(reason, path)
+            elif text is not None:
+                check_allowed(path, text)
     if binary:
         raise CannotReview('binary_file', binary)
     modes = {path: (file_mode(base.get(path)), file_mode(candidate.get(path))) for path in changed}
@@ -435,7 +514,7 @@ def check_packet(packet):
         if key in seen:
             bad(f'duplicate file {file["path"]}')
         seen.add(key)
-        check_allowed(file['path'], file['text'])
+        check_allowed(file['path'], file['text'], file['source'])
     if ('spec', SPEC_PATH) not in seen or ('plan', PLAN_PATH) not in seen or not any(s == 'diff' for s, _ in seen):
         bad('a packet needs the spec, the plan and a diff')
     if rendered_bytes(packet) > PACKET_LIMIT_BYTES:

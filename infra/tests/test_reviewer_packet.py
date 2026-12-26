@@ -135,9 +135,12 @@ class PacketTests(unittest.TestCase):
         self.assertEqual((error.reason, error.detail), ('unowned_change', 'main.go'))
 
     def test_forbidden_inputs_are_refused(self):
-        case = json.dumps([{'args': ['balance'], 'stdin': '', 'exit': 0, 'stdout': 'x\n', 'stderr': ''}])
-        transcript = ('{"type":"system","subtype":"init","model":"m"}\n'
-                      '{"type":"assistant","message":{"content":[]}}\n')
+        oracle = {'args': ['balance'], 'stdin': '', 'exit': 0, 'stdout': 'x\n', 'stderr': ''}
+        case = json.dumps([oracle])
+        gate = {'stage': 'red', 'result': 'pass'}
+        event = {'type': 'system', 'subtype': 'init', 'model': 'm'}
+        message = {'role': 'assistant', 'content': 'sample transcript'}
+        transcript = json.dumps(event) + '\n' + json.dumps(message) + '\n'
         added = {
             'oracle suite by name': ({'suite.json': '[]\n'}, 'oracle_file'),
             'reference patch': ({'reference.patch': 'diff\n'}, 'oracle_file'),
@@ -145,7 +148,25 @@ class PacketTests(unittest.TestCase):
             'wrong solution': ({'wrong/a.patch': 'diff\n'}, 'oracle_file'),
             'name spelled in another case': ({'Suite.JSON': '[]\n'}, 'oracle_file'),
             'oracle cases under another name': ({'notes.txt': case}, 'oracle_file'),
-            'oracle cases wrapped': ({'cases.json': json.dumps({'cases': json.loads(case)})}, 'oracle_file'),
+            'oracle cases wrapped': ({'cases.json': json.dumps({'cases': [oracle]})}, 'oracle_file'),
+            'oracle case with BOM': ({'notes.txt': '\ufeff' + case}, 'oracle_file'),
+            'oracle cases in JSONL': ({'notes.txt': (json.dumps(oracle) + '\n') * 2}, 'oracle_file'),
+            'single oracle case': ({'notes.txt': json.dumps(oracle)}, 'oracle_file'),
+            'nested oracle cases': ({'notes.txt': json.dumps({'wrap': {'A': [None, oracle]}})}, 'oracle_file'),
+            'oracle suite cut off mid-line': ({'notes.txt': '[' + json.dumps(oracle) + ',{"args":'}, 'oracle_file'),
+            'only oracle case cut off': ({'notes.txt': '{"args":["balance"],"stdout":'}, 'unclassified_content'),
+            'oracle case in prose': ({'notes.txt': 'Output: ' + json.dumps(oracle)}, 'oracle_file'),
+            'gate result array': ({'notes.txt': json.dumps([gate])}, 'gate_file'),
+            'gate result JSONL': ({'notes.txt': '{}\n' + json.dumps(gate)}, 'gate_file'),
+            'Go test JSONL': ({'notes.txt': '{"Action":"pass","Package":"test"}\n'}, 'gate_file'),
+            'agent event array': ({'notes.txt': json.dumps([event])}, 'transcript'),
+            'role and content array': ({'notes.txt': json.dumps([message])}, 'transcript'),
+            'messages object': ({'notes.txt': json.dumps({'messages': [message]})}, 'transcript'),
+            'unknown structured content': ({'notes.txt': '{"opaque": [1, 2]}'}, 'unclassified_content'),
+            'unknown JSON array': ({'notes.txt': '[1, 2]'}, 'unclassified_content'),
+            'fenced string array': ({'notes.txt': '```json\n["opaque"]\n```'}, 'unclassified_content'),
+            'duplicate JSON key': ({'notes.txt': '{"opaque": 1, "opaque": 2}'}, 'unclassified_content'),
+            'unreadable JSON file': ({'notes.json': 'unrecognized representation'}, 'unclassified_content'),
             'oracle verdict': ({'out.json': '{"reason": "pass", "suite_sha256": "00", "passed": 3}'}, 'gate_file'),
             'gate ledger': ({'ledger.json': '{"gates": {"red": "pass"}, "run_id": "r"}'}, 'gate_file'),
             'attempt count': ({'run.json': '{"bead": "B1", "attempts": 2}'}, 'gate_file'),
@@ -169,6 +190,26 @@ class PacketTests(unittest.TestCase):
                     packet.build(*fixture.write_inputs(work, candidate={**fixture.CANDIDATE_FILES, **files}))
                 self.assertEqual(caught.exception.reason, reason)
                 self.assertNotIsInstance(caught.exception, packet.CannotReview)
+
+    def test_load_checks_plan_view_and_removed_diff_content(self):
+        built = packet.build(*self.inputs())[0]
+        plan = next(file for file in built['files'] if file['source'] == 'plan')
+        case = {'args': [], 'stdin': '', 'exit': 0, 'stdout': 'sample output', 'stderr': ''}
+        diff = packet.numbered_diff('notes.txt', json.dumps([case], indent=2), None)
+        plan_view = json.loads(plan['text'])
+        plan_view['beads'][0]['title'] = json.dumps(case)
+        path = self.work / 'packet.json'
+        for label, files, reason in (
+                ('removed diff', [*built['files'], {'source': 'diff', 'path': 'notes.txt', 'text': diff}], 'oracle_file'),
+                ('unknown plan field', [built['files'][0], {**plan, 'text': '{"beads": [], "secret": []}'},
+                                        *built['files'][2:]], 'unclassified_content'),
+                ('JSON in a plan string', [built['files'][0], {**plan, 'text': json.dumps(plan_view)},
+                                           *built['files'][2:]], 'oracle_file')):
+            with self.subTest(label):
+                path.write_bytes(packet.canonical({**built, 'files': files}))
+                with self.assertRaises(packet.Refused) as caught:
+                    packet.load(path)
+                self.assertEqual(caught.exception.reason, reason)
 
     def test_forbidden_file_removed_by_the_candidate_is_refused(self):
         error = self.refusal(base={**fixture.BASE_FILES, 'suite.json': '[]\n'})

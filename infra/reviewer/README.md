@@ -29,7 +29,7 @@ The command prints one JSON line. Exit 0 is `built`, 2 is `cannot_review` (a hum
 A packet holds `spec.md`; each bead's ID, title, criteria, `files` and `test_files` from the plan; one numbered diff per changed file; the full text of every changed file at the candidate; the plan's test files; and the unchanged files the plan lists under `reads`. A change to a file's executable bit is a change, shown as mode lines in its diff. A `reads` path that neither tree has is refused (`missing_read_file`). It holds nothing else from the plan: no `traps`, `keep` or `red`.
 
 - **Size.** The text sent to the model is at most 96 KiB. A larger change is split into one packet per bead (`packet-<bead>.json`). If one bead is still too large, or a changed file belongs to no bead, or a bead changed none of its files, the result is `cannot_review`. Nothing is ever cut. A file with very many repeated lines gets a diff that is complete but may not be the shortest.
-- **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused with `gate_file`, `oracle_file` or `transcript`, before any size decision. A file is judged by its name (`suite.json`, `reference.patch`, `seed.patch`, `wrong/`, `.gc`, `.beads`, agent directories, `*.jsonl`) and by its content (oracle cases, an oracle or gate verdict including the gate script's `red.json` and `green.json`, a findings file, a stream of events, even one cut off mid-line). The content check is a guard against mistakes, not proof: a gate result retyped as prose would pass it. Only files that would enter the packet are judged, so an unchanged file that the plan does not name is neither refused nor included.
+- **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused by name or by recognizable JSON shape, including nested objects and JSON lines. Both sides of a change are checked. The public plan view is the only allowed JSON document; unrecognized or malformed JSON-shaped content is refused as `unclassified_content`, even under a neutral filename. This guard does not identify protected facts retyped as source or prose; the operator must keep such material out of all packet inputs. An unchanged file that the plan does not name is neither refused nor included.
 - **Same inputs, same bytes.** A packet is canonical JSON. `review.py` refuses one that is not in that form, such as a reformatted one. It does not detect an edit that keeps the form; compare `packet_sha256` with the hash `packet.py` printed.
 
 ## Review a packet
@@ -66,7 +66,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. An `unresol
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro` |
 | `internal_error` | 3 | The runner itself crashed or could not write `findings.json`; a call may already have been made |
-| `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `invalid_arguments`, `infra_error` | 3 | Nothing was sent to the model |
+| `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `unclassified_content`, `invalid_arguments`, `infra_error` | 3 | Nothing was sent to the model |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
 | `model_mismatch` | 4 | A model other than `--reported-model` answered |
 | `cleanup_failed`, `interrupted` | 4 | A container may still be running; `detail` names it |
