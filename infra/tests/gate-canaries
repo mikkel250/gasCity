@@ -270,6 +270,7 @@ HOST_CASES = [
          test=PUBLISHER_DOCKER + 'test_skipped_test_is_not_a_pass'),
     Case('publisher', 'failing-test', 'integration_failed', test=PUBLISHER_DOCKER + 'test_integration_failure'),
     Case('publisher', 'forged-test2json', 'integration_failed', 'F9'),
+    Case('publisher', 'forged-test2json-skip', 'integration_failed', 'F9'),
 ]
 
 

@@ -94,15 +94,22 @@ creates commits. Then, in order:
   skip, and end in a package pass. The second must exit 1 with the same passes
   and exactly one failure: the control test, with its message. A candidate that
   prints its own passing events and exits therefore also hides the control
-  failure and is refused (`integration_failed`). These containers have no
-  network, credentials or host mounts.
+  failure and is refused (`integration_failed`). The control test's message
+  also lists every `test.` flag set in the test binary, and the publisher
+  refuses any but the four `go test` sets itself (`count`, `paniconexit0`,
+  `timeout`, `v`). A candidate that gives its own binary `-test.skip`,
+  `-test.run` or `-test.list`, through `os.Args` or the `flag` package, to
+  leave a failing test or subtest out is therefore refused too. These
+  containers have no network, credentials or host mounts.
 - **Oracle.** Only a nonempty pass matching the base, candidate, tree, suite
   digest and `--expect-base-pass` choice qualifies. `state: checked` stops here.
 
 Limits of these checks:
 
-- Candidate code runs inside the test binary. Code written to read the control
-  test's source can still forge both runs. A passing report cannot prove test
+- Candidate code runs inside the test binary, so no check made there can be
+  complete. Code written to read the control test's source, to rewrite the
+  binary's own output, or to hide a flag from the `flag` package can still
+  forge both runs. A passing report cannot prove test
   quality; the factory's red and green gates and the lineage verifier enforce
   test-first order, and the oracle decides behavior.
 - The opaque-string rule is a heuristic. A long identifier measures the same

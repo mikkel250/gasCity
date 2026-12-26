@@ -305,7 +305,8 @@ class HostOutcomeTests(unittest.TestCase):
             result = {'reason': reason, 'state': state}
             fixture = mock.MagicMock()
             fixture.run_publisher.return_value = result
-            for case in (host_cases.publisher_empty_bundle, host_cases.forged_test2json):
+            for case in (host_cases.publisher_empty_bundle, host_cases.forged_test2json,
+                         host_cases.forged_test2json_skip):
                 with self.subTest(case=case.__name__, **result), \
                         mock.patch.object(host_cases.publisher.pub, 'run', return_value=result):
                     self.assertEqual(case(fixture).split(' ')[0], expected)

@@ -940,12 +940,14 @@ class BoundaryTests(unittest.TestCase):
                 self.assertEqual(sent.call_args.args[3]['Authorization'], 'Bearer test_token')
 
     @staticmethod
-    def events(*tests, control=None, forged=False):
-        """Event stream for one `go test -json` run. `forged`: the candidate printed its own passes and exited 0."""
+    def events(*tests, control=None, forged=False, flags=pub.TEST_FLAGS):
+        """Event stream for one `go test -json` run. `forged`: the candidate printed its own passes and exited 0.
+        `flags`: the set flags the control test reports, as Go quotes them."""
         lines = [dict(Action=action, Test=test) for test in tests for action in ('run', 'pass')]
         if control and not forged:
             name, nonce = control
-            lines += [dict(Action='run', Test=name), dict(Action='output', Test=name, Output=f'    x.go:5: {nonce}\n'),
+            lines += [dict(Action='run', Test=name),
+                      dict(Action='output', Test=name, Output=f'    x.go:5: {nonce} {flags}\n'),
                       dict(Action='fail', Test=name)]
         lines.append(dict(Action='fail' if control and not forged else 'pass'))
         return b''.join(json.dumps(line).encode() + b'\n' for line in lines)
@@ -955,7 +957,7 @@ class BoundaryTests(unittest.TestCase):
         def sandbox(files, image, script, gate):
             self.assertEqual((image, script, gate), (pub.IMAGE, pub.INTEGRATE, 'integration'))
             source = files['.control'].decode()
-            name, nonce = re.search(r'func (\w+)\(', source)[1], re.search(r'Fatal\("(\w+)"\)', source)[1]
+            name, nonce = re.search(r'func (\w+)\(', source)[1], re.search(r'Fatalf\("%s %q", "(\w+)", set\)', source)[1]
             self.assertNotIn(pub.CONTROL_TEST, files)
             first = self.events(*tests) if tip is None else tip(name, nonce)
             second = self.events(*tests, control=(name, nonce)) if control is None else control(name, nonce)
@@ -1047,6 +1049,33 @@ class BoundaryTests(unittest.TestCase):
         for status in (0, 2):
             with self.subTest(status=status):
                 self.assertEqual(self.integrate(statuses=(0, status))[0], 'integration_failed')
+
+    def test_integrate_refuses_a_test_binary_that_ran_with_flags_go_test_did_not_set(self):
+        # The candidate gave its own binary a flag: its failing test never runs, it prints the passes itself
+        # and the control test fails honestly. Both streams are otherwise what a clean batch produces.
+        tests, ours = ('TestOne', 'TestOther'), pub.TEST_FLAGS
+        self.assertEqual(ours, r'"test.count=1\ntest.paniconexit0=true\ntest.timeout=10s\ntest.v=test2json\n"')
+        for name, flags in (('skip', ours.replace('test.timeout', r'test.skip=^TestOne$\ntest.timeout')),
+                            ('run', ours.replace('test.timeout', r'test.run=^TestPublisherControl_\ntest.timeout')),
+                            ('list', ours.replace('test.paniconexit0', r'test.list=x\ntest.paniconexit0')),
+                            ('short', ours.replace('test.timeout', r'test.short=true\ntest.timeout')),
+                            ('a flag set back to its default', ours.replace('test.timeout', r'test.skip=\ntest.timeout')),
+                            ('first', r'"test.bench=x\n' + ours[1:]), ('last', ours[:-1] + r'test.vet=off\n"'),
+                            ('another count', ours.replace('count=1', 'count=2')),
+                            ('one missing', ours.replace(r'test.paniconexit0=true\n', '')),
+                            ('none reported', '""'), ('not quoted', ours.strip('"')),
+                            # The whole list as the value of one flag is quoted again, so it never matches.
+                            ('the list inside a value', '"test.skip=' + ours.replace('\\', '\\\\').replace('"', '\\"') + r'\n"')):
+            with self.subTest(name=name):
+                self.assertEqual(self.integrate(
+                    control=lambda name, nonce: self.events(*tests, control=(name, nonce), flags=flags))[0],
+                    'integration_failed')
+        # The report is the end of one output line of the control test, not text spread over several.
+        split = lambda name, nonce: self.events(*tests, control=(name, nonce), flags=f'\n    x.go:6: {ours}')
+        self.assertEqual(self.integrate(control=split)[0], 'integration_failed')
+        source = pub.CONTROL % ('TestPublisherControl_x', 'nonce')
+        self.assertIn('publisherFlag.Visit(', source)
+        self.assertIn('t.Fatalf("%s %q", "nonce", set)', source)
 
     def test_integrate_refuses_output_that_does_not_match_the_run_sizes(self):
         for name, header in (('no header', lambda tip, control: b''),
@@ -1354,6 +1383,41 @@ func init() {
         # On its own the forged tip run is a pass. The control run gives it away: it exits 0 as well.
         pub.check_events(body[:int(tip_size)], ['TestSynthetic', *(f'TestB{n}' for n in range(1, 6))])
         self.assertEqual((tip, control), (b'0', b'0'))
+
+    def test_forged_passes_with_the_failing_test_filtered_out_are_refused(self):
+        # One test fails. A planned file prints that test's passing events, then gives its own test binary a
+        # flag that leaves the test out. Every other test, and the control test, runs and reports honestly.
+        self.amend_tip('b5_test.go', TEST.replace('Synthetic', 'B5').replace('{}', '{ t.Fatal("never reported") }'))
+        forged = 'fmt.Print("\\x16=== RUN   TestB5\\n\\x16--- PASS: TestB5 (0.00s)\\n")'
+        for name, imports, change, flag in (
+                ('-test.skip added to os.Args', '"fmt"\n\t"os"',
+                 'os.Args = append(os.Args, "-test.skip=^TestB5$")', 'test.skip=^TestB5$'),
+                ('test.run set through the flag package', '"flag"\n\t"fmt"\n\t"testing"',
+                 'testing.Init()\n\tflag.Set("test.run", "^Test(Synthetic|B[1-4]|PublisherControl_.*)$")',
+                 'test.run=^Test(Synthetic|B[1-4]|PublisherControl_.*)$')):
+            with self.subTest(name=name):
+                self.amend_tip('b5.go', f'package main\n\nimport (\n\t{imports}\n)\n\n'
+                                        f'func init() {{\n\t{forged}\n\t{change}\n}}\n')
+                runs = []
+
+                def sandbox(*args):
+                    runs.append((args[0], args[3], *REAL_SANDBOX(*args)))
+                    return runs[-1][2:]
+
+                with mock.patch.object(pub, 'sandbox', side_effect=sandbox):
+                    self.refused_batch('integration_failed')
+                files, gate, status, out, _ = runs[-1]
+                header, _, body = out.partition(b'\n')
+                tip, tip_size, control, _ = header.split()
+                self.assertEqual((gate, status, tip, control), ('integration', 0, b'0', b'1'))
+                # Each run looks clean by its events: all six tests pass, and in the control run the control
+                # test alone fails, with its nonce. Only the flags it reports give the candidate away.
+                tests = ['TestSynthetic', *(f'TestB{n}' for n in range(1, 6))]
+                source = files['.control'].decode()
+                control_test = re.search(r'func (\w+)\(', source)[1], re.search(r'"%s %q", "(\w+)"', source)[1]
+                pub.check_events(body[:int(tip_size)], tests)
+                pub.check_events(body[int(tip_size):], tests, control_test)
+                self.assertIn(flag.encode(), body[int(tip_size):])
 
     def test_file_larger_than_the_rehearsal_limit_is_accepted(self):
         # 8 KiB was the rehearsal's limit per file; a batch file may be up to 64 KiB.

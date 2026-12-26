@@ -365,6 +365,27 @@ echo "$tip $(wc -c < /tmp/tip.json) $control $(wc -c < /tmp/control.json)"
 cat /tmp/tip.json /tmp/control.json
 '''
 INTEGRATION_LIMIT = 1024 * 1024  # Two event streams for up to 256 tests.
+# The control test: fails with the nonce and every `test.` flag set in the test binary, as Go quotes them.
+CONTROL = '''package main
+
+import (
+	publisherFlag "flag"
+	"testing"
+)
+
+func %s(t *testing.T) {
+	set := ""
+	publisherFlag.Visit(func(f *publisherFlag.Flag) {
+		if len(f.Name) > 5 && f.Name[:5] == "test." {
+			set += f.Name + "=" + f.Value.String() + "\\n"
+		}
+	})
+	t.Fatalf("%%s %%q", "%s", set)
+}
+'''
+# What `go test` itself sets for the INTEGRATE command. A flag stays in this list once set, whatever its
+# value becomes, so any other entry is the candidate's: it can choose which tests and subtests run.
+TEST_FLAGS = r'"test.count=1\ntest.paniconexit0=true\ntest.timeout=10s\ntest.v=test2json\n"'
 
 
 class CleanupFailed(Refused):
@@ -475,7 +496,7 @@ def declared_tests(sources):
 def check_events(out, tests, control=None):
     """Refuse unless every listed test ran and passed; with `control`, also unless that test alone failed.
 
-    `control` is the control test's name and the nonce it fails with.
+    `control` is the control test's name and the message it must fail with.
     """
     # Candidate events can veto publication, not establish which tests exist.
     expected = dict.fromkeys(tests, 'run')
@@ -503,8 +524,10 @@ def integrate(files):
     tests = declared_tests({name: data for name, data in files.items() if name.endswith('_test.go')})
     # Audit F9: a candidate that prints its own pass events and exits 0 also hides
     # this test's failure. Its name and message are random, so they cannot be prepared in advance.
+    # A candidate that instead gives its own binary -test.skip, -test.run or -test.list (through os.Args
+    # or flag.Set) lets this test fail honestly, so the test also reports the flags it ran under.
     name, nonce = 'TestPublisherControl_' + uuid.uuid4().hex, uuid.uuid4().hex
-    source = f'package main\n\nimport "testing"\n\nfunc {name}(t *testing.T) {{ t.Fatal("{nonce}") }}\n'
+    source = CONTROL % (name, nonce)
     status, out, _ = sandbox(files | {'.control': source.encode()}, IMAGE, INTEGRATE, 'integration')
     header, _, body = out.partition(b'\n')
     sizes = re.fullmatch(rb'(\d{1,3}) (\d{1,7}) (\d{1,3}) (\d{1,7})', header)
@@ -516,7 +539,7 @@ def integrate(files):
         raise Refused('integration_failed')
     try:
         check_events(tip, tests)
-        check_events(control, tests, (name, nonce))
+        check_events(control, tests, (name, f'{nonce} {TEST_FLAGS}\n'))
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise Refused('integration_failed') from None
 
