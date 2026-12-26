@@ -189,7 +189,8 @@ SCHEMA2_BOUNDS = '; '.join((
     'B1: files must not be empty', 'B1: files: at most 3 files', 'B1: criteria: at most 8 criteria',
     'B1: traps: at most 3 traps', 'B1: test_files must not be empty', 'B1: red.tests must not be empty',
     'B1: title must be at most 600 characters', 'B1: title must be Unicode text',
-    'B1: cli_changes must be a list of exact argument lists', 'B1: duplicate cli_changes',
+    'B1: cli_changes must be a list of exact argument lists',
+    *('B1: cli_changes allows one changed argument list per bead',) * 2,
     'B1: cli_changes must be a list of exact argument lists', 'B1: cli_changes must not contain NUL',
     'ready plan requires 1 to 1 beads', 'ready plan requires 1 to 6 beads'))
 

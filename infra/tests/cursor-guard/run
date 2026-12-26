@@ -1,48 +1,93 @@
 #!/usr/bin/env bash
-# Guard qualification 1-6, 20-21. For 7-8 run rehearse-worker-lifecycle.sh settled.
+# Guard qualification 1-6, 20-21, once per worker CLI. For 7-8 run rehearse-worker-lifecycle.sh settled.
+# GUARD_TEST_CLI limits the run to one of: cursor, claude.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 tests=$PWD/infra/tests/cursor-guard
 image=$(bash infra/tests/cursor-guard/image)
 wf=/opt/factory/pilot-workflow
-cid=$(docker create --pull never --network none --init --cap-drop ALL --security-opt no-new-privileges:true \
-    --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/cursor-guard,readonly" \
-    --mount "type=bind,source=$tests,target=/fixtures,readonly" \
-    --mount "type=bind,source=$tests/gc,target=/usr/local/bin/gc,readonly" \
-    --mount "type=bind,source=$tests/batch-stage,target=$wf/batch-stage,readonly" \
-    --mount "type=bind,source=$tests/cursor-agent,target=/opt/cursor-agent/cursor-agent,readonly" \
-    --entrypoint sleep "$image" infinity)
-trap 'docker rm -f "$cid" >/dev/null' EXIT
+cid=
+trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-docker start "$cid" >/dev/null
-phase() { docker exec "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$1"; }
-phase missing
-# A valid, read-only-to-others budget is still untrusted if the worker owns it.
-python3 -I "$tests/profile.py" --factory-owned | docker cp -a - "$cid:/opt/factory/"
-docker exec "$cid" bash -ec 'test "$(stat -c %u:%a /opt/factory/profiles/active.json)" = 10001:644'
-phase untrusted
-python3 -I "$tests/profile.py" | docker cp - "$cid:/opt/factory/"
-phase release
+phase() { docker exec "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$cli" "$1"; }
 profile() {
     docker exec -u 0 "$cid" bash -euc 'printf "%s\n" "$1" > /opt/factory/profiles/active.json' _ "$1"
 }
-for value in '{}' '{"worker_wall_time":null}' '{"worker_wall_time":"0s"}' '{"worker_wall_time":"-1s"}' \
-    '{"worker_wall_time":"1.0x"}' '{"worker_wall_time":1}' 'not JSON'; do
-    profile "$value"
+# provider NAME ENTRY: the profile's provider object, launched through ENTRY's guard path.
+provider() { printf '{"name":"%s","command":"%s/%s-guard"}' "$1" "$wf" "$2"; }
+timed() { printf '{"worker_wall_time":"%s","provider":%s}' "$1" "$(provider "${2:-$cli}" "${3:-$cli}")"; }
+qualify() {
+    cli=$1
+    case $cli in
+        cursor) other=claude miscased=Cursor ;;
+        claude) other=cursor miscased=Claude ;;
+        *) echo 'expected cursor|claude' >&2; exit 2 ;;
+    esac
+    # Both entries and both fake CLIs are present, so a wrong choice would run.
+    cid=$(docker create --pull never --network none --init --cap-drop ALL --security-opt no-new-privileges:true \
+        --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/cursor-guard,readonly" \
+        --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/claude-guard,readonly" \
+        --mount "type=bind,source=$tests,target=/fixtures,readonly" \
+        --mount "type=bind,source=$tests/gc,target=/usr/local/bin/gc,readonly" \
+        --mount "type=bind,source=$tests/batch-stage,target=$wf/batch-stage,readonly" \
+        --mount "type=bind,source=$tests/cursor-agent,target=/opt/cursor-agent/cursor-agent,readonly" \
+        --entrypoint sleep "$image" infinity)
+    docker start "$cid" >/dev/null
+    # A link to a differently named file: the worker must still run as `claude`.
+    docker exec -u 0 "$cid" bash -euc 'mkdir /opt/claude; ln -s /fixtures/cursor-agent /opt/claude/claude'
     phase missing
-done
-profile '{"worker_wall_time":"1h"}'
-for mode in 0664 0646; do
-    docker exec -u 0 "$cid" chmod "$mode" /opt/factory/profiles/active.json
+    # A valid, read-only-to-others budget is still untrusted if the worker owns it.
+    python3 -I "$tests/profile.py" --cli "$cli" --factory-owned | docker cp -a - "$cid:/opt/factory/"
+    docker exec "$cid" bash -ec 'test "$(stat -c %u:%a /opt/factory/profiles/active.json)" = 10001:644'
     phase untrusted
-done
-docker exec -u 0 "$cid" chmod 0644 /opt/factory/profiles/active.json
-phase controls
-profile '{"worker_wall_time":"1s"}'
-phase deadlines
-for fault in abandoned interrupted; do
-    phase "$fault"
-    docker restart --timeout 1 "$cid" >/dev/null
-    phase restarted
-done
+    python3 -I "$tests/profile.py" --cli "$cli" | docker cp - "$cid:/opt/factory/"
+    phase release
+    for value in null '"0s"' '"-1s"' '"1.0x"' 1; do
+        profile "{\"worker_wall_time\":$value,\"provider\":$(provider "$cli" "$cli")}"
+        phase missing
+    done
+    for value in '{}' "{\"provider\":$(provider "$cli" "$cli")}" 'not JSON'; do
+        profile "$value"
+        phase missing
+    done
+    # The CLI is never inferred or defaulted: not from the entry's name, nor from the one known provider.
+    for value in '' ',"provider":null' ",\"provider\":\"$cli\"" ',"provider":{}' \
+        ",\"provider\":{\"command\":\"$wf/$cli-guard\"}" ",\"provider\":$(provider codex "$cli")" \
+        ",\"provider\":$(provider "$miscased" "$cli")" ",\"provider\":{\"name\":[\"$cli\"],\"command\":\"$wf/$cli-guard\"}"; do
+        profile "{\"worker_wall_time\":\"1h\"$value}"
+        phase unknown
+    done
+    # A profile that launches its provider through another command is not this guard's.
+    for value in "{\"name\":\"$cli\"}" "$(provider "$cli" "$other")" "$(provider "$other" "$other")" \
+        "{\"name\":\"$cli\",\"command\":\"$cli-guard\"}"; do
+        profile "{\"worker_wall_time\":\"1h\",\"provider\":$value}"
+        phase mismatch
+    done
+    profile "$(timed 1h "$other" "$cli")"
+    phase named-by-profile
+    profile "$(timed 1h)"
+    for mode in 0664 0646; do
+        docker exec -u 0 "$cid" chmod "$mode" /opt/factory/profiles/active.json
+        phase untrusted
+    done
+    docker exec -u 0 "$cid" chmod 0644 /opt/factory/profiles/active.json
+    phase controls
+    # One hold for both CLIs: the other provider's profile and entry do not get past it.
+    phase hold
+    profile "$(timed 1h "$other" "$other")"
+    phase held-for-other
+    profile "$(timed 1h)"
+    phase hold-clear
+    profile "$(timed 1s)"
+    phase deadlines
+    for fault in abandoned interrupted; do
+        phase "$fault"
+        docker restart --timeout 1 "$cid" >/dev/null
+        phase restarted
+    done
+    docker rm -f "$cid" >/dev/null
+    cid=
+    echo "Guard qualification passed: $cli"
+}
+for name in ${GUARD_TEST_CLI:-cursor claude}; do qualify "$name"; done

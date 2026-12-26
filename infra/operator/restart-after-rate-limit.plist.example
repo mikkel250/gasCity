@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Example only: nothing in this repository installs or loads it. See "Automatic
+  restart after a rate limit" in PILOT_RUNBOOK.md before using it.
+
+  Replace /ABSOLUTE/PATH/TO/RESTART-JOB-WORKTREE with a worktree kept for this job
+  at a reviewed, merged main commit whose compose.yaml names the current factory
+  (the runbook gives the git worktree command). Never point it at the checkout
+  where branches are developed: the job would run an unmerged branch's script and
+  compose.yaml. Move the worktree only after a change to either has merged.
+
+  Set the provider argument to the installed profile's provider (cursor for
+  composer-pilot-v1, claude for haiku-pilot-v1). Replace /ABSOLUTE/PATH/TO/HOME with
+  the home directory. PATH must find docker and that provider's host CLI; on this
+  host both CLIs are in ~/.local/bin.
+
+  The job confirms no stop until the state directory holds the same-account
+  record for this provider. Write it only after checking that this host and the
+  factory are signed in to the same account (runbook, "Same account").
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.gascity.restart-after-rate-limit</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>-I</string>
+        <string>/ABSOLUTE/PATH/TO/RESTART-JOB-WORKTREE/infra/operator/restart-after-rate-limit.py</string>
+        <string>--provider</string>
+        <string>cursor</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/ABSOLUTE/PATH/TO/HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/ABSOLUTE/PATH/TO/HOME/Library/Logs/gascity-restart-after-rate-limit.log</string>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/PATH/TO/HOME/Library/Logs/gascity-restart-after-rate-limit.log</string>
+</dict>
+</plist>
