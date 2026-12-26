@@ -166,6 +166,83 @@
    "exit": 2,
    "stdout": "",
    "stderr": "stockroom: unknown argument \"--nonzero\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "nonzero-rejects-value",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--nonzero",
+    "true"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: unknown argument \"true\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "nonzero-after-both-filters",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "AB-123",
+    "--wh",
+    "W2",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "help-rejects-nonzero",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "help",
+    "--nonzero"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: help takes no arguments\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "history-rejects-nonzero",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--nonzero"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: history needs one SKU\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "find-rejects-nonzero",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--nonzero"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad term \"--nonzero\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
   }
  ]
 }

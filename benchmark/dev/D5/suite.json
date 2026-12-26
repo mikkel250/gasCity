@@ -114,6 +114,47 @@
    "exit": 0,
    "stdout": "2026-03-01 AB-123 received=30 shipped=4 adjusted=0 moved=0\n",
    "stderr": ""
+  },
+  {
+   "id": "same-instant-check-diagnostics-unchanged",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:05:00Z SHIP AB-123 4 W1\n2026-03-01T10:05:00Z RECV AB-123 20 W1\n2026-03-01T10:05:00Z SHIP AB-123 27 W1\noops\n",
+   "exit": 1,
+   "stdout": "applied=3 diagnostics=2\n",
+   "stderr": "line 5: expected at least 5 fields\nline 4: insufficient stock: AB-123 at W1 has 26 available, need 27\n"
+  },
+  {
+   "id": "last-held-matches-balance",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:05:00Z SHIP AB-123 4 W1\n2026-03-01T10:05:00Z RECV AB-123 20 W1\n2026-03-01T10:05:00Z HOLD AB-123 4 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:05:00Z SHIP W1 -4 6 0\n2026-03-01T10:05:00Z RECV W1 +20 26 0\n2026-03-01T10:05:00Z HOLD W1 0 26 4\n",
+   "stderr": ""
+  },
+  {
+   "id": "balance-with-final-hold",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:05:00Z SHIP AB-123 4 W1\n2026-03-01T10:05:00Z RECV AB-123 20 W1\n2026-03-01T10:05:00Z HOLD AB-123 4 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 26 4 22\n",
+   "stderr": ""
   }
  ]
 }

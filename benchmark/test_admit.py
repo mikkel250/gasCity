@@ -206,10 +206,13 @@ class Rules(unittest.TestCase):
                 label = tree['name']
                 defaults = broken.get('wrong', {}) if label.startswith('wrong-') else {}
                 override = {**defaults, **broken.get(label, {})}
+                if override.get('omit'):
+                    continue
                 outcomes = []
                 for case in cases:
                     fields = {**override, **override.get('cases', {}).get(case['id'], {})}
-                    outcomes.append(result(case, fields.get('passes', label == 'reference'), fields))
+                    if not fields.get('omit'):
+                        outcomes.append(result(case, fields.get('passes', label == 'reference'), fields))
                 trees[label] = {'tree': label, 'built': override.get('built', True), 'tests': override.get('tests', True),
                                 'cases': outcomes, 'failed': override.get('failed_command')}
             return trees
@@ -237,7 +240,8 @@ class Rules(unittest.TestCase):
 
     def test_every_wrong_tree_needs_its_own_output_failure(self):
         wrong = {'wrong-zero-available': 'nonzero-omits-empty-positions', 'wrong-accepts-repeat': 'nonzero-twice',
-                 'wrong-drops-earlier-filters': 'nonzero-between-filters'}
+                 'wrong-drops-earlier-filters': 'nonzero-between-filters',
+                 'wrong-consumes-boolean-value': 'nonzero-rejects-value'}
         # Only the named case rejects each respective tree; removing any one rejection must fail rule 4.
         overrides = {tree: {'cases': {case: {'passes': False}}} for tree, case in wrong.items()}
         accepted = self.admit('D1', wrong={'passes': True}, **overrides)
@@ -253,6 +257,12 @@ class Rules(unittest.TestCase):
     def test_go_infrastructure_failure_is_not_a_solution_verdict(self):
         with self.assertRaisesRegex(admit.Problem, 'reference: build: context deadline exceeded'):
             self.admit('D1', reference={'failed_command': 'build: context deadline exceeded'})
+
+    def test_missing_tree_and_case_reports_are_refused(self):
+        for override, message in (({'omit': True}, 'did not report every tree'),
+                                  ({'cases': {'nonzero-empty-log': {'omit': True}}}, 'did not report every case')):
+            with self.subTest(override=override), self.assertRaisesRegex(admit.Problem, message):
+                self.admit('D1', reference=override)
 
     def test_case_ids_must_match_the_sent_cases(self):
         with self.assertRaisesRegex(admit.Problem, 'did not report the expected case'):
@@ -304,6 +314,18 @@ class Rules(unittest.TestCase):
                 patch.unlink()
             self.assertFalse(self.admit('D2', root)['rules']['4_oracle_rejects_wrong_solutions'])
 
+    def test_seed_and_wrong_patches_must_not_change_test_files(self):
+        for patch_name in ('seed.patch', 'wrong/accepts-repeat.patch'):
+            with self.subTest(patch=patch_name), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                copy = root / 'D1'
+                shutil.copytree(DEV / 'D1', copy)
+                with (copy / patch_name).open('a') as patch:
+                    patch.write('--- /dev/null\n+++ b/plain_test.go\n@@ -0,0 +1 @@\n+package main\n')
+                report = self.admit('D1', root)
+                self.assertFalse(report['admitted'])
+                self.assertIn(f'{Path(patch_name).name} changes test files: plain_test.go', report['problems'])
+
     def test_the_reference_must_keep_the_seed_tests_green(self):
         report = self.admit('D2', reference={'tests': False})
         self.assertFalse(report['admitted'])
@@ -325,6 +347,15 @@ class Rules(unittest.TestCase):
             copy = Path(temp) / 'D10'
             shutil.copytree(DEV / 'D10', copy)
             self.assertTrue(admit.admit(copy, 'host', 1)['admitted'])
+            task = task_json('D10')
+            (copy / 'task.json').write_text(json.dumps({**task, 'id': 'D11'}))
+            with self.assertRaisesRegex(admit.Problem, 'id must be the directory name'):
+                admit.admit(copy, 'host', 1)
+            (copy / 'task.json').write_text(json.dumps({**task, 'conflict': ['R2', 'R99']}))
+            report = admit.admit(copy, 'host', 1)
+            self.assertFalse(report['admitted'])
+            self.assertIn('task.json: conflict must name two requirements in the spec', report['problems'])
+            (copy / 'task.json').write_text(json.dumps(task))
             (copy / 'suite.json').write_text('{}')
             self.assertFalse(admit.admit(copy, 'host', 1)['admitted'])
 
