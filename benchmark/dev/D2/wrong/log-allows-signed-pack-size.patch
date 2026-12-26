@@ -104,7 +104,7 @@ index c29c109..1100b01 100644
  
  // ValidWarehouse reports whether s is an upper-case letter followed by up to
 diff --git a/internal/query/find.go b/internal/query/find.go
-index 850dcfe..e8a7127 100644
+index a19db31..bf2d014 100644
 --- a/internal/query/find.go
 +++ b/internal/query/find.go
 @@ -66,9 +66,9 @@ func parseTerm(word string) (term, error) {

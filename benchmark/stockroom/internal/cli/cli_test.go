@@ -105,6 +105,15 @@ func TestLedgerDiagnosticsExitOne(t *testing.T) {
 	}
 }
 
+func TestSyntaxDiagnosticsPrecedeLedgerDiagnostics(t *testing.T) {
+	log := "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n"
+	stdout, stderr, status := run(log, "check")
+	want := "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+	if stdout != "applied=0 diagnostics=2\n" || stderr != want || status != 1 {
+		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
+	}
+}
+
 func TestHistoryOfUnknownSKU(t *testing.T) {
 	stdout, stderr, status := run(sample, "history", "ZZ-999")
 	if stdout != "" || stderr != "stockroom: no events for ZZ-999\n" || status != 3 {

@@ -116,7 +116,8 @@ error.
 canonical form: fields separated by single spaces, `ADJUST` quantities signed, attributes sorted by key, and values
 quoted only when they contain a space, tab, double quote or backslash. With `--count`, which must come first, it prints
 only the number of matches. The remaining arguments, joined by single spaces, are the query: one or more terms
-separated by spaces, all of which must match. A term is `FIELD`, an operator and a value with no spaces between them.
+separated by whitespace (as Go's `strings.Fields` splits it), all of which must match. A term is `FIELD`, an operator
+and a value with no whitespace between them.
 
 | Field | Operators | Matches |
 |---|---|---|

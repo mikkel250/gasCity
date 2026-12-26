@@ -1,5 +1,5 @@
 diff --git a/internal/query/find.go b/internal/query/find.go
-index 850dcfe..26212d2 100644
+index a19db31..19d1ab8 100644
 --- a/internal/query/find.go
 +++ b/internal/query/find.go
 @@ -5,13 +5,22 @@ import (
@@ -31,8 +31,8 @@ index 850dcfe..26212d2 100644
  // textFields are compared as strings with = (equal) or ~ (contains).
  var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
  
--// Parse reads a query: one or more terms separated by spaces. Each term is a
--// field, an operator and a value, written without spaces.
+-// Parse reads terms separated by whitespace as strings.Fields defines it.
+-// Each term is a field, an operator and a value, with no whitespace between them.
 +type tokenKind int
 +
 +const (

@@ -29,8 +29,8 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
 // textFields are compared as strings with = (equal) or ~ (contains).
 var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
 
-// Parse reads a query: one or more terms separated by spaces. Each term is a
-// field, an operator and a value, written without spaces.
+// Parse reads terms separated by whitespace as strings.Fields defines it.
+// Each term is a field, an operator and a value, with no whitespace between them.
 func Parse(text string) (Query, error) {
 	words := strings.Fields(text)
 	if len(words) == 0 {
