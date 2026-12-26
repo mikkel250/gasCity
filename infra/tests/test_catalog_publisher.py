@@ -676,7 +676,7 @@ class CatalogTests(CatalogFixture):
 
     def test_pr_body_lists_risk_flags_as_review_items(self):
         result = dict(run_id='run-1', profile='p', config_sha256='c' * 64, plan_sha256='d' * 64, base='a' * 40,
-                      candidate='b' * 40, oracle_passed=24, beads=[
+                      candidate='b' * 40, oracle_passed=24, expect_base_pass=False, beads=[
                           dict(bead='B1', red='1' * 40, green='2' * 40, risk='complex', flags=['shared-files']),
                           dict(bead='B2', red='3' * 40, green='4' * 40, risk='routine', flags=[])])
         _, body = pub.pull_request(self.target, result)
@@ -684,6 +684,12 @@ class CatalogTests(CatalogFixture):
         self.assertIn('- B1: rated complex (shared-files).', body)
         self.assertNotIn('- B2:', body)
         self.assertIn('24 of 24 cases passed', body)
+        # The owner must be told when the oracle count cannot tell the batch from the seed.
+        waiver = '- The oracle ran with `--expect-base-pass`'
+        self.assertNotIn(waiver, body)
+        _, body = pub.pull_request(self.target, result | dict(expect_base_pass=True))
+        review = body[body.index('## Needs human review'):]
+        self.assertIn(waiver, review)
 
     def test_ruleset_that_cannot_be_verified_refuses_before_the_push(self):
         rule, ruleset, refs = self.rules[0], self.rulesets[7], self.fork_refs()

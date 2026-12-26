@@ -725,6 +725,9 @@ def pull_request(target, result):
         lines.append(f'| {bead["bead"]} | `{bead["red"]}` | `{bead["green"]}` | {bead["risk"]} | {flags} |')
         if bead['risk'] != 'routine' or bead['flags']:
             review.append(f'- {bead["bead"]}: rated {bead["risk"]} ({flags}).')
+    if result['expect_base_pass']:
+        review.append('- The oracle ran with `--expect-base-pass`: the seed was allowed to pass the same cases, '
+                      'so the count above may not tell this batch from the seed.')
     lines += ['', '## Needs human review', '', *review,
               '- The secret scan does not detect a secret split across strings or lines.',
               "- Test results come from the candidate's own test binary; the held-out oracle count above is the "

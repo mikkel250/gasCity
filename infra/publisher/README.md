@@ -194,7 +194,8 @@ For the Catalog target:
   another reason is `transport_error`. The publisher never changes a ruleset.
 - The PR body lists the run ID, profile, config and plan hashes, base and
   candidate, the oracle pass count, each bead's test and implementation commits
-  with its risk rating and flags, and the items that need human review. Every
+  with its risk rating and flags, and the items that need human review. Those
+  say so when the oracle ran with `--expect-base-pass`. Every
   value comes from the validated inputs. It holds no local path, log or
   candidate text. Risk flags are computed from the plan's paths and bead links
   with the planner's rules. The publisher matches a read symbol by name instead
