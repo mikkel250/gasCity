@@ -84,6 +84,7 @@ class Fixture(unittest.TestCase):
         self.drift_during_post = False
         self.wrong_head = False
         self.pr_readback = {}
+        self.listed = None  # What GitHub lists as the PRs of a branch; by default, the PRs this test opened.
         self.existing = False
         self.race = False
         self.wrong_ref = False
@@ -129,6 +130,11 @@ class Fixture(unittest.TestCase):
             return self.rules(len(self.ruleset_checks)) if callable(self.rules) else self.rules
         if path.startswith(fork + '/rulesets/'):
             return self.rulesets.get(int(path.removeprefix(fork + '/rulesets/')))
+        if path.startswith(upstream + '/pulls?'):
+            head = path.removeprefix(upstream + '/pulls?head=').removesuffix('&base=main&state=all&per_page=100')
+            self.assertRegex(head, rf'^{pub.ACTOR}:[A-Za-z0-9-]+$')
+            opened = [dict(number=42) for post in self.posts if post['head'] == head]
+            return opened if self.listed is None else self.listed
         if path == upstream + '/pulls':
             self.posts.append(body)
             if self.pr_error:
@@ -737,6 +743,50 @@ class CatalogTests(CatalogFixture):
         self.assertEqual((result['reason'], result['state']), ('ruleset_unverified', 'branch_created'), result)
         self.assertEqual((self.ruleset_checks, self.posts), ([False, True], []))
         self.assertIn('refs/heads/' + result['branch'], self.fork_refs())
+
+    def test_second_run_of_a_batch_reports_the_first_runs_pr_and_writes_nothing(self):
+        first = self.run_batch(publish=True)
+        self.assertEqual((first['reason'], first['state']), ('pass', 'open_pr'), first)
+        # The branch is named by the candidate, so any run of this batch looks for the same one.
+        self.assertEqual(first['branch'], 'catalog-batch-' + first['candidate'])
+        self.assertNotIn('existing', first)
+        refs, self.ruleset_checks = self.fork_refs(), []
+        self.api.reset_mock()
+        with mock.patch.object(pub, 'run_push') as push:
+            second = self.run_batch(publish=True)
+        self.assertEqual(second, first | dict(existing=True))
+        push.assert_not_called()
+        self.assertEqual((len(self.posts), self.fork_refs(), self.ruleset_checks), (1, refs, [True]))
+        self.assertFalse([call for call in self.api.call_args_list if call.args[2:] or call.kwargs])  # Reads only.
+
+    def test_second_run_refuses_an_earlier_branch_or_pr_it_cannot_certify(self):
+        candidate = self.git('rev-parse', 'HEAD')
+        branch = 'refs/heads/catalog-batch-' + candidate
+        closed = dict(pr_readback=dict(state='closed'))
+        for name, sha, opened, changes, reason in (
+                ('the earlier run opened no PR', candidate, False, {}, 'branch_exists'),
+                ('the PR list is unreadable', candidate, True, dict(listed=dict(number=42)), 'branch_exists'),
+                ('the branch is another commit', self.base, True, {}, 'head_mismatch'),
+                ('the PR was closed', candidate, True, closed, 'pr_mismatch'),
+                ('the PR was merged', candidate, True, dict(pr_readback=dict(merged=True)), 'pr_mismatch'),
+                ('the PR is on another commit', candidate, True, dict(wrong_head=True), 'pr_mismatch'),
+                ('two PRs', candidate, True, dict(listed=[dict(number=42), dict(number=43)]), 'pr_mismatch'),
+                ('the PR number is not a number', candidate, True, dict(listed=[dict(number='42')]), 'pr_mismatch'),
+                ('the ruleset no longer holds', candidate, True, dict(rules=self.rules[:1]), 'ruleset_unverified'),
+                ('main moved', candidate, True, dict(upstream=candidate), 'base_drift')):
+            self.git('push', '-q', '--force', str(self.fork), f'{sha}:{branch}')
+            refs = self.fork_refs()
+            # As an earlier run left it: the PR it opened, if any.
+            posts = [dict(head=f'{pub.ACTOR}:catalog-batch-{candidate}')] if opened else []
+            with self.subTest(name=name), mock.patch.multiple(self, posts=list(posts), **changes), \
+                    mock.patch.object(pub, 'run_push') as push:
+                result = self.run_batch(publish=True)
+                self.assertEqual((result['reason'], result['state']), (reason, 'not_published'), result)
+                push.assert_not_called()
+                self.assertEqual((self.posts, self.fork_refs()), (posts, refs))
+                self.assertNotIn('url', result)
+                # The receipt says the branch was there before this run, once the publisher has looked at it.
+                self.assertIs(result.get('existing', False), reason in ('branch_exists', 'head_mismatch', 'pr_mismatch'))
 
     def test_unprovisioned_fork_refuses_publication_before_any_credential(self):
         self.assertIsNone(pub.CATALOG.fork_id)  # Recorded by the owner once the fork exists.

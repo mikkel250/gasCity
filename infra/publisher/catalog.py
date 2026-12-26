@@ -796,6 +796,41 @@ def push(repo, token, target, branch, candidate):
         raise Refused('creation_unconfirmed')
 
 
+def certify_pr(token, target, branch, result, number):
+    """Read PR `number` back and refuse unless it is open, unmerged and exactly this branch at this candidate."""
+    upstream, base = target.upstream, target.base
+    if type(number) is not int or number <= 0:
+        raise Refused('pr_mismatch')
+    result['number'] = number
+    verify_ref(token, upstream, 'main', base)
+    verify_ref(token, target.fork, 'main', base)
+    pr = api(token, f'/repos/{upstream}/pulls/{number}')
+    verify_actor(pr['user'])
+    pr_base, head = pr['base'], pr['head']
+    if (pr['number'] != number or pr['state'] != 'open' or pr['merged'] is not False
+            or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False
+            or pr_base['repo']['id'] != target.upstream_id or pr_base['ref'] != 'main' or pr_base['sha'] != base
+            or head['repo']['id'] != target.fork_id or head['ref'] != branch or head['sha'] != result['candidate']):
+        raise Refused('pr_mismatch')
+    result.update(state='open_pr', url=f'https://github.com/{upstream}/pull/{number}')
+
+
+def report_earlier_run(token, target, branch, result):
+    """An earlier run of this batch created `branch`. Certify its one PR, or refuse.
+
+    This pushes nothing, opens nothing and changes nothing: one batch gets at most one branch and one PR.
+    """
+    result.update(actor=ACTOR, fork=target.fork, upstream=target.upstream, branch=branch, existing=True)
+    verify_ref(token, target.fork, branch, result['candidate'])
+    # Closed and merged PRs count: a batch whose PR was closed is not published again.
+    pulls = api(token, f'/repos/{target.upstream}/pulls?head={ACTOR}:{branch}&base=main&state=all&per_page=100')
+    if not isinstance(pulls, list) or not pulls:
+        raise Refused('branch_exists')  # The earlier run opened no PR that GitHub lists. The owner reconciles.
+    if len(pulls) != 1:
+        raise Refused('pr_mismatch')
+    certify_pr(token, target, branch, result, pulls[0]['number'])
+
+
 def publish(target, repo, result):
     upstream, fork, base = target.upstream, target.fork, target.base
     token = publisher_token()
@@ -807,16 +842,22 @@ def publish(target, repo, result):
                 or metadata['permissions']['push'] is not is_fork
                 or is_fork and metadata['parent']['id'] != target.upstream_id):
             raise Refused('wrong_repository')
-    branch = target.branch_prefix + uuid.uuid4().hex
-    if api(token, f'/repos/{fork}/git/ref/heads/{branch}') is not None:
+    candidate = result['candidate']
+    # A batch's branch is named by its candidate, so a second run of the same batch finds the first run's
+    # branch instead of creating another. The disposable rehearsal keeps a random name.
+    branch = target.branch_prefix + (candidate if target.batch else uuid.uuid4().hex)
+    exists = api(token, f'/repos/{fork}/git/ref/heads/{branch}') is not None
+    if exists and not target.batch:
         raise Refused('branch_exists')
     verify_ref(token, fork, 'main', base)
     verify_ref(token, upstream, 'main', base)
     if target.batch:
         verify_ruleset(token, target, branch)
     verify_actor(api(token, '/user'))
+    if exists:
+        report_earlier_run(token, target, branch, result)
+        return
     result.update(actor=ACTOR, fork=fork, upstream=upstream, branch=branch, state='push_unconfirmed')
-    candidate = result['candidate']
     push(repo, token, target, branch, candidate)
     result['state'] = 'branch_created'
     verify_ref(token, fork, branch, candidate)
@@ -829,21 +870,7 @@ def publish(target, repo, result):
     created = api(token, f'/repos/{upstream}/pulls', {
         'head': f'{ACTOR}:{branch}', 'base': 'main', 'maintainer_can_modify': False, 'title': title, 'body': body,
     })
-    number = created['number']
-    if type(number) is not int or number <= 0:
-        raise Refused('pr_mismatch')
-    result['number'] = number
-    verify_ref(token, upstream, 'main', base)
-    verify_ref(token, fork, 'main', base)
-    pr = api(token, f'/repos/{upstream}/pulls/{number}')
-    verify_actor(pr['user'])
-    pr_base, head = pr['base'], pr['head']
-    if (pr['number'] != number or pr['state'] != 'open' or pr['merged'] is not False
-            or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False
-            or pr_base['repo']['id'] != target.upstream_id or pr_base['ref'] != 'main' or pr_base['sha'] != base
-            or head['repo']['id'] != target.fork_id or head['ref'] != branch or head['sha'] != candidate):
-        raise Refused('pr_mismatch')
-    result.update(state='open_pr', url=f'https://github.com/{upstream}/pull/{number}')
+    certify_pr(token, target, branch, result, created['number'])
 
 
 def run(argv):

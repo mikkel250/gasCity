@@ -175,7 +175,7 @@ checks before requesting the `mikkel250-alt` login from `gh`. It verifies the
 account (ID `371598472`), repository IDs, fork parent, permissions and base
 refs. The same credential authenticates GitHub API and HTTPS Git; it never
 switches the active `gh` account. It pushes the literal candidate SHA to one
-generated fork branch with a create-only lease, verifies that ref, and opens
+new fork branch with a create-only lease, verifies that ref, and opens
 one PR against upstream `main` with maintainer edits off. It checks both main
 refs and reads back the open, unmerged PR and exact head. There is no merge,
 update, delete or retry operation.
@@ -184,8 +184,20 @@ For the Catalog target:
 
 - Until the fork exists and its ID is recorded in `catalog.py`, `--publish` is
   refused as `fork_not_provisioned` before any credential is requested.
+- The branch is `catalog-batch-<candidate SHA>`, so one batch has one branch
+  name. If that branch already exists, an earlier run published this batch,
+  and this run pushes nothing and opens nothing. It repeats every check, then
+  reads the branch and the PRs GitHub lists for it, open or closed. With the
+  branch at the candidate and exactly one PR that passes the same read-back as
+  a new one, the receipt is `open_pr` with `existing: true` and that PR's
+  number and URL. Otherwise it is a refusal with `existing: true`:
+  `branch_exists` when GitHub lists no PR for the branch, `head_mismatch`
+  when the branch is another commit, `pr_mismatch` for a closed, merged,
+  changed or second PR. The publisher never opens a PR on a branch it did not
+  create in the same run; the owner reconciles those. The rehearsal target
+  keeps a random branch name.
 - Before the push, and again after it and before opening the PR, the publisher
-  reads the rules GitHub applies to the generated `catalog-batch-<id>` branch
+  reads the rules GitHub applies to that branch
   and each ruleset behind them. It needs an `update` and a `deletion` rule, no
   `creation` rule, no fork-sync exception, and for each ruleset: active,
   defined on the fork itself, an empty bypass list, and no bypass for the
@@ -253,7 +265,8 @@ kills the outstanding Git push process group, including its HTTPS helpers.
 cleanup. `branch_created` means the push succeeded but PR creation was not
 attempted; a `ruleset_unverified` refusal at the second check reports this
 state and leaves the branch in place. `pr_unconfirmed` means the PR may already
-exist. Reconcile the reported fork, branch, candidate and PR number (if
+exist. `existing: true` means an earlier run created the branch and this run
+wrote nothing. Reconcile the reported fork, branch, candidate and PR number (if
 present) on GitHub before any retry. GitHub takes a base branch name, not a
 base SHA, when opening a PR. If `main` moved during creation, the publisher
 refuses to certify the PR but cannot prevent it from opening. The owner must
