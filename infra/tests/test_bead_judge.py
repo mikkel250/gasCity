@@ -321,6 +321,35 @@ class RedRules(JudgeCase):
             # A bead that changes no argument list is judged as before.
             self.assertEqual(self.judge('C2', 'red', CHAIN.beads['C2'][1])['result'], 'pass')
 
+    def test_command_change_with_missing_symbols_is_refused(self):
+        def fold(plan):  # The bead that adds runBatch also adds --batch.
+            records, _, batch, usage = plan['beads'][2:]
+            records['criteria'] += batch['criteria']
+            records['files'] += batch['files']
+            records['cli_changes'] = batch['cli_changes']
+            usage['needs'] = batch['needs']
+            plan['beads'].remove(batch)
+        plan = changed_plan(self, fold)
+        # The accepted C3 test never runs --batch. At red it fails on the stub of runBatch whatever --batch answers,
+        # and green does not compare a call the bead declares as changed.
+        _, red, green = CHAIN.beads['C3']
+        for stage, commit in (('red', red), ('green', green)):
+            with self.subTest(stage):
+                self.refused(self.judge('C3', stage, commit, plan=plan), 'input:plan', result='infrastructure')
+        # The judge's own rule, for a plan that preflight accepted.
+        original = bead_judge.preflight.preflight_schema2
+
+        def accepted(*args, **kwargs):
+            plan, *rest = original(*args, **kwargs)
+            bead, = (bead for bead in plan['beads'] if bead['id'] == 'C3')
+            bead['cli_changes'] = [['--batch']]
+            return plan, *rest
+        with mock.patch.object(bead_judge.preflight, 'preflight_schema2', accepted):
+            for stage, commit in (('red', red), ('green', green)):
+                with self.subTest(stage, preflight=False):
+                    self.refused(self.judge('C3', stage, commit), 'input:plan',
+                                 'no command change in a bead with missing symbols', 'infrastructure')
+
     def test_one_timeout_is_not_blamed_on_the_commit(self):
         # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
         # then a suite for each wrong answer.

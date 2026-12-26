@@ -611,6 +611,10 @@ class Judge:
         if len(self.bead['cli_changes']) > 1:
             # At red the other lists are not implemented either, so the planned test fails whatever one list answers.
             raise Infrastructure('input:plan', 'the judge checks one changed argument list per bead')
+        if self.bead['cli_changes'] and self.bead['red']['missing_symbols']:
+            # At red the missing symbol is a stub, so the planned test fails whatever the command answers,
+            # and a test that never runs the command would pass.
+            raise Infrastructure('input:plan', 'the judge checks no command change in a bead with missing symbols')
         self.test_file, = self.bead['test_files']
         self.declared = {entry['path'] for entry in self.bead['files']}
         self.module = re.search(rb'(?m)^module[ \t]+"?([^\s"]+)', self.base.files.get('go.mod', b''))
