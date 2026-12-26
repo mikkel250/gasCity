@@ -111,7 +111,7 @@ def admitted_by_ignore(text, paths):
 
 def compose_contexts(text):
     """Reads block-style Compose contexts; rejects constructs that could hide a context from the scan."""
-    contexts, extra_indent = [], None
+    contexts, extra_indent, build_indent = [], None, None
 
     def unsupported(number):
         raise ValueError(f'line {number}: build context cannot be resolved from unsupported Compose syntax')
@@ -135,6 +135,12 @@ def compose_contexts(text):
         indent = len(line) - len(line.lstrip())
         is_list_item = line.lstrip().startswith('- ')
         entry = line.strip().removeprefix('- ')
+        if build_indent is not None:
+            if indent > build_indent:
+                # An indented scalar is also valid YAML, but is not a build mapping.
+                if is_list_item or not re.match(r'^[^:]+:(?:\s|$)', entry):
+                    unsupported(number)
+            build_indent = None
         if extra_indent is not None:
             if indent > extra_indent or (indent == extra_indent and is_list_item):
                 parts = re.split(r'=\s*' if is_list_item else r':\s*', entry, maxsplit=1)
@@ -157,8 +163,10 @@ def compose_contexts(text):
             if value and value not in ('!reset null', 'null', '~'):
                 unsupported(number)
             extra_indent = indent
-        elif key in ('context', 'build') and value:
+        elif key == 'context' or (key == 'build' and value):
             add_context(value, number)
+        elif key == 'build':
+            build_indent = indent
     return contexts
 
 
@@ -288,7 +296,9 @@ class PlantedLeaks(unittest.TestCase):
         for entry in ('build: {context: benchmark}', 'city: {build: benchmark}', 'build: [benchmark]',
                       'context: &name benchmark', 'context: *name', 'context: |-\n  benchmark',
                       'context: >-\n  benchmark', 'additional_contexts: {tasks: benchmark}',
-                      'additional_contexts: [tasks=benchmark]', '?\n  build\n: benchmark'):
+                      'additional_contexts: [tasks=benchmark]', '?\n  build\n: benchmark',
+                      'context:\n  benchmark/dev/D1', 'build:\n  benchmark/dev/D1',
+                      'build:\n  # comment\n  "benchmark/dev/D1"', 'build:\n  https://example.invalid/repo.git'):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, 'cannot be resolved'):
                 compose_contexts(entry)
         infra = ROOT / 'infra'
@@ -339,6 +349,8 @@ class PlantedLeaks(unittest.TestCase):
                  'is inside benchmark/'),
                 ('compose.yaml', 'services:\n  b:\n    build: {context: ./benchmark/dev/D1, '
                  'dockerfile: ../../../infra/Dockerfile}\n', 'compose.yaml: line 3: build context cannot be resolved'),
+                ('compose.yaml', 'services:\n  b:\n    build:\n      context:\n        benchmark/dev/D1\n',
+                 'compose.yaml: line 4: build context cannot be resolved'),
                 ('benchmark/Dockerfile', 'FROM scratch\n', 'benchmark/Dockerfile: build files may not live'),
                 ('benchmark/dev/compose.yaml', 'services: {}\n', 'build files may not live'),
                 ('benchmark/dev/D1/.dockerignore', '**\n', 'build files may not live'))
