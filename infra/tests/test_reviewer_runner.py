@@ -237,6 +237,13 @@ class RunnerTests(unittest.TestCase):
                 self.setUp()
                 self.assert_failed(self.run_review(quota, answered()), 'provider_error', status=4)
 
+    def test_each_provider_error_alternative_is_recognized(self):
+        for wording in ('usage limit reached', 'quota exceeded', 'rate limit exceeded', 'Too Many Requests',
+                        'HTTP 429', 'billing inactive', 'Payment required', 'model composer-2.5 unavailable',
+                        'unknown model composer-2.5'):
+            with self.subTest(wording):
+                self.assertRegex(wording, review.PROVIDER_ERROR)
+
     def test_one_long_line_does_not_stall_the_error_search(self):
         code = ('from infra.reviewer import review\n'
                 'assert not review.PROVIDER_ERROR.search("model unknow " * 100000)\n')
@@ -419,41 +426,42 @@ class RunnerTests(unittest.TestCase):
         code, _, record = self.run_review(answered(fixture.finding(severity='P0', repro=fixture.REPRO)))
         self.assertEqual((code, record['findings'][0]['repro_result'], record['repro_sandbox']), (1, 'not_run', 'none'))
 
-    def mounts(self, call):
-        return [next(csv.reader([call[index + 1]])) for index, value in enumerate(call) if value == '--mount']
-
-    def test_container_gets_only_the_prompt_and_the_login_file(self):
+    def test_container_commands_match_the_isolation_allowlist(self):
         self.run_review(answered())
         version, call = [call for call in self.calls() if call[0] == 'run']
-        self.assertEqual(version[-1], '--version')
-        self.assertEqual(version[version.index('--network') + 1], 'none')
-        self.assertEqual(self.mounts(version), [], 'the version check has no login')
-        prompt, login = self.mounts(call)
-        self.assertEqual(prompt[0], 'type=bind')
-        self.assertEqual(prompt[2:], ['dst=/packet/prompt.txt', 'readonly'])
-        self.assertEqual(login, ['type=volume', 'source=review-test_city-home',
-                                 'volume-subpath=.config/cursor/auth.json',
-                                 'target=/home/factory/.config/cursor/auth.json', 'readonly', 'volume-nocopy'])
         for container in (version, call):
-            self.assertIn('--rm', container)
-            self.assertIn('--read-only', container)
-            for flag, value in (('--pull', 'never'), ('--cap-drop', 'ALL'),
-                                ('--security-opt', 'no-new-privileges'), ('--user', '10001:10001')):
-                self.assertEqual([container[index + 1] for index, item in enumerate(container) if item == flag],
-                                 [value], flag)
-            self.assertNotIn('--cap-add', container)
-        text = ' '.join(call)
-        for forbidden in ('-v', '--volume', '--volumes-from', '--privileged', '--env', '--env-file', '-e'):
-            self.assertNotIn(forbidden, call)
-        for forbidden in ('city-data', 'docker.sock', 'gascity-factory-clean-v1', '--resume', '--force'):
-            self.assertNotIn(forbidden, text)
-        # Baked-in factory files and tools are covered by empty read-only mounts.
-        covered = [call[index + 1].split(':')[0] for index, value in enumerate(call) if value == '--tmpfs']
-        self.assertEqual(covered, ['/review', '/tmp', '/home/factory', '/opt/factory', '/usr/local/bin'])
-        image = call.index(IMAGE)
-        self.assertEqual(call[image - 2:image], ['--entrypoint', '/bin/sh'])
-        self.assertEqual(call[image + 1:], ['-c', review.LAUNCH, review.CLI, SLUG])
-        self.assertIn('--print --mode ask --model "$1" --output-format stream-json --trust', review.LAUNCH)
+            name = container.index('--name') + 1
+            label = container.index('--label') + 1
+            self.assertRegex(container[name], r'^gascity-review-[0-9a-f]{32}$')
+            self.assertRegex(container[label], r'^org\.gascity\.review\.pid=[1-9][0-9]*$')
+            container[name], container[label] = '<name>', '<pid-label>'
+        bind = call.index('--mount') + 1
+        prompt = next(csv.reader([call[bind]]))
+        self.assertEqual(len(prompt), 4)
+        self.assertRegex(prompt[1], r'^src=/.*/gascity-review-[^/]+/prompt\.txt$')
+        prompt[1] = 'src=<prompt-file>'
+        call[bind] = ','.join(prompt)
+        isolation = [
+            'run', '--rm', '--name', '<name>', '--pull', 'never', '--label', '<pid-label>',
+            '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+            '--user', '10001:10001', '--pids-limit', '512', '--memory', '2g', '--memory-swap', '2g', '--cpus', '2',
+            '--log-driver', 'none', '--workdir', '/review',
+            '--tmpfs', '/review:ro,nosuid,nodev,noexec,size=1m',
+            '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
+            '--tmpfs', '/home/factory:rw,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700',
+            '--tmpfs', '/opt/factory:ro,nosuid,nodev,noexec,size=1m',
+            '--tmpfs', '/usr/local/bin:ro,nosuid,nodev,noexec,size=1m',
+        ]
+        self.assertEqual(version, [*isolation, '--network', 'none', '--entrypoint',
+                                   '/opt/cursor-agent/cursor-agent', IMAGE, '--version'])
+        self.assertEqual(call, [
+            *isolation, '--mount', 'type=bind,src=<prompt-file>,dst=/packet/prompt.txt,readonly',
+            '--mount', 'type=volume,source=review-test_city-home,volume-subpath=.config/cursor/auth.json,'
+                       'target=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy',
+            '--entrypoint', '/bin/sh', IMAGE, '-c',
+            'exec "$0" --print --mode ask --model "$1" --output-format stream-json --trust "$(cat /packet/prompt.txt)"',
+            '/opt/cursor-agent/cursor-agent', SLUG,
+        ])
 
     def refused(self, *command_arguments, **options):
         (self.fake / 'scenario.json').write_text(json.dumps([answered()]))

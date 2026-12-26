@@ -215,6 +215,18 @@ class PacketTests(unittest.TestCase):
         error = self.refusal(base={**fixture.BASE_FILES, 'suite.json': '[]\n'})
         self.assertEqual(error.reason, 'oracle_file')
 
+    def test_forbidden_base_content_is_refused_before_sizing(self):
+        path = 'old-cases.txt'
+        case = {'args': [], 'stdin': '', 'exit': 0, 'stdout': 'sample output', 'stderr': ''}
+        # Large enough to fail packet sizing if the preflight skips the base text.
+        base = {**fixture.BASE_FILES, path: json.dumps(case) + ' ' * (2 * packet.PACKET_LIMIT_BYTES)}
+        for label, candidate in (
+                ('deleted', fixture.CANDIDATE_FILES),
+                ('rewritten', {**fixture.CANDIDATE_FILES, path: 'No old cases here.\n'})):
+            with self.subTest(label):
+                error = self.refusal(base=base, candidate=candidate)
+                self.assertEqual((error.reason, error.detail), ('oracle_file', path))
+
     def test_forbidden_reads_and_operator_inputs_are_refused(self):
         beads = fixture.default_beads()
         beads[0]['reads'].append({'path': '.gc/gate-output.txt', 'symbols': []})
