@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Stand-in for the oracle sandbox until infra/oracle/bench.py exists. Runs nothing.
+
+Usage: fake-sandbox match|differ|silent|fail. It answers every case on stdin
+with its argument, leaves the last case out (silent), or exits 3 (fail).
+"""
+import json
+import sys
+
+mode = sys.argv[1]
+cases = json.load(sys.stdin)['cases']
+if mode == 'fail':
+    print('Synthetic sandbox-only diagnostic', file=sys.stderr)
+    raise SystemExit(3)
+if mode == 'silent':
+    cases = cases[:-1]
+    mode = 'match'
+print(json.dumps({'schema': 1, 'results': {case['id']: mode for case in cases}}))
