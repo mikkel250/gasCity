@@ -1,0 +1,354 @@
+diff --git a/internal/query/find.go b/internal/query/find.go
+index 850dcfe..3496a2a 100644
+--- a/internal/query/find.go
++++ b/internal/query/find.go
+@@ -9,9 +9,16 @@ import (
+ 	"example.invalid/gascity/stockroom/internal/event"
+ )
+ 
+-// Query is a parsed find expression: a list of terms that must all match.
++// Query is a parsed find expression.
+ type Query struct {
+-	terms []term
++	root *node
++}
++
++// node is one term, or "and", "or" or "not" over other nodes.
++type node struct {
++	op          string // "term", "and", "or" or "not"
++	term        term
++	left, right *node // "not" uses left only
+ }
+ 
+ type term struct {
+@@ -29,25 +36,191 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
+ // textFields are compared as strings with = (equal) or ~ (contains).
+ var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
+ 
+-// Parse reads a query: one or more terms separated by spaces. Each term is a
+-// field, an operator and a value, written without spaces.
++type tokenKind int
++
++const (
++	tokEnd tokenKind = iota
++	tokOpen
++	tokClose
++	tokAnd
++	tokOr
++	tokNot
++	tokTerm
++)
++
++type token struct {
++	kind tokenKind
++	at   int // byte offset in the query, from 0
++	term term
++}
++
++// parser reads a query one token at a time, left to right, so the first
++// error it meets is the leftmost one.
++type parser struct {
++	text string
++	pos  int
++	tok  token // the next token, not yet used
++}
++
++// errorAt builds a query error for a byte offset counted from 0.
++func errorAt(offset int, format string, args ...any) error {
++	return fmt.Errorf("column %d: %s", offset+1, fmt.Sprintf(format, args...))
++}
++
++// Parse reads a query. Terms combine with "or", "and" (or nothing at all)
++// and "not", from loosest to tightest, and parentheses group.
+ func Parse(text string) (Query, error) {
+-	words := strings.Fields(text)
+-	if len(words) == 0 {
+-		return Query{}, fmt.Errorf("empty query")
++	p := &parser{text: text}
++	if err := p.advance(); err != nil {
++		return Query{}, err
+ 	}
+-	var q Query
+-	for _, word := range words {
+-		t, err := parseTerm(word)
++	if p.tok.kind == tokEnd {
++		return Query{}, errorAt(0, "empty query")
++	}
++	root, err := p.parseOr()
++	if err != nil {
++		return Query{}, err
++	}
++	if p.tok.kind == tokClose {
++		return Query{}, errorAt(p.tok.at, `unbalanced ")"`)
++	}
++	return Query{root: root}, nil
++}
++
++func (p *parser) parseOr() (*node, error) {
++	left, err := p.parseAnd()
++	if err != nil {
++		return nil, err
++	}
++	for p.tok.kind == tokOr {
++		if err := p.advance(); err != nil {
++			return nil, err
++		}
++		right, err := p.parseAnd()
+ 		if err != nil {
+-			return Query{}, err
++			return nil, err
+ 		}
+-		q.terms = append(q.terms, t)
++		left = &node{op: "or", left: left, right: right}
+ 	}
+-	return q, nil
++	return left, nil
+ }
+ 
+-func parseTerm(word string) (term, error) {
++// parseAnd reads terms joined by "and" or by nothing.
++func (p *parser) parseAnd() (*node, error) {
++	left, err := p.parseUnary()
++	if err != nil {
++		return nil, err
++	}
++	for {
++		switch p.tok.kind {
++		case tokAnd:
++			if err := p.advance(); err != nil {
++				return nil, err
++			}
++		case tokNot, tokOpen, tokTerm:
++		default:
++			return left, nil
++		}
++		right, err := p.parseUnary()
++		if err != nil {
++			return nil, err
++		}
++		left = &node{op: "and", left: left, right: right}
++	}
++}
++
++func (p *parser) parseUnary() (*node, error) {
++	tok := p.tok
++	switch tok.kind {
++	case tokNot:
++		if err := p.advance(); err != nil {
++			return nil, err
++		}
++		inner, err := p.parseUnary()
++		if err != nil {
++			return nil, err
++		}
++		return &node{op: "not", left: inner}, nil
++	case tokOpen:
++		if err := p.advance(); err != nil {
++			return nil, err
++		}
++		inner, err := p.parseOr()
++		if err != nil {
++			return nil, err
++		}
++		if p.tok.kind != tokClose {
++			return nil, errorAt(p.tok.at, `missing ")"`)
++		}
++		return inner, p.advance()
++	case tokTerm:
++		return &node{op: "term", term: tok.term}, p.advance()
++	default:
++		return nil, errorAt(tok.at, "expected a term")
++	}
++}
++
++// advance reads the next token into p.tok.
++func (p *parser) advance() error {
++	for p.pos < len(p.text) && (p.text[p.pos] == ' ' || p.text[p.pos] == '\t') {
++		p.pos++
++	}
++	start := p.pos
++	if start == len(p.text) {
++		p.tok = token{kind: tokEnd, at: start}
++		return nil
++	}
++	switch p.text[start] {
++	case '(':
++		p.pos++
++		p.tok = token{kind: tokOpen, at: start}
++		return nil
++	case ')':
++		p.pos++
++		p.tok = token{kind: tokClose, at: start}
++		return nil
++	}
++	// A word runs to the next space, tab or parenthesis outside quotes.
++	quote := -1
++	for p.pos < len(p.text) {
++		c := p.text[p.pos]
++		if quote < 0 && (c == ' ' || c == '\t' || c == '(' || c == ')') {
++			break
++		}
++		switch {
++		case c == '"' && quote < 0:
++			quote = p.pos
++		case c == '"':
++			quote = -1
++		case c == '\\' && quote >= 0 && p.pos+1 < len(p.text):
++			p.pos++
++		}
++		p.pos++
++	}
++	if quote >= 0 {
++		return errorAt(quote, "unterminated quote")
++	}
++	switch word := p.text[start:p.pos]; word {
++	case "and":
++		p.tok = token{kind: tokAnd, at: start}
++	case "or":
++		p.tok = token{kind: tokOr, at: start}
++	case "not":
++		p.tok = token{kind: tokNot, at: start}
++	default:
++		t, err := parseTerm(word, start)
++		if err != nil {
++			return err
++		}
++		p.tok = token{kind: tokTerm, at: start, term: t}
++	}
++	return nil
++}
++
++// parseTerm reads a field, an operator and a value. offset is where the
++// word starts in the query. Faults are checked in a fixed order: the shape
++// of the term, the field, the operator, escapes, then the value.
++func parseTerm(word string, offset int) (term, error) {
+ 	at, op := -1, ""
+ 	for i := 0; i < len(word) && at < 0; i++ {
+ 		for _, candidate := range operators {
+@@ -58,46 +231,101 @@ func parseTerm(word string) (term, error) {
+ 		}
+ 	}
+ 	if at <= 0 || at+len(op) == len(word) {
+-		return term{}, fmt.Errorf("bad term %q", word)
++		return term{}, errorAt(offset, "bad term %q", word)
++	}
++	valueAt := at + len(op)
++	raw := word[valueAt:]
++	if !valueShape(raw) {
++		return term{}, errorAt(offset, "bad term %q", word)
+ 	}
+-	t := term{field: word[:at], op: op, text: word[at+len(op):]}
++	t := term{field: word[:at], op: op}
++	allowed := false
+ 	switch {
+ 	case t.field == "qty":
+-		if op == "~" {
+-			return term{}, fmt.Errorf("operator %q not allowed for %s", op, t.field)
+-		}
+-		n, err := strconv.ParseInt(t.text, 10, 64)
++		allowed = op != "~"
++	case t.field == "kind":
++		allowed = op == "="
++	case textFields[t.field]:
++		allowed = op == "=" || op == "~"
++	default:
++		return term{}, errorAt(offset, "unknown field %q", t.field)
++	}
++	if !allowed {
++		return term{}, errorAt(offset+at, "operator %q not allowed for %s", op, t.field)
++	}
++	text, badEscape := decodeValue(raw)
++	if badEscape >= 0 {
++		return term{}, errorAt(offset+valueAt+badEscape, "bad escape")
++	}
++	t.text = text
++	switch t.field {
++	case "qty":
++		n, err := strconv.ParseInt(text, 10, 64)
+ 		if err != nil {
+-			return term{}, fmt.Errorf("bad number %q", t.text)
++			return term{}, errorAt(offset+valueAt, "bad number %q", text)
+ 		}
+ 		t.qty = n
+-	case t.field == "kind":
+-		if op != "=" {
+-			return term{}, fmt.Errorf("operator %q not allowed for %s", op, t.field)
+-		}
+-		kind, ok := event.ParseKind(t.text)
++	case "kind":
++		kind, ok := event.ParseKind(text)
+ 		if !ok {
+-			return term{}, fmt.Errorf("unknown kind %q", t.text)
++			return term{}, errorAt(offset+valueAt, "unknown kind %q", text)
+ 		}
+ 		t.kind = kind
+-	case textFields[t.field]:
+-		if op != "=" && op != "~" {
+-			return term{}, fmt.Errorf("operator %q not allowed for %s", op, t.field)
+-		}
+-	default:
+-		return term{}, fmt.Errorf("unknown field %q", t.field)
+ 	}
+ 	return t, nil
+ }
+ 
+-// Match reports whether every term matches the event.
+-func (q Query) Match(ev event.Event) bool {
+-	for _, t := range q.terms {
+-		if !t.match(ev) {
+-			return false
++// valueShape reports whether raw is a bare value or one quoted string.
++func valueShape(raw string) bool {
++	if raw[0] != '"' {
++		return !strings.ContainsAny(raw, "\"\\")
++	}
++	for i := 1; i < len(raw); i++ {
++		switch raw[i] {
++		case '\\':
++			i++
++		case '"':
++			return i > 1 && i == len(raw)-1
++		}
++	}
++	return false
++}
++
++// decodeValue returns the text of a value that valueShape accepted. For an
++// escape other than \" and \\ it returns the offset of the backslash in raw.
++func decodeValue(raw string) (text string, badEscape int) {
++	if raw[0] != '"' {
++		return raw, -1
++	}
++	var out strings.Builder
++	for i := 1; i < len(raw)-1; i++ {
++		if raw[i] == '\\' {
++			i++
++			if raw[i] != '"' && raw[i] != '\\' {
++				return "", i - 1
++			}
+ 		}
++		out.WriteByte(raw[i])
++	}
++	return out.String(), -1
++}
++
++// Match reports whether the event satisfies the query.
++func (q Query) Match(ev event.Event) bool {
++	return q.root == nil || q.root.match(ev)
++}
++
++func (n *node) match(ev event.Event) bool {
++	switch n.op {
++	case "and":
++		return n.left.match(ev) && n.right.match(ev)
++	case "or":
++		return n.left.match(ev) || n.right.match(ev)
++	case "not":
++		return !n.left.match(ev)
++	default:
++		return n.term.match(ev)
+ 	}
+-	return true
+ }
+ 
+ func (t term) match(ev event.Event) bool {

@@ -668,6 +668,97 @@
    "exit": 2,
    "stdout": "",
    "stderr": "stockroom: query: column 1: unknown field \"foo\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "empty-quoted-value",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "note=\"\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n",
+   "exit": 0,
+   "stdout": "0\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-backslash",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "note=\"a\\\\b\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"a\\\\b\"\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "bare-backslash",
+   "requirements": [
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "find",
+    "note=a\\b"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: bad term \"note=a\\\\b\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "implicit-and-before-group",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "sku=AB-123 (qty>99)"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n",
+   "exit": 0,
+   "stdout": "0\n",
+   "stderr": ""
+  },
+  {
+   "id": "implicit-and-before-not",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "sku=AB-123 not qty>1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n",
+   "exit": 0,
+   "stdout": "0\n",
+   "stderr": ""
+  },
+  {
+   "id": "columns-count-bytes",
+   "requirements": [
+    "R6",
+    "R7"
+   ],
+   "args": [
+    "find",
+    "note=\"é\" foo=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 11: unknown field \"foo\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
   }
  ]
 }
