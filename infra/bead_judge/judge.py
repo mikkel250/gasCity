@@ -755,22 +755,25 @@ class Judge:
 
     def check_missing_symbols(self, errors, missing):
         """Refuse a build that fails on anything but the missing symbols, in the test file."""
-        place = rf'(?P<place>(?:\S*/)?{re.escape(Path(self.test_file).name)}:\d+:\d+): '
-        lines = [line for line in errors.splitlines() if line and not line.startswith(('# ', 'FAIL'))]
+        place = rf'(?P<line>(?:\S*/)?{re.escape(Path(self.test_file).name)}:\d+):\d+: '
+        # go test reports a package without tests on a line of its own, which is not an error.
+        lines = [line for line in errors.splitlines() if line and not line.startswith(('# ', 'FAIL'))
+                 and not re.fullmatch(r'\?   \t\S+\t\[no test files\]', line)]
         accepted = set()
         for line in lines:
             match = re.fullmatch(place + r'(?:undefined: (?:\w+\.)?(?P<name>\w+)'
                                  r'|.+ undefined \(type \*?(?:\w+\.)?(?P<type>\w+)(?:\[.*\])? has no field or method '
                                  r'(?P<method>\w+)(?:, but .*)?\))', line)
             if match and (match['name'] or f'{match["type"]}.{match["method"]}') in missing:
-                accepted.add(match['place'])
-        # The compiler reports more at the place of an undefined name, such as "not enough arguments
-        # in call to must" with indented detail. The build against the stubs refuses what remains.
+                accepted.add(match['line'])
+        # The compiler reports more on the line of an undefined name, such as "not enough arguments
+        # in call to must" with indented detail. For tally.Add it does so at tally, a column before Add,
+        # so only the line is compared. The build against the stubs refuses what remains.
         follows = False
         for line in lines:
             if not line.startswith('\t'):
                 match = re.match(place, line)
-                follows = bool(match) and match['place'] in accepted
+                follows = bool(match) and match['line'] in accepted
             if not follows:
                 raise Quality('red:build', f'the build may fail only on the missing symbols {missing}', errors)
         if not accepted:
@@ -809,6 +812,12 @@ class Judge:
             symbols = preflight.parse_go({item: {'Declaration': item} for item in declarations})
             new = [item for item in declarations
                    if not all((self.package(directory + 'x'), name) in existing for name in symbols[item]['symbols'])]
+            if not self.package_sources(self.parent, directory)[0] and any(
+                    name in self.bead['red']['missing_symbols'] for item in new for name in symbols[item]['symbols']):
+                # The test must import a package that does not exist yet. Go reports the import and
+                # never the missing name, so no test could pass, and no author is charged for that.
+                raise Infrastructure('input:plan', 'the judge checks no missing symbol in a package the bead '
+                                     f'creates: {directory.rstrip("/")!r}')
             stubbed.update(name for item in new for name in symbols[item]['symbols'])
             present.update(name for item in declarations for name in symbols[item]['symbols']
                            if (self.package(directory + 'x'), name) in existing)

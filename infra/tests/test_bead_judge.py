@@ -429,6 +429,52 @@ class RedRules(JudgeCase):
         verdict = self.red('C2', self.c2(body, '"strings"\n\t"testing"', helper))
         self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
 
+    def test_follow_on_error_of_a_missing_method_is_allowed(self):
+        # The compiler reports the call to must at tally and the missing method at Add: one line, two columns.
+        def change(plan):
+            bead = plan['beads'][1]
+            bead['produces'].append({'package': '.', 'declaration': 'func (t *Tally) Add(code string) (int, error)'})
+            bead['red']['missing_symbols'].append('Tally.Add')
+        plan = changed_plan(self, change)
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], {'tally.go': b'package main\n\ntype Tally struct{}\n'})
+        helper = '\nfunc must(total int, err error) int {\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\treturn total\n}\n'
+        body = 'var tally Tally\n\tif total := must(tally.Add("a")); total != 1 {\n\t\tt.Fatal(total)\n\t}'
+        verdict = self.red('C2', self.c2(body, extra=helper), plan=plan, parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_unrelated_error_on_the_line_of_a_missing_symbol_is_refused(self):
+        # The first build allows it as a follow-on error. The build against the stubs does not.
+        body = ('if got, _ := readRecords(strings.NewReader("a")); len(got) != unrelatedName {\n'
+                '\t\tt.Fatal(got)\n\t}')
+        self.refused(self.red('C2', self.c2(body, '"strings"\n\t"testing"')), 'red:build',
+                     'does not compile against the planned declarations', detail='undefined: unrelatedName')
+
+    def test_package_without_tests_is_not_a_build_error(self):
+        # go test names such a package on a line of its own beside the errors.
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], {'internal/code/code.go': b'package code\n'})
+        verdict = self.red('C2', fixture_test('C2'), parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_missing_symbol_in_a_new_package_is_a_plan_fault(self):
+        # The test must import a package that does not exist at the parent, so Go never reports the missing name.
+        def change(plan, missing):
+            bead = plan['beads'][1]
+            bead['files'].append({'path': 'internal/tally/tally.go', 'action': 'create'})
+            bead['produces'].append({'package': 'internal/tally', 'declaration': 'func Count() int'})
+            bead['red']['missing_symbols'] += missing
+        source = edit(fixture_test('C2').decode(), '\t"testing/iotest"\n', '\t"testing/iotest"\n\n'
+                      '\t"example.invalid/gascity/catalog-check/internal/tally"\n') + (
+            '\nfunc TestCatalogC2Count(t *testing.T) {\n\tif tally.Count() != 1 {\n\t\tt.Fatal()\n\t}\n}\n')
+
+        def named(plan):
+            change(plan, ['Count'])
+            plan['beads'][1]['red']['tests'].append('TestCatalogC2Count')
+        self.refused(self.red('C2', source, plan=changed_plan(self, named)), 'input:plan',
+                     "package the bead creates: 'internal/tally'", 'infrastructure')
+        # A new package whose symbols the test need not use is judged as before.
+        verdict = self.red('C2', fixture_test('C2'), plan=changed_plan(self, lambda plan: change(plan, [])))
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
     def test_work_done_early_is_not_blamed_on_the_test(self):
         # An accepted C2 commit that also declares C3's function: no C3 test can fail first.
         early = self.repo.commit([CHAIN.beads['C2'][1]], {'batch.go': self.reference('C3', 'batch.go').encode()})
@@ -542,12 +588,25 @@ class RedRules(JudgeCase):
                 './catalog_c2_test.go:9:4: not enough arguments in call to must\n\thave (unknown type)\n'
                 '\twant ([]string, error)\n')
         judging.check_missing_symbols(must, ['readRecords'])
+        # For a method the compiler reports the call to must at the receiver, before the missing name.
+        judging.check_missing_symbols('./catalog_c2_test.go:9:4: not enough arguments in call to must\n'
+                                      '\thave (unknown type)\n\twant (int, error)\n' + line.replace('9:4', '9:9'),
+                                      ['Tally.Add'])
+        # go test names a package without tests beside the errors.
+        no_tests = '?   \texample.invalid/gascity/catalog-check/internal/code\t[no test files]\n'
+        judging.check_missing_symbols(no_tests + line, ['Tally.Add'])
         for errors, missing in (
+            # Only that status line is skipped.
+            (no_tests.replace('[no test files]', '[build failed]') + line, ['Tally.Add']),
+            (no_tests.replace('?   ', 'ok  ') + line, ['Tally.Add']),
+            (no_tests.replace(']\n', '] and more\n') + line, ['Tally.Add']),
+            (no_tests, ['Tally.Add']),
             (line, ['Tally.Sub']),
             (line.replace('catalog_c2', 'other'), ['Tally.Add']),
             ('./catalog_c2_test.go:9:4: undefined: Tally.Add x\n', ['Tally.Add']),
-            # Another error counts as a follow-on only at the place of a missing symbol.
-            (must.replace('9:4: not', '9:9: not'), ['readRecords']),
+            # Another error counts as a follow-on only on the line of a missing symbol, in the test file.
+            (must.replace('9:4: not', '8:4: not'), ['readRecords']),
+            (must.replace('./catalog_c2_test.go:9:4: not', './other/catalog_c2_test.go:9:4: not'), ['readRecords']),
             (must, ['other']),
             ('\thave (unknown type)\n' + line, ['Tally.Add']),
             # A failure that names no missing symbol is not the planned one.
