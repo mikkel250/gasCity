@@ -1,0 +1,157 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index d1bfff1..e5260f8 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -3,6 +3,7 @@ package cli
+ import (
+ 	"fmt"
+ 	"strings"
++	"time"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ 	"example.invalid/gascity/stockroom/internal/query"
+@@ -14,11 +15,12 @@ var commandNames = []string{"check", "balance", "history", "find", "report", "he
+ // command is a parsed command line.
+ type command struct {
+ 	name      string
+-	sku       string      // history; optional filter for balance
+-	warehouse string      // optional filter for balance
+-	query     query.Query // find
+-	count     bool        // find --count
+-	format    string      // report
++	sku       string       // history; optional filter for balance
++	warehouse string       // optional filter for balance
++	query     query.Query  // find
++	count     bool         // find --count
++	format    string       // report
++	period    query.Period // report --by and --offset
+ }
+ 
+ // flags reads "--name value" pairs. Each flag may appear once.
+@@ -145,9 +147,49 @@ func parseReport(cmd *command, args []string) error {
+ 				return fmt.Errorf("--format needs text or csv")
+ 			}
+ 			cmd.format = value
++		case "--by":
++			value, err := seen.value(args, &i, "day or week")
++			if err != nil {
++				return err
++			}
++			if value != "day" && value != "week" {
++				return fmt.Errorf("--by needs day or week")
++			}
++			cmd.period.Week = value == "week"
++		case "--offset":
++			value, err := seen.value(args, &i, "+HH:MM or -HH:MM")
++			if err != nil {
++				return err
++			}
++			offset, ok := parseOffset(value)
++			if !ok {
++				return fmt.Errorf("--offset needs +HH:MM or -HH:MM")
++			}
++			cmd.period.Offset = offset
+ 		default:
+ 			return fmt.Errorf("unknown argument %q", args[i])
+ 		}
+ 	}
+ 	return nil
+ }
++
++// parseOffset reads +HH:MM or -HH:MM, at most 14 hours either way.
++func parseOffset(s string) (time.Duration, bool) {
++	if len(s) != 6 || (s[0] != '+' && s[0] != '-') || s[3] != ':' {
++		return 0, false
++	}
++	for _, i := range []int{1, 2, 4, 5} {
++		if s[i] < '0' || s[i] > '9' {
++			return 0, false
++		}
++	}
++	hours, minutes := int(s[1]-'0')*10+int(s[2]-'0'), int(s[4]-'0')*10+int(s[5]-'0')
++	if minutes > 59 || hours > 14 || (hours == 14 && minutes != 0) {
++		return 0, false
++	}
++	offset := time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute
++	if s[0] == '-' {
++		offset = -offset
++	}
++	return offset, true
++}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 9927109..073e586 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -74,7 +74,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+ 			render.Events(out, matches)
+ 		}
+ 	case "report":
+-		rows := query.Report(log.ledger.Applied())
++		rows := query.ReportBy(log.ledger.Applied(), cmd.period)
+ 		if cmd.format == "csv" {
+ 			render.ReportCSV(out, rows)
+ 		} else {
+diff --git a/internal/query/report.go b/internal/query/report.go
+index 965951f..0f12f50 100644
+--- a/internal/query/report.go
++++ b/internal/query/report.go
+@@ -1,8 +1,10 @@
+ package query
+ 
+ import (
++	"fmt"
+ 	"math/big"
+ 	"sort"
++	"time"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ )
+@@ -10,7 +12,7 @@ import (
+ // ReportRow totals the stock movements of one SKU under one reference in one
+ // period. Totals are exact: they may exceed the range of an int64.
+ type ReportRow struct {
+-	Period   string // UTC date, YYYY-MM-DD
++	Period   string // YYYY-MM-DD, or YYYY-Www for weekly reports
+ 	SKU      string
+ 	Ref      string // empty when the events carry no ref attribute
+ 	Received *big.Int
+@@ -24,17 +26,36 @@ type reportKey struct {
+ 	period, sku, ref string
+ }
+ 
+-// Report groups RECV, SHIP, ADJUST and MOVE events by day, SKU and ref.
++// Period says how a report turns an event's time into a period label.
++type Period struct {
++	Week   bool          // ISO 8601 weeks (YYYY-Www) instead of days
++	Offset time.Duration // added to the event time before the date is taken
++}
++
++// Label returns the period that contains t.
++func (p Period) Label(t time.Time) string {
++	local := t.UTC().Add(p.Offset)
++	if !p.Week {
++		return local.Format("2006-01-02")
++	}
++	year, week := local.ISOWeek()
++	return fmt.Sprintf("%04d-W%02d", year, week)
++}
++
++// Report groups events by UTC day. See ReportBy.
++func Report(events []event.Event) []ReportRow { return ReportBy(events, Period{}) }
++
++// ReportBy groups RECV, SHIP, ADJUST and MOVE events by period, SKU and ref.
+ // HOLD and RELEASE do not move stock and are left out. Rows are sorted by
+ // period, then SKU, then ref, with the empty ref first.
+-func Report(events []event.Event) []ReportRow {
++func ReportBy(events []event.Event, period Period) []ReportRow {
+ 	index := map[reportKey]*ReportRow{}
+ 	for _, ev := range events {
+ 		if ev.Kind == event.Hold || ev.Kind == event.Release {
+ 			continue
+ 		}
+ 		ref, _ := ev.Attr("ref")
+-		key := reportKey{period: ev.Time.Format("2006-01-02"), sku: ev.SKU, ref: ref}
++		key := reportKey{period: period.Label(ev.Time), sku: ev.SKU, ref: ref}
+ 		row := index[key]
+ 		if row == nil {
+ 			row = &ReportRow{

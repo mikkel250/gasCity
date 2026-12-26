@@ -470,6 +470,37 @@
    "exit": 1,
    "stdout": "",
    "stderr": "line 1: expected at least 5 fields\nline 2: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "west-offset-with-minutes",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "-03:30"
+   ],
+   "stdin": "2026-03-01T03:29:59Z RECV AB-123 1 W1\n2026-03-01T03:30:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "2026-02-28 AB-123 received=1 shipped=0 adjusted=0 moved=0\n2026-03-01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "sort-across-five-digit-year",
+   "requirements": [
+    "R3",
+    "R5"
+   ],
+   "args": [
+    "report",
+    "--offset",
+    "+14:00"
+   ],
+   "stdin": "9999-12-31T09:00:00Z RECV AB-123 1 W1\n9999-12-31T12:00:00Z RECV AB-123 2 W1\n",
+   "exit": 0,
+   "stdout": "9999-12-31 AB-123 received=1 shipped=0 adjusted=0 moved=0\n10000-01-01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stderr": ""
   }
  ]
 }

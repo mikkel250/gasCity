@@ -92,7 +92,7 @@ index 9927109..073e586 100644
  			render.ReportCSV(out, rows)
  		} else {
 diff --git a/internal/query/report.go b/internal/query/report.go
-index 965951f..0f12f50 100644
+index 965951f..f23d759 100644
 --- a/internal/query/report.go
 +++ b/internal/query/report.go
 @@ -1,8 +1,10 @@
@@ -115,8 +115,13 @@ index 965951f..0f12f50 100644
  	SKU      string
  	Ref      string // empty when the events carry no ref attribute
  	Received *big.Int
-@@ -24,17 +26,36 @@ type reportKey struct {
- 	period, sku, ref string
+@@ -21,24 +23,52 @@ type ReportRow struct {
+ }
+ 
+ type reportKey struct {
+-	period, sku, ref string
++	period   time.Time
++	sku, ref string
  }
  
 -// Report groups RECV, SHIP, ADJUST and MOVE events by day, SKU and ref.
@@ -126,13 +131,21 @@ index 965951f..0f12f50 100644
 +	Offset time.Duration // added to the event time before the date is taken
 +}
 +
-+// Label returns the period that contains t.
-+func (p Period) Label(t time.Time) string {
-+	local := t.UTC().Add(p.Offset)
-+	if !p.Week {
-+		return local.Format("2006-01-02")
++// start is midnight on the local date, or on its Monday for a weekly report.
++func (p Period) start(t time.Time) time.Time {
++	year, month, day := t.UTC().Add(p.Offset).Date()
++	start := time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
++	if p.Week {
++		start = start.AddDate(0, 0, -(int(start.Weekday())+6)%7)
 +	}
-+	year, week := local.ISOWeek()
++	return start
++}
++
++func (p Period) label(start time.Time) string {
++	if !p.Week {
++		return start.Format("2006-01-02")
++	}
++	year, week := start.ISOWeek()
 +	return fmt.Sprintf("%04d-W%02d", year, week)
 +}
 +
@@ -151,7 +164,47 @@ index 965951f..0f12f50 100644
  		}
  		ref, _ := ev.Attr("ref")
 -		key := reportKey{period: ev.Time.Format("2006-01-02"), sku: ev.SKU, ref: ref}
-+		key := reportKey{period: period.Label(ev.Time), sku: ev.SKU, ref: ref}
++		key := reportKey{period: period.start(ev.Time), sku: ev.SKU, ref: ref}
  		row := index[key]
  		if row == nil {
  			row = &ReportRow{
+-				Period: key.period, SKU: key.sku, Ref: key.ref,
++				Period: period.label(key.period), SKU: key.sku, Ref: key.ref,
+ 				Received: new(big.Int), Shipped: new(big.Int), Adjusted: new(big.Int), Moved: new(big.Int),
+ 			}
+ 			index[key] = row
+@@ -58,20 +88,24 @@ func Report(events []event.Event) []ReportRow {
+ 			row.Notes = append(row.Notes, note)
+ 		}
+ 	}
+-	rows := make([]ReportRow, 0, len(index))
+-	for _, row := range index {
+-		rows = append(rows, *row)
++	keys := make([]reportKey, 0, len(index))
++	for key := range index {
++		keys = append(keys, key)
+ 	}
+-	sort.Slice(rows, func(i, j int) bool {
+-		a, b := rows[i], rows[j]
+-		if a.Period != b.Period {
+-			return a.Period < b.Period
++	sort.Slice(keys, func(i, j int) bool {
++		a, b := keys[i], keys[j]
++		if a.period != b.period {
++			return a.period.Before(b.period)
+ 		}
+-		if a.SKU != b.SKU {
+-			return a.SKU < b.SKU
++		if a.sku != b.sku {
++			return a.sku < b.sku
+ 		}
+-		return a.Ref < b.Ref
++		return a.ref < b.ref
+ 	})
++	rows := make([]ReportRow, 0, len(keys))
++	for _, key := range keys {
++		rows = append(rows, *index[key])
++	}
+ 	return rows
+ }
+ 
