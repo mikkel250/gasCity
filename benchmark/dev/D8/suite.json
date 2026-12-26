@@ -405,6 +405,125 @@
    "exit": 1,
    "stdout": "applied=1 diagnostics=1\n",
    "stderr": "line 5: timestamp before line 1\n"
+  },
+  {
+   "id": "malformed-begin-fails-open-block",
+   "requirements": [
+    "R1",
+    "R2",
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:01:00Z BEGIN now\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 4: BEGIN takes no fields\nline 5: block from line 2 rolled back\n"
+  },
+  {
+   "id": "malformed-commit-fails-open-block",
+   "requirements": [
+    "R1",
+    "R2",
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:01:00Z COMMIT now\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 4: COMMIT takes no fields\nline 5: block from line 2 rolled back\n"
+  },
+  {
+   "id": "malformed-abort-fails-open-block",
+   "requirements": [
+    "R1",
+    "R2",
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:01:00Z ABORT now\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 4: ABORT takes no fields\nline 5: block from line 2 rolled back\n"
+  },
+  {
+   "id": "marker-syntax-priority-inside-block",
+   "requirements": [
+    "R1",
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\nbad COMMIT note=\"open\nbad ABORT extra\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=3\n",
+   "stderr": "line 4: unterminated quote\nline 5: bad timestamp \"bad\"\nline 6: block from line 2 rolled back\n"
+  },
+  {
+   "id": "first-block-abort-restores-empty-clock",
+   "requirements": [
+    "R6",
+    "R5"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T09:55:00Z BEGIN\n2026-03-01T10:00:00Z RECV AB-123 4 W1\n2026-03-01T10:00:00Z ABORT\n2026-03-01T09:00:00Z RECV CD-456 1 W3\n",
+   "exit": 0,
+   "stdout": "CD-456 W3 1 0 1\n",
+   "stderr": ""
+  },
+  {
+   "id": "first-block-commit-restores-empty-clock",
+   "requirements": [
+    "R6",
+    "R4"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T09:55:00Z BEGIN\n2026-03-01T10:00:00Z RECV AB-123 4 W1\n2026-03-01T10:00:00Z SHIP AB-123 3 W2\n2026-03-01T10:00:00Z COMMIT\n2026-03-01T09:00:00Z RECV CD-456 1 W3\n",
+   "exit": 1,
+   "stdout": "CD-456 W3 1 0 1\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W2 has 0 available, need 3\nline 4: block from line 1 rolled back\n"
+  },
+  {
+   "id": "find-commit-is-not-a-kind",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "kind=COMMIT"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: unknown kind \"COMMIT\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "find-abort-is-not-a-kind",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "kind=ABORT"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: unknown kind \"ABORT\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
   }
  ]
 }
