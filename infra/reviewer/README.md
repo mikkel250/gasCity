@@ -67,7 +67,8 @@ A failed review has `verdict: null` and no `findings` or `coverage`. An `unresol
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro` |
 | `internal_error` | 3 | The runner itself crashed or could not write `findings.json`; a call may already have been made |
-| `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `unclassified_content`, `invalid_arguments`, `infra_error` | 3 | Nothing was sent to the model |
+| `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `unclassified_content`, `invalid_arguments` | 3 | Nothing was sent to the model |
+| `infra_error` | 3 | A host file or process error; a call may already have been made (see `attempts`) |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
 | `model_mismatch` | 4 | A model other than `--reported-model` answered |
 | `cleanup_failed`, `interrupted` | 4 | A container may still be running; `detail` names it |
