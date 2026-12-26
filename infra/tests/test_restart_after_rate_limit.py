@@ -181,11 +181,11 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
-    def run_in_process(self, module, now, provider='cursor'):
+    def run_in_process(self, module, now, provider='cursor', stderr=None):
         """One pass inside this process, so a test can replace one of the script's functions."""
         argv = ['--provider', provider, '--state-dir', str(self.state_dir),
                 '--project-directory', str(self.root / 'checkout')]
-        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr'):
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr', stderr or StringIO()):
             return module.main(argv, now=now)
 
     def calls(self, start=0):
@@ -542,6 +542,46 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.run_pass(NOW)
                 self.assert_owner(incident, 'containment is unproven')
                 self.assertEqual(self.commands(), ['status'])
+
+    def test_hold_the_guard_is_still_recording_is_judged_on_the_next_pass(self):
+        # The guard publishes the hold, stops the workers (1.5 seconds at most), then records reaped_all true.
+        for at in (NOW - 59, NOW + 60):
+            with self.subTest(at=at):
+                self.setUp()
+                incident = self.marker(reaped_all=False, at=at)
+                self.cursor(100, NOW + HOUR)
+                result = self.run_pass(NOW)  # Lands between the guard's two records.
+                self.assertIn(f'incident {incident}: the guard recorded this stop seconds ago', result.stderr)
+                self.assertEqual(self.commands(), ['status'])
+                self.assertFalse((self.state_dir / 'state.json').exists())  # No verdict saved,
+                self.assertEqual(self.notices(), [])                        # and none sent.
+                self.rewrite_marker(reaped_all=True)
+                self.run_pass(NOW + 300)
+                self.assertEqual(self.stage(incident), 'waiting')
+                self.assertEqual(self.commands(), ['status', 'status', 'quota'])
+        # Workers the guard could not stop: the next pass hands the hold to the owner.
+        self.setUp()
+        incident = self.marker(reaped_all=False, at=NOW - 59)
+        self.cursor(100, NOW + HOUR)
+        self.run_pass(NOW)
+        self.run_pass(NOW + 300)
+        self.assert_owner(incident, 'containment is unproven')
+        self.assertEqual(self.commands(), ['status', 'status'])
+        # Nothing else waits a pass: an older record, another value, another class or marker, a bad time.
+        cases = ((dict(reaped_all=False, at=NOW - 60), 'containment is unproven'),
+                 (dict(reaped_all=None, at=NOW - 5), 'containment is unproven'),
+                 (dict(reaped_all=False, at=NOW + 61), 'containment is unproven'),
+                 (dict(reaped_all=False, at='just now'), 'containment is unproven'),
+                 (dict(reaped_all=False, at=NOW - 5, kind='gate_infrastructure', provider=None),
+                  'is not a provider stop'),
+                 (dict(reaped_all=False, at=NOW - 5, name='inflight'), 'retained in inflight'))
+        for marker, text in cases:
+            with self.subTest(marker=marker):
+                self.setUp()
+                incident = self.marker(**marker)
+                self.cursor(100, NOW + HOUR)
+                self.run_pass(NOW)
+                self.assert_owner(incident, text)
 
     def test_hold_recorded_for_another_provider_goes_to_the_owner(self):
         incident = self.marker()  # Today's guard records 'cursor' on every CLI exit, whatever the profile.
@@ -1102,11 +1142,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 raise OSError('disk full')
             save(path, state)
 
-        argv = ['--provider', 'cursor', '--state-dir', str(self.state_dir),
-                '--project-directory', str(self.root / 'checkout')]
-        with patch.dict(os.environ, self.env, clear=True), patch.object(module, 'save_state', fail_the_charge), \
-                patch.object(sys, 'stderr'):
-            self.assertEqual(module.main(argv, now=NOW + HOUR + 60), 1)
+        with patch.object(module, 'save_state', fail_the_charge):
+            self.assertEqual(self.run_in_process(module, NOW + HOUR + 60), 1)
         self.assertEqual(self.commands(), ['status', 'quota', 'status', 'quota'])  # No clear without the charge.
         self.assertEqual((self.stage(incident), self.state()['resume_counts']), ('waiting', {}))
         self.assertTrue(self.held())
@@ -1206,12 +1243,10 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         incident = self.marker()
         self.cursor(40, NOW + HOUR)
         module = load_script()
-        argv = ['--provider', 'cursor', '--state-dir', str(self.state_dir),
-                '--project-directory', str(self.root / 'checkout')]
-        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr') as stderr, \
-                patch.object(module, 'notify_owner') as notify:
+        stderr = StringIO()
+        with patch.object(module, 'notify_owner') as notify:
             for later in (0, 300, 600):
-                self.assertEqual(module.main(argv, now=NOW + later), 0)
+                self.assertEqual(self.run_in_process(module, NOW + later, stderr=stderr), 0)
         self.assertEqual(notify.call_count, 1)
         state_dir, name, message = notify.call_args.args
         self.assertEqual(state_dir, self.state_dir)
@@ -1219,17 +1254,14 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertIn(f'incident {incident}: not a confirmed rate limit', message)
         # With the function replaced, nothing else told the owner.
         self.assertEqual(self.notices(), [])
-        self.assertNotIn('OWNER', ''.join(str(call) for call in stderr.mock_calls))
+        self.assertNotIn('OWNER', stderr.getvalue())
 
     def test_crash_between_the_decision_and_its_notice_still_notifies_once(self):
         incident = self.marker()
         self.cursor(40, NOW + HOUR)
         module = load_script()
-        argv = ['--provider', 'cursor', '--state-dir', str(self.state_dir),
-                '--project-directory', str(self.root / 'checkout')]
-        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr'), \
-                patch.object(module, 'notify_owner', side_effect=OSError('killed')):
-            self.assertEqual(module.main(argv, now=NOW), 1)
+        with patch.object(module, 'notify_owner', side_effect=OSError('killed')):
+            self.assertEqual(self.run_in_process(module, NOW), 1)
         self.assertEqual((self.stage(incident), self.state()['incidents'][incident]['notified']), ('owner', False))
         self.assertEqual(self.notices(), [])
         self.cursor(100, NOW + HOUR)  # The saved decision stands; quota is not read again.
@@ -1389,8 +1421,29 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                       section)
         self.assertIn('restart-after-rate-limit/same-account-cursor', section)
         self.assertIn('Without a valid record for its `--provider` the script reads no quota', section)
+        # The rules Part 4 does not ask for are named as this script's own choices.
+        self.assertIn('**Rules beyond Part 4:**', section)
+        self.assertIn('Each can only leave a hold with the owner', section)
         # Today's guard never records a Claude CLI exit as Claude's.
         self.assertIn('needs a guard that records provider `claude`', section)
+
+    def test_script_docstring_names_each_rule_beyond_the_plan_as_its_own_choice(self):
+        heading, rules = ' '.join(load_script().__doc__.split()).split('Rules beyond Part 4. ')
+        self.assertIn('Rules: Part 4 of docs/plans/2026-12-25-haiku-contingency.md', heading)
+        self.assertIn('The plan does not ask for these.', rules)
+        self.assertIn('can only leave a hold with the owner, never resume one the plan keeps held', rules)
+        for rule in ('Only a hold of class `cli_exit_failure` or `worker_wall_time_exceeded`, alone,',
+                     'is left to the next pass',
+                     'first seen more than 15 minutes after the guard recorded it',
+                     '`STATE_DIR/same-account-PROVIDER`',
+                     'A run under another `--provider` hands it to the owner',
+                     'share one budget of two resumes',
+                     'A failed or interrupted resume keeps its count and is never repeated',
+                     'A handover to the owner is final',
+                     'present again after the script finished with it',
+                     'While `STATE_DIR/pause` exists the script clears and resumes nothing',
+                     'no usable answer for 15 minutes, the owner is told once'):
+            self.assertIn(rule, rules)
 
 
 if __name__ == '__main__':

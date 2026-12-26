@@ -6,14 +6,20 @@ docs/plans/2026-12-25-haiku-contingency.md. It reaches the factory only through
 `cursor-guard status`, `cursor-guard clear` and `gc resume`, and makes no quota
 or model call unless the guard reports a stop.
 
-Where Part 4 leaves a case open, the script takes the reading that leaves the
-factory held and tells the owner:
+Rules beyond Part 4. The plan does not ask for these. Each is a deliberate choice
+that can only leave a hold with the owner, never resume one the plan keeps held.
+Its cost is a restart that a person does by hand.
 
 - Only a hold of class `cli_exit_failure` or `worker_wall_time_exceeded`, alone,
-  with complete evidence and `reaped_all: true`, can be a rate limit. Any other
-  class, a second marker or unproven containment goes to the owner unread.
+  with complete evidence and `reaped_all: true`, can be a rate limit: Part 4
+  names an exit and a hang as the ways a limit may show, and the guard's `clear`
+  refuses unproven containment. Any other class, a second marker or unproven
+  containment goes to the owner unread. A hold the guard recorded under a
+  minute ago, with `reaped_all` still false, is left to the next pass instead:
+  the guard may still be stopping its workers.
 - The quota reading must explain the stop: a hold first seen more than 15
-  minutes after the guard recorded it goes to the owner, whatever the quota says.
+  minutes after the guard recorded it goes to the owner, whatever the quota
+  says. A rate limit the Mac slept through is therefore restarted by hand.
 - The quota reading must be the factory account's. The quota commands report
   this host's login, and the script cannot see the factory's. It reads quota only
   while `STATE_DIR/same-account-PROVIDER` holds the UTC time at which the
@@ -25,12 +31,17 @@ factory held and tells the owner:
   task can pass its cap by being unnamed. The script never lowers a count.
 - A resume is counted before `clear` runs. A failed or interrupted resume keeps
   its count and is never repeated.
-- A reset more than 6 hours away is handed to the owner for good: the host
-  session may start runs on the other profile, so the script does not resume later.
+- A handover to the owner is final: the script never acts on that hold again,
+  even once quota is back, because every hold it does not resume needs a person.
+  That includes a reset more than 6 hours away, where the host session may start
+  runs on the other profile, and one unreadable quota reading at the reset time.
 - A hold that is present again after the script finished with it (a restored
   snapshot) goes to the owner.
-- While `STATE_DIR/pause` exists the script clears and resumes nothing.
-- If `cursor-guard status` gives no usable answer for 15 minutes, the owner is told once.
+- While `STATE_DIR/pause` exists the script clears and resumes nothing. The
+  script cannot tell a guard hold from an operator's `gc suspend`.
+- If `cursor-guard status` gives no usable answer for 15 minutes, the owner is
+  told once, since no hold can be seen meanwhile. A container stopped on purpose
+  produces the same notice.
 """
 
 import argparse
@@ -55,6 +66,8 @@ FAR_RESET_SECONDS = 6 * 3600
 STALE_STOP_SECONDS = 15 * 60
 # How far the guard's clock in the container may run ahead of this host's.
 CLOCK_SKEW_SECONDS = 60
+# How long after recording a stop the guard may still be stopping its workers. Its own limit is 1.5 seconds.
+LATCH_SETTLE_SECONDS = 60
 # How long `cursor-guard status` may go unanswered before the owner is told.
 GUARD_SILENCE_SECONDS = 15 * 60
 # Switching rule 6: Haiku dispatch pauses at this share of the Claude week.
@@ -63,6 +76,8 @@ CLAUDE_WEEKLY_PAUSE_PERCENT = 75
 RATE_LIMIT_CLASSES = ('cli_exit_failure', 'worker_wall_time_exceeded')
 # Budget shared by every stop whose incident names no task, so the cap still holds.
 UNIDENTIFIED_TASK = 'unidentified-task'
+# Start of the key of a marker with no readable incident ID. The underscore keeps it apart from every ID.
+UNIDENTIFIED_PREFIX = 'unidentified_'
 
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CURSOR_USAGE_COMMAND = ['cursor-agent', 'usage', '--json']
@@ -271,12 +286,17 @@ def marker_key(marker):
     value = marker.get('id')
     if isinstance(value, str) and re.fullmatch(INCIDENT_ID, value):
         return value
-    return 'unidentified_' + marker['guard']  # The underscore keeps it apart from every incident ID.
+    return UNIDENTIFIED_PREFIX + marker['guard']
+
+
+def unidentified(key):
+    """Whether the key stands for a marker with no readable incident ID."""
+    return key.startswith(UNIDENTIFIED_PREFIX)
 
 
 def running_worker(marker):
     return (marker['guard'] == 'inflight' and marker.get('class') == 'reservation'
-            and marker.get('overdue') is False and not marker_key(marker).startswith('unidentified_'))
+            and marker.get('overdue') is False and not unidentified(marker_key(marker)))
 
 
 def task_key(marker):
@@ -286,7 +306,7 @@ def task_key(marker):
 
 def unconfirmable(marker, sole_hold, provider):
     """Why this stop can never be confirmed as a rate limit, or None if the quota data decides."""
-    if marker_key(marker).startswith('unidentified_'):
+    if unidentified(marker_key(marker)):
         return f'the guard reports incomplete evidence for its {marker["guard"]} marker'
     if marker['guard'] == 'inflight':
         if marker.get('class') == 'reservation':
@@ -301,6 +321,21 @@ def unconfirmable(marker, sole_hold, provider):
     if marker.get('provider') not in (None, provider):
         return f'the guard recorded provider {label(marker.get("provider"))}, not {provider}'
     return None
+
+
+def still_latching(marker, now):
+    """Whether the guard recorded this stop seconds ago and may not have finished stopping its workers.
+
+    The guard publishes a hold with `reaped_all: false`, stops the worker processes, then
+    records `reaped_all: true`. A verdict on the first of those records would be final, so a
+    pass that may have landed between them leaves the hold to the next pass.
+    """
+    try:
+        age = now - utc_epoch(marker.get('at'))
+    except ValueError:
+        return False
+    return (marker['guard'] == 'hold' and marker.get('class') in RATE_LIMIT_CLASSES
+            and marker.get('reaped_all') is False and -CLOCK_SKEW_SECONDS <= age < LATCH_SETTLE_SECONDS)
 
 
 def stale_stop(marker, now):
@@ -432,13 +467,12 @@ class Run:
                                         'Check the city and finish or abandon the resume by hand.')
             elif key in present:
                 continue
-            elif key.startswith('unidentified_'):
+            elif unidentified(key):
                 # Forget the occurrence so the next one is reported, but not before its notice is out.
                 if incident['stage'] != 'owner' or incident['notified']:
                     del self.incidents[key]
                     self.save()
-            elif incident['stage'] == 'waiting' and not any(
-                    other.startswith('unidentified_') for other in present):
+            elif incident['stage'] == 'waiting' and not any(unidentified(other) for other in present):
                 # An unreadable marker may be this very hold, so only a readable answer closes it.
                 incident['stage'] = 'closed'
                 self.save()
@@ -578,7 +612,11 @@ class Run:
         sole_hold = complete and len(markers) == 1 and markers[0]['guard'] == 'hold'
         for key, marker in present.items():
             if key not in self.incidents:
-                self.first_sight(key, marker, sole_hold)
+                if still_latching(marker, self.now):
+                    self.log(f'incident {key}: the guard recorded this stop seconds ago and has not yet '
+                             'recorded its workers stopped; left for the next pass')
+                else:
+                    self.first_sight(key, marker, sole_hold)
             elif self.incidents[key]['stage'] == 'waiting':
                 self.after_reset(key, marker, sole_hold)
             elif self.incidents[key]['stage'] in ('resumed', 'closed'):
