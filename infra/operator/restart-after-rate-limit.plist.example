@@ -14,6 +14,10 @@
   composer-pilot-v1, claude for haiku-pilot-v1). Replace /ABSOLUTE/PATH/TO/HOME with
   the home directory. PATH must find docker and that provider's host CLI; on this
   host both CLIs are in ~/.local/bin.
+
+  The job confirms no stop until the state directory holds the same-account
+  record for this provider. Write it only after checking that this host and the
+  factory are signed in to the same account (runbook, "Same account").
 -->
 <plist version="1.0">
 <dict>

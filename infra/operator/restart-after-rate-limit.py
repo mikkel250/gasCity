@@ -14,6 +14,11 @@ factory held and tells the owner:
   class, a second marker or unproven containment goes to the owner unread.
 - The quota reading must explain the stop: a hold first seen more than 15
   minutes after the guard recorded it goes to the owner, whatever the quota says.
+- The quota reading must be the factory account's. The quota commands report
+  this host's login, and the script cannot see the factory's. It reads quota only
+  while `STATE_DIR/same-account-PROVIDER` holds the UTC time at which the
+  operator checked that both use one account. With no valid record, or one
+  removed or rewritten since a stop was confirmed, the hold goes to the owner.
 - An incident belongs to the provider whose quota confirmed it. A run under
   another `--provider` hands it to the owner.
 - Stops for which the guard names no task share one budget of two resumes, so no
@@ -198,6 +203,23 @@ QUOTA_READERS = {'cursor': cursor_quota, 'claude': claude_quota}
 QUOTA_COMMANDS = {'cursor': CURSOR_USAGE_COMMAND, 'claude': CLAUDE_PROBE_COMMAND}
 
 
+def same_account_check(path, now):
+    """When the operator recorded that this host and the factory use the same account, or None.
+
+    Both quota readers report the account this host is signed in to. The factory signs in
+    separately, and nothing this script may run shows which account that is. So a quota
+    reading is evidence about a factory stop only while the operator's record says the two
+    are the same account. The record is one line: the UTC time of that check.
+    """
+    try:
+        checked = path.read_text(encoding='utf-8').strip()
+        if utc_epoch(checked) > now + CLOCK_SKEW_SECONDS:
+            return None
+    except (OSError, ValueError):
+        return None
+    return checked
+
+
 def exhausted_reset(windows, now):
     """The latest reset among exhausted windows, or None if no window is exhausted."""
     resets = [reset for _, used, reset in windows if used >= 100]
@@ -320,6 +342,7 @@ def load_state(path):
             utc_epoch(incident.get('first_seen'))
             if incident.get('stage') == 'waiting':
                 utc_epoch(incident.get('reset_at'))
+                utc_epoch(incident.get('account_check'))
     except (ValueError, RecursionError, AttributeError):
         valid = False
     if not valid:
@@ -361,6 +384,7 @@ class Run:
         self.state_dir = state_dir
         self.state_path = state_dir / 'state.json'
         self.pause_path = state_dir / 'pause'
+        self.account_path = state_dir / f'same-account-{provider}'
         self.factory = factory
         self.provider = provider
         self.now = now
@@ -426,7 +450,12 @@ class Run:
     def first_sight(self, key, marker, sole_hold):
         """Newly held: read quota once; save the cause, reset time and incident ID."""
         cause = unconfirmable(marker, sole_hold, self.provider) or stale_stop(marker, self.now)
-        reset = None
+        check = reset = None
+        if cause is None:
+            check = same_account_check(self.account_path, self.now)
+            if check is None:
+                cause = (f'no valid {self.account_path} records that this host and the factory use the same '
+                         f'{self.provider} account, so quota data read here cannot confirm the stop')
         if cause is None:
             self.save()  # A state file that cannot be written must stop the pass before the provider is called.
             try:
@@ -437,7 +466,7 @@ class Run:
                 cause = f'{self.provider} quota data is unreadable ({error})'
         self.incidents[key] = {
             'task': task_key(marker), 'class': label(marker.get('class')), 'first_seen': utc_text(self.now),
-            'provider': self.provider,
+            'provider': self.provider, 'account_check': check,
             'cause': 'rate_limit' if cause is None else cause,
             'reset_at': None if reset is None else utc_text(reset),
             'stage': 'waiting', 'notice': None, 'notified': False}
@@ -454,6 +483,9 @@ class Run:
         if incident['provider'] != self.provider:
             return self.hand_to_owner(key, f'confirmed as a {incident["provider"]} rate limit, but this job now '
                                            f'runs with --provider {self.provider}. Left held.')
+        if same_account_check(self.account_path, self.now) != incident['account_check']:
+            return self.hand_to_owner(key, f'{self.account_path} is missing or has changed since this stop was '
+                                           'confirmed, so the quota data may be another account\'s. Left held.')
         if self.now < utc_epoch(incident['reset_at']) + RESET_MARGIN_SECONDS:
             return
         if self.paused():

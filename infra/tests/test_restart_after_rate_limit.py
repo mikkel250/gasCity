@@ -92,6 +92,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.faults()
         self.cursor(12.5, NOW + 20 * 24 * HOUR)
         self.claude()
+        for provider in ('cursor', 'claude'):
+            self.same_account(provider)
         # Only the fakes are on PATH. The extra variables must never reach a child command.
         self.env = {'PATH': str(self.bin), 'HOME': str(self.root), 'TMPDIR': str(self.root),
                     'COMPOSE_PROJECT_NAME': 'rehearsal', 'COMPOSE_FILE': 'other.yaml',
@@ -131,6 +133,12 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                   {'type': 'result', 'result': 'private reply'}]
         stdout = ''.join(json.dumps(event, ensure_ascii=False) + '\n' for event in events) if raw is None else raw
         (self.root / 'claude.json').write_text(json.dumps({'exit': exit_code, 'stdout': stdout}))
+
+    def same_account(self, provider, checked=NOW - 24 * HOUR):
+        """Save the operator's record that this host and the factory use the same account."""
+        self.state_dir.mkdir(mode=0o700, exist_ok=True)
+        text = utc(checked) if isinstance(checked, int) else checked
+        (self.state_dir / f'same-account-{provider}').write_text(text + '\n')
 
     def marker(self, name='hold', kind='cli_exit_failure', provider=TODAYS_GUARD, task='C1', reaped_all=True,
                incarnation=None, deadline=100, at=NOW - 60):
@@ -686,6 +694,57 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.setUp()
                 self.confirmed_stop(at=at)
 
+    def test_quota_is_no_evidence_without_a_record_that_host_and_factory_use_one_account(self):
+        # The quota commands report this host's login; the factory's login may be another account.
+        cases = (None,                 # Never recorded.
+                 '',
+                 'yes',
+                 '2026-13-45T99:99:99Z',
+                 utc(NOW + 61))        # A check dated after this pass.
+        for provider in ('cursor', 'claude'):
+            for record in cases:
+                with self.subTest(provider=provider, record=record):
+                    self.setUp()
+                    (self.state_dir / f'same-account-{provider}').unlink()  # The other provider's stays.
+                    if record is not None:
+                        self.same_account(provider, record)
+                    incident = self.marker(provider=provider)
+                    self.cursor(100, NOW + HOUR)
+                    self.claude(five=(1.0, NOW + HOUR))
+                    self.run_pass(NOW, provider)
+                    self.assert_owner(incident, f'not a confirmed rate limit: no valid {self.state_dir}/'
+                                                f'same-account-{provider} records')
+                    self.assertIn(f'use the same {provider} account', self.notices()[0])
+                    self.assertEqual(self.commands(), ['status'])  # No quota read and no model call.
+                    self.same_account(provider)  # Recording the check later does not reopen the hold.
+                    self.run_pass(NOW + 300, provider)
+                    self.assertEqual((self.stage(incident), self.commands()), ('owner', ['status', 'status']))
+        self.setUp()
+        self.same_account('cursor', NOW + 60)  # Within the allowance for the two clocks.
+        incident = self.confirmed_stop()
+        self.assertEqual(self.state()['incidents'][incident]['account_check'], utc(NOW + 60))
+
+    def test_account_record_removed_or_replaced_while_waiting_sends_the_hold_to_the_owner(self):
+        # The confirmation rests on the check that was on record when the quota was read.
+        changes = (lambda: (self.state_dir / 'same-account-cursor').unlink(),
+                   lambda: self.same_account('cursor', NOW + 120),
+                   lambda: self.same_account('cursor', 'yes'))
+        for change in changes:
+            with self.subTest(change=change):
+                self.setUp()
+                incident = self.confirmed_stop()
+                self.assertEqual(self.state()['incidents'][incident]['account_check'], utc(NOW - 24 * HOUR))
+                change()
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                before = len(self.calls())
+                self.run_pass(NOW + 300)  # Told at once, not at the reset time.
+                self.assert_owner(incident, 'same-account-cursor is missing or has changed since this stop was '
+                                            'confirmed')
+                self.assertEqual(self.commands(before), ['status'])
+                self.same_account('cursor')  # Putting the old record back does not reopen the hold.
+                self.run_pass(NOW + HOUR + 60)
+                self.assertEqual((self.stage(incident), self.held()), ('owner', True))
+
     def test_hold_present_again_after_the_script_finished_with_it_goes_to_the_owner(self):
         # A snapshot taken while held, restored later, brings the hold back under the same incident ID.
         for finished in ('resumed', 'closed'):
@@ -1111,6 +1170,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident], stage='new')})).encode(),
             json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident], reset_at=None)})).encode(),
             json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident], provider='openai')})).encode(),
+            json.dumps(dict(state, incidents={incident: dict(state['incidents'][incident],
+                                                             account_check=None)})).encode(),
             json.dumps(dict(state, guard_silent={'since': 'yesterday', 'notified': False})).encode(),
             json.dumps(dict(state, guard_silent={'since': utc(NOW)})).encode(),
             json.dumps({key: state[key] for key in ('version', 'incidents')}).encode(),
@@ -1166,9 +1227,11 @@ class RestartAfterRateLimitTest(unittest.TestCase):
     def test_script_run_directly_uses_the_real_clock(self):
         command = [sys.executable, '-I', str(SCRIPT), '--provider', 'cursor', '--state-dir', str(self.state_dir),
                    '--project-directory', str(self.root / 'checkout')]
+        shutil.rmtree(self.state_dir)  # The script creates its own state directory.
         healthy = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                  timeout=120)
         self.assertEqual((healthy.returncode, healthy.stdout, healthy.stderr), (0, '', ''))
+        self.same_account('cursor', int(time.time()) - 60)
         incident = self.marker(at=int(time.time()))
         reset = int(time.time()) + HOUR
         self.cursor(100, reset)
@@ -1205,6 +1268,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertEqual(arguments[3], '--provider')
         self.assertIn(arguments[4], ('cursor', 'claude'))
         self.assertEqual(set(job['EnvironmentVariables']), {'PATH'})
+        self.assertIn('same-account', PLIST.read_text(encoding='utf-8'))
         # Where this host keeps cursor-agent and claude.
         self.assertIn('/ABSOLUTE/PATH/TO/HOME/.local/bin', job['EnvironmentVariables']['PATH'].split(':'))
 
@@ -1222,6 +1286,11 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         # The stop procedure pauses the job, which cannot tell a guard hold from `gc suspend`.
         stop = next(line for line in runbook.splitlines() if line.startswith('**Stop and verify.**'))
         self.assertIn('touch ~/.local/state/gascity/restart-after-rate-limit/pause', stop)
+        # Quota read on this host is evidence only if the factory uses the same account.
+        self.assertIn('Before loading the job, and again after any change to the host login, the factory login',
+                      section)
+        self.assertIn('restart-after-rate-limit/same-account-cursor', section)
+        self.assertIn('Without a valid record for its `--provider` the script reads no quota', section)
         # Today's guard never records a Claude CLI exit as Claude's.
         self.assertIn('needs a guard that records provider `claude`', section)
 
