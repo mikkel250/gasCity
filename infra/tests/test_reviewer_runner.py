@@ -298,6 +298,17 @@ class RunnerTests(unittest.TestCase):
                          (2, 'cannot_review', 'unresolved_requirement', None))
         self.assertEqual(record['unresolved_requirements'], ['R2'])
 
+    def test_all_requirements_not_shown_is_not_a_clean_review(self):
+        unseen = fixture.answer()
+        for item in unseen['coverage']:
+            item.update(result='not_shown', code='', test='')
+        code, summary, record = self.run_review(step(json.dumps(unseen)))
+        self.assertEqual((code, summary['status'], summary['reason'], summary['verdict']),
+                         (2, 'cannot_review', 'unresolved_requirement', None))
+        self.assertEqual(record['unresolved_requirements'], fixture.REQUIREMENTS)
+        self.assertEqual(record['coverage'], unseen['coverage'])
+        self.assertEqual(len(self.review_calls()), 1)
+
     def run_main(self):
         """Run main() in this process, so that a fault can be injected into it."""
         arguments = self.command()[3:]  # without the interpreter, -I and the script

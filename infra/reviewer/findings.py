@@ -148,8 +148,8 @@ def check_coverage(output, requirements):
 def post_process(output, packet, sandbox):
     """Apply steps 3 to 7 to a validated output with complete coverage.
 
-    The verdict is None when a person must look: nothing requests changes, yet
-    a requirement is "not_met" and no standing finding names it.
+    The verdict is None when nothing requests changes but either all requirements
+    are "not_shown" or a requirement is "not_met" with no standing finding.
 
     `sandbox` follows repro.py, or is None when no sandbox is configured; a
     repro is then recorded as not run and the finding stands on its quote.
@@ -195,9 +195,12 @@ def post_process(output, packet, sandbox):
             # P0 and P1 wait for triage and the fix round, which record fixed or declined.
             disposition = {'state': 'pending', 'reason': ''}
         finding['disposition'] = disposition
-    # "not_met" that no standing finding explains contradicts a clean verdict.
-    unresolved = [item['requirement'] for item in output['coverage']
-                  if item['result'] == 'not_met' and item['requirement'] not in standing]
+    coverage = output['coverage']
+    if all(item['result'] == 'not_shown' for item in coverage):
+        unresolved = [item['requirement'] for item in coverage]
+    else:
+        unresolved = [item['requirement'] for item in coverage
+                      if item['result'] == 'not_met' and item['requirement'] not in standing]
     if any(f['requests_changes'] for f in findings):
         verdict = 'request_changes'
     else:
@@ -205,7 +208,7 @@ def post_process(output, packet, sandbox):
     return {
         'verdict': verdict,
         'unresolved_requirements': unresolved,
-        'coverage': output['coverage'],
+        'coverage': coverage,
         'findings': findings,
         'counts': {
             'reported': len(findings),

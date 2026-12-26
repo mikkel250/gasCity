@@ -53,7 +53,7 @@ The command prints one JSON line and writes `findings.json`, `stream-<n>.jsonl` 
 |---:|---|---|
 | 0 | `reviewed` | Verdict `no_changes_requested` |
 | 1 | `reviewed` | Verdict `request_changes`: a P0, or a P1 with confidence of at least 75, survived |
-| 2 | `cannot_review` | The packet is too large, the reviewer declined, or `unresolved_requirement`: a requirement is `not_met`, no standing finding names it and nothing requests changes. Flag for a human |
+| 2 | `cannot_review` | The packet is too large, the reviewer declined, or `unresolved_requirement`: nothing requests changes and either every requirement is `not_shown` or a `not_met` requirement has no standing finding. Flag for a human |
 | 3 | `review_failed` | No usable answer. `reason` says why |
 | 4 | `review_failed`, `stop: true` | Stop the whole run and keep the evidence: do not rerun or try another model |
 
