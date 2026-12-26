@@ -367,6 +367,20 @@
    "exit": 0,
    "stdout": "2026-03-01T10:00:00Z RECV W1 +5 5 0\n2026-03-01T10:00:00Z HOLD W1 0 5 5\n2026-03-01T10:00:01Z EXPIRE W1 0 5 0\n2026-03-01T10:00:01Z MOVE W1 -5 0 0\n2026-03-01T10:00:01Z MOVE W2 +5 5 0\n",
    "stderr": ""
+  },
+  {
+   "id": "no-stale-expiry-after-id-reuse",
+   "requirements": [
+    "R6",
+    "R7"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 2 W1 id=h1 ttl=1m\n2026-03-01T10:01:00Z HOLD AB-123 3 W1 id=h1\n2026-03-01T10:01:00Z RELEASE AB-123 3 W1 id=h1\n2026-03-01T10:01:00Z RELEASE AB-123 1 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "applied=4 diagnostics=1\n",
+   "stderr": "line 5: unknown hold \"h1\"\n"
   }
  ]
 }

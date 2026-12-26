@@ -391,6 +391,20 @@
    "exit": 1,
    "stdout": "applied=2 diagnostics=1\n",
    "stderr": "line 2: insufficient stock: AB-123 at W1 has 10 available, need 11\n"
+  },
+  {
+   "id": "rollback-restores-latest-event-line",
+   "requirements": [
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 1 W1\n2026-03-01T10:01:00Z ABORT\n2026-03-01T09:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=1\n",
+   "stderr": "line 5: timestamp before line 1\n"
   }
  ]
 }
