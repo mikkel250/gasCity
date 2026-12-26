@@ -1084,6 +1084,21 @@ class BoundaryTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.scan_reason(b'package main\n', text.encode()), 'secret_found')
 
+    def test_each_publisher_rule_refuses_a_value_no_other_rule_does(self):
+        # Letters in order: no rule but the named one refuses these, so each rule is shown to work alone.
+        letters, hex_letters = 'abcdefgh' * 8, 'abcdefab' * 8
+        for rule, text in (('url-credentials', 'https://user:password@example.invalid/repo'),
+                           ('url-credentials', 'git+ssh://user:password@example.invalid/repo'),
+                           # A scheme of any length: the pattern needs only its last character.
+                           ('url-credentials', 'a' + '0' * 40 + '://user:password@example.invalid'),
+                           ('cursor-key', 'crsr' + '_' + letters), ('cursor-key', 'key' + '_' + hex_letters),
+                           ('opaque-string', synthetic_token('alone')), (None, letters), (None, hex_letters),
+                           (None, 'https://example.invalid/a:b@c'), (None, 'https://user@example.invalid/'),
+                           (None, 'key' + '_' + hex_letters[:63]), (None, 'crsr' + '_' + letters[:31])):
+            with self.subTest(rule=rule, text=text):
+                self.assertEqual(pub.secret_rules.finding(f'x := "{text}"\n'.encode()), rule)
+                self.assertEqual(self.scan_reason(f'x := "{text}"\n'.encode()), 'secret_found' if rule else 1)
+
     def test_token_joined_to_a_path_or_an_identifier_is_refused(self):
         # `/`, `_` and `-` are token characters, so the neighbouring words join the token's run.
         token = synthetic_token('joined')
