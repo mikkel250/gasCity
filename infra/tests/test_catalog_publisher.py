@@ -1073,6 +1073,16 @@ class BoundaryTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.scan_reason(b'package main\n', text.encode()), 'secret_found')
 
+    def test_long_run_of_letters_does_not_stall_the_url_rule(self):
+        # One 64 KiB run cost over five seconds of CPU while the pattern spanned the whole scheme: every
+        # letter began a new scan to the end of the run. A file may hold one, and this runs on the host.
+        run = b'a' * pub.TEXT_LIMIT
+        start = time.process_time()
+        self.assertIsNone(pub.secret_rules.URL_CREDENTIALS.search(run))
+        self.assertLess(time.process_time() - start, 1)
+        self.assertIsNone(pub.secret_rules.finding(run))
+
+
     def test_publisher_rules_allow_verified_object_ids_and_ordinary_source(self):
         sha, tree = os.urandom(20).hex(), os.urandom(20).hex()  # Shaped like Git object IDs.
         commit = f'tree {tree}\nparent {sha}\nauthor A <a@example.invalid> 1 +0000\n\nAdd tests\n'.encode()

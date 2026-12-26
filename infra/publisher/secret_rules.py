@@ -6,8 +6,10 @@ from collections import Counter
 import math
 import re
 
-# scheme://user:password@host
-URL_CREDENTIALS = re.compile(rb'[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#@:]*:[^\s/?#@]+@')
+# scheme://user:password@host. Only the scheme's last character is matched: a
+# pattern that spans the whole scheme rescans a long run of letters from every
+# position, and this one refuses every URL that one would.
+URL_CREDENTIALS = re.compile(rb'[A-Za-z0-9+.-]://[^\s/?#@:]*:[^\s/?#@]+@')
 # Cursor documents its API keys as `crsr_` and 64 characters (API overview, read
 # December 25, 2026: https://cursor.com/docs/api). `key_` and 64 hex digits is
 # the older form named in the gate audit. Neither was read from a credential.
