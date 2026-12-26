@@ -139,6 +139,22 @@
    "exit": 0,
    "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"5\\\" bolts, zinc\"\n",
    "stderr": ""
+  },
+  {
+   "id": "leading-space-does-not-quote-field",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1 W1 note=\" x\"\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,1,0,0,0, x\n",
+   "stderr": ""
   }
  ]
 }
