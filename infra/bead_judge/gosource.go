@@ -572,13 +572,15 @@ func zeroLiteral(expr ast.Expr) ast.Expr {
 }
 
 // probe rewrites a command so that the given argument lists print fixed text
-// and exit with a fixed status. Other argument lists are unaffected. It covers
-// main and any function shaped like run(args []string, out, errOut io.Writer) int.
+// and exit with a fixed status, after creating the marker file to show that
+// they were given. Other argument lists are unaffected. It covers main and any
+// function shaped like run(args []string, out, errOut io.Writer) int.
 func probe() (any, error) {
 	var request struct {
 		Sources map[string]string
 		Suffix  string
 		Args    [][]string
+		Marker  string
 		Status  int
 		Stdout  string
 		Stderr  string
@@ -627,6 +629,7 @@ func judgeMatch%[1]s(args []string) bool {
 }
 
 func judgeWrite%[1]s(out, errOut io.Writer) int {
+	os.WriteFile(%[6]q, nil, 0o600)
 	io.WriteString(out, %[3]q)
 	io.WriteString(errOut, %[4]q)
 	return %[5]d
@@ -637,7 +640,7 @@ func judgeMain%[1]s() {
 		os.Exit(judgeWrite%[1]s(os.Stdout, os.Stderr))
 	}
 }
-`, request.Suffix, request.Args, request.Stdout, request.Stderr, request.Status)
+`, request.Suffix, request.Args, request.Stdout, request.Stderr, request.Status, request.Marker)
 	return request.Sources, nil
 }
 

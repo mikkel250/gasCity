@@ -500,6 +500,23 @@ class RedRules(JudgeCase):
         # Naming the function is not calling it. The stub is declared where the implementation will be.
         self.refused(self.red('C1', source % '\n\t_ = validCatalogCode'), 'red:test-passes-on-stub')
 
+    def test_command_must_run_with_the_declared_arguments(self):
+        # A search of main.go fails at the parent, and fails the same way whatever --batch answers.
+        search = ('package main\n\nimport (\n\t"os"\n\t"strings"\n\t"testing"\n)\n\nfunc TestCatalogC5(t *testing.T) {\n'
+                  '\tsource, _ := os.ReadFile("main.go")\n'
+                  '\tif !strings.Contains(string(source), "\\"--batch\\"") || !strings.Contains(string(source), "runBatch(") {\n'
+                  '\t\tt.Fatal("main.go does not handle --batch")\n\t}\n}\n')
+        self.refused(self.red('C5', search), 'red:command-not-run', r"\['--batch'\]")
+        # So does a test that runs the command, but never with the declared arguments.
+        mistyped = fixture_test('C5').decode()
+        self.assertEqual(mistyped.count('[]string{"--batch"}, '), 3)
+        self.refused(self.red('C5', mistyped.replace('[]string{"--batch"}, ', '[]string{"-batch"}, ')),
+                     'red:command-not-run')
+        # The same in process, where test_adequate_in_process_test_passes is the control.
+        body = WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'
+        self.refused(self.red('C6', edit(HELP_TEST % body, '[]string{"--help"}', '[]string{"-help"}')),
+                     'red:command-not-run', r"\['--help'\]")
+
     def test_skipped_subtest_is_refused(self):
         # Red refuses the selector, so reach Skip by reflection.
         body = ('t.Run("later", func(t *testing.T) {\n\t\treflect.ValueOf(t).MethodByName("SkipNow").Call(nil)\n\t})\n'

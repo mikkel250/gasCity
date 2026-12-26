@@ -736,7 +736,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 catalog_changes.add(flag)
         if changes and bead['red']['missing_symbols']:
             # At red the judge stubs the missing symbol, so the planned test fails whatever the command
-            # answers, and a test that never runs the command would pass.
+            # answers, and a test that runs the command and ignores its answer would pass.
             raise ValueError(f'{bead_id}: a bead with cli_changes cannot have red.missing_symbols; '
                              'put the command change in its own bead')
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')

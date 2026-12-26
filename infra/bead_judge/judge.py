@@ -613,7 +613,7 @@ class Judge:
             raise Infrastructure('input:plan', 'the judge checks one changed argument list per bead')
         if self.bead['cli_changes'] and self.bead['red']['missing_symbols']:
             # At red the missing symbol is a stub, so the planned test fails whatever the command answers,
-            # and a test that never runs the command would pass.
+            # and a test that runs the command and ignores its answer would pass.
             raise Infrastructure('input:plan', 'the judge checks no command change in a bead with missing symbols')
         self.test_file, = self.bead['test_files']
         self.declared = {entry['path'] for entry in self.bead['files']}
@@ -896,15 +896,18 @@ class Judge:
         return None
 
     def rejects_wrong_commands(self, stubs):
-        """Require a planned test to fail on each of three answers no command should give."""
+        """Require a planned test to run the command and fail, on each of three answers no command should give."""
         nonce = secrets.token_hex(16)
         sources = {path: self.parent.files[path].decode('ascii') for path in self.parent.go
                    if '/' not in path and not path.endswith('_test.go')}
         status = secrets.randbelow(50) + 64
         for rule, answer in (('stdout', (0, nonce + '\n', '')), ('stderr', (0, '', nonce + '\n')),
                              ('status', (status, '', ''))):
+            # The modified command creates this file, outside the checkout, when it gives the wrong answer.
+            marker = self.scratch(f'ran-{rule}') / 'marker'
             probe = self.helper('probe', {'sources': sources, 'suffix': nonce, 'args': self.bead['cli_changes'],
-                                          'status': answer[0], 'stdout': answer[1], 'stderr': answer[2]})
+                                          'marker': str(marker), 'status': answer[0], 'stdout': answer[1],
+                                          'stderr': answer[2]})
             modified = {path: source.encode() for path, source in probe.items()}
             replaced = replace(self.tests, files={**self.tests.files, **modified})
             source = self.export(replaced, f'wrong-{rule}', stubs)
@@ -917,6 +920,10 @@ class Judge:
                 # A test that was stopped did not reject the answer, whatever it reported first.
                 raise Quality('red:test-timeout' if suite.timed_out else 'red:test-killed', suite.abnormal,
                               suite.output)
+            if not marker.exists():
+                # Whatever failed, it was not this answer: a search of the source text fails the same way.
+                raise Quality('red:command-not-run',
+                              f'no planned test ran the command with {self.bead["cli_changes"]}', suite.output)
             if not suite.tests('fail') & self.planned:
                 raise Quality('red:test-accepts-wrong-output',
                               f'no planned test failed when {self.bead["cli_changes"]} gave a wrong {rule}',
