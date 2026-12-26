@@ -536,7 +536,11 @@ class CatalogTests(CatalogFixture):
 
     def test_plan_must_match_its_digest_and_be_one_the_publisher_can_enforce(self):
         self.refused_batch('plan_mismatch', '--plan-sha256', '1' * 64)
-        bead = self.plan['beads'][0]
+        bead, *rest = self.plan['beads']
+
+        def many(count):
+            return [dict(path='b1.go'), *(dict(path=f'x{n}.go') for n in range(count - 1))]
+
         for name, change in (
                 ('not ready', dict(status='blocked')), ('schema 1', dict(schema=1)), ('other base', dict(base_commit='1' * 40)),
                 ('four beads', dict(beads=self.plan['beads'][:4])),
@@ -551,10 +555,27 @@ class CatalogTests(CatalogFixture):
                                                *self.plan['beads'][1:]])),
                 ('seed test file', dict(beads=[dict(bead, test_files=['main_test.go']), *self.plan['beads'][1:]])),
                 ('control test name', dict(beads=[dict(bead, test_files=[pub.CONTROL_TEST]),
-                                                  *self.plan['beads'][1:]]))):
+                                                  *self.plan['beads'][1:]])),
+                ('test file without the suffix', dict(beads=[dict(bead, test_files=['b1_checks.go']), *rest])),
+                ('bead ID with other characters', dict(beads=[dict(bead, id='B1 | x'), *rest])),
+                ('test file of another bead', dict(beads=[bead, dict(rest[0], test_files=['b1_test.go']), *rest[1:]])),
+                ('no files', dict(beads=[dict(bead, files=[]), *rest])),
+                ('file listed twice', dict(beads=[dict(bead, files=[dict(path='b1.go'), dict(path='b1.go')]), *rest])),
+                ('one path too many', dict(beads=[dict(bead, files=many(pub.MAX_PATHS - 11)), *rest]))):
             with self.subTest(name=name):
                 self.refused_batch('invalid_plan', plan=self.plan | change)
         self.sandbox.assert_not_called()
+        # Three seed files, five test files and b2.go to b5.go leave room for twelve more paths.
+        at_limit = self.plan | dict(beads=[dict(bead, files=many(pub.MAX_PATHS - 12)), *rest])
+        self.assertEqual(self.run_batch(plan=at_limit)['reason'], 'pass')
+
+    def test_plan_larger_than_the_limit_is_refused_whatever_its_digest(self):
+        size = len(json.dumps(self.plan).encode())
+        with mock.patch.object(pub, 'PLAN_LIMIT', size - 1):
+            self.refused_batch('invalid_plan')
+        self.sandbox.assert_not_called()
+        with mock.patch.object(pub, 'PLAN_LIMIT', size):
+            self.assertEqual(self.run_batch()['reason'], 'pass')
 
     def test_real_catalog_plan_is_one_the_publisher_can_enforce(self):
         path = ROOT / 'infra/planner/catalog-batch-v2.json'
@@ -795,9 +816,16 @@ class CatalogTests(CatalogFixture):
         self.sandbox.assert_not_called()
 
     def test_batch_options_are_refused_on_the_rehearsal_target(self):
+        options, tip = ('--plan', '--plan-sha256', '--chain', '--lineage', '--run-id'), self.commits[-1]['commit']
         with mock.patch.dict(pub.TARGETS, {self.base: dataclasses.replace(self.target, batch=False)}):
-            self.refused_batch('invalid_arguments', '--approved', self.commits[-1]['commit'])
-        self.sandbox.assert_not_called()
+            self.refused_batch('invalid_arguments', '--approved', tip)
+            for option in options:
+                with self.subTest(option=option):
+                    self.refused_batch('invalid_arguments', '--approved', tip,
+                                       omit=[other for other in options if other != option])
+            self.sandbox.assert_not_called()
+            # With none of them the call passes the argument check; this batch is not the rehearsal's one commit.
+            self.refused_batch('unapproved_history', '--approved', tip, omit=options)
 
 
 class BoundaryTests(unittest.TestCase):
