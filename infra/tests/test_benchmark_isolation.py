@@ -110,9 +110,25 @@ def admitted_by_ignore(text, paths):
 
 
 def compose_contexts(text):
-    """Returns the build context values of a Compose file: context, the short build form and additional contexts."""
+    """Reads block-style Compose contexts; rejects constructs that could hide a context from the scan."""
     contexts, extra_indent = [], None
-    for raw in text.splitlines():
+
+    def unsupported(number):
+        raise ValueError(f'line {number}: build context cannot be resolved from unsupported Compose syntax')
+
+    def add_context(value, number):
+        if value in ('!reset null', 'null', '~'):
+            return
+        if not value or value[0] in '{[&*|>!':
+            unsupported(number)
+        if value[0] in '\"\'':
+            quote = value[0]
+            if len(value) < 2 or not value.endswith(quote) or quote in value[1:-1] or '\\' in value:
+                unsupported(number)
+            value = value[1:-1]
+        contexts.append(value)
+
+    for number, raw in enumerate(text.splitlines(), 1):
         line = raw.split(' #')[0].rstrip()
         if not line.strip() or line.lstrip().startswith('#'):
             continue
@@ -120,16 +136,29 @@ def compose_contexts(text):
         entry = line.strip().removeprefix('- ')
         if extra_indent is not None:
             if indent > extra_indent:
-                contexts.append(re.split(r'[:=]\s*', entry, maxsplit=1)[-1])
+                parts = re.split(r'=\s*' if line.lstrip().startswith('- ') else r':\s*', entry, maxsplit=1)
+                if len(parts) != 2:
+                    unsupported(number)
+                add_context(parts[1], number)
                 continue
             extra_indent = None
         key, _, value = entry.partition(':')
-        value = value.strip()
+        if key.startswith(('"', "'")) and '\\' in key:
+            unsupported(number)
+        key, value = key.strip().strip('\"\''), value.strip()
+        # An enclosing flow mapping, explicit key or alias can hide the build key itself.
+        if (entry.startswith(('{', '? ', '&', '*')) or value.startswith(('{', '&', '*'))
+                or (value.startswith('!') and value not in ('!reset null', '!reset []'))):
+            unsupported(number)
+        if value.startswith('[') and ('{' in value or not value.endswith(']')):
+            unsupported(number)
         if key == 'additional_contexts':
+            if value and value not in ('!reset null', 'null', '~'):
+                unsupported(number)
             extra_indent = indent
-        elif key in ('context', 'build') and value and not value.startswith('!') and value not in ('null', '~'):
-            contexts.append(value)
-    return [context.strip('"\'') for context in contexts]
+        elif key in ('context', 'build') and value:
+            add_context(value, number)
+    return contexts
 
 
 def context_problem(root, compose_dir, context):
@@ -195,7 +224,12 @@ def isolation_problems(root):
         if is_ignore:
             problems.extend(f'{path}: admits {leak}' for leak in admitted_by_ignore(text, private))
         elif is_compose:
-            for context in compose_contexts(text):
+            try:
+                contexts = compose_contexts(text)
+            except ValueError as exc:
+                problems.append(f'{path}: {exc}')
+                continue
+            for context in contexts:
                 if problem := context_problem(root, (root / path).parent, context):
                     problems.append(f'{path}: {problem}')
         else:
@@ -246,9 +280,16 @@ class PlantedLeaks(unittest.TestCase):
     def test_compose_contexts(self):
         text = ('services:\n  city:\n    build:\n      context: "./benchmark/dev/D1" # task\n'
                 '      dockerfile: infra/Dockerfile\n      additional_contexts:\n        tasks: ../benchmark\n'
-                '        - other=..\n  two:\n    build: ${TASK_DIR}\n'
-                '  three:\n    build: !reset null\n  four:\n    build:\n      context: .\n')
-        self.assertEqual(compose_contexts(text), ['./benchmark/dev/D1', '../benchmark', '..', '${TASK_DIR}', '.'])
+                '  two:\n    build: ${TASK_DIR}\n'
+                '  three:\n    build: !reset null\n  four:\n    build:\n      "context": .\n'
+                '      additional_contexts:\n        - other=..\n')
+        self.assertEqual(compose_contexts(text), ['./benchmark/dev/D1', '../benchmark', '${TASK_DIR}', '.', '..'])
+        for entry in ('build: {context: benchmark}', 'city: {build: benchmark}', 'build: [benchmark]',
+                      'context: &name benchmark', 'context: *name', 'context: |-\n  benchmark',
+                      'context: >-\n  benchmark', 'additional_contexts: {tasks: benchmark}',
+                      'additional_contexts: [tasks=benchmark]'):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, 'cannot be resolved'):
+                compose_contexts(entry)
         infra = ROOT / 'infra'
         for context, base, expected in (
                 ('.', ROOT, None), ('.', infra, None), ('infra/option-c', ROOT, None),
@@ -282,7 +323,7 @@ class PlantedLeaks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
             for path, text in (
-                    ('.dockerignore', '**\n!infra/\n'), ('infra/Dockerfile', 'FROM scratch\nCOPY infra/ /infra/\n'),
+                    ('.dockerignore', '**\n!infra/\n'), ('infra/Dockerfile', 'FROM scratch\nCOPY . /context/\n'),
                     ('compose.yaml', 'services:\n  city:\n    build:\n      context: .\n'),
                     ('benchmark/dev/D1/suite.json', '{}\n'), ('benchmark/dev/D1/wrong/a.patch', '\n')):
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
@@ -295,6 +336,8 @@ class PlantedLeaks(unittest.TestCase):
                 ('infra/Dockerfile', 'FROM scratch\nCOPY benchmark/ /b/\n', 'infra/Dockerfile: takes benchmark/'),
                 ('infra/compose-bench.yaml', 'services:\n  b:\n    build: ../benchmark/dev/D1\n',
                  'is inside benchmark/'),
+                ('compose.yaml', 'services:\n  b:\n    build: {context: ./benchmark/dev/D1, '
+                 'dockerfile: ../../../infra/Dockerfile}\n', 'compose.yaml: line 3: build context cannot be resolved'),
                 ('benchmark/Dockerfile', 'FROM scratch\n', 'benchmark/Dockerfile: build files may not live'),
                 ('benchmark/dev/compose.yaml', 'services: {}\n', 'build files may not live'),
                 ('benchmark/dev/D1/.dockerignore', '**\n', 'build files may not live'))
