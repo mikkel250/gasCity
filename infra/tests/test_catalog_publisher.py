@@ -554,13 +554,19 @@ class CatalogTests(CatalogFixture):
 
     def test_risk_flags_follow_the_plans_links(self):
         first, second, *rest = self.plan['beads']
-        produced = dict(package='.', declaration='func readRecord() error')
-        for name, link, flags in (
-                ('consumed', dict(consumes=[dict(produced) | {'from': 'B1'}]), ['public-interface']),
-                ('symbol read', dict(reads=[dict(path='b1.go', symbols=['readRecord'])]), ['public-interface']),
-                ('another symbol read', dict(reads=[dict(path='b1.go', symbols=['Record'])]), []),
-                ('file read', dict(reads=[dict(path='b1.go', symbols=[])]), []),
-                ('shared file', dict(files=[dict(path='b1.go', action='modify')]), ['shared-files'])):
+        function = dict(package='.', declaration='func readRecord() error')
+        # The planner names a method by its receiver: `recordReader.Next`.
+        method = dict(package='.', declaration='func (r *recordReader) Next() (string, error)')
+        for name, produced, link, flags in (
+                ('consumed', function, dict(consumes=[dict(function) | {'from': 'B1'}]), ['public-interface']),
+                ('symbol read', function, dict(reads=[dict(path='b1.go', symbols=['readRecord'])]),
+                 ['public-interface']),
+                ('method read', method, dict(reads=[dict(path='b1.go', symbols=['recordReader.Next'])]),
+                 ['public-interface']),
+                ('another symbol read', function, dict(reads=[dict(path='b1.go', symbols=['Record'])]), []),
+                ('another method read', method, dict(reads=[dict(path='b1.go', symbols=['recordReader.Close'])]), []),
+                ('file read', function, dict(reads=[dict(path='b1.go', symbols=[])]), []),
+                ('shared file', function, dict(files=[dict(path='b1.go', action='modify')]), ['shared-files'])):
             with self.subTest(name=name):
                 plan = self.plan | dict(beads=[first | dict(produces=[produced]), second | link, *rest])
                 raw = json.dumps(plan).encode()

@@ -231,13 +231,14 @@ def accepted_plan(args, target):
         # The planner's risk inputs: a file another bead also owns, and a bead whose
         # declarations another bead consumes or reads. The planner parses the Go
         # declaration; this matches the read symbol by name, so it can only flag more.
+        # The planner names a method `Receiver.Method`; the declaration holds only its last part as a word.
         producers = {item['from'] for bead in beads for item in bead.get('consumes', ())}
         for bead in beads:
             for read in bead.get('reads', ()):
                 producers.update(
                     other['id'] for other in beads
                     if other is not bead and read['path'] in owned[other['id']] and any(
-                        re.search(rf'\b{re.escape(symbol)}\b', item['declaration'])
+                        re.search(rf'\b{re.escape(symbol.rpartition(".")[2])}\b', item['declaration'])
                         for symbol in read['symbols'] for item in other.get('produces', ())))
         risks = {bead_id: risk(files, any(path in other for name, other in owned.items() if name != bead_id
                                            for path in files), bead_id in producers)
