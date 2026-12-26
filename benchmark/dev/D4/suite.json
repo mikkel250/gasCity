@@ -791,6 +791,92 @@
    "exit": 0,
    "stdout": "1\n",
    "stderr": ""
+  },
+  {
+   "id": "quoted-kind",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "kind=\"RECV\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 ref=po-1 id=h1 note=\" x\"\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "quoted-all-text-fields",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "sku=\"AB-123\" wh=\"W1\" ref=\"po-1\" id=\"h1\" note=\" x\""
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 ref=po-1 id=h1 note=\" x\"\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "operator-before-escape",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "kind~\"\\q\""
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 5: operator \"~\" not allowed for kind\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "quote-before-operator",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "kind~\"open"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 6: unterminated quote\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "shape-before-field",
+   "requirements": [
+    "R7"
+   ],
+   "args": [
+    "find",
+    "bogus=\"a\"b"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 1: bad term \"bogus=\\\"a\\\"b\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "not-needs-term-before-and",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "not and sku=AB-123"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: column 5: expected a term\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
   }
  ]
 }
