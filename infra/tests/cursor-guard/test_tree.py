@@ -12,10 +12,12 @@ import signal
 import sys
 from unittest.mock import patch
 
-assert Path('/.dockerenv').exists() and Path('/opt/cursor-agent/cursor-agent').samefile('/fixtures/cursor-agent')
-loader = SourceFileLoader('guard', sys.argv[1])
+entry, cli = sys.argv[1:]
+loader = SourceFileLoader('guard', entry)
 guard = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(guard)
+guard.ENTRY = entry  # As launched by Gas City, not as imported here.
+assert Path('/.dockerenv').exists() and Path(guard.CLIS[cli]).samefile('/fixtures/cursor-agent')
 
 
 def wait_boundaries():
@@ -66,6 +68,7 @@ def failed_before_signal(operation):
         kill.assert_not_called()
     incident = json.loads((guard.HOLD / 'incident.json').read_text())
     assert incident['class'] == ('prepare_failed' if operation == 'prepare' else 'cli_exit_failure')
+    assert incident['provider'] == (None if operation == 'prepare' else cli)
     assert incident['reaped_all']
     shutil.rmtree(guard.HOLD)
     guard.stop_deadline = None
@@ -79,7 +82,7 @@ def incomplete(operation):
     real_tree = guard.Tree
 
     def spawn(argv, *args, **kwargs):
-        return tree if argv[0] in (guard.CLI, guard.BATCH_STAGE) else real_tree(argv, *args, **kwargs)
+        return tree if argv[0] in (guard.CLIS[cli], guard.BATCH_STAGE) else real_tree(argv, *args, **kwargs)
 
     def wait(*args, **kwargs):
         if end == 'stop':
@@ -135,8 +138,24 @@ def failed_record_write():
     assert not guard.INFLIGHT.exists() and not (guard.STATE / data['id']).exists()
 
 
+def unavailable_cli():
+    # With its own CLI missing the guard refuses; the other installed CLI is not a substitute.
+    errors = StringIO()
+    with patch.dict(guard.CLIS, {cli: '/opt/missing/' + Path(guard.CLIS[cli]).name}), \
+            patch.object(os, 'fork') as fork, redirect_stderr(errors):
+        try:
+            guard.launch(['0'])
+        except SystemExit as error:
+            assert error.code == 75 and 'CLI unavailable' in errors.getvalue()
+        else:
+            raise AssertionError('launched without the configured CLI')
+        fork.assert_not_called()
+    assert not guard.INFLIGHT.exists() and not guard.HOLD.exists()
+
+
 wait_boundaries()
 failed_record_write()
+unavailable_cli()
 with patch.object(guard, 'warm_stores', return_value=True):
     for operation in ('prepare', 'launch'):
         failed_before_signal(operation)
