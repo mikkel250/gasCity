@@ -431,6 +431,8 @@ Use `MAX_FINDINGS = 8`. Tune wording only on the dev corpus. A changed prompt is
 
 `repro` may be `null`. Its `exit`, `stdout` and `stderr` are the **expected** results, in the oracle's case format. Confidence accepts only 50, 75 or 100.
 
+The runner does not accept every well-formed answer as a clean review. A review that marks every requirement `not_shown` is not clean and goes to a person, and a review whose stream reports any tool use is rejected. Raw sandbox output stays out of failure records, because it can carry oracle material; a record keeps the exit status and a fixed reason.
+
 ### 4.4 Deterministic post-processing
 
 The model does not issue a verdict. The script does, in this order:
