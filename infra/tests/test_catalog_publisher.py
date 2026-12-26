@@ -577,6 +577,14 @@ class CatalogTests(CatalogFixture):
         with mock.patch.object(pub, 'PLAN_LIMIT', size):
             self.assertEqual(self.run_batch()['reason'], 'pass')
 
+    def test_chain_or_verdict_larger_than_the_limit_is_refused(self):
+        self.assertEqual(self.run_batch()['reason'], 'pass')
+        chain, verdict = ((self.root / name).stat().st_size for name in ('chain.json', 'lineage.json'))
+        self.assertLess(chain, verdict)
+        for limit, reason in ((chain - 1, 'invalid_approval'), (verdict - 1, 'lineage_failed'), (verdict, 'pass')):
+            with self.subTest(reason=reason), mock.patch.object(pub, 'RECORD_LIMIT', limit):
+                self.assertEqual(self.run_batch()['reason'], reason)
+
     def test_real_catalog_plan_is_one_the_publisher_can_enforce(self):
         path = ROOT / 'infra/planner/catalog-batch-v2.json'
         args = mock.Mock(plan=path, plan_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
@@ -749,6 +757,12 @@ class CatalogTests(CatalogFixture):
                 self.assertEqual((result['reason'], result['state']), ('ruleset_unverified', 'not_published'), result)
                 self.assertEqual((self.ruleset_checks, self.posts, self.fork_refs()), ([False], [], refs))
                 self.assertNotIn('branch', result)
+        # An ID that is text is refused even when a ruleset answers to it: it would be put into a request path.
+        with mock.patch.multiple(self, rules=[dict(entry, ruleset_id='7') for entry in self.rules],
+                                 rulesets={7: dict(ruleset, id='7')}, ruleset_checks=[]):
+            result = self.run_batch(publish=True)
+            self.assertEqual((result['reason'], result['state']), ('ruleset_unverified', 'not_published'), result)
+            self.assertEqual(self.ruleset_checks, [False])
 
     def test_ruleset_accepts_an_update_rule_that_states_no_fork_sync(self):
         update, deletion = self.rules
@@ -1066,6 +1080,8 @@ class BoundaryTests(unittest.TestCase):
                 ('another nonce', lambda name, nonce: self.events(*tests, control=(name, 'f' * 32))),
                 ('another test fails', lambda name, nonce: self.events(*tests, control=('TestOne', nonce))),
                 ('control passes', lambda name, nonce: self.events(*tests, name)),
+                ('control reports and never fails', lambda name, nonce: self.events(*tests, control=(name, nonce)).replace(
+                    json.dumps(dict(Action='fail', Test=name)).encode() + b'\n', b'')),
                 ('control skipped', lambda name, nonce: json.dumps(dict(Action='skip', Test=name)).encode() + b'\n'
                  + self.events(*tests, control=(name, nonce))),
                 ('a listed test is missing', lambda name, nonce: self.events('TestOne', control=(name, nonce))),
