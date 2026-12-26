@@ -57,7 +57,7 @@ The command prints one JSON line and writes `findings.json`, `version-stderr.txt
 | 3 | `review_failed` | No usable answer. `reason` says why |
 | 4 | `review_failed`, `stop: true` | Stop the whole run and keep the evidence: do not rerun or try another model |
 
-A failed review has `verdict: null` and no `findings` or `coverage`. An `unresolved_requirement` result also has `verdict: null`, but keeps both, with `unresolved_requirements`, for the person who looks.
+A failed review has `verdict: null` and no `findings` or `coverage`. A failed or interrupted write leaves no `findings.json`. An `unresolved_requirement` result also has `verdict: null`, but keeps both, with `unresolved_requirements`, for the person who looks.
 
 | Reason | Exit | Cause |
 |---|---:|---|

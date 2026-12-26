@@ -396,12 +396,13 @@ def main(argv=None):
                       opener=lambda path, flags: os.open(path, flags, 0o600)) as handle:
                 json.dump(record, handle, indent=2, sort_keys=True)
                 handle.write('\n')
-    except Failed as exc:  # a stop signal while recording
-        record.update(status='review_failed', reason=exc.reason, stop=True, verdict=None)
-    except Exception:  # findings.json could not be written
+    except Exception as exc:  # recording was interrupted or findings.json could not be written
         record.update(status='review_failed', verdict=None)
         if not record['stop']:  # keep the reason for a stop
-            record['reason'] = 'internal_error'
+            if isinstance(exc, Failed):
+                record.update(reason=exc.reason, stop=exc.stop)
+            else:
+                record['reason'] = 'internal_error'
         if output is not None:
             with contextlib.suppress(OSError):
                 (output / 'findings.json').unlink(missing_ok=True)

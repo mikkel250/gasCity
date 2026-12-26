@@ -337,6 +337,28 @@ class RunnerTests(unittest.TestCase):
         record = json.loads(Path(summary['findings']).read_text())
         self.assertEqual((record['reason'], record['detail']), ('internal_error', 'RuntimeError'))
 
+    def test_interrupt_after_serializing_a_clean_verdict_removes_findings(self):
+        def clean_review(_args, _output, record):
+            record.update(status='reviewed', verdict='no_changes_requested')
+
+        dump = json.dump
+
+        def interrupt_after_dump(record, handle, **options):
+            dump(record, handle, **options)
+            handle.flush()
+            self.assertEqual(json.loads((self.output / 'findings.json').read_text())['verdict'],
+                             'no_changes_requested')
+            signal.raise_signal(signal.SIGINT)
+
+        with mock.patch.object(review, 'review', clean_review), \
+                mock.patch.object(review.json, 'dump', interrupt_after_dump):
+            status, summary = self.run_main()
+        self.assertEqual((status, summary['status'], summary['reason'], summary['stop']),
+                         (4, 'review_failed', 'interrupted', True))
+        self.assertIsNone(summary['verdict'])
+        self.assertIsNone(summary['findings'])
+        self.assertFalse((self.output / 'findings.json').exists())
+
     def test_findings_that_cannot_be_written_are_a_failure(self):
         def changes_requested(_args, _output, record):
             record.update(status='reviewed', verdict='request_changes')
