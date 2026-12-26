@@ -1523,7 +1523,8 @@ class PinnedImage(JudgeCase):
                     status, verdict = self.judge_in_container(bead, stage, commit)
                     self.assertEqual((status, verdict['check']), (0, f'{stage}:pass'), verdict)
         bad = self.repo.commit([CHAIN.beads['C6'][1]], {'main.go': self.repo.read(CHAIN.beads['C6'][1], 'main.go') + b'\n// x\n'})
-        self.assertEqual(self.judge_in_container('C6', 'green', bad)[0], 10)
+        status, verdict = self.judge_in_container('C6', 'green', bad)
+        self.assertEqual((status, verdict['check']), (10, 'green:test:TestCatalogC6'), verdict)
 
     def test_runaway_allocation_is_the_commits_fault(self):
         # The kernel kills the test binary at the container's memory limit, before the test timeout.
