@@ -381,6 +381,48 @@
    "exit": 1,
    "stdout": "applied=4 diagnostics=1\n",
    "stderr": "line 5: unknown hold \"h1\"\n"
+  },
+  {
+   "id": "rejected-id-reuse-keeps-expiry",
+   "requirements": [
+    "R4",
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1m\n2026-03-01T10:02:00Z RECV AB-123 1 W1\n2026-03-01T10:02:00Z HOLD AB-123 99 W1 id=h1\n2026-03-01T10:02:00Z RELEASE AB-123 1 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "applied=3 diagnostics=2\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 11 available, need 99\nline 5: hold \"h1\" expired at 2026-03-01T10:01:00Z\n"
+  },
+  {
+   "id": "expired-ship-does-not-check-stock",
+   "requirements": [
+    "R2",
+    "R4",
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1m\n2026-03-01T10:01:00Z SHIP AB-123 99 W1 hold=h1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 4 6\n",
+   "stderr": "line 3: hold \"h1\" expired at 2026-03-01T10:01:00Z\n"
+  },
+  {
+   "id": "ship-hold-location-checked-before-quantity",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1 ttl=1m\n2026-03-01T10:00:30Z SHIP AB-123 99 W2 hold=h1\n",
+   "exit": 1,
+   "stdout": "applied=2 diagnostics=1\n",
+   "stderr": "line 3: hold \"h1\" is for AB-123 at W1\n"
   }
  ]
 }
