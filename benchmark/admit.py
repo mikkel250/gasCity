@@ -161,10 +161,11 @@ def load_suite(path, requirements):
 
 
 def patch_paths(patch):
+    patch = patch.absolute()
     paths = set()
     # Git's numstat reports one name per section. The reverse pass includes old names.
     for direction in ([], ['--reverse']):
-        result = subprocess.run(['git', 'apply', '--numstat', '-z', *direction, '--', str(patch.resolve())],
+        result = subprocess.run(['git', 'apply', '--numstat', '-z', *direction, '--', str(patch)],
                                 cwd=patch.parent, env={**GIT_ENV, 'GIT_CEILING_DIRECTORIES': str(patch.parent.parent)},
                                 capture_output=True, timeout=60)
         if result.returncode:

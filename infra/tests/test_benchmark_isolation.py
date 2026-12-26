@@ -133,10 +133,11 @@ def compose_contexts(text):
         if not line.strip() or line.lstrip().startswith('#'):
             continue
         indent = len(line) - len(line.lstrip())
+        is_list_item = line.lstrip().startswith('- ')
         entry = line.strip().removeprefix('- ')
         if extra_indent is not None:
-            if indent > extra_indent:
-                parts = re.split(r'=\s*' if line.lstrip().startswith('- ') else r':\s*', entry, maxsplit=1)
+            if indent > extra_indent or (indent == extra_indent and is_list_item):
+                parts = re.split(r'=\s*' if is_list_item else r':\s*', entry, maxsplit=1)
                 if len(parts) != 2:
                     unsupported(number)
                 add_context(parts[1], number)
@@ -147,7 +148,7 @@ def compose_contexts(text):
             unsupported(number)
         key, value = key.strip().strip('\"\''), value.strip()
         # An enclosing flow mapping, explicit key or alias can hide the build key itself.
-        if (entry.startswith(('{', '? ', '&', '*')) or value.startswith(('{', '&', '*'))
+        if (entry == '?' or entry.startswith(('{', '? ', '&', '*', '!')) or value.startswith(('{', '&', '*'))
                 or (value.startswith('!') and value not in ('!reset null', '!reset []'))):
             unsupported(number)
         if value.startswith('[') and ('{' in value or not value.endswith(']')):
@@ -282,12 +283,12 @@ class PlantedLeaks(unittest.TestCase):
                 '      dockerfile: infra/Dockerfile\n      additional_contexts:\n        tasks: ../benchmark\n'
                 '  two:\n    build: ${TASK_DIR}\n'
                 '  three:\n    build: !reset null\n  four:\n    build:\n      "context": .\n'
-                '      additional_contexts:\n        - other=..\n')
+                '      additional_contexts:\n      - other=..\n')
         self.assertEqual(compose_contexts(text), ['./benchmark/dev/D1', '../benchmark', '${TASK_DIR}', '.', '..'])
         for entry in ('build: {context: benchmark}', 'city: {build: benchmark}', 'build: [benchmark]',
                       'context: &name benchmark', 'context: *name', 'context: |-\n  benchmark',
                       'context: >-\n  benchmark', 'additional_contexts: {tasks: benchmark}',
-                      'additional_contexts: [tasks=benchmark]'):
+                      'additional_contexts: [tasks=benchmark]', '?\n  build\n: benchmark'):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, 'cannot be resolved'):
                 compose_contexts(entry)
         infra = ROOT / 'infra'
