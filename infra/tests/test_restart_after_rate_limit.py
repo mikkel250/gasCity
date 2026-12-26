@@ -1417,6 +1417,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         stop = next(line for line in runbook.splitlines() if line.startswith('**Stop and verify.**'))
         self.assertIn('touch ~/.local/state/gascity/restart-after-rate-limit/pause', stop)
         # Quota read on this host is evidence only if the factory uses the same account.
+        self.assertIn('- **Same account:**', section)
         self.assertIn('Before loading the job, and again after any change to the host login, the factory login',
                       section)
         self.assertIn('restart-after-rate-limit/same-account-cursor', section)
