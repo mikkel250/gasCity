@@ -95,7 +95,7 @@ def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b'', hold_stdin
     hold_stdin leaves stdin open after its content, as a terminal or a waiting
     caller does. until is a time.monotonic() value that no command may outlast.
     """
-    label, ended = Path(command[0]).name, False
+    label = Path(command[0]).name
     late = TimedOut('infra:timeout', f'{label} did not finish within {seconds} seconds')
     deadline = time.monotonic() + seconds
     if until is not None and until < deadline:
@@ -114,7 +114,7 @@ def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b'', hold_stdin
             source.seek(0)
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=source, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
-        return collect(child, deadline, late, limit, label, ended)
+        return collect(child, deadline, late, limit, label)
 
 
 def adopt_orphans():
@@ -145,8 +145,10 @@ def stop_orphans(seconds=5):
         time.sleep(0.01)
 
 
-def collect(child, deadline, late, limit, label, ended):
+def collect(child, deadline, late, limit, label):
     """Return the child's status and output, and leave none of its processes running."""
+    ended = False
+
     def stop():
         try:
             os.killpg(child.pid, signal.SIGKILL)
