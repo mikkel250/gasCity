@@ -12,7 +12,8 @@ keep, not the length of the log. What it prints does not change.
   rows and diagnostics, and with the bytes of notes those retained items carry. Other than that state, memory does
   not grow with the number of applied events. The program still reads standard input once, from start to end, and
   never reads it again or writes a file.
-- **R3.** Output is unchanged: for every command and every log, standard output, standard error and the exit status
-  are byte for byte what they are today. That includes the order on standard error: all syntax diagnostics in line
-  order, then all ledger diagnostics in line order, then the `no events` line of `history`. A usage error still reads
-  nothing from standard input.
+- **R3.** For every command and every log read successfully to the end of standard input, standard output, standard
+  error and the exit status are byte for byte what they are today. That includes the order on standard error: all
+  syntax diagnostics in line order, then all ledger diagnostics in line order, then the `no events` line of `history`.
+  A usage error still reads nothing from standard input. Behavior when reading standard input fails part-way is not
+  specified or tested.
