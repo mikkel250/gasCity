@@ -27,6 +27,12 @@ FAKE = 'ghp_' + 'Y8xuVk2a9fZ0' * 3
 REAL_SANDBOX = pub.sandbox
 
 
+def synthetic(label):
+    """Hex digits that only look secret. Derived at run time, so the repository's own scan stays clean;
+    fixed, so the opaque-string rule judges the same value in every run."""
+    return hashlib.sha256(f'publisher test: {label}'.encode()).hexdigest()
+
+
 def synthetic_token(label):
     """32 fixed base62 characters, shaped like an unlabelled API token."""
     digest = hashlib.sha512(f'publisher test: {label}'.encode()).digest()
@@ -1067,9 +1073,8 @@ class BoundaryTests(unittest.TestCase):
                 return refusal.reason
 
     def test_publisher_rules_refuse_what_gitleaks_passes(self):
-        # Synthetic values, generated here so the repository's own scan stays clean.
-        digest = hashlib.sha256(os.urandom(32)).hexdigest()
-        opaque = base64.b64encode(hashlib.sha512(os.urandom(32)).digest()).decode().rstrip('=')
+        digest = synthetic('refused')
+        opaque = base64.b64encode(hashlib.sha512(b'publisher test: base64').digest()).decode().rstrip('=')
         for name, text in (('URL credentials', f'// https://canary:{digest[:20]}@example.invalid/repo\n'),
                            ('documented Cursor key', '// ' + 'crsr' + '_' + digest + '\n'),
                            ('older Cursor key', '// ' + 'key' + '_' + digest + '\n'),
@@ -1078,15 +1083,6 @@ class BoundaryTests(unittest.TestCase):
                            ('commit message', f'tree {digest[:40]}\n\nmessage\n')):
             with self.subTest(name=name):
                 self.assertEqual(self.scan_reason(b'package main\n', text.encode()), 'secret_found')
-
-    def test_long_run_of_letters_does_not_stall_the_url_rule(self):
-        # One 64 KiB run cost over five seconds of CPU while the pattern spanned the whole scheme: every
-        # letter began a new scan to the end of the run. A file may hold one, and this runs on the host.
-        run = b'a' * pub.TEXT_LIMIT
-        start = time.process_time()
-        self.assertIsNone(pub.secret_rules.URL_CREDENTIALS.search(run))
-        self.assertLess(time.process_time() - start, 1)
-        self.assertIsNone(pub.secret_rules.finding(run))
 
     def test_token_joined_to_a_path_or_an_identifier_is_refused(self):
         # `/`, `_` and `-` are token characters, so the neighbouring words join the token's run.
@@ -1103,8 +1099,17 @@ class BoundaryTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(pub.secret_rules.finding(f'// {text}\n'.encode()))
 
+    def test_long_run_of_letters_does_not_stall_the_url_rule(self):
+        # One 64 KiB run cost over five seconds of CPU while the pattern spanned the whole scheme: every
+        # letter began a new scan to the end of the run. A file may hold one, and this runs on the host.
+        run = b'a' * pub.TEXT_LIMIT
+        start = time.process_time()
+        self.assertIsNone(pub.secret_rules.URL_CREDENTIALS.search(run))
+        self.assertLess(time.process_time() - start, 1)
+        self.assertIsNone(pub.secret_rules.finding(run))
+
     def test_publisher_rules_allow_verified_object_ids_and_ordinary_source(self):
-        sha, tree = os.urandom(20).hex(), os.urandom(20).hex()  # Shaped like Git object IDs.
+        sha, tree = synthetic('commit')[:40], synthetic('tree')[:40]  # Shaped like Git object IDs.
         commit = f'tree {tree}\nparent {sha}\nauthor A <a@example.invalid> 1 +0000\n\nAdd tests\n'.encode()
         allowed = frozenset({sha.encode(), tree.encode()})
         sources = [path.read_bytes() for path in sorted((ROOT / 'pilot').iterdir()) if path.is_file()]
@@ -1304,7 +1309,7 @@ func init() {
     def test_opaque_string_in_an_earlier_commit_is_refused(self):
         # Gitleaks passes a bare random hex string; the publisher's rule refuses it, even once removed.
         self.git('reset', '-q', '--hard', self.commits[8]['commit'])
-        (self.repo / 'b5.go').write_text(f'package main\n\n// {hashlib.sha256(os.urandom(32)).hexdigest()}\n')
+        (self.repo / 'b5.go').write_text(f'package main\n\n// {synthetic("earlier commit")}\n')
         self.git('add', '-A')
         self.git('commit', '-q', '--amend', '--no-edit')
         self.commits[8]['commit'] = self.git('rev-parse', 'HEAD')
