@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -127,7 +128,8 @@ func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int)
 	scopeCommand(cmd)
 	cmd.Env = []string{} // the program must not depend on its environment
 	cmd.Dir = binaryDir
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
+	// Hide *os.File so exec copies into a pipe instead of passing a seekable descriptor.
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = struct{ io.Reader }{input}, stdout, stderr
 	err = cmd.Run()
 	result.TimedOut = ctx.Err() != nil
 	result.Stdout, result.Stderr = stdout.result(), stderr.result()

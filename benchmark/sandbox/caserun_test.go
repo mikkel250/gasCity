@@ -7,6 +7,22 @@ import (
 	"time"
 )
 
+func TestRunCaseStdinIsAPipe(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, binaryName), []byte("#!/bin/sh\ntest -p /dev/fd/0 && cat\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "input"), []byte("test input\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result := runCase(dir, dir, nil, "input", 5)
+	want := newCapture()
+	_, _ = want.Write([]byte("test input\n"))
+	if result.Exit != 0 || result.Failed != "" || result.TimedOut || result.Stdout != want.result() {
+		t.Fatalf("expected the input bytes on a pipe, got %+v", result)
+	}
+}
+
 func TestRunCaseBoundsInheritedOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name, script string

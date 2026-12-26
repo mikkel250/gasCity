@@ -5,8 +5,8 @@ The dev set of the Phase 2 benchmark: a small Go program, `stockroom`, and ten t
 
 A factory worker may receive only the seeded repository, `spec.md` and (later) the approved plan. `suite.json`,
 `reference.patch`, `seed.patch`, `wrong/` and `task.json` stay on the host.
-`infra/tests/test_benchmark_isolation.py` fails if a tracked Dockerfile, build context or ignore file could take one of
-them.
+`infra/tests/test_benchmark_isolation.py` checks Dockerfiles, Compose contexts and ignore files in the checkout,
+including untracked build files. It does not inspect scripts that assemble build contexts.
 
 ## Layout
 
@@ -98,7 +98,8 @@ A suite has 1 to 200 cases. Each has a unique `id`, its `requirements`, the `arg
 Expected output is written from the specification, not copied from the reference. It never enters the sandbox. In a
 `preserves_output` task, large expected output comes from the unchanged seed.
 
-`admit.py` judges `memory_mib` by the peak resident size the kernel reports for the process.
+`admit.py` judges `memory_mib` by the peak resident size the kernel reports for the process. Case stdin is a pipe and
+cannot be rewound. Admission runs reviewed patches: it does not check whether a program spools input to a file.
 
 ### `stdin_gen`
 
@@ -109,6 +110,6 @@ A deterministic generator, expanded on the host to at most 64 MiB: `header`, the
 |---|---|
 | `{t}` | `start` plus the repetition number times `step_seconds`, as a log timestamp |
 | `{i}` | the repetition number, from 0 |
-| `{r}` | the next value of a 64-bit linear congruential generator that starts at `seed` |
+| `{r}` | advance `state = (state * 6364136223846793005 + 1442695040888963407) mod 2^64`, starting at `seed`, then use `state >> 33` |
 
 `{i}` and `{r}` also take a modulus, an addend and zero padding, in that order: `{i%200+1:03}`.
