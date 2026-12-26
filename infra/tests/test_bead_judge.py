@@ -1366,13 +1366,17 @@ class Processes(unittest.TestCase):
 
 class GeneratedCalls(unittest.TestCase):
     BEADS = [{'cli_changes': []}, {'cli_changes': [['--batch']]}, {'cli_changes': [['--help']]}]
+    # Worked out here, not read from the judge: both ends of each range and the character outside each end.
+    EDGES = sorted({chr(ord(end) + step) for low, high in ('09', 'AZ', 'az')
+                    for end, step in ((low, -1), (low, 0), (high, 0), (high, 1))} | {'-', ' '})
 
     def calls(self, seed, bead=0):
         return list(bead_judge.invocations(self.BEADS, self.BEADS[bead], bead_judge.random.Random(seed)))
 
     def test_codes_one_character_from_a_valid_one(self):
         edges = bead_judge.CODE_EDGES
-        self.assertEqual(sorted(edges), sorted('/09:@AZ[`az{- '))
+        self.assertEqual(sorted(edges), self.EDGES)
+        self.assertEqual(len(edges), 14)
         near = list(bead_judge.near_codes('QW-456'))
         self.assertEqual(len(near), 6 * (len(edges) + 2))
         for index in range(6):
@@ -1389,7 +1393,7 @@ class GeneratedCalls(unittest.TestCase):
         for index, good in enumerate(classes):
             def others(change):
                 return re.compile(''.join(classes[:index] + [change] + classes[index + 1:]))
-            for edge in bead_judge.CODE_EDGES:
+            for edge in self.EDGES:
                 if re.fullmatch(good, edge):  # A valid character that is refused.
                     wrong[f'{index} refuses {edge!r}'] = others(f'(?!{re.escape(edge)}){good}')
                 else:
@@ -1397,7 +1401,7 @@ class GeneratedCalls(unittest.TestCase):
             wrong[f'{index} unchecked'] = others('.')
             wrong[f'{index} optional'] = others(f'{good}?')
             wrong[f'{index} twice'] = others(f'{good}{{1,2}}')
-        self.assertEqual(len(wrong), 6 * (len(bead_judge.CODE_EDGES) + 3))
+        self.assertEqual(len(wrong), 6 * (14 + 3))
         for seed in range(50):
             codes = {args[0] for args, _, _ in self.calls(seed) if len(args) == 1}
             for name, validator in wrong.items():
