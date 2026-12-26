@@ -46,6 +46,8 @@ JUDGEMENT_SECONDS = 110
 CLI_SECONDS = 30
 CLI_SLOWDOWN = 5
 DETAIL_LIMIT = 4096
+# The characters on each side of both ends of 0-9, A-Z and a-z, then a dash and a space.
+CODE_EDGES = '/09:@AZ[`az{- '
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PR_SET_CHILD_SUBREAPER = 36
 # Set by main() on Linux: processes orphaned below the judge become its children, so run() can stop them.
@@ -1064,13 +1066,23 @@ def names(tests):
     return ', '.join(sorted(name for _, name in tests))
 
 
+def near_codes(valid):
+    """Yield every text one character from a code: each position replaced by each edge
+    character, each position removed, and each position doubled."""
+    for index, char in enumerate(valid):
+        yield from (valid[:index] + edge + valid[index + 1:] for edge in CODE_EDGES)
+        yield valid[:index] + valid[index + 1:]
+        yield valid[:index] + char + valid[index:]
+
+
 def invocations(beads, bead, rng):
     """Yield (arguments, stdin, held) calls the bead must leave unchanged.
 
     Flags come from the plan. The rest are generic: codes, common flags and
-    aliases a careless implementation might also accept. held leaves stdin
-    open after its content, as a terminal does, so a program that newly reads
-    all of stdin first is seen to wait.
+    aliases a careless implementation might also accept. Invalid codes follow
+    near_codes, plus changes to a whole code, whitespace and other alphabets.
+    held leaves stdin open after its content, as a terminal does, so a program
+    that newly reads all of stdin first is seen to wait.
     """
     def code():
         letters = ''.join(rng.choice('ABCDEFGHIJKLMNOPQRSTUVWXYZ') for _ in range(2))
@@ -1079,7 +1091,7 @@ def invocations(beads, bead, rng):
     planned = [tuple(args) for other in beads for args in other['cli_changes']]
     declared = {tuple(args) for args in bead['cli_changes']}
     valid = [code() for _ in range(12)] + ['AA-000', 'ZZ-999']
-    calls = [(), ('',), *((item,) for item in valid)]
+    calls = [(), ('',), *((item,) for item in valid), *((item,) for item in near_codes(code()))]
     for change in (str.lower, str.capitalize, lambda c: c[:-1], lambda c: c + '0', lambda c: c[1:], lambda c: 'A' + c,
                    lambda c: c.replace('-', ''), lambda c: c.replace('-', '_'), lambda c: ' ' + c, lambda c: c + ' ',
                    lambda c: c + '\n', lambda c: c + '\r\n', lambda c: c[:2] + c[3:] + '-', lambda c: '-' + c,

@@ -978,6 +978,24 @@ func TestCatalogC2(t *testing.T) {
             self.refused(verdict, 'green:cli-changed')
             self.assertEqual(verdict['seed'], seed)
 
+    def test_validator_that_skips_a_position_is_refused(self):
+        # The accepted tests try no code with the right shape and one wrong character, so only the generated
+        # calls can show these. Written by hand, a correct validator passes.
+        code = ('package main\n\nfunc validCatalogCode(code string) bool {\n'
+                '\tif len(code) != 6 || code[2] != \'-\' {\n\t\treturn false\n\t}\n'
+                '\tfor i := 0; i < 2; i++ {\n\t\tif code[i] < \'A\' || code[i] > \'Z\' {\n\t\t\treturn false\n\t\t}\n\t}\n'
+                '\tfor i := 3; i < len(code); i++ {\n\t\tif code[i] < \'0\' || code[i] > \'9\' {\n\t\t\treturn false\n\t\t}\n\t}\n'
+                '\treturn true\n}\n')
+        main = self.reference('C1', 'main.go').encode()
+        self.assertEqual(self.green('C1', {'code.go': code.encode(), 'main.go': main})['result'], 'pass')
+        for name, old, new in (('last-digit', 'i < len(code); i++', 'i < len(code)-1; i++'),
+                               ('every-digit', 'i := 3; i < len(code); i++', 'i := 3; i < 3; i++'),
+                               ('second-letter', 'i := 0; i < 2; i++', 'i := 0; i < 1; i++')):
+            for seed in (1, 2):
+                with self.subTest(name, seed=seed):
+                    verdict = self.green('C1', {'code.go': edit(code, old, new).encode(), 'main.go': main}, seed=seed)
+                    self.refused(verdict, 'green:cli-changed')
+
     def test_program_that_reads_stdin_or_hangs_is_refused(self):
         main = self.reference('C1', 'main.go')
         hang = edit(main, 'func main() {\n', 'func main() {\n\tif len(os.Args) == 1 {\n\t\tfor {\n\t\t}\n\t}\n')
@@ -1344,6 +1362,55 @@ class Processes(unittest.TestCase):
                 self.run_shell('sleep 20', seconds=20, until=until)
             self.assertEqual((caught.exception.check, caught.exception.result), ('infra:deadline', 'infrastructure'))
             self.assertLess(time.monotonic() - started, 5)
+
+
+class GeneratedCalls(unittest.TestCase):
+    BEADS = [{'cli_changes': []}, {'cli_changes': [['--batch']]}, {'cli_changes': [['--help']]}]
+
+    def calls(self, seed, bead=0):
+        return list(bead_judge.invocations(self.BEADS, self.BEADS[bead], bead_judge.random.Random(seed)))
+
+    def test_codes_one_character_from_a_valid_one(self):
+        edges = bead_judge.CODE_EDGES
+        self.assertEqual(sorted(edges), sorted('/09:@AZ[`az{- '))
+        near = list(bead_judge.near_codes('QW-456'))
+        self.assertEqual(len(near), 6 * (len(edges) + 2))
+        for index in range(6):
+            for item in ('QW-456'[:index] + 'QW-456'[index + 1:], 'QW-456'[:index] + 'QW-456'[index] + 'QW-456'[index:],
+                         *('QW-456'[:index] + edge + 'QW-456'[index + 1:] for edge in edges)):
+                self.assertIn(item, near)
+
+    def test_validator_wrong_at_one_position_answers_one_call_differently(self):
+        # The class the README states: a validator that judges each position alone and is wrong about one
+        # edge character there, or about the length by one character.
+        classes = ['[A-Z]', '[A-Z]', '-', '[0-9]', '[0-9]', '[0-9]']
+        right = re.compile(''.join(classes))
+        wrong = {}
+        for index, good in enumerate(classes):
+            def others(change):
+                return re.compile(''.join(classes[:index] + [change] + classes[index + 1:]))
+            for edge in bead_judge.CODE_EDGES:
+                if re.fullmatch(good, edge):  # A valid character that is refused.
+                    wrong[f'{index} refuses {edge!r}'] = others(f'(?!{re.escape(edge)}){good}')
+                else:
+                    wrong[f'{index} accepts {edge!r}'] = others(f'(?:{good}|{re.escape(edge)})')
+            wrong[f'{index} unchecked'] = others('.')
+            wrong[f'{index} optional'] = others(f'{good}?')
+            wrong[f'{index} twice'] = others(f'{good}{{1,2}}')
+        self.assertEqual(len(wrong), 6 * (len(bead_judge.CODE_EDGES) + 3))
+        for seed in range(50):
+            codes = {args[0] for args, _, _ in self.calls(seed) if len(args) == 1}
+            for name, validator in wrong.items():
+                with self.subTest(name, seed=seed):
+                    self.assertTrue(any(bool(validator.fullmatch(code)) != bool(right.fullmatch(code)) for code in codes))
+
+    def test_seed_repeats_the_calls(self):
+        for bead in range(3):
+            self.assertEqual(self.calls(5, bead), self.calls(5, bead))
+            self.assertNotEqual(self.calls(5, bead), self.calls(6, bead))
+        # A declared argument list is never compared.
+        self.assertIn(('--batch',), [args for args, _, _ in self.calls(5)])
+        self.assertNotIn(('--batch',), [args for args, _, _ in self.calls(5, 1)])
 
 
 class ModuleContents(unittest.TestCase):
