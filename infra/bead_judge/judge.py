@@ -696,6 +696,12 @@ class Judge:
                           if name.startswith(('Benchmark', 'Example', 'Fuzz')) or preflight.go_test_func_name(name))
         if runnable != planned:
             refuse('test-names', f'expected exactly the planned tests {planned}, found {runnable}')
+        owners = self.planned_owners()
+        if taken := sorted(f'{name} ({min(owners[package, name])})'
+                           for package, name in self.test_symbols(commit, self.test_file) & owners.keys()):
+            # The file that declares the planned name could not be added beside this one, and its
+            # author could not change an accepted test.
+            refuse('produces-early', f'the test file declares names the plan gives to other files: {", ".join(taken)}')
         self.planned = {(self.package(self.test_file), name) for name in planned}
 
     def check_implementation_commit(self):
@@ -725,6 +731,11 @@ class Judge:
         accepted = self.expected_tests(self.parent)
         self.require_parent_suite('red:parent-suite', 'parent-suite')
         missing = self.bead['red']['missing_symbols']
+        owners = self.planned_owners()
+        if taken := sorted(name for path in self.parent.go for package, name in self.test_symbols(self.parent, path)
+                           if self.bead['id'] in owners.get((package, name), ())):
+            # An accepted test file took the name, so no commit for this bead can add the declaration.
+            raise Infrastructure('input:parent', f'a test file in the parent declares the planned names {taken}')
         stubs, stubbed, present = self.stubs()
         if early := sorted(present & set(missing)):
             # An accepted commit declared it too soon, so no test of it can fail first.
@@ -846,6 +857,24 @@ class Judge:
         return {(self.package(path), name) for path, parsed in commit.go.items()
                 if not path.endswith('_test.go') for name in parsed['symbols']}
 
+    def test_symbols(self, commit, path):
+        """Return {(package, name)} for what a test file declares in the package it tests."""
+        if not path.endswith('_test.go') or commit.go[path]['package'].endswith('_test'):
+            return set()
+        return {(self.package(path), name) for name in commit.go[path]['symbols']}
+
+    def planned_owners(self):
+        """Return {(package, name): bead ids} for every declaration the plan produces."""
+        produced = [(bead['id'], item) for bead in self.beads for item in bead['produces']]
+        symbols = preflight.parse_go(
+            {item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
+        owners = {}
+        for bead, item in produced:
+            directory = '' if item['package'] == '.' else f'{item["package"]}/'
+            for name in symbols[item['declaration']]['symbols']:
+                owners.setdefault((self.package(directory + 'x'), name), set()).add(bead)
+        return owners
+
     def known_packages(self, commit):
         source = self.export(commit, 'packages')
         status, out, err = self.tool(self.go, 'list', '-mod=readonly', '-f', '{{.Name}} {{.ImportPath}}',
@@ -957,16 +986,8 @@ class Judge:
 
         That bead's test could then never fail first, and its author would be blamed.
         """
-        produced = [(bead['id'], item) for bead in self.beads for item in bead['produces']]
-        symbols = preflight.parse_go(
-            {item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
-        owners = {}
-        for bead, item in produced:
-            directory = '' if item['package'] == '.' else f'{item["package"]}/'
-            for name in symbols[item['declaration']]['symbols']:
-                owners.setdefault((self.package(directory + 'x'), name), set()).add(bead)
         added = self.declared_symbols(self.candidate) - self.declared_symbols(self.parent)
-        early = sorted(f'{name} ({min(beads)})' for (package, name), beads in owners.items()
+        early = sorted(f'{name} ({min(beads)})' for (package, name), beads in self.planned_owners().items()
                        if (package, name) in added and self.bead['id'] not in beads)
         if early:
             raise Quality('green:produces-early',

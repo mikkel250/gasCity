@@ -689,6 +689,47 @@ class RedRules(JudgeCase):
         verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=red, test_commit=red)
         self.assertEqual(verdict['result'], 'pass', verdict)
 
+    def test_test_file_may_not_declare_a_planned_name(self):
+        # The file a later bead adds could not sit beside this one, and that bead's author could not change it.
+        records = '\nfunc readRecords(s string) string { return s }\n'
+        batch = '\nfunc runBatch(input io.Reader, stdout, stderr io.Writer) int { return 0 }\n'
+        self.refused(self.red('C1', fixture_test('C1').decode() + records), 'red:produces-early', r'readRecords \(C2\)')
+        taken = self.red('C2', fixture_test('C2').decode() + batch)
+        self.refused(taken, 'red:produces-early', r'runBatch \(C3\)')
+        # A variable takes the name as a function does. The bead's own name is no better: no stub fits beside it.
+        self.refused(self.red('C2', fixture_test('C2').decode() + '\nvar runBatch, unplanned = 1, 2\n'),
+                     'red:produces-early', r'runBatch \(C3\)$')
+        self.refused(self.red('C1', fixture_test('C1').decode() + '\nfunc validCatalogCode(string) bool { return true }\n'),
+                     'red:produces-early', r'validCatalogCode \(C1\)')
+        # A test in the external test package declares nothing in the package it tests.
+        outside = edit(fixture_test('C5').decode(), 'package main\n', 'package main_test\n')
+        verdict = self.red('C5', outside + '\nfunc runBatch() int { return 0 }\n')
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_planned_name_in_an_accepted_test_file_is_not_blamed_on_a_later_bead(self):
+        # Accepted before the rule above. No commit for the bead that owns the name can be right.
+        for bead, helper in (('C2', 'func readRecords(s string) string { return s }'),
+                             ('C3', 'func runBatch(t *testing.T, input string) []string { return nil }')):
+            with self.subTest(bead):
+                source = f'package main\n\nimport "testing"\n\n{helper}\n\nfunc TestHelper(t *testing.T) {{}}\n'
+                parent = self.repo.commit([CHAIN.beads[bead][0]], {'helper_test.go': source.encode()})
+                self.refused(self.red(bead, fixture_test(bead), parent=parent), 'input:parent',
+                             f"a test file in the parent declares the planned names \\['{helper[5:].partition('(')[0]}'\\]",
+                             'infrastructure')
+        # A name another bead owns does not stop this one (it stops C3), and a test file outside the package
+        # takes no name.
+        source = 'package main\n\nfunc runBatch() int { return 0 }\n'
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], {
+            'helper_test.go': source.encode(), 'outside_test.go': b'package main_test\n\nfunc readRecords() {}\n'})
+        verdict = self.red('C2', fixture_test('C2'), parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+        # At green the accepted test commit is trusted, so the same fault there is nobody's.
+        _, red, green = CHAIN.beads['C2']
+        taken = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': fixture_test('C2') + (
+            b'\nfunc runBatch(input io.Reader, stdout, stderr io.Writer) int { return 0 }\n')})
+        verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=taken, test_commit=taken)
+        self.refused(verdict, 'input:test-commit', r'produces-early: .*runBatch \(C3\)', 'infrastructure')
+
     def test_tests_excluded_from_the_build_are_refused(self):
         self.refused(self.red('C6', '//go:build never\n\n' + fixture_test('C6').decode()), 'red:test-not-run')
 
