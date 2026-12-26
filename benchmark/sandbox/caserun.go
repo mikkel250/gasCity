@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"os"
@@ -20,10 +21,6 @@ import (
 	"syscall"
 	"time"
 )
-
-// keepLimit is the most output returned in full. Longer output is reported
-// by hash and size only.
-const keepLimit = 64 * 1024
 
 // outputLimit ends a case whose output is absurdly large.
 const outputLimit = 256 * 1024 * 1024
@@ -44,7 +41,6 @@ type job struct {
 type stream struct {
 	SHA256 string `json:"sha256"`
 	Bytes  int64  `json:"bytes"`
-	Text   []byte `json:"text,omitempty"` // base64 in JSON; absent above keepLimit
 }
 
 type caseResult struct {
@@ -64,39 +60,48 @@ type treeResult struct {
 	Cases []caseResult `json:"cases"`
 }
 
-// capture hashes everything written to it and keeps the first keepLimit bytes.
 type capture struct {
-	hash  hash.Hash
-	kept  []byte
-	total int64
+	hash     hash.Hash
+	total    int64
+	exceeded bool
 }
 
 func newCapture() *capture { return &capture{hash: sha256.New()} }
 
 func (c *capture) Write(p []byte) (int, error) {
 	if c.total+int64(len(p)) > outputLimit {
+		c.exceeded = true
 		return 0, fmt.Errorf("output limit")
 	}
 	c.hash.Write(p)
 	c.total += int64(len(p))
-	if room := keepLimit + 1 - len(c.kept); room > 0 {
-		c.kept = append(c.kept, p[:min(room, len(p))]...)
-	}
 	return len(p), nil
 }
 
 func (c *capture) result() stream {
-	s := stream{SHA256: hex.EncodeToString(c.hash.Sum(nil)), Bytes: c.total}
-	if c.total <= keepLimit {
-		s.Text = c.kept
+	return stream{SHA256: hex.EncodeToString(c.hash.Sum(nil)), Bytes: c.total}
+}
+
+// Give each command its own process group so cancellation reaches descendants.
+// WaitDelay also bounds a wait for inherited pipes after the command exits.
+func scopedCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
 	}
-	return s
+	return cmd
 }
 
 func goCommand(dir string, timeout time.Duration, args ...string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", args...)
+	cmd := scopedCommand(ctx, "go", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "CGO_ENABLED=0",
@@ -119,7 +124,7 @@ func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 	defer cancel()
 	stdout, stderr := newCapture(), newCapture()
-	cmd := exec.CommandContext(ctx, "./"+binaryName, args...)
+	cmd := scopedCommand(ctx, "./"+binaryName, args...)
 	cmd.Env = []string{} // the program must not depend on its environment
 	cmd.Dir = binaryDir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
@@ -137,8 +142,18 @@ func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int)
 			result.PeakKiB /= 1024
 		}
 	}
-	if err != nil && result.Exit < 0 && !result.TimedOut {
+	var exitErr *exec.ExitError
+	switch {
+	case result.TimedOut:
+	case stdout.exceeded || stderr.exceeded:
+		result.Failed = "output limit"
+	case errors.Is(err, exec.ErrWaitDelay):
+		_ = cmd.Cancel()
+		result.Failed = "output pipes"
+	case result.Exit < 0:
 		result.Failed = "killed"
+	case err != nil && !errors.As(err, &exitErr):
+		result.Failed = "execution"
 	}
 	return result
 }
@@ -148,7 +163,11 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: caserun JOBDIR")
 		os.Exit(2)
 	}
-	jobDir := os.Args[1]
+	jobDir, err := filepath.Abs(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "caserun:", err)
+		os.Exit(2)
+	}
 	data, err := os.ReadFile(filepath.Join(jobDir, "job.json"))
 	var j job
 	if err == nil {
