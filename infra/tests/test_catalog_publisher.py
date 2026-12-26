@@ -27,6 +27,12 @@ FAKE = 'ghp_' + 'Y8xuVk2a9fZ0' * 3
 REAL_SANDBOX = pub.sandbox
 
 
+def synthetic_token(label):
+    """32 fixed base62 characters, shaped like an unlabelled API token."""
+    digest = hashlib.sha512(f'publisher test: {label}'.encode()).digest()
+    return re.sub('[+/=]', '', base64.b64encode(digest).decode())[:32]
+
+
 class Fixture(unittest.TestCase):
     TARGET = pub.REHEARSAL
 
@@ -1082,6 +1088,20 @@ class BoundaryTests(unittest.TestCase):
         self.assertLess(time.process_time() - start, 1)
         self.assertIsNone(pub.secret_rules.finding(run))
 
+    def test_token_joined_to_a_path_or_an_identifier_is_refused(self):
+        # `/`, `_` and `-` are token characters, so the neighbouring words join the token's run.
+        token = synthetic_token('joined')
+        for name, text in (('alone', token), ('URL path', f'https://hooks.example.invalid/services/webhooks/incoming/{token}'),
+                           ('after an identifier', f'catalog_service_production_access_{token}'),
+                           ('before an identifier', f'{token}_for_the_catalog_service_in_production'),
+                           ('inside a path', f'services/webhooks/incoming/{token}/catalog/production/records')):
+            with self.subTest(name=name):
+                self.assertEqual(pub.secret_rules.finding(f'// {text}\n'.encode()), 'opaque-string')
+        for name, text in (('long path', 'infra/tests/catalog-batch/implementations/records-reader'),
+                           ('long identifier', 'catalog_service_production_access_token_for_the_records_reader'),
+                           ('long test name', 'TestCatalogC6HelpPrintsUsageToStdoutAndNeverReadsStdin')):
+            with self.subTest(name=name):
+                self.assertIsNone(pub.secret_rules.finding(f'// {text}\n'.encode()))
 
     def test_publisher_rules_allow_verified_object_ids_and_ordinary_source(self):
         sha, tree = os.urandom(20).hex(), os.urandom(20).hex()  # Shaped like Git object IDs.

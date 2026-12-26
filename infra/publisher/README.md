@@ -81,9 +81,9 @@ creates commits. Then, in order:
   URL credentials (`scheme://user:password@`), Cursor API keys (`crsr_…` as
   [documented](https://cursor.com/docs/api), and the older `key_` plus 64 hex
   digits), and any unlabelled run of 32 or more token characters that looks
-  random. The only exemptions are this run's verified Git IDs: the seed, the
-  approved commits and their trees. These rules only add refusals. All are
-  `secret_found`.
+  random, or holds 32 consecutive characters that do. The only exemptions are
+  this run's verified Git IDs: the seed, the approved commits and their trees,
+  each as a whole run. These rules only add refusals. All are `secret_found`.
 - **Tests.** A publisher-owned Go parser reads every `*_test.go` file in a
   separate sandbox without running candidate code. Each file must declare at
   least one top-level test, with 1–256 distinct names in all; `TestMain` is
@@ -107,13 +107,20 @@ Limits of these checks:
   test-first order, and the oracle decides behavior.
 - The opaque-string rule is a heuristic. A long identifier measures the same
   entropy as a random token, so a run must also be at least one-eighth digits or
-  mostly outside three-letter same-case words. Measured on generated values, it
-  refuses nearly all hex, about 95% of base62 and base64 and about 90% of
-  base32 tokens of 32 characters, and no letters-only token. A secret split
-  across strings or lines is not detected. Human review covers both. It can
-  also refuse ordinary text: on this repository's rehearsal fixtures it flags
-  no Go file, but three other files for a slash-separated path that contains a
-  date or a port number.
+  mostly outside three-letter same-case words. `/`, `_` and `-` count as token
+  characters, so a token joins the URL path or identifier beside it; the rule
+  therefore judges every 32 consecutive characters of a longer run as well as
+  the whole run. Measured on 3,000 generated 32-character tokens of each kind,
+  alone, after a URL path and after an identifier, it refuses all hex, 95 to
+  97% of base62 and base64, about 88% of base32, 53 to 65% of mixed-case
+  letters-only tokens and none in a single case. A secret split across strings
+  or lines is not detected. Human review covers both.
+- The same rule can refuse ordinary text: any 32 consecutive token characters
+  with four or more digits, such as a path that contains a date or a port
+  number. On this repository's rehearsal fixtures it flags no Go file, but
+  three other files for such a path. It flags none of this repository's 260
+  ordinary commit messages, and 17 of its 109 merge commits, which name a
+  branch path; a batch cannot contain a merge.
 - The factory's own gates do not apply the publisher's added secret rules, so
   a batch can pass them and be refused here.
 
