@@ -825,10 +825,11 @@ class Judge:
         if not accepted:
             raise Quality('red:build', f'the build names none of the missing symbols {missing}', errors)
 
-    def planned_declarations(self):
-        """Return {directory prefix: declarations} for what the bead produces."""
+    @staticmethod
+    def planned_declarations(produced):
+        """Return {directory prefix: declarations} for items of a bead's produces."""
         by_directory = {}
-        for item in self.bead['produces']:
+        for item in produced:
             directory = '' if item['package'] == '.' else f'{item["package"]}/'
             by_directory.setdefault(directory, []).append(item['declaration'])
         return by_directory
@@ -854,7 +855,7 @@ class Judge:
         # Create the declared files too, so a test cannot pass or fail on their presence alone.
         files = {path: f'package {self.package_sources(self.parent, path.rpartition("/")[0])[1]}\n'.encode()
                  if path.endswith('.go') else b'\n' for path in self.declared - self.parent.entries.keys()}
-        for directory, declarations in self.planned_declarations().items():
+        for directory, declarations in self.planned_declarations(self.bead['produces']).items():
             symbols = self.parse_go({item: {'Declaration': item} for item in declarations})
             new = [item for item in declarations
                    if not all((self.package(directory + 'x'), name) in existing for name in symbols[item]['symbols'])]
@@ -902,10 +903,14 @@ class Judge:
         symbols = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
         owners = {}
         for bead, item in produced:
-            directory = '' if item['package'] == '.' else f'{item["package"]}/'
-            for name in symbols[item['declaration']]['symbols']:
-                owners.setdefault((self.package(directory + 'x'), name), set()).add(bead)
+            for key in self.planned_symbols(item, symbols):
+                owners.setdefault(key, set()).add(bead)
         return owners
+
+    def planned_symbols(self, item, symbols):
+        """Return {(package, name)} for one item of a bead's produces."""
+        directory = '' if item['package'] == '.' else f'{item["package"]}/'
+        return {(self.package(directory + 'x'), name) for name in symbols[item['declaration']]['symbols']}
 
     def known_packages(self, commit):
         source = self.export(commit, 'packages')
@@ -1027,17 +1032,27 @@ class Judge:
                           f'the plan gives these declarations to other beads: {", ".join(early)}')
 
     def check_produced(self):
-        """Refuse a commit that lacks a planned declaration or gives it another type.
+        """Refuse a commit in which a declaration the plan says exists by now is missing or has another type.
 
-        A later bead's test is written against the plan, so its author would be blamed.
+        Those are the bead's own, and every other bead's that the parent declares. Later tests and
+        code are written against the plan, so their authors would be blamed. One comparison, the
+        contract that gosource writes, serves both. A declaration that is already wrong at the
+        parent is not this commit's fault.
         """
-        planned = self.planned_declarations()
-        if not planned:
-            return
-        known = self.known_packages(self.candidate)
-        checks = {f'{directory}judge_contract_{secrets.token_hex(8)}.go': self.planned_file(
-            'contract', self.candidate, directory, declarations, known) for directory, declarations in planned.items()}
-        if output := self.compile(self.export(self.candidate, 'produced', checks), BUILD):
+        others = [item for bead in self.beads if bead is not self.bead for item in bead['produces']]
+        symbols = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for item in others})
+        existing = self.declared_symbols(self.parent)
+        inherited = [item for item in others if self.planned_symbols(item, symbols) <= existing]
+
+        def differs(commit, label, produced):
+            known = self.known_packages(commit)
+            checks = {f'{directory}judge_contract_{secrets.token_hex(8)}.go': self.planned_file(
+                'contract', commit, directory, declarations, known)
+                for directory, declarations in self.planned_declarations(produced).items()}
+            return self.compile(self.export(commit, label, checks), BUILD)
+        if inherited and (output := differs(self.parent, 'inherited', inherited)):
+            raise Infrastructure('input:parent', 'a declaration of an earlier bead has another type at the parent', output)
+        if (planned := inherited + self.bead['produces']) and (output := differs(self.candidate, 'produced', planned)):
             raise Quality('green:produces', 'a planned declaration is missing or has another type', output)
 
     def check_control(self, expected):

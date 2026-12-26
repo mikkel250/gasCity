@@ -424,9 +424,10 @@ func stubs() (any, error) {
 
 // contract writes blank declarations that compile only if the package declares
 // each planned name with the planned type, as a variable or constant where the
-// plan says so. A struct must have the planned fields and may have more.
-// Generic declarations are not checked, an untyped value may have any type,
-// and a type defined from a named type is only required to exist.
+// plan says so, so that code written against the plan compiles. A struct may
+// have more fields than planned, and a literal must be able to set the planned
+// ones. Any other type must have the planned underlying type. Generic
+// declarations are not checked, and an untyped value may have any type.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -470,26 +471,29 @@ func contract() (any, error) {
 				if spec.TypeParams != nil {
 					continue
 				}
-				switch planned := spec.Type.(type) {
-				case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr, *ast.ParenExpr:
-					// Pointers convert only between types with the same underlying type.
+				planned, ok := spec.Type.(*ast.StructType)
+				if !ok {
+					// Pointers convert only between types with the same underlying type, so an
+					// interface has exactly the planned methods.
 					print("var _ = (*%s)((*%s)(nil))\n", spec.Type, spec.Name)
-				case *ast.StructType:
-					print("var _ *%s\n", spec.Name)
-					for _, field := range planned.Fields.List {
-						names := field.Names
-						if len(names) == 0 {
-							names = []*ast.Ident{embedded(field.Type)}
-						}
-						for _, name := range names {
-							if name != nil && name.Name != "_" {
-								print("var _ *%s = &new(%s).%s\n", field.Type, spec.Name, name)
-							}
+					continue
+				}
+				// A literal cannot set a field promoted through an embedded pointer, nor, before Go 1.27,
+				// any promoted field. Without planned fields it still shows a type that takes a literal.
+				literal, set := "var _ = %s{", []any{spec.Name}
+				for _, field := range planned.Fields.List {
+					names := field.Names
+					if len(names) == 0 {
+						names = []*ast.Ident{embedded(field.Type)}
+					}
+					for _, name := range names {
+						if name != nil && name.Name != "_" {
+							print("var _ *%s = &new(%s).%s\n", field.Type, spec.Name, name)
+							literal, set = literal+"%s: *new(%s), ", append(set, name, field.Type)
 						}
 					}
-				default: // Another type literal, which the declared type must be assignable to.
-					print("var _ %s = *new(%s)\n", spec.Type, spec.Name)
 				}
+				print(literal+"}\n", set...)
 			}
 		}
 		return nil

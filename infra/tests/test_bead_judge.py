@@ -923,12 +923,26 @@ class GreenRules(JudgeCase):
         code = edit(self.reference('C3', 'batch.go'), 'stdout, stderr io.Writer', 'stdout, stderr *strings.Builder')
         self.refused(self.green('C3', {'batch.go': code.encode()}), 'green:produces', detail='runBatch')
 
+    def test_declaration_of_an_earlier_bead_must_keep_its_planned_type(self):
+        # C4 produces nothing, and every accepted call still compiles. C5 is written against the plan's runBatch.
+        def drifted(bead):
+            return edit(self.reference(bead, 'batch.go'), 'stdout, stderr io.Writer', 'stdout, stderr io.Writer, _ ...int')
+        self.refused(self.green('C4', {'batch.go': drifted('C4').encode()}), 'green:produces', detail='runBatch')
+        # When an accepted C3 commit made the change, no C4 commit is charged for it.
+        parent = self.repo.commit([CHAIN.beads['C3'][1]], {'batch.go': drifted('C3').encode()})
+        red = self.repo.commit([parent], {'catalog_c4_test.go': fixture_test('C4')})
+        for name, code in (('kept', drifted('C4')), ('repaired', self.reference('C4', 'batch.go'))):
+            with self.subTest(name):
+                verdict = self.green('C4', {'batch.go': code.encode()}, on=red, parent=parent, test_commit=red)
+                self.refused(verdict, 'input:parent', 'earlier bead', 'infrastructure', 'runBatch')
+
     def test_produced_types_methods_and_values_must_match_the_plan(self):
         def change(plan):
             plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in (
                 'type Tally struct { Count int; Seen map[string]time.Time }',
                 'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"',
-                'type Counter int', 'type Pause time.Duration', 'type Score Counter')]
+                'type Counter int', 'type Pause time.Duration', 'type Score Counter', 'type Marker struct{}',
+                'type Source interface { Next() string }', 'type Feed <-chan string')]
         plan = changed_plan(self, change)
         parent = CHAIN.beads['C2'][0]
         test = RedRules.c2(self, 'var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
@@ -938,12 +952,17 @@ class GreenRules(JudgeCase):
             '\ntype Tally struct {\n\tCount int\n\tSeen  map[string]time.Time\n\tnote  string\n}\n'
             '\nfunc (t *Tally) Add(codes ...string) (total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil\n}\n'
             '\nvar Limit int = 9\n\nconst Label = "tally"\n'
-            '\ntype Counter int\n\ntype Pause time.Duration\n\ntype Score Counter\n')
+            '\ntype Counter int\n\ntype Pause time.Duration\n\ntype Score Counter\n\ntype Marker struct{}\n'
+            '\ntype Source interface {\n\tNext() string\n}\n\ntype Feed <-chan string\n')
 
         def green(code):
             return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
         # A struct may gain fields.
         self.assertEqual(green(good)['result'], 'pass')
+        # Go 1.27 lets Tally{Count: 1} set a field promoted from an embedded struct, but not through a pointer.
+        embedded = ('\tCount int\n\tSeen  map[string]time.Time\n\tnote  string\n}\n',
+                    '\tcounts\n\tSeen map[string]time.Time\n\tnote string\n}\n\ntype counts struct {\n\tCount int\n}\n')
+        self.assertEqual(green(edit(good, *embedded))['result'], 'pass')
         for name, old, new in (
             ('field-type', 'Seen  map[string]time.Time', 'Seen  map[string]time.Duration'),
             ('method-result', '(total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil',
@@ -953,6 +972,12 @@ class GreenRules(JudgeCase):
             ('named-type', 'type Counter int', 'type Counter int64'),
             ('named-type-from-a-package', 'type Pause time.Duration', 'type Pause time.Time'),
             ('named-type-in-the-package', 'type Score Counter', 'type Score string'),
+            ('field-promoted-through-a-pointer', embedded[0], embedded[1].replace('\tcounts\n', '\t*counts\n')),
+            ('struct-is-not-a-struct', 'type Marker struct{}', 'type Marker int'),
+            # A type that implements only the planned methods must still be a Source.
+            ('interface-method-added', '\tNext() string\n', '\tNext() string\n\tClose()\n'),
+            ('interface-method-removed', '\tNext() string\n}', '}'),
+            ('channel-direction', 'type Feed <-chan string', 'type Feed chan string'),
         ):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
