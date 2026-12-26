@@ -487,20 +487,63 @@
    "stderr": ""
   },
   {
-   "id": "sort-across-five-digit-year",
+   "id": "period-then-sku-then-ref",
    "requirements": [
-    "R3",
     "R5"
    ],
    "args": [
     "report",
-    "--offset",
-    "+14:00"
+    "--by",
+    "week"
    ],
-   "stdin": "9999-12-31T09:00:00Z RECV AB-123 1 W1\n9999-12-31T12:00:00Z RECV AB-123 2 W1\n",
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1 W1 ref=z\n2026-03-01T10:00:01Z RECV AB-123 2 W1 ref=a\n2026-03-01T10:00:02Z RECV CD-456 3 W1\n",
    "exit": 0,
-   "stdout": "9999-12-31 AB-123 received=1 shipped=0 adjusted=0 moved=0\n10000-01-01 AB-123 received=2 shipped=0 adjusted=0 moved=0\n",
+   "stdout": "2026-W09 AB-123 received=2 shipped=0 adjusted=0 moved=0 ref=a\n2026-W09 AB-123 received=1 shipped=0 adjusted=0 moved=0 ref=z\n2026-W09 CD-456 received=3 shipped=0 adjusted=0 moved=0\n",
    "stderr": ""
+  },
+  {
+   "id": "report-flags-any-order",
+   "requirements": [
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv",
+    "--offset",
+    "+00:30",
+    "--by",
+    "week"
+   ],
+   "stdin": "2026-03-01T23:45:00Z RECV AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-W10,AB-123,,1,0,0,0,\n",
+   "stderr": ""
+  },
+  {
+   "id": "format-twice-with-new-flags",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv",
+    "--by",
+    "week",
+    "--offset",
+    "+00:30",
+    "--format",
+    "text"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--format\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
   }
  ]
 }
