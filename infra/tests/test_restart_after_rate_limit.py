@@ -46,6 +46,7 @@ BATCH = REPO / 'infra/pilot-telemetry/batch.py'
 PLIST = REPO / 'infra/operator/restart-after-rate-limit.plist.example'
 NOW = 1_800_000_000  # An arbitrary fixed clock; every pass is told the time.
 HOUR = 3600
+YEAR_2099 = 4_070_908_800  # A reset time for batch.py's readers, which compare it with the real clock.
 TODAYS_GUARD = object()  # marker(): record the provider the way today's guard does.
 
 DRIVER = '''
@@ -278,6 +279,21 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertEqual(self.commands(), ['status', 'quota', 'status', 'status', 'status'])
         self.assertEqual(len(self.notices()), 1)
         self.assertTrue(self.held())
+
+    def test_window_just_under_100_percent_is_not_exhausted(self):
+        incident = self.marker()
+        self.cursor(99.9, NOW + HOUR)
+        self.run_pass(NOW)
+        self.assert_owner(incident, 'not a confirmed rate limit: the cursor quota data shows no exhausted window')
+        # Claude: neither window confirms at 99.9%, and a failed call at 99.9% is not a reading at all.
+        for exit_code, text in ((0, 'the claude quota data shows no exhausted window'),
+                                (1, 'the Claude call failed without showing an exhausted window')):
+            with self.subTest(exit_code=exit_code):
+                self.setUp()
+                incident = self.marker(provider='claude')
+                self.claude(five=(0.999, NOW + HOUR), week=(0.999, NOW + 2 * HOUR), exit_code=exit_code)
+                self.run_pass(NOW, 'claude')
+                self.assert_owner(incident, text)
 
     def test_does_nothing_until_one_minute_after_the_providers_reset(self):
         for reset in (NOW + 17 * 60, NOW + 4 * HOUR):  # The wait follows the provider, not a fixed delay.
@@ -951,6 +967,88 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         module, batch = load_script(), load_source(BATCH)
         self.assertEqual(module.CLAUDE_PROBE_COMMAND, batch.CLAUDE_QUOTA_COMMAND)
         self.assertEqual(module.CLAUDE_WINDOWS, batch.CLAUDE_WINDOWS)
+
+    def test_quota_readers_agree_with_the_batch_telemetry_readers(self):
+        """The script keeps its own copy of batch.py's quota readers; the same output must get the same answer.
+
+        A billing or validity check added to either reader needs its refused output added
+        here, so that the other reader is held to it.
+        """
+        module, batch = load_script(), load_source(BATCH)
+
+        def both(provider):
+            """Each reader's windows as [(used percent, reset epoch)], or None if it refused."""
+            with patch.dict(os.environ, self.env, clear=True):
+                try:
+                    ours = [(round(used, 4), reset) for _, used, reset in module.QUOTA_READERS[provider]()]
+                except module.Unreadable:
+                    ours = None
+                try:
+                    snapshot = (batch.claude_quota if provider == 'claude' else batch.cursor_quota)()
+                    theirs = [(used, reset.timestamp()) for used, reset in batch.validate_snapshot(snapshot)[2].values()]
+                except ValueError:
+                    theirs = None
+            return ours, theirs
+
+        self.claude(five=(0.2, YEAR_2099), week=(0.3, YEAR_2099))
+        good = json.loads((self.root / 'claude.json').read_text())['stdout']
+        overage = json.dumps({'type': 'rate_limit_event', 'rate_limit_info': {
+            'isUsingOverage': True, 'overageStatus': 'rejected'}}) + '\n'
+        api_key = json.dumps({'type': 'system', 'subtype': 'init', 'apiKeySource': 'ANTHROPIC_API_KEY'}) + '\n'
+        accepted = (
+            ('cursor', dict(usedPercent=0)), ('cursor', dict(usedPercent=64.77)), ('cursor', dict(usedPercent=99.9)),
+            ('cursor', dict(usedPercent=100)),
+            ('claude', dict()), ('claude', dict(five=(0, YEAR_2099))), ('claude', dict(five=(0.999, YEAR_2099))),
+            ('claude', dict(five=(1.0, YEAR_2099), week=(1, YEAR_2099 + HOUR))),
+        )
+        refused = (
+            ('cursor', dict(exit_code=7)), ('cursor', dict(raw='private account')), ('cursor', dict(raw='')),
+            ('cursor', dict(raw='[100]')), ('cursor', dict(raw='{"usedPercent": NaN}')),
+            ('cursor', dict(raw='{"payAsYouGo": {"mode": "disabled"}, "payAsYouGo": {"mode": "disabled"}}')),
+            ('cursor', dict(payAsYouGo={'mode': 'enabled'})), ('cursor', dict(payAsYouGo={'mode': False})),
+            ('cursor', dict(payAsYouGo={})), ('cursor', dict(payAsYouGo=None)),
+            ('cursor', dict(usedPercent='64.77')), ('cursor', dict(usedPercent=True)),
+            ('cursor', dict(usedPercent=-1)), ('cursor', dict(usedPercent=None)),
+            ('cursor', dict(resetsAt=None)), ('cursor', dict(resetsAt='private account')),
+            ('cursor', dict(resetsAt=YEAR_2099)),
+            ('claude', dict(source='ANTHROPIC_API_KEY')), ('claude', dict(source=None)),
+            ('claude', dict(raw=good + api_key)),  # A later init event names an API key.
+            ('claude', dict(isUsingOverage=True)), ('claude', dict(isUsingOverage=None)),
+            ('claude', dict(overageStatus='allowed')), ('claude', dict(overageStatus='allowed_warning')),
+            ('claude', dict(overageStatus=None)),
+            ('claude', dict(raw=overage + good)),  # An earlier rate_limit_event shows paid overage in use.
+            ('claude', dict(unifiedWindows=None)), ('claude', dict(drop=('five_hour',))),
+            ('claude', dict(drop=('seven_day',))),
+            ('claude', dict(five=('0.2', YEAR_2099))), ('claude', dict(five=(True, YEAR_2099))),
+            ('claude', dict(five=(-0.1, YEAR_2099))), ('claude', dict(week=(None, YEAR_2099))),
+            ('claude', dict(five=(0.2, 'soon'))), ('claude', dict(five=(0.2, 0))),
+            ('claude', dict(five=(0.2, float(YEAR_2099)))), ('claude', dict(week=(0.3, 10 ** 12))),
+            ('claude', dict(raw='{"type":"rate_limit_event"}\n')), ('claude', dict(raw='private reply\n')),
+            ('claude', dict(raw='[1]\n')), ('claude', dict(raw='')),
+            ('claude', dict(exit_code=1)),  # A failed call with no exhausted window.
+        )
+        # Where the two differ on purpose. batch.py records a percentage from a working call. This
+        # script asks only whether a window is exhausted: a call that fails on an exhausted window
+        # is the reading it exists for, and a figure above 100% is exhausted.
+        script_only = (
+            ('claude', dict(five=(1.0, YEAR_2099), exit_code=1)),
+            ('claude', dict(five=(1.5, YEAR_2099))),
+            ('cursor', dict(usedPercent=101)),
+        )
+        for cases, expected in ((accepted, 'both'), (refused, 'neither'), (script_only, 'script only')):
+            for provider, changes in cases:
+                with self.subTest(expected=expected, provider=provider, changes=changes):
+                    if provider == 'cursor':
+                        self.cursor(12.5, YEAR_2099, **changes)
+                    else:
+                        self.claude(**{'five': (0.2, YEAR_2099), 'week': (0.3, YEAR_2099), **changes})
+                    ours, theirs = both(provider)
+                    if expected == 'both':
+                        self.assertIsNotNone(ours)
+                        self.assertEqual(ours, theirs)
+                    else:
+                        self.assertIsNone(theirs)
+                        self.assertEqual(ours is None, expected == 'neither')
 
     def test_missing_provider_cli_is_reported_before_any_stop(self):
         (self.bin / 'cursor-agent').unlink()

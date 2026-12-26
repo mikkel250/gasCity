@@ -66,8 +66,10 @@ UNIDENTIFIED_TASK = 'unidentified-task'
 
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CURSOR_USAGE_COMMAND = ['cursor-agent', 'usage', '--json']
-# The same call and billing checks as CLAUDE_QUOTA_COMMAND and claude_quota() in
-# infra/pilot-telemetry/batch.py; the tests hold the command and windows equal.
+# The readers below repeat cursor_quota() and claude_quota() in infra/pilot-telemetry/batch.py
+# instead of importing them: that tool refuses a failed call, which here is evidence, and an
+# import would let a change to a telemetry tool decide what clears a hold. The tests run the
+# same output through both readers and hold the command and windows equal.
 CLAUDE_PROBE_COMMAND = ['claude', '-p', 'Reply OK', '--model', 'claude-haiku-5-5',
                         '--output-format', 'stream-json', '--verbose']
 # Window name to its key in rate_limit_event unifiedWindows.
