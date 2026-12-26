@@ -1,5 +1,5 @@
 diff --git a/internal/cli/cli.go b/internal/cli/cli.go
-index 9927109..ca1c369 100644
+index b5390a2..5fdee1a 100644
 --- a/internal/cli/cli.go
 +++ b/internal/cli/cli.go
 @@ -3,10 +3,12 @@ package cli
@@ -15,7 +15,7 @@ index 9927109..ca1c369 100644
  	"example.invalid/gascity/stockroom/internal/ledger"
  	"example.invalid/gascity/stockroom/internal/query"
  	"example.invalid/gascity/stockroom/internal/render"
-@@ -38,52 +40,110 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+@@ -48,52 +50,110 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
  		fmt.Fprintf(out, "%s\ncommands: %s\n", usage, strings.Join(commandNames, " "))
  		return ExitOK
  	}
@@ -77,7 +77,7 @@ index 9927109..ca1c369 100644
  
 +// runner reads the log once and keeps only what its command still needs:
 +// the ledger's positions and holds, the ledger diagnostics, counts, and the
-+// report totals. Memory does not grow with the number of events.
++// report totals, including the notes that each report row must print.
 +type runner struct {
 +	cmd      command
 +	out      io.Writer
@@ -197,10 +197,18 @@ index 4a925af..4b97855 100644
 +	l.journal, l.applied = l.journal[:0], l.applied[:0]
 +}
 diff --git a/internal/query/report.go b/internal/query/report.go
-index 965951f..97b0d89 100644
+index 965951f..a90e52e 100644
 --- a/internal/query/report.go
 +++ b/internal/query/report.go
-@@ -28,38 +28,59 @@ type reportKey struct {
+@@ -3,6 +3,7 @@ package query
+ import (
+ 	"math/big"
+ 	"sort"
++	"strings"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ )
+@@ -28,39 +29,74 @@ type reportKey struct {
  // HOLD and RELEASE do not move stock and are left out. Rows are sorted by
  // period, then SKU, then ref, with the empty ref first.
  func Report(events []event.Event) []ReportRow {
@@ -217,7 +225,59 @@ index 965951f..97b0d89 100644
 -			row = &ReportRow{
 -				Period: key.period, SKU: key.sku, Ref: key.ref,
 -				Received: new(big.Int), Shipped: new(big.Int), Adjusted: new(big.Int), Moved: new(big.Int),
--			}
++		totals.Add(ev)
++	}
++	return totals.Rows()
++}
++
++// Totals builds the rows of a report one event at a time. It holds one row
++// per day, SKU and ref, however many events it is given.
++type Totals struct {
++	index map[reportKey]*reportGroup
++}
++
++type reportGroup struct {
++	row   ReportRow
++	notes map[string]struct{}
++}
++
++// NewTotals returns totals with no rows.
++func NewTotals() *Totals {
++	return &Totals{index: map[reportKey]*reportGroup{}}
++}
++
++// Add counts one applied event.
++func (t *Totals) Add(ev event.Event) {
++	if ev.Kind == event.Hold || ev.Kind == event.Release {
++		return
++	}
++	ref, _ := ev.Attr("ref")
++	key := reportKey{period: ev.Time.Format("2006-01-02"), sku: ev.SKU, ref: ref}
++	group := t.index[key]
++	if group == nil {
++		group = &reportGroup{row: ReportRow{
++			Period: key.period, SKU: key.sku, Ref: key.ref,
++			Received: new(big.Int), Shipped: new(big.Int), Adjusted: new(big.Int), Moved: new(big.Int),
++		}}
++		t.index[key] = group
++	}
++	row := &group.row
++	qty := big.NewInt(ev.Qty)
++	switch ev.Kind {
++	case event.Recv:
++		row.Received.Add(row.Received, qty)
++	case event.Ship:
++		row.Shipped.Add(row.Shipped, qty)
++	case event.Adjust:
++		row.Adjusted.Add(row.Adjusted, qty)
++	case event.Move:
++		row.Moved.Add(row.Moved, qty)
++	}
++	if note, ok := ev.Attr("note"); ok {
++		if _, seen := group.notes[note]; !seen {
++			if group.notes == nil {
++				group.notes = make(map[string]struct{})
+ 			}
 -			index[key] = row
 -		}
 -		qty := big.NewInt(ev.Qty)
@@ -232,60 +292,35 @@ index 965951f..97b0d89 100644
 -			row.Moved.Add(row.Moved, qty)
 -		}
 -		if note, ok := ev.Attr("note"); ok && !contains(row.Notes, note) {
--			row.Notes = append(row.Notes, note)
-+		totals.Add(ev)
-+	}
-+	return totals.Rows()
-+}
-+
-+// Totals builds the rows of a report one event at a time. It holds one row
-+// per day, SKU and ref, however many events it is given.
-+type Totals struct {
-+	index map[reportKey]*ReportRow
-+}
-+
-+// NewTotals returns totals with no rows.
-+func NewTotals() *Totals {
-+	return &Totals{index: map[reportKey]*ReportRow{}}
-+}
-+
-+// Add counts one applied event.
-+func (t *Totals) Add(ev event.Event) {
-+	if ev.Kind == event.Hold || ev.Kind == event.Release {
-+		return
-+	}
-+	ref, _ := ev.Attr("ref")
-+	key := reportKey{period: ev.Time.Format("2006-01-02"), sku: ev.SKU, ref: ref}
-+	row := t.index[key]
-+	if row == nil {
-+		row = &ReportRow{
-+			Period: key.period, SKU: key.sku, Ref: key.ref,
-+			Received: new(big.Int), Shipped: new(big.Int), Adjusted: new(big.Int), Moved: new(big.Int),
++			// A bare note may be a slice of the input line.
++			note = strings.Clone(note)
++			group.notes[note] = struct{}{}
+ 			row.Notes = append(row.Notes, note)
  		}
-+		t.index[key] = row
-+	}
-+	qty := big.NewInt(ev.Qty)
-+	switch ev.Kind {
-+	case event.Recv:
-+		row.Received.Add(row.Received, qty)
-+	case event.Ship:
-+		row.Shipped.Add(row.Shipped, qty)
-+	case event.Adjust:
-+		row.Adjusted.Add(row.Adjusted, qty)
-+	case event.Move:
-+		row.Moved.Add(row.Moved, qty)
  	}
 -	rows := make([]ReportRow, 0, len(index))
 -	for _, row := range index {
-+	if note, ok := ev.Attr("note"); ok && !contains(row.Notes, note) {
-+		row.Notes = append(row.Notes, note)
-+	}
+-		rows = append(rows, *row)
 +}
 +
 +// Rows returns the rows sorted as Report describes.
 +func (t *Totals) Rows() []ReportRow {
 +	rows := make([]ReportRow, 0, len(t.index))
-+	for _, row := range t.index {
- 		rows = append(rows, *row)
++	for _, group := range t.index {
++		rows = append(rows, group.row)
  	}
  	sort.Slice(rows, func(i, j int) bool {
+ 		a, b := rows[i], rows[j]
+@@ -74,12 +110,3 @@ func Report(events []event.Event) []ReportRow {
+ 	})
+ 	return rows
+ }
+-
+-func contains(values []string, value string) bool {
+-	for _, v := range values {
+-		if v == value {
+-			return true
+-		}
+-	}
+-	return false
+-}

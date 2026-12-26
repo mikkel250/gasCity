@@ -470,6 +470,33 @@
    "exit": 2,
    "stdout": "",
    "stderr": "stockroom: find needs a query\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "big-report-distinct-notes-at-byte-limit",
+   "requirements": [
+    "R1",
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin_gen": {
+    "repeat": 200000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 0,
+    "block": [
+     "{t} RECV AB-123 1 W1 ref=po-{i%100} note=n{i:07}"
+    ]
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "c248fce640c2896743c23d2da85fc4cb33ff785179bbe666369e7d41e8849f5c",
+   "stdout_bytes": 2003443
   }
  ]
 }
