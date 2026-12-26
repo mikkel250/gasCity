@@ -141,7 +141,12 @@ def run_container(command, name, stdout, stderr, seconds):
         except (OSError, subprocess.SubprocessError):
             cleanup_failed = True
         finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+            except Failed:
+                if not cleanup_failed:
+                    raise
+                # A pending stop must not hide a container still needing cleanup.
         if cleanup_failed:
             raise Failed('cleanup_failed', stop=True, detail=name)
 

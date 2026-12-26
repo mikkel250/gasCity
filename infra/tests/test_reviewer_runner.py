@@ -545,6 +545,21 @@ class RunnerTests(unittest.TestCase):
         self.assert_failed(self.run_review(answered(), settings={'rm_fails': True}), 'cleanup_failed',
                            status=4, calls=0)
 
+    def test_interrupt_during_failed_cleanup_preserves_the_container_name(self):
+        def removal_times_out(command, **_options):
+            signal.raise_signal(signal.SIGINT)
+            raise subprocess.TimeoutExpired(command, 30)
+
+        with mock.patch.object(review.subprocess, 'Popen'), \
+                mock.patch.object(review.subprocess, 'run', side_effect=removal_times_out) as removal:
+            status, summary = self.run_main()
+        self.assertEqual((status, summary['reason'], summary['stop'], summary['verdict']),
+                         (4, 'cleanup_failed', True, None))
+        record = json.loads(Path(summary['findings']).read_text())
+        container = removal.call_args.args[0][-1]
+        self.assertRegex(container, r'^gascity-review-[0-9a-f]{32}$')
+        self.assertEqual(record['detail'], container)
+
     def test_interrupt_is_a_failure_that_stops(self):
         (self.fake / 'scenario.json').write_text(json.dumps([{'lines': [json.dumps(INIT)], 'sleep': 60}]))
         child = subprocess.Popen(self.command(), env=self.environment(), stdout=subprocess.PIPE, text=True)

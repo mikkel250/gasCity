@@ -71,7 +71,8 @@ A failed review has `verdict: null` and no `findings` or `coverage`. An `unresol
 | `infra_error` | 3 | A host file or process error; a call may already have been made (see `attempts`) |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
 | `model_mismatch` | 4 | A model other than `--reported-model` answered |
-| `cleanup_failed`, `interrupted` | 4 | A container may still be running; `detail` names it |
+| `cleanup_failed` | 4 | A container may still be running; `detail` names it |
+| `interrupted` | 4 | The runner received a stop signal; any failed container cleanup is reported as `cleanup_failed` instead |
 
 `provider_error` and `model_mismatch` are judged before `timeout` and `cli_exit`. The quota and model wording is searched in stderr, in stdout lines that are not events, in every event except `system`/`init` and those that can quote the packet (`user`, `assistant`, `thinking`, and tool events), and in a result text that does not read as a review.
 
