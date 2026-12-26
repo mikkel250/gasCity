@@ -274,6 +274,15 @@ class RunnerTests(unittest.TestCase):
                 record = self.assert_failed(self.run_review(first, answered()), 'tool_used')
                 self.assertEqual(record['attempts'][0]['outcome'], 'tool_used')
 
+    def test_reported_tool_activity_does_not_hide_stops(self):
+        for reason, first in (
+                ('provider_error', step(QUOTA)),
+                ('model_mismatch', step(json.dumps(fixture.answer()), model='Another Composer'))):
+            with self.subTest(reason):
+                self.setUp()
+                first['lines'].insert(1, json.dumps({'type': 'tool_call', 'subtype': 'started'}))
+                self.assert_failed(self.run_review(first, answered()), reason, status=4)
+
     def test_review_that_mentions_quota_is_judged_as_a_review(self):
         mentions = fixture.finding(line=429, title='The quota and payment limit is off by one')
         code, summary, _ = self.run_review(answered(mentions))

@@ -164,6 +164,8 @@ class PacketTests(unittest.TestCase):
             'messages object': ({'notes.txt': json.dumps({'messages': [message]})}, 'transcript'),
             'unknown structured content': ({'notes.txt': '{"opaque": [1, 2]}'}, 'unclassified_content'),
             'unknown JSON array': ({'notes.txt': '[1, 2]'}, 'unclassified_content'),
+            'oversized unknown array with BOM': (
+                {'notes.txt': '\ufeff[1, 2]' + ' ' * (2 * packet.PACKET_LIMIT_BYTES)}, 'unclassified_content'),
             'fenced string array': ({'notes.txt': '```json\n["opaque"]\n```'}, 'unclassified_content'),
             'duplicate JSON key': ({'notes.txt': '{"opaque": 1, "opaque": 2}'}, 'unclassified_content'),
             'unreadable JSON file': ({'notes.json': 'unrecognized representation'}, 'unclassified_content'),
@@ -191,16 +193,19 @@ class PacketTests(unittest.TestCase):
                 self.assertEqual(caught.exception.reason, reason)
                 self.assertNotIsInstance(caught.exception, packet.CannotReview)
 
-    def test_load_checks_plan_view_and_removed_diff_content(self):
+    def test_load_checks_plan_view_and_diff_content(self):
         built = packet.build(*self.inputs())[0]
         plan = next(file for file in built['files'] if file['source'] == 'plan')
         case = {'args': [], 'stdin': '', 'exit': 0, 'stdout': 'sample output', 'stderr': ''}
-        diff = packet.numbered_diff('notes.txt', json.dumps([case], indent=2), None)
+        cases = json.dumps([case], indent=2)
+        removed = packet.numbered_diff('notes.txt', cases, None)
+        added = packet.numbered_diff('notes.txt', None, cases)
         plan_view = json.loads(plan['text'])
         plan_view['beads'][0]['title'] = json.dumps(case)
         path = self.work / 'packet.json'
         for label, files, reason in (
-                ('removed diff', [*built['files'], {'source': 'diff', 'path': 'notes.txt', 'text': diff}], 'oracle_file'),
+                ('removed diff', [*built['files'], {'source': 'diff', 'path': 'notes.txt', 'text': removed}], 'oracle_file'),
+                ('added diff', [*built['files'], {'source': 'diff', 'path': 'notes.txt', 'text': added}], 'oracle_file'),
                 ('unknown plan field', [built['files'][0], {**plan, 'text': '{"beads": [], "secret": []}'},
                                         *built['files'][2:]], 'unclassified_content'),
                 ('JSON in a plan string', [built['files'][0], {**plan, 'text': json.dumps(plan_view)},
