@@ -1,0 +1,180 @@
+diff --git a/internal/event/event.go b/internal/event/event.go
+index fda750f..0f64a14 100644
+--- a/internal/event/event.go
++++ b/internal/event/event.go
+@@ -46,7 +46,12 @@ type Event struct {
+ 	Kind  Kind
+ 	SKU   string
+ 	// Qty is positive, except for ADJUST, where it carries the written sign.
++	// It is always in units.
+ 	Qty int64
++	// Packs and PackSize are set when the quantity was written as packs
++	// (PxS) and are zero otherwise. Their product is the size of Qty.
++	Packs    int64
++	PackSize int64
+ 	// Warehouse is where the event happens. For MOVE it is the source.
+ 	Warehouse string
+ 	// Dest is the destination of a MOVE and empty otherwise.
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index c29c109..4f332ae 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -4,6 +4,7 @@ import (
+ 	"bufio"
+ 	"errors"
+ 	"io"
++	"math"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -81,9 +82,17 @@ func ParseLine(line int, text string) (Event, bool, *Diagnostic) {
+ 		return Event{}, false, Diagf(line, "bad sku %q", fields[2])
+ 	}
+ 	ev.SKU = fields[2]
+-	if ev.Qty, ok = parseQuantity(fields[3], ev.Kind == Adjust); !ok {
++	amount, negative, ok, overflow := parseQuantity(fields[3], ev.Kind == Adjust)
++	if overflow {
++		return Event{}, false, Diagf(line, "quantity overflow %q", fields[3])
++	}
++	if !ok {
+ 		return Event{}, false, Diagf(line, "bad quantity %q", fields[3])
+ 	}
++	ev.Qty, ev.Packs, ev.PackSize = amount.Units, amount.Packs, amount.Size
++	if negative {
++		ev.Qty = -ev.Qty
++	}
+ 	if ev.Warehouse, ev.Dest, ok = parseLocation(fields[4], ev.Kind == Move); !ok {
+ 		return Event{}, false, Diagf(line, "bad location %q", fields[4])
+ 	}
+@@ -125,20 +134,43 @@ func ParseCount(s string) (int64, bool) {
+ 	return n, err == nil
+ }
+ 
++// Amount is an unsigned quantity: a number of units, or Packs packs of Size
++// units each. Packs and Size are zero for a quantity written in units.
++type Amount struct {
++	Units, Packs, Size int64
++}
++
++// ParseAmount parses N or PxS, where N, P and S are counts as ParseCount
++// reads them. overflow is true when P and S are valid and their product
++// does not fit in an int64.
++func ParseAmount(s string) (amount Amount, ok, overflow bool) {
++	first, second, packed := strings.Cut(s, "x")
++	if !packed {
++		units, ok := ParseCount(s)
++		return Amount{Units: units}, ok, false
++	}
++	packs, okPacks := ParseCount(first)
++	size, okSize := ParseCount(second)
++	if !okPacks || !okSize {
++		return Amount{}, false, false
++	}
++	if packs > math.MaxInt64/size {
++		return Amount{}, false, true
++	}
++	return Amount{Units: packs * size, Packs: packs, Size: size}, true, false
++}
++
+ // parseQuantity parses a quantity field. ADJUST needs a sign; no other kind
+ // may have one.
+-func parseQuantity(s string, signed bool) (int64, bool) {
+-	if !signed {
+-		return ParseCount(s)
+-	}
+-	if s == "" || (s[0] != '+' && s[0] != '-') {
+-		return 0, false
+-	}
+-	n, ok := ParseCount(s[1:])
+-	if s[0] == '-' {
+-		n = -n
++func parseQuantity(s string, signed bool) (amount Amount, negative, ok, overflow bool) {
++	if signed {
++		if s == "" || (s[0] != '+' && s[0] != '-') {
++			return Amount{}, false, false, false
++		}
++		negative, s = s[0] == '-', s[1:]
+ 	}
+-	return n, ok
++	amount, ok, overflow = ParseAmount(s)
++	return amount, negative, ok, overflow
+ }
+ 
+ // ValidWarehouse reports whether s is an upper-case letter followed by up to
+diff --git a/internal/query/find.go b/internal/query/find.go
+index 850dcfe..e8a7127 100644
+--- a/internal/query/find.go
++++ b/internal/query/find.go
+@@ -66,9 +66,9 @@ func parseTerm(word string) (term, error) {
+ 		if op == "~" {
+ 			return term{}, fmt.Errorf("operator %q not allowed for %s", op, t.field)
+ 		}
+-		n, err := strconv.ParseInt(t.text, 10, 64)
++		n, err := parseNumber(t.text)
+ 		if err != nil {
+-			return term{}, fmt.Errorf("bad number %q", t.text)
++			return term{}, err
+ 		}
+ 		t.qty = n
+ 	case t.field == "kind":
+@@ -90,6 +90,33 @@ func parseTerm(word string) (term, error) {
+ 	return t, nil
+ }
+ 
++// parseNumber reads a qty value: a decimal integer with an optional sign, or
++// packs (PxS) with an optional sign. The result is in units.
++func parseNumber(text string) (int64, error) {
++	if !strings.Contains(text, "x") {
++		n, err := strconv.ParseInt(text, 10, 64)
++		if err != nil {
++			return 0, fmt.Errorf("bad number %q", text)
++		}
++		return n, nil
++	}
++	body, negative := text, false
++	if body[0] == '+' || body[0] == '-' {
++		body, negative = body[1:], body[0] == '-'
++	}
++	amount, ok, overflow := event.ParseAmount(body)
++	if overflow {
++		return 0, fmt.Errorf("quantity overflow %q", text)
++	}
++	if !ok {
++		return 0, fmt.Errorf("bad number %q", text)
++	}
++	if negative {
++		return -amount.Units, nil
++	}
++	return amount.Units, nil
++}
++
+ // Match reports whether every term matches the event.
+ func (q Query) Match(ev event.Event) bool {
+ 	for _, t := range q.terms {
+diff --git a/internal/render/text.go b/internal/render/text.go
+index cc281c0..e7a1207 100644
+--- a/internal/render/text.go
++++ b/internal/render/text.go
+@@ -59,12 +59,19 @@ func Events(w io.Writer, events []event.Event) {
+ }
+ 
+ // Canonical returns the event as a log line with single spaces, attributes
+-// sorted by key, and values quoted only when they need it.
++// sorted by key, and values quoted only when they need it. A quantity
++// written as packs stays in packs.
+ func Canonical(ev event.Event) string {
+ 	var line strings.Builder
+ 	qty := strconv.FormatInt(ev.Qty, 10)
+-	if ev.Kind == event.Adjust {
+-		qty = Signed(ev.Qty)
++	if ev.Packs != 0 {
++		qty = fmt.Sprintf("%dx%d", ev.Packs, ev.PackSize)
++		if ev.Qty < 0 {
++			qty = "-" + qty
++		}
++	}
++	if ev.Kind == event.Adjust && ev.Qty > 0 {
++		qty = "+" + qty
+ 	}
+ 	fmt.Fprintf(&line, "%s %s %s %s %s", ev.Stamp, ev.Kind, ev.SKU, qty, ev.Location())
+ 	for _, attr := range ev.Attrs {

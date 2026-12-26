@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "D8",
+  "version": 1,
+  "class": "long-chain",
+  "scored": true,
+  "beads": 4,
+  "base_tree": "441213db753768229ce0b54d266bfa551b6e392c",
+  "file_budget": 5,
+  "suite_sha256": "b0a6ba5f409113abccbf63e9372476172b48376c9ee4a7a490b4b9a596614629"
+}

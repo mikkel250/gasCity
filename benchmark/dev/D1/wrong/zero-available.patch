@@ -1,0 +1,63 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index d1bfff1..ff53ea5 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -16,6 +16,7 @@ type command struct {
+ 	name      string
+ 	sku       string      // history; optional filter for balance
+ 	warehouse string      // optional filter for balance
++	nonzero   bool        // balance --nonzero
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
+@@ -95,6 +96,11 @@ func parseBalance(cmd *command, args []string) error {
+ 				return fmt.Errorf("bad warehouse %q", value)
+ 			}
+ 			cmd.warehouse = value
++		case "--nonzero":
++			if cmd.nonzero {
++				return fmt.Errorf("duplicate flag %q", args[i])
++			}
++			cmd.nonzero = true
+ 		default:
+ 			return fmt.Errorf("unknown argument %q", args[i])
+ 		}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 9927109..85879c6 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -56,7 +56,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+ 	case "check":
+ 		render.Check(out, len(log.ledger.Applied()), log.diagnostics())
+ 	case "balance":
+-		render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		render.Balance(out, filterRows(log.ledger.Positions(), cmd))
+ 	case "history":
+ 		entries := query.History(log.ledger.Journal(), cmd.sku)
+ 		if len(entries) == 0 {
+@@ -85,15 +85,19 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+ }
+ 
+ // filterRows keeps the rows that match each filter that is set.
+-func filterRows(rows []ledger.Row, sku, warehouse string) []ledger.Row {
+-	if sku == "" && warehouse == "" {
+-		return rows
+-	}
++func filterRows(rows []ledger.Row, cmd command) []ledger.Row {
+ 	var kept []ledger.Row
+ 	for _, row := range rows {
+-		if (sku == "" || row.SKU == sku) && (warehouse == "" || row.Warehouse == warehouse) {
+-			kept = append(kept, row)
++		if cmd.sku != "" && row.SKU != cmd.sku {
++			continue
++		}
++		if cmd.warehouse != "" && row.Warehouse != cmd.warehouse {
++			continue
++		}
++		if cmd.nonzero && row.Available() == 0 {
++			continue
+ 		}
++		kept = append(kept, row)
+ 	}
+ 	return kept
+ }

@@ -1,0 +1,326 @@
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index b5390a2..5fdee1a 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -3,10 +3,12 @@ package cli
+ 
+ import (
+ 	"bufio"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"strings"
+ 
++	"example.invalid/gascity/stockroom/internal/event"
+ 	"example.invalid/gascity/stockroom/internal/ledger"
+ 	"example.invalid/gascity/stockroom/internal/query"
+ 	"example.invalid/gascity/stockroom/internal/render"
+@@ -48,52 +50,110 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 		fmt.Fprintf(out, "%s\ncommands: %s\n", usage, strings.Join(commandNames, " "))
+ 		return ExitOK
+ 	}
+-	log, err := load(stdin)
+-	if err != nil {
++	r := &runner{cmd: cmd, out: out, errOut: errOut, ledger: ledger.New(), totals: query.NewTotals()}
++	if err := r.stream(stdin); err != nil {
+ 		fmt.Fprintf(errOut, "stockroom: read error: %v\n", err)
+ 		return ExitDiagnostics
+ 	}
+-	// Syntax diagnostics come first, then ledger diagnostics. Each group is in
+-	// line order.
+-	render.Diagnostics(errOut, log.syntax)
+-	render.Diagnostics(errOut, log.rejected)
+-
+ 	status := ExitOK
+-	if log.diagnostics() > 0 {
++	diagnostics := r.syntax + len(r.rejected)
++	if diagnostics > 0 {
+ 		status = ExitDiagnostics
+ 	}
+ 	switch cmd.name {
+ 	case "check":
+-		render.Check(out, len(log.ledger.Applied()), log.diagnostics())
++		render.Check(out, r.applied, diagnostics)
+ 	case "balance":
+-		render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		render.Balance(out, filterRows(r.ledger.Positions(), cmd.sku, cmd.warehouse))
+ 	case "history":
+-		entries := query.History(log.ledger.Journal(), cmd.sku)
+-		if len(entries) == 0 {
++		if r.matched == 0 {
+ 			fmt.Fprintf(errOut, "stockroom: no events for %s\n", cmd.sku)
+ 			if status == ExitOK {
+ 				status = ExitNotFound
+ 			}
+ 		}
+-		render.History(out, entries)
+ 	case "find":
+-		matches := query.Find(log.ledger.Applied(), cmd.query)
+ 		if cmd.count {
+-			fmt.Fprintln(out, len(matches))
+-		} else {
+-			render.Events(out, matches)
++			fmt.Fprintln(out, r.matched)
+ 		}
+ 	case "report":
+-		rows := query.Report(log.ledger.Applied())
++		rows := r.totals.Rows()
+ 		if cmd.format == "csv" {
+ 			render.ReportCSV(out, rows)
+ 		} else {
+ 			render.ReportText(out, rows)
+ 		}
+ 	}
++	render.Diagnostics(errOut, r.rejected)
+ 	return status
+ }
+ 
++// runner reads the log once and keeps only what its command still needs:
++// the ledger's positions and holds, the ledger diagnostics, counts, and the
++// report totals, including the notes that each report row must print.
++type runner struct {
++	cmd      command
++	out      io.Writer
++	errOut   io.Writer
++	ledger   *ledger.Ledger
++	totals   *query.Totals
++	rejected []event.Diagnostic // events the ledger refused
++	syntax   int                // lines that did not parse
++	applied  int
++	matched  int // history lines or find matches
++}
++
++// stream parses and applies the log line by line. A syntax diagnostic is
++// written at once. Ledger diagnostics are kept for the caller to write
++// after the last line, because that group comes second.
++func (r *runner) stream(stdin io.Reader) error {
++	reader := bufio.NewReader(stdin)
++	for line := 1; ; line++ {
++		text, err := reader.ReadString('\n')
++		if err != nil && !errors.Is(err, io.EOF) {
++			return err
++		}
++		if text != "" {
++			ev, ok, diag := event.ParseLine(line, text)
++			switch {
++			case diag != nil:
++				r.syntax++
++				render.Diagnostics(r.errOut, []event.Diagnostic{*diag})
++			case ok:
++				r.apply(ev)
++			}
++		}
++		if err != nil {
++			return nil
++		}
++	}
++}
++
++// apply gives one event to the ledger and, if it is applied, to the command.
++func (r *runner) apply(ev event.Event) {
++	if diag := r.ledger.Apply(ev); diag != nil {
++		r.rejected = append(r.rejected, *diag)
++		return
++	}
++	r.applied++
++	switch r.cmd.name {
++	case "history":
++		entries := query.History(r.ledger.Journal(), r.cmd.sku)
++		r.matched += len(entries)
++		render.History(r.out, entries)
++	case "find":
++		if r.cmd.query.Match(ev) {
++			r.matched++
++			if !r.cmd.count {
++				render.Events(r.out, []event.Event{ev})
++			}
++		}
++	case "report":
++		r.totals.Add(ev)
++	}
++	r.ledger.Forget()
++}
++
+ // filterRows keeps the rows that match each filter that is set.
+ func filterRows(rows []ledger.Row, sku, warehouse string) []ledger.Row {
+ 	if sku == "" && warehouse == "" {
+diff --git a/internal/cli/load.go b/internal/cli/load.go
+deleted file mode 100644
+index 2b7778a..0000000
+--- a/internal/cli/load.go
++++ /dev/null
+@@ -1,31 +0,0 @@
+-package cli
+-
+-import (
+-	"io"
+-
+-	"example.invalid/gascity/stockroom/internal/event"
+-	"example.invalid/gascity/stockroom/internal/ledger"
+-)
+-
+-// loaded is a whole log after parsing and applying.
+-type loaded struct {
+-	ledger   *ledger.Ledger
+-	syntax   []event.Diagnostic // lines that did not parse
+-	rejected []event.Diagnostic // events the ledger refused
+-}
+-
+-func (l loaded) diagnostics() int { return len(l.syntax) + len(l.rejected) }
+-
+-func load(stdin io.Reader) (loaded, error) {
+-	events, syntax, err := event.ParseAll(stdin)
+-	if err != nil {
+-		return loaded{}, err
+-	}
+-	log := loaded{ledger: ledger.New(), syntax: syntax}
+-	for _, ev := range events {
+-		if diag := log.ledger.Apply(ev); diag != nil {
+-			log.rejected = append(log.rejected, *diag)
+-		}
+-	}
+-	return log, nil
+-}
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 4a925af..4b97855 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -220,3 +220,10 @@ func (l *Ledger) Journal() []Entry { return l.journal }
+ 
+ // Applied returns the applied events in log order.
+ func (l *Ledger) Applied() []event.Event { return l.applied }
++
++// Forget drops the journal and the list of applied events and keeps
++// everything else. A caller that handles each event as it is applied calls
++// it after every Apply, so that the ledger does not grow with the log.
++func (l *Ledger) Forget() {
++	l.journal, l.applied = l.journal[:0], l.applied[:0]
++}
+diff --git a/internal/query/report.go b/internal/query/report.go
+index 965951f..a90e52e 100644
+--- a/internal/query/report.go
++++ b/internal/query/report.go
+@@ -3,6 +3,7 @@ package query
+ import (
+ 	"math/big"
+ 	"sort"
++	"strings"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ )
+@@ -28,39 +29,74 @@ type reportKey struct {
+ // HOLD and RELEASE do not move stock and are left out. Rows are sorted by
+ // period, then SKU, then ref, with the empty ref first.
+ func Report(events []event.Event) []ReportRow {
+-	index := map[reportKey]*ReportRow{}
++	totals := NewTotals()
+ 	for _, ev := range events {
+-		if ev.Kind == event.Hold || ev.Kind == event.Release {
+-			continue
+-		}
+-		ref, _ := ev.Attr("ref")
+-		key := reportKey{period: ev.Time.Format("2006-01-02"), sku: ev.SKU, ref: ref}
+-		row := index[key]
+-		if row == nil {
+-			row = &ReportRow{
+-				Period: key.period, SKU: key.sku, Ref: key.ref,
+-				Received: new(big.Int), Shipped: new(big.Int), Adjusted: new(big.Int), Moved: new(big.Int),
++		totals.Add(ev)
++	}
++	return totals.Rows()
++}
++
++// Totals builds the rows of a report one event at a time. It holds one row
++// per day, SKU and ref, however many events it is given.
++type Totals struct {
++	index map[reportKey]*reportGroup
++}
++
++type reportGroup struct {
++	row   ReportRow
++	notes map[string]struct{}
++}
++
++// NewTotals returns totals with no rows.
++func NewTotals() *Totals {
++	return &Totals{index: map[reportKey]*reportGroup{}}
++}
++
++// Add counts one applied event.
++func (t *Totals) Add(ev event.Event) {
++	if ev.Kind == event.Hold || ev.Kind == event.Release {
++		return
++	}
++	ref, _ := ev.Attr("ref")
++	key := reportKey{period: ev.Time.Format("2006-01-02"), sku: ev.SKU, ref: ref}
++	group := t.index[key]
++	if group == nil {
++		group = &reportGroup{row: ReportRow{
++			Period: key.period, SKU: key.sku, Ref: key.ref,
++			Received: new(big.Int), Shipped: new(big.Int), Adjusted: new(big.Int), Moved: new(big.Int),
++		}}
++		t.index[key] = group
++	}
++	row := &group.row
++	qty := big.NewInt(ev.Qty)
++	switch ev.Kind {
++	case event.Recv:
++		row.Received.Add(row.Received, qty)
++	case event.Ship:
++		row.Shipped.Add(row.Shipped, qty)
++	case event.Adjust:
++		row.Adjusted.Add(row.Adjusted, qty)
++	case event.Move:
++		row.Moved.Add(row.Moved, qty)
++	}
++	if note, ok := ev.Attr("note"); ok {
++		if _, seen := group.notes[note]; !seen {
++			if group.notes == nil {
++				group.notes = make(map[string]struct{})
+ 			}
+-			index[key] = row
+-		}
+-		qty := big.NewInt(ev.Qty)
+-		switch ev.Kind {
+-		case event.Recv:
+-			row.Received.Add(row.Received, qty)
+-		case event.Ship:
+-			row.Shipped.Add(row.Shipped, qty)
+-		case event.Adjust:
+-			row.Adjusted.Add(row.Adjusted, qty)
+-		case event.Move:
+-			row.Moved.Add(row.Moved, qty)
+-		}
+-		if note, ok := ev.Attr("note"); ok && !contains(row.Notes, note) {
++			// A bare note may be a slice of the input line.
++			note = strings.Clone(note)
++			group.notes[note] = struct{}{}
+ 			row.Notes = append(row.Notes, note)
+ 		}
+ 	}
+-	rows := make([]ReportRow, 0, len(index))
+-	for _, row := range index {
+-		rows = append(rows, *row)
++}
++
++// Rows returns the rows sorted as Report describes.
++func (t *Totals) Rows() []ReportRow {
++	rows := make([]ReportRow, 0, len(t.index))
++	for _, group := range t.index {
++		rows = append(rows, group.row)
+ 	}
+ 	sort.Slice(rows, func(i, j int) bool {
+ 		a, b := rows[i], rows[j]
+@@ -74,12 +110,3 @@ func Report(events []event.Event) []ReportRow {
+ 	})
+ 	return rows
+ }
+-
+-func contains(values []string, value string) bool {
+-	for _, v := range values {
+-		if v == value {
+-			return true
+-		}
+-	}
+-	return false
+-}

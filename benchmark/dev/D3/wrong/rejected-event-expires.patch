@@ -1,0 +1,241 @@
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index c29c109..fcd9ca5 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -19,6 +19,8 @@ var attrKinds = map[string][]Kind{
+ 	"ref":  nil,
+ 	"note": nil,
+ 	"id":   {Hold, Release},
++	"ttl":  {Hold},
++	"hold": {Ship},
+ }
+ 
+ // requiredAttrs lists the attributes a kind must carry.
+@@ -141,6 +143,24 @@ func parseQuantity(s string, signed bool) (int64, bool) {
+ 	return n, ok
+ }
+ 
++// MaxTTL is the largest number a ttl may carry, whatever its unit.
++const MaxTTL = 99999
++
++// ParseTTL parses the value of a ttl attribute: a count from 1 to MaxTTL
++// and a unit, one of s, m, h and d.
++func ParseTTL(s string) (time.Duration, bool) {
++	if s == "" {
++		return 0, false
++	}
++	units := map[byte]time.Duration{'s': time.Second, 'm': time.Minute, 'h': time.Hour, 'd': 24 * time.Hour}
++	unit, known := units[s[len(s)-1]]
++	n, ok := ParseCount(s[:len(s)-1])
++	if !known || !ok || n > MaxTTL {
++		return 0, false
++	}
++	return time.Duration(n) * unit, true
++}
++
+ // ValidWarehouse reports whether s is an upper-case letter followed by up to
+ // seven upper-case letters or digits.
+ func ValidWarehouse(s string) bool {
+@@ -181,6 +201,9 @@ func parseAttrs(ev *Event, tokens []string) *Diagnostic {
+ 		if _, dup := ev.Attr(key); dup {
+ 			return Diagf(ev.Line, "duplicate attribute %q", key)
+ 		}
++		if _, ok := ParseTTL(value); key == "ttl" && !ok {
++			return Diagf(ev.Line, "bad ttl %q", value)
++		}
+ 		ev.Attrs = append(ev.Attrs, Attr{Key: key, Value: value})
+ 	}
+ 	for _, key := range requiredAttrs[ev.Kind] {
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 4a925af..40853cc 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -42,18 +42,24 @@ type Entry struct {
+ 	Change    int64 // change to on-hand stock
+ 	OnHand    int64 // on-hand stock after the event
+ 	Held      int64 // held stock after the event
++	// Expired marks an entry that records a hold running out rather than an
++	// event. Stamp is then the expiry instant and Line the line of the HOLD.
++	Expired bool
+ }
+ 
+ type hold struct {
++	id        string
+ 	key       Key
+ 	remaining int64
+ 	line      int
++	expires   time.Time // zero for a hold without a ttl
+ }
+ 
+ // Ledger is the state built from the applied events of one log.
+ type Ledger struct {
+ 	positions map[Key]*Position
+ 	holds     map[string]*hold
++	expired   map[string]time.Time // expiry instant of each id that ran out and was not opened again
+ 	lastTime  time.Time
+ 	lastLine  int
+ 	journal   []Entry
+@@ -62,7 +68,7 @@ type Ledger struct {
+ 
+ // New returns an empty ledger.
+ func New() *Ledger {
+-	return &Ledger{positions: map[Key]*Position{}, holds: map[string]*hold{}}
++	return &Ledger{positions: map[Key]*Position{}, holds: map[string]*hold{}, expired: map[string]time.Time{}}
+ }
+ 
+ // Apply checks an event against the current state. A valid event changes the
+@@ -72,12 +78,18 @@ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
+ 	if l.lastLine != 0 && ev.Time.Before(l.lastTime) {
+ 		return event.Diagf(ev.Line, "timestamp before line %d", l.lastLine)
+ 	}
++	// The event sees every hold that has run out by its time as closed.
++	l.expire(ev.Time)
+ 	var diag *event.Diagnostic
+ 	switch ev.Kind {
+ 	case event.Recv:
+ 		diag = l.receive(ev, ev.Qty)
+ 	case event.Ship:
+-		diag = l.remove(ev, ev.Qty)
++		if id, held := ev.Attr("hold"); held {
++			diag = l.shipHeld(ev, id)
++		} else {
++			diag = l.remove(ev, ev.Qty)
++		}
+ 	case event.Adjust:
+ 		if ev.Qty > 0 {
+ 			diag = l.receive(ev, ev.Qty)
+@@ -172,33 +184,109 @@ func (l *Ledger) hold(ev event.Event) *event.Diagnostic {
+ 	if available := l.peek(ev.SKU, ev.Warehouse).Available(); ev.Qty > available {
+ 		return insufficient(ev, available, ev.Qty)
+ 	}
+-	l.holds[id] = &hold{key: Key{SKU: ev.SKU, Warehouse: ev.Warehouse}, remaining: ev.Qty, line: ev.Line}
++	opened := &hold{id: id, key: Key{SKU: ev.SKU, Warehouse: ev.Warehouse}, remaining: ev.Qty, line: ev.Line}
++	if raw, ok := ev.Attr("ttl"); ok {
++		ttl, _ := event.ParseTTL(raw)
++		opened.expires = ev.Time.Add(ttl)
++	}
++	l.holds[id] = opened
++	delete(l.expired, id)
+ 	l.position(ev.SKU, ev.Warehouse).Held += ev.Qty
+ 	l.record(ev, ev.Warehouse, 0)
+ 	return nil
+ }
+ 
+-func (l *Ledger) release(ev event.Event) *event.Diagnostic {
+-	id, _ := ev.Attr("id")
++// expire closes every hold whose expiry instant is at or before now, in
++// order of expiry and then of the line that opened it, and journals each.
++// The returned function puts everything back.
++func (l *Ledger) expire(now time.Time) (undo func()) {
++	var due []*hold
++	for _, open := range l.holds {
++		if !open.expires.IsZero() && !open.expires.After(now) {
++			due = append(due, open)
++		}
++	}
++	if len(due) == 0 {
++		return func() {}
++	}
++	sort.Slice(due, func(i, j int) bool {
++		if !due[i].expires.Equal(due[j].expires) {
++			return due[i].expires.Before(due[j].expires)
++		}
++		return due[i].line < due[j].line
++	})
++	mark := len(l.journal)
++	for _, open := range due {
++		pos := l.positions[open.key]
++		pos.Held -= open.remaining
++		delete(l.holds, open.id)
++		l.expired[open.id] = open.expires
++		l.journal = append(l.journal, Entry{
++			Line: open.line, Stamp: open.expires.Format(event.StampLayout), Kind: event.Hold,
++			SKU: open.key.SKU, Warehouse: open.key.Warehouse, OnHand: pos.OnHand, Held: pos.Held, Expired: true,
++		})
++	}
++	return func() {
++		l.journal = l.journal[:mark]
++		for _, open := range due {
++			l.positions[open.key].Held += open.remaining
++			l.holds[open.id] = open
++			delete(l.expired, open.id)
++		}
++	}
++}
++
++// openHold returns the open hold an event names, after the checks RELEASE
++// makes, in its order.
++func (l *Ledger) openHold(ev event.Event, id string) (*hold, *event.Diagnostic) {
+ 	open := l.holds[id]
+ 	if open == nil {
+-		return event.Diagf(ev.Line, "unknown hold %q", id)
++		if at, ran := l.expired[id]; ran {
++			return nil, event.Diagf(ev.Line, "hold %q expired at %s", id, at.Format(event.StampLayout))
++		}
++		return nil, event.Diagf(ev.Line, "unknown hold %q", id)
+ 	}
+ 	if (open.key != Key{SKU: ev.SKU, Warehouse: ev.Warehouse}) {
+-		return event.Diagf(ev.Line, "hold %q is for %s at %s", id, open.key.SKU, open.key.Warehouse)
++		return nil, event.Diagf(ev.Line, "hold %q is for %s at %s", id, open.key.SKU, open.key.Warehouse)
+ 	}
+ 	if ev.Qty > open.remaining {
+-		return event.Diagf(ev.Line, "hold %q has only %d left", id, open.remaining)
++		return nil, event.Diagf(ev.Line, "hold %q has only %d left", id, open.remaining)
+ 	}
++	return open, nil
++}
++
++// take removes the event's quantity from a hold and closes it when nothing
++// is left.
++func (l *Ledger) take(open *hold, ev event.Event) {
+ 	open.remaining -= ev.Qty
+ 	if open.remaining == 0 {
+-		delete(l.holds, id)
++		delete(l.holds, open.id)
+ 	}
+ 	l.position(ev.SKU, ev.Warehouse).Held -= ev.Qty
++}
++
++func (l *Ledger) release(ev event.Event) *event.Diagnostic {
++	id, _ := ev.Attr("id")
++	open, diag := l.openHold(ev, id)
++	if diag != nil {
++		return diag
++	}
++	l.take(open, ev)
+ 	l.record(ev, ev.Warehouse, 0)
+ 	return nil
+ }
+ 
++// shipHeld ships stock out of a hold: on-hand and held stock both drop.
++func (l *Ledger) shipHeld(ev event.Event, id string) *event.Diagnostic {
++	open, diag := l.openHold(ev, id)
++	if diag != nil {
++		return diag
++	}
++	l.take(open, ev)
++	l.record(ev, ev.Warehouse, -ev.Qty)
++	return nil
++}
++
+ // Positions returns every position an applied event has touched, sorted by
+ // SKU and then warehouse. A position that is back to zero stays listed.
+ func (l *Ledger) Positions() []Row {
+diff --git a/internal/render/text.go b/internal/render/text.go
+index cc281c0..11a29b9 100644
+--- a/internal/render/text.go
++++ b/internal/render/text.go
+@@ -37,8 +37,12 @@ func Balance(w io.Writer, rows []ledger.Row) {
+ // signed change to on-hand stock, then on-hand and held stock after the event.
+ func History(w io.Writer, entries []ledger.Entry) {
+ 	for _, entry := range entries {
++		kind := entry.Kind.String()
++		if entry.Expired {
++			kind = "EXPIRE"
++		}
+ 		fmt.Fprintf(w, "%s %s %s %s %d %d\n",
+-			entry.Stamp, entry.Kind, entry.Warehouse, Signed(entry.Change), entry.OnHand, entry.Held)
++			entry.Stamp, kind, entry.Warehouse, Signed(entry.Change), entry.OnHand, entry.Held)
+ 	}
+ }
+ 

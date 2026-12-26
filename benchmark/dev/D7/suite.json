@@ -1,0 +1,502 @@
+{
+ "schema": 1,
+ "task": "D7",
+ "cases": [
+  {
+   "id": "big-check",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "applied=199994 diagnostics=6\n"
+  },
+  {
+   "id": "big-balance",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "750d3d5db32cb65f7586f14f13d57f1f3a6bef32c06a882f8fb93d3976d53f45",
+   "stdout_bytes": 328
+  },
+  {
+   "id": "big-balance-one-sku",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "AB-103"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "4d08e2dade7104507d82a9ac32c569b3d26496e85adc38ccfa364f27be19cac3",
+   "stdout_bytes": 52
+  },
+  {
+   "id": "big-history",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-100"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "faad50ac19fc05d7531ec58db7a5193a341bc9edcb8bd1b4f72362a1b8455372",
+   "stdout_bytes": 1365513
+  },
+  {
+   "id": "big-history-no-events",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "QQ-000"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\nstockroom: no events for QQ-000\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": ""
+  },
+  {
+   "id": "big-find",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "kind=SHIP",
+    "qty>=9"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "42fde438661b62660c3ee94d335177b65401b40e37e9ce3705bd1dbb78599ae5",
+   "stdout_bytes": 256269
+  },
+  {
+   "id": "big-find-count",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "kind=HOLD"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "49998\n"
+  },
+  {
+   "id": "big-report",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "e7e910c5f76f0118391787ac09e2cc1712d1b2cc51230911ee1aac58be502ce5",
+   "stdout_bytes": 6776
+  },
+  {
+   "id": "big-report-csv",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "3adabad91003eec17945e2f8881dc7f6e0d4816ce0d9e2cb5399585925947006",
+   "stdout_bytes": 3469
+  },
+  {
+   "id": "big-clean-check",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin_gen": {
+    "repeat": 50000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 11
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "applied=200000 diagnostics=0\n"
+  },
+  {
+   "id": "big-clean-history-no-events",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "QQ-000"
+   ],
+   "stdin_gen": {
+    "repeat": 50000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 11
+   },
+   "exit": 3,
+   "stderr": "stockroom: no events for QQ-000\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": ""
+  },
+  {
+   "id": "big-clean-find-count",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "sku=AB-100"
+   ],
+   "stdin_gen": {
+    "repeat": 50000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 11
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "33336\n"
+  },
+  {
+   "id": "syntax-group-before-ledger-group",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 2 0 2\n",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "no-events-line-after-diagnostics",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\nstockroom: no events for CD-456\n"
+  },
+  {
+   "id": "no-events-status",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 3,
+   "stdout": "",
+   "stderr": "stockroom: no events for CD-456\n"
+  },
+  {
+   "id": "history-small",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +2 2 0\n",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "find-small",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "qty>=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "3: 2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "report-small",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 2 W1 note=a\n2026-03-01T10:00:00Z RECV AB-123 3 W1 note=b\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=h1 note=c\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=5 shipped=0 adjusted=0 moved=0 notes=\"a; b\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "empty-log",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "",
+   "exit": 0,
+   "stdout": "applied=0 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "usage-error-reads-nothing",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: find needs a query\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "big-report-distinct-notes-at-byte-limit",
+   "requirements": [
+    "R1",
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin_gen": {
+    "repeat": 200000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 0,
+    "block": [
+     "{t} RECV AB-123 1 W1 ref=po-{i%100} note=n{i:07}"
+    ]
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "c248fce640c2896743c23d2da85fc4cb33ff785179bbe666369e7d41e8849f5c",
+   "stdout_bytes": 2003443
+  }
+ ]
+}

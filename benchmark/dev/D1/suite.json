@@ -1,0 +1,171 @@
+{
+ "schema": 1,
+ "task": "D1",
+ "cases": [
+  {
+   "id": "nonzero-omits-empty-positions",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 10 0 10\nCD-456 W1 4 4 0\nEF-789 W1 3 0 3\n",
+   "stderr": ""
+  },
+  {
+   "id": "nonzero-empty-log",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance",
+    "--nonzero"
+   ],
+   "stdin": "",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "nonzero-after-sku",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "EF-789",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 0,
+   "stdout": "EF-789 W1 3 0 3\n",
+   "stderr": ""
+  },
+  {
+   "id": "nonzero-before-wh",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--nonzero",
+    "--wh",
+    "W3"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "nonzero-between-filters",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--wh",
+    "W1",
+    "--nonzero",
+    "--sku",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 0,
+   "stdout": "CD-456 W1 4 4 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "nonzero-twice",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--nonzero",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--nonzero\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "nonzero-twice-apart",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--nonzero",
+    "--sku",
+    "AB-123",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--nonzero\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "nonzero-keeps-diagnostics",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 2 W1\noops\n2026-03-01T10:01:00Z SHIP AB-123 2 W1\n2026-03-01T10:02:00Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "",
+   "stderr": "line 2: expected at least 5 fields\nline 4: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "balance-unchanged",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 10 0 10\nAB-123 W2 0 0 0\nCD-456 W1 4 4 0\nEF-789 W1 3 0 3\nEF-789 W3 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "check-rejects-nonzero",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "check",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: check takes no arguments\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "report-rejects-nonzero",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "report",
+    "--nonzero"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 5 W2\n2026-03-01T10:01:00Z SHIP AB-123 5 W2\n2026-03-01T10:02:00Z RECV CD-456 4 W1\n2026-03-01T10:03:00Z HOLD CD-456 4 W1 id=h1\n2026-03-01T10:04:00Z RECV EF-789 3 W3\n2026-03-01T10:05:00Z MOVE EF-789 3 W3>W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: unknown argument \"--nonzero\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  }
+ ]
+}

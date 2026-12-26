@@ -1,0 +1,160 @@
+{
+ "schema": 1,
+ "task": "D6",
+ "cases": [
+  {
+   "id": "reported-log",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"5\\\" bolts, zinc\"\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,12,0,0,0,\"5\"\" bolts, zinc\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "reported-log-text",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"5\\\" bolts, zinc\"\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=12 shipped=0 adjusted=0 moved=0 notes=\"5\\\" bolts, zinc\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "comma-in-ref",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 ref=\"po-7,rev 2\"\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,\"po-7,rev 2\",12,0,0,0,\n",
+   "stderr": ""
+  },
+  {
+   "id": "quote-without-comma",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"say \\\"hi\\\"\"\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,12,0,0,0,\"say \"\"hi\"\"\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "quote-in-ref",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 ref=\"5\\\"\"\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,\"5\"\"\",12,0,0,0,\n",
+   "stderr": ""
+  },
+  {
+   "id": "carriage-return-in-note",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=a\rb\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,12,0,0,0,\"a\rb\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "joined-notes",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"a,b\"\n2026-03-01T10:00:01Z RECV AB-123 1 W1 note=c\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,13,0,0,0,\"a,b; c\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "plain-values",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:00:01Z SHIP AB-123 2 W1 ref=po-7 note=late\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,po-7,12,2,0,0,first pallet; late\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-unchanged",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "note~bolts"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"5\\\" bolts, zinc\"\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 12 W1 note=\"5\\\" bolts, zinc\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "leading-space-does-not-quote-field",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1 W1 note=\" x\"\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,1,0,0,0, x\n",
+   "stderr": ""
+  }
+ ]
+}

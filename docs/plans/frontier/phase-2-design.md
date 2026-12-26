@@ -106,7 +106,7 @@ Build a new dependency-free Go program, `stockroom`, in a new `benchmark/` direc
 
 | Part | Content |
 |---|---|
-| Commands | `check`, `balance`, `history SKU`, `find QUERY`, `report --format text\|csv` |
+| Commands | `check`, `balance [--sku SKU] [--wh WAREHOUSE]`, `history SKU`, `find [--count] QUERY`, `report [--format text\|csv]`, `help`. The [seed README](../../../benchmark/stockroom/README.md#commands) is the behavior contract. |
 | Packages | `internal/event` (parse), `internal/ledger` (state), `internal/query`, `internal/render`, `internal/cli`, root `main.go` |
 | Seed size | 1,200–1,800 non-test lines, with a passing suite |
 | Shared contracts | one diagnostic format with line numbers, one exit-code precedence rule, stable output order, integer quantities only |

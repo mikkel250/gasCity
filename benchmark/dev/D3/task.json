@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "D3",
+  "version": 1,
+  "class": "stateful-invariant",
+  "scored": true,
+  "beads": 3,
+  "base_tree": "441213db753768229ce0b54d266bfa551b6e392c",
+  "file_budget": 4,
+  "suite_sha256": "d37af6fdb5478f17a95bfb0b071d69caa5fb129860bb395b92cca7da6f23176b"
+}

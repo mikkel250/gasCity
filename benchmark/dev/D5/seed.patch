@@ -1,0 +1,33 @@
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 4a925af..2907f4b 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -215,8 +215,26 @@ func (l *Ledger) Positions() []Row {
+ 	return rows
+ }
+ 
+-// Journal returns one entry per position change, in the order applied.
+-func (l *Ledger) Journal() []Entry { return l.journal }
++// Journal returns one entry per position change in time order. Entries at the
++// same instant are ordered by SKU, warehouse and kind, so that the result
++// does not depend on how the log was written.
++func (l *Ledger) Journal() []Entry {
++	entries := append([]Entry(nil), l.journal...)
++	sort.SliceStable(entries, func(i, j int) bool {
++		a, b := entries[i], entries[j]
++		if a.Stamp != b.Stamp {
++			return a.Stamp < b.Stamp
++		}
++		if a.SKU != b.SKU {
++			return a.SKU < b.SKU
++		}
++		if a.Warehouse != b.Warehouse {
++			return a.Warehouse < b.Warehouse
++		}
++		return a.Kind < b.Kind
++	})
++	return entries
++}
+ 
+ // Applied returns the applied events in log order.
+ func (l *Ledger) Applied() []event.Event { return l.applied }

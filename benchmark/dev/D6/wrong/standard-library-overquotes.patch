@@ -1,0 +1,48 @@
+diff --git a/internal/render/csv.go b/internal/render/csv.go
+index 7d6289e..9d67c07 100644
+--- a/internal/render/csv.go
++++ b/internal/render/csv.go
+@@ -1,7 +1,7 @@
+ package render
+ 
+ import (
+-	"fmt"
++	"encoding/csv"
+ 	"io"
+ 	"strings"
+ 
+@@ -14,23 +14,23 @@ var ReportHeader = []string{"period", "sku", "ref", "received", "shipped", "adju
+ // ReportCSV writes the header and one record per report row. A row without
+ // a ref or without notes has an empty field there.
+ func ReportCSV(w io.Writer, rows []query.ReportRow) {
+-	io.WriteString(w, strings.Join(ReportHeader, ",")+"\n")
++	writeRecord(w, ReportHeader)
+ 	for _, row := range rows {
+ 		adjusted := row.Adjusted.String()
+ 		if row.Adjusted.Sign() > 0 {
+ 			adjusted = "+" + adjusted
+ 		}
+-		// Only notes are free text, so only they can need quoting.
+-		fmt.Fprintf(w, "%s,%s,%s,%s,%s,%s,%s,%s\n",
+-			row.Period, row.SKU, row.Ref, row.Received, row.Shipped, adjusted, row.Moved,
+-			csvField(strings.Join(row.Notes, NotesSeparator)))
++		writeRecord(w, []string{
++			row.Period, row.SKU, row.Ref,
++			row.Received.String(), row.Shipped.String(), adjusted, row.Moved.String(),
++			strings.Join(row.Notes, NotesSeparator),
++		})
+ 	}
+ }
+ 
+-// csvField quotes a field that contains a comma.
+-func csvField(field string) string {
+-	if !strings.Contains(field, ",") {
+-		return field
+-	}
+-	return `"` + field + `"`
++// writeRecord uses the standard CSV writer's quoting rules.
++func writeRecord(w io.Writer, fields []string) {
++	writer := csv.NewWriter(w)
++	_ = writer.Write(fields)
++	writer.Flush()
+ }

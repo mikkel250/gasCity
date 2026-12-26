@@ -1,0 +1,410 @@
+{
+ "schema": 1,
+ "task": "D8",
+ "cases": [
+  {
+   "id": "clean-block-kept",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 2 W1>W2\n2026-03-01T10:03:00Z COMMIT\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 4 0 4\nAB-123 W2 2 0 2\n",
+   "stderr": ""
+  },
+  {
+   "id": "clean-block-check",
+   "requirements": [
+    "R3",
+    "R8"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 2 W1>W2\n2026-03-01T10:03:00Z COMMIT\n",
+   "exit": 0,
+   "stdout": "applied=3 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "failed-block-balance",
+   "requirements": [
+    "R4",
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 7 W1>W2\n2026-03-01T10:02:00Z RECV CD-456 5 W3\n2026-03-01T10:03:00Z COMMIT\n2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 9 0 9\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 6 available, need 7\nline 6: block from line 2 rolled back\n"
+  },
+  {
+   "id": "failed-block-check",
+   "requirements": [
+    "R4",
+    "R6",
+    "R7"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 7 W1>W2\n2026-03-01T10:02:00Z RECV CD-456 5 W3\n2026-03-01T10:03:00Z COMMIT\n2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=2 diagnostics=2\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 6 available, need 7\nline 6: block from line 2 rolled back\n"
+  },
+  {
+   "id": "failed-block-history",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 7 W1>W2\n2026-03-01T10:02:00Z RECV CD-456 5 W3\n2026-03-01T10:03:00Z COMMIT\n2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:30Z SHIP W1 -1 9 0\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 6 available, need 7\nline 6: block from line 2 rolled back\n"
+  },
+  {
+   "id": "failed-block-history-of-undone-sku",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "history",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 7 W1>W2\n2026-03-01T10:02:00Z RECV CD-456 5 W3\n2026-03-01T10:03:00Z COMMIT\n2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 6 available, need 7\nline 6: block from line 2 rolled back\nstockroom: no events for CD-456\n"
+  },
+  {
+   "id": "failed-block-find",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty>=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 7 W1>W2\n2026-03-01T10:02:00Z RECV CD-456 5 W3\n2026-03-01T10:03:00Z COMMIT\n2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1\n7: 2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 6 available, need 7\nline 6: block from line 2 rolled back\n"
+  },
+  {
+   "id": "failed-block-report",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:02:00Z MOVE AB-123 7 W1>W2\n2026-03-01T10:02:00Z RECV CD-456 5 W3\n2026-03-01T10:03:00Z COMMIT\n2026-03-01T10:00:30Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01 AB-123 received=10 shipped=1 adjusted=0 moved=0\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 6 available, need 7\nline 6: block from line 2 rolled back\n"
+  },
+  {
+   "id": "syntax-diagnostic-fails-block",
+   "requirements": [
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\noops\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 4: expected at least 5 fields\nline 5: block from line 2 rolled back\n"
+  },
+  {
+   "id": "syntax-diagnostic-fails-block-check",
+   "requirements": [
+    "R4",
+    "R7"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\noops\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=2\n",
+   "stderr": "line 4: expected at least 5 fields\nline 5: block from line 2 rolled back\n"
+  },
+  {
+   "id": "abort-is-silent",
+   "requirements": [
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T12:00:00Z SHIP AB-123 4 W1\n2026-03-01T12:00:00Z HOLD AB-123 2 W1 id=h1\n2026-03-01T12:00:00Z ABORT\n2026-03-01T11:00:00Z HOLD AB-123 10 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 10 10 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "abort-history",
+   "requirements": [
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T12:00:00Z SHIP AB-123 4 W1\n2026-03-01T12:00:00Z HOLD AB-123 2 W1 id=h1\n2026-03-01T12:00:00Z ABORT\n2026-03-01T11:00:00Z HOLD AB-123 10 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T11:00:00Z HOLD W1 0 10 10\n",
+   "stderr": ""
+  },
+  {
+   "id": "abort-check",
+   "requirements": [
+    "R5",
+    "R8"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T12:00:00Z SHIP AB-123 4 W1\n2026-03-01T12:00:00Z HOLD AB-123 2 W1 id=h1\n2026-03-01T12:00:00Z ABORT\n2026-03-01T11:00:00Z HOLD AB-123 10 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "applied=2 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "abort-keeps-diagnostics",
+   "requirements": [
+    "R5",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 11 W1\n2026-03-01T10:01:00Z SHIP AB-123 3 W1\n2026-03-01T10:02:00Z ABORT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 10 available, need 11\n"
+  },
+  {
+   "id": "never-closed-in-line-order",
+   "requirements": [
+    "R2",
+    "R7"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:01:00Z SHIP AB-123 7 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 2: block never closed\nline 4: insufficient stock: AB-123 at W1 has 6 available, need 7\n"
+  },
+  {
+   "id": "never-closed-check",
+   "requirements": [
+    "R2",
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1\n2026-03-01T10:01:00Z SHIP AB-123 7 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=2\n",
+   "stderr": "line 2: block never closed\nline 4: insufficient stock: AB-123 at W1 has 6 available, need 7\n"
+  },
+  {
+   "id": "never-closed-clean-block",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 4 W1",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 2: block never closed\n"
+  },
+  {
+   "id": "structure-diagnostics",
+   "requirements": [
+    "R2",
+    "R4"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z COMMIT\n2026-03-01T10:00:00Z ABORT\n2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 1 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 1 W1\n2026-03-01T10:02:00Z COMMIT\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 1: no open block\nline 2: no open block\nline 6: block already open (line 4)\nline 8: block from line 4 rolled back\nline 9: no open block\n"
+  },
+  {
+   "id": "structure-diagnostics-check",
+   "requirements": [
+    "R2",
+    "R7"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z COMMIT\n2026-03-01T10:00:00Z ABORT\n2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 1 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 1 W1\n2026-03-01T10:02:00Z COMMIT\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=5\n",
+   "stderr": "line 1: no open block\nline 2: no open block\nline 6: block already open (line 4)\nline 8: block from line 4 rolled back\nline 9: no open block\n"
+  },
+  {
+   "id": "marker-syntax",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z BEGIN now\nbad BEGIN\n2026-03-01T10:00:00Z begin\n2026-03-01T10:00:00Z COMMIT AB-123 1 W1\n2026-03-01T10:00:00Z ABORT note=\"x\n2026-03-01T10:01:00Z COMMIT\n \t2026-03-01T10:02:00Z   BEGIN \t\n2026-03-01T10:02:00Z SHIP AB-123 1 W1\n2026-03-01T10:02:00Z COMMIT\r\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 9 0 9\n",
+   "stderr": "line 2: BEGIN takes no fields\nline 3: bad timestamp \"bad\"\nline 4: expected at least 5 fields\nline 5: COMMIT takes no fields\nline 6: unterminated quote\nline 7: no open block\n"
+  },
+  {
+   "id": "marker-syntax-check",
+   "requirements": [
+    "R1",
+    "R7"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z BEGIN now\nbad BEGIN\n2026-03-01T10:00:00Z begin\n2026-03-01T10:00:00Z COMMIT AB-123 1 W1\n2026-03-01T10:00:00Z ABORT note=\"x\n2026-03-01T10:01:00Z COMMIT\n \t2026-03-01T10:02:00Z   BEGIN \t\n2026-03-01T10:02:00Z SHIP AB-123 1 W1\n2026-03-01T10:02:00Z COMMIT\r\n",
+   "exit": 1,
+   "stdout": "applied=2 diagnostics=6\n",
+   "stderr": "line 2: BEGIN takes no fields\nline 3: bad timestamp \"bad\"\nline 4: expected at least 5 fields\nline 5: COMMIT takes no fields\nline 6: unterminated quote\nline 7: no open block\n"
+  },
+  {
+   "id": "markers-ignore-the-clock",
+   "requirements": [
+    "R1",
+    "R8"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T09:00:00Z BEGIN\n2026-03-01T10:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:00:00Z COMMIT\n2026-03-01T10:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 8 0 8\n",
+   "stderr": ""
+  },
+  {
+   "id": "markers-are-not-events",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "qty>=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T09:00:00Z BEGIN\n2026-03-01T10:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:00:00Z COMMIT\n2026-03-01T10:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "3\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-marker-kind",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "find",
+    "kind=BEGIN"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T09:00:00Z BEGIN\n2026-03-01T10:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:00:00Z COMMIT\n2026-03-01T10:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: unknown kind \"BEGIN\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "holds-restored",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z RELEASE AB-123 4 W1 id=h1\n2026-03-01T10:01:00Z HOLD AB-123 9 W1 id=h2\n2026-03-01T10:01:00Z ABORT\n2026-03-01T10:02:00Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:02:00Z RELEASE AB-123 1 W1 id=h2\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 3 7\n",
+   "stderr": "line 8: unknown hold \"h2\"\n"
+  },
+  {
+   "id": "holds-restored-history",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z RELEASE AB-123 4 W1 id=h1\n2026-03-01T10:01:00Z HOLD AB-123 9 W1 id=h2\n2026-03-01T10:01:00Z ABORT\n2026-03-01T10:02:00Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:02:00Z RELEASE AB-123 1 W1 id=h2\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z HOLD W1 0 10 4\n2026-03-01T10:02:00Z RELEASE W1 0 10 3\n",
+   "stderr": "line 8: unknown hold \"h2\"\n"
+  },
+  {
+   "id": "second-block-kept",
+   "requirements": [
+    "R3",
+    "R4"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 99 W1\n2026-03-01T10:01:00Z COMMIT\n2026-03-01T10:02:00Z BEGIN\n2026-03-01T10:02:00Z SHIP AB-123 3 W1\n2026-03-01T10:02:00Z COMMIT\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 7 0 7\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 10 available, need 99\nline 4: block from line 2 rolled back\n"
+  },
+  {
+   "id": "plain-log-unchanged",
+   "requirements": [
+    "R8"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z SHIP AB-123 11 W1\n2026-03-01T10:02:00Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=2 diagnostics=1\n",
+   "stderr": "line 2: insufficient stock: AB-123 at W1 has 10 available, need 11\n"
+  },
+  {
+   "id": "rollback-restores-latest-event-line",
+   "requirements": [
+    "R5",
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:01:00Z BEGIN\n2026-03-01T10:01:00Z SHIP AB-123 1 W1\n2026-03-01T10:01:00Z ABORT\n2026-03-01T09:00:00Z SHIP AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=1\n",
+   "stderr": "line 5: timestamp before line 1\n"
+  }
+ ]
+}
