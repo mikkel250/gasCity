@@ -367,6 +367,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual((code, summary['status'], summary['reason']), (2, 'cannot_review', 'packet_too_large'))
         self.assertIsNone(summary['verdict'])
         self.assertNotIn('findings', record)
+        self.assertEqual(record['detail'], 'B1')
         self.assertEqual(self.calls(), [])
 
     def test_reviewer_may_decline_but_that_is_not_a_clean_review(self):
@@ -420,7 +421,9 @@ class RunnerTests(unittest.TestCase):
     def test_sandbox_failure_fails_the_review(self):
         reported = answered(fixture.finding(severity='P0', repro=fixture.REPRO))
         command = json.dumps([sys.executable, str(FAKES / 'fake-sandbox'), 'fail'])
-        self.assert_failed(self.run_review(reported, repro=('--repro-command', command)), 'repro_failed')
+        record = self.assert_failed(self.run_review(reported, repro=('--repro-command', command)), 'repro_failed')
+        self.assertEqual(record['detail'], 'the sandbox command returned exit status 3')
+        self.assertNotIn('Synthetic sandbox-only diagnostic', json.dumps(record))
 
     def test_without_a_sandbox_the_repro_is_recorded_as_not_run(self):
         code, _, record = self.run_review(answered(fixture.finding(severity='P0', repro=fixture.REPRO)))
@@ -536,10 +539,15 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual((code, summary['status'], summary['reason']), (3, 'review_failed', reason))
                 self.assertIsNone(record['verdict'])
                 self.assertEqual(self.calls(), [])
+                if label == 'oracle cases added by hand':
+                    self.assertEqual(record['detail'], 'cases.txt')
 
     def test_unknown_cli_version_fails_before_the_model_call(self):
-        self.assert_failed(self.run_review(answered(), settings={'version_exit': 1}),
+        stderr = 'fake docker: pinned image unavailable\n'
+        self.assert_failed(self.run_review(answered(), settings={'version_exit': 1, 'version_stderr': stderr}),
                            'cli_version_unavailable', calls=0)
+        self.assertEqual((self.output / 'version-stderr.txt').read_text(), stderr)
+        self.assertEqual((self.output / 'version-stderr.txt').stat().st_mode & 0o777, 0o600)
 
     def test_container_that_cannot_be_removed_stops_the_run(self):
         self.assert_failed(self.run_review(answered(), settings={'rm_fails': True}), 'cleanup_failed',

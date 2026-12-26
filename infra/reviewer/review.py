@@ -151,11 +151,11 @@ def run_container(command, name, stdout, stderr, seconds):
             raise Failed('cleanup_failed', stop=True, detail=name)
 
 
-def cli_version(args, scratch):
+def cli_version(args, scratch, output):
     name = f'gascity-review-{uuid.uuid4().hex}'
-    with open(scratch / 'version', 'w+b') as stdout:
-        status = run_container(version_command(name, args), name, stdout, subprocess.DEVNULL,
-                               VERSION_TIMEOUT_SECONDS)
+    with open(scratch / 'version', 'w+b') as stdout, \
+            open(output / 'version-stderr.txt', 'xb', opener=lambda path, flags: os.open(path, flags, 0o600)) as stderr:
+        status = run_container(version_command(name, args), name, stdout, stderr, VERSION_TIMEOUT_SECONDS)
         stdout.seek(0)
         version = stdout.read(200).decode('utf-8', 'replace').strip()
     if status != 0 or not version or len(version) > 100 or not version.isprintable():
@@ -284,7 +284,7 @@ def review(args, output, record):
     sandbox = None if args.no_repro else command_sandbox(args.repro_command)
     with tempfile.TemporaryDirectory(prefix='gascity-review-') as scratch:
         scratch = Path(scratch).resolve()
-        record['cli_version'] = cli_version(args, scratch)
+        record['cli_version'] = cli_version(args, scratch, output)
         prompt_file = scratch / 'prompt.txt'
         # The shell drops trailing newlines when it passes the file as one argument.
         prompt_file.write_text((prefix + review_packet.render(packet)).rstrip('\n'), encoding='utf-8')
@@ -300,8 +300,8 @@ def review(args, output, record):
         return
     try:
         record.update(review_findings.post_process(answer, packet, sandbox))
-    except review_findings.ReproFailed:
-        raise Failed('repro_failed') from None
+    except review_findings.ReproFailed as exc:
+        raise Failed('repro_failed', detail=str(exc)) from None
     if record['verdict'] is None:
         record.update(status='cannot_review', reason='unresolved_requirement')
     else:
@@ -374,9 +374,9 @@ def main(argv=None):
                           repro_sandbox='none' if args.no_repro else 'command')
             review(args, output, record)
         except review_packet.CannotReview as exc:
-            record.update(status='cannot_review', reason=exc.reason)
+            record.update(status='cannot_review', reason=exc.reason, detail=exc.detail)
         except review_packet.Refused as exc:
-            record.update(reason=exc.reason)
+            record.update(reason=exc.reason, detail=exc.detail)
         except review_findings.InvalidOutput as exc:
             record.update(reason=exc.reason, detail=exc.detail)
         except Failed as exc:

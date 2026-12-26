@@ -10,6 +10,7 @@ import sys
 mode = sys.argv[1]
 cases = json.load(sys.stdin)['cases']
 if mode == 'fail':
+    print('Synthetic sandbox-only diagnostic', file=sys.stderr)
     raise SystemExit(3)
 if mode == 'silent':
     cases = cases[:-1]

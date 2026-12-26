@@ -34,8 +34,15 @@ def command_sandbox(argv, timeout=300):
         try:
             done = subprocess.run(argv, input=request, capture_output=True, timeout=timeout, check=True)
             answer = json.loads(done.stdout)
-        except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
-            raise SandboxError('the sandbox command failed') from None
+        except subprocess.CalledProcessError as exc:
+            # Stderr may contain oracle material. Record the status, not the output.
+            raise SandboxError(f'the sandbox command returned exit status {exc.returncode}') from None
+        except subprocess.TimeoutExpired:
+            raise SandboxError('the sandbox command timed out') from None
+        except OSError:
+            raise SandboxError('the sandbox command could not start') from None
+        except (ValueError, RecursionError):
+            raise SandboxError('the sandbox command returned invalid JSON') from None
         if not isinstance(answer, dict) or set(answer) != {'schema', 'results'} or answer['schema'] != 1:
             raise SandboxError('the sandbox command returned the wrong fields')
         results = answer['results']

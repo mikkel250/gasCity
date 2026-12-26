@@ -47,7 +47,7 @@ Take `--image` from the factory record as `sha256:<id>` or `name@sha256:<digest>
 
 Each call starts one `docker run --rm --read-only` container, following [the isolated pattern](../../FACTORY_SETUP.md#optional-review-a-completed-pilot-without-rerunning-it). It mounts the prompt file and the CLI login file, both read-only, and nothing else: no `city-data`, no home volume, no Docker socket. Empty read-only mounts cover `/opt/factory` and `/usr/local/bin`. The call is `cursor-agent --print --mode ask --model <slug> --output-format stream-json --trust`, with no resumed session. The container is removed by name afterwards, including after a timeout or an interrupt.
 
-The command prints one JSON line and writes `findings.json`, `stream-<n>.jsonl` and `stderr-<n>.txt` to the output directory.
+The command prints one JSON line and writes `findings.json`, `version-stderr.txt` for the CLI version probe, and `stream-<n>.jsonl` and `stderr-<n>.txt` for each call to the output directory.
 
 | Exit | Status | Meaning |
 |---:|---|---|
@@ -65,7 +65,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. An `unresol
 | `model_missing` | 3 | The stream does not report exactly one model |
 | `tool_used` | 3 | The stream reports tool activity. No tools are allowed; this detects usage, not prevention |
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
-| `repro_failed` | 3 | The sandbox gave no answer for a `repro` |
+| `repro_failed` | 3 | The sandbox gave no answer for a `repro`; `detail` explains why without copying sandbox output |
 | `internal_error` | 3 | The runner itself crashed or could not write `findings.json`; a call may already have been made |
 | `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `unclassified_content`, `invalid_arguments` | 3 | Nothing was sent to the model |
 | `infra_error` | 3 | A host file or process error; a call may already have been made (see `attempts`) |

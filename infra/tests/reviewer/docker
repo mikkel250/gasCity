@@ -30,6 +30,7 @@ if argv[0] != 'run':
     raise SystemExit(f'fake docker: unexpected command {argv[0]}')
 if argv[-1] == '--version':
     print(settings.get('version', '2026.12.01-fake'))
+    sys.stderr.write(settings.get('version_stderr', ''))
     raise SystemExit(settings.get('version_exit', 0))
 
 prompt = None
