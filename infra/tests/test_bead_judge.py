@@ -517,6 +517,12 @@ class RedRules(JudgeCase):
         self.refused(self.red('C6', edit(HELP_TEST % body, '[]string{"--help"}', '[]string{"-help"}')),
                      'red:command-not-run', r"\['--help'\]")
 
+    def test_panic_on_a_wrong_answer_is_not_an_assertion(self):
+        # The test fails by assertion at the parent, and crashes only when the help text is wrong.
+        body = WANT_HELP + ('if status != 0 || errOut.Len() != 0 {\n\t\tt.Fatal(status, &errOut)\n\t}\n'
+                            '\tif out.String() != want {\n\t\tpanic("wrong help")\n\t}')
+        self.refused(self.red('C6', HELP_TEST % body), 'red:panic', 'not a failed assertion')
+
     def test_skipped_subtest_is_refused(self):
         # Red refuses the selector, so reach Skip by reflection.
         body = ('t.Run("later", func(t *testing.T) {\n\t\treflect.ValueOf(t).MethodByName("SkipNow").Call(nil)\n\t})\n'
@@ -873,6 +879,17 @@ class GreenRules(JudgeCase):
             with self.subTest(name), mock.patch.object(bead_judge, 'run', side_effect=fake):
                 self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), check, result='infrastructure')
 
+    def test_build_that_dies_or_says_nothing_is_never_a_pass(self):
+        original = bead_judge.run
+        for name, result, reason in (('killed', (-9, b'', b''), 'signal 9 killed go and said nothing'),
+                                     ('silent', (1, b'', b''), 'go exited 1 and said nothing'),
+                                     ('other-status', (2, b'', b'go: no such tool\n'), 'go exited 2$')):
+            # Only the build of the planned declarations fails. The parent builds, so nothing else stops a pass.
+            def fake(command, result=result, **kwargs):
+                return result if Path(kwargs['cwd']).name.endswith('-produced') else original(command, **kwargs)
+            with self.subTest(name), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                self.refused(self.judge('C3', 'green', CHAIN.beads['C3'][2]), 'infra:build', reason, 'infrastructure')
+
     def test_declaration_of_a_later_bead_is_refused(self):
         # C3's test could never fail first, and its author would be blamed.
         verdict = self.green('C2', {'batch.go': self.reference('C3', 'batch.go').encode()})
@@ -1009,6 +1026,32 @@ func TestCatalogC2(t *testing.T) {
             with self.subTest(change):
                 source = edit(code, '\treader := ', f'\t{change}\n\treader := ')
                 self.refused(self.green('C2', {'batch.go': source.encode()}), 'green:modifies-checkout')
+
+    def test_checkout_comparison_reads_no_more_than_it_expects(self):
+        # A test can leave a file of any size. Nothing is read from a new path, and one byte more than expected elsewhere.
+        commit = bead_judge.Commit('commit', '', '', [], files={'same': b'abc', 'longer': b'abc', 'other': b'abc'})
+        source = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, content in (('same', b'abc'), ('longer', b'abc' + b'd' * 4096), ('other', b'abd'), ('new', b'e' * 4096)):
+            (source / name).write_bytes(content)
+        reads = []
+
+        class Reader:
+            def __init__(self, path, mode):
+                self.handle = open(path, mode)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.handle.close()
+
+            def read(self, size):
+                reads.append((Path(self.handle.name).name, size))
+                return self.handle.read(size)
+        with mock.patch.object(bead_judge, 'open', Reader, create=True), \
+                mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('a whole file was read')):
+            self.assertEqual(bead_judge.Judge.differences(commit, source), ['longer', 'new', 'other'])
+        self.assertEqual(sorted(reads), [('longer', 4), ('other', 4), ('same', 4)])
 
     def test_undeclared_behavior_is_refused(self):  # Audit F8.
         help_main = self.reference('C6', 'main.go')
@@ -1326,6 +1369,21 @@ class Inputs(JudgeCase):
                     item['declaration'] = item['declaration'].replace('readRecords(input io.Reader)', 'readRecords(input Reader)')
         self.infrastructure('input:plan', 'do not compile', plan=self.plan(unknown_type))
 
+    def test_parser_runs_inside_the_judges_runner(self):
+        # preflight's own subprocess call has no judgement deadline and stops no process group.
+        outside = AssertionError('the parser ran outside the runner')
+        with mock.patch.object(bead_judge.preflight.subprocess, 'run', side_effect=outside):
+            for stage, commit in zip(('red', 'green'), CHAIN.beads['C3'][1:]):
+                with self.subTest(stage):
+                    self.assertEqual(self.judge('C3', stage, commit)['result'], 'pass')
+        # A parser that fails is a machine fault, and one that is too slow is stopped by the judgement's deadline.
+        original = bead_judge.run
+
+        def fake(command, **kwargs):
+            return (-9, b'', b'') if command[1:2] == ['run'] else original(command, **kwargs)
+        with mock.patch.object(bead_judge, 'run', side_effect=fake):
+            self.infrastructure('infra:gosource', 'signal 9 killed go')
+
     def test_judgement_has_one_deadline(self):
         with mock.patch.object(bead_judge, 'JUDGEMENT_SECONDS', 2):
             verdict = self.judge('C2', 'red', CHAIN.beads['C2'][1])
@@ -1410,6 +1468,23 @@ class Processes(unittest.TestCase):
         self.assertEqual(self.run_shell('read line; echo "$line"', seconds=5, stdin=b'a\n', hold_stdin=True), (0, b'a\n', b''))
         with self.assertRaises(bead_judge.TimedOut):
             self.run_shell('cat', seconds=1, stdin=b'a\n', hold_stdin=True)
+
+    def test_tool_end_is_classified_by_status_and_stated_reason(self):
+        def tool(script, **kwargs):
+            return bead_judge.run_tool(['/bin/sh', '-c', script], check='infra:tool', cwd=tempfile.gettempdir(),
+                                       env={'PATH': os.defpath}, seconds=5, **kwargs)
+        self.assertEqual(tool('echo out; echo err >&2'), (True, b'out\n'))
+        self.assertEqual(tool('echo out; echo err >&2; exit 1', refusals=(1,)), (False, 'out\nerr\n'))
+        for name, script, reason in (('silent-refusal', 'exit 1', 'sh exited 1 and said nothing'),
+                                     ('blank-refusal', 'echo; exit 1', 'sh exited 1 and said nothing'),
+                                     ('other-status', 'echo err >&2; exit 2', 'sh exited 2'),
+                                     ('signal', 'echo err >&2; kill -9 $$', 'signal 9 killed sh'),
+                                     ('silent-signal', 'kill -9 $$', 'signal 9 killed sh and said nothing')):
+            with self.subTest(name), self.assertRaises(bead_judge.Infrastructure) as caught:
+                tool(script, refusals=(1,))
+            self.assertEqual((caught.exception.check, caught.exception.reason), ('infra:tool', reason))
+        with self.assertRaises(bead_judge.Infrastructure):
+            tool('echo err >&2; exit 1')
 
     def test_no_command_outlasts_the_deadline(self):
         for until in (time.monotonic() + 0.5, time.monotonic() - 1):

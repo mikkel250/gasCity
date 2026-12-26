@@ -92,6 +92,9 @@ class Deadline(Infrastructure):
 def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b'', hold_stdin=False, until=None):
     """Run a command in its own process group with bounded time and output.
 
+    Every process of a judgement starts here. run_tool says what a tool's end means, Suite what
+    a test run's does, and compare_commands what a program's does.
+
     hold_stdin leaves stdin open after its content, as a terminal or a waiting
     caller does. until is a time.monotonic() value that no command may outlast.
     """
@@ -115,6 +118,24 @@ def run(command, *, cwd, env, seconds, limit=OUTPUT_LIMIT, stdin=b'', hold_stdin
         child = subprocess.Popen(command, cwd=cwd, env=env, stdin=source, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, start_new_session=True)
         return collect(child, deadline, late, limit, label)
+
+
+def run_tool(command, *, check, refusals=(), **options):
+    """Run a command that executes no code from a commit, and say what its end means.
+
+    Return (True, stdout) if it exited 0. Return (False, all it wrote) if it refused its input,
+    which takes an exit status in refusals and a stated reason. A signal, any other status and a
+    failure that says nothing show nothing about the input, so they are infrastructure failures
+    under the given check, and never a success.
+    """
+    status, out, err = run(command, **options)
+    if status == 0:
+        return True, out
+    said, label = text(out + err), Path(command[0]).name
+    if status in refusals and said.strip():
+        return False, said
+    how = f'signal {-status} killed {label}' if status < 0 else f'{label} exited {status}'
+    raise Infrastructure(check, how if said.strip() else f'{how} and said nothing', said)
 
 
 def adopt_orphans():
@@ -231,12 +252,9 @@ class ObjectStore:
         (self.reader / 'objects/info').mkdir(exist_ok=True)
         (self.reader / 'objects/info/alternates').write_text(f'{source}\n')
 
-    def git(self, cwd, *args, stdin=b'', allowed=(0,)):
-        status, out, err = run(['git', *args], cwd=cwd, env=self.env, seconds=30, limit=16 * OUTPUT_LIMIT, stdin=stdin,
-                               until=self.until)
-        if status not in allowed:
-            raise Infrastructure('input:git', f'git {args[0]} exited {status}', text(err))
-        return status, out, err
+    def git(self, cwd, *args, stdin=b'', refusals=()):
+        return run_tool(['git', *args], check='input:git', refusals=refusals, cwd=cwd, env=self.env, seconds=30,
+                        limit=16 * OUTPUT_LIMIT, stdin=stdin, until=self.until)
 
     def read(self, kind, oids, refuse):
         """Return {ID: bytes}. An object over the publisher's limit is refused before it is read."""
@@ -274,9 +292,9 @@ class ObjectStore:
         """Return Git's strict findings on the loaded objects, or None if there are none."""
         # History before a boundary commit is not loaded, so tell Git to stop there.
         (self.checker / 'shallow').write_text(''.join(f'{name}\n' for name in boundaries if name in self.loaded))
-        status, out, err = self.git(self.checker, 'fsck', '--strict', '--no-reflogs', '--no-dangling', oid,
-                                    allowed=(0, 1))
-        return text(out + err) if status else None
+        sound, findings = self.git(self.checker, 'fsck', '--strict', '--no-reflogs', '--no-dangling', oid,
+                                   refusals=(1,))
+        return None if sound else findings
 
 
 @dataclass
@@ -316,6 +334,13 @@ class Suite:
             return f'go test exited {self.status}'
         if self.status and not self.binaries and not self.build_failed:
             return 'go test failed before a test binary started'
+        return None
+
+    @property
+    def crashed(self):
+        """Say so if a test binary chose an exit status that a failed assertion never gives: a panic or os.Exit."""
+        if any(binary.code not in (0, 1) for binary in self.binaries):
+            return 'the test binary crashed; a panic is not a failed assertion'
         return None
 
     @property
@@ -430,8 +455,12 @@ class Judge:
             for name in names + files:
                 path = Path(directory, name)
                 if path.is_symlink() or not path.is_dir():
-                    regular = path.is_file() and not path.is_symlink()
-                    actual[path.relative_to(source).as_posix()] = path.read_bytes() if regular else 'not a regular file'
+                    name = path.relative_to(source).as_posix()
+                    actual[name] = 'not an expected regular file'
+                    if name in expected and path.is_file() and not path.is_symlink():
+                        # A test may have left a file of any size. One byte past the expected length shows a difference.
+                        with open(path, 'rb') as handle:
+                            actual[name] = handle.read(len(expected[name]) + 1)
         return sorted(path for path in expected.keys() | actual.keys() if expected.get(path) != actual.get(path))
 
     # Go
@@ -441,16 +470,21 @@ class Judge:
                 'GOCACHE': str(self.cache), 'GOTOOLCHAIN': 'local', 'GOENV': 'off', 'GOWORK': 'off',
                 'GOPROXY': 'off', 'GOSUMDB': 'off', 'GOFLAGS': '', 'CGO_ENABLED': '0'}
 
-    def tool(self, *command, cwd, seconds=100, stdin=b''):
-        """Run a command that does not execute code from a commit."""
-        return run([str(part) for part in command], cwd=cwd, env=self.tool_env, seconds=seconds, stdin=stdin,
-                   until=self.until)
+    def tool(self, *command, check, refusals=(), cwd=None, stdin=b'', modules=True):
+        """Run a command that does not execute code from a commit. See run_tool for what it returns."""
+        # Without modules, a go.mod left above the scratch directory is not read.
+        env = self.tool_env if modules else {**self.tool_env, 'GO111MODULE': 'off'}
+        return run_tool([str(part) for part in command], check=check, refusals=refusals, cwd=cwd or self.work, env=env,
+                        seconds=100, stdin=stdin, until=self.until)
 
     def helper(self, command, request):
-        status, out, err = self.tool(self.gosource, command, cwd=self.work, stdin=json.dumps(request).encode())
-        if status:
-            raise Infrastructure('infra:gosource', f'{command} failed', text(err))
-        return json.loads(out)
+        return json.loads(self.tool(self.gosource, command, check='infra:gosource',
+                                    stdin=json.dumps(request).encode())[1])
+
+    def parse_go(self, requests):
+        """Parse with preflight's parser, run as every other tool is: inside the deadline, and stopped with its group."""
+        return preflight.parse_go(requests, lambda command, stdin: self.tool(
+            *command, check='infra:gosource', stdin=stdin.encode(), modules=False)[1])
 
     def compile(self, source, command, packages='./...', program=None):
         """Return the go command's output if the source does not build, or None if it does.
@@ -460,18 +494,18 @@ class Judge:
         source fails again. program is where to write a single package's binary.
         """
         def attempt(tree, target=None):
-            status, out, err = self.tool(self.go, *command, '-o', target or f'{self.scratch("built")}/', packages,
-                                         cwd=tree)
-            return status, text(out + err)
+            # The go command exits 1 when the source does not build, and lists the errors.
+            return self.tool(self.go, *command, '-o', target or f'{self.scratch("built")}/', packages,
+                             check='infra:build', refusals=(1,), cwd=tree)
 
-        status, first = attempt(source, program)
-        if status == 0:
+        built, first = attempt(source, program)
+        if built:
             return None
-        status, output = attempt(self.export(self.parent, 'parent-build'))
-        if status:
+        built, output = attempt(self.export(self.parent, 'parent-build'))
+        if not built:
             raise Infrastructure('infra:build', f'go {command[0]} fails on the parent too', output)
-        status, output = attempt(source)
-        if status == 0:
+        built, output = attempt(source)
+        if built:
             raise Infrastructure(f'{self.stage}:build-unstable', f'go {command[0]} failed once, then succeeded', first)
         return output
 
@@ -569,11 +603,8 @@ class Judge:
         home, temp = self.private_dirs()
         self.tool_env = self.environment(home, temp)
         self.gosource = self.work / 'gosource'
-        # Without modules, a go.mod left above the scratch directory is not read.
-        status, _, err = run([self.go, 'build', '-o', str(self.gosource), str(Path(__file__).with_name('gosource.go'))],
-                             cwd=self.work, env={**self.tool_env, 'GO111MODULE': 'off'}, seconds=100, until=self.until)
-        if status:
-            raise Infrastructure('infra:gosource', 'cannot build the source helper', text(err))
+        self.tool(self.go, 'build', '-o', self.gosource, Path(__file__).with_name('gosource.go'),
+                  check='infra:gosource', modules=False)
         self.read_plan()
         self.parent = self.read_parent()
         if self.stage == 'red':
@@ -604,7 +635,7 @@ class Judge:
         try:
             plan, _, _ = preflight.preflight_schema2(
                 draft, self.export(self.base, 'base'), spec.read_bytes(), plan_sha256=self.plan_sha256,
-                input_paths=(spec, self.request.plan))
+                input_paths=(spec, self.request.plan), parse=self.parse_go)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             raise Infrastructure('input:plan', f'preflight refused the plan: {exc}') from None
         self.beads = plan['beads']
@@ -657,7 +688,7 @@ class Judge:
         commit.functions = {path: self.findings[path]['functions'] for path in paths}
         source = self.export(commit, commit.owner)
         try:
-            commit.go = preflight.parse_go({path: {'Path': str(source / path)} for path in paths})
+            commit.go = self.parse_go({path: {'Path': str(source / path)} for path in paths})
         except (ValueError, OSError) as exc:
             raise Infrastructure('infra:gosource', f'cannot list declarations: {exc}') from None
 
@@ -824,7 +855,7 @@ class Judge:
         files = {path: f'package {self.package_sources(self.parent, path.rpartition("/")[0])[1]}\n'.encode()
                  if path.endswith('.go') else b'\n' for path in self.declared - self.parent.entries.keys()}
         for directory, declarations in self.planned_declarations().items():
-            symbols = preflight.parse_go({item: {'Declaration': item} for item in declarations})
+            symbols = self.parse_go({item: {'Declaration': item} for item in declarations})
             new = [item for item in declarations
                    if not all((self.package(directory + 'x'), name) in existing for name in symbols[item]['symbols'])]
             if not self.package_sources(self.parent, directory)[0] and any(
@@ -868,8 +899,7 @@ class Judge:
     def planned_owners(self):
         """Return {(package, name): bead ids} for every declaration the plan produces."""
         produced = [(bead['id'], item) for bead in self.beads for item in bead['produces']]
-        symbols = preflight.parse_go(
-            {item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
+        symbols = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
         owners = {}
         for bead, item in produced:
             directory = '' if item['package'] == '.' else f'{item["package"]}/'
@@ -879,10 +909,8 @@ class Judge:
 
     def known_packages(self, commit):
         source = self.export(commit, 'packages')
-        status, out, err = self.tool(self.go, 'list', '-mod=readonly', '-f', '{{.Name}} {{.ImportPath}}',
-                                     'std', './...', cwd=source)
-        if status:
-            raise Infrastructure('infra:build', 'go list failed', text(err))
+        _, out = self.tool(self.go, 'list', '-mod=readonly', '-f', '{{.Name}} {{.ImportPath}}', 'std', './...',
+                           check='infra:build', cwd=source)
         known = {}
         for line in text(out).splitlines():
             name, path = line.split(' ')
@@ -915,8 +943,8 @@ class Judge:
             return 'test-timeout' if suite.timed_out else 'test-killed', suite.abnormal
         if skipped := suite.tests('skip'):
             return 'test-skipped', f'skipped: {names(skipped)}'
-        if any(binary.code not in (0, 1) for binary in suite.binaries):
-            return 'panic', 'the test binary crashed; a panic is not a failed assertion'
+        if suite.crashed:
+            return 'panic', suite.crashed
         failed = suite.tests('fail')
         if regressed := failed - self.planned:
             return 'regression', f'accepted tests failed: {names(regressed)}'
@@ -953,6 +981,9 @@ class Judge:
                 # A test that was stopped did not reject the answer, whatever it reported first.
                 raise Quality('red:test-timeout' if suite.timed_out else 'red:test-killed', suite.abnormal,
                               suite.output)
+            if suite.crashed:
+                # A test that crashes on the answer has not asserted anything about it.
+                raise Quality('red:panic', suite.crashed, suite.output)
             if not marker.exists():
                 # Whatever failed, it was not this answer: a search of the source text fails the same way.
                 raise Quality('red:command-not-run',

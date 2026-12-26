@@ -490,16 +490,24 @@ def check_bead_fields(bead, bead_id, requirements, warnings):
     return bead_requirements
 
 
-def parse_go(requests):
+def parse_go(requests, run=None):
+    """Return the Go parser's findings for each request.
+
+    run(command, stdin) returns the parser's stdout. The bead judge passes its own, so the parser
+    shares the judgement's deadline, output limit and process cleanup.
+    """
     if not requests:
         return {}
     helper = Path(__file__).resolve().with_name('go_symbols.go')
+    command, stdin = ['go', 'run', str(helper)], json.dumps(list(requests.values()))
+    if run:
+        return dict(zip(requests, json.loads(run(command, stdin)), strict=True))
     # Run only the trusted standard-library parser, never `go` on the target checkout.
     env = {**os.environ, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
            'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOTELEMETRY': 'off'}
     try:
-        result = subprocess.run(['go', 'run', str(helper)], input=json.dumps(list(requests.values())),
-                                cwd=helper.parent, capture_output=True, text=True, check=True, timeout=60, env=env)
+        result = subprocess.run(command, input=stdin, cwd=helper.parent, capture_output=True, text=True, check=True,
+                                timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
         raise CheckUnavailable(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
@@ -546,7 +554,7 @@ def directory_parts(path):
     return normalized_parts(Path(path).parent.as_posix())
 
 
-def check_interfaces(beads, ancestors, checkout, created):
+def check_interfaces(beads, ancestors, checkout, created, parse=None):
     produced_packages = {Path(item['package']) for bead in beads.values() for item in bead['produces']}
     test_directories = {Path(path).parent for bead in beads.values() for path in bead['test_files']}
     base_tests = list(base_test_files(checkout, test_directories | produced_packages))
@@ -567,7 +575,7 @@ def check_interfaces(beads, ancestors, checkout, created):
                     requests[path] = {'Path': str(checkout / path)}
             elif created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: reads path does not exist in base or an ancestor: {path!r}')
-    parsed = parse_go(requests)
+    parsed = (parse or parse_go)(requests)
     existing_tests = defaultdict(set)
     for path in base_tests:
         if parsed[path].get('error'):
@@ -676,8 +684,8 @@ def bead_limits(catalog, min_beads=None, max_beads=None):
 
 
 def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None,
-                      input_paths=()):
-    """Return the checked plan, serialized context packs and warnings."""
+                      input_paths=(), parse=None):
+    """Return the checked plan, serialized context packs and warnings. parse, if given, stands in for parse_go."""
     shape(draft, 'plan', ('schema', 'status', 'spec_sha256', 'base_commit', 'questions', 'decisions', 'beads'))
     if type(draft['schema']) is not int or draft['schema'] != 2:
         raise ValueError('schema must be 2')
@@ -803,7 +811,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 created[path] = bead_id
             elif not in_base and created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: modify path does not exist in base or an ancestor: {path!r}')
-    producers = check_interfaces(beads, ancestors, checkout, created)
+    producers = check_interfaces(beads, ancestors, checkout, created, parse)
     ordered = [beads[id_] for id_ in ancestors]
     risks = {id_: risk([item['path'] for item in beads[id_]['files']], id_ in shared, id_ in producers)
              for id_ in ancestors}
