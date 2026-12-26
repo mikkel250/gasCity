@@ -63,6 +63,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. An `unresol
 |---|---:|---|
 | `timeout`, `cli_exit`, `cli_error` | 3 | The call timed out, exited nonzero, or reported an error result |
 | `model_missing` | 3 | The stream does not report exactly one model |
+| `tool_used` | 3 | The stream reports tool activity. No tools are allowed; this detects usage, not prevention |
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro` |
 | `internal_error` | 3 | The runner itself crashed or could not write `findings.json`; a call may already have been made |
@@ -71,7 +72,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. An `unresol
 | `model_mismatch` | 4 | A model other than `--reported-model` answered |
 | `cleanup_failed`, `interrupted` | 4 | A container may still be running; `detail` names it |
 
-`provider_error` and `model_mismatch` are judged before `timeout` and `cli_exit`. The quota and model wording is searched in stderr, in stdout lines that are not events, in every event except `system`/`init` and those that can quote the packet (`user`, `assistant`, `thinking`, `tool_call`), and in a result text that does not read as a review.
+`provider_error` and `model_mismatch` are judged before `timeout` and `cli_exit`. The quota and model wording is searched in stderr, in stdout lines that are not events, in every event except `system`/`init` and those that can quote the packet (`user`, `assistant`, `thinking`, and tool events), and in a result text that does not read as a review.
 
 Only invalid output earns a rerun, once, with the same prompt. Both calls' tokens are counted. `tokens` is `null` when any call reported none, so a total never leaves a call out.
 

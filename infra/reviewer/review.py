@@ -47,9 +47,10 @@ PROVIDER_ERROR = re.compile(
     r'usage limit|quota|rate.?limit|too many requests|\b429\b|billing|payment'
     r'|model\b[^\n]{0,200}\b(?:unavailable|not available|not found|unknown|invalid|unsupported)'
     r'|(?:unavailable|unknown|invalid|unsupported)\b[^\n]{0,200}\bmodel', re.I)
+TOOL_EVENTS = ('tool_call', 'tool_use', 'tool_result')
 # Stream events that can quote the packet, so their words say nothing about the provider.
-CONTENT_EVENTS = ('user', 'assistant', 'thinking', 'tool_call')
-CONTENT_LINE = re.compile(r'\{\s*"type"\s*:\s*"(?:%s)"' % '|'.join(CONTENT_EVENTS))
+CONTENT_EVENTS = ('user', 'assistant', 'thinking', *TOOL_EVENTS)
+CONTENT_LINE = re.compile(r'\{\s*"type"\s*:\s*"(%s)"' % '|'.join(CONTENT_EVENTS))
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
@@ -168,7 +169,11 @@ def read_stream(path):
                 event = None
             if isinstance(event, dict):
                 events.append(event)
-            elif not CONTENT_LINE.match(line):  # not an event cut off mid-line
+            elif match := CONTENT_LINE.match(line.lstrip()):
+                # A cut-off tool event still rules out accepting the stream.
+                if match[1] in TOOL_EVENTS:
+                    events.append({'type': match[1]})
+            else:
                 other.append(line)
     return events, other
 
@@ -231,6 +236,9 @@ def attempt(args, prompt_file, output, number, record):
             if models[0] != args.reported_model:
                 # Another model answered. More calls would spend an unapproved route.
                 raise Failed('model_mismatch', stop=True)
+        if any(node.get('type') in TOOL_EVENTS for event in events for node in review_packet.json_nodes(event)
+               if isinstance(node, dict)):
+            raise Failed('tool_used')
         if status is None:
             raise Failed('timeout')
         if failed:

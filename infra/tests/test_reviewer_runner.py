@@ -246,12 +246,26 @@ class RunnerTests(unittest.TestCase):
         words = 'the spec sets a rate limit and a payment quota'
         clean = answered()
         clean['lines'][1:1] = [
-            *(json.dumps({'type': kind, 'message': words}) for kind in ('user', 'assistant', 'thinking', 'tool_call')),
+            *(json.dumps({'type': kind, 'message': words}) for kind in ('user', 'assistant', 'thinking')),
             '{"type":"assistant","message":"usage limit',  # cut off mid-line
             json.dumps({'type': 'status', 'session_id': 'x-429-y', 'duration_ms': 429, 'usage': {'quota': 429}}),
         ]
         code, summary, _ = self.run_review(clean)
         self.assertEqual((code, summary['verdict']), (0, 'no_changes_requested'))
+
+    def test_reported_tool_activity_is_rejected_without_a_rerun(self):
+        for label, line in {
+            'Cursor tool event': json.dumps({'type': 'tool_call', 'subtype': 'started'}),
+            'cut-off tool event': '  {"type":"tool_call","subtype":',
+            'assistant tool block': json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'tool_use'}]}}),
+            'tool result': json.dumps({'type': 'tool_result'}),
+        }.items():
+            with self.subTest(label):
+                self.setUp()
+                first = answered()
+                first['lines'].insert(1, line)
+                record = self.assert_failed(self.run_review(first, answered()), 'tool_used')
+                self.assertEqual(record['attempts'][0]['outcome'], 'tool_used')
 
     def test_review_that_mentions_quota_is_judged_as_a_review(self):
         mentions = fixture.finding(line=429, title='The quota and payment limit is off by one')
