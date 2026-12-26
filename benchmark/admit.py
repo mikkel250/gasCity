@@ -7,7 +7,6 @@ Prints one JSON report and exits 0 only if every task is admitted. See
 benchmark/README.md for the package layout, the suite format and the rules.
 """
 import argparse
-import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -36,7 +35,6 @@ ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 STAMP = '%Y-%m-%dT%H:%M:%SZ'
 PLACEHOLDER = re.compile(r'\{(t|[ir])(?:%([1-9][0-9]*))?(?:\+([0-9]+))?(?::0([1-9]))?\}')
-PATCH_FILE = re.compile(r'^diff --git a/(\S+) b/(\S+)$', re.M)
 SPEC_CONFLICT = 'spec-conflict'
 GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': os.environ.get('PATH', '')}
 
@@ -73,7 +71,16 @@ def expand_stdin(gen):
         start = datetime.strptime(gen.get('start', '2026-01-01T00:00:00Z'), STAMP).replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         raise Problem('stdin_gen: bad start') from None
-    out, size = [gen.get('header', '')], 0
+    header, footer = gen.get('header', ''), gen.get('footer', '')
+    if not isinstance(header, str) or not isinstance(footer, str):
+        raise Problem('stdin_gen: header and footer must be strings')
+    out = bytearray()
+
+    def append(text):
+        data = text.encode()
+        if len(out) + len(data) > STDIN_LIMIT:
+            raise Problem('stdin_gen: more than 64 MiB')
+        out.extend(data)
 
     def value(match):
         nonlocal state
@@ -90,18 +97,13 @@ def expand_stdin(gen):
         number += int(plus or 0)
         return str(number).zfill(int(width or 0))
 
+    append(header)
     for i in range(repeat):
         stamp = (start + timedelta(seconds=i * step)).strftime(STAMP)
         for line in block:
-            text = PLACEHOLDER.sub(value, line) + '\n'
-            size += len(text)
-            out.append(text)
-        if size > STDIN_LIMIT:
-            raise Problem('stdin_gen: more than 64 MiB')
-    out.append(gen.get('footer', ''))
-    if not all(isinstance(part, str) for part in out):
-        raise Problem('stdin_gen: header and footer must be strings')
-    return ''.join(out).encode()
+            append(PLACEHOLDER.sub(value, line) + '\n')
+    append(footer)
+    return bytes(out)
 
 
 def expected_stream(case, name):
@@ -159,7 +161,15 @@ def load_suite(path, requirements):
 
 
 def patch_paths(patch):
-    paths = {path for pair in PATCH_FILE.findall(patch.read_text()) for path in pair}
+    paths = set()
+    # Git's numstat reports one name per section. The reverse pass includes old names.
+    for direction in ([], ['--reverse']):
+        result = subprocess.run(['git', 'apply', '--numstat', '-z', *direction, '--', str(patch.resolve())],
+                                cwd=patch.parent, env={**GIT_ENV, 'GIT_CEILING_DIRECTORIES': str(patch.parent.parent)},
+                                capture_output=True, timeout=60)
+        if result.returncode:
+            raise Problem(f'{patch.name}: cannot read patch paths')
+        paths.update(os.fsdecode(record.split(b'\t', 2)[2]) for record in result.stdout.split(b'\0') if record)
     if not paths:
         raise Problem(f'{patch.name}: no files changed')
     return paths
@@ -177,6 +187,7 @@ def make_tree(target, patches):
 
 def run_sandbox(job_dir, sandbox, timeout):
     """Run the job and return the runner's result for each tree."""
+    name = None
     if sandbox == 'host':
         runner = job_dir / 'caserun'
         subprocess.run(['go', 'build', '-o', str(runner), str(job_dir / 'caserun.go')], check=True, timeout=300,
@@ -187,8 +198,9 @@ def run_sandbox(job_dir, sandbox, timeout):
         with tarfile.open(fileobj=payload, mode='w') as tar:
             tar.add(job_dir, arcname='.')
         stdin = payload.getvalue()
+        name = f'gascity-bench-admit-{uuid.uuid4().hex}'
         command = [
-            'docker', 'run', '-i', '--rm', '--name', f'gascity-bench-admit-{uuid.uuid4().hex}', '--pull', 'never',
+            'docker', 'run', '-i', '--rm', '--name', name, '--pull', 'never',
             '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
             '--user', '65534:65534', '--pids-limit', '512', '--memory', '4g', '--memory-swap', '4g', '--cpus', '2',
             '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=2g,mode=1777', '--log-driver', 'none',
@@ -200,6 +212,13 @@ def run_sandbox(job_dir, sandbox, timeout):
         result = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise Problem('sandbox timed out') from None
+    finally:
+        if name is not None:
+            # Killing the attached Docker client does not stop the container.
+            cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=15,
+                                     start_new_session=True)
+            if cleanup.returncode and b'No such container' not in cleanup.stderr:
+                raise Problem('could not remove sandbox container')
     if result.returncode:
         raise Problem(f'sandbox failed with status {result.returncode}')
     return {tree['tree']: tree for tree in map(json.loads, result.stdout.splitlines())}
@@ -209,6 +228,8 @@ def failed_cases(tree, cases):
     """Return {case id: reason} for the cases a tree does not pass."""
     failures = {}
     for case, result in zip(cases, tree['cases'], strict=True):
+        if result.get('failed') in ('input', 'start'):
+            raise Problem(f'{tree["tree"]}: case {case["id"]} could not run ({result["failed"]})')
         if result['timed_out'] or result.get('failed'):
             failures[case['id']] = 'timeout' if result['timed_out'] else result['failed']
         elif (result['exit'] != case['exit'] or any(
@@ -289,16 +310,17 @@ def admit(task_dir, sandbox, timeout):
     seed, ref = trees['seed'], trees['reference']
 
     rules['1_seed_builds_and_passes_its_tests'] = bool(seed['built'] and seed['tests'])
-    rules['2_oracle_rejects_seed'] = bool(seed['built'] and failures['seed'])
+    def rejected(name):
+        return bool(trees[name]['built'] and {'output', 'memory'}.intersection(failures[name].values()))
+
+    rules['2_oracle_rejects_seed'] = rejected('seed')
     if task.get('preserves_output') and seed['built'] and set(failures['seed'].values()) - {'memory'}:
         problems.append('preserves_output: the seed must fail on memory alone')
     rules['3_oracle_accepts_reference'] = bool(ref['built'] and not failures['reference'])
     if ref['built'] and not ref['tests']:
         problems.append("the reference fails the seed's own tests")
-    accepted = [name for name in names[2:] if trees[name]['built'] and not failures[name]]
-    unbuilt = [name for name in names[2:] if not trees[name]['built']]
     passing = [name for name in names[2:] if trees[name]['built'] and trees[name]['tests']]
-    rules['4_oracle_rejects_wrong_solutions'] = len(wrong) >= 3 and not accepted and not unbuilt and len(passing) >= 2
+    rules['4_oracle_rejects_wrong_solutions'] = len(wrong) >= 3 and all(map(rejected, names[2:])) and len(passing) >= 2
     report = {
         'rules': rules,
         'seed_failed_cases': failures['seed'],
