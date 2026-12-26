@@ -559,7 +559,7 @@ A blocked plan has at least one question and no beads. A ready plan has no quest
 
 `red` generalizes today's per-task marker. The red gate requires that exactly these new tests fail, that existing tests still pass, and that any compile error names only `missing_symbols`. This changes a gate contract, so it needs `--full` review and an owner merge. W2 in the roadmap builds it.
 
-`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
+`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name, and a bead may declare at most one entry: the bead judge checks one changed argument list per bead, so a plan puts each changed invocation in its own bead. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
 
 `protected_path_flags` is optional and defaults to `[]`. A flag declared by a bead only applies if the operator independently supplies the same grant for that bead ID. Inferred risk flags never grant write access.
 
