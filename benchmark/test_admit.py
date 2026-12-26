@@ -3,7 +3,9 @@
 Run with `python3 -m unittest benchmark/test_admit.py`. No Docker, no network and no Go build: the sandbox is
 replaced by a fake. The five admission rules against real builds are proved by `admit.py` itself.
 """
+from contextlib import redirect_stderr
 import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 import shutil
@@ -67,6 +69,20 @@ class PatchPaths(unittest.TestCase):
             self.assertEqual(admit.patch_paths(patch), {'quoted name.go', 'old_test.go', 'new.go', 'plain_test.go'})
 
 
+class Command(unittest.TestCase):
+    def test_duplicate_resolved_task_names_are_refused_before_admission(self):
+        with tempfile.TemporaryDirectory() as temp:
+            alias = Path(temp) / 'alias'
+            alias.symlink_to(DEV / 'D2', target_is_directory=True)
+            argv = ['admit.py', str(DEV / 'D2'), str(alias)]
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(admit, 'admit') as check:
+                with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as exc:
+                    admit.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn('duplicate task directory name: D2', stderr.getvalue())
+                check.assert_not_called()
+
+
 class Suite(unittest.TestCase):
     CASE = {'id': 'one', 'requirements': ['R1'], 'args': ['check'], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
 
@@ -89,6 +105,12 @@ class Suite(unittest.TestCase):
                 self.load({**self.CASE, **change})
         with self.assertRaisesRegex(admit.Problem, 'duplicate'):
             self.load(self.CASE, self.CASE)
+
+    def test_text_and_hash_expectations_cannot_be_combined(self):
+        for stream in ('stdout', 'stderr'):
+            for field, value in (('sha256', '0' * 64), ('bytes', 0)):
+                with self.subTest(stream=stream, field=field), self.assertRaisesRegex(admit.Problem, f'give {stream}, or'):
+                    self.load({**self.CASE, f'{stream}_{field}': value})
 
 
 class Stdin(unittest.TestCase):
@@ -127,7 +149,38 @@ class Sandbox(unittest.TestCase):
                 admit.run_sandbox(Path(temp), 'docker', 1)
             start, cleanup = (call.args[0] for call in run.call_args_list)
             self.assertEqual(start[start.index('--network') + 1], 'none')
+            self.assertIn('--read-only', start)
+            self.assertEqual(start[start.index('--cap-drop') + 1], 'ALL')
+            self.assertEqual(start[start.index('--security-opt') + 1], 'no-new-privileges')
             self.assertEqual(cleanup, ['docker', 'rm', '-f', start[start.index('--name') + 1]])
+
+    def test_cleanup_failure_preserves_the_primary_docker_failure(self):
+        for start, primary in ((subprocess.TimeoutExpired('docker', 1), 'sandbox timed out'),
+                               (mock.Mock(returncode=125), 'sandbox failed with status 125'),
+                               (mock.Mock(returncode=0), None)):
+            for cleanup, diagnostic in ((mock.Mock(returncode=1, stderr=b'daemon offline\n'), 'daemon offline'),
+                                        (subprocess.TimeoutExpired('docker rm', 15), 'timed out')):
+                with self.subTest(primary=primary, diagnostic=diagnostic), tempfile.TemporaryDirectory() as temp:
+                    with mock.patch.object(admit.subprocess, 'run', side_effect=[start, cleanup]) as run:
+                        with self.assertRaises(admit.Problem) as exc:
+                            admit.run_sandbox(Path(temp), 'docker', 1)
+                    name = run.call_args.args[0][-1]
+                    self.assertRegex(str(exc.exception), f'could not remove sandbox container {name}: {diagnostic}')
+                    if primary:
+                        self.assertTrue(str(exc.exception).startswith(f'{primary}; '))
+
+    def test_host_timeout_and_interrupt_give_runner_time_to_stop_its_children(self):
+        for failure, expected in ((subprocess.TimeoutExpired('caserun', 1), admit.Problem),
+                                  (KeyboardInterrupt(), KeyboardInterrupt)):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                with mock.patch.object(admit.subprocess, 'run'), mock.patch.object(admit.subprocess, 'Popen') as popen:
+                    process = popen.return_value.__enter__.return_value
+                    process.communicate.side_effect = failure
+                    with self.assertRaises(expected):
+                        admit.run_sandbox(Path(temp), 'host', 1)
+                    process.terminate.assert_called_once_with()
+                    process.wait.assert_called_once_with(timeout=5)
+                    process.kill.assert_not_called()
 
 
 class Rules(unittest.TestCase):
@@ -142,7 +195,8 @@ class Rules(unittest.TestCase):
                        for stream in ('stdout', 'stderr')}
             for stream in streams:
                 streams[stream].update(override.get(stream, {}))
-            return {'timed_out': override.get('timed_out', False), 'failed': override.get('failed'),
+            return {'id': override.get('case_id', case['id']),
+                    'timed_out': override.get('timed_out', False), 'failed': override.get('failed'),
                     'exit': case['exit'] if passes else case['exit'] + 1,
                     'peak_rss_kib': override.get('peak_rss_kib', 1), **streams}
 
@@ -150,10 +204,14 @@ class Rules(unittest.TestCase):
             trees = {}
             for tree in json.loads((job_dir / 'job.json').read_text())['trees']:
                 label = tree['name']
-                override = broken.get('wrong' if label.startswith('wrong-') else label, {})
-                passes = override.get('passes', label == 'reference')
+                defaults = broken.get('wrong', {}) if label.startswith('wrong-') else {}
+                override = {**defaults, **broken.get(label, {})}
+                outcomes = []
+                for case in cases:
+                    fields = {**override, **override.get('cases', {}).get(case['id'], {})}
+                    outcomes.append(result(case, fields.get('passes', label == 'reference'), fields))
                 trees[label] = {'tree': label, 'built': override.get('built', True), 'tests': override.get('tests', True),
-                                'cases': [result(case, passes, override) for case in cases]}
+                                'cases': outcomes, 'failed': override.get('failed_command')}
             return trees
 
         with mock.patch.object(admit, 'run_sandbox', sandbox):
@@ -176,6 +234,29 @@ class Rules(unittest.TestCase):
                 report = self.admit('D2', **broken)
                 self.assertFalse(report['admitted'])
                 self.assertIs(report['rules'][rule], False)
+
+    def test_every_wrong_tree_needs_its_own_output_failure(self):
+        wrong = {'wrong-zero-available': 'nonzero-omits-empty-positions', 'wrong-accepts-repeat': 'nonzero-twice',
+                 'wrong-drops-earlier-filters': 'nonzero-between-filters'}
+        # Only the named case rejects each respective tree; removing any one rejection must fail rule 4.
+        overrides = {tree: {'cases': {case: {'passes': False}}} for tree, case in wrong.items()}
+        accepted = self.admit('D1', wrong={'passes': True}, **overrides)
+        self.assertTrue(accepted['admitted'], accepted)
+        for tree, case in wrong.items():
+            with self.subTest(tree=tree, case=case):
+                self.assertEqual(accepted['wrong'][tree]['failed_cases'], {case: 'output'})
+                report = self.admit('D1', wrong={'passes': True}, **{**overrides, tree: {}})
+                self.assertEqual(report['wrong'][tree]['failed_cases'], {})
+                self.assertIs(report['rules']['4_oracle_rejects_wrong_solutions'], False)
+                self.assertFalse(report['admitted'])
+
+    def test_go_infrastructure_failure_is_not_a_solution_verdict(self):
+        with self.assertRaisesRegex(admit.Problem, 'reference: build: context deadline exceeded'):
+            self.admit('D1', reference={'failed_command': 'build: context deadline exceeded'})
+
+    def test_case_ids_must_match_the_sent_cases(self):
+        with self.assertRaisesRegex(admit.Problem, 'did not report the expected case'):
+            self.admit('D2', reference={'case_id': 'not-the-sent-id'})
 
     def test_both_stream_hashes_and_lengths_are_checked(self):
         for stream in ('stdout', 'stderr'):

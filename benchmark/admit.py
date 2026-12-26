@@ -109,6 +109,8 @@ def expand_stdin(gen):
 def expected_stream(case, name):
     """Return (sha256, size) for an expected stream given as text or as a hash."""
     if name in case:
+        if f'{name}_sha256' in case or f'{name}_bytes' in case:
+            raise Problem(f'case {case["id"]}: give {name}, or {name}_sha256 and {name}_bytes, not both')
         if not isinstance(case[name], str):
             raise Problem(f'case {case["id"]}: {name} must be a string')
         data = case[name].encode()
@@ -186,49 +188,99 @@ def make_tree(target, patches):
             raise Problem(f'{patch.name} does not apply')
 
 
+def run_host(job_dir, timeout):
+    runner = job_dir / 'caserun'
+    subprocess.run(['go', 'build', '-o', str(runner), str(job_dir / 'caserun.go')], check=True, timeout=300,
+                   env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'})
+    with subprocess.Popen([str(runner), str(job_dir)], stdout=subprocess.PIPE) as process:
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            # Give caserun time to cancel its separate process groups before killing it.
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise Problem('sandbox timed out') from None
+        if process.returncode:
+            raise Problem(f'sandbox failed with status {process.returncode}')
+        return stdout
+
+
+def docker_cleanup_problem(name):
+    # Killing the attached Docker client does not stop the container.
+    try:
+        cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=15,
+                                 start_new_session=True)
+    except subprocess.TimeoutExpired:
+        detail = 'timed out'
+    except OSError as exc:
+        detail = str(exc)
+    else:
+        if cleanup.returncode == 0 or b'No such container' in cleanup.stderr:
+            return None
+        detail = cleanup.stderr.decode(errors='replace').strip() or f'status {cleanup.returncode}'
+    return f'could not remove sandbox container {name}: {detail}'
+
+
+def run_docker(job_dir, timeout):
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode='w') as tar:
+        tar.add(job_dir, arcname='.')
+    name = f'gascity-bench-admit-{uuid.uuid4().hex}'
+    failure = None
+    try:
+        try:
+            result = subprocess.run([
+                'docker', 'run', '-i', '--rm', '--name', name, '--pull', 'never',
+                '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+                '--user', '65534:65534', '--pids-limit', '512', '--memory', '4g', '--memory-swap', '4g', '--cpus', '2',
+                '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=2g,mode=1777', '--log-driver', 'none',
+                '--env', 'HOME=/tmp', '--env', 'GOCACHE=/tmp/cache', '--entrypoint', 'sh', IMAGE, '-c',
+                'mkdir /tmp/job && tar -xf - -C /tmp/job && cd /tmp/job && '
+                'GOFLAGS= GOWORK=off go build -o /tmp/caserun caserun.go && exec /tmp/caserun /tmp/job',
+            ], input=payload.getvalue(), stdout=subprocess.PIPE, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise Problem('sandbox timed out') from None
+        if result.returncode:
+            raise Problem(f'sandbox failed with status {result.returncode}')
+        return result.stdout
+    except (Problem, OSError, KeyboardInterrupt) as exc:
+        failure = exc
+        raise
+    finally:
+        if cleanup := docker_cleanup_problem(name):
+            if isinstance(failure, KeyboardInterrupt):
+                print(cleanup, file=sys.stderr)
+            elif failure is not None:
+                raise Problem(f'{failure}; {cleanup}') from failure
+            else:
+                raise Problem(cleanup)
+
+
 def run_sandbox(job_dir, sandbox, timeout):
     """Run the job and return the runner's result for each tree."""
-    name = None
-    if sandbox == 'host':
-        runner = job_dir / 'caserun'
-        subprocess.run(['go', 'build', '-o', str(runner), str(job_dir / 'caserun.go')], check=True, timeout=300,
-                       env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'})
-        command, stdin = [str(runner), str(job_dir)], None
-    else:
-        payload = io.BytesIO()
-        with tarfile.open(fileobj=payload, mode='w') as tar:
-            tar.add(job_dir, arcname='.')
-        stdin = payload.getvalue()
-        name = f'gascity-bench-admit-{uuid.uuid4().hex}'
-        command = [
-            'docker', 'run', '-i', '--rm', '--name', name, '--pull', 'never',
-            '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
-            '--user', '65534:65534', '--pids-limit', '512', '--memory', '4g', '--memory-swap', '4g', '--cpus', '2',
-            '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=2g,mode=1777', '--log-driver', 'none',
-            '--env', 'HOME=/tmp', '--env', 'GOCACHE=/tmp/cache', '--entrypoint', 'sh', IMAGE, '-c',
-            'mkdir /tmp/job && tar -xf - -C /tmp/job && cd /tmp/job && '
-            'GOFLAGS= GOWORK=off go build -o /tmp/caserun caserun.go && exec /tmp/caserun /tmp/job',
-        ]
-    try:
-        result = subprocess.run(command, input=stdin, stdout=subprocess.PIPE, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise Problem('sandbox timed out') from None
-    finally:
-        if name is not None:
-            # Killing the attached Docker client does not stop the container.
-            cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True, timeout=15,
-                                     start_new_session=True)
-            if cleanup.returncode and b'No such container' not in cleanup.stderr:
-                raise Problem('could not remove sandbox container')
-    if result.returncode:
-        raise Problem(f'sandbox failed with status {result.returncode}')
-    return {tree['tree']: tree for tree in map(json.loads, result.stdout.splitlines())}
+    stdout = run_host(job_dir, timeout) if sandbox == 'host' else run_docker(job_dir, timeout)
+    trees = {}
+    for line in stdout.splitlines():
+        tree = json.loads(line)
+        if tree['tree'] in trees:
+            raise Problem(f'sandbox reported tree {tree["tree"]} twice')
+        trees[tree['tree']] = tree
+    return trees
 
 
 def failed_cases(tree, cases):
     """Return {case id: reason} for the cases a tree does not pass."""
     failures = {}
+    if len(tree['cases']) != len(cases):
+        raise Problem(f'{tree["tree"]}: sandbox did not report every case')
     for case, result in zip(cases, tree['cases'], strict=True):
+        if result.get('id') != case['id']:
+            raise Problem(f'{tree["tree"]}: sandbox did not report the expected case {case["id"]}')
         if result.get('failed') in ('input', 'start'):
             raise Problem(f'{tree["tree"]}: case {case["id"]} could not run ({result["failed"]})')
         if result['timed_out'] or result.get('failed'):
@@ -307,6 +359,9 @@ def admit(task_dir, sandbox, timeout):
 
     if set(trees) != set(names):
         raise Problem('sandbox did not report every tree')
+    for name in names:
+        if failure := trees[name].get('failed'):
+            raise Problem(f'{name}: {failure}')
     failures = {name: failed_cases(trees[name], cases) if trees[name]['built'] else None for name in names}
     seed, ref = trees['seed'], trees['reference']
 
@@ -339,10 +394,16 @@ def main():
     parser.add_argument('--timeout', type=int, default=1200, help='seconds allowed for each task (default 1200)')
     parser.add_argument('tasks', nargs='+', type=Path, metavar='TASK_DIR')
     args = parser.parse_args()
+    tasks = [path.resolve() for path in args.tasks]
+    seen = set()
+    for task_dir in tasks:
+        if task_dir.name in seen:
+            parser.error(f'duplicate task directory name: {task_dir.name}')
+        seen.add(task_dir.name)
     report = {'schema': 1, 'sandbox': args.sandbox, 'tasks': {}}
-    for task_dir in args.tasks:
+    for task_dir in tasks:
         try:
-            report['tasks'][task_dir.name] = admit(task_dir.resolve(), args.sandbox, args.timeout)
+            report['tasks'][task_dir.name] = admit(task_dir, args.sandbox, args.timeout)
         except (Problem, ValueError, OSError, subprocess.SubprocessError) as exc:
             report['tasks'][task_dir.name] = {'admitted': False, 'problems': [str(exc)]}
         print(f'admit: {task_dir.name} done', file=sys.stderr, flush=True)

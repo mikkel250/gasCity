@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"syscall"
@@ -55,10 +56,11 @@ type caseResult struct {
 }
 
 type treeResult struct {
-	Tree  string       `json:"tree"`
-	Built bool         `json:"built"`
-	Tests *bool        `json:"tests,omitempty"`
-	Cases []caseResult `json:"cases"`
+	Tree   string       `json:"tree"`
+	Built  bool         `json:"built"`
+	Tests  *bool        `json:"tests,omitempty"`
+	Failed string       `json:"failed,omitempty"` // a build or test could not run
+	Cases  []caseResult `json:"cases"`
 }
 
 type capture struct {
@@ -97,8 +99,8 @@ func scopeCommand(cmd *exec.Cmd) {
 	}
 }
 
-func goCommand(dir string, timeout time.Duration, args ...string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+func goCommand(parent context.Context, dir string, timeout time.Duration, args ...string) (bool, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", args...)
 	scopeCommand(cmd)
@@ -107,13 +109,21 @@ func goCommand(dir string, timeout time.Duration, args ...string) bool {
 		"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "CGO_ENABLED=0",
 		"GOFLAGS=-mod=readonly")
 	// Build and test output can quote a solution, so it is not passed on.
-	return cmd.Run() == nil
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
+		return false, nil // completed with a compile error or failing test
+	}
+	return err == nil, err
 }
 
 // binaryName is what every tree builds to, in a directory of its own.
 const binaryName = "solution"
 
-func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int) caseResult {
+func runCase(parent context.Context, binaryDir, jobDir string, args []string, stdin string, timeout int) caseResult {
 	var result caseResult
 	input, err := os.Open(filepath.Join(jobDir, filepath.FromSlash(stdin)))
 	if err != nil {
@@ -121,7 +131,7 @@ func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int)
 		return result
 	}
 	defer input.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Second)
 	defer cancel()
 	stdout, stderr := newCapture(), newCapture()
 	cmd := exec.CommandContext(ctx, "./"+binaryName, args...)
@@ -179,27 +189,49 @@ func main() {
 		fmt.Fprintln(os.Stderr, "caserun:", err)
 		os.Exit(2)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	err = runJob(ctx, jobDir, j)
+	stop()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "caserun:", err)
+		os.Exit(2)
+	}
+}
+
+func runJob(ctx context.Context, jobDir string, j job) error {
 	out := json.NewEncoder(os.Stdout)
 	for _, tree := range j.Trees {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		result := treeResult{Tree: tree.Name, Cases: []caseResult{}}
 		source := filepath.Join(jobDir, "trees", tree.Name)
 		binaryDir := filepath.Join(jobDir, "bin", tree.Name)
-		result.Built = goCommand(source, 5*time.Minute, "build", "-trimpath", "-buildvcs=false", "-o", filepath.Join(binaryDir, binaryName), ".")
-		if result.Built && tree.Tests {
-			passed := goCommand(source, 5*time.Minute, "test", "-count=1", "./...")
+		built, err := goCommand(ctx, source, 5*time.Minute, "build", "-trimpath", "-buildvcs=false", "-o", filepath.Join(binaryDir, binaryName), ".")
+		result.Built = built
+		if err != nil {
+			result.Failed = "build: " + err.Error()
+		} else if built && tree.Tests {
+			passed, err := goCommand(ctx, source, 5*time.Minute, "test", "-count=1", "./...")
 			result.Tests = &passed
+			if err != nil {
+				result.Failed = "test: " + err.Error()
+			}
 		}
-		if result.Built {
+		if built && result.Failed == "" {
 			for _, c := range j.Cases {
-				r := runCase(binaryDir, jobDir, c.Args, c.Stdin, c.Timeout)
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				r := runCase(ctx, binaryDir, jobDir, c.Args, c.Stdin, c.Timeout)
 				r.ID = c.ID
 				result.Cases = append(result.Cases, r)
 			}
 		}
-		fmt.Fprintf(os.Stderr, "caserun: %s built=%v cases=%d\n", tree.Name, result.Built, len(result.Cases))
+		fmt.Fprintf(os.Stderr, "caserun: %s built=%v cases=%d\n", tree.Name, built, len(result.Cases))
 		if err := out.Encode(result); err != nil {
-			fmt.Fprintln(os.Stderr, "caserun:", err)
-			os.Exit(2)
+			return err
 		}
 	}
+	return ctx.Err()
 }
