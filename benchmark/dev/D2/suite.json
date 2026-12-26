@@ -350,6 +350,190 @@
    "exit": 0,
    "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 12 W1 note=box\n",
    "stderr": ""
+  },
+  {
+   "id": "pack-part-bounds-and-signs",
+   "requirements": [
+    "R1",
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1x9223372036854775808 W1\n2026-03-01T10:00:00Z RECV AB-123 2x+5 W1\n2026-03-01T10:00:00Z RECV AB-123 2x+0 W1\n2026-03-01T10:00:00Z RECV AB-123 2x+05 W1\n2026-03-01T10:00:00Z RECV AB-123 -2x5 W1\n2026-03-01T10:00:00Z RECV AB-123 2x-5 W1\n2026-03-01T10:00:00Z ADJUST AB-123 ++2x5 W1\n2026-03-01T10:00:00Z ADJUST AB-123 -+2x5 W1\n2026-03-01T10:00:00Z ADJUST AB-123 +2x9223372036854775808 W1\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=9\n",
+   "stderr": "line 1: bad quantity \"1x9223372036854775808\"\nline 2: bad quantity \"2x+5\"\nline 3: bad quantity \"2x+0\"\nline 4: bad quantity \"2x+05\"\nline 5: bad quantity \"-2x5\"\nline 6: bad quantity \"2x-5\"\nline 7: bad quantity \"++2x5\"\nline 8: bad quantity \"-+2x5\"\nline 9: bad quantity \"+2x9223372036854775808\"\n"
+  },
+  {
+   "id": "pack-query-size-own-plus",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=2x+5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"2x+5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-pack-leading-zero",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=01x5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"01x5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-size-above-max",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=1x9223372036854775808"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"1x9223372036854775808\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-pack-above-max",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=9223372036854775808x1"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"9223372036854775808x1\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-repeated-separator",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=3x4x5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"3x4x5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-pack-zero",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=0x5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"0x5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-size-zero",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=2x0"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"2x0\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-size-own-minus",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=2x-5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"2x-5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-pack-own-plus",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=++2x5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"++2x5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-query-pack-missing",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "find",
+    "qty=x5"
+   ],
+   "stdin": "",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"x5\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "pack-release-in-units",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 20 W1\n2026-03-01T10:00:01Z HOLD AB-123 3x4 W1 id=h1\n2026-03-01T10:00:02Z RELEASE AB-123 2x3 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 20 6 14\n",
+   "stderr": ""
+  },
+  {
+   "id": "pack-query-largest-valid-size",
+   "requirements": [
+    "R1",
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "qty=1x9223372036854775807"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1x9223372036854775807 W1\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
   }
  ]
 }
