@@ -1,8 +1,14 @@
 diff --git a/internal/query/find.go b/internal/query/find.go
-index 850dcfe..8a73ba1 100644
+index 850dcfe..e65c2a7 100644
 --- a/internal/query/find.go
 +++ b/internal/query/find.go
-@@ -9,9 +9,16 @@ import (
+@@ -5,13 +5,22 @@ import (
+ 	"fmt"
+ 	"strconv"
+ 	"strings"
++	"unicode"
++	"unicode/utf8"
+ 
  	"example.invalid/gascity/stockroom/internal/event"
  )
  
@@ -21,7 +27,7 @@ index 850dcfe..8a73ba1 100644
  }
  
  type term struct {
-@@ -29,25 +36,201 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
+@@ -29,25 +38,206 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
  // textFields are compared as strings with = (equal) or ~ (contains).
  var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
  
@@ -95,10 +101,7 @@ index 850dcfe..8a73ba1 100644
 +			return nil, err
 +		}
 +		left = &node{op: "or", left: left, right: right}
- 	}
--	var q Query
--	for _, word := range words {
--		t, err := parseTerm(word)
++	}
 +	return left, nil
 +}
 +
@@ -129,17 +132,13 @@ index 850dcfe..8a73ba1 100644
 +			return left, nil
 +		}
 +		right, err := p.parseUnary()
- 		if err != nil {
--			return Query{}, err
++		if err != nil {
 +			return nil, err
- 		}
--		q.terms = append(q.terms, t)
++		}
 +		left = &node{op: "and", left: left, right: right}
- 	}
--	return q, nil
- }
- 
--func parseTerm(word string) (term, error) {
++	}
++}
++
 +func (p *parser) parseUnary() (*node, error) {
 +	tok := p.tok
 +	switch tok.kind {
@@ -168,13 +167,20 @@ index 850dcfe..8a73ba1 100644
 +		return &node{op: "term", term: tok.term}, p.advance()
 +	default:
 +		return nil, errorAt(tok.at, "expected a term")
-+	}
+ 	}
+-	var q Query
+-	for _, word := range words {
+-		t, err := parseTerm(word)
 +}
 +
 +// advance reads the next token into p.tok.
 +func (p *parser) advance() error {
-+	for p.pos < len(p.text) && (p.text[p.pos] == ' ' || p.text[p.pos] == '\t') {
-+		p.pos++
++	for p.pos < len(p.text) {
++		c, width := utf8.DecodeRuneInString(p.text[p.pos:])
++		if !unicode.IsSpace(c) {
++			break
++		}
++		p.pos += width
 +	}
 +	start := p.pos
 +	if start == len(p.text) {
@@ -191,11 +197,11 @@ index 850dcfe..8a73ba1 100644
 +		p.tok = token{kind: tokClose, at: start}
 +		return nil
 +	}
-+	// A word runs to the next space, tab or parenthesis outside quotes.
++	// A word runs to the next whitespace or parenthesis outside quotes.
 +	quote := -1
 +	for p.pos < len(p.text) {
-+		c := p.text[p.pos]
-+		if quote < 0 && (c == ' ' || c == '\t' || c == '(' || c == ')') {
++		c, width := utf8.DecodeRuneInString(p.text[p.pos:])
++		if quote < 0 && (unicode.IsSpace(c) || c == '(' || c == ')') {
 +			break
 +		}
 +		switch {
@@ -204,9 +210,10 @@ index 850dcfe..8a73ba1 100644
 +		case c == '"':
 +			quote = -1
 +		case c == '\\' && quote >= 0 && p.pos+1 < len(p.text):
-+			p.pos++
++			_, escapedWidth := utf8.DecodeRuneInString(p.text[p.pos+1:])
++			width += escapedWidth
 +		}
-+		p.pos++
++		p.pos += width
 +	}
 +	if quote >= 0 {
 +		return errorAt(quote, "unterminated quote")
@@ -220,14 +227,18 @@ index 850dcfe..8a73ba1 100644
 +		p.tok = token{kind: tokNot, at: start}
 +	default:
 +		t, err := parseTerm(word, start)
-+		if err != nil {
+ 		if err != nil {
+-			return Query{}, err
 +			return err
-+		}
+ 		}
+-		q.terms = append(q.terms, t)
 +		p.tok = token{kind: tokTerm, at: start, term: t}
-+	}
+ 	}
+-	return q, nil
 +	return nil
-+}
-+
+ }
+ 
+-func parseTerm(word string) (term, error) {
 +// parseTerm reads a field, an operator and a value. offset is where the
 +// word starts in the query. Faults are checked in a fixed order: the shape
 +// of the term, the field, the operator, escapes, then the value.
@@ -235,19 +246,19 @@ index 850dcfe..8a73ba1 100644
  	at, op := -1, ""
  	for i := 0; i < len(word) && at < 0; i++ {
  		for _, candidate := range operators {
-@@ -58,46 +241,101 @@ func parseTerm(word string) (term, error) {
+@@ -58,46 +248,101 @@ func parseTerm(word string) (term, error) {
  		}
  	}
  	if at <= 0 || at+len(op) == len(word) {
 -		return term{}, fmt.Errorf("bad term %q", word)
 +		return term{}, errorAt(offset, "bad term %q", word)
-+	}
+ 	}
+-	t := term{field: word[:at], op: op, text: word[at+len(op):]}
 +	valueAt := at + len(op)
 +	raw := word[valueAt:]
 +	if !valueShape(raw) {
 +		return term{}, errorAt(offset, "bad term %q", word)
- 	}
--	t := term{field: word[:at], op: op, text: word[at+len(op):]}
++	}
 +	t := term{field: word[:at], op: op}
 +	allowed := false
  	switch {
@@ -318,8 +329,9 @@ index 850dcfe..8a73ba1 100644
 +			i++
 +		case '"':
 +			return i == len(raw)-1
-+		}
-+	}
+ 		}
+ 	}
+-	return true
 +	return false
 +}
 +
@@ -336,7 +348,7 @@ index 850dcfe..8a73ba1 100644
 +			if raw[i] != '"' && raw[i] != '\\' {
 +				return "", i - 1
 +			}
- 		}
++		}
 +		out.WriteByte(raw[i])
 +	}
 +	return out.String(), -1
@@ -357,8 +369,7 @@ index 850dcfe..8a73ba1 100644
 +		return !n.left.match(ev)
 +	default:
 +		return n.term.match(ev)
- 	}
--	return true
++	}
  }
  
  func (t term) match(ev event.Event) bool {

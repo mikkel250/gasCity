@@ -1,8 +1,14 @@
 diff --git a/internal/query/find.go b/internal/query/find.go
-index 850dcfe..c766ea9 100644
+index 850dcfe..fa92b6a 100644
 --- a/internal/query/find.go
 +++ b/internal/query/find.go
-@@ -9,9 +9,16 @@ import (
+@@ -5,13 +5,22 @@ import (
+ 	"fmt"
+ 	"strconv"
+ 	"strings"
++	"unicode"
++	"unicode/utf8"
+ 
  	"example.invalid/gascity/stockroom/internal/event"
  )
  
@@ -21,7 +27,7 @@ index 850dcfe..c766ea9 100644
  }
  
  type term struct {
-@@ -29,25 +36,191 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
+@@ -29,25 +38,196 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
  // textFields are compared as strings with = (equal) or ~ (contains).
  var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
  
@@ -67,10 +73,7 @@ index 850dcfe..c766ea9 100644
 +	p := &parser{text: text}
 +	if err := p.advance(); err != nil {
 +		return Query{}, err
- 	}
--	var q Query
--	for _, word := range words {
--		t, err := parseTerm(word)
++	}
 +	if p.tok.kind == tokEnd {
 +		return Query{}, errorAt(0, "empty query")
 +	}
@@ -94,18 +97,14 @@ index 850dcfe..c766ea9 100644
 +			return nil, err
 +		}
 +		right, err := p.parseAnd()
- 		if err != nil {
--			return Query{}, err
++		if err != nil {
 +			return nil, err
- 		}
--		q.terms = append(q.terms, t)
++		}
 +		left = &node{op: "or", left: left, right: right}
- 	}
--	return q, nil
++	}
 +	return left, nil
- }
- 
--func parseTerm(word string) (term, error) {
++}
++
 +// parseAnd reads terms joined by "and" or by nothing.
 +func (p *parser) parseAnd() (*node, error) {
 +	left, err := p.parseUnary()
@@ -163,9 +162,16 @@ index 850dcfe..c766ea9 100644
 +
 +// advance reads the next token into p.tok.
 +func (p *parser) advance() error {
-+	for p.pos < len(p.text) && (p.text[p.pos] == ' ' || p.text[p.pos] == '\t') {
-+		p.pos++
-+	}
++	for p.pos < len(p.text) {
++		c, width := utf8.DecodeRuneInString(p.text[p.pos:])
++		if !unicode.IsSpace(c) {
++			break
++		}
++		p.pos += width
+ 	}
+-	var q Query
+-	for _, word := range words {
+-		t, err := parseTerm(word)
 +	start := p.pos
 +	if start == len(p.text) {
 +		p.tok = token{kind: tokEnd, at: start}
@@ -181,11 +187,11 @@ index 850dcfe..c766ea9 100644
 +		p.tok = token{kind: tokClose, at: start}
 +		return nil
 +	}
-+	// A word runs to the next space, tab or parenthesis outside quotes.
++	// A word runs to the next whitespace or parenthesis outside quotes.
 +	quote := -1
 +	for p.pos < len(p.text) {
-+		c := p.text[p.pos]
-+		if quote < 0 && (c == ' ' || c == '\t' || c == '(' || c == ')') {
++		c, width := utf8.DecodeRuneInString(p.text[p.pos:])
++		if quote < 0 && (unicode.IsSpace(c) || c == '(' || c == ')') {
 +			break
 +		}
 +		switch {
@@ -194,9 +200,10 @@ index 850dcfe..c766ea9 100644
 +		case c == '"':
 +			quote = -1
 +		case c == '\\' && quote >= 0 && p.pos+1 < len(p.text):
-+			p.pos++
++			_, escapedWidth := utf8.DecodeRuneInString(p.text[p.pos+1:])
++			width += escapedWidth
 +		}
-+		p.pos++
++		p.pos += width
 +	}
 +	if quote >= 0 {
 +		return errorAt(quote, "unterminated quote")
@@ -210,14 +217,18 @@ index 850dcfe..c766ea9 100644
 +		p.tok = token{kind: tokNot, at: start}
 +	default:
 +		t, err := parseTerm(word, start)
-+		if err != nil {
+ 		if err != nil {
+-			return Query{}, err
 +			return err
-+		}
+ 		}
+-		q.terms = append(q.terms, t)
 +		p.tok = token{kind: tokTerm, at: start, term: t}
-+	}
+ 	}
+-	return q, nil
 +	return nil
-+}
-+
+ }
+ 
+-func parseTerm(word string) (term, error) {
 +// parseTerm reads a field, an operator and a value. offset is where the
 +// word starts in the query. Faults are checked in a fixed order: the shape
 +// of the term, the field, the operator, escapes, then the value.
@@ -225,7 +236,7 @@ index 850dcfe..c766ea9 100644
  	at, op := -1, ""
  	for i := 0; i < len(word) && at < 0; i++ {
  		for _, candidate := range operators {
-@@ -58,46 +231,101 @@ func parseTerm(word string) (term, error) {
+@@ -58,46 +238,101 @@ func parseTerm(word string) (term, error) {
  		}
  	}
  	if at <= 0 || at+len(op) == len(word) {

@@ -9,12 +9,12 @@ parentheses and quoted values, and puts a column number in every query error.
   group that follows it and can be repeated. `and` and `or` each group from the left.
 - **R3.** Parentheses group and can be nested to any depth.
 - **R4.** The value of a term is either bare or one double-quoted string. Inside quotes, `\"` is a double quote and
-  `\\` is a backslash, there are no other escapes, and spaces, tabs and parentheses are ordinary characters. `""` is
+  `\\` is a backslash, there are no other escapes, and whitespace and parentheses are ordinary characters. `""` is
   the empty value. A bare value has no double quote and no backslash. A quoted value is decoded and then used exactly
   as a bare value with that text would be, for every field.
-- **R5.** The query is read as words and parentheses. Outside quotes, a space, a tab or a parenthesis ends a word, and
-  a parenthesis needs no space around it. A word that is exactly `and`, `or` or `not`, in lower case, is that
-  keyword. Every other word is a term.
+- **R5.** The query is read as words and parentheses. Outside quotes, words are separated by the same whitespace
+  that separates terms today (`strings.Fields`). A parenthesis ends a word and needs no whitespace around it. A
+  word that is exactly `and`, `or` or `not`, in lower case, is that keyword. Every other word is a term.
 - **R6.** Every query error is `stockroom: query: column C: MESSAGE`, followed by the usage line, with exit status 2
   as today. `C` counts bytes of the query from 1. The errors of the grammar are: `empty query` at column 1 when the
   query has no word and no parenthesis; `expected a term` at a `)`, `and` or `or` that stands where a term, `not` or

@@ -759,6 +759,38 @@
    "exit": 2,
    "stdout": "",
    "stderr": "stockroom: query: column 11: unknown field \"foo\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "old-query-newline-separator",
+   "requirements": [
+    "R5",
+    "R9"
+   ],
+   "args": [
+    "find",
+    "sku=AB-123\nqty>=4"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 ref=po-7 note=\"first pallet\"\n2026-03-01T10:01:00Z RECV CD-456 20 W2 ref=po-8\n2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n2026-03-01T10:03:00Z MOVE CD-456 5 W2>W1\n2026-03-01T10:04:00Z ADJUST AB-123 -1 W1 note=\"lost (dock)\"\n2026-03-01T10:05:00Z HOLD CD-456 2 W1 id=h1 note=and\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\" ref=po-7\n3: 2026-03-01T10:02:00Z SHIP AB-123 4 W1 note=\"say \\\"hi\\\"\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "new-query-unicode-whitespace",
+   "requirements": [
+    "R1",
+    "R4",
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "note=\"first pallet\" or sku=ZZ-999"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1 note=\"first pallet\"\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
   }
  ]
 }
