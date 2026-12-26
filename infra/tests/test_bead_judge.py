@@ -900,7 +900,8 @@ class GreenRules(JudgeCase):
         def change(plan):
             plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in (
                 'type Tally struct { Count int; Seen map[string]time.Time }',
-                'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"')]
+                'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"',
+                'type Counter int', 'type Pause time.Duration', 'type Score Counter')]
         plan = changed_plan(self, change)
         parent = CHAIN.beads['C2'][0]
         test = RedRules.c2(self, 'var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
@@ -909,7 +910,8 @@ class GreenRules(JudgeCase):
         good = edit(self.reference('C2', 'batch.go'), '\t"strings"\n', '\t"strings"\n\t"time"\n') + (
             '\ntype Tally struct {\n\tCount int\n\tSeen  map[string]time.Time\n\tnote  string\n}\n'
             '\nfunc (t *Tally) Add(codes ...string) (total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil\n}\n'
-            '\nvar Limit int = 9\n\nconst Label = "tally"\n')
+            '\nvar Limit int = 9\n\nconst Label = "tally"\n'
+            '\ntype Counter int\n\ntype Pause time.Duration\n\ntype Score Counter\n')
 
         def green(code):
             return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
@@ -921,6 +923,9 @@ class GreenRules(JudgeCase):
              '(total int64, err error) {\n\tt.Count += len(codes)\n\treturn int64(t.Count), nil'),
             ('constant-for-variable', 'var Limit int = 9', 'const Limit int = 9'),
             ('variable-for-constant', 'const Label = "tally"', 'var Label = "tally"'),
+            ('named-type', 'type Counter int', 'type Counter int64'),
+            ('named-type-from-a-package', 'type Pause time.Duration', 'type Pause time.Time'),
+            ('named-type-in-the-package', 'type Score Counter', 'type Score string'),
         ):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')

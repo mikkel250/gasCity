@@ -462,7 +462,8 @@ func contract() (any, error) {
 				}
 				switch planned := spec.Type.(type) {
 				case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr, *ast.ParenExpr:
-					print("var _ *%s\n", spec.Name)
+					// Pointers convert only between types with the same underlying type.
+					print("var _ = (*%s)((*%s)(nil))\n", spec.Type, spec.Name)
 				case *ast.StructType:
 					print("var _ *%s\n", spec.Name)
 					for _, field := range planned.Fields.List {
