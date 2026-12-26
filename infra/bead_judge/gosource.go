@@ -97,6 +97,15 @@ func inspect() (any, error) {
 // returns, because it reaches a failure call without branching on a value.
 func unconditionalFailure(file *ast.File) token.Pos {
 	failing := map[string]token.Pos{} // functions in this file that always fail
+	packages := map[string]bool{}     // names the file gives its imports
+	for _, spec := range file.Imports {
+		name := strings.Trim(spec.Path.Value, "\"`")
+		name = name[strings.LastIndex(name, "/")+1:]
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		packages[name] = true
+	}
 	for changed := true; changed; {
 		changed = false
 		for _, decl := range file.Decls {
@@ -104,7 +113,7 @@ func unconditionalFailure(file *ast.File) token.Pos {
 			if !ok || fn.Recv != nil || fn.Body == nil || failing[fn.Name.Name].IsValid() {
 				continue
 			}
-			path := path{failing: failing, literals: map[string]bool{}, assigned: assignments(fn.Body)}
+			path := path{failing: failing, packages: packages, literals: map[string]bool{}, assigned: assignments(fn.Body)}
 			if pos := path.block(fn.Body.List); pos.IsValid() {
 				failing[fn.Name.Name] = pos
 				changed = true
@@ -123,6 +132,7 @@ func unconditionalFailure(file *ast.File) token.Pos {
 // path follows the statements that always run in one function body.
 type path struct {
 	failing  map[string]token.Pos
+	packages map[string]bool // imported packages: slog.Error fails no test
 	literals map[string]bool // local names holding a nonempty composite literal
 	assigned map[string]int  // how often the function sets each name
 	left     bool            // an earlier branch may have left this path
@@ -241,7 +251,7 @@ func (p *path) call(expr ast.Expr) token.Pos {
 	case *ast.FuncLit:
 		return body(fun)
 	case *ast.SelectorExpr:
-		if _, ok := fun.X.(*ast.Ident); !ok {
+		if receiver, ok := fun.X.(*ast.Ident); !ok || p.packages[receiver.Name] {
 			return token.NoPos
 		}
 		switch fun.Sel.Name {

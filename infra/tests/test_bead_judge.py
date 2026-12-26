@@ -558,6 +558,16 @@ class RedRules(JudgeCase):
             with self.subTest(name):
                 verdict = self.red('C6', HELP_TEST % body)
                 self.assertEqual(verdict['result'], 'pass', verdict)
+        # A function of an imported package fails no test, whatever its name. The same call on t does.
+        body = WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'
+        for name, imported in (('slog', '"log/slog"'), ('note', 'note "log/slog"')):
+            with self.subTest(name):
+                source = edit(HELP_TEST % (f'{name}.Error("checking the help text")\n\t' + body),
+                              '\t"bytes"\n', f'\t"bytes"\n\t{imported}\n')
+                verdict = self.red('C6', source)
+                self.assertEqual(verdict['result'], 'pass', verdict)
+                self.refused(self.red('C6', edit(source, f'{name}.Error("checking the help text")',
+                                                 f't.Error({name}.Default() == nil)')), 'red:test-unconditional-failure')
 
     def test_golden_file_tests_are_refused(self):  # Audit F3.
         body = ('got, err := readRecords(strings.NewReader("AA-123"))\n'
