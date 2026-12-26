@@ -82,10 +82,9 @@ func (c *capture) result() stream {
 	return stream{SHA256: hex.EncodeToString(c.hash.Sum(nil)), Bytes: c.total}
 }
 
-// Give each command its own process group so cancellation reaches descendants.
+// scopeCommand gives a command its own process group so cancellation reaches descendants.
 // WaitDelay also bounds a wait for inherited pipes after the command exits.
-func scopedCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, name, args...)
+func scopeCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = time.Second
 	cmd.Cancel = func() error {
@@ -95,13 +94,13 @@ func scopedCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
 		}
 		return err
 	}
-	return cmd
 }
 
 func goCommand(dir string, timeout time.Duration, args ...string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := scopedCommand(ctx, "go", args...)
+	cmd := exec.CommandContext(ctx, "go", args...)
+	scopeCommand(cmd)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(),
 		"GOTOOLCHAIN=local", "GOENV=off", "GOWORK=off", "GOPROXY=off", "GOSUMDB=off", "CGO_ENABLED=0",
@@ -124,7 +123,8 @@ func runCase(binaryDir, jobDir string, args []string, stdin string, timeout int)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
 	defer cancel()
 	stdout, stderr := newCapture(), newCapture()
-	cmd := scopedCommand(ctx, "./"+binaryName, args...)
+	cmd := exec.CommandContext(ctx, "./"+binaryName, args...)
+	scopeCommand(cmd)
 	cmd.Env = []string{} // the program must not depend on its environment
 	cmd.Dir = binaryDir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
