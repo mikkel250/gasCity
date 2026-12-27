@@ -39,3 +39,9 @@ The full review cost $8.9 and the single-reviewer one $1.3. A Sol-written PR cos
 - By weekly use alone, each side has five to six full windows left. After Claude resets on December 30, Codex becomes the tighter one until January 3.
 
 These are estimates from one unusually review-heavy session. Repeat the measurement after a week on the new split.
+
+## Update, same day: Codex runs only the adversarial pass
+
+The owner narrowed Codex to the adversarial review, so the estimates above, which assume Astra leads whole reviews, no longer apply. A single-reviewer Astra pass cost about $1.3 here, against $8.9 for a full Astra-led review, so expect a full review to use very roughly a seventh as much Codex quota. The lead and its personas move to Claude, so Claude will probably run out first. The balance check in `AGENTS.md` then hands ordinary coding back to Sol.
+
+`review-pr` runs the pass itself, because the skill's built-in one needs the `codex` CLI, which isn't installed on this host, and defaults to a different OpenAI model.
