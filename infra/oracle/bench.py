@@ -171,32 +171,37 @@ def plain_case(case, fields, max_args, arg_bytes, max_exit, text_limit):
 def parse_suite(raw):
     """Return the cases of a suite file, or raise a ValueError that says nothing about them."""
     try:
-        suite = json.loads(raw.decode(), object_pairs_hook=unique_object)
-        # The dev suites also name their task. Nothing here reads it.
-        if not isinstance(suite, dict) or not {'schema', 'cases'} <= set(suite) <= {'schema', 'cases', 'task'} \
-                or type(suite['schema']) is not int or suite['schema'] != 1 \
-                or not isinstance(suite.get('task', ''), str) or not isinstance(suite['cases'], list) \
-                or not 0 < len(suite['cases']) <= CASE_LIMIT:
-            raise invalid()
-        cases, seen = [], set()
-        for entry in suite['cases']:
-            case = plain_case(entry, SUITE_FIELDS, 64, 4096, 125, SUITE_LIMIT)
-            ids = entry.get('requirements')
-            if (not ID.fullmatch(case['id']) or case['id'] in seen or not isinstance(ids, list) or not ids
-                    or any(not isinstance(item, str) or not ID.fullmatch(item) for item in ids)):
-                raise invalid()
-            seen.add(case['id'])
-            case['requirements'] = tuple(dict.fromkeys(ids))
-            for name, top in (('memory_mib', MEMORY_LIMIT_MIB), ('timeout_seconds', TIMEOUT_LIMIT)):
-                if name in entry and not (type(entry[name]) is int and 0 < entry[name] <= top):
-                    raise invalid()
-            if 'memory_mib' in entry:
-                case['memory_kib'] = entry['memory_mib'] * 1024
-            case['timeout'] = entry.get('timeout_seconds', DEFAULT_TIMEOUT)
-            cases.append(case)
-        return cases
+        return suite_cases(raw)
     except (ValueError, RecursionError):
-        raise invalid() from None
+        pass
+    raise invalid()  # raised out here so that it does not even refer to the error that names a case
+
+
+def suite_cases(raw):
+    suite = json.loads(raw.decode(), object_pairs_hook=unique_object)
+    # The dev suites also name their task. Nothing here reads it.
+    if not isinstance(suite, dict) or not {'schema', 'cases'} <= set(suite) <= {'schema', 'cases', 'task'} \
+            or type(suite['schema']) is not int or suite['schema'] != 1 \
+            or not isinstance(suite.get('task', ''), str) or not isinstance(suite['cases'], list) \
+            or not 0 < len(suite['cases']) <= CASE_LIMIT:
+        raise invalid()
+    cases, seen = [], set()
+    for entry in suite['cases']:
+        case = plain_case(entry, SUITE_FIELDS, 64, 4096, 125, SUITE_LIMIT)
+        ids = entry.get('requirements')
+        if (not ID.fullmatch(case['id']) or case['id'] in seen or not isinstance(ids, list) or not ids
+                or any(not isinstance(item, str) or not ID.fullmatch(item) for item in ids)):
+            raise invalid()
+        seen.add(case['id'])
+        case['requirements'] = tuple(dict.fromkeys(ids))
+        for name, top in (('memory_mib', MEMORY_LIMIT_MIB), ('timeout_seconds', TIMEOUT_LIMIT)):
+            if name in entry and not (type(entry[name]) is int and 0 < entry[name] <= top):
+                raise invalid()
+        if 'memory_mib' in entry:
+            case['memory_kib'] = entry['memory_mib'] * 1024
+        case['timeout'] = entry.get('timeout_seconds', DEFAULT_TIMEOUT)
+        cases.append(case)
+    return cases
 
 
 def parse_repro(raw):
@@ -277,10 +282,11 @@ def build_runner():
 def case_container(request, mount, seconds):
     """Run benchrun over the frames in `request`. Returns its output and whether the kernel ended a process for memory.
 
-    Unlike the build sandbox, this container has no writable directory and no
-    shared memory, so a program cannot keep its input anywhere but in the
-    memory the oracle measures. Limits, timeouts and case content travel on
-    stdin, never in Docker's stored configuration of the container.
+    Unlike the build sandbox, this container has no writable directory, no
+    shared memory and no message queues, so a program cannot keep its input
+    anywhere but in the memory the oracle measures, or leave anything for the
+    next case. Limits, timeouts and case content travel on stdin, never in
+    Docker's stored configuration of the container.
     """
     name = f'gascity-bench-{uuid.uuid4().hex}'
     bind = io.StringIO()
@@ -291,6 +297,8 @@ def case_container(request, mount, seconds):
         '--network', 'none', '--ipc', 'none', '--read-only', '--cap-drop', 'ALL',
         '--security-opt', 'no-new-privileges', '--user', '65534:65534',
         '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+        # Docker mounts /dev/mqueue writable even with --ipc none.
+        '--ulimit', 'msgqueue=0',
         '--log-driver', 'none', '--mount', bind.getvalue(), '--entrypoint', '/oracle/benchrun',
     ]
     # Docker otherwise injects proxies from the operator's client config.
@@ -398,11 +406,16 @@ def reason_for(outcomes):
     return next(reason for group, reason in CASE_REASONS if kinds.intersection(group))
 
 
-def build_tree(bundle, base, candidate, target, base_reasons=False):
-    """Build one tree of the bundle. Returns (program, tree SHA); the program is None for a tree without one."""
+def build_tree(bundle, base, candidate, target, hashes, name, base_reasons=False):
+    """Build one tree of the bundle and record its SHA as hashes[name], also when the build then fails.
+
+    Returns the program, or None for a base tree without one.
+    """
     status, program, tree = build(bundle, base, candidate, target)
+    if tree:
+        hashes[name] = tree
     if base_reasons and status == NO_PROGRAM and tree:
-        return None, tree
+        return None
     if status in BUILD_FAILURES:
         reason, exit_status = BUILD_FAILURES[status]
         if base_reasons:
@@ -412,7 +425,7 @@ def build_tree(bundle, base, candidate, target, base_reasons=False):
         raise Refused(reason, exit_status)
     if status or not program or not tree:
         raise Refused('infra_error')
-    return program, tree
+    return program
 
 
 class Report:
@@ -447,7 +460,7 @@ def score(args, report):
         except ValueError:
             raise Refused('invalid_suite') from None
         runner = build_runner()
-        program, report.hashes['tree'] = build_tree(bundle, args.base, args.candidate, args.candidate)
+        program = build_tree(bundle, args.base, args.candidate, args.candidate, report.hashes, 'tree')
         outcomes, _ = run_cases(program, runner, request, cases)
         requirements = {}
         for case, result in zip(cases, outcomes, strict=True):
@@ -461,7 +474,7 @@ def score(args, report):
             raise Refused(reason_for(outcomes), 1)
         # A suite the base also passes cannot tell the two apart. Admission
         # showed that the seed fails; this shows that it is this seed and this suite.
-        program, report.hashes['base_tree'] = build_tree(bundle, args.base, args.candidate, args.base, True)
+        program = build_tree(bundle, args.base, args.candidate, args.base, report.hashes, 'base_tree', True)
         if program is None:
             report.detail.update(base_built=False, base_passed=0)
             return
@@ -488,17 +501,21 @@ def repro(args, report):
     with bundle, tempfile.TemporaryFile() as request:
         write_request(cases, request)
         runner = build_runner()
-        program, _ = build_tree(bundle, args.base, args.candidate, args.candidate)
+        program = build_tree(bundle, args.base, args.candidate, args.candidate, {}, 'tree')
         outcomes, _ = run_cases(program, runner, request, cases)
     # Only the exact stated exit status and output is a match. A timeout or a kill is not.
     report.detail['results'] = {case['id']: 'match' if result == 'pass' else 'differ'
                                 for case, result in zip(cases, outcomes, strict=True)}
 
 
+def ignore_signal(_signum, _frame):
+    """Do nothing. Not SIG_IGN: Python reports on stderr a signal that was already on its way to a handler."""
+
+
 def interrupted(_signum, _frame):
     # Only the first stop signal raises. Cleanup and the verdict then run undisturbed.
     for sig in STOP_SIGNALS:
-        signal.signal(sig, signal.SIG_IGN)
+        signal.signal(sig, ignore_signal)
     raise Refused('interrupted')
 
 
@@ -514,7 +531,7 @@ def guarded(work):
         except Exception:  # noqa: BLE001  any error at all is an infrastructure failure
             outcome_ = ('infra', 'infra_error')
         for sig in STOP_SIGNALS:
-            signal.signal(sig, signal.SIG_IGN)
+            signal.signal(sig, ignore_signal)
     except Refused:  # the one stop signal, arriving outside work()
         outcome_ = ('infra', 'interrupted')
     return outcome_
