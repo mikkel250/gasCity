@@ -5,6 +5,9 @@
 # Hooks and other Cursor paths managed inside the factory volume
 .cursor/
 
+# Skills Gas City writes for a Claude Code worker
+.claude/
+
 # Local go test / build
 catalog-check
 *.test

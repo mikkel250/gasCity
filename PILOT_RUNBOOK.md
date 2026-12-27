@@ -136,6 +136,35 @@ The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to na
 
 **Roll back** by selecting the previous project name and image ID in `compose.yaml` again, as recorded in the [current factory](FACTORY_SETUP.md#current-factory) history. First `gc suspend --json` in the batch factory, let `pilot-run wait` settle or record the open run, and keep that project's volumes as evidence. Never start the old image on volumes the batch image prepared, or the reverse: each refuses the other's layout.
 
+### Haiku batch image (H4, offline only)
+
+**Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. Use it only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): for new runs, never inside a run or batch, and never pooled with Composer results.
+
+Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts two profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort or permission mode, and a city that resolves anything else.
+
+```sh
+CLAUDE_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)   # needs the network once
+bash infra/pilot-profile/v2/build-image.sh --haiku "$CLAUDE_IMAGE" gascity-factory-batch:haiku-pilot-v1   # prints the image ID
+IMAGE=sha256:IMAGE_ID
+infra/tests/pilot-run-v2-wait.sh "$IMAGE"
+infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-full
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-single
+```
+
+The Haiku image is the same pinned Option C image plus two layers. The first holds the files of the Composer batch image with three differences: the guard is also installed as `claude-guard`, the city template routes the two worker roles to a `claude` provider that launches through that name, and `haiku-pilot-v1` is `/opt/factory/profiles/active.json`. The second holds `/opt/claude/claude`, copied from `CLAUDE_IMAGE`; the build refuses it unless its SHA-256 is the one [`install-tools.sh`](infra/install-tools.sh) pins for the image's architecture. The image sets `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_EFFORT_LEVEL=low`, and the validator refuses to run without the second. The build itself uses no network.
+
+- **Install** it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`. A city that a Composer image created is not migrated: the validator refuses it because its provider and agents differ from the profile.
+- **Login:** passing `CLAUDE_CODE_OAUTH_TOKEN` to a Compose-run factory is not wired. It needs a Compose change, which is an owner-merge PR, and belongs to the live qualification (H6). Until then the image can only be rehearsed.
+- **Plans:** the planner runs on Composer only, and the profile records that. A Haiku batch needs a plan that was [accepted earlier](#plan-a-batch). If Cursor is out of quota and no accepted plan exists, there is nothing to dispatch on Haiku.
+- **Manual probe:** the `cursor-smoke` agent stays in the city, but its guard refuses to start Cursor while the active profile names Claude (`profile launches claude through another command`).
+- **Records:** `prepare` and `launch` record `haiku-pilot-v1`, its hash, `claude` and `claude-haiku-5-5` as they do for Composer, and `config_sha256` also covers `claude-guard`.
+- **Quota:** a Haiku quota error pauses dispatch like any provider error; there is no third profile. Pause Haiku dispatch at 75% of the Claude week.
+
+Unproven until a live run: that the real CLI starts without a first-run dialog, becomes ready for Gas City, runs the session-start hooks and keeps `--effort low` (the fake only shows which flags and variables reach it). Gas City writes its skills for a Claude worker under `.claude/` in the rig's main work tree, where they show as untracked; no gate reads that tree, and worker attempt trees stayed clean in the rehearsal.
+
 ### Run a batch
 
 On a factory running the batch image, with an accepted plan from [Plan a batch](#plan-a-batch):
