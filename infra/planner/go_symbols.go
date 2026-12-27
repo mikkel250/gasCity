@@ -7,6 +7,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"slices"
 )
 
 type request struct {
@@ -17,7 +18,9 @@ type request struct {
 type result struct {
 	Package string   `json:"package,omitempty"`
 	Symbols []string `json:"symbols"`
-	Error   string   `json:"error,omitempty"`
+	// Unstubbable marks a declaration that the bead judge could write no zero-value stub of.
+	Unstubbable bool   `json:"unstubbable,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 func receiverName(expr ast.Expr) string {
@@ -64,6 +67,35 @@ func declarationNames(decl ast.Decl) []string {
 	return nil
 }
 
+// computed reports whether expr is anything but a literal with signs, negations or parentheses around it.
+func computed(expr ast.Expr) bool {
+	switch expr := expr.(type) {
+	case *ast.ParenExpr:
+		return computed(expr.X)
+	case *ast.UnaryExpr:
+		return expr.Op != token.ADD && expr.Op != token.SUB && expr.Op != token.NOT || computed(expr.X)
+	case *ast.Ident:
+		return expr.Name != "true" && expr.Name != "false"
+	case *ast.BasicLit:
+		return false
+	}
+	return true
+}
+
+// unstubbable reports whether decl is a constant, or a variable without a type, whose value is
+// absent or computed. The zero value of anything else can be written without knowing its type.
+// It mirrors zero in infra/bead_judge/gosource.go, and the judge's canaries compare the two.
+func unstubbable(decl ast.Decl) bool {
+	group, ok := decl.(*ast.GenDecl)
+	return ok && slices.ContainsFunc(group.Specs, func(spec ast.Spec) bool {
+		value, ok := spec.(*ast.ValueSpec)
+		if !ok || group.Tok == token.VAR && value.Type != nil {
+			return false
+		}
+		return len(value.Values) == 0 || slices.ContainsFunc(value.Values, computed)
+	})
+}
+
 func inspect(req request) result {
 	var input any
 	if req.Path == "" {
@@ -85,7 +117,7 @@ func inspect(req request) result {
 			return result{Error: "function and method declarations must not have a body"}
 		}
 	}
-	return result{Package: file.Name.Name, Symbols: names}
+	return result{Package: file.Name.Name, Symbols: names, Unstubbable: req.Path == "" && unstubbable(file.Decls[0])}
 }
 
 func main() {

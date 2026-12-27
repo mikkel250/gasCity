@@ -430,7 +430,7 @@ class Judge:
         for path, (mode, _) in sorted(commit.entries.items()):
             if mode != '100644':
                 refuse('file-mode', f'{path!r} is not a regular non-executable file (mode {mode})')
-            if not re.fullmatch(r'[!-~]+', path):
+            if not preflight.PRINTABLE.fullmatch(path):
                 refuse('text', f'the path {path!r} is not plain ASCII text')
         blobs = self.store.read('blob', [oid for _, oid in commit.entries.values()], refuse)
         commit.files = {path: blobs[oid] for path, (_, oid) in commit.entries.items()}

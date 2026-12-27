@@ -586,13 +586,72 @@ class PlannerSchema2Tests(unittest.TestCase):
         reason = ("C2: red.missing_symbols names a symbol of package 'internal/tally', which has no Go file before "
                   'this bead; create the package in an earlier bead')
         self.reject(plan(1), reason, checkout=ROOT / 'pilot')
-        # An ancestor must create a Go file in that package that every platform builds.
-        for path in ('internal/other/other.go', 'internal/tally/tally_windows.go', 'internal/tally/notes.txt'):
-            with self.subTest(path=path):
-                self.reject(plan(0, path), reason, checkout=ROOT / 'pilot')
-        self.accept(plan(0), checkout=ROOT / 'pilot')
-        # A new package is fine while no missing symbol is in it.
-        self.accept(plan(1, missing=()), checkout=ROOT / 'pilot')
+        # A file of an ancestor that is no Go file does not make the package.
+        self.reject(plan(0, 'internal/tally/notes.txt'), reason, checkout=ROOT / 'pilot')
+        # Catalog now keeps all code in the root package, so the plans this rule used to accept are refused too.
+        outside = "Catalog code stays in the root package, so the plan cannot have 'internal/tally/tally.go'"
+        self.reject(plan(0), f'C1: {outside}', checkout=ROOT / 'pilot')
+        self.reject(plan(1, missing=()), f'C2: {outside}', checkout=ROOT / 'pilot')
+
+    def test_catalog_refuses_the_beads_its_judge_cannot_judge(self):
+        # Other plans keep every one of these shapes: the judge reads only Catalog plans.
+        (self.checkout / 'pkg').mkdir()
+        self.accept(self.draft(bead(path='pkg/caf\u00e9 new.go', produces=[
+            {'package': 'pkg', 'declaration': item} for item in ('func init()', 'var _ int', 'const Size = 1 << 20',
+                                                                 'func caf\u00e9()', 'func Count() int')],
+            red={'tests': ['TestCaf\u00e9'], 'missing_symbols': ['Count']})))
+
+        # Each of these plans was accepted, and then no commit for the bead could pass red or green.
+        def plan(produces=(), missing=(), tests=None, test_file=None, path=None, bead=1):
+            draft = self.catalog_draft()
+            changed = draft['beads'][bead]
+            changed['produces'] += [{'package': '.', 'declaration': item} for item in produces]
+            changed['red']['missing_symbols'] += missing
+            if tests:
+                changed['red']['tests'] = tests
+            if test_file:
+                changed['test_files'] = [test_file]
+            if path:
+                changed['files'].append({'path': path, 'action': 'create'})
+            return draft
+        plain = ' is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'
+        outside = 'C2: Catalog code stays in the root package, so the plan cannot have '
+        unchecked = ', which the bead judge has no way to check'
+        zero = '; state the type of a variable, and give a constant a literal value'
+        for name, draft, reason in (
+            ('directory', plan(path='internal/record-parser/parser.go'), f"{outside}'internal/record-parser/parser.go'"),
+            ('directory-go-skips', plan(path='_extra/count.go'), f"{outside}'_extra/count.go'"),
+            ('space-in-a-path', plan(path='record parser.go'), f"C2: 'record parser.go'{plain}"),
+            ('space-in-the-test-path', plan(test_file='catalog c2_test.go'), f"C2: 'catalog c2_test.go'{plain}"),
+            ('accent-in-a-path', plan(path='caf\u00e9.go'), f"C2: 'caf\u00e9.go'{plain}"),
+            ('accent-in-a-test-name', plan(tests=['TestCaf\u00e9']), f"C2: 'TestCaf\u00e9'{plain}"),
+            ('accent-in-a-produced-name', plan(['func caf\u00e9() int'], ['caf\u00e9']), f"C2: 'caf\u00e9'{plain}"),
+            ('init', plan(['func init()']), f"C2: produces cannot declare 'init'{unchecked}"),
+            ('blank-function', plan(['func _()']), f"C2: produces cannot declare '_'{unchecked}"),
+            ('blank-variable', plan(['var _ int'], bead=3), f"C4: produces cannot declare '_'{unchecked}"),
+            ('blank-method', plan(['func (t Tally) _()']), f"C2: produces cannot declare 'Tally._'{unchecked}"),
+            ('computed-constant', plan(['const MaxRecordSize = 1 << 20'], ['MaxRecordSize']),
+             f"C2: the bead judge can write no zero value of 'const MaxRecordSize = 1 << 20'{zero}"),
+            ('computed-variable', plan(['var errStream = errors.New("stream failed")'], ['errStream']),
+             'C2: the bead judge can write no zero value of'),
+            ('constant-without-a-value', plan(['const (\n\tFirst = 0\n\tSecond\n)'], ['First', 'Second']),
+             'C2: the bead judge can write no zero value of'),
+            ('unlisted-type', plan(['type Tally struct { Count int }', 'func (t *Tally) Add(code string) int'], ['Tally.Add']),
+             "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
+        ):
+            with self.subTest(name):
+                self.reject(draft, reason, checkout=ROOT / 'pilot')
+        for name, draft in (
+            ('file-that-is-not-go', plan(path='notes/records.txt')),
+            ('stated-type-and-literals', plan(['var errStream error = errors.New("stream failed")', 'const Limit uint64 = 8',
+                                               'const Floor = -(1)', 'var Strict = !false'],
+                                              ['errStream', 'Limit', 'Floor', 'Strict'])),
+            ('every-new-symbol-listed', plan(['type Tally struct { Count int }', 'func (t *Tally) Add(code string) int'],
+                                             ['Tally', 'Tally.Add'])),
+            ('no-symbol-listed', plan(['type Tally struct { Count int }'], bead=3)),
+        ):
+            with self.subTest(name):
+                self.accept(draft, checkout=ROOT / 'pilot')
 
     def test_produces_refuses_duplicate_symbols_in_a_package(self):
         item = {'package': '.', 'declaration': 'func Read() bool'}

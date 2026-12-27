@@ -476,13 +476,17 @@ class RedRules(JudgeCase):
         # A bead that creates the package itself can never be judged, so the plan is refused before any work.
         self.refused(self.red('C2', source, plan=changed_plan(self, lambda plan: change(plan, ['Count']))), 'input:plan',
                      "C2: red.missing_symbols names a symbol of package 'internal/tally'", 'infrastructure')
-        # When C1 was to create it and its accepted commit did not, the C2 author is not charged for the import error.
+        # Catalog preflight now refuses every package beside the root one, so that rule decides only for other bases.
         late = changed_plan(self, lambda plan: change(plan, ['Count'], creator=0))
-        self.refused(self.red('C2', source, plan=late), 'input:parent', "earlier bead was to create: 'internal/tally'",
+        self.refused(self.red('C2', source, plan=late), 'input:plan', "C1: Catalog code stays in the root package",
                      'infrastructure')
-        # A new package whose symbols the test need not use is judged as before.
-        verdict = self.red('C2', fixture_test('C2'), plan=changed_plan(self, lambda plan: change(plan, [])))
-        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+        with any_plan_shape():
+            # When C1 was to create it and its accepted commit did not, the C2 author is not charged for the import error.
+            self.refused(self.red('C2', source, plan=late), 'input:parent', "earlier bead was to create: 'internal/tally'",
+                         'infrastructure')
+            # A new package whose symbols the test need not use is judged as before.
+            verdict = self.red('C2', fixture_test('C2'), plan=changed_plan(self, lambda plan: change(plan, [])))
+            self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
 
     def test_work_done_early_is_not_blamed_on_the_test(self):
         # An accepted C2 commit that also declares C3's function: no C3 test can fail first.
@@ -970,7 +974,11 @@ class GreenRules(JudgeCase):
                 'type Tally struct { Count int; Seen map[string]time.Time }',
                 'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"',
                 'type Counter int', 'type Pause time.Duration', 'type Score Counter', 'type Marker struct{}',
-                'type Source interface { Next() string }', 'type Feed <-chan string')]
+                'type Source interface { Next() string }', 'type Feed <-chan string', 'const Ceiling uint64 = 8',
+                'const Width int = 4')]
+            plan['beads'][1]['red']['missing_symbols'] += [
+                'Tally', 'Tally.Add', 'Limit', 'Label', 'Counter', 'Pause', 'Score', 'Marker', 'Source', 'Feed', 'Ceiling',
+                'Width']
         plan = changed_plan(self, change)
         parent = CHAIN.beads['C2'][0]
         test = RedRules.c2(self, 'var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
@@ -981,7 +989,9 @@ class GreenRules(JudgeCase):
             '\nfunc (t *Tally) Add(codes ...string) (total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil\n}\n'
             '\nvar Limit int = 9\n\nconst Label = "tally"\n'
             '\ntype Counter int\n\ntype Pause time.Duration\n\ntype Score Counter\n\ntype Marker struct{}\n'
-            '\ntype Source interface {\n\tNext() string\n}\n\ntype Feed <-chan string\n')
+            '\ntype Source interface {\n\tNext() string\n}\n\ntype Feed <-chan string\n'
+            # Code written for an int constant compiles with an untyped one whose default type is int.
+            '\nconst Ceiling uint64 = 8\n\nconst Width = 4\n')
 
         def green(code):
             return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
@@ -1006,6 +1016,10 @@ class GreenRules(JudgeCase):
             ('interface-method-added', '\tNext() string\n', '\tNext() string\n\tClose()\n'),
             ('interface-method-removed', '\tNext() string\n}', '}'),
             ('channel-direction', 'type Feed <-chan string', 'type Feed chan string'),
+            # n := Ceiling would be an int, and a call that takes a uint64 would not compile.
+            ('untyped-constant-for-a-typed-one', 'const Ceiling uint64 = 8', 'const Ceiling = 8'),
+            ('constant-of-another-type', 'const Width = 4', 'const Width int64 = 4'),
+            ('untyped-constant-of-another-kind', 'const Width = 4', 'const Width = 4.0'),
         ):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
@@ -1413,6 +1427,43 @@ class Inputs(JudgeCase):
             with self.subTest(name):
                 self.infrastructure('input:plan', "C5: produced symbol 'run' is already declared in 'main.go'; a Catalog",
                                     plan=self.plan(change))
+
+    def test_catalog_bead_shapes_the_judge_cannot_judge_are_plan_faults(self):
+        # Preflight decides, so no commit is read and nobody is charged. Its own tests cover every shape.
+        def produce(declaration, missing=()):
+            def change(plan):
+                plan['beads'][1]['produces'].append({'package': '.', 'declaration': declaration})
+                plan['beads'][1]['red']['missing_symbols'] += missing
+            return self.plan(change)
+        for name, plan, reason in (
+            ('init', produce('func init()'), "C2: produces cannot declare 'init'"),
+            ('computed-constant', produce('const MaxRecordSize = 1 << 20', ['MaxRecordSize']), 'C2: the bead judge can write no zero value'),
+            ('unlisted-symbol', produce('type Tally struct{}'), "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
+            ('accent-in-a-test-name', self.plan(lambda plan: plan['beads'][1]['red'].update(tests=['TestCaf\u00e9'])),
+             'is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'),
+        ):
+            with self.subTest(name):
+                self.infrastructure('input:plan', reason, plan=plan)
+
+    def test_preflight_refuses_exactly_the_values_the_judge_cannot_stub(self):
+        # One Go program decides for preflight and another writes the judge's stubs. They must agree.
+        literal = ('var Limit int = size()', 'var Limit int', 'const Label = "tally"', 'const Enabled = true', 'var Strict = !false',
+                   'const Floor = -(1)', 'var Offset = +2.5', "const Mark = 'x'", 'const Unit = 2i', 'var a, b = 1, "x"',
+                   'const Ceiling uint64 = 8', 'type Tally struct{}', 'func Count() int')
+        computed = ('const Size = 1 << 20', 'const Ceiling uint64 = 1 << 3', 'var errStream = errors.New("x")',
+                    'const (\n\tFirst = iota\n\tSecond\n)', 'const (\n\tFirst = 0\n\tSecond\n)', 'var a, b = 1, other',
+                    'var Empty = nil', 'var Mask = ^1', 'var Table = []int{1}', 'const Twice = (2 * 1)', 'var Size = len("x")')
+        found = bead_judge.preflight.parse_go({item: {'Declaration': item} for item in literal + computed})
+        self.assertEqual([item for item in found if found[item].get('unstubbable')], list(computed))
+        gosource = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'gosource'
+        environment = {**os.environ, 'GO111MODULE': 'off'}
+        subprocess.run(['go', 'build', '-o', gosource, JUDGE.with_name('gosource.go')], check=True, env=environment)
+        for item in literal + computed:
+            request = {'package': 'main', 'declarations': [item], 'known': {}, 'sources': []}
+            stub = subprocess.run([gosource, 'stubs'], input=json.dumps(request), capture_output=True, text=True, env=environment)
+            with self.subTest(item):
+                self.assertEqual((stub.returncode, 'no zero value' in stub.stderr), (1, True) if item in computed else (0, False),
+                                 stub.stderr)
 
     def test_wrong_parent_is_infrastructure(self):
         unrelated = self.repo.commit([], {'main.go': b'package main\n'}, 'Unrelated')

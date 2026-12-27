@@ -69,6 +69,8 @@ SEPARATE_PARAGRAPH = re.compile(r'(?:\r?\n[ \t]*)+\r?\n[ \t]+[^ \t\r\n]')
 CATALOG_CLI_REQUIREMENTS = {'--batch': 'R6', '--help': 'R7'}
 VAGUE = re.compile(r'\b(?:properly|correctly|handles?)\b', re.I)
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
+# What the bead judge takes as a path, as the publisher does: printable ASCII without spaces.
+PRINTABLE = re.compile(r'[!-~]+')
 # Leave room for the role and extension in each schema 2 pack filename.
 MAX_PACK_BEAD_ID_LENGTH = 128
 # Go 1.27 internal/syslist includes historical targets that still affect filenames.
@@ -420,14 +422,15 @@ def cli_changes(value, bead_id):
     return values
 
 
-def judge_refusal(bead, catalog, in_base, sourceless):
+def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols):
     """Return why the bead judge could not judge this bead fairly, or None.
 
     Every plan shape the judge refuses is listed here and nowhere else. The judge reads the list
     through preflight_schema2, so it refuses no shape that preflight accepts. It judges only
-    Catalog plans, whose tests are in the root package, and the last two rules are for those.
+    Catalog plans, whose tests are in the root package, and every rule after the first two is for those.
     in_base holds (symbol, path) for each produced symbol the base declares, and sourceless the
-    packages of this bead's missing symbols that have no Go file before the bead.
+    packages of this bead's missing symbols that have no Go file before the bead. produced holds
+    the parser's finding for each item of produces, and new_symbols the produced names the base lacks.
     """
     if len(bead['cli_changes']) > 1:
         # At red every declared list is still unimplemented, so a test of one list hides a
@@ -450,6 +453,30 @@ def judge_refusal(bead, catalog, in_base, sourceless):
         symbol, path = min(in_base)
         return (f'produced symbol {symbol!r} is already declared in {path!r}; a Catalog bead cannot declare '
                 'it again, so name it under reads')
+    paths = [entry['path'] for entry in bead['files']] + bead['test_files']
+    names = [name for found in produced for name in found['symbols']]
+    for value in paths + bead['red']['tests'] + names:
+        if not PRINTABLE.fullmatch(value):
+            # The judge refuses such a path, and any file that holds such a name, whoever commits it.
+            return f'{value!r} is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'
+    if outside := [path for path in paths if path.endswith('.go') and '/' in path]:
+        # The judge checks planned declarations in the package it tests. Elsewhere Go may skip the directory,
+        # exclude its files or refuse its name as a package, and a test must import what is not there yet.
+        # A bead that produces in a package has a Go file there, so this refuses every other package too.
+        return f'Catalog code stays in the root package, so the plan cannot have {outside[0]!r}'
+    for name in names:
+        if is_repeatable_go_name(name):
+            # Go lets a package declare these any number of times and never use one, so no check can find it.
+            return f'produces cannot declare {name!r}, which the bead judge has no way to check'
+    for item, found in zip(bead['produces'], produced, strict=True):
+        if found.get('unstubbable'):
+            # At red the judge compiles the tests against zero values of what the bead produces.
+            return (f'the bead judge can write no zero value of {item["declaration"]!r}; state the type of a variable, '
+                    'and give a constant a literal value')
+    missing = bead['red']['missing_symbols']
+    if missing and (unlisted := sorted(new_symbols - set(missing))):
+        # A test of a listed symbol often has to name the others, and red lets a build fail only on listed names.
+        return f'red.missing_symbols must list every new produced symbol or none, and it omits {unlisted[0]!r}'
     return None
 
 
@@ -662,7 +689,8 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which is not produced by this bead')
             if symbol not in new_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
-        if reason := judge_refusal(bead, catalog, in_base, sourceless):
+        produced = [parsed['declaration', item['declaration']] for item in bead['produces']]
+        if reason := judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols):
             raise ValueError(f'{bead_id}: {reason}')
         for consumed in bead['consumes']:
             parent = consumed['from']

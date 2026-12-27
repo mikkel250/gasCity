@@ -434,7 +434,7 @@ func stubs() (any, error) {
 // plan says so, so that code written against the plan compiles. A struct may
 // have more fields than planned, and a literal must be able to set the planned
 // ones. Any other type must have the planned underlying type. Generic
-// declarations are not checked, and an untyped value may have any type.
+// declarations are not checked, and a value planned without a type may have any.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -467,7 +467,10 @@ func contract() (any, error) {
 					case group.Tok == token.CONST && spec.Type == nil:
 						print("const _ = %s\n", name)
 					case group.Tok == token.CONST:
+						// A constant has no address, so a variable takes its type. For an untyped constant
+						// that is its default type, which code such as n := Name gets too.
 						print("const _ %s = %s\n", spec.Type, name)
+						print("var _ = func() *%s { value := %s; return &value }\n", spec.Type, name)
 					case spec.Type == nil: // Only a variable has an address.
 						print("var _ = &%s\n", name)
 					default:
