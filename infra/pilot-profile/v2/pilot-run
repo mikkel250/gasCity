@@ -25,6 +25,7 @@ planner() {
 }
 batch() { python3 -I "$tools/pilot-batch" "$@"; }
 is_batch() { jq -e '.kind == "batch"' "$dir/manifest.json" >/dev/null; }
+is_replay() { jq -e '.kind == "batch" and has("replay")' "$dir/manifest.json" >/dev/null; }
 
 install_config() {
     local template=/opt/factory/city-template file staged
@@ -66,8 +67,14 @@ install_config() {
 
 # prepare --plan FILE [--trial REASON]: an accepted schema 2 plan becomes a run directory with the
 # plan, its context packs, an empty ledger and, last, the manifest that makes it launchable.
+#
+# prepare --from-test-commit SHA [--trial REASON]: the same run directory for the plan of the run that
+# accepted SHA as a bead's tests, to rerun that bead's green step alone. Its ledger starts with that
+# run's accepted verdicts up to SHA, so the launcher and the gate start the step from SHA as they
+# would in the batch. Nothing else names the source: the run, bead and plan are the ones on record.
 prepare_batch() {
-    local plan=$1 trial=$2 base plan_hash count attempts earlier identity hash dir id
+    local plan=$1 trial=$2 commit=${3:-} base plan_hash count attempts earlier identity hash dir id source=''
+    local replay=null
     base=$(jq -er .base "$catalog")
     [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
         fail "the pilot repository does not have base $base"
@@ -78,6 +85,14 @@ prepare_batch() {
     # Not a local: the exit trap removes it after a refusal, when this function has gone.
     staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
     trap 'rm -rf -- "$staged"' EXIT
+    if [[ -n $commit ]]; then
+        # Finds the one run with a passing red verdict for the commit and reruns the judging rules
+        # on every accepted commit up to it. A commit the batch would not build on is refused here.
+        source=$(batch replay "$runs" "$commit") ||
+            fail "cannot replay from $commit; nothing was prepared"
+        replay=$(jq -ce .replay <<<"$source") || fail "could not read the replay source"
+        plan=$runs/$(jq -er .source_run <<<"$replay")/plan.json
+    fi
     # Read the plan once: every later step sees these bytes.
     cat -- "$plan" > "$staged/plan.json" || fail "cannot read the plan: $plan"
     mkdir "$staged/checkout"
@@ -91,7 +106,15 @@ prepare_batch() {
     plan_hash=$(sha256_of "$staged/plan.json")
     count=$(jq -er '.beads | length' "$staged/plan.json")
     formula=catalog-batch-$count
-    gc_city formula show "$formula" >/dev/null || fail "no protected formula for $count beads"
+    : > "$staged/ledger.jsonl"
+    if [[ -n $commit ]]; then
+        formula=catalog-replay
+        # The plan read above must be the one the source run's verdicts are for.
+        jq -e --arg plan "$plan_hash" '.plan_sha256 == $plan' <<<"$source" >/dev/null ||
+            fail "the plan of the source run changed while it was read; nothing was prepared"
+        jq -ce '.ledger[]' <<<"$source" > "$staged/ledger.jsonl" || fail "could not read the replay source"
+    fi
+    gc_city formula show "$formula" >/dev/null || fail "no protected formula $formula"
     attempts=$(jq -er '.max_attempts_per_step' "$profile_path")
     earlier=$(batch exhausted "$runs" "$plan_hash" "$attempts") || fail "could not read the earlier runs of this plan"
     if [[ -n $earlier && -z $trial ]]; then
@@ -99,17 +122,17 @@ prepare_batch() {
             "without a pass. Change the plan, or repeat it on purpose with --trial REASON"
     fi
     chmod 0444 "$staged/plan.json"
-    : > "$staged/ledger.jsonl"
     dir=$(mktemp -d "$runs/run-XXXXXXXX")
     id=${dir##*/}
     mv -- "$staged/plan.json" "$staged/packs" "$staged/ledger.jsonl" "$dir/"
     jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg plan "$plan_hash" \
         --arg trial "$trial" --argjson beads "$(jq -c '[.beads[].id]' "$dir/plan.json")" \
         --arg city_version "$(gc version)" --arg provider_version "$(guard --version)" \
-        --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --argjson replay "$replay" \
         '$identity + {schema: 1, kind: "batch", run: $run, base: $base, formula: $formula, beads: $beads,
           plan_sha256: $plan, config_sha256: $config, gas_city: $city_version, worker_cli: $provider_version,
-          trial: (if $trial == "" then null else $trial end), prepared_at: $time}' > "$dir/.manifest.tmp"
+          trial: (if $trial == "" then null else $trial end), prepared_at: $time}
+          + (if $replay == null then {} else {replay: $replay} end)' > "$dir/.manifest.tmp"
     mv "$dir/.manifest.tmp" "$dir/manifest.json"
     printf '%s\n' "$id"
 }
@@ -120,6 +143,13 @@ prepare() {
         [[ $# == 2 || ($# == 4 && $3 == --trial && -n $4) ]] || fail "expected --plan FILE [--trial REASON]"
         plan=$2 trial=${4:-}
         prepare_batch "$plan" "$trial"
+        return
+    fi
+    if [[ ${1:-} == --from-test-commit ]]; then
+        [[ $# == 2 || ($# == 4 && $3 == --trial && -n $4) ]] ||
+            fail "expected --from-test-commit SHA [--trial REASON]"
+        [[ $2 =~ ^[0-9a-f]{40}$ ]] || fail "name the accepted test commit by its full 40-character ID"
+        prepare_batch '' "${4:-}" "$2"
         return
     fi
     if [[ ${1:-} == --task ]]; then
@@ -188,6 +218,13 @@ launch() {
             done < <(jq -er '.beads[]' "$dir/manifest.json")
             [[ ${#task_vars[@]} == $((2 * ${formula##*-} + 2)) ]] ||
                 fail "the manifest does not list ${formula##*-} beads"
+            ! is_replay || fail "the manifest of a replay names a batch formula; prepare a new run"
+            ;;
+        catalog-replay:batch)
+            # One green step. The bead is the one whose accepted tests the manifest names.
+            is_replay || fail "the manifest names the replay formula but no test commit; prepare a new run"
+            task_vars=(--var "plan_sha256=$(jq -er .plan_sha256 "$dir/manifest.json")"
+                --var "bead=$(jq -er '.replay.bead | select(type == "string" and length > 0)' "$dir/manifest.json")")
             ;;
         catalog-cli:help|catalog-cli:quiet)
             local brief assertion
@@ -271,6 +308,8 @@ report() {
 }
 
 # verify RUN: rerun the judging rules on every accepted commit and print the approved chain.
+# For a replay it reruns them on the one green commit and prints the replay result, which is
+# not an approved chain and cannot be published.
 verify() {
     local state
     use_run "$@"
@@ -282,7 +321,7 @@ verify() {
     # main, config_sha256, the profile and the manifest must be what the launch recorded.
     verify_completion
     [[ $state == pass ]] || fail "workflow has not passed"
-    batch verify "$dir" || die "the accepted commits of $id did not verify; no approved chain"
+    batch verify "$dir" || die "the accepted commits of $id did not verify; no approved chain or replay result"
 }
 
 review() {
@@ -342,7 +381,7 @@ settle_wait() {
         pass)
             if is_batch; then
                 batch chain "$dir" >/dev/null ||
-                    die "workflow $root reports pass but the ledger lacks an accepted commit for every stage"
+                    die "workflow $root reports pass but the ledger lacks an accepted commit for every stage it ran"
                 printf 'Run %s: pass (workflow %s)\n' "$id" "$root"
                 exit 0
             fi
@@ -528,5 +567,5 @@ case "$action" in
     report) report "$@" ;;
     verify) verify "$@" ;;
     wait) wait_run "$@" ;;
-    *) fail "usage: pilot-run {install-config|prepare [--task whitespace|help|quiet] [base-ref]|prepare --plan FILE [--trial REASON]|launch RUN|status RUN|wait RUN [--timeout DURATION]|review RUN|report RUN|verify RUN}" ;;
+    *) fail "usage: pilot-run {install-config|prepare [--task whitespace|help|quiet] [base-ref]|prepare --plan FILE [--trial REASON]|prepare --from-test-commit SHA [--trial REASON]|launch RUN|status RUN|wait RUN [--timeout DURATION]|review RUN|report RUN|verify RUN}" ;;
 esac

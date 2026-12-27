@@ -10,6 +10,13 @@
       verify-*.json beside the ledger, and print the approved chain only if all pass.
   pilot-batch report RUN_DIR
       Print every attempt and its verdict.
+  pilot-batch replay RUNS TEST_COMMIT
+      Find the one run that accepted TEST_COMMIT as a bead's tests, rerun the judging rules
+      on it and on every accepted commit before it, and print what a replay of that bead's
+      green step starts from: the source, and the first records of the new run's ledger.
+
+For a replay run, chain and verify print what the replay accepted instead. That is not an
+approved chain: only a whole batch can be published.
 
 Exit 3 means the run's records are missing, damaged or do not hold up.
 """
@@ -30,6 +37,7 @@ STAGES = ('red', 'green')
 SHA = re.compile(r'[0-9a-f]{40}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 IDENTITY = ('run', 'profile', 'config_sha256', 'plan_sha256')
+REPLAY_KEYS = {'source_run', 'bead', 'test_commit', 'start', 'source_profile', 'source_config_sha256'}
 
 
 class Invalid(Exception):
@@ -69,6 +77,20 @@ def read_ledger(directory):
     return records
 
 
+def replay_of(manifest):
+    """What a replay run replays, as its manifest records it. None for a whole batch."""
+    replay = manifest.get('replay')
+    if replay is None:
+        return None
+    if not (isinstance(replay, dict) and replay.keys() == REPLAY_KEYS
+            and all(isinstance(value, str) and value for value in replay.values())
+            and replay['bead'] in manifest['beads'] and replay['source_run'] != manifest['run']
+            and SHA.fullmatch(replay['test_commit']) and SHA.fullmatch(replay['start'])
+            and SHA256.fullmatch(replay['source_config_sha256'])):
+        raise Invalid(f"{manifest['run']} has no valid replay record in its manifest")
+    return replay
+
+
 def verdicts(records, bead=None, stage=None):
     return [record for record in records if record['type'] == 'verdict'
             and (bead is None or (record.get('bead'), record.get('stage')) == (bead, stage))]
@@ -98,27 +120,54 @@ def exhausted(runs, plan_sha256, max_attempts):
     return found
 
 
-def accepted_chain(manifest, records):
-    """The accepted verdict of every stage, oldest first, each on the one before."""
+def accepted_stage(manifest, records, bead, stage, parent):
+    """The one accepted verdict of a stage. It must be this run's, on the accepted commit before it."""
+    found = [record for record in verdicts(records, bead, stage) if record.get('class') == 'pass']
+    if len(found) != 1:
+        raise Invalid(f'{bead} has {len(found)} accepted {stage} commits, not one')
+    record, = found
+    if any(record.get(key) != manifest[key] for key in IDENTITY):
+        raise Invalid(f'the accepted {bead} {stage} verdict belongs to another run, plan, profile or config')
+    if not SHA.fullmatch(str(record.get('commit'))) or record.get('parent') != parent:
+        raise Invalid(f'the accepted {bead} {stage} commit is not on the accepted commit before it')
+    if not isinstance(record.get('seed'), int) or isinstance(record.get('seed'), bool):
+        raise Invalid(f'the accepted {bead} {stage} verdict has no seed')
+    return record
+
+
+def accepted_chain(manifest, records, last=None):
+    """The accepted verdict of every stage, oldest first, each on the one before.
+
+    With last=(bead, stage), the chain ends with that stage.
+    """
     chain, start = [], manifest['base']
     for bead in manifest['beads']:
         red = None
         for stage in STAGES:
-            found = [record for record in verdicts(records, bead, stage) if record.get('class') == 'pass']
-            if len(found) != 1:
-                raise Invalid(f'{bead} has {len(found)} accepted {stage} commits, not one')
-            record, = found
-            if any(record.get(key) != manifest[key] for key in IDENTITY):
-                raise Invalid(f'the accepted {bead} {stage} verdict belongs to another run, plan, profile or config')
-            if not SHA.fullmatch(str(record.get('commit'))) or record.get('parent') != (red or start):
-                raise Invalid(f'the accepted {bead} {stage} commit is not on the accepted commit before it')
-            if not isinstance(record.get('seed'), int) or isinstance(record.get('seed'), bool):
-                raise Invalid(f'the accepted {bead} {stage} verdict has no seed')
+            record = accepted_stage(manifest, records, bead, stage, red or start)
             chain.append({'bead': bead, 'stage': stage, 'commit': record['commit'], 'start': start,
                           'test_commit': red, 'seed': record['seed']})
+            if (bead, stage) == last:
+                return chain
             red = record['commit']
         start = red
     return chain
+
+
+def replay_chain(manifest, replay, records):
+    """The one commit a replay run accepted: the bead's green, on the test commit its manifest names.
+
+    The ledger starts with the source run's verdicts, which the gate read its lineage from. They
+    must still say what the manifest says, so a ledger edited after prepare yields nothing.
+    """
+    source = dict(manifest, run=replay['source_run'], profile=replay['source_profile'],
+                  config_sha256=replay['source_config_sha256'])
+    tests = accepted_chain(source, records, (replay['bead'], 'red'))[-1]
+    if (tests['commit'], tests['start']) != (replay['test_commit'], replay['start']):
+        raise Invalid(f"the ledger of {manifest['run']} does not start from the test commit its manifest names")
+    record = accepted_stage(manifest, records, replay['bead'], 'green', replay['test_commit'])
+    return [{'bead': replay['bead'], 'stage': 'green', 'commit': record['commit'], 'start': replay['start'],
+             'test_commit': replay['test_commit'], 'seed': record['seed']}]
 
 
 def approved(manifest, chain):
@@ -126,6 +175,24 @@ def approved(manifest, chain):
     return {'schema': 1, 'base': manifest['base'], 'plan_sha256': manifest['plan_sha256'],
             'profile': manifest['profile'], 'config_sha256': manifest['config_sha256'],
             'commits': [{key: entry[key] for key in ('bead', 'stage', 'commit')} for entry in chain]}
+
+
+def replayed(manifest, replay, chain):
+    """What a replay run accepted. Its keys are not an approved chain's, so the publisher refuses it."""
+    return {'schema': 1, 'kind': 'replay', 'run': manifest['run'], 'source_run': replay['source_run'],
+            'bead': replay['bead'], 'test_commit': replay['test_commit'], 'commit': chain[-1]['commit'],
+            'base': manifest['base'], 'plan_sha256': manifest['plan_sha256'], 'profile': manifest['profile'],
+            'config_sha256': manifest['config_sha256']}
+
+
+def accepted_result(manifest, records):
+    """Return (chain to rejudge, what to print if it holds) for a batch or a replay run."""
+    replay = replay_of(manifest)
+    if replay is None:
+        chain = accepted_chain(manifest, records)
+        return chain, approved(manifest, chain)
+    chain = replay_chain(manifest, replay, records)
+    return chain, replayed(manifest, replay, chain)
 
 
 def rejudge(directory, manifest, entry):
@@ -157,13 +224,15 @@ def rejudge(directory, manifest, entry):
 
 def verify(directory):
     manifest, records = read_run(directory)
-    chain = accepted_chain(manifest, records)
+    chain, answer = accepted_result(manifest, records)
     results = [rejudge(directory, manifest, entry) for entry in chain]
     ok = all(result['ok'] for result in results)
     at = datetime.now(timezone.utc)
     record = {'schema': 1, **{key: manifest[key] for key in IDENTITY}, 'base': manifest['base'],
               'at': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'ok': ok, 'results': results,
-              'approved_chain': approved(manifest, chain) if ok else None}
+              'approved_chain': answer if ok and 'replay' not in manifest else None}
+    if 'replay' in manifest:
+        record['replay'] = answer if ok else None
     # A new file each time: the ledger and earlier reruns stay as they were.
     path = directory / f"verify-{at.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}.json"
     try:
@@ -175,34 +244,92 @@ def verify(directory):
     if not ok:
         failed = ', '.join(f"{r['bead']} {r['stage']} ({r['check']})" for r in results if not r['ok'])
         raise Invalid(f'the judging rules no longer accept: {failed}')
-    return record['approved_chain']
+    return answer
 
 
 def report(directory):
     manifest, records = read_run(directory)
+    replay = replay_of(manifest)
+    steps = [(bead, stage) for bead in manifest['beads'] for stage in STAGES]
     lines = [f"Run {manifest['run']}: {len(manifest['beads'])} beads, plan {manifest['plan_sha256']}",
              f"Base {manifest['base']}, profile {manifest['profile']}, config {manifest['config_sha256']}"]
+    if replay:
+        steps = [(replay['bead'], 'green')]
+        lines[0] = f"Run {manifest['run']}: replay of {replay['bead']} green, plan {manifest['plan_sha256']}"
+        lines.append(f"Test commit {replay['test_commit']}, accepted by {replay['source_run']} under profile "
+                     f"{replay['source_profile']}, config {replay['source_config_sha256']}")
+        # The ledger starts with the source run's verdicts. Only this run's own records are counted.
+        records = [record for record in records if record.get('run') == manifest['run']]
     if manifest.get('trial'):
         lines.append(f"Trial: {manifest['trial']}")
     launches = [record for record in records if record['type'] == 'launch']
-    for bead in manifest['beads']:
-        for stage in STAGES:
-            rows = verdicts(records, bead, stage)
-            for row in rows:
-                count = sum(launch.get('attempt') == row.get('attempt') for launch in launches)
-                lines.append(f"{bead} {stage} attempt {row.get('iteration')}: {row.get('class')} "
-                             f"({row.get('check')}), {count} launch{'' if count == 1 else 'es'}"
-                             + (f", commit {row['commit']}" if row.get('class') == 'pass' else '')
-                             + f", {row.get('started_at')} to {row.get('ended_at')}")
-            if not rows:
-                waiting = sum((launch.get('bead'), launch.get('stage')) == (bead, stage) for launch in launches)
-                lines.append(f"{bead} {stage}: no verdict, {waiting} launch{'' if waiting == 1 else 'es'}")
+    for bead, stage in steps:
+        rows = verdicts(records, bead, stage)
+        for row in rows:
+            count = sum(launch.get('attempt') == row.get('attempt') for launch in launches)
+            lines.append(f"{bead} {stage} attempt {row.get('iteration')}: {row.get('class')} "
+                         f"({row.get('check')}), {count} launch{'' if count == 1 else 'es'}"
+                         + (f", commit {row['commit']}" if row.get('class') == 'pass' else '')
+                         + f", {row.get('started_at')} to {row.get('ended_at')}")
+        if not rows:
+            waiting = sum((launch.get('bead'), launch.get('stage')) == (bead, stage) for launch in launches)
+            lines.append(f"{bead} {stage}: no verdict, {waiting} launch{'' if waiting == 1 else 'es'}")
     rows = verdicts(records)
     passed = sum(row.get('class') == 'pass' for row in rows)
     refused = sum(record['type'] == 'refused' for record in records)
-    lines.append(f"Accepted {passed} of {2 * len(manifest['beads'])} stages; {len(rows) - passed} failed attempts; "
+    lines.append(f"Accepted {passed} of {len(steps)} stages; {len(rows) - passed} failed attempts; "
                  f"{len(launches)} launches; {refused} refused launches")
     return lines
+
+
+def replay_source(runs, commit):
+    """Find the run that accepted this commit as a bead's tests, and check that it still holds.
+
+    Returns what the replay's manifest records, the plan hash, and the first records of its ledger.
+    """
+    if not SHA.fullmatch(commit):
+        raise Invalid('name the test commit by its full 40-character ID')
+    named = []
+    for manifest_path in sorted(runs.glob('run-*/manifest.json')):
+        directory = manifest_path.parent
+        try:
+            if json.loads(manifest_path.read_bytes()).get('kind') != 'batch':
+                continue
+        except (OSError, ValueError, AttributeError) as exc:
+            raise Invalid(f'cannot read {manifest_path}: {exc!r}') from None
+        # Only a run's own verdicts count. A replay run's ledger starts with copies of its source's.
+        named += [(directory, record) for record in verdicts(read_ledger(directory))
+                  if record.get('commit') == commit and record.get('run') == directory.name]
+    passing = [(directory, record) for directory, record in named
+               if (record.get('stage'), record.get('class')) == ('red', 'pass')]
+    if not passing:
+        seen = '; '.join(f"{directory.name} has it as {record.get('bead')} {record.get('stage')} "
+                         f"({record.get('class')})" for directory, record in named)
+        raise Invalid(f'no run has a passing red verdict for {commit}' + (f': {seen}' if seen else ''))
+    if len(passing) > 1:
+        raise Invalid(f'more than one passing red verdict names {commit}: '
+                      + ', '.join(sorted({directory.name for directory, _ in passing})))
+    (directory, record), = passing
+    manifest, records = read_run(directory)
+    bead = record.get('bead')
+    if bead not in manifest['beads']:
+        raise Invalid(f'{directory.name} accepted {commit} for {bead!r}, which is not a bead of its plan')
+    # The same plan and bead: every stage up to these tests was accepted by this run, for this plan.
+    chain = accepted_chain(manifest, records, (bead, 'red'))
+    # The rules of this image, not those of the source run, decide. A batch would have judged
+    # these commits with them before it reached this green step.
+    refused = [result for result in (rejudge(directory, manifest, entry) for entry in chain) if not result['ok']]
+    if refused:
+        raise Invalid(f'the judging rules no longer accept, in {directory.name}: '
+                      + ', '.join(f"{r['bead']} {r['stage']} ({r['check']})" for r in refused))
+    seeds = []
+    for entry in chain:
+        source = accepted_stage(manifest, records, entry['bead'], entry['stage'], entry['test_commit'] or entry['start'])
+        # A bead ID cannot hold a slash, so the gate never takes one of these for a new attempt's verdict.
+        seeds.append(dict(source, attempt=f"{directory.name}/{source.get('attempt')}"))
+    return {'replay': {'source_run': directory.name, 'bead': bead, 'test_commit': commit, 'start': chain[-1]['start'],
+                       'source_profile': manifest['profile'], 'source_config_sha256': manifest['config_sha256']},
+            'plan_sha256': manifest['plan_sha256'], 'ledger': seeds}
 
 
 def main(args):
@@ -210,15 +337,16 @@ def main(args):
         if len(args) == 4 and args[0] == 'exhausted' and SHA256.fullmatch(args[2]) and args[3].isdecimal():
             print('\n'.join(exhausted(Path(args[1]), args[2], int(args[3]))), end='')
         elif len(args) == 2 and args[0] == 'chain':
-            manifest, records = read_run(Path(args[1]))
-            print(json.dumps(approved(manifest, accepted_chain(manifest, records))))
+            print(json.dumps(accepted_result(*read_run(Path(args[1])))[1]))
+        elif len(args) == 3 and args[0] == 'replay':
+            print(json.dumps(replay_source(Path(args[1]), args[2])))
         elif len(args) == 2 and args[0] == 'verify':
             print(json.dumps(verify(Path(args[1]))))
         elif len(args) == 2 and args[0] == 'report':
             print('\n'.join(report(Path(args[1]))))
         else:
             print('usage: pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS | chain RUN_DIR | verify RUN_DIR | '
-                  'report RUN_DIR', file=sys.stderr)
+                  'report RUN_DIR | replay RUNS TEST_COMMIT', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)
