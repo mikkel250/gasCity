@@ -264,6 +264,53 @@ class LedgerTest(unittest.TestCase):
         ledger.apply(good)
         self.assertEqual(ledger.next_action()['event'], 'run')
 
+    def test_worker_evidence_refusals(self):
+        for outcome, change, reason in (
+                ('blocked', {'end': 'gates_passed'}, 'terminal worker evidence disagrees with W6 gates'),
+                ('pass', {'end': 'blocked'}, 'terminal worker evidence disagrees with W6 gates'),
+                ('pass', {'hygiene': ['unknown']}, 'invalid hygiene violations')):
+            with self.subTest(outcome=outcome, change=change):
+                reg, units = fixture()
+                ledger = Ledger(reg, units)
+                action = ledger.next_action()
+                good = worker_data(action['number'], outcome, ('test_edits',))
+                prior = ledger.report()
+                with self.assertRaisesRegex(ValueError, reason):
+                    ledger.apply(run_event(action['number'], good | change))
+                self.assertEqual(ledger.report(), prior)
+                ledger.apply(run_event(action['number'], good))
+                self.assertNotEqual(ledger.next_action(), action)
+
+    def test_worker_provider_must_match_arm_pool(self):
+        reg, units = fixture()
+        ledger = Ledger(reg | {'pools': dict.fromkeys(reg['arms'], 'claude:weekly')}, units)
+        action = ledger.next_action()
+        event = run_event(action['number'], worker_data(action['number']))
+        prior = ledger.report()
+        with self.assertRaisesRegex(ValueError, 'worker manifest provider differs from the arm pool'):
+            ledger.apply(event)
+        self.assertEqual(ledger.report(), prior)
+        control = Ledger(reg, units)
+        self.assertEqual(control.next_action(), action)
+        control.apply(event)
+        self.assertNotEqual(control.next_action(), action)
+
+    def test_unscored_evidence_reasons(self):
+        for status, reason in (('infra', 'controller'), ('contaminated', 'cross_run_read')):
+            with self.subTest(status=status):
+                reg, units = fixture()
+                ledger = Ledger(reg, units)
+                action = ledger.next_action()
+                prior = ledger.report()
+                with self.assertRaisesRegex(ValueError, 'invalid infrastructure or contamination evidence'):
+                    ledger.apply(unscored(action, status, 'unknown'))
+                self.assertEqual(ledger.report(), prior)
+                ledger.apply(unscored(action, status, reason))
+                if status == 'infra':
+                    self.assertEqual(ledger.next_action(), action | {'retry': True})
+                else:
+                    self.assertEqual(ledger.report()['exclusions'][0]['reason'], 'contaminated')
+
     def test_refuses_unpaired_or_reused_manifest_and_early_oracle_verdict(self):
         reg, units = fixture()
         ledger = Ledger(reg, units)
@@ -298,7 +345,15 @@ class LedgerTest(unittest.TestCase):
         wrong['data']['manifest']['oracle']['suite_sha256'] = 'a' * 64
         with self.assertRaisesRegex(ValueError, 'paired task base, spec or oracle differs'):
             ledger.apply(wrong)
+        wrong_base = copy.deepcopy(candidate)
+        manifest = wrong_base['data']['manifest']
+        manifest['base_commit'] = manifest['ledger'][0]['parent'] = '2' * 40
+        prior = ledger.report()
+        with self.assertRaisesRegex(ValueError, 'paired task base, spec or oracle differs'):
+            ledger.apply(wrong_base)
+        self.assertEqual(ledger.report(), prior)
         ledger.apply(candidate)
+        self.assertNotEqual(ledger.next_action(), action)
         while (action := ledger.next_action())['event'] == 'run':
             ledger.apply(run_event(action['number'], worker_data(action['number'], half=1)))
         with self.assertRaisesRegex(ValueError, 'out of order or overlapping'):
@@ -626,6 +681,17 @@ class ExperimentCliTest(unittest.TestCase):
         self.report(error='working copy differs')
         self.commit()
         self.report(error='committed registration differs from the initialized ledger')
+
+    def test_record_refuses_handwritten_drift(self):
+        self.commit()
+        self.begin('init', self.ledger)
+        first = self.report()['next']
+        prior = self.ledger.read_bytes()
+        self.record({'event': 'drift', 'reason': 'frozen input arms differs'},
+                    error='drift is recorded from observed inputs')
+        self.assertEqual(self.ledger.read_bytes(), prior)
+        self.record(run_event(first['number'], worker_data(first['number'])))
+        self.assertNotEqual(self.report()['next'], first)
 
     def test_first_manifest_profile_must_match_committed_arm_digest(self):
         other = self.root / PROFILE_PATH.with_name('other.json')

@@ -155,6 +155,34 @@ class ExperimentContractTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'distinct reserve IDs'):
                 contract.validate_registration(self.reg | {'replacement': handoff | {'tasks': tasks}})
 
+    def test_e3_baseline_quota_pool_must_match_arm_b(self):
+        reg, _ = fixture('e3-v1')
+        contract.validate_registration(reg)
+        changed = reg['baseline_quota'] | {'pool': 'claude:weekly'}
+        with self.assertRaisesRegex(ValueError, 'baseline quota or mismatched pool'):
+            contract.validate_registration(reg | {'baseline_quota': changed})
+
+    def test_retry_of_only_allowed_in_aa_or_e2(self):
+        for rule in contract.RULES:
+            with self.subTest(rule=rule):
+                reg, _ = fixture(rule)
+                contract.validate_registration(reg)
+                retry = reg | {'retry_of': 'f' * 64}
+                if rule in ('aa-v1', 'e2-v1'):
+                    contract.validate_registration(retry)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'retry_of must bind'):
+                        contract.validate_registration(retry)
+
+    def test_e3_allows_at_most_two_e1_candidates_per_task(self):
+        reg, units = fixture('e3-v1', count=3)
+        units[1].update(task=units[0]['task'], candidate_sha='c' * 40)
+        units[2]['candidate_sha'] = 'd' * 40
+        contract.validate_units(reg, units)
+        units[2]['task'] = units[0]['task']
+        with self.assertRaisesRegex(ValueError, 'too many E1 candidates per task or set'):
+            contract.validate_units(reg, units)
+
     def test_only_ab_can_register_a_planner_variable(self):
         reg, _ = fixture('ab-v1')
         contract.validate_registration(reg | {'variable': 'planner'})
