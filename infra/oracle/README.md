@@ -306,7 +306,8 @@ separates the base by `memory_mib`.
 
 The host expands generated input and keeps every expected output, case name, requirement and memory limit. One
 container per tree receives the compiled program and `benchrun` (built from `benchrun.go` in the build sandbox) on a
-read-only mount, and the arguments, timeout and input of each case as a framed stream on stdin. `benchrun` runs each
+read-only mount, and the arguments, timeout and input of each case as a framed stream on stdin. `benchrun` takes no
+arguments and runs only the program beside it. It runs each
 case as a separate process, kills whatever the case left behind, and reports the exit status, the SHA-256 and length
 of each output stream, and the peak resident size. The host compares. Both directions carry a SHA-256, so a stream
 that Docker cut short is `infra`, not an answer.
