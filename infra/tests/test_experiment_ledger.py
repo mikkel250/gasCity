@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 from test_experiment_contract import contract, fixture
-from test_experiment_rules import choose_review, choose_worker, finish, quota_event, run_event, worker_data
+from test_experiment_rules import choose_review, choose_worker, finish, quota_event, run_event, snapshot, worker_data
 from experiment import Ledger
 
 
@@ -18,6 +18,20 @@ RECEIPT = 'f' * 64
 def unscored(action, status='infra', reason='controller'):
     return {'event': 'run', 'slot': action['number'], 'status': status,
             'data': {'reason': reason, 'receipt_sha256': RECEIPT}}
+
+
+def extension_outcome(action):
+    return 'pass' if action['arm'] == 'B' and action['repetition'] == 1 and action['unit'] in ('T00', 'T01', 'T02') else 'blocked'
+
+
+class RecordingLedger(Ledger):
+    def __init__(self, reg, units):
+        super().__init__(reg, units)
+        self.events = []
+
+    def apply(self, event):
+        super().apply(event)
+        self.events.append(event)
 
 
 class LedgerTest(unittest.TestCase):
@@ -113,21 +127,24 @@ class LedgerTest(unittest.TestCase):
         first_unit = next(row for row in out['paired_outcomes'] if row['unit'] == 'T00')
         self.assertEqual([row['repetition'] for row in first_unit['A'] + first_unit['B']], [2, 2])
 
-    def test_quota_or_provider_stops_immediately_without_retry(self):
+    def test_quota_or_provider_stops_immediately_but_accounts_for_attempted_half(self):
         for reason in ('provider', 'quota'):
-            reg, units = fixture()
-            ledger = Ledger(reg, units)
-            first = ledger.next_action()
-            ledger.apply(run_event(first['number'], worker_data(first['number'])))
-            ledger.apply({'event': 'stop', 'reason': reason, 'receipt_sha256': RECEIPT})
-            with self.assertRaisesRegex(ValueError, 'next scheduled slot'):
-                ledger.apply(unscored(first))
-            pending = ledger.next_action()
-            self.assertEqual(pending['event'], 'quota')
-            ledger.apply(quota_event(pending, 0, 3, 5))
-            self.assertEqual(ledger.decision()['decision'], 'stopped')
-            self.assertIn(reason, ledger.decision()['reason'])
-            self.assertIsNone(ledger.next_action())
+            for first_slot in (True, False):
+                with self.subTest(reason=reason, first_slot=first_slot):
+                    reg, units = fixture()
+                    ledger = Ledger(reg, units)
+                    first = ledger.next_action()
+                    if not first_slot:
+                        ledger.apply(run_event(first['number'], worker_data(first['number'])))
+                    ledger.apply({'event': 'stop', 'reason': reason, 'receipt_sha256': RECEIPT})
+                    with self.assertRaisesRegex(ValueError, 'next scheduled slot'):
+                        ledger.apply(unscored(first))
+                    pending = ledger.next_action()
+                    self.assertEqual(pending, {'event': 'quota', 'arm': first['arm'], 'block': first['block']})
+                    ledger.apply(quota_event(pending, 0, 3, 5))
+                    self.assertEqual(ledger.decision()['decision'], 'stopped')
+                    self.assertIn(reason, ledger.decision()['reason'])
+                    self.assertIsNone(ledger.next_action())
 
     def test_cumulative_cap_boundary_and_quota_windows(self):
         for points, expected in ((19, 'replace_with_reserves'), (20, 'stopped'), (21, 'stopped')):
@@ -137,12 +154,103 @@ class LedgerTest(unittest.TestCase):
                 out = finish(ledger, choose_worker(), lambda i: points if i < 2 else 0)
                 self.assertEqual(out['decision'], expected)
                 self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 2 * points)
+        for window, expected, points in (('weekly', 'keep_composer', 21), ('five_hour', 'stopped', 40)):
+            with self.subTest(window=window):
+                reg, units = fixture('e4-v1')
+                reg['pools']['B'] = f'claude:{window}'
+
+                def windows(q, i):
+                    if i == 1:
+                        q['after']['five_hour'] = q['after']['weekly'] | {'usedPercent': 40}
+                    return q
+
+                out = finish(Ledger(reg, units), choose_review(lambda _: False),
+                             lambda i: 21 if i < 2 else 0, windows)
+                self.assertEqual(out['decision'], expected)
+                self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 21)
+                self.assertEqual(out['quota_by_pool'][f'claude:{window}']['observed_points'], points)
+
+    def test_final_cap_still_allows_oracle_scoring_but_never_extension(self):
+        for points in (40, 41):
+            reg, units = fixture()
+            out = finish(Ledger(reg, units), choose_worker(), lambda i: points if i == 7 else 0)
+            self.assertEqual(out['decision'], 'replace_with_reserves')
+            self.assertEqual(out['metrics']['first_passes'], 12)
+            self.assertEqual(out['quota_cap_reached'], {'cursor': points})
+
+        reg, units = fixture('ab-v1')
+        ledger = Ledger(reg, units)
+        out = finish(ledger, choose_worker(extension_outcome), lambda i: 40 if i == 11 else 0)
+        self.assertEqual(out['decision'], 'extension_blocked')
+        self.assertIn('quota cap', out['reason'])
+        self.assertIsNone(out['next'])
+        with self.assertRaisesRegex(ValueError, 'no registered extension'):
+            ledger.apply({'event': 'extend'})
+
+    def test_unavailable_quota_blocks_run_until_replaced_by_a_valid_pair(self):
+        reg, units = fixture('ab-v1')
+        ledger = Ledger(reg, units)
+        choose = choose_worker(lambda _: 'blocked')
+        full = []
+        out = finish(ledger, choose, lambda _: 2, lambda q, i: full.append(q) or q | {'after': None})
+        self.assertEqual(len(full), 1)
+        self.assertEqual(out['decision'], 'stopped')
+        self.assertIn('quota gap', out['reason'])
+        self.assertIsNone(out['next'])
+        with self.assertRaisesRegex(ValueError, 'replacement quota must have usable readings'):
+            ledger.apply(full[0] | {'after': None})
+        ledger.apply(full[0])
+        out = finish(ledger, choose, lambda _: 2)
+        self.assertEqual(out['decision'], 'keep_a')
+        self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 24)
+        self.assertEqual(out['quota_by_pool']['cursor']['unavailable_blocks'], 0)
+
+    def test_missing_before_can_be_bounded_by_previous_after_in_same_reset(self):
         reg, units = fixture('e4-v1')
-        reg['pools']['B'] = 'claude:weekly'
-        out = finish(Ledger(reg, units), choose_review(lambda _: False), lambda i: 21 if i < 2 else 0)
-        self.assertNotEqual(out['decision'], 'stopped')
-        self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 21)
-        self.assertEqual(out['quota_by_pool']['claude:weekly']['observed_points'], 21)
+        for change_reset, spend, expected in ((False, 3, 'keep_composer'), (False, 37, 'stopped'),
+                                               (True, 3, 'stopped')):
+            with self.subTest(change_reset=change_reset, spend=spend):
+                def missing(q, i):
+                    if i == 1:
+                        q['before'] = None
+                        if change_reset:
+                            q['after']['resetsAt'] = '2027-01-09T00:00:00Z'
+                    return q
+
+                out = finish(Ledger(reg, units), choose_review(lambda _: False),
+                             lambda i: 2 if i == 0 else spend if i == 1 else 0, missing)
+                self.assertEqual(out['decision'], expected)
+                self.assertEqual(out['quota_by_block'][1]['bounded_points'], None if change_reset else spend + 1)
+                self.assertIsNone(out['quota_by_block'][1]['points'])
+
+    def test_final_quota_gap_reports_results_but_blocks_extension(self):
+        reg, units = fixture('ab-v1')
+        for outcome, expected in ((extension_outcome, 'extension_blocked'),
+                                  (lambda a: 'pass' if a['arm'] == 'B' else 'blocked', 'adopt_b')):
+            ledger = Ledger(reg, units)
+            out = finish(ledger, choose_worker(outcome),
+                         alter_quota=lambda q, i: q | {'after': None} if i == 11 else q)
+            self.assertEqual(out['decision'], expected)
+            self.assertEqual(out['quota_by_pool']['cursor']['unavailable_blocks'], 1)
+            self.assertIsNone(out['next'])
+            with self.assertRaisesRegex(ValueError, 'no registered extension'):
+                ledger.apply({'event': 'extend'})
+
+    def test_quota_snapshots_must_enclose_recorded_attempts(self):
+        reg, units = fixture()
+        ledger = Ledger(reg, units)
+        choose = choose_worker(lambda _: 'blocked')
+        while (action := ledger.next_action())['event'] == 'run':
+            event = choose(ledger, action)
+            event.pop('_fixture_oracle')
+            ledger.apply(event)
+        good = quota_event(action, 0, 0, 1)
+        with self.assertRaisesRegex(ValueError, 'before snapshot follows ledger start'):
+            ledger.apply(quota_event(action, 1, 0, 1))
+        with self.assertRaisesRegex(ValueError, 'after snapshot precedes ledger end'):
+            ledger.apply(good | {'before': None, 'after': snapshot(0, 0)})
+        ledger.apply(good)
+        self.assertEqual(ledger.next_action()['event'], 'run')
 
     def test_refuses_unpaired_or_reused_manifest_and_early_oracle_verdict(self):
         reg, units = fixture()
@@ -173,21 +281,21 @@ class LedgerTest(unittest.TestCase):
         ledger.apply(q)
         action = ledger.next_action()
         self.assertEqual(action['unit'], first['unit'])
-        candidate = run_event(action['number'], worker_data(action['number']))
+        candidate = run_event(action['number'], worker_data(action['number'], half=1))
         wrong = copy.deepcopy(candidate)
         wrong['data']['manifest']['oracle']['suite_sha256'] = 'a' * 64
         with self.assertRaisesRegex(ValueError, 'paired task plan, base, spec, beads or oracle differs'):
             ledger.apply(wrong)
         ledger.apply(candidate)
         while (action := ledger.next_action())['event'] == 'run':
-            ledger.apply(run_event(action['number'], worker_data(action['number'])))
+            ledger.apply(run_event(action['number'], worker_data(action['number'], half=1)))
         with self.assertRaisesRegex(ValueError, 'out of order or overlapping'):
             ledger.apply(quota_event(action, 0, 3, 5))
         ledger.apply(quota_event(action, 1, 5, 6))
         index = 2
         while (action := ledger.next_action())['event'] != 'oracle':
             if action['event'] == 'run':
-                ledger.apply(run_event(action['number'], worker_data(action['number'])))
+                ledger.apply(run_event(action['number'], worker_data(action['number'], half=index)))
             else:
                 ledger.apply(quota_event(action, index, 6, 6))
                 index += 1
@@ -301,6 +409,26 @@ class ExperimentCliTest(unittest.TestCase):
         self.report(error='working copy differs')
         self.commit()
         self.report(error='committed registration differs from the initialized ledger')
+
+    def test_observed_drift_at_extension_handoff_persists_the_void(self):
+        self.reg, units = fixture('ab-v1')
+        self.save(self.path, self.reg)
+        self.save(self.units, units)
+        self.observed = contract.expected_fingerprint(self.reg)
+        self.save(self.receipt, self.observed)
+        self.commit()
+        self.begin('init', self.ledger)
+        ledger = RecordingLedger(self.reg, units)
+        self.assertEqual(finish(ledger, choose_worker(extension_outcome))['decision'], 'extend')
+        data = json.loads(self.ledger.read_bytes())
+        self.save(self.ledger, data | {'events': ledger.events})
+        self.assertEqual(self.report()['next'], {'event': 'extend'})
+        self.save(self.receipt, self.observed | {'image_sha256': 'f' * 64})
+        self.record({'event': 'extend'}, error='frozen input image_sha256 differs')
+        self.assertEqual(self.report()['decision'], 'void')
+        self.save(self.receipt, self.observed)
+        self.record({'event': 'extend'}, error='no registered extension')
+        self.assertEqual(self.report()['decision'], 'void')
 
     def test_observed_drift_voids_and_cannot_be_undone_by_returning_to_frozen_inputs(self):
         self.commit()

@@ -14,7 +14,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider, require,
-                   validate_manifest, validate_snapshot, window_readings)
+                   validate_manifest, validate_quota_bounds, validate_snapshot, window_readings)
 from experiment_contract import (FingerprintDrift, REVIEW_RULES, RULES, analyzer_sha256, check_fingerprint,
                                  check_inputs, read_registration, schedule, units_sha256)
 from experiment_rules import decide, result, simulate
@@ -71,6 +71,7 @@ class Ledger:
         self.retry = False
         self.infra_retries = 0
         self.open_half = None
+        self.attempt_bounds = (None, None)
         self.exclusions = {}
         self.quota = []
         self.rows = []
@@ -91,7 +92,10 @@ class Ledger:
 
     def next_action(self):
         if self.stop is None and (scheduled := self.next_slot()) is not None:
-            return {'event': 'run', **asdict(scheduled[1]), 'retry': self.retry}
+            slot = scheduled[1]
+            if self.open_half is None and self.quota_blocker((self.reg['pools'][slot.arm],)):
+                return None
+            return {'event': 'run', **asdict(slot), 'retry': self.retry}
         if self.open_half is not None:
             block, arm = self.open_half
             return {'event': 'quota', 'block': block, 'arm': arm}
@@ -121,10 +125,13 @@ class Ledger:
             fields(event, 'stop event', 'event reason receipt_sha256')
             require(self.stop is None and pending is not None and event['reason'] in ('provider', 'quota') and
                     matches(event['receipt_sha256'], SHA256), 'invalid or unexpected provider/quota stop')
+            if pending['event'] == 'run':
+                self.open_half = (pending['block'], pending['arm'])
             self.stop = result('stopped', f"{event['reason']} error; preserve evidence and stop the experiment.")
         elif action == 'drift':
             fields(event, 'drift event', 'event reason')
-            require(self.stop is None and pending is not None and isinstance(event['reason'], str) and
+            require(self.stop is None and (pending is not None or self.decision()['decision'] == 'extend') and
+                    isinstance(event['reason'], str) and
                     event['reason'].startswith('frozen input '), 'invalid or unexpected frozen input drift')
             self.stop = result('void', event['reason'])
         else:
@@ -158,6 +165,11 @@ class Ledger:
             if len(self.exclusions) > 2:
                 self.stop = result('void', 'More than two task-run pairs were dropped.')
         else:
+            start, end = score.pop('attempt_bounds', (None, None))
+            earliest, latest = self.attempt_bounds
+            if start is not None:
+                self.attempt_bounds = (start if earliest is None else min(earliest, start),
+                                       end if latest is None else max(latest, end))
             self.rows.append(asdict(slot) | {'kind': unit['kind']} | score)
         self.retry = False
         self.position = index + 1
@@ -181,7 +193,7 @@ class Ledger:
         check_wall(data)
         validate_hygiene(data['hygiene'])
         run = data['manifest']
-        validate_manifest(run)
+        attempt_bounds = validate_manifest(run)
         require(run['run_id'] not in self.manifest_ids, 'worker manifest was already used')
         provider = profile_provider(run['profile'])
         require(provider == self.reg['pools'][slot.arm].split(':')[0],
@@ -201,7 +213,7 @@ class Ledger:
         self.task_pins[slot.unit] = pins
         return {'result': end, 'candidate_sha': run['ledger'][-1]['commit'] if end == 'gates_passed' else None,
                 'run_id': run['run_id'], 'attempts': len(run['ledger']), 'wall_seconds': data['wall_seconds'],
-                'hygiene': data['hygiene']}
+                'hygiene': data['hygiene'], 'attempt_bounds': attempt_bounds}
 
     def record_oracle(self, event, pending):
         fields(event, 'oracle event', 'event slot candidate_sha verdict')
@@ -223,31 +235,73 @@ class Ledger:
         calibration = self.rule == 'e0-v1'
         fields(event, 'quota event', 'event block arm before after' + (' idle' if calibration else ''))
         require(not calibration or type(event['idle']) is bool, 'E0 quota requires an idle-account attestation')
-        require(pending and pending['event'] == 'quota' and type(event['block']) is int and
-                (event['block'], event['arm']) == self.open_half, 'quota is not for the current half-block')
+        half = event['block'], event['arm']
+        require(type(event['block']) is int and isinstance(event['arm'], str) and event['arm'] in self.reg['pools'],
+                'quota is not for the current half-block')
         pool = self.reg['pools'][event['arm']]
+        prior = [(i, block) for i, block in enumerate(self.quota) if block['pool'] == pool]
+        replacement = None
+        if pending and pending['event'] == 'quota' and half == self.open_half:
+            bounds = self.attempt_bounds
+        else:
+            require(prior and (prior[-1][1]['block'], prior[-1][1]['arm']) == half and
+                    self.unaccounted(prior[-1][1]), 'quota is not for the current half-block or an unresolved gap')
+            replacement, previous = prior.pop()
+            bounds = previous['attempt_bounds']
         provider, _, window = pool.partition(':')
         before, after = [validate_snapshot(event[key]) if event[key] is not None else None
                          for key in ('before', 'after')]
         require(all(snap is None or snap[0] == provider for snap in (before, after)), 'quota pool differs from registration')
         times = [snap[1] for snap in (before, after) if snap is not None]
-        last = next((block['last_capture'] for block in reversed(self.quota)
-                     if block['pool'] == pool and block['last_capture'] is not None), None)
+        last = next((block['last_capture'] for _, block in reversed(prior) if block['last_capture'] is not None), None)
         require((last is None or not times or last <= times[0]) and (len(times) < 2 or times[0] < times[1]),
                 'quota snapshots out of order or overlapping in the same pool')
+        validate_quota_bounds(before[1] if before else None, after[1] if after else None, *bounds)
         readings, reason = window_readings(before, after, window)
+        require(replacement is None or readings is not None, 'replacement quota must have usable readings')
         old, new = (Decimal(str(value)) for value in readings) if readings is not None else (None, None)
         points = new - old if readings is not None else None
+        bounded = None
+        if before is None and prior:
+            # The preceding same-pool edge can only overcount this half, including rounding.
+            edges, _ = window_readings(prior[-1][1]['after_snapshot'], after, window)
+            if edges is not None:
+                bounded = Decimal(str(edges[1])) - Decimal(str(edges[0])) + 1
         interval = [max(0, points - 1), points + 1] if points is not None else None
-        self.quota.append({'block': event['block'], 'arm': event['arm'], 'pool': pool, 'points': points,
-                           'range': interval, 'unavailable': reason, 'last_capture': times[-1] if times else None,
-                           'used_before': old, 'used_after': new,
-                           'reset': before[2][window][1].isoformat() if readings is not None else None,
-                           **({'idle': event['idle']} if calibration else {})})
-        self.open_half = None
-        total = sum(block['points'] for block in self.quota if block['pool'] == pool and block['points'] is not None)
-        if self.stop is None and total >= Decimal(str(self.reg['quota_cap_points'])):
-            self.stop = result('stopped', f'{pool} reached the registered quota cap.', measured_points=total)
+        block = {'block': event['block'], 'arm': event['arm'], 'pool': pool, 'points': points,
+                 'bounded_points': bounded, 'range': interval, 'unavailable': reason,
+                 'last_capture': times[-1] if times else None, 'after_snapshot': after, 'attempt_bounds': bounds,
+                 'used_before': old, 'used_after': new,
+                 'reset': before[2][window][1].isoformat() if readings is not None else None,
+                 **({'idle': event['idle']} if calibration else {})}
+        if replacement is None:
+            self.quota.append(block)
+            self.open_half = None
+            self.attempt_bounds = (None, None)
+        else:
+            self.quota[replacement] = block
+
+    @staticmethod
+    def unaccounted(block):
+        return block['points'] is None and block['bounded_points'] is None
+
+    def cap_reached(self):
+        totals = defaultdict(Decimal)
+        for block in self.quota:
+            amount = block['points'] if block['points'] is not None else block['bounded_points']
+            if amount is not None:
+                totals[block['pool']] += amount
+        cap = Decimal(str(self.reg['quota_cap_points']))
+        return {pool: amount for pool, amount in totals.items() if amount >= cap}
+
+    def quota_blocker(self, pools):
+        reached = self.cap_reached()
+        if reached:
+            return f'{next(iter(reached))} reached the registered quota cap.'
+        for block in self.quota:
+            if block['pool'] in pools and self.unaccounted(block):
+                return f"Unresolved quota gap in {block['pool']} half-block {block['block']}/{block['arm']}: {block['unavailable']}."
+        return None
 
     def included_rows(self):
         return [row for row in self.rows if (row['unit'], 1 if self.rule == 'e2-v1' else row['repetition'])
@@ -258,7 +312,13 @@ class Ledger:
             return self.stop
         if self.next_action() is not None:
             return result('incomplete', 'Scheduled evidence is not complete.')
-        return decide(self.reg, self.included_rows(), self.rows, self.quota, self.extended)
+        if (scheduled := self.next_slot()) is not None:
+            blocker = self.quota_blocker((self.reg['pools'][scheduled[1].arm],))
+            return result('calibrate_again' if self.rule == 'e0-v1' and not self.cap_reached() else 'stopped', blocker)
+        verdict = decide(self.reg, self.included_rows(), self.rows, self.quota, self.extended)
+        if verdict['decision'] == 'extend' and (blocker := self.quota_blocker(self.reg['pools'].values())):
+            return result('extension_blocked', blocker, **verdict['metrics'])
+        return verdict
 
     def report(self):
         next_action = self.next_action()
@@ -286,7 +346,9 @@ class Ledger:
                 **({'retry_of': self.reg['retry_of']} if 'retry_of' in self.reg else {}),
                 'exclusions': list(self.exclusions.values()), 'dropped_pairs': len(self.exclusions),
                 'infrastructure_retries': self.infra_retries,
-                'quota_by_block': [{k: v for k, v in block.items() if k != 'last_capture'} |
+                'quota_cap_reached': self.cap_reached(),
+                'quota_by_block': [{k: v for k, v in block.items()
+                                    if k not in ('last_capture', 'after_snapshot', 'attempt_bounds')} |
                                    {'scored_runs': scored[block['block'], block['arm']]} for block in self.quota],
                 'quota_by_arm': {arm: {'pool': pool, **total_quota('arm', arm)}
                                  for arm, pool in self.reg['pools'].items()},

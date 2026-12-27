@@ -366,6 +366,11 @@ def validate_ledger(manifest, beads):
     return start, end, expected is None
 
 
+def validate_quota_bounds(before, after, start, end):
+    require(start is None or before is None or before <= start, 'before snapshot follows ledger start')
+    require(end is None or after is None or end <= after, 'after snapshot precedes ledger end')
+
+
 def validate_manifest(manifest):
     optional = ' usage' if isinstance(manifest, dict) and 'usage' in manifest else ''
     fields(manifest, 'batch manifest', 'schema_version run_id workflow_id profile config_sha256 '
@@ -420,11 +425,11 @@ def validate_manifest(manifest):
             'quota provider does not match the profile')
     before, after = (snapshot[1] if snapshot else None for snapshot in snapshots)
     require(before is None or after is None or before < after, 'quota snapshots out of order')
-    require(start is None or before is None or before <= start, 'before snapshot follows ledger start')
-    require(end is None or after is None or end <= after, 'after snapshot precedes ledger end')
+    validate_quota_bounds(before, after, start, end)
     if 'usage' in manifest:
         require(provider == 'claude', 'usage is read from Claude Code transcripts; omit it for Cursor runs')
         validate_usage(manifest['usage'], manifest['run_id'])
+    return start, end
 
 
 def read_manifest(path):

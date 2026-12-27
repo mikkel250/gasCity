@@ -12,12 +12,16 @@ MANIFESTS = Path(__file__).with_name('pilot-telemetry')
 WORKER_END = {'pass': 'gates_passed', 'escape': 'gates_passed', 'blocked': 'blocked', 'capped': 'capped', 'timeout': 'timeout'}
 
 
-def worker_data(slot, outcome='pass', hygiene=()):
+def worker_data(slot, outcome='pass', hygiene=(), *, half=0):
     end = WORKER_END[outcome]
     run = read_json(MANIFESTS / ('clean.json' if end == 'gates_passed' else 'blocked.json'))
     run['run_id'] = f'fixture-{slot}'
-    for row in run['ledger']:
+    start = datetime(2027, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=half * 2)
+    for i, row in enumerate(run['ledger']):
         row['run'] = run['run_id']
+        row['started_at'] = (start + timedelta(seconds=i * 4 + 1)).isoformat().replace('+00:00', 'Z')
+        row['ended_at'] = (start + timedelta(seconds=i * 4 + 3)).isoformat().replace('+00:00', 'Z')
+    run['quota'] = {'before': None, 'after': None}
     run['oracle'].update(batch='not_run', beads={})
     return {'end': end, 'manifest': run, 'hygiene': list(hygiene), 'wall_seconds': 100}
 
@@ -49,7 +53,8 @@ def finish(ledger, choose, cost=lambda i: 0, alter_quota=lambda q, i: q):
     points, held_verdicts = {}, {}
     index = len(ledger.quota)
     for block in ledger.quota:
-        points[block['pool']] = float(block['used_after'])
+        if block['used_after'] is not None:
+            points[block['pool']] = float(block['used_after'])
     while (action := ledger.next_action()) is not None:
         if action['event'] == 'run':
             event = choose(ledger, action)
@@ -70,9 +75,9 @@ def finish(ledger, choose, cost=lambda i: 0, alter_quota=lambda q, i: q):
 
 
 def choose_worker(outcome=lambda action: 'pass', hygiene=lambda action: ()):
-    def choose(_, action):
+    def choose(ledger, action):
         end = outcome(action)
-        event = run_event(action['number'], worker_data(action['number'], end, hygiene(action)))
+        event = run_event(action['number'], worker_data(action['number'], end, hygiene(action), half=len(ledger.quota)))
         return event | {'_fixture_oracle': 'fail' if end == 'escape' else 'pass'}
     return choose
 
@@ -183,7 +188,8 @@ class RuleDecisionTest(unittest.TestCase):
                 self.assertEqual(out['metrics']['broken'], broken)
                 self.assertAlmostEqual(float(out['metrics']['added_quota_ratio']), quota / 12)
                 if (escapes, rescued, broken, quota, same) == (4, 2, 0, 6, False):
-                    unavailable = finish(Ledger(reg, units), evidence, alter_quota=lambda q, i: q | {'after': None})
+                    unavailable = finish(Ledger(reg, units), evidence,
+                                         alter_quota=lambda q, i: q | {'after': None} if i == 2 else q)
                     self.assertEqual(unavailable['decision'], 'advisory')
                     self.assertIsNone(unavailable['metrics']['added_quota_ratio'])
 

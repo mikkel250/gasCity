@@ -232,7 +232,7 @@ Each `event.json` holds one event:
 | `event` | Other fields |
 |---|---|
 | `run` | `slot` (the scheduled `number`), `status`, `data` (see below). |
-| `quota` | `block`, `arm`, `before`, `after` (W6 snapshot objects or `null` if missing). For E0 add `idle`: true only if there was no other account use during this half or the gap since the preceding half. An E0 reset, missing snapshot or inter-half drift invalidates calibration. |
+| `quota` | `block`, `arm`, `before`, `after` (W6 snapshot objects or `null` if missing). The receipts must bracket all recorded W6 attempts in the half. For E0 add `idle`: true only if there was no other account use during this half or the gap since the preceding half. An E0 reset, missing snapshot or inter-half drift invalidates calibration. |
 | `oracle` | `slot`, exported `candidate_sha`, `verdict` (`pass` or `fail`). Only record when prompted, after that round's runs and quota are complete. Check for infrastructure errors during runs without revealing quality outcomes. |
 | `extend` | No other fields. Accepted once if `ab-v1` requires it after the first two repetitions per arm. |
 | `stop` | `reason` (`provider` or `quota`) and `receipt_sha256`. Save the evidence; never retry the slot. The open half may still record its final quota. |
@@ -263,7 +263,15 @@ Its paired table includes class, attempts, wall time and escape outcomes. It
 lists exclusions and each measured half-block plus totals by arm and pool. The
 quota ranges allow ±1 point per snapshot pair and are account-level estimates,
 not per-task charges; E0 instead uses the outer pair for its calibration range.
-Missing quota cannot justify E3 adoption. Do not compare or sum different pools.
+An unaccounted quota gap blocks more runs in that pool and any extension that
+uses it. If the before snapshot is missing but the preceding same-pool after
+snapshot and this half's after snapshot are in the same reset period, the
+runner uses the enclosing delta plus one point for cap accounting only. For
+an unresolved gap, record another `quota` event for that half with a valid,
+bracketing pair. Do not run ahead of the ledger to get a new reading. Missing
+quota cannot justify E3 adoption. When all runs are finished, the ledger still
+scores their results and reports any quota gaps or pools at the cap; the cap
+blocks extensions. Do not compare or sum different pools.
 Use the report for the §3.6 experiment page and record any owner override and
 its reason separately, without changing the scripted decision.
 
