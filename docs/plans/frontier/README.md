@@ -22,6 +22,7 @@ Updated December 26, 2026. Update this section in the PR that changes an item's 
 | 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal now [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) with `gc resume`, then `gc reload`; slice 2 still needs the end-to-end check |
 | 4 (W1) | Merged in [PR #58](https://github.com/mikkel250/gasCity/pull/58): [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. |
 | 7 (W5 part 1) | Canary command for today's gates implemented; see the [results, open cases and gaps](../../evidence/2026-12-23-gate-canaries.md) |
+| 6 (W2) | Built: [bead judge](../../../infra/bead_judge/README.md). Not installed; slice 2 calls it. Host merge under the temporary exception |
 | 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. It [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) after a refused launch (P6) |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. The live call is documented and not yet run |

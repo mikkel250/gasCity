@@ -99,7 +99,7 @@ Change these only by editing this section in the same PR.
 | Contract | Content | Owner |
 |---|---|---|
 | Plan | Schema 2 from `phase-2-design.md` §5.4. For Catalog: 5 to 8 beads, exactly one new root-level test file each. Adds `cli_changes` per bead. | W1 |
-| Judging rules | Given plan, bead, stage, parent and commit: pass, quality failure or infrastructure failure, with a stable check identifier. Runs in the factory and, for A2, on the host | W2 |
+| Judging rules | [`infra/bead_judge/judge.py`](../../../infra/bead_judge/README.md). Given plan, bead, stage, parent and commit, plus the accepted test commit for green: pass (exit 0), quality failure (exit 10) or infrastructure failure (exit 3 or anything else), with a stable check identifier. `parent` is the commit the bead starts from at both stages. Runs in the factory and, for A2, on the host | W2 |
 | Protected paths | Importable rules for files no implementer may own and directories no test author may write in | W1 |
 | Oracle call | The expected suite SHA-256 is required; the base must fail the suite | S3 |
 | Lineage verdict | Host-side JSON for one candidate and plan hash, with the bead-to-commit map | A2 |
