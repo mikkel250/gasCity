@@ -258,7 +258,8 @@ For `run` with `status: "ok"`:
   receipt's `receipt_sha256`. No private findings or oracle output go in the ledger.
 - E3: `data` holds the post-review `candidate_sha`, `attempts`, and `wall_seconds`.
   Keep the original SHA if review did not make a fix. Reveal the post-review
-  result through the `oracle` event, not the run event.
+  result through the `oracle` event, not the run event. An unchanged candidate
+  must keep its E1 verdict; the runner refuses a contradictory result.
 
 For `status: "infra"`, `data` holds `reason` (`guard_latch`, `docker`,
 `controller`, or `oracle`) and `receipt_sha256`. Repeat the same slot once. For
