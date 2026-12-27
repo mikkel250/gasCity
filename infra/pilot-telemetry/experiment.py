@@ -135,8 +135,9 @@ class Ledger:
             self.stop = result('stopped', f"{event['reason']} error; preserve evidence and stop the experiment.")
         elif action == 'drift':
             fields(event, 'drift event', 'event reason')
-            require(self.stop is None and (pending is not None or self.decision()['decision'] == 'extend') and
-                    isinstance(event['reason'], str) and
+            can_resume = not self.cap_reached() and (self.next_slot() is not None or
+                         self.decision()['decision'] in ('extend', 'extension_blocked'))
+            require(self.stop is None and (pending is not None or can_resume) and isinstance(event['reason'], str) and
                     event['reason'].startswith('frozen input '), 'invalid or unexpected frozen input drift')
             self.stop = result('void', event['reason'])
         else:

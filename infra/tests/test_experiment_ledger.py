@@ -237,6 +237,17 @@ class LedgerTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no registered extension'):
                 ledger.apply({'event': 'extend'})
 
+    def test_quota_gap_stops_only_its_pool_until_the_next_required_half(self):
+        reg, units = fixture('e4-v1')
+        reg['pools']['B'] = 'claude:weekly'
+        ledger = Ledger(reg, units)
+        out = finish(ledger, choose_review(lambda _: False),
+                     alter_quota=lambda q, i: q | {'after': None} if i == 0 else q)
+        self.assertEqual(out['decision'], 'stopped')
+        self.assertIn('Unresolved quota gap in cursor', out['reason'])
+        self.assertEqual([block['pool'] for block in out['quota_by_block']],
+                         ['cursor', 'claude:weekly', 'claude:weekly'])
+
     def test_quota_snapshots_must_enclose_recorded_attempts(self):
         reg, units = fixture()
         ledger = Ledger(reg, units)
@@ -655,6 +666,24 @@ class ExperimentCliTest(unittest.TestCase):
         self.save(self.receipt, self.observed)
         self.record({'event': 'extend'}, error='no registered extension')
         self.assertEqual(self.report()['decision'], 'void')
+
+    def test_observed_drift_during_quota_recovery_cannot_be_undone(self):
+        self.commit()
+        self.begin('init', self.ledger)
+        ledger = RecordingLedger(self.reg, json.loads(self.units.read_bytes()))
+        original = []
+        finish(ledger, choose_worker(lambda _: 'blocked'),
+               alter_quota=lambda q, _: original.append(q) or q | {'after': None})
+        data = json.loads(self.ledger.read_bytes())
+        self.save(self.ledger, data | {'events': ledger.events})
+        self.assertEqual(self.report()['decision'], 'stopped')
+        self.save(self.receipt, self.observed | {'image_sha256': 'f' * 64})
+        self.record(original[0], error='frozen input image_sha256 differs')
+        self.assertEqual(self.report()['decision'], 'void')
+        self.save(self.receipt, self.observed)
+        self.record(original[0])
+        self.assertEqual(self.report()['decision'], 'void')
+        self.assertIsNone(self.report()['next'])
 
     def test_observed_drift_voids_and_cannot_be_undone_by_returning_to_frozen_inputs(self):
         self.commit()
