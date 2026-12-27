@@ -4,6 +4,7 @@
 A scripted fake worker stands in for Cursor. One disposable, network-less container per case.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import io
@@ -347,9 +348,9 @@ class Rehearsal:
     def case_two_same_failures(self, image):
         self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
 
-    def submitted(self, key):
+    def submitted(self, key, seconds=600):
         return wait(f'{key} to be submitted',
-                    lambda: [row for row in self.worker('submitted') if row['key'] == key], seconds=600)
+                    lambda: [row for row in self.worker('submitted') if row['key'] == key], seconds=seconds)
 
     def suspended(self):
         return self.x('sh', '-c', f'jq -r .city.suspended {CITY}/.gc/runtime/suspension-state.json 2>/dev/null'
@@ -599,18 +600,45 @@ class Rehearsal:
                 and claims[1]['session'] == launches[1]['session'],
                 'the late write had an effect, or attempt 2 did not go to a new process')
 
-    def submit_near_deadline(self, key):
-        """Release a worker paused before submitting, about ten seconds before its wall time ends.
+    @contextmanager
+    def controller_paused(self):
+        """Hold Gas City's controller still, as a busy host does. The dispatcher is another process and runs on."""
+        pid = self.x('pgrep', '-xf', 'gc supervisor run')
+        require(pid.isdecimal(), f'expected one Gas City supervisor, found {pid!r}')
+        self.x('kill', '-STOP', pid)
+        try:
+            wait('the controller to pause', lambda: self.x('ps', '-o', 'stat=', '-p', pid).startswith('T'), seconds=30)
+            yield
+        finally:
+            self.x('kill', '-CONT', pid)
 
-        Gas City stops a session some 17 s after its bead closes, and the check starts within that time. So
-        only a deadline this close to the submission finds both the worker and a gate still running.
+    def overrun_beside_gate(self, key, gate_running):
+        """Let a worker paused before submitting meet its wall-time deadline while its gate runs.
+
+        Gas City retires a session whose bead has closed as soon as its controller notices: about 6 s after the
+        close on a quiet host, 3 s after the gate starts, and up to minutes later on a busy one. No submission
+        time suits both. So the controller is paused from the submission until the guard has acted on its
+        deadline, and the gate must have been seen running before that.
         """
         reservation = self.marker('inflight')
         left = reservation['deadline'] - float(self.x('python3', '-c', 'import time; print(time.monotonic())'))
-        require(reservation['class'] == 'reservation' and left > 15, f'too late to submit before the deadline: {left}')
-        sleep(left - 12)
-        self.x('rm', '/tmp/lane-b/hold-submit')
-        return reservation, self.submitted(key)[0]['head']
+        require(reservation['class'] == 'reservation' and left > 25, f'too late to submit before the deadline: {left}')
+
+        def guard_acted():
+            # A hold with the reservation's ID, or the reservation latched in place beside a gate's hold.
+            return ((self.held() or {}).get('id') == reservation['id']
+                    or (self.marker('inflight') or reservation)['class'] != 'reservation')
+
+        # Less than the 25 s a failing gate needs before it holds, so the guard's hold comes first.
+        sleep(left - 20)
+        with self.controller_paused():
+            self.x('rm', '/tmp/lane-b/hold-submit')
+            head = self.submitted(key, seconds=15)[0]['head']
+            wait('a gate beside the worker, or the deadline', lambda: gate_running() or guard_acted(), seconds=60,
+                 interval=.5)
+            require(not guard_acted(), 'the deadline arrived before a gate was running')
+            wait('the guard to act on its deadline', guard_acted, seconds=60, interval=.5)
+        return reservation, head
 
     def dispatcher(self):
         found = [row for row in self.gc('session', 'list', '--state', 'all').get('sessions') or []
@@ -689,7 +717,7 @@ class Rehearsal:
         self.x('touch', '/tmp/lane-b/hold-submit')
         self.cook()
         wait('the worker to start', lambda: self.worker('work'), seconds=300)
-        reservation, head = self.submit_near_deadline('C1/red/1')
+        reservation, head = self.overrun_beside_gate('C1/red/1', lambda: self.stage_log('barrier-wait'))
         killed = wait('the survivor to kill the guard', lambda: self.worker('guard-killed'), seconds=60)[0]
         hold = wait('the guard hold', self.held, seconds=30)
         require(hold['reaped_all'] is False and hold['class'] in ('reservation', 'worker_wall_time_exceeded')
@@ -728,8 +756,8 @@ class Rehearsal:
         self.cook()
         launch = wait('the worker to start', lambda: self.worker('work'), seconds=300)[0]
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
-        reservation, head = self.submit_near_deadline('C1/red/1')
-        # The guard's suspension stops the dispatcher 12 to 19 s later, which can end the gate's retries first.
+        reservation, head = self.overrun_beside_gate('C1/red/1', lambda: self.stage_log('infrastructure'))
+        # The guard's suspension stops the dispatcher 3 to 19 s later, which can end the gate's retries first.
         wait('the gate to give up or be stopped',
              lambda: self.stage_log('hold') or self.stage_log('gate-orphan-exit'), seconds=180)
         wait('the city to suspend', self.suspended, seconds=60)
