@@ -100,13 +100,14 @@ factory not held                          -> do nothing
 newly held                                -> read quota once; save the cause, reset time and incident ID
 cause is not a confirmed rate limit       -> notify the owner once; leave it held
 before the reset time + 1 minute          -> do nothing
-quota available and under 2 auto-resumes  -> clear the hold, resume the city
+quota available and under 2 auto-resumes  -> clear the hold, resume the city, reload once
 otherwise                                 -> save the new reset time, or notify the owner
 ```
 
 - **Confirmed** means the provider's own quota data shows an exhausted window when the stop is first seen. Missing or unreadable data is not a confirmation.
 - Use the provider's reset time, never a fixed delay. If several windows are exhausted, wait for the latest reset.
 - Use the guard's own `status` and `clear` commands and `gc resume`. Never delete guard state directly. An abandoned `inflight` reservation always goes to the owner.
+- After a `gc resume` that succeeded, run `gc reload` once. While the city is suspended Gas City caches an empty list of ready work, and `gc resume` does not refresh it, so work can wait about 5 to 6 minutes; in the December 27 guard-recovery rehearsal a reload straight after the resume cut that to 9 to 29 seconds. The reload only shortens the wait. If it fails, times out or is cut short, the script logs that and records it on the incident. The resume and its count stand, the hold does not go to the owner, and nothing is run again. A resume that failed gets no reload.
 - The script never changes profile or model. If the reset is more than about 6 hours away it notifies, and the host session decides whether to start new runs on another profile under the switching rules.
 - Cursor quota comes from `cursor-agent usage --json`. Claude quota comes from the `rate_limit_event` in a one-line Haiku call, made only after a stop and at the reset time.
 - **Depends on:** PR #60 (guard) and item 8 (clean restart of an interrupted task). The script and its offline tests can be drafted earlier against a fake guard. Host merge under G3.

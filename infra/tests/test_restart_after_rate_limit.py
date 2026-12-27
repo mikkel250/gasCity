@@ -1597,6 +1597,14 @@ class RestartAfterRateLimitTest(unittest.TestCase):
     def test_script_docstring_names_each_rule_beyond_the_plan_as_its_own_choice(self):
         heading, rules = ' '.join(load_script().__doc__.split()).split('Rules beyond Part 4. ')
         self.assertIn('Rules: Part 4 of docs/plans/2026-12-25-haiku-contingency.md', heading)
+        # The reload is in the plan, and the docstring says what it can and cannot change.
+        self.assertIn('`gc resume` and one `gc reload` after a resume that succeeded', heading)
+        self.assertIn('no later pass runs clear, resume or reload again. A resume that failed gets no reload.',
+                      heading)
+        plan = (REPO / 'docs/plans/2026-12-25-haiku-contingency.md').read_text(encoding='utf-8')
+        part_4 = plan.split('\n## Part 4: Automatic restart after a rate limit\n')[1].split('\n## ')[0]
+        self.assertIn('-> clear the hold, resume the city, reload once', part_4)
+        self.assertIn('After a `gc resume` that succeeded, run `gc reload` once.', part_4)
         self.assertIn('The plan does not ask for these.', rules)
         self.assertIn('can only leave a hold with the owner, never resume one the plan keeps held', rules)
         for rule in ('Only a hold of class `cli_exit_failure` or `worker_wall_time_exceeded`, alone,',
