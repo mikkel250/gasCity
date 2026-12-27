@@ -90,7 +90,7 @@ The skipped test removes the green recheck from an image that has one. Neither i
 | `batch-verify`, `pilot-batch verify` | 5 | 0 |
 | `publisher-batch` | 10 | 0 |
 
-Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook and config cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here.
+Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three, and the same for `publisher-batch`. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook and config cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here.
 
 [`gate_canary_ledger.py`](../../infra/tests/gate_canary_ledger.py) is the only canary code that knows the ledger's record format.
 
@@ -98,7 +98,7 @@ Each run writes a JSON receipt with the image ID, the gate hashes and every case
 
 ### Cases still open on a batch image
 
-The single-bead open cases above also reproduce on the batch image, except F10: its launch snapshot binds the manifest, so `manifest-task-changed` and `manifest-base-changed` are closed. These two matter for a batch:
+The open cases of the single-bead gates, the batch rehearsal and the secret scan reproduce on the batch image too. F10 does not: its launch snapshot binds the manifest, so `manifest-task-changed` and `manifest-base-changed` are closed. Two other open cases matter for this image:
 
 | Audit ID | Case | What happens |
 |---|---|---|
