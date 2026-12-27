@@ -1250,18 +1250,21 @@ class PublisherRules(JudgeCase):
     def test_unpublishable_content_is_refused_at_both_stages(self):
         test, batch = fixture_test('C2'), self.reference('C2', 'batch.go').encode()
         for suffix, rule in ((b'\n// caf\xc3\xa9\n', 'text'), (b'\n// \x07\n', 'text'),
-                             (b'\n// ' + b'x' * 8192 + b'\n', 'object-size')):
+                             (b'\n// ' + b'x' * 65536 + b'\n', 'object-size')):
             with self.subTest(rule=rule, suffix=suffix[:12]):
                 self.refused(self.red('C2', test + suffix), f'red:{rule}')
                 self.refused(self.green('C2', {'batch.go': batch + suffix}), f'green:{rule}')
         self.refused(self.red('C2', b''), 'red:object-size')
+        # The publisher takes a file of up to 64 KiB, because a worker's test file can pass 8 KiB.
+        verdict = self.red('C2', test + b'\n// ' + b'x' * 60000 + b'\n')
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
         self.refused(self.green('C2', {'batch.go': b''}), 'green:object-size')
         self.refused(self.red('C2', test + b'\nvar  _ = 1\n'), 'red:format')
         self.refused(self.red('C2', test + b'\nfunc {\n'), 'red:syntax')
 
     def test_unpublishable_message_is_refused_at_both_stages(self):
         parent, red, _ = CHAIN.beads['C2']
-        for message, rule in (('Caf\u00e9', 'text'), ('x' * 8192, 'object-size')):
+        for message, rule in (('Caf\u00e9', 'text'), ('x' * 65536, 'object-size')):
             with self.subTest(rule):
                 commit = self.repo.commit([parent], {'catalog_c2_test.go': fixture_test('C2')}, message)
                 self.refused(self.judge('C2', 'red', commit), f'red:{rule}')
@@ -1286,7 +1289,19 @@ class PublisherRules(JudgeCase):
         self.assertEqual(bead_judge.OBJECT_LIMIT, publisher.TEXT_LIMIT)
         self.assertIn(f"re.search(rb'{bead_judge.UNPUBLISHABLE.pattern.decode()}', raw)", source)
         self.assertIn(f' -timeout={bead_judge.SUITE_TIMEOUT} ', publisher.INTEGRATE)
-        self.assertIn(f'else {bead_judge.SUITE_OUTPUT_LIMIT // 1024} * 1024\n', source)
+        # The publisher's limit holds the suite's events twice: its own run and its control run.
+        self.assertEqual(2 * bead_judge.SUITE_OUTPUT_LIMIT, publisher.INTEGRATION_LIMIT)
+        # Whatever the publisher can accept fits in a judgement, which reads four commits in full
+        # (a commit, a tree and a blob for each path) and the commit objects between them.
+        largest = (4 * (2 + publisher.MAX_PATHS) + publisher.MAX_COMMITS) * publisher.TEXT_LIMIT
+        self.assertLessEqual(largest, bead_judge.STORE_LIMIT)
+
+    def test_commits_that_hold_too_much_in_all_are_refused(self):
+        # Each file is within the limit. Together they would fill the judge's memory and its scratch space.
+        files = {f'notes/{n:03}.txt': f'{n:03}'.encode() * 20000 for n in range(140)}
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], files)
+        self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent', 'object-size: the commits hold more than',
+                     'infrastructure')
 
     def test_tree_that_repeats_a_directory_is_refused(self):
         # Three small objects name 40,000 files.

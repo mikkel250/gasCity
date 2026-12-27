@@ -36,7 +36,7 @@ The command prints one JSON object.
 
 **Git.** Objects are read by hash through an empty scratch repository and hashed again, starting from the commit ID. The target repository's config, attributes, hooks, grafts and replace refs are never loaded. Each run uses a fresh export whose paths and blob hashes match the commit.
 
-**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 8 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths.
+**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 64 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths. The judge has one size limit of its own: the objects a judgement reads (the base, the parent, the test commit and the commit) may hold 8 MiB in all (`object-size`). That is more than the publisher lets four commits hold, and it bounds the judge's memory and scratch space. A suite may write 512 KiB of test events, half of what the publisher allows for its two runs.
 
 **Red**
 

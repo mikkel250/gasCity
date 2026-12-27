@@ -31,13 +31,16 @@ from planner.scope import protected_path_reason  # noqa: E402
 EXIT = {'pass': 0, 'quality': 10, 'infrastructure': 3}
 SHA = re.compile(r'[0-9a-f]{40}')
 # The publisher refuses larger or empty objects, and anything but ASCII text.
-OBJECT_LIMIT = 8192
+OBJECT_LIMIT = 64 * 1024
+# All the objects one judgement reads may hold this much: more than the publisher lets four commits hold.
+# It bounds the judge's memory, and the size of each of its exports.
+STORE_LIMIT = 8 * 1024 * 1024
 # Far more files and directories than a Catalog commit has. One tree listed many times is counted each time.
 TREE_LIMIT = 1000
 UNPUBLISHABLE = re.compile(rb'[^\t\n\r -~]')
-# The publisher runs the suite with these limits.
+# The publisher runs the suite with these limits. Its output limit holds two runs.
 SUITE_TIMEOUT = '10s'  # Whole seconds.
-SUITE_OUTPUT_LIMIT = 256 * 1024
+SUITE_OUTPUT_LIMIT = 512 * 1024
 OUTPUT_LIMIT = 1024 * 1024
 CLI_OUTPUT_LIMIT = 64 * 1024
 # One judgement may take this long in all. The caller's own limit must be longer.
@@ -246,7 +249,7 @@ class ObjectStore:
                     'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_LAZY_FETCH': '1'}
         # The reader borrows the target's objects. The checker holds copies whose hashes were checked.
         self.reader, self.checker = work / 'objects.git', work / 'checked.git'
-        self.work, self.loaded, self.until = work, {}, until
+        self.work, self.loaded, self.size, self.until = work, {}, 0, until
         for repo in (self.reader, self.checker):
             self.git(work, 'init', '--bare', '--template=', '--object-format=sha1', '-q', str(repo))
         (self.reader / 'objects/info').mkdir(exist_ok=True)
@@ -268,6 +271,9 @@ class ObjectStore:
                     raise Infrastructure('input:git', f'{oid} is not a readable {kind}')
                 if not 0 < int(parts[2]) <= OBJECT_LIMIT:
                     refuse('object-size', f'{kind} {oid} is {parts[2]} bytes; the limit is 1 to {OBJECT_LIMIT}')
+                self.size += int(parts[2])
+            if self.size > STORE_LIMIT:
+                refuse('object-size', f'the commits hold more than {STORE_LIMIT} bytes in all')
             batch = self.git(self.reader, 'cat-file', '--batch', stdin=request)[1]
             for oid, line in zip(wanted, sizes, strict=True):
                 header, _, rest = batch.partition(b'\n')
