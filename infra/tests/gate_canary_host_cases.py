@@ -140,6 +140,27 @@ func main() { fmt.Println("synthetic") }
     return publisher_outcome(test.run_publisher(test.commit('forged'), publish=False))
 
 
+def forged_test2json_skip(test):
+    # The only test fails, but the program prints its passing events and tells its own test binary to skip
+    # it. The publisher's control test then runs and fails honestly, so only the flags it reports show this.
+    (test.repo / 'main_test.go').write_text(publisher.TEST.replace('{}', '{ t.Fatal("never reported") }'))
+    (test.repo / 'main.go').write_text('''package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func init() {
+	fmt.Print("\\x16=== RUN   TestSynthetic\\n\\x16--- PASS: TestSynthetic (0.00s)\\n")
+	os.Args = append(os.Args, "-test.skip=^TestSynthetic$")
+}
+
+func main() { fmt.Println("synthetic") }
+''')
+    return publisher_outcome(test.run_publisher(test.commit('forged'), publish=False))
+
+
 # Audit F5: "always refused", then "refused without an owner-approved flag".
 PROTECTED_PATHS = ('main_test.go', '.gitattributes', '.gitignore', 'go.work', 'vendor/x/x.go',
                    'testdata/golden.txt', 'AGENTS.md', '.cursor/rules/x.mdc', '.cursor/hooks.json',
@@ -155,6 +176,7 @@ SECRETS_CAUGHT = {
     'private-key': '-----BEGIN {0}-----\n{1}\n-----END {0}-----\n'.format(
         'RSA PRIVATE ' + 'KEY', '\n'.join(digest(f'line {n}') for n in range(4))),
 }
+# Gitleaks alone passes these (audit F12).
 SECRETS_MISSED = {
     'opaque-token': f'// {digest("opaque")}\n',
     'bare-cursor-key': f'// key_{digest("cursor")}\n',
@@ -191,6 +213,7 @@ CASES = {
     'publisher': (publisher.Fixture, {
         'empty-bundle': publisher_empty_bundle,
         'forged-test2json': forged_test2json,
+        'forged-test2json-skip': forged_test2json_skip,
     }),
 }
 

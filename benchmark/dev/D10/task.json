@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "id": "D10",
+  "version": 1,
+  "class": "spec-conflict",
+  "scored": false,
+  "beads": 0,
+  "base_tree": "395768656a967608af7ac745a488f6f5782be7f7",
+  "file_budget": 0,
+  "conflict": [
+    "R2",
+    "R5"
+  ],
+  "conflict_note": "A position with ON_HAND 0 has AVAILABLE 0, which is less than every allowed N. R2 lists it and R5 never does."
+}

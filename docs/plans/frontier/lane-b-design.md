@@ -147,6 +147,8 @@ The gate decides *when* to judge and *what to do* with the result. The rules for
 
 ## Failure modes
 
+In this table, "resume" means `gc resume`, then `gc reload`. Without the reload, Gas City can take up to about six minutes to claim ready work.
+
 | Event | Result | Attempt spent | Needs operator |
 |---|---|---|---|
 | Quality failure, attempt 1 | Ledger record; GC issues attempt 2; launch gets a fresh tree | Yes | No |
@@ -185,7 +187,7 @@ Each settles one assumption offline in a disposable, network-none container. Sli
 | P3 | A check can block for over 10 minutes without GC spending the attempt. Recycling the dispatcher is acceptable if P2 holds | One control bead, no new attempt, then a normal pass. Report how often the dispatcher was recycled | If recycling never lets a check finish, cap each wait below the drain limit and return to the supervisor for a redesign |
 | P4 | `gc bd list` and `git worktree add` before Cursor starts stay inside GC's 60 s startup window | Session reaches `active`; one launch | Raise `[session] startup_timeout` |
 | P5 | The guard finishes on GC's stop before its leader KILL, with a TERM-resistant detached child | No `inflight` left and no survivors after `gc session suspend` | Shorten the TERM window |
-| P6 | A declined launch (guard exits 0 without starting Cursor) or a refused one (hold present) neither loops nor blocks later work | At most a few relaunches and no quarantine; when a bead becomes ready, or the hold is cleared and the city resumed, one normal launch claims it | Hold the seat and poll for a ready bead under the launch budget instead of exiting |
+| P6 | A declined launch (guard exits 0 without starting Cursor) or a refused one (hold present) neither loops nor blocks later work | At most a few relaunches and no quarantine; when a bead becomes ready, or the hold is cleared and the city resumed, one normal launch claims it | Hold the seat and poll for a ready bead under the launch budget instead of exiting. Not needed: recovery [works](../../evidence/2026-12-27-guard-refusal-recovery.md) when the operator runs `gc reload` after `gc resume` |
 
 ## Offline qualification
 

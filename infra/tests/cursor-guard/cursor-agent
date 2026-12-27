@@ -1,5 +1,9 @@
 #!/usr/bin/python3 -I
-"""Finite fake lifecycle tree. No account, agent or worktree operations."""
+"""Finite fake lifecycle tree. No account, agent or worktree operations.
+
+Installed as the Cursor CLI and as the Claude CLI. It reports the process name
+Gas City would see and the names, never the values, of credential variables.
+"""
 import json
 import os
 from pathlib import Path
@@ -8,14 +12,24 @@ import sys
 from time import monotonic
 
 state = Path('/factory/city/.gc/runtime/cursor-guard')
+CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')
+
+
+def identity():
+    return dict(comm=Path('/proc/self/comm').read_text().strip(),
+                credentials=sorted(set(CREDENTIALS) & os.environ.keys()))
+
+
 if sys.argv[1:] in (['--help'], ['--version']):
     assert not (state / 'inflight').exists()
+    print(json.dumps(identity()))
     sys.exit(0)
 
 
 def emit(name, **details):
     with Path('/tmp/events').open('a') as out:
-        print(json.dumps(dict(name=name, pid=os.getpid(), sid=os.getsid(0), at=monotonic(), **details)), file=out)
+        print(json.dumps(dict(name=name, pid=os.getpid(), sid=os.getsid(0), at=monotonic(),
+                              **identity(), **details)), file=out)
 
 
 def linger(name):
@@ -59,6 +73,11 @@ if case == 'term-failure':
         signal.pause()
 if case == 'abandoned':
     linger('ready')
+if case == 'drained':
+    # Work is done and the drain acknowledged, but the CLI stays at its prompt.
+    emit('ready')
+    while True:
+        signal.pause()
 intermediate = os.fork()
 if not intermediate:
     emit('intermediate')

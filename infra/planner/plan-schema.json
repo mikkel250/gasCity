@@ -1,0 +1,46 @@
+{
+  "schema": 2,
+  "status": "ready | blocked",
+  "spec_sha256": "filled and checked by the runner",
+  "base_commit": "filled and checked by the runner",
+  "questions": [
+    {"requirements": ["R2", "R5"], "question": "string", "choices": ["string", "string"]}
+  ],
+  "decisions": ["string"],
+  "beads": [
+    {
+      "id": "B2",
+      "title": "string",
+      "needs": ["B1"],
+      "files": [{"path": "dir/name.go", "action": "create | modify"}],
+      "test_files": ["dir/name_test.go"],
+      "cli_changes": [],
+      "criteria": [
+        {"id": "B2.1", "requirements": ["R3"], "given": "string", "expect": "string"}
+      ],
+      "red": {"tests": ["TestName"], "missing_symbols": ["Type.Method"]},
+      "consumes": [{"from": "B1", "package": "dir", "declaration": "func Name(value Type) Result"}],
+      "produces": [{"package": "dir", "declaration": "func (t *Type) Method(value Type)"}],
+      "reads": [{"path": "dir/name.go", "symbols": ["Type", "Name"]}],
+      "keep": ["string"],
+      "traps": ["string"]
+    },
+    {
+      "id": "B3",
+      "title": "string",
+      "needs": ["B2"],
+      "files": [{"path": "main.go", "action": "create | modify"}],
+      "test_files": ["flag_test.go"],
+      "cli_changes": [["--flag"]],
+      "criteria": [
+        {"id": "B3.1", "requirements": ["R3"], "given": "string", "expect": "string"}
+      ],
+      "red": {"tests": ["TestFlag"], "missing_symbols": []},
+      "consumes": [{"from": "B2", "package": "dir", "declaration": "func (t *Type) Method(value Type)"}],
+      "produces": [],
+      "reads": [{"path": "dir/name.go", "symbols": ["Type", "Type.Method"]}],
+      "keep": ["string"],
+      "traps": ["string"]
+    }
+  ]
+}

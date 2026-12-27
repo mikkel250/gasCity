@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "status": "reviewed | cannot_review",
+  "status_reason": "string, empty when reviewed",
+  "coverage": [
+    {"requirement": "R3", "result": "met | not_met | not_shown", "code": "internal/ledger/hold.go:41", "test": "TestHoldExpiry or empty"}
+  ],
+  "findings": [
+    {
+      "id": "F1",
+      "title": "Hold is still active at its expiry instant",
+      "severity": "P0 | P1 | P2 | P3",
+      "confidence": 50,
+      "requirement": "R3",
+      "file": "internal/ledger/hold.go",
+      "line": 41,
+      "evidence": {"source": "diff | code | test | spec | plan", "file": "internal/ledger/hold.go", "quote": "exact text"},
+      "failure": {"input": "string", "actual": "string", "expected": "string"},
+      "repro": {"args": ["balance"], "stdin": "...", "exit": 0, "stdout": "...", "stderr": ""},
+      "fix_complexity": "Routine | Complex | Difficult",
+      "specific_fix": "string or empty"
+    }
+  ]
+}
+
+"repro" may be null. Its "exit", "stdout" and "stderr" are the expected results.
+"confidence" accepts only 50, 75 or 100.

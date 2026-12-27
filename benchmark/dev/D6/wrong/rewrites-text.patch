@@ -1,0 +1,26 @@
+diff --git a/internal/render/csv.go b/internal/render/csv.go
+index 7d6289e..569bd52 100644
+--- a/internal/render/csv.go
++++ b/internal/render/csv.go
+@@ -20,16 +20,17 @@ func ReportCSV(w io.Writer, rows []query.ReportRow) {
+ 		if row.Adjusted.Sign() > 0 {
+ 			adjusted = "+" + adjusted
+ 		}
+-		// Only notes are free text, so only they can need quoting.
+ 		fmt.Fprintf(w, "%s,%s,%s,%s,%s,%s,%s,%s\n",
+-			row.Period, row.SKU, row.Ref, row.Received, row.Shipped, adjusted, row.Moved,
++			row.Period, row.SKU, csvField(row.Ref), row.Received, row.Shipped, adjusted, row.Moved,
+ 			csvField(strings.Join(row.Notes, NotesSeparator)))
+ 	}
+ }
+ 
+-// csvField quotes a field that contains a comma.
++// csvField quotes a field that contains a comma or a line break. Double
++// quotes become apostrophes so that a field never contains one.
+ func csvField(field string) string {
+-	if !strings.Contains(field, ",") {
++	field = strings.ReplaceAll(field, `"`, "'")
++	if !strings.ContainsAny(field, ",\r\n") {
+ 		return field
+ 	}
+ 	return `"` + field + `"`

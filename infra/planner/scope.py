@@ -5,11 +5,15 @@ import unicodedata
 
 
 PROTECTED_PATH_FLAGS = frozenset({'dependencies', 'secrets-env', 'ci-infra'})
-ALWAYS_PROTECTED = frozenset({
-    '.git', '.gitattributes', '.gitmodules', '.gitignore', 'testdata', 'vendor',
+# Names an agent CLI loads as its own configuration or instructions, compared as normalized_parts.
+AGENT_CONFIGURATION = frozenset({
     '.cursor', '.cursorrules', '.cursorignore', '.agents', '.claude', '.codex', '.grok', '.pi',
-    '.beads', '.gc', 'agents.md', 'claude.md', 'claude.local.md', 'city', 'profiles',
+    'agents.md', 'claude.md', 'claude.local.md',
 })
+ALWAYS_PROTECTED = AGENT_CONFIGURATION | {
+    '.git', '.gitattributes', '.gitmodules', '.gitignore', 'testdata', 'vendor',
+    '.beads', '.gc', 'city', 'profiles',
+}
 CONTAINER_FILE = re.compile(
     r'(?:[^/]*[._-])?compose(?:[._-][^/]*)?\.ya?ml'
     r'|(?:[^/]*[._-])?(?:dockerfile|containerfile)(?:[._-][^/]*)?',

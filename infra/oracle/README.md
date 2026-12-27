@@ -135,12 +135,127 @@ not evidence of gate provenance, oracle acceptance, or authorization to
 publish. Run the evaluator separately against the bundle and the same two SHAs.
 Set `DOCKER_CONTEXT` to the export context if it differs from your default.
 
+## Held-out suite
+
+Nobody reads the held-out suite: not the operator, not a model, not a log.
+Generate it once, outside the checkout, and keep only what the command prints:
+
+```sh
+mkdir -p -m 700 ~/.local/state/gascity/oracle
+python3 -I infra/oracle/catalog_suite.py generate ~/.local/state/gascity/oracle/"$name".json
+```
+
+The generator draws 24 cases from system randomness. There is no seed to keep or
+leak, so a suite can't be rebuilt. It works out the expected results from its own
+model of the [Catalog spec](../planner/specs/catalog-batch-v1.md), which shares no
+code with the fixture implementation. It creates the file with mode `0600`,
+refuses an existing path or one inside the checkout, and prints one line: the case
+count and the SHA-256. Record the digest in the approved plan record; that is the
+value `--suite-sha256` expects.
+
+Every suite has the same kinds of case with different values: legacy valid and
+invalid codes, usage errors, near-miss spellings of `--batch` and `--help`, help,
+and batch input that is empty, valid, CRLF, mixed, blank, unterminated, awkward to
+quote, and long.
+
+Qualify the suite before relying on it. This takes about five minutes:
+
+```sh
+python3 -I infra/oracle/catalog_suite.py qualify --suite-sha256 "$suite_sha256" "$suite"
+```
+
+Qualification never opens the suite. It commits the frozen seed, the known-good
+fixture implementation and a set of faulty ones
+(`infra/tests/catalog-batch/implementations.py`) to a temporary repository, then
+runs the evaluator above on each. The report names fixture faults and gives
+counts, never a case.
+
+| Reason | Exit | Meaning |
+|---|---|---|
+| `qualified` | 0 | The known-good implementation passes, the unchanged seed gives a wrong answer (so the base check above will pass), and every faulty implementation fails with a wrong answer |
+| `faults_uncaught` | 1 | `faults.uncaught` names the faulty implementations that passed |
+| `seed_passes` | 1 | The seed passes every case |
+| `reference_failed` | 1 | The known-good implementation gives a wrong answer. The generator's model and the fixture disagree; fix that before generating again |
+| `oracle_refused` | 3 | The evaluator could not judge, or a run ended some other way than a pass or a wrong answer. `reference` or `oracle_reasons` carries its reason, such as `suite_mismatch` or `case_timeout`. A timeout or a kill can come from a busy host: run it again |
+
+If a suite does not qualify, delete it and generate another; don't inspect it.
+The faulty implementations cover only what a run with arguments and finite input
+can show. A qualified suite is evidence against those faults, not proof of the
+spec.
+
+## Host diagnostics
+
+Two checks cover what the suite can't. Both take the exported bundle and the same
+two SHAs as the evaluator, run `go test` in a networkless, unprivileged container
+from the pinned image, and print one JSON report:
+
+```sh
+python3 -I infra/oracle/catalog_diagnostics.py test-quality "$bundle" "$trusted_base_sha" "$candidate_sha"
+python3 -I infra/oracle/catalog_diagnostics.py public-checks "$bundle" "$trusted_base_sha" "$candidate_sha"
+```
+
+**They are diagnostics, never gates.** Every report has `"gate": false`. Exit 0
+means the check ran, whatever it found; exit 3 means it could not run. Don't feed
+a report into acceptance, a retry or a publishing decision. Read it when judging
+the run's evidence. Keep the reports out of the factory, its prompts and its
+beads: they name faults the workers' tests missed, and the fixture implementations
+behind them are answers.
+
+The candidate's code and tests run in the same container that writes the results,
+so a hostile candidate can forge a report. Treat a clean report as information
+from an honest candidate, not as proof. Each `go test` run has its own temporary
+directory, which keeps honest tests from meeting each other's files and nothing
+more.
+
+`test-quality` asks whether the tests the workers wrote mean anything (audit F3).
+It takes the root-level `*_test.go` files the candidate added or changed since the
+base and runs them against the known-good fixture implementation and each faulty
+one, including faults only a failing stream or an open pipe can show. It reports:
+
+- `reference.tests_rejecting_reference`: tests that fail on a correct
+  implementation. Either the test is wrong or it demands more than the spec.
+- `reference.tests_unfinished`: tests that started on the known-good
+  implementation and never reported: they hung until the 60-second limit or
+  ended the test process. `reference.tests_not_run` names declared tests that
+  never started, such as those queued behind a hung one.
+- `faults.uncaught`: faulty implementations no test caught. Only a test that
+  passes on the known-good implementation counts, and each of those ran to an end.
+- `faults.inconclusive`: runs that timed out or broke, and runs where no such
+  test failed but one hung or never started. That test may have caught the fault.
+
+A hanging test costs a minute per run it hangs in, so a report can take about
+ten minutes instead of one.
+
+Reason `tests_do_not_run_with_reference` means the tests don't compile or start
+against the known-good implementation; `files_not_running_alone` names the files
+responsible. `no_worker_tests` (exit 3) means the candidate changed no root-level
+test file.
+
+`public-checks` covers reader and writer failures, which the evaluator can't see
+because it only passes arguments and finite input. It removes every test file
+from the candidate, adds the public C2 to C6 fixture tests, and reports
+`tests.failed` and `tests.not_run`. Those tests inject a failing reader and
+failing writers, and hold a pipe open for `--help`. Reason
+`candidate_does_not_build_with_fixture_tests` means the candidate lacks the
+functions the spec names, or doesn't compile. `fixture_tests_did_not_run` means
+it built and then ended before any test started, as a panic in `init` does. A
+fixture test that hung is listed under `tests.not_run`.
+
+Both refuse the same bundle problems as the evaluator (`invalid_bundle`,
+`sha_mismatch`, `not_descendant`, `no_change`, `unsupported_tree`).
+
 ## Synthetic canaries
 
 ```sh
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_oracle.py -v
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_export.py -v
+CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_suite.py -v
+CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_diagnostics.py -v
 ```
+
+The suite tests generate a suite for each test in a temporary directory and never
+use the real one. With Docker they take about ten minutes; without it they still
+compare the generator's model with the fixture implementation if Go is installed.
 
 These use temporary Git repos, runner containers and synthetic archives;
 they do not use factory volumes or hidden cases. They cover the control, a no-op

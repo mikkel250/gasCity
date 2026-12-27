@@ -13,19 +13,29 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 25, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 26, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
 | 1 | Done. The keeper experiments are stopped, and [PR #54](https://github.com/mikkel250/gasCity/pull/54) is closed unmerged |
 | 3 (S3) | Merged in [PR #55](https://github.com/mikkel250/gasCity/pull/55) |
+| 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal now [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) with `gc resume`, then `gc reload`; slice 2 still needs the end-to-end check |
 | 4 (W1) | Merged in [PR #58](https://github.com/mikkel250/gasCity/pull/58): [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. |
 | 7 (W5 part 1) | Canary command for today's gates implemented; see the [results, open cases and gaps](../../evidence/2026-12-23-gate-canaries.md) |
 | 6 (W2) | Built: [bead judge](../../../infra/bead_judge/README.md). Not installed; slice 2 calls it. Host merge under the temporary exception |
-| 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal recovery is unproven: after clearing the hold and resuming, ready work wasn't claimed within 180 s. The owner merged slice 1 first, so its recovery or the design's P6 fallback must be qualified before slice 3 installs the guard; slice 2 still needs the end-to-end check |
-| 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. Its recovery after a refused launch (P6) is still unqualified |
+| 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. It [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) after a refused launch (P6) |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
+| 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. The live call is documented and not yet run |
+| 13 (W8) | Merged in [PR #74](https://github.com/mikkel250/gasCity/pull/74): suite generator, qualification, `test-quality` and `public-checks`. The real held-out suite was generated and qualified on December 26; its [digest and result](../../evidence/2026-12-26-held-out-suite.md) go into the approved plan record when a plan is accepted |
+| 6 (W2) | Bead judge open in [PR #69](https://github.com/mikkel250/gasCity/pull/69). Five fix rounds done. The final cross-family review found 2 P1 and 9 P2, so fixing stopped under the agreed stop rule until the owner decides how to proceed |
+| 8 (Lane B slice 2) | Finished on `feat/lane-b-slice-2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
+| 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). Catalog publishing stays refused until the owner creates the fork and a further PR records its ID |
+| 11 (A2) | Host lineage verifier finished on `feat/gate-audit-a2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
+| 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
+| 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |
+| G8 (Restart script) | Merged in [PR #73](https://github.com/mikkel250/gasCity/pull/73). It resumes nothing until the operator writes `STATE_DIR/same-account-PROVIDER` |
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
+| H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
 | H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
 | All others | Not started |
 
@@ -62,7 +72,7 @@ Take the first item whose dependencies are met. Run at most three writers at onc
 
 **Critical path:** 4, 6, 8, 14, 15, 16, 17, 19.
 
-**P6 refusal recovery is unqualified.** Qualify clear-and-resume recovery with the merged guard, or adopt the design's P6 fallback, before slice 3 installs it; slice 2 still needs an end-to-end check. If P1 or P2 fails in later verification, don't start slice 2; apply the design fallback and record the choice there.
+**P6 refusal recovery is qualified offline.** The merged guard [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) when the operator clears the hold, then runs `gc resume` and `gc reload`. The P6 fallback is not needed; slice 2 still needs an end-to-end check. If P1 or P2 fails in later verification, don't start slice 2; apply the design fallback and record the choice there.
 
 All owner-merge PRs and item 13 get a `--full` review. Pass `--author-family` for whichever family wrote the change, so the other one reviews it.
 
@@ -103,7 +113,7 @@ How to run it:
 - Work without check-ins. Don't stop to report progress or wait for "proceed". Waiting for a review or a worker is not a stopping point: wait for it, handle the result and continue.
 - An unmerged owner-merge PR doesn't block the items that depend on it unless README.md says "merged". Branch from it, then rebase and rerun the affected checks after I merge.
 - When my merges are all that blocks you, first finish everything else that can proceed, then give me one list of PRs in merge order, one line each.
-- P6 refusal recovery is unqualified. Qualify clear-and-resume recovery with the merged guard, or adopt the design's P6 fallback, before slice 3 installs it; slice 2 still needs an end-to-end check. If P1 or P2 fails, hold slice 2, apply the design's fallback, and consult the reviewer before building it.
+- P6 refusal recovery is qualified offline: clear the hold, then `gc resume`, then `gc reload`. Slice 2 still needs an end-to-end check. If P1 or P2 fails, hold slice 2, apply the design's fallback, and consult the reviewer before building it.
 - Reviews: pass --skip grok to review-pr, and hold the testing-review trial, until W10 ends. Pass --author-family openai when Astra wrote any of the change.
 - GitHub: the active gh account is mikkel250-alt, which is read-only here. Use the stored mikkel250 login per command (GH_TOKEN=$(gh auth token -u mikkel250)), and don't switch accounts or print the token.
 - Docker Desktop may be stopped. You may start it.

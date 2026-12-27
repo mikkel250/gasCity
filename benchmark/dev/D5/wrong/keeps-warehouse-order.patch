@@ -1,0 +1,25 @@
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 2907f4b..20c4472 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -216,7 +216,7 @@ func (l *Ledger) Positions() []Row {
+ }
+ 
+ // Journal returns one entry per position change in time order. Entries at the
+-// same instant are ordered by SKU, warehouse and kind, so that the result
++// same instant are ordered by SKU and warehouse, so that the result
+ // does not depend on how the log was written.
+ func (l *Ledger) Journal() []Entry {
+ 	entries := append([]Entry(nil), l.journal...)
+@@ -228,10 +228,7 @@ func (l *Ledger) Journal() []Entry {
+ 		if a.SKU != b.SKU {
+ 			return a.SKU < b.SKU
+ 		}
+-		if a.Warehouse != b.Warehouse {
+-			return a.Warehouse < b.Warehouse
+-		}
+-		return a.Kind < b.Kind
++		return a.Warehouse < b.Warehouse
+ 	})
+ 	return entries
+ }
