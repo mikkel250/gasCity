@@ -19,8 +19,10 @@ type result struct {
 	Package string   `json:"package,omitempty"`
 	Symbols []string `json:"symbols"`
 	// Unstubbable marks a declaration that the bead judge could write no zero-value stub of.
-	Unstubbable bool   `json:"unstubbable,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Unstubbable bool `json:"unstubbable,omitempty"`
+	// TypedConstant marks a constant declaration that states a type, which the bead judge cannot check.
+	TypedConstant bool   `json:"typed_constant,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 func receiverName(expr ast.Expr) string {
@@ -96,6 +98,15 @@ func unstubbable(decl ast.Decl) bool {
 	})
 }
 
+// typedConstant reports whether decl gives any of its constants a type. A constant that repeats
+// such a line has no value, and unstubbable reports it.
+func typedConstant(decl ast.Decl) bool {
+	group, ok := decl.(*ast.GenDecl)
+	return ok && group.Tok == token.CONST && slices.ContainsFunc(group.Specs, func(spec ast.Spec) bool {
+		return spec.(*ast.ValueSpec).Type != nil
+	})
+}
+
 func inspect(req request) result {
 	var input any
 	if req.Path == "" {
@@ -117,7 +128,8 @@ func inspect(req request) result {
 			return result{Error: "function and method declarations must not have a body"}
 		}
 	}
-	return result{Package: file.Name.Name, Symbols: names, Unstubbable: req.Path == "" && unstubbable(file.Decls[0])}
+	return result{Package: file.Name.Name, Symbols: names, Unstubbable: req.Path == "" && unstubbable(file.Decls[0]),
+		TypedConstant: req.Path == "" && typedConstant(file.Decls[0])}
 }
 
 func main() {

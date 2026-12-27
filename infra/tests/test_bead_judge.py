@@ -1007,11 +1007,12 @@ class GreenRules(JudgeCase):
             '\nvar Limit int = 9\n\nconst Label = "tally"\n'
             '\ntype Counter int\n\ntype Pause time.Duration\n\ntype Score Counter\n\ntype Marker struct{}\n'
             '\ntype Source interface {\n\tNext() string\n}\n\ntype Feed <-chan string\n'
-            # Code written for an int constant compiles with an untyped one whose default type is int.
-            '\nconst Ceiling uint64 = 8\n\nconst Width = 4\n')
+            '\nconst Ceiling uint64 = 8\n\nconst Width int = 4\n')
 
         def green(code):
-            return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
+            # Preflight refuses a typed constant, because the judge takes const Width = 4 for the planned one.
+            with any_plan_shape():
+                return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
         # A struct may gain fields.
         self.assertEqual(green(good)['result'], 'pass')
         # Go 1.27 lets Tally{Count: 1} set a field promoted from an embedded struct, but not through a pointer.
@@ -1035,8 +1036,8 @@ class GreenRules(JudgeCase):
             ('channel-direction', 'type Feed <-chan string', 'type Feed chan string'),
             # n := Ceiling would be an int, and a call that takes a uint64 would not compile.
             ('untyped-constant-for-a-typed-one', 'const Ceiling uint64 = 8', 'const Ceiling = 8'),
-            ('constant-of-another-type', 'const Width = 4', 'const Width int64 = 4'),
-            ('untyped-constant-of-another-kind', 'const Width = 4', 'const Width = 4.0'),
+            ('constant-of-another-type', 'const Width int = 4', 'const Width int64 = 4'),
+            ('untyped-constant-of-another-kind', 'const Width int = 4', 'const Width = 4.0'),
         ):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
@@ -1505,6 +1506,10 @@ class Inputs(JudgeCase):
         def change(plan):
             for bead in plan['beads']:
                 for item in bead['produces'] + bead['consumes']:
+            ('typed-constant', produce('const Width int = 4', ['Width']), 'C2: the bead judge cannot tell the typed constant'),
+            # C1 passed both stages under this plan, and then no C2 commit could: its parent held the name.
+            ('test-name-of-an-earlier-bead', produce('type TestCatalogC1 struct{}', ['TestCatalogC1']),
+             "C2: produces cannot declare 'TestCatalogC1', which is the name of a planned test"),
                     if 'readRecords' in item['declaration']:
                         item['declaration'] = 'func readRecords(input nowhere.Reader) ([]string, error)'
         self.infrastructure('infra:gosource', plan=self.plan(change))

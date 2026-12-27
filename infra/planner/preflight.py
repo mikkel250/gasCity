@@ -422,7 +422,7 @@ def cli_changes(value, bead_id):
     return values
 
 
-def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols):
+def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, test_names):
     """Return why the bead judge could not judge this bead fairly, or None.
 
     Every plan shape the judge refuses is listed here and nowhere else. The judge reads the list
@@ -431,6 +431,7 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols):
     in_base holds (symbol, path) for each produced symbol the base declares, and sourceless the
     packages of this bead's missing symbols that have no Go file before the bead. produced holds
     the parser's finding for each item of produces, and new_symbols the produced names the base lacks.
+    test_names holds the planned test names of every bead.
     """
     if len(bead['cli_changes']) > 1:
         # At red every declared list is still unimplemented, so a test of one list hides a
@@ -464,11 +465,23 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols):
         # exclude its files or refuse its name as a package, and a test must import what is not there yet.
         # A bead that produces in a package has a Go file there, so this refuses every other package too.
         return f'Catalog code stays in the root package, so the plan cannot have {outside[0]!r}'
+    if ignored := [path for path in paths if path.endswith('.go') and path.startswith(('_', '.'))]:
+        # Go builds no such file, and the judge may write its stubs in a Go file that the bead creates.
+        return f'Go ignores a file whose name begins with "_" or ".", so the plan cannot have {ignored[0]!r}'
     for name in names:
         if is_repeatable_go_name(name):
             # Go lets a package declare these any number of times and never use one, so no check can find it.
             return f'produces cannot declare {name!r}, which the bead judge has no way to check'
+        if name in test_names:
+            # The judge reserves a planned test name for its test file and a produced name for its bead, in one
+            # package. Whichever commit came first, the other bead could not pass.
+            return f'produces cannot declare {name!r}, which is the name of a planned test'
     for item, found in zip(bead['produces'], produced, strict=True):
+        if found.get('typed_constant'):
+            # The judge compares types through a variable, where an untyped constant takes its default type. So
+            # it accepts const Width = 4 for const Width int = 4, and code written to the plan may not compile.
+            return (f'the bead judge cannot tell the typed constant in {item["declaration"]!r} from an untyped one; '
+                    'plan the constant without a type')
         if found.get('unstubbable'):
             # At red the judge compiles the tests against zero values of what the bead produces.
             return (f'the bead judge can write no zero value of {item["declaration"]!r}; state the type of a variable, '
@@ -646,6 +659,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
         for symbol in parsed[path]['symbols']:
             base_declarations[directory_parts(path), symbol].append(path)
     planned_tests = defaultdict(set)
+    test_names = {name for bead in beads.values() for name in bead['red']['tests']}
     symbol_producers = {}
     producers = set()
     for bead in beads.values():
@@ -690,7 +704,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             if symbol not in new_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
         produced = [parsed['declaration', item['declaration']] for item in bead['produces']]
-        if reason := judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols):
+        if reason := judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, test_names):
             raise ValueError(f'{bead_id}: {reason}')
         for consumed in bead['consumes']:
             parent = consumed['from']

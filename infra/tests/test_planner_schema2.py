@@ -598,8 +598,10 @@ class PlannerSchema2Tests(unittest.TestCase):
         (self.checkout / 'pkg').mkdir()
         self.accept(self.draft(bead(path='pkg/caf\u00e9 new.go', produces=[
             {'package': 'pkg', 'declaration': item} for item in ('func init()', 'var _ int', 'const Size = 1 << 20',
-                                                                 'func caf\u00e9()', 'func Count() int')],
+                                                                 'func caf\u00e9()', 'func Count() int', 'const Width int = 4',
+                                                                 'type TestCaf\u00e9 struct{}')],
             red={'tests': ['TestCaf\u00e9'], 'missing_symbols': ['Count']})))
+        self.accept(self.draft(bead(path='pkg/_new.go')))
 
         # Each of these plans was accepted, and then no commit for the bead could pass red or green.
         def plan(produces=(), missing=(), tests=None, test_file=None, path=None, bead=1):
@@ -618,6 +620,9 @@ class PlannerSchema2Tests(unittest.TestCase):
         outside = 'C2: Catalog code stays in the root package, so the plan cannot have '
         unchecked = ', which the bead judge has no way to check'
         zero = '; state the type of a variable, and give a constant a literal value'
+        ignored = 'C2: Go ignores a file whose name begins with "_" or ".", so the plan cannot have '
+        typed = ' from an untyped one; plan the constant without a type'
+        test = ', which is the name of a planned test'
         for name, draft, reason in (
             ('directory', plan(path='internal/record-parser/parser.go'), f"{outside}'internal/record-parser/parser.go'"),
             ('directory-go-skips', plan(path='_extra/count.go'), f"{outside}'_extra/count.go'"),
@@ -638,14 +643,32 @@ class PlannerSchema2Tests(unittest.TestCase):
              'C2: the bead judge can write no zero value of'),
             ('unlisted-type', plan(['type Tally struct { Count int }', 'func (t *Tally) Add(code string) int'], ['Tally.Add']),
              "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
+            ('file-go-ignores', plan(path='_a.go'), f"{ignored}'_a.go'"),
+            ('hidden-file-go-ignores', plan(path='.a.go'), f"{ignored}'.a.go'"),
+            # Code written to the plan may hold n := Width + 0.0, which compiles only with an untyped Width.
+            ('typed-constant', plan(['const Width int = 4'], ['Width']),
+             f"C2: the bead judge cannot tell the typed constant in 'const Width int = 4'{typed}"),
+            ('typed-constant-in-a-group', plan(['const (\n\tWidth = 4\n\tDepth int = 2\n)'], ['Width', 'Depth']),
+             'C2: the bead judge cannot tell the typed constant in'),
+            ('typed-constant-that-follows-iota', plan(['const (\n\tFirst int = iota\n\tSecond\n)'], ['First', 'Second']),
+             'C2: the bead judge cannot tell the typed constant in'),
+            # C1 passed with its test, and then the parent of C2 held the name that C2 was to declare.
+            ('test-name-of-an-earlier-bead', plan(['type TestCatalogC1 struct{}'], ['TestCatalogC1']),
+             f"C2: produces cannot declare 'TestCatalogC1'{test}"),
+            ('test-name-of-a-later-bead', plan(['type TestCatalogC3 struct{}'], ['TestCatalogC3']),
+             f"C2: produces cannot declare 'TestCatalogC3'{test}"),
+            ('test-name-of-the-bead', plan(['var TestCatalogC4 int'], bead=3), f"C4: produces cannot declare 'TestCatalogC4'{test}"),
         ):
             with self.subTest(name):
                 self.reject(draft, reason, checkout=ROOT / 'pilot')
         for name, draft in (
             ('file-that-is-not-go', plan(path='notes/records.txt')),
-            ('stated-type-and-literals', plan(['var errStream error = errors.New("stream failed")', 'const Limit uint64 = 8',
-                                               'const Floor = -(1)', 'var Strict = !false'],
-                                              ['errStream', 'Limit', 'Floor', 'Strict'])),
+            ('stated-type-and-literals', plan(['var errStream error = errors.New("stream failed")', 'const Limit = 8',
+                                               'const Floor = -(1)', 'var Strict = !false', 'var Width int = 4'],
+                                              ['errStream', 'Limit', 'Floor', 'Strict', 'Width'])),
+            ('file-go-builds', plan(path='a_.go')),
+            ('file-that-is-not-go-and-begins-like-one-go-ignores', plan(path='_notes.txt')),
+            ('name-like-a-test-name', plan(['type TestCatalogC9 struct{}'], ['TestCatalogC9'])),
             ('every-new-symbol-listed', plan(['type Tally struct { Count int }', 'func (t *Tally) Add(code string) int'],
                                              ['Tally', 'Tally.Add'])),
             ('no-symbol-listed', plan(['type Tally struct { Count int }'], bead=3)),

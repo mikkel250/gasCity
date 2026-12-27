@@ -109,10 +109,13 @@ The judge handles a narrow kind of plan. Preflight refuses these shapes in a Cat
 - A produced `init`, and any produced name `_`. Go lets a package declare these any number of times, so nothing can check one.
 - A produced constant, or a variable without a type, whose value is absent or computed: `const Size = 1 << 20`, a constant that follows `iota`, `var errStream = errors.New("x")`. The judge can't write its zero value. State the variable's type, and give the constant a literal value.
 - `red.missing_symbols` that lists some of the bead's new produced symbols but not all of them.
+- A produced constant with a stated type, alone or in a group: `const Width int = 4`. The judge compares types through a variable, where an untyped constant takes its default type, so it would accept `const Width = 4`; then `n := Width + 0.0`, written to the plan, does not compile. Plan the constant without a type: `const Width = 4` is accepted.
+- A produced name that is the planned test name of any bead, the same bead included. The judge reserves the name for both, and one of the two beads could never pass.
+- A Go file whose name begins with `_` or `.`. Go ignores it, and the judge may write its stubs in a Go file that the bead creates.
 
 These findings of the final review stay open:
 
-- A constant planned without a type may have any type. One planned with a type must have exactly that type.
+- A constant planned without a type may have any type.
 - Test names are reserved in the package under test, even for a bead whose test will be in the external test package.
 - A scratch or tool path that holds a double quote still breaks the command that runs each test binary. A space is fine.
 - All the objects of one judgement may hold 8 MiB. The publisher has no such limit, but four commits it accepts hold less.
