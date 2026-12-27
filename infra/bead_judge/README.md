@@ -30,7 +30,7 @@ The command prints one JSON object.
 
 ## What it checks
 
-**Inputs.** The plan goes through [preflight](../planner/README.md) again, and the result is `input:plan` if it is refused. The judge has no rule of its own about which beads it can judge. `judge_refusal` in `preflight.py` lists them, for every bead of the plan and not only the one being judged, so a plan that preflight accepts is never refused later for its shape: at most one `cli_changes` list per bead; no `cli_changes` in a bead with `missing_symbols`; no missing symbol in a package that has no Go file before the bead; and no produced name that the base already declares. One plan fault still appears only at red, because preflight does not compile: planned declarations that do not compile together at the parent. That is `input:plan` too, and nobody is charged. The parent must be a short linear chain from the plan base.
+**Inputs.** The plan goes through [preflight](../planner/README.md) again, and the result is `input:plan` if it is refused. The judge has no rule of its own about which beads it can judge. `judge_refusal` in `preflight.py` lists them, for every bead of the plan and not only the one being judged, so a plan that preflight accepts is never refused later for its shape: at most one `cli_changes` list per bead; no `cli_changes` in a bead with `missing_symbols`; no missing symbol in a package that has no Go file before the bead; no produced name that the base already declares; and, in a Catalog plan, none of the shapes under [Accepted limits](#accepted-limits). One plan fault still appears only at red, because preflight does not compile: planned declarations that do not compile together at the parent. That is `input:plan` too, and nobody is charged. The parent must be a short linear chain from the plan base.
 
 **Time.** One judgement has 110 seconds in all, and running out is infrastructure (`infra:deadline`). The caller's own limit must be longer. Preflight's Go parser runs under that limit too: the judge starts it the way it starts every other tool.
 
@@ -40,7 +40,7 @@ The command prints one JSON object.
 
 **Red**
 
-1. One commit on the parent adds only the bead's test file. That file has exactly the planned tests, and no `TestMain`, `init`, `Skip` or test that always fails. Unless it is in the external test package (`package x_test`), it may not declare a name the plan gives to any bead's `produces` in that package (`red:produces-early`): Go would refuse the planned declaration beside it, and the author of that bead could not change an accepted test.
+1. One commit on the parent adds only the bead's test file. That file has exactly the planned tests, and no `TestMain`, `init`, `Skip` or test that always fails. Unless it is in the external test package (`package x_test`), it may not declare a name the plan gives to any bead's `produces` in that package, nor the name of another bead's planned test (`red:produces-early`): Go would refuse the planned declaration beside it, and the author of that bead could not change an accepted test. If the parent already declares one of this bead's planned names that way, the result is `input:parent`.
 2. The parent's suite is green, before the checks below and again after them. If not, the result is infrastructure (`red:parent-suite`, then `infra:control`). The parent must not already declare a name in `missing_symbols` (`input:parent`): an accepted commit added it too soon, and no test of it can fail first. Nor may a test file in the parent declare a name this bead produces (`input:parent`), for the reason in step 1.
 3. The submission either fails to compile, only on names in `missing_symbols` and only in the test file, or runs and fails. At least one of those names must be reported. Other errors on the line of a missing name are allowed, because the compiler adds them there, as in `must(readRecords(input))`; step 4 refuses any that remain. A package without tests, which go test names beside the errors, is not one. A bead cannot have a missing symbol in a package that it creates itself: the test would have to import a package that does not exist yet, and Go reports that instead of the missing name. Preflight refuses such a plan. If an earlier bead was to create the package and the parent lacks it, the result is `input:parent`, so no author is charged. If the parent lacks a name in `missing_symbols`, a test that compiles without it is refused (`red:missing-symbol-unused`): it can only be reading source text or older code.
 4. The tests run against zero-value stubs of the planned declarations. The stubs go in a file the bead creates in that package, if there is one, so a test that searches the source for a declaration finds it. The bead's other new files are created empty.
@@ -60,7 +60,7 @@ When the planned tests pass on the unchanged parent, the check is `red:test-pass
 **Green**
 
 1. One commit on `--test-commit` changes only declared files and deletes none. The test commit is itself one commit on the parent that adds only the test file, checked again here.
-2. Every declaration the plan says exists by now has the planned type (`green:produces`): the bead's own, and every other bead's that the parent already declares. A C4 commit may not change what C3 produced, even when every accepted test still compiles. If such a declaration is already wrong at the parent, the result is `input:parent` and nobody is charged. One generated file makes the comparison at both commits, and it must compile in the package. A function, method, variable or typed constant must have exactly the planned type. A struct may have more fields than planned, and a literal must be able to set the planned ones. Any other type must have the planned underlying type, so an interface has exactly the planned methods; an alias passes. A generic type or function is not checked. The list after these steps says what this refuses and what it lets through. A declaration the plan gives to another bead may not appear before that bead (`green:produces-early`): its test could then never fail first.
+2. Every declaration the plan says exists by now has the planned type (`green:produces`): the bead's own, and every other bead's that the parent already declares. A C4 commit may not change what C3 produced, even when every accepted test still compiles. If such a declaration is already wrong at the parent, the result is `input:parent` and nobody is charged. One generated file makes the comparison at both commits, and it must compile in the package. A function, method, variable or typed constant must have exactly the planned type. A struct may have more fields than planned, and a literal must be able to set the planned ones. Any other type must have the planned underlying type, so an interface has exactly the planned methods; an alias passes. A generic type or function is not checked. The list after these steps says what this refuses and what it lets through. A declaration the plan gives to another bead may not appear before that bead (`green:produces-early`): its test could then never fail first. The name of another bead's planned test is reserved the same way.
 3. The suite passes with no skips. Every planned test and every test at the parent has exactly one run event and one pass event, as the publisher requires. The tests may not create, change or remove a file in the checkout.
 4. A test that fails with a random message is added, and the suite must report exactly that failure.
 5. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. The invalid codes follow a rule, applied to one random valid code: each of its six positions is replaced in turn by each of 14 characters, removed, and doubled. The 14 are the characters on each side of both ends of `0-9`, `A-Z` and `a-z` (``/09:@AZ[`az{``), a dash and a space. So a validator that judges each position alone differs from the parent on at least one call if it is wrong about one of those characters at one position, or about the length by one character. A validator can still pass with a fault that needs two changed positions at once, or that concerns one character or one code outside that set: one that also accepts `AB-12x`, or refuses `QQ-500`. A few whole-code changes (lower case, no dash, surrounding whitespace, non-ASCII digits and letters) are tried as well, with no claim of a class. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls in all, or five times the parent's time if that is longer.
@@ -72,7 +72,7 @@ When the planned tests pass on the unchanged parent, the check is `red:test-pass
 - A type that is assignable to the planned one but not identical, such as `chan string` for a planned `<-chan string`.
 - A changed signature that every existing call still compiles with, such as one more variadic parameter.
 
-It lets through three changes that can break a later bead's code. Extra struct fields break unkeyed literals, comparisons and conversions of the struct. A struct planned without fields may be any type that takes `T{}`: a slice, a map or an array. An untyped constant may have any type.
+It lets through three changes that can break a later bead's code. Extra struct fields break unkeyed literals, comparisons and conversions of the struct. A struct planned without fields may be any type that takes `T{}`: a slice, a map or an array. A constant planned without a type may have any type.
 
 **Whose fault a failure is.** What a tool or a test prints never decides it. A failed build or test run counts against the commit only if the same step on the parent, run afterwards, succeeds:
 
@@ -99,6 +99,24 @@ Two costs remain. A machine fault that fails the commit's step, clears before th
 - **That there are no secrets.** The publisher's secret scan isn't available in the factory image, so a secret is found only at publication.
 
 The current publisher also refuses trees over 512 bytes and file names with digits. Those limits belong to its rehearsal target and would refuse the Catalog plan itself, so the judge doesn't copy them. W7 replaces them.
+
+## Accepted limits
+
+The judge handles a narrow kind of plan. Preflight refuses these shapes in a Catalog plan, when the plan is accepted and nobody can be charged. Plans for other bases keep them, and the judge doesn't read those.
+
+- A Go file outside the root package, and so any produced declaration outside it.
+- A path, a test name or a produced name that is not printable ASCII without spaces.
+- A produced `init`, and any produced name `_`. Go lets a package declare these any number of times, so nothing can check one.
+- A produced constant, or a variable without a type, whose value is absent or computed: `const Size = 1 << 20`, a constant that follows `iota`, `var errStream = errors.New("x")`. The judge can't write its zero value. State the variable's type, and give the constant a literal value.
+- `red.missing_symbols` that lists some of the bead's new produced symbols but not all of them.
+
+These findings of the final review stay open:
+
+- A constant planned without a type may have any type. One planned with a type must have exactly that type.
+- Test names are reserved in the package under test, even for a bead whose test will be in the external test package.
+- A scratch or tool path that holds a double quote still breaks the command that runs each test binary. A space is fine.
+- All the objects of one judgement may hold 8 MiB. The publisher has no such limit, but four commits it accepts hold less.
+- `judge.py` and its test module are long single files.
 
 ## Running it on the host
 
