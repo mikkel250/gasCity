@@ -19,7 +19,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# inside IMAGE SCRIPT [ARG]
+# inside IMAGE SCRIPT [ARG]. sh -e ignores a failure in "! command" and in all but the last command
+# of an && list, so each check in SCRIPT is one plain command.
 inside() {
     docker run --rm --network none --pull never --cap-drop ALL --security-opt no-new-privileges:true \
         --entrypoint sh "$1" -ec "$2" _ "${3:-}"
@@ -34,21 +35,25 @@ inside "$haiku" '
     test "$(jq -r "[.name, .provider.name, .provider.command] | join(\" \")" profiles/active.json)" = \
         "haiku-pilot-v1 claude /opt/factory/pilot-workflow/claude-guard"
     cmp -s pilot-workflow/claude-guard pilot-workflow/cursor-guard
-    test "$CLAUDE_CODE_EFFORT_LEVEL" = low && test "$DISABLE_AUTOUPDATER" = 1 && test "$(id -u)" = 10001
+    test "$CLAUDE_CODE_EFFORT_LEVEL" = low
+    test "$DISABLE_AUTOUPDATER" = 1
+    test "$(id -u)" = 10001
     grep -qx "\[providers.claude\]" city-template/city.toml
     grep -qx "provider = \"claude\"" city-template/agents/pilot-test-author/agent.toml
     grep -qx "provider = \"claude\"" city-template/agents/pilot-implementer/agent.toml
     # The pinned CLI runs as the factory user, through the guard name the profile gives it and no other.
     test "$(pilot-workflow/claude-guard --version)" = "$1 (Claude Code)"
-    ! pilot-workflow/cursor-guard --version >/dev/null 2>&1
+    if pilot-workflow/cursor-guard --version >/dev/null 2>&1; then exit 1; fi
 ' "$version" || fail "the Haiku image is not what haiku-pilot-v1 needs"
 # shellcheck disable=SC2016
 inside "$composer" '
     cd /opt/factory
     test "$(jq -r "[.name, .provider.name, .provider.command] | join(\" \")" profiles/active.json)" = \
         "composer-pilot-v2 cursor /opt/factory/pilot-workflow/cursor-guard"
-    test ! -e /opt/claude && test ! -e pilot-workflow/claude-guard && test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
-    ! grep -rq claude city-template/city.toml city-template/agents
+    test ! -e /opt/claude
+    test ! -e pilot-workflow/claude-guard
+    test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
+    if grep -rq claude city-template/city.toml city-template/agents; then exit 1; fi
     pilot-workflow/cursor-guard --version >/dev/null
 ' || fail "the default image is not the Composer image"
 
