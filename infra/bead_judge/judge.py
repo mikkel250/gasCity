@@ -494,8 +494,9 @@ class Judge:
         source fails again. program is where to write a single package's binary.
         """
         def attempt(tree, target=None):
-            # The go command exits 1 when the source does not build, and lists the errors.
-            return self.tool(self.go, *command, '-o', target or f'{self.scratch("built")}/', packages,
+            # The go command exits 1 when the source does not build, and lists the errors. Given a
+            # directory to write to, go build would skip every package that no program imports.
+            return self.tool(self.go, *command, '-o', target or os.devnull, packages,
                              check='infra:build', refusals=(1,), cwd=tree)
 
         built, first = attempt(source, program)

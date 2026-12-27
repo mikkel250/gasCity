@@ -186,6 +186,11 @@ def changed_plan(case, change):
     return path
 
 
+def any_plan_shape():
+    """Have preflight refuse no bead shape, to see what the judge itself does with a plan it should never be given."""
+    return mock.patch.object(bead_judge.preflight, 'judge_refusal', lambda *_: None)
+
+
 TIMEOUT = bead_judge.Binary('exit', 2, 10.0)
 KILLED = bead_judge.Binary('signal', 9, 0.1)
 
@@ -941,6 +946,23 @@ class GreenRules(JudgeCase):
             with self.subTest(name):
                 verdict = self.green('C4', {'batch.go': code.encode()}, on=red, parent=parent, test_commit=red)
                 self.refused(verdict, 'input:parent', 'earlier bead', 'infrastructure', 'runBatch')
+
+    def test_planned_declaration_in_a_package_no_program_imports_is_checked(self):
+        # Given a directory to write programs to, go build skips a package that main does not import.
+        def change(plan, declaration='func Count() int'):
+            bead = plan['beads'][1]
+            bead['files'].append({'path': 'extra/count.go', 'action': 'create'})
+            bead['produces'].append({'package': 'extra', 'declaration': declaration})
+        plan, batch = changed_plan(self, change), self.reference('C2', 'batch.go').encode()
+        count = b'package extra\n\nfunc Count() int {\n\treturn 1\n}\n'
+        with any_plan_shape():  # Catalog preflight refuses a package beside the root one.
+            self.refused(self.green('C2', {'batch.go': batch}, plan=plan), 'green:produces', detail='undefined: Count')
+            verdict = self.green('C2', {'batch.go': batch, 'extra/count.go': count}, plan=plan)
+            self.assertEqual((verdict['result'], verdict['check']), ('pass', 'green:pass'), verdict)
+            # The stubs are built the same way, so a plan whose declarations cannot compile is not blamed on the test.
+            broken = changed_plan(self, lambda plan: change(plan, 'func Count() nowhere'))
+            self.refused(self.red('C2', fixture_test('C2'), plan=broken), 'input:plan', 'do not compile', 'infrastructure',
+                         'undefined: nowhere')
 
     def test_produced_types_methods_and_values_must_match_the_plan(self):
         def change(plan):
