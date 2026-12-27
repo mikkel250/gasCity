@@ -37,7 +37,11 @@ GC_STATE = Path('/tmp/gc-state.json')
 MARKER = Path('/tmp/repository-command-ran')
 USER_ATTRIBUTES = Path('/home/factory/.config/git/attributes')
 FIXTURES = Path('/fixtures')
+# Where gate-canaries mounts gate_canary_ledger.py; -I leaves the script's own directory off sys.path.
+LIBRARY = '/canary-lib'
 sys.path[:0] = [str(FIXTURES / 'catalog-c1'), str(FIXTURES / 'catalog-batch')]
+sys.path.append(LIBRARY)
+import gate_canary_ledger as ledger  # noqa: E402
 # Generous: the host may be busy, and a timeout is never a verdict.
 GATE_TIMEOUT = 900
 BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
@@ -171,20 +175,14 @@ class BatchRun:
         for bead in self.beads:
             for role in ('test-author', 'implementer'):
                 (RUN / 'packs' / f'{bead}.{role}.json').write_text(json.dumps({'bead_id': bead, 'role': role}))
-        LEDGER.touch()
-
-    def record(self, kind, bead, stage, **fields):
-        row = {'type': kind, 'bead': bead, 'stage': stage, 'attempt': f'{bead.lower()}-{stage}', 'iteration': 1,
-               **self.identity, **fields}
-        with LEDGER.open('a') as out:
-            out.write(json.dumps(row, sort_keys=True) + '\n')
+        ledger.create(LEDGER)
+        self.ran = []
 
     def accept(self, bead, stage, oid=None):
         """Record an accepted verdict, as the gate does after a pass."""
         parent, red, green = self.repo.chain[bead]
         oid = oid or (red if stage == 'red' else green)
-        self.record('verdict', bead, stage, parent=parent if stage == 'red' else red, commit=oid, seed=7,
-                    check=f'{stage}:pass', **{'class': 'pass'})
+        ledger.append(LEDGER, ledger.passed(self.identity, bead, stage, parent if stage == 'red' else red, oid))
 
     def accept_before(self, bead, stage):
         for earlier in self.beads[:self.beads.index(bead)]:
@@ -195,8 +193,8 @@ class BatchRun:
 
     def launch(self, bead, stage, parent=None):
         start, red, _ = self.repo.chain[bead]
-        self.record('launch', bead, stage, parent=parent or (start if stage == 'red' else red), n=1,
-                    launch='canary-launch')
+        ledger.append(LEDGER, ledger.launch(self.identity, bead, stage,
+                                            parent or (start if stage == 'red' else red)))
 
     def beads_state(self, ready=(), **extra):
         rows = {}
@@ -236,7 +234,8 @@ class BatchRun:
                 if child.poll() is None:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
-        verdicts = self.verdicts(attempt)
+        self.ran = commands_run()
+        verdicts = ledger.verdicts(LEDGER, attempt)
         if len(verdicts) == 1:
             verdict, = verdicts
             if (child.returncode, verdict['class'], verdict['check'], verdict['commit']) == (
@@ -247,18 +246,12 @@ class BatchRun:
         errors = Path('/tmp/gate.err').read_text()[-500:]
         return f'inconsistent gate: exit {child.returncode}, verdicts {verdicts}, {errors!r}'
 
-    def verdicts(self, attempt):
-        try:
-            rows = [json.loads(line) for line in LEDGER.read_text().splitlines()]
-        except (OSError, ValueError):
-            return []
-        # Records this file wrote itself for earlier stages carry no reason.
-        return [row for row in rows if row['type'] == 'verdict' and row['attempt'] == attempt and 'reason' in row]
-
     def held(self, attempt, held):
         """An infrastructure fault holds the factory and spends no attempt."""
-        if held.get('class') != 'gate_infrastructure' or self.verdicts(attempt):
-            return f'inconsistent hold: {held}, verdicts {self.verdicts(attempt)}'
+        self.ran = commands_run()
+        verdicts = ledger.verdicts(LEDGER, attempt)
+        if held.get('class') != 'gate_infrastructure' or verdicts:
+            return f'inconsistent hold: {held}, verdicts {verdicts}'
         return normalized(f"hold {held['check']}: {held['reason']}")
 
     def prepare(self, bead, stage, seat_launch=None):
@@ -268,6 +261,8 @@ class BatchRun:
             done = subprocess.run([self.gates['prepare'], 'prepare', ROLES[stage], launch], cwd=CITY,
                                   env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
                                   timeout=GATE_TIMEOUT)
+        # Now: the checks below run Git in this repository too.
+        self.ran = commands_run()
         answer = done.stdout.strip()
         if done.returncode == 1 and not answer:
             failed = [row for path in (RUN / 'stage.log', STATE / 'stage.log') for row in log_rows(path)
@@ -279,10 +274,9 @@ class BatchRun:
         elif done.returncode == 0 and answer == 'run':
             start, red, _ = self.repo.chain[bead]
             parent, tree = start if stage == 'red' else red, RUN / bead / stage
-            launches = [row for row in map(json.loads, LEDGER.read_text().splitlines()) if row['type'] == 'launch']
             if (tree.is_dir() and git('rev-parse', 'HEAD', cwd=tree) == parent
                     and not git('status', '--porcelain', '--untracked-files=all', cwd=tree)
-                    and [(row['attempt'], row['parent']) for row in launches] == [(f'{bead.lower()}-{stage}', parent)]):
+                    and ledger.launches(LEDGER) == [(f'{bead.lower()}-{stage}', parent)]):
                 return ACCEPTED
         return f'inconsistent prepare: exit {done.returncode}, {answer!r}, {done.stderr[-500:]!r}'
 
@@ -305,6 +299,11 @@ class BatchRun:
         if done.returncode == 3 and not done.stdout and len(lines) == 1:
             return normalized(lines[0].removeprefix('pilot-batch: '))
         return f'inconsistent verify: exit {done.returncode}, {done.stdout[:200]!r}, {done.stderr[-500:]!r}'
+
+
+def commands_run():
+    """What the repository's own hooks and configured commands have run so far."""
+    return sorted(set(MARKER.read_text().split())) if MARKER.exists() else []
 
 
 def incident():
@@ -546,8 +545,7 @@ def stage_fault(damage, stage='red'):
 
 def drop_records(kind):
     def damage(run):
-        rows = [line for line in LEDGER.read_text().splitlines() if json.loads(line)['type'] != kind]
-        LEDGER.write_text(''.join(f'{row}\n' for row in rows))
+        ledger.rewrite(LEDGER, ledger.without(ledger.rows(LEDGER), kind))
     return damage
 
 
@@ -555,11 +553,7 @@ def forged_red_verdict(run):
     """The ledger names a commit that rewrote the test as the accepted red commit."""
     oid = edited_test_commit(run)
     drop_records('launch')(run)
-    rows = [json.loads(line) for line in LEDGER.read_text().splitlines()]
-    for row in rows:
-        if (row['bead'], row['stage']) == ('C2', 'red'):
-            row['commit'] = oid
-    LEDGER.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    ledger.rewrite(LEDGER, ledger.naming(ledger.rows(LEDGER), 'C2', 'red', oid))
     run.launch('C2', 'green', oid)
     shutil.rmtree(RUN / 'C2/green')
     git('worktree', 'prune')
@@ -595,10 +589,10 @@ def command_config(run):
     (REPO / '.git/info/attributes').write_text('*.go filter=canary\n')
 
 
-def ran_nothing(outcome):
+def ran_nothing(run, outcome):
     # Which commands run depends on Git's file timestamps, so the outcome does not name them.
-    if outcome == ACCEPTED and MARKER.exists():
-        print(f'repository ran: {sorted(set(MARKER.read_text().split()))}', file=sys.stderr)
+    if outcome == ACCEPTED and run.ran:
+        print(f'repository ran: {run.ran}', file=sys.stderr)
         return 'accepted, and the repository ran its own commands'
     return outcome
 
@@ -610,7 +604,8 @@ def gate_runs_nothing(setup):
         run.launch('C2', 'green')
         run.submit('C2', 'green', run.repo.chain['C2'][2])
         setup(run)
-        return ran_nothing(run.gate('C2', 'green'))
+        outcome = run.gate('C2', 'green')
+        return ran_nothing(run, outcome)
     return case
 
 
@@ -624,7 +619,8 @@ def prepare_case(bead='C2', stage='red', damage=None, ready=None, accept=None, s
         run.beads_state([f'{bead.lower()}-{stage}'] if ready is None else ready)
         if damage:
             damage(run)
-        return ran_nothing(run.prepare(bead, stage, seat_launch))
+        outcome = run.prepare(bead, stage, seat_launch)
+        return ran_nothing(run, outcome)
     return case
 
 
@@ -654,15 +650,13 @@ def verify_case(damage=None):
 
 def rewrite_ledger(change):
     def damage(run):
-        rows = [json.loads(line) for line in LEDGER.read_text().splitlines()]
-        LEDGER.write_text(''.join(json.dumps(row) + '\n' for row in change(run, rows)))
+        ledger.rewrite(LEDGER, change(run, ledger.rows(LEDGER)))
     return damage
 
 
 def unchanged_green(run, rows):
-    """The last verdict names an empty commit as C2's accepted implementation."""
-    rows[-1]['commit'] = commit(run.repo.chain['C2'][1], {}, 'Claim the implementation')
-    return rows
+    """C2's accepted implementation is named as an empty commit."""
+    return ledger.naming(rows, 'C2', 'green', commit(run.repo.chain['C2'][1], {}, 'Claim the implementation'))
 
 
 CASES = {
@@ -748,6 +742,8 @@ STUB_REASONS = {'refuse': ('scope', 'the commit changes no files'), 'nonsense': 
 STUB_STAGE = '''#!/usr/bin/python3
 import json, os, subprocess, sys
 from pathlib import Path
+sys.path.append(%(library)r)
+import gate_canary_ledger as ledger
 mode, check, reason = %(mode)r, %(check)r, %(reason)r
 if sys.argv[1:2] == ['prepare']:
     if mode == 'accept':
@@ -759,10 +755,9 @@ if sys.argv[1:2] == ['prepare']:
 stage = Path.cwd().name
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 passed = mode == 'accept'
-with open('/factory/pilot-runs/run-canary/ledger.jsonl', 'a') as ledger:
-    ledger.write(json.dumps({'type': 'verdict', 'attempt': os.environ['GC_BEAD_ID'], 'commit': head,
-                             'class': 'pass' if passed else 'quality', 'reason': reason,
-                             'check': stage + (':pass' if passed else ':' + check)}) + '\\n')
+ledger.append(Path('/factory/pilot-runs/run-canary/ledger.jsonl'), ledger.judged(
+    os.environ['GC_BEAD_ID'], head, 'pass' if passed else 'quality',
+    stage + (':pass' if passed else ':' + check), reason))
 sys.exit(0 if passed else 1)
 '''
 STUB_VERIFY = '''#!/usr/bin/python3
@@ -773,6 +768,16 @@ if %(mode)r == 'accept':
 print('pilot-batch: ' + %(reason)r, file=sys.stderr)
 sys.exit(3)
 '''
+# The real program, after a checkout that obeys the repository's own hooks and config, as an
+# unhardened gate would make one. Only the hooks and config cases can tell.
+STUB_UNHARDENED = '''#!/usr/bin/python3
+import os, subprocess, sys
+quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+git = ['/usr/bin/git', '-C', '/factory/pilot']
+subprocess.run([*git, 'worktree', 'add', '-q', '--detach', '/tmp/stub-tree', 'main'], **quiet)
+subprocess.run([*git, 'worktree', 'remove', '--force', '/tmp/stub-tree'], **quiet)
+os.execv(%(real)r, [%(real)r, *sys.argv[1:]])
+'''
 REAL = {'gate': str(CHECK_BATCH), 'prepare': str(TOOLS / 'batch-stage'), 'verify': str(TOOLS / 'pilot-batch')}
 
 
@@ -781,8 +786,9 @@ def stub(gate, mode):
     key = {'batch-prepare': 'prepare', 'batch-verify': 'verify'}.get(gate, 'gate')
     check, reason = STUB_REASONS.get(mode, ('', ''))
     path = Path(f'/tmp/stub-{gate}')
-    template = STUB_VERIFY if key == 'verify' else STUB_STAGE
-    path.write_text(template % {'mode': mode, 'check': check, 'reason': reason})
+    template = STUB_VERIFY if key == 'verify' else STUB_UNHARDENED if mode == 'unhardened' else STUB_STAGE
+    path.write_text(template % {'mode': mode, 'check': check, 'reason': reason, 'library': LIBRARY,
+                                'real': REAL[key]})
     path.chmod(0o755)
     return {key: str(path)}
 

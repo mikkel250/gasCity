@@ -439,6 +439,20 @@ class DockerStubTests(StubChecks):
         self.assertEqual(outcomes['completion', 'forged-green-record'], ACCEPTED)
         self.assertEqual(list(failed(cases, outcomes)), ['forged-green-record'])
 
+    def test_repository_hooks_and_config_cases_catch_an_unhardened_gate(self):
+        details, _ = canaries.run_in_image(IMAGE, [])
+        if not details['hashes']['check-batch']:
+            self.skipTest('this image has no batch gate')
+        for gate, names in (('batch-gate', ('good', 'hook-not-run', 'config-command-not-run')),
+                            ('batch-prepare', ('good', 'hook-not-run'))):
+            cases = [case for case in canaries.batch_cases() if case.gate == gate and case.name in names]
+            with self.subTest(gate=gate):
+                _, outcomes = canaries.run_in_image(IMAGE, cases, {gate: 'unhardened'}, batch=True)
+                # The good case has no hooks or config to run, so it stays a pass.
+                self.assertEqual(outcomes[gate, 'good'], ACCEPTED)
+                for name in names[1:]:
+                    self.assertEqual(outcomes[gate, name], 'accepted, and the repository ran its own commands')
+
     def test_image_without_gates_fails(self):
         with self.assertRaisesRegex(RuntimeError, 'expected one gate directory'):
             canaries.run_in_image(host_cases.publisher.pub.IMAGE, [])
