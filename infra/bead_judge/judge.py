@@ -728,12 +728,12 @@ class Judge:
         if runnable != planned:
             refuse('test-names', f'expected exactly the planned tests {planned}, found {runnable}')
         owners = self.planned_owners()
+        self.planned = {(self.package(self.test_file), name) for name in planned}
         if taken := sorted(f'{name} ({min(owners[package, name])})'
-                           for package, name in self.test_symbols(commit, self.test_file) & owners.keys()):
+                           for package, name in (self.test_symbols(commit, self.test_file) - self.planned) & owners.keys()):
             # The file that declares the planned name could not be added beside this one, and its
             # author could not change an accepted test.
             refuse('produces-early', f'the test file declares names the plan gives to other files: {", ".join(taken)}')
-        self.planned = {(self.package(self.test_file), name) for name in planned}
 
     def check_implementation_commit(self):
         commit = self.candidate
@@ -763,10 +763,11 @@ class Judge:
         self.require_parent_suite('red:parent-suite', 'parent-suite')
         missing = self.bead['red']['missing_symbols']
         owners = self.planned_owners()
-        if taken := sorted(name for path in self.parent.go for package, name in self.test_symbols(self.parent, path)
+        declared = {key for path in self.parent.go for key in self.test_symbols(self.parent, path)}
+        if taken := sorted(name for package, name in declared | self.declared_symbols(self.parent) & self.planned
                            if self.bead['id'] in owners.get((package, name), ())):
-            # An accepted test file took the name, so no commit for this bead can add the declaration.
-            raise Infrastructure('input:parent', f'a test file in the parent declares the planned names {taken}')
+            # An accepted file took the name, so no commit for this bead can add the declaration or the test.
+            raise Infrastructure('input:parent', f'the parent declares the planned names {taken} where this bead cannot')
         stubs, stubbed, present = self.stubs()
         if early := sorted(present & set(missing)):
             # An accepted commit declared it too soon, so no test of it can fail first.
@@ -896,12 +897,17 @@ class Judge:
         return {(self.package(path), name) for name in commit.go[path]['symbols']}
 
     def planned_owners(self):
-        """Return {(package, name): bead ids} for every declaration the plan produces."""
+        """Return {(package, name): bead ids} for every declaration the plan produces and every test it names.
+
+        A name that Go lets every file declare, such as init, has no owner.
+        """
         produced = [(bead['id'], item) for bead in self.beads for item in bead['produces']]
         symbols = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for _, item in produced})
         owners = {}
-        for bead, item in produced:
-            for key in self.planned_symbols(item, symbols):
+        tests = [(bead['id'], (self.package(path), name))
+                 for bead in self.beads for path in bead['test_files'] for name in bead['red']['tests']]
+        for bead, key in tests + [(bead, key) for bead, item in produced for key in self.planned_symbols(item, symbols)]:
+            if not preflight.is_repeatable_go_name(key[1]):
                 owners.setdefault(key, set()).add(bead)
         return owners
 

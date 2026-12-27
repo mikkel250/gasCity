@@ -732,6 +732,14 @@ class RedRules(JudgeCase):
                      'red:produces-early', r'runBatch \(C3\)$')
         self.refused(self.red('C1', fixture_test('C1').decode() + '\nfunc validCatalogCode(string) bool { return true }\n'),
                      'red:produces-early', r'validCatalogCode \(C1\)')
+        # Another bead's test needs its planned name too, and its author could not change this file either.
+        self.refused(self.red('C1', fixture_test('C1').decode() + '\ntype TestCatalogC2 struct{}\n'),
+                     'red:produces-early', r'other files: TestCatalogC2 \(C2\)$')
+        # A name that Go lets every file declare is nobody's, whatever the plan says of it.
+        blank = changed_plan(self, lambda plan: plan['beads'][2]['produces'].append({'package': '.', 'declaration': 'var _ int'}))
+        with any_plan_shape():  # Catalog preflight refuses a plan that produces such a name.
+            verdict = self.red('C2', fixture_test('C2').decode() + '\nvar _ int\n', plan=blank)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
         # A test in the external test package declares nothing in the package it tests.
         outside = edit(fixture_test('C5').decode(), 'package main\n', 'package main_test\n')
         verdict = self.red('C5', outside + '\nfunc runBatch() int { return 0 }\n')
@@ -745,8 +753,14 @@ class RedRules(JudgeCase):
                 source = f'package main\n\nimport "testing"\n\n{helper}\n\nfunc TestHelper(t *testing.T) {{}}\n'
                 parent = self.repo.commit([CHAIN.beads[bead][0]], {'helper_test.go': source.encode()})
                 self.refused(self.red(bead, fixture_test(bead), parent=parent), 'input:parent',
-                             f"a test file in the parent declares the planned names \\['{helper[5:].partition('(')[0]}'\\]",
+                             f"the parent declares the planned names \\['{helper[5:].partition('(')[0]}'\\] where",
                              'infrastructure')
+        # The name of the bead's test is taken the same way, by an accepted test file or by accepted code.
+        for path in ('helper_test.go', 'helper.go'):
+            with self.subTest(path):
+                parent = self.repo.commit([CHAIN.beads['C2'][0]], {path: b'package main\n\ntype TestCatalogC2 struct{}\n'})
+                self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent',
+                             r"the parent declares the planned names \['TestCatalogC2'\] where", 'infrastructure')
         # A name another bead owns does not stop this one (it stops C3), and a test file outside the package
         # takes no name.
         source = 'package main\n\nfunc runBatch() int { return 0 }\n'
@@ -909,6 +923,9 @@ class GreenRules(JudgeCase):
         # C3's test could never fail first, and its author would be blamed.
         verdict = self.green('C2', {'batch.go': self.reference('C3', 'batch.go').encode()})
         self.refused(verdict, 'green:produces-early', r'runBatch \(C3\)')
+        # Nor could C3's test be added beside a declaration that has its name.
+        taken = self.reference('C2', 'batch.go') + '\ntype TestCatalogC3 struct{}\n'
+        self.refused(self.green('C2', {'batch.go': taken.encode()}), 'green:produces-early', r'other beads: TestCatalogC3 \(C3\)$')
 
     def test_control_must_be_the_only_failure(self):
         original = bead_judge.Judge.suite
