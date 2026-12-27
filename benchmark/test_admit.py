@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -87,11 +88,17 @@ class Command(unittest.TestCase):
 class Suite(unittest.TestCase):
     CASE = {'id': 'one', 'requirements': ['R1'], 'args': ['check'], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
 
-    def load(self, *cases, requirements=('R1',)):
+    def load(self, *cases, requirements=('R1',), size=None):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'suite.json'
-            path.write_text(json.dumps({'schema': 1, 'cases': list(cases)}))
+            body = json.dumps({'schema': 1, 'cases': list(cases)})
+            path.write_text(body.ljust(size or 0))
             return admit.load_suite(path, dict.fromkeys(requirements, ''))
+
+    def test_a_suite_larger_than_the_oracle_scores_is_refused(self):
+        self.assertEqual(len(self.load(self.CASE, size=admit.bench.SUITE_LIMIT)), 1)
+        with self.assertRaisesRegex(admit.Problem, 'suite.json: larger than 16777216 bytes'):
+            self.load(self.CASE, size=admit.bench.SUITE_LIMIT + 1)
 
     def test_requirements_and_cases_must_match_both_ways(self):
         self.assertEqual(len(self.load(self.CASE)), 1)
@@ -101,9 +108,12 @@ class Suite(unittest.TestCase):
             self.load({**self.CASE, 'requirements': ['R1', 'R9']})
 
     def test_malformed_cases_are_refused(self):
-        for change in ({'exit': 126}, {'stdin_gen': {}}, {'memory_mib': 0}, {'surprise': 1}, {'args': 'check'}):
-            with self.subTest(change=change), self.assertRaises(admit.Problem):
+        for change in ({'exit': 126}, {'stdin_gen': {}}, {'memory_mib': 0}, {'surprise': 1}, {'args': 'check'},
+                       {'memory_mib': admit.bench.MEMORY_FLOOR_MIB - 1}, {'timeout_seconds': 0},
+                       {'args': ['\x01' * 4096] * 43}):
+            with self.subTest(change=str(change)[:40]), self.assertRaises(admit.Problem):
                 self.load({**self.CASE, **change})
+        self.assertTrue(self.load({**self.CASE, 'memory_mib': admit.bench.MEMORY_FLOOR_MIB, 'timeout_seconds': 1}))
         with self.assertRaisesRegex(admit.Problem, 'duplicate'):
             self.load(self.CASE, self.CASE)
 
@@ -183,10 +193,12 @@ class Oracle(unittest.TestCase):
                 raise admit.bench.Refused('unsupported_tree')
             return None if no_program == len(asked) else f'program {len(asked)}'.encode()
 
-        def run_cases(program, runner, request, sent):
+        def run_cases(program, runner, request, frames, sent, deadline):
             request.seek(0)
-            self.assertEqual((runner, sent, request.read().count(b'\nin')), (b'runner', cases, 1))
-            return ['stdout'], [{'peak_rss_kib': int(program.split()[1])}]
+            sent_bytes = request.read()
+            self.assertEqual((runner, sent, sent_bytes.count(b'\nin'), frames, deadline),
+                             (b'runner', cases, 1, [(0, len(sent_bytes))], self.deadline))
+            return ['stdout'], [{'peak_kib': int(program.split()[1])}]
 
         with tempfile.TemporaryDirectory() as temp:
             for name in names:
@@ -195,7 +207,8 @@ class Oracle(unittest.TestCase):
             trees = {name: {'tree': name, 'built': name in built, 'cases': []} for name in names}
             with mock.patch.multiple(admit.bench, build_tree=build_tree, run_cases=run_cases,
                                      build_runner=lambda: b'runner'):
-                admit.run_oracle(Path(temp), names, trees, cases)
+                self.deadline = time.monotonic() + 600
+                admit.run_oracle(Path(temp), names, trees, cases, self.deadline)
         return trees, asked
 
     def test_every_built_tree_is_judged_as_a_commit_of_its_own(self):
@@ -207,7 +220,7 @@ class Oracle(unittest.TestCase):
         self.assertEqual(asked, [(parents, seed, seed, reference, True), (parents, reference, seed, reference, False),
                                  (parents, wrong, seed, wrong, False)])
         self.assertEqual({name: (tree['outcomes'], tree['cases']) for name, tree in trees.items()},
-                         {name: (['stdout'], [{'peak_rss_kib': number}])
+                         {name: (['stdout'], [{'peak_kib': number}])
                           for number, name in enumerate(('seed', 'reference', 'wrong-a'), 1)})
         self.assertEqual(admit.failed_cases(trees['seed'], [{'id': 'one'}]), {'one': 'stdout'})
 
@@ -235,7 +248,7 @@ class Rules(unittest.TestCase):
             return {'id': override.get('case_id', case['id']),
                     'timed_out': override.get('timed_out', False), 'failed': override.get('failed'),
                     'exit': case['exit'] if passes else case['exit'] + 1,
-                    'peak_rss_kib': override.get('peak_rss_kib', 1), **streams}
+                    'peak_kib': override.get('peak_kib', 1), **streams}
 
         def sandbox(job_dir, _sandbox, _timeout):
             trees = {}
@@ -255,7 +268,7 @@ class Rules(unittest.TestCase):
             return trees
 
         with mock.patch.object(admit, 'run_sandbox', sandbox):
-            return admit.admit(root / name, 'host', 1)
+            return admit.admit(root / name, 'host', 600)
 
     def test_a_sound_package_is_admitted(self):
         report = self.admit('D2')
@@ -369,15 +382,30 @@ class Rules(unittest.TestCase):
         self.assertIn("the reference fails the seed's own tests", report['problems'])
 
     def test_memory_limits_are_enforced(self):
-        report = self.admit('D7', reference={'peak_rss_kib': 65 * 1024})
+        report = self.admit('D7', reference={'peak_kib': 65 * 1024})
         self.assertIn('memory', report['reference_failed_cases'].values())
         self.assertIs(report['rules']['3_oracle_accepts_reference'], False)
 
     def test_an_output_preserving_seed_must_fail_on_memory_alone(self):
-        over = self.admit('D7', seed={'passes': True, 'peak_rss_kib': 200 * 1024})
+        over = self.admit('D7', seed={'passes': True, 'peak_kib': 200 * 1024})
         self.assertTrue(over['admitted'], over)
         wrong_output = self.admit('D7', seed={'passes': False})
         self.assertIn('preserves_output: the seed must fail on memory alone', wrong_output['problems'])
+
+    def test_a_suite_one_byte_over_the_scored_size_is_refused_with_its_digest_approved(self):
+        for extra, problem in ((0, None), (1, 'suite.json: larger than 16777216 bytes')):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp:
+                copy = Path(temp) / 'D2'
+                shutil.copytree(DEV / 'D2', copy)
+                padded = (copy / 'suite.json').read_bytes().ljust(admit.bench.SUITE_LIMIT + extra)
+                (copy / 'suite.json').write_bytes(padded)
+                (copy / 'task.json').write_text(json.dumps(
+                    {**task_json('D2'), 'suite_sha256': hashlib.sha256(padded).hexdigest()}))
+                if problem:
+                    with self.assertRaisesRegex(admit.Problem, problem):
+                        self.admit('D2', Path(temp))
+                else:
+                    self.assertTrue(self.admit('D2', Path(temp))['admitted'])
 
     def test_a_spec_conflict_task_has_no_answer_files(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -395,6 +423,154 @@ class Rules(unittest.TestCase):
             (copy / 'task.json').write_text(json.dumps(task))
             (copy / 'suite.json').write_text('{}')
             self.assertFalse(admit.admit(copy, 'host', 1)['admitted'])
+
+
+class Clock:
+    """Stands in for time.monotonic(). Each fake stage says how long it took."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class DockerAdmission(unittest.TestCase):
+    """admit() in its default mode, with Docker replaced: the build-and-test container by `stdout`
+    as caserun prints it, the oracle's two builds by the tree's name, and each case container by a
+    result as benchrun gives it. Everything between them is the real code."""
+
+    def admit(self, name='D2', timeout=1200, seconds=None, **changed):
+        """`changed` maps a tree to result fields that replace the right answer in every case
+        (`wrong` for every wrong solution). `seconds` maps a stage to how long it takes."""
+        suite = admit.bench.parse_suite((DEV / name / 'suite.json').read_bytes())
+        seconds, clock = dict(seconds or {}), Clock()
+        self.sandbox_timeouts, self.built, self.ran, self.deadlines = [], [], {}, set()
+        real_make_tree = admit.make_tree
+
+        def make_tree(target, patches):
+            clock.now += seconds.pop('prepare', 0)  # once, before the first tree is made
+            real_make_tree(target, patches)
+
+        def run_docker(job_dir, left):
+            job = json.loads((job_dir / 'job.json').read_text())
+            # The cases stay with the oracle: the build-and-test container gets none.
+            self.assertEqual((job['cases'], list((job_dir / 'cases').iterdir())), ([], []))
+            self.sandbox_timeouts.append(left)
+            clock.now += seconds.get('sandbox', 0)
+            return ''.join(json.dumps({'tree': tree['name'], 'built': True, 'tests': True, 'cases': []}) + '\n'
+                           for tree in job['trees']).encode()
+
+        def build_runner():
+            clock.now += seconds.get('runner', 0)
+            return b'runner'
+
+        def build_tree(bundle, base, candidate, target, _hashes, _name, base_reasons=False):
+            # Find the tree's name as the oracle would find its program: in the bundle.
+            with tempfile.TemporaryDirectory() as clone:
+                def git(*args):
+                    return subprocess.run(['git', f'--git-dir={clone}', *args], stdin=bundle, check=True,
+                                          capture_output=True, text=True, env=admit.GIT_ENV).stdout.split()
+
+                git('init', '--quiet', '--bare', '--object-format=sha1')
+                bundle.seek(0)
+                heads = dict(zip(*[iter(git('bundle', 'unbundle', '/dev/stdin'))] * 2))
+            tree = heads[target].removeprefix('refs/heads/')
+            self.assertEqual((heads[base], base_reasons), ('refs/heads/seed', tree == 'seed'))
+            self.built.append(tree)
+            clock.now += seconds.get(f'build {tree}', 0)
+            return tree.encode()
+
+        def case_container(frame, mount, case_timeout, deadline):
+            tree = (mount / 'program').read_text()
+            self.assertEqual((mount / 'benchrun').read_bytes(), b'runner')
+            case = suite[self.ran.setdefault(tree, 0)]
+            self.ran[tree] += 1
+            self.deadlines.add(deadline)
+            header = json.loads(frame.readline())
+            self.assertEqual((header['args'], header['timeout_seconds'], case_timeout),
+                             (case['args'], case['timeout'], case['timeout']))
+            clock.now += seconds.get(f'case {tree}', 0)
+            right = tree == 'reference'
+            result = {'exit': case['exit'] if right else case['exit'] + 1, 'timed_out': False, 'peak_kib': 20 * 1024,
+                      **{stream: dict(zip(('sha256', 'bytes'), case[stream])) for stream in ('stdout', 'stderr')}}
+            fields = {**(changed.get('wrong', {}) if tree.startswith('wrong-') else {}), **changed.get(tree, {})}
+            if fields.pop('right', False):
+                result['exit'] = case['exit']
+            return {**result, **fields}
+
+        with mock.patch.multiple(admit, run_docker=run_docker, make_tree=make_tree), \
+                mock.patch.object(admit.time, 'monotonic', clock), \
+                mock.patch.multiple(admit.bench, build_runner=build_runner, build_tree=build_tree,
+                                    case_container=case_container):
+            self.started = clock.now
+            return admit.admit(DEV / name, 'docker', timeout)
+
+    def test_the_oracle_judges_every_built_tree_and_its_verdicts_decide_the_rules(self):
+        report = self.admit()
+        self.assertTrue(report['admitted'], report)
+        cases = len(admit.bench.parse_suite((DEV / 'D2' / 'suite.json').read_bytes()))
+        wrong = sorted(f'wrong-{path.stem}' for path in (DEV / 'D2' / 'wrong').glob('*.patch'))
+        self.assertEqual(self.built, ['seed', 'reference', *wrong])
+        self.assertEqual(self.ran, dict.fromkeys(self.built, cases))
+        self.assertEqual(report['peak_kib'], dict.fromkeys(self.built, 20 * 1024))
+        self.assertEqual(set(report['seed_failed_cases'].values()), {'exit'})
+        # One verdict of the oracle's changes one rule, and no other.
+        sound = report['rules']
+        for changed, rule in (({'seed': {'right': True}}, '2_oracle_rejects_seed'),
+                              ({'reference': {'exit': 99}}, '3_oracle_accepts_reference'),
+                              ({'reference': {'stdout': {'sha256': '0' * 64, 'bytes': 1}}}, '3_oracle_accepts_reference'),
+                              ({wrong[0]: {'right': True}}, '4_oracle_rejects_wrong_solutions')):
+            with self.subTest(changed=changed):
+                report = self.admit(**changed)
+                self.assertFalse(report['admitted'])
+                self.assertEqual(report['rules'], {**sound, rule: False})
+
+    def test_a_kill_or_a_timeout_rejects_no_tree_and_a_memory_failure_needs_the_cases_own_peak(self):
+        # D7's large cases have a 64 MiB limit and its seed must fail on memory alone.
+        under, over = {'peak_kib': 64 * 1024}, {'peak_kib': 64 * 1024 + 1}
+        killed, lost, late = ({'failed': 'killed', 'exit': -1}, {'failed': 'lost', 'exit': -1},
+                              {'timed_out': True, 'exit': -1})
+        wrong = sorted(f'wrong-{path.stem}' for path in (DEV / 'D7' / 'wrong').glob('*.patch'))
+        limited = {one['id'] for one in admit.bench.parse_suite((DEV / 'D7' / 'suite.json').read_bytes())
+                   if one['memory_kib']}
+        # Every tree is killed in every case, and none of them held more than a limit: nothing is shown.
+        report = self.admit('D7', seed={**killed, **under}, wrong={**killed, **under})
+        self.assertEqual((report['rules']['2_oracle_rejects_seed'],
+                          report['rules']['4_oracle_rejects_wrong_solutions']), (False, False))
+        self.assertEqual(set(report['seed_failed_cases'].values()), {'killed'})
+        # The same kill in a case that did hold more than its limit is that case's memory failure, and no
+        # other's. A launcher that went silent and a case that ran out of time reject nothing either.
+        report = self.admit('D7', **{'seed': {**killed, **over}, wrong[0]: {**lost, **under}, wrong[1]: {**late, **over}})
+        self.assertEqual((report['rules']['2_oracle_rejects_seed'],
+                          report['rules']['4_oracle_rejects_wrong_solutions']), (True, False))
+        self.assertEqual({name for name, why in report['seed_failed_cases'].items() if why == 'memory'}, limited)
+        self.assertEqual({why for name, why in report['seed_failed_cases'].items() if name not in limited}, {'killed'})
+        self.assertEqual([set(report['wrong'][name]['failed_cases'].values()) for name in wrong[:2]],
+                         [{'killed'}, {'timeout'}])
+        # A seed that gives the right output and holds too much is the one D7 admits.
+        self.assertTrue(self.admit('D7', seed={'right': True, **over})['admitted'])
+
+    def test_one_deadline_covers_the_sandbox_and_the_oracle(self):
+        # The sandbox gets what is left of the task's time, and the oracle the same deadline.
+        self.admit(timeout=500, seconds={'prepare': 100, 'sandbox': 100})
+        self.assertEqual((self.sandbox_timeouts, self.deadlines), ([400], {self.started + 500}))
+        # Past it, nothing more is started: no build, and no case container.
+        for seconds, problem, built, ran in (
+                ({'sandbox': 500}, 'timed out before the oracle built its runner', [], {}),
+                ({'runner': 500}, 'timed out before the oracle built seed', [], {}),
+                ({'build seed': 500}, 'timed out before the oracle ran seed', ['seed'], {}),
+                ({'case seed': 500}, 'timed out before the oracle finished seed', ['seed'], {'seed': 1}),
+                ({'build reference': 500}, 'timed out before the oracle ran reference', ['seed', 'reference'], None)):
+            with self.subTest(seconds=seconds):
+                with self.assertRaisesRegex(admit.Problem, problem):
+                    self.admit(timeout=500, seconds=seconds)
+                self.assertEqual(self.built, built)
+                if ran is not None:
+                    self.assertEqual(self.ran, ran)
+        with self.assertRaisesRegex(admit.Problem, 'timed out before the sandbox started'):
+            self.admit(timeout=500, seconds={'prepare': 500})
+        self.assertEqual(self.sandbox_timeouts, [])
 
 
 if __name__ == '__main__':

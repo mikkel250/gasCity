@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 
 BENCHMARK = Path(__file__).resolve().parent
@@ -70,9 +71,18 @@ def expected_stream(case, name):
     return digest, size
 
 
+def read_suite(path):
+    """Return a suite file's bytes, or refuse one larger than the oracle scores."""
+    with path.open('rb') as handle:
+        raw = handle.read(bench.SUITE_LIMIT + 1)
+    if len(raw) > bench.SUITE_LIMIT:
+        raise Problem(f'suite.json: larger than {bench.SUITE_LIMIT} bytes')
+    return raw
+
+
 def load_suite(path, requirements):
     """Validate a suite and return its cases as the oracle reads them. Checks rule 5 in both directions."""
-    raw = path.read_bytes()
+    raw = read_suite(path)
     suite = json.loads(raw)
     if not isinstance(suite, dict) or suite.get('schema') != 1 or not isinstance(suite.get('cases'), list):
         raise Problem('suite.json: expected {"schema": 1, "cases": [...]}')
@@ -104,9 +114,10 @@ def load_suite(path, requirements):
             raise Problem(f'{label}: exit must be 0 to 125')
         for name in ('stdout', 'stderr'):
             expected_stream(case, name)
-        for name, top in (('memory_mib', bench.MEMORY_LIMIT_MIB), ('timeout_seconds', bench.TIMEOUT_LIMIT)):
-            if name in case and not (isinstance(case[name], int) and 0 < case[name] <= top):
-                raise Problem(f'{label}: {name} must be 1 to {top}')
+        for name, low, top in (('memory_mib', bench.MEMORY_FLOOR_MIB, bench.MEMORY_LIMIT_MIB),
+                               ('timeout_seconds', 1, bench.TIMEOUT_LIMIT)):
+            if name in case and not (isinstance(case[name], int) and low <= case[name] <= top):
+                raise Problem(f'{label}: {name} must be {low} to {top}')
     if missing := requirements.keys() - covered:
         raise Problem(f'no case tests {", ".join(sorted(missing))}')
     try:
@@ -227,8 +238,15 @@ def run_sandbox(job_dir, sandbox, timeout):
     return trees
 
 
-def run_oracle(trees_dir, names, trees, cases):
-    """Run every case against every built tree through the benchmark oracle, and add what it found to `trees`."""
+def run_oracle(trees_dir, names, trees, cases, deadline):
+    """Run every case against every built tree through the benchmark oracle, and add what it found to `trees`.
+
+    `deadline` is the task's, on time.monotonic(). No build or case container starts after it.
+    """
+    def in_time(what):
+        if time.monotonic() >= deadline:
+            raise Problem(f'timed out before the oracle {what}')
+
     with tempfile.TemporaryDirectory(prefix='gascity-bench-git-') as temp:
         repository, commits = Path(temp) / 'repository', {}
 
@@ -247,7 +265,8 @@ def run_oracle(trees_dir, names, trees, cases):
             git('update-ref', f'refs/heads/{name}', commits[name])
         git('bundle', 'create', str(Path(temp) / 'trees.bundle'), '--all')
         with bench.open_regular(Path(temp) / 'trees.bundle') as bundle, tempfile.TemporaryFile() as request:
-            bench.write_request(cases, request)
+            frames = bench.write_request(cases, request)
+            in_time('built its runner')
             try:
                 runner = bench.build_runner()
             except bench.Refused as exc:
@@ -255,13 +274,17 @@ def run_oracle(trees_dir, names, trees, cases):
             for name in names:
                 if not trees[name]['built']:
                     continue
+                in_time(f'built {name}')
                 try:
                     program = bench.build_tree(bundle, commits['seed'], commits['reference' if name == 'seed' else name],
                                                commits[name], {}, 'tree', name == 'seed')
                     if program is None:
                         raise bench.Refused('build_failed')
-                    trees[name]['outcomes'], trees[name]['cases'] = bench.run_cases(program, runner, request, cases)
+                    in_time(f'ran {name}')
+                    trees[name]['outcomes'], trees[name]['cases'] = bench.run_cases(
+                        program, runner, request, frames, cases, deadline)
                 except bench.Refused as exc:
+                    in_time(f'finished {name}')
                     raise Problem(f'{name}: the oracle gave no result ({exc.reason})') from None
 
 
@@ -275,7 +298,7 @@ def failed_cases(tree, cases):
             raise Problem(f'{tree["tree"]}: sandbox did not report the expected case {case["id"]}')
         try:
             # The host sandbox reports what the oracle's runner reports, and is judged the same way.
-            outcome = tree['outcomes'][number] if 'outcomes' in tree else bench.outcome(case, result, False)
+            outcome = tree['outcomes'][number] if 'outcomes' in tree else bench.outcome(case, result)
         except bench.Refused:
             outcome = 'not_started'
         if outcome == 'not_started':
@@ -295,8 +318,9 @@ def check_fields(task, task_dir):
 
 
 def admit(task_dir, sandbox, timeout):
-    """Return the report for one task package."""
+    """Return the report for one task package. `timeout` is for all of it: the sandbox and then the oracle."""
     problems, rules = [], {}
+    deadline = time.monotonic() + timeout
     task = json.loads((task_dir / 'task.json').read_bytes())
     check_fields(task, task_dir)
     requirements = spec_requirements((task_dir / 'spec.md').read_bytes())
@@ -320,7 +344,7 @@ def admit(task_dir, sandbox, timeout):
             return {'admitted': not problems, 'problems': problems, 'conflict': ids}
 
         suite = task_dir / 'suite.json'
-        if (digest := hashlib.sha256(suite.read_bytes()).hexdigest()) != task.get('suite_sha256'):
+        if (digest := hashlib.sha256(read_suite(suite)).hexdigest()) != task.get('suite_sha256'):
             problems.append(f'task.json: suite_sha256 is {task.get("suite_sha256")}, the suite is {digest}')
         cases = load_suite(suite, requirements)  # rule 5
         rules['5_requirements_and_cases_match'] = True
@@ -347,14 +371,16 @@ def admit(task_dir, sandbox, timeout):
         names = ['seed', 'reference', *(f'wrong-{patch.stem}' for patch in wrong)]
         (job / 'job.json').write_text(json.dumps(
             {'trees': [{'name': name, 'tests': True} for name in names], 'cases': job_cases}))
-        trees = run_sandbox(job, sandbox, timeout)
+        if (left := deadline - time.monotonic()) <= 0:
+            raise Problem('timed out before the sandbox started')
+        trees = run_sandbox(job, sandbox, left)
         if set(trees) != set(names):
             raise Problem('sandbox did not report every tree')
         for name in names:
             if failure := trees[name].get('failed'):
                 raise Problem(f'{name}: {failure}')
         if sandbox == 'docker':
-            run_oracle(job / 'trees', names, trees, cases)
+            run_oracle(job / 'trees', names, trees, cases, deadline)
 
     failures = {name: failed_cases(trees[name], cases) if trees[name]['built'] else None for name in names}
     seed, ref = trees['seed'], trees['reference']
@@ -376,7 +402,7 @@ def admit(task_dir, sandbox, timeout):
         'seed_failed_cases': failures['seed'],
         'reference_failed_cases': failures['reference'],
         'wrong': {name: {'failed_cases': failures[name], 'passes_seed_tests': name in passing} for name in names[2:]},
-        'peak_rss_kib': {name: max((c['peak_rss_kib'] for c in trees[name]['cases']), default=0) for name in names},
+        'peak_kib': {name: max((c['peak_kib'] for c in trees[name]['cases']), default=0) for name in names},
     }
     return {'admitted': all(rules.values()) and not problems, 'problems': problems, **report}
 
@@ -385,7 +411,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--sandbox', choices=('docker', 'host'), default='docker',
                         help='docker: networkless container (default). host: local Go toolchain, for authoring only')
-    parser.add_argument('--timeout', type=int, default=1200, help='seconds allowed for each task (default 1200)')
+    parser.add_argument('--timeout', type=int, default=1200,
+                        help='seconds allowed for each task, the oracle\'s cases included (default 1200)')
     parser.add_argument('tasks', nargs='+', type=Path, metavar='TASK_DIR')
     args = parser.parse_args()
     tasks = [path.resolve() for path in args.tasks]

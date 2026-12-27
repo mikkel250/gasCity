@@ -9,6 +9,7 @@ suite inside benchmark/dev, with `--reveal dev`, adds a reason and counts.
 `repro` serves the reviewer's sandbox interface (infra/reviewer/repro.py).
 README.md has the details.
 """
+import contextlib
 import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -17,17 +18,19 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from catalog import (  # noqa: E402
     BUILD_FAILURES, IMAGE, NO_PROGRAM, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
-    bounded_output, build, defer_interrupts, open_regular, sandbox, unique_object,
+    build, defer_interrupts, open_regular, sandbox, unique_object,
 )
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -36,8 +39,22 @@ RUNNER_SOURCE = Path(__file__).with_name('benchrun.go')
 SUITE_LIMIT = 16 * 1024 * 1024
 CASE_LIMIT = 200
 STDIN_LIMIT = 64 * 1024 * 1024
+CONTAINER_MEMORY_MIB = 512
 MEMORY_LIMIT_MIB = 256  # half the case container's memory, so the limit is always the tighter one
+# A case container holds about 16 MiB before its program has allocated anything
+# (README.md, "What memory_mib measures"). A limit must be clear of that.
+MEMORY_FLOOR_MIB = 32
 TIMEOUT_LIMIT = 120
+HEADER_LIMIT = 1024 * 1024  # benchrun.go's headerLimit
+# benchrun is the case container's first process. The program runs as another
+# user, which may not signal, trace or write to it.
+RUNNER_USER = '65533:65533'
+PROGRAM_USER = '65534:65534'
+START_SECONDS = 30  # for Docker to start a case container, and then the program in it
+# What a case container gets beyond its case's own timeout: the rest of its
+# input, benchrun's wait for open pipes, and Docker's own delay.
+CASE_MARGIN = 30
+OUTPUT_LIMIT = 4096  # benchrun prints "ready", one result and its hash
 DEFAULT_TIMEOUT = 10
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -47,7 +64,8 @@ SUITE_FIELDS = {'id', 'requirements', 'args', 'stdin', 'stdin_gen', 'exit', 'std
                 'stderr', 'stderr_sha256', 'stderr_bytes', 'memory_mib', 'timeout_seconds'}
 REPRO_FIELDS = {'id', 'args', 'stdin', 'exit', 'stdout', 'stderr'}
 REPRO_STREAM_LIMIT = 64 * 1024
-RESULT_FIELDS = {'exit', 'timed_out', 'failed', 'stdout', 'stderr', 'peak_rss_kib'}
+RESULT_FIELDS = {'exit', 'timed_out', 'failed', 'stdout', 'stderr', 'peak_kib'}
+EMPTY_STREAM = {'sha256': hashlib.sha256(b'').hexdigest(), 'bytes': 0}
 
 RUNNER_BUILD = r'''
 set -eu
@@ -162,6 +180,9 @@ def plain_case(case, fields, max_args, arg_bytes, max_exit, text_limit):
     stdin = case['stdin'].encode() if 'stdin' in case else None
     if stdin is not None and len(stdin) > text_limit:
         raise invalid()
+    # JSON can need six bytes for one of an argument's, so the count above does not bound this.
+    if len(frame_header(args, TIMEOUT_LIMIT, STDIN_LIMIT)) > HEADER_LIMIT:
+        raise invalid()
     return {'id': case['id'], 'args': args, 'stdin': stdin, 'stdin_gen': case.get('stdin_gen'), 'exit': case['exit'],
             'stdout': expected_stream(case, 'stdout', text_limit),
             'stderr': expected_stream(case, 'stderr', text_limit),
@@ -171,6 +192,8 @@ def plain_case(case, fields, max_args, arg_bytes, max_exit, text_limit):
 def parse_suite(raw):
     """Return the cases of a suite file, or raise a ValueError that says nothing about them."""
     try:
+        if len(raw) > SUITE_LIMIT:
+            raise ValueError('suite too large')
         return suite_cases(raw)
     except (ValueError, RecursionError):
         pass
@@ -194,8 +217,9 @@ def suite_cases(raw):
             raise invalid()
         seen.add(case['id'])
         case['requirements'] = tuple(dict.fromkeys(ids))
-        for name, top in (('memory_mib', MEMORY_LIMIT_MIB), ('timeout_seconds', TIMEOUT_LIMIT)):
-            if name in entry and not (type(entry[name]) is int and 0 < entry[name] <= top):
+        for name, low, top in (('memory_mib', MEMORY_FLOOR_MIB, MEMORY_LIMIT_MIB),
+                               ('timeout_seconds', 1, TIMEOUT_LIMIT)):
+            if name in entry and not (type(entry[name]) is int and low <= entry[name] <= top):
                 raise invalid()
         if 'memory_mib' in entry:
             case['memory_kib'] = entry['memory_mib'] * 1024
@@ -244,9 +268,7 @@ def load_suite(path, place, approved_sha256):
             metadata = os.fstat(handle.fileno())
             if place != 'dev' and (metadata.st_uid != os.getuid() or metadata.st_mode & 0o077):
                 raise ValueError('suite must be private to the operator')
-            raw = handle.read(SUITE_LIMIT + 1)
-        if len(raw) > SUITE_LIMIT:
-            raise ValueError('suite too large')
+            raw = handle.read(SUITE_LIMIT + 1)  # parse_suite refuses the extra byte
         if hashlib.sha256(raw).hexdigest() != approved_sha256:
             raise Refused('suite_mismatch')
         return parse_suite(raw)
@@ -254,18 +276,26 @@ def load_suite(path, place, approved_sha256):
         raise Refused('invalid_suite') from None
 
 
+def frame_header(args, timeout, stdin_bytes):
+    return json.dumps({'args': args, 'timeout_seconds': timeout, 'stdin_bytes': stdin_bytes}).encode() + b'\n'
+
+
 def write_request(cases, out):
-    """Write every case's arguments and input as frames for benchrun. Nothing else about a case goes in."""
+    """Write each case's arguments and input as a frame for benchrun, and return where each frame is in `out`.
+
+    Nothing else about a case goes in.
+    """
+    frames = []
     for case in cases:
         data = case['stdin'] if case['stdin'] is not None else expand_stdin(case['stdin_gen'])
-        header = json.dumps({'args': case['args'], 'timeout_seconds': case['timeout'],
-                             'stdin_bytes': len(data)}).encode() + b'\n'
+        header = frame_header(case['args'], case['timeout'], len(data))
         digest = hashlib.sha256(header)
         digest.update(data)
-        out.write(header)
-        out.write(data)
-        out.write(digest.hexdigest().encode() + b'\n')
+        frame = header + data + digest.hexdigest().encode() + b'\n'
+        frames.append((out.tell(), len(frame)))
+        out.write(frame)
     out.flush()
+    return frames
 
 
 def build_runner():
@@ -279,14 +309,71 @@ def build_runner():
     return runner
 
 
-def case_container(request, mount, seconds):
-    """Run benchrun over the frames in `request`. Returns its output and whether the kernel ended a process for memory.
+class Attached:
+    """A case container's attached Docker client, read within bounds."""
 
-    Unlike the build sandbox, this container has no writable directory, no
-    shared memory and no message queues, so a program cannot keep its input
-    anywhere but in the memory the oracle measures, or leave anything for the
-    next case. Limits, timeouts and case content travel on stdin, never in
-    Docker's stored configuration of the container.
+    def __init__(self, name, stdin):
+        self.child = subprocess.Popen(['docker', 'start', '-ai', name], stdin=stdin,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.stdout = bytearray()
+        self.selector = selectors.DefaultSelector()
+        for stream in (self.child.stdout, self.child.stderr):
+            self.selector.register(stream, selectors.EVENT_READ)
+
+    def read(self, deadline, until=None):
+        """Read until stdout holds `until`, or else until both streams end. False if `deadline` comes first."""
+        while self.selector.get_map() and (until is None or until not in self.stdout):
+            wait = deadline - time.monotonic()
+            if wait <= 0 or not (ready := self.selector.select(wait)):
+                return False
+            for key, _ in ready:
+                chunk = os.read(key.fileobj.fileno(), 65536)
+                if not chunk:
+                    self.selector.unregister(key.fileobj)
+                elif key.fileobj is self.child.stdout:  # stderr is the Docker client's, and says nothing here
+                    if len(self.stdout) + len(chunk) > OUTPUT_LIMIT:
+                        raise Refused('infra_error')
+                    self.stdout.extend(chunk)
+        return True
+
+    def status(self, deadline):
+        """The client's exit status, or None if `deadline` comes first."""
+        try:
+            return self.child.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            return None
+
+    def close(self):
+        self.selector.close()
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait()
+        self.child.stdout.close()
+        self.child.stderr.close()
+
+
+def absent(**fields):
+    """A result for a case whose container ended without benchrun's own."""
+    return {'exit': -1, 'timed_out': False, 'stdout': EMPTY_STREAM, 'stderr': EMPTY_STREAM, 'peak_kib': 0, **fields}
+
+
+def case_container(frame, mount, timeout, deadline):
+    """Run one case, whose frame is the file `frame`, in a container of its own. Returns a result as benchrun gives it.
+
+    The container is the unit that is measured and thrown away: its control
+    group holds this case's memory and nothing else, and its processes, its
+    System V objects and its memory go when it is removed. It has no writable
+    directory, no shared memory mount and no message queues.
+
+    benchrun is its first process and runs as RUNNER_USER. `docker exec` then
+    starts `benchrun launch` as PROGRAM_USER, which runs the program. The two
+    users are what keeps the program from acting on benchrun: no capability is
+    added for it, and neither is root.
+
+    Limits, timeouts and case content travel on stdin, never in Docker's stored
+    configuration. The result is read from the attached client and from
+    `docker inspect`, never by running something in a container that may no
+    longer respond. `deadline` is the caller's own, on time.monotonic().
     """
     name = f'gascity-bench-{uuid.uuid4().hex}'
     bind = io.StringIO()
@@ -295,67 +382,97 @@ def case_container(request, mount, seconds):
         'docker', 'create', '-i', '--name', name, '--pull', 'never',
         '--label', f'org.gascity.oracle.pid={os.getpid()}',
         '--network', 'none', '--ipc', 'none', '--read-only', '--cap-drop', 'ALL',
-        '--security-opt', 'no-new-privileges', '--user', '65534:65534',
-        '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+        '--security-opt', 'no-new-privileges', '--user', RUNNER_USER,
+        '--pids-limit', '128', '--memory', f'{CONTAINER_MEMORY_MIB}m', '--memory-swap', f'{CONTAINER_MEMORY_MIB}m',
+        '--cpus', '1',
         # Docker mounts /dev/mqueue writable even with --ipc none.
         '--ulimit', 'msgqueue=0',
-        # benchrun runs ./program, from the directory both are mounted in.
+        # The launcher runs ./program, from the directory both are mounted in.
         '--log-driver', 'none', '--mount', bind.getvalue(), '--workdir', '/oracle', '--entrypoint', '/oracle/benchrun',
     ]
     # Docker otherwise injects proxies from the operator's client config.
     for key in PROXIES:
         command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
     command.append(IMAGE)
+
+    def within(seconds):
+        """A deadline `seconds` from now, and whether the caller's own comes sooner."""
+        mine = time.monotonic() + seconds
+        return (deadline, True) if deadline is not None and deadline < mine else (mine, False)
+
+    attached = None
     try:
         # Finish the create request before handling a stop signal, so cleanup
         # can see the resulting container even if the operator interrupted us.
         with defer_interrupts():
             subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            check=True, timeout=15, start_new_session=True)
-        status, stdout, _ = bounded_output(['docker', 'start', '-ai', name], request, seconds, 1024 * 1024,
-                                           ('docker_timeout', 3), ('infra_error', 3))
+        attached = Attached(name, frame)
+        # No program is running yet, so whatever goes wrong up to here is not its doing.
+        if not attached.read(within(START_SECONDS)[0], b'ready\n'):
+            raise Refused('docker_timeout', 3)
+        if not attached.stdout.startswith(b'ready\n'):
+            raise Refused('infra_error')
+        try:
+            subprocess.run(['docker', 'exec', '-d', '--user', PROGRAM_USER, name, '/oracle/benchrun', 'launch'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+                           timeout=max(1, within(START_SECONDS)[0] - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise Refused('docker_timeout', 3) from None
+        except subprocess.CalledProcessError:
+            raise Refused('infra_error') from None
+        limit, callers = within(START_SECONDS + timeout + CASE_MARGIN)
+        status = attached.status(limit) if attached.read(limit) else None
+        if status is None:
+            if callers:
+                raise Refused('docker_timeout', 3)
+            # The container outlasted its case. Whether the program brought that
+            # about or not, the case did not end in its time, and that is all
+            # this says. The container is ended from outside, below.
+            return absent(timed_out=True)
+        lines = bytes(attached.stdout).split(b'\n')
+        if not status and len(lines) == 4 and not lines[3] \
+                and hashlib.sha256(lines[1] + b'\n').hexdigest().encode() == lines[2]:
+            return parse_result(lines[1])
+        # benchrun gave no result of its own.
         state = json.loads(subprocess.check_output(
             ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15))
-        # A nonzero status is the runner or the Docker client failing, never an answer from the program.
-        if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != status or status:
-            raise Refused('infra_error')
-        return stdout, bool(state['OOMKilled'])
+        if state['Status'] == 'exited' and not state['Error'] and state['OOMKilled']:
+            # The kernel ended benchrun because this container, which holds this
+            # one case, reached its memory limit.
+            return absent(failed='killed', peak_kib=CONTAINER_MEMORY_MIB * 1024)
+        # Anything else is benchrun or the Docker client failing, never an answer from the program.
+        raise Refused('infra_error')
     finally:
         with defer_interrupts():
+            if attached is not None:
+                attached.close()
+            # This also ends a container that no longer responds.
             cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                     timeout=15, start_new_session=True)
+                                     timeout=30, start_new_session=True)
             if cleanup.returncode and b'No such container' not in cleanup.stderr:
                 raise Refused('cleanup_failed')
 
 
-def parse_results(stdout, count):
-    """Return benchrun's result for each case. Anything but `count` intact results is an infrastructure failure."""
-    lines = stdout.split(b'\n')
-    if len(lines) != count + 2 or lines[-1]:
-        raise Refused('infra_error')
-    body = b''.join(line + b'\n' for line in lines[:count])
-    if hashlib.sha256(body).hexdigest().encode() != lines[count]:
-        raise Refused('infra_error')
-    results = []
+def parse_result(line):
+    """Return benchrun's result for a case. Anything but one well-formed result is an infrastructure failure."""
     try:
-        for line in lines[:count]:
-            result = json.loads(line, object_pairs_hook=unique_object)
-            if (not isinstance(result, dict) or set(result) - RESULT_FIELDS
-                    or type(result['exit']) is not int or type(result['timed_out']) is not bool
-                    or not isinstance(result.get('failed', ''), str) or type(result['peak_rss_kib']) is not int):
-                raise ValueError('wrong fields')
-            for name in ('stdout', 'stderr'):
-                stream = result[name]
-                if (not isinstance(stream, dict) or set(stream) != {'sha256', 'bytes'}
-                        or not isinstance(stream['sha256'], str) or type(stream['bytes']) is not int):
-                    raise ValueError('wrong stream')
-            results.append(result)
+        result = json.loads(line, object_pairs_hook=unique_object)
+        if (not isinstance(result, dict) or set(result) - RESULT_FIELDS
+                or type(result['exit']) is not int or type(result['timed_out']) is not bool
+                or not isinstance(result.get('failed', ''), str) or type(result['peak_kib']) is not int):
+            raise ValueError('wrong fields')
+        for name in ('stdout', 'stderr'):
+            stream = result[name]
+            if (not isinstance(stream, dict) or set(stream) != {'sha256', 'bytes'}
+                    or not isinstance(stream['sha256'], str) or type(stream['bytes']) is not int):
+                raise ValueError('wrong stream')
     except (ValueError, KeyError):
         raise Refused('infra_error') from None
-    return results
+    return result
 
 
-def outcome(case, result, out_of_memory):
+def outcome(case, result):
     """Compare one result with what the case expects. Returns 'pass' or what went wrong."""
     failed = result.get('failed', '')
     if failed in ('input', 'execution'):  # the case did not get the input the host sent
@@ -366,9 +483,12 @@ def outcome(case, result, out_of_memory):
         return 'timeout'
     if failed == 'output limit':
         return 'output_limit'
-    if failed == 'killed':
-        # The kernel ends a process at the container's limit, which is above every case limit.
-        return 'memory' if out_of_memory and case['memory_kib'] is not None else 'killed'
+    # What the case's own container held, and so this case's doing and no other's.
+    over = case['memory_kib'] is not None and result['peak_kib'] > case['memory_kib']
+    if failed in ('killed', 'lost'):
+        # A kill alone does not say why. The kernel ends a process for memory
+        # only at the container's limit, which is above every case limit.
+        return 'memory' if over else 'killed'
     if failed == 'output pipes':
         return 'open_pipes'
     if failed:
@@ -378,15 +498,14 @@ def outcome(case, result, out_of_memory):
     for name in ('stdout', 'stderr'):
         if (result[name]['sha256'], result[name]['bytes']) != case[name]:
             return name
-    if case['memory_kib'] is not None and result['peak_rss_kib'] > case['memory_kib']:
-        return 'memory'
-    return 'pass'
+    return 'memory' if over else 'pass'
 
 
-def run_cases(program, runner, request, cases):
-    """Run every case against a built program in one container. Returns (outcomes, benchrun's results)."""
+@contextlib.contextmanager
+def mounted(program, runner):
+    """Yield a directory that holds the program and benchrun, for case containers to mount."""
     with tempfile.TemporaryDirectory(prefix='gascity-bench-') as scratch:
-        # The parent stays private. The container's unprivileged user gets this
+        # The parent stays private. The container's unprivileged users get this
         # directory alone, through a read-only bind mount.
         mount = Path(scratch).resolve() / 'oracle'
         mount.mkdir()
@@ -394,12 +513,36 @@ def run_cases(program, runner, request, cases):
             (mount / name).write_bytes(data)
             (mount / name).chmod(0o555)
         mount.chmod(0o755)
-        request.seek(0)
+        yield mount
+
+
+def run_cases(program, runner, request, frames, cases, deadline=None):
+    """Run every case against a built program, each in its own container. Returns (outcomes, benchrun's results).
+
+    `frames` is what write_request returned for `request`. Past `deadline`, on
+    time.monotonic(), the run ends as an infrastructure failure.
+    """
+    outcomes, results = [], []
+    with mounted(program, runner) as mount:
         # Every case runs, whatever the earlier ones did: stopping at a failure
         # would turn a count into that case's position.
-        stdout, out_of_memory = case_container(request, mount, 60 + sum(case['timeout'] + 2 for case in cases))
-    results = parse_results(stdout, len(cases))
-    return [outcome(case, result, out_of_memory) for case, result in zip(cases, results, strict=True)], results
+        for case, (offset, size) in zip(cases, frames, strict=True):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise Refused('docker_timeout', 3)
+            with tempfile.TemporaryFile() as frame:
+                # A container's client reads its input to the end, so it is given this frame alone.
+                request.seek(offset)
+                while size:
+                    chunk = request.read(min(size, 1024 * 1024))
+                    if not chunk:
+                        raise Refused('infra_error')
+                    frame.write(chunk)
+                    size -= len(chunk)
+                frame.seek(0)
+                result = case_container(frame, mount, case['timeout'], deadline)
+            results.append(result)
+            outcomes.append(outcome(case, result))
+    return outcomes, results
 
 
 def reason_for(outcomes):
@@ -457,12 +600,12 @@ def score(args, report):
         raise Refused('invalid_bundle') from None
     with bundle, tempfile.TemporaryFile() as request:
         try:
-            write_request(cases, request)
+            frames = write_request(cases, request)
         except ValueError:
             raise Refused('invalid_suite') from None
         runner = build_runner()
         program = build_tree(bundle, args.base, args.candidate, args.candidate, report.hashes, 'tree')
-        outcomes, _ = run_cases(program, runner, request, cases)
+        outcomes, _ = run_cases(program, runner, request, frames, cases)
         requirements = {}
         for case, result in zip(cases, outcomes, strict=True):
             for requirement in case['requirements']:
@@ -479,7 +622,7 @@ def score(args, report):
         if program is None:
             report.detail.update(base_built=False, base_passed=0)
             return
-        outcomes, _ = run_cases(program, runner, request, cases)
+        outcomes, _ = run_cases(program, runner, request, frames, cases)
         if not REJECTING.intersection(outcomes):
             raise Refused('suite_not_discriminating' if set(outcomes) == {'pass'} else 'base_inconclusive')
         report.detail.update(base_built=True, base_passed=outcomes.count('pass'))
@@ -500,10 +643,13 @@ def repro(args, report):
     except (OSError, ValueError):
         raise Refused('invalid_bundle') from None
     with bundle, tempfile.TemporaryFile() as request:
-        write_request(cases, request)
+        frames = write_request(cases, request)
         runner = build_runner()
         program = build_tree(bundle, args.base, args.candidate, args.candidate, {}, 'tree')
-        outcomes, _ = run_cases(program, runner, request, cases)
+        outcomes, _ = run_cases(program, runner, request, frames, cases)
+    # A case that never started is not an answer about the candidate, so there is none for the batch.
+    if 'not_started' in outcomes:
+        raise Refused('case_not_started')
     # Only the exact stated exit status and output is a match. A timeout or a kill is not.
     report.detail['results'] = {case['id']: 'match' if result == 'pass' else 'differ'
                                 for case, result in zip(cases, outcomes, strict=True)}

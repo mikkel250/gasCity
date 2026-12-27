@@ -2,10 +2,11 @@
 
     python3 -B -m unittest discover -s infra/tests -p test_bench_oracle.py -v
 
-Without Docker, the runner protocol is still tested if Go is installed. Every
-suite here is synthetic. A test that needs a suite "inside benchmark/dev"
-copies the oracle into a temporary checkout, because bench.py offers no way to
-name another directory as the public one.
+Without Docker, the suite format, the generator, the comparison and the
+verdicts for refused input are still tested. Every suite here is synthetic. A
+test that needs a suite "inside benchmark/dev" copies the oracle into a
+temporary checkout, because bench.py offers no way to name another directory
+as the public one.
 """
 import contextlib
 import hashlib
@@ -27,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ORACLE = ROOT / 'infra/oracle'
 sys.path[:0] = [str(ROOT), str(ORACLE)]
 import bench  # noqa: E402
-from infra.reviewer.repro import command_sandbox  # noqa: E402
+from infra.reviewer.repro import SandboxError, command_sandbox  # noqa: E402
 
 DOCKER = os.getenv('BENCH_ORACLE_DOCKER') == '1'
 # Everything a verdict may hold for a suite outside benchmark/dev.
@@ -37,12 +38,44 @@ PROGRAM = r'''package main
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
+	"unsafe"
 )
+
+const segmentKey, segmentSize = 0x6761, 64 << 20
+
+// allowed reports something the sandbox should have refused.
+func allowed(what string, err error) {
+	if err == nil {
+		fmt.Println("allowed:", what)
+	}
+}
+
+func failed(errno syscall.Errno) error {
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// trace tries the ways one process reads or changes another.
+func trace(who string, pid int) {
+	err := syscall.PtraceAttach(pid)
+	allowed("trace "+who, err)
+	if err == nil {
+		syscall.PtraceDetach(pid)
+	}
+	_, err = os.OpenFile(fmt.Sprintf("/proc/%d/mem", pid), os.O_RDWR, 0)
+	allowed("write the memory of "+who, err)
+	_, err = os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
+	allowed("list the files of "+who, err)
+}
 
 func touch(mib int) []byte {
 	block := make([]byte, mib<<20)
@@ -93,6 +126,139 @@ func main() {
 			}
 		}
 		os.Exit(3)
+	case "memfd": // keeps its input in an anonymous file: memory that no process has mapped
+		name := []byte("spool\x00")
+		number := map[string]uintptr{"arm64": 279, "amd64": 319}[runtime.GOARCH]
+		fd, _, errno := syscall.Syscall(number, uintptr(unsafe.Pointer(&name[0])), 0, 0)
+		if errno != 0 {
+			os.Exit(3)
+		}
+		file := os.NewFile(fd, "spool")
+		io.Copy(file, os.Stdin)
+		file.Seek(0, 0)
+		io.Copy(os.Stdout, file)
+	case "pipes": // keeps its input in the kernel's buffers for pipes that nothing reads yet
+		var pipes [][2]int
+		block := make([]byte, 4096) // a write this small goes in whole or not at all
+		for {
+			n, err := io.ReadFull(os.Stdin, block)
+			for n > 0 {
+				if len(pipes) > 0 {
+					if m, _ := syscall.Write(pipes[len(pipes)-1][1], block[:n]); m == n {
+						break
+					}
+				}
+				var fds [2]int
+				if syscall.Pipe2(fds[:], syscall.O_NONBLOCK) != nil {
+					os.Exit(3)
+				}
+				pipes = append(pipes, fds)
+			}
+			if err != nil {
+				break
+			}
+		}
+		for _, fds := range pipes {
+			syscall.Close(fds[1])
+			for {
+				n, _ := syscall.Read(fds[0], block)
+				if n <= 0 {
+					break
+				}
+				os.Stdout.Write(block[:n])
+			}
+		}
+	case "child": // a descendant that it never waits for holds the input
+		read, write, _ := os.Pipe()
+		child := exec.Command("/proc/self/exe", "inmemory")
+		child.Stdin, child.Stdout, child.ExtraFiles = os.Stdin, os.Stdout, []*os.File{write}
+		if err := child.Start(); err != nil {
+			os.Exit(3)
+		}
+		write.Close()
+		io.Copy(io.Discard, read) // ends when the child does
+	case "inmemory":
+		data, _ := io.ReadAll(os.Stdin)
+		os.Stdout.Write(data)
+	case "leave": // leaves a System V segment with 64 MiB in it, and a process that holds as much
+		id, _, errno := syscall.Syscall(syscall.SYS_SHMGET, segmentKey, segmentSize, 01000|0600)
+		if errno != 0 {
+			os.Exit(3)
+		}
+		addr, _, errno := syscall.Syscall(syscall.SYS_SHMAT, id, 0, 0)
+		if errno != 0 {
+			os.Exit(3)
+		}
+		segment := unsafe.Slice((*byte)(unsafe.Pointer(addr)), segmentSize)
+		for i := range segment {
+			segment[i] = 1
+		}
+		child := exec.Command("/proc/self/exe", "hold")
+		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := child.Start(); err != nil {
+			os.Exit(3)
+		}
+		io.Copy(os.Stdout, os.Stdin)
+	case "hold":
+		block := touch(64)
+		time.Sleep(time.Hour)
+		os.Stdout.Write(block[:0])
+	case "find": // says so if the segment is there
+		if _, _, errno := syscall.Syscall(syscall.SYS_SHMGET, segmentKey, 0, 0); errno == 0 {
+			fmt.Println("found")
+		}
+		io.Copy(os.Stdout, os.Stdin)
+	case "attack": // acts on the oracle's runner, process 1, and on the launcher, its own parent
+		allowed("signal the runner", syscall.Kill(1, 0))
+		out, err := os.OpenFile("/proc/1/fd/1", os.O_WRONLY, 0)
+		allowed("write to the runner's output", err)
+		if err == nil {
+			out.WriteString("{\"exit\":0}\n")
+		}
+		trace("the runner", 1)
+		var limit syscall.Rlimit
+		_, _, errno := syscall.RawSyscall6(syscall.SYS_PRLIMIT64, 1, syscall.RLIMIT_NOFILE, 0,
+			uintptr(unsafe.Pointer(&limit)), 0, 0)
+		allowed("read the runner's limits", failed(errno))
+		if errno == 0 {
+			_, _, errno = syscall.RawSyscall6(syscall.SYS_PRLIMIT64, 1, syscall.RLIMIT_NOFILE,
+				uintptr(unsafe.Pointer(&limit)), 0, 0, 0)
+			allowed("set the runner's limits", failed(errno))
+		}
+		allowed("slow the runner", syscall.Setpriority(syscall.PRIO_PROCESS, 1, 19))
+		trace("the launcher", os.Getppid())
+		allowed("stop the runner", syscall.Kill(1, syscall.SIGSTOP))
+		allowed("end the runner", syscall.Kill(1, syscall.SIGTERM))
+		if len(os.Args) > 2 {
+			fmt.Println("a wrong answer")
+			return
+		}
+		io.Copy(os.Stdout, os.Stdin)
+	case "launcher": // stands in for the oracle's launcher: takes what the runner sends, and goes silent
+		conn, err := net.Dial("unix", "@gascity-benchrun")
+		if err != nil {
+			os.Exit(3)
+		}
+		conn.Read(make([]byte, 1))
+		if len(os.Args) > 2 {
+			conn.Write([]byte("{\"starting\":true}\n"))
+		}
+	case "selfkill":
+		syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	case "killall": // ends every process it may signal, itself among them
+		syscall.Kill(-1, syscall.SIGKILL)
+	case "stop": // stops the launcher, so that nothing reports how this ends
+		syscall.Kill(os.Getppid(), syscall.SIGSTOP)
+		fmt.Println("a wrong answer")
+	case "bomb": // uses up the container's processes, then answers wrong
+		for {
+			child := exec.Command("/proc/self/exe", "slow")
+			child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			if err := child.Start(); err != nil {
+				break
+			}
+		}
+		fmt.Println("a wrong answer")
 	case "spawn": // leaves a process behind, outside this one's group and pipes
 		child := exec.Command("/proc/self/exe", "slow")
 		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -133,7 +299,20 @@ def parsed(**fields):
 def result(stdout=b'in\n', stderr=b'', **fields):
     streams = {name: {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
                for name, data in (('stdout', stdout), ('stderr', stderr))}
-    return {'exit': 0, 'timed_out': False, 'peak_rss_kib': 1024, **streams, **fields}
+    return {'exit': 0, 'timed_out': False, 'peak_kib': 1024, **streams, **fields}
+
+
+def docker_shim(directory, action):
+    """Return an environment whose `docker` runs `action` and then the real client.
+
+    `action` is Python source. It may use `real`, the real client's path, and end the wrapper itself.
+    """
+    directory.mkdir(exist_ok=True)
+    (directory / 'docker').write_text(
+        f'#!{sys.executable}\nimport os, pathlib, signal, subprocess, sys, time, uuid\n'
+        f'real = {shutil.which("docker")!r}\n{action}os.execv(real, [real, *sys.argv[1:]])\n')
+    (directory / 'docker').chmod(0o700)
+    return dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}')
 
 
 def run_bench(*args, runner=ORACLE / 'bench.py', env=None, stdin=None, expect_json=True):
@@ -219,6 +398,7 @@ class Suites(unittest.TestCase):
                   json.dumps({'schema': 1, 'cases': [case(marker)], 'extra': 1}).encode(),
                   suite_bytes(*(case(f'c{n}') for n in range(201))), suite_bytes(case(marker), case(marker))]
         for change in ({'exit': 126}, {'exit': True}, {'stdin_gen': {}}, {'memory_mib': 0}, {'memory_mib': 257},
+                       {'memory_mib': bench.MEMORY_FLOOR_MIB - 1}, {'timeout_seconds': 0},
                        {'timeout_seconds': 121}, {'surprise': 1}, {'args': marker}, {'args': ['a\0b']},
                        {'requirements': []}, {'requirements': ['R 1']}, {'id': marker + ' x'},
                        {'stdout_sha256': '0' * 64}, {'stderr_bytes': 0}, {'stdin': '\ud800'}, {'args': ['x'] * 65}):
@@ -228,6 +408,43 @@ class Suites(unittest.TestCase):
                 bench.parse_suite(body)
             self.assertEqual(str(refused.exception), 'invalid suite')
             self.assertIsNone(refused.exception.__context__)
+
+    def test_a_suite_is_refused_one_byte_over_the_size_that_is_scored(self):
+        body = suite_bytes(case('one'))
+        at_limit = body + b' ' * (bench.SUITE_LIMIT - len(body))
+        self.assertEqual(len(bench.parse_suite(at_limit)), 1)
+        with self.assertRaises(ValueError) as refused:
+            bench.parse_suite(at_limit + b' ')
+        self.assertEqual(str(refused.exception), 'invalid suite')
+
+    def test_arguments_that_do_not_fit_a_frame_once_escaped_are_refused(self):
+        # A control character is one byte of an argument and six of the frame's header.
+        def escaped(count):
+            return case('one', args=['\x01' * 4096] * count)
+
+        fits = bench.parse_suite(suite_bytes(escaped(42)))[0]
+        self.assertLessEqual(len(bench.frame_header(fits['args'], bench.TIMEOUT_LIMIT, bench.STDIN_LIMIT)),
+                             bench.HEADER_LIMIT)
+        self.assertGreater(len(bench.frame_header(escaped(43)['args'], 1, 0)), bench.HEADER_LIMIT)
+        with self.assertRaises(ValueError):
+            bench.parse_suite(suite_bytes(escaped(43)))
+        # The same number of plain bytes is no trouble.
+        self.assertTrue(bench.parse_suite(suite_bytes(case('one', args=['x' * 4096] * 64))))
+
+    def test_only_arguments_and_input_are_sent(self):
+        marker = 'expected-' + uuid.uuid4().hex
+        secret = case('name-' + marker, requirements=['R-' + marker], stdout=marker, stderr=marker,
+                      memory_mib=99, timeout_seconds=77)
+        request = io.BytesIO()
+        frames = bench.write_request(bench.parse_suite(suite_bytes(secret, case('next', 'other'))), request)
+        header, body, digest, rest = request.getvalue().split(b'\n', 3)
+        self.assertEqual(json.loads(header), {'args': ['echo'], 'timeout_seconds': 77, 'stdin_bytes': 3})
+        self.assertEqual(body, b'in')
+        self.assertEqual(digest.decode(), hashlib.sha256(header + b'\nin\n').hexdigest())
+        self.assertNotIn(marker.encode(), request.getvalue())
+        # Each case is a frame of its own, for a container of its own.
+        self.assertEqual(frames, [(0, len(request.getvalue()) - len(rest)), (frames[1][0], len(rest))])
+        self.assertTrue(rest.startswith(b'{"args": ["other"]'))
 
     def test_only_benchmark_dev_is_public(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -254,39 +471,54 @@ class Suites(unittest.TestCase):
 
 class Outcomes(unittest.TestCase):
     def test_each_kind_of_failure_has_its_own_name(self):
-        limited = parsed(memory_mib=32)
-        for expected, fields, one, oom in (
-                ('pass', {}, parsed(), False),
-                ('exit', {'exit': 1}, parsed(), False),
-                ('exit', {'exit': 1, 'stdout': b'other'}, parsed(), False),
-                ('stdout', {'stdout': b'other'}, parsed(), False),
-                ('stdout', {'stdout': b'', 'stderr': b'in\n'}, parsed(), False),
-                ('stderr', {'stderr': b'noise\n'}, parsed(), False),
-                ('timeout', {'timed_out': True, 'exit': -1}, parsed(), False),
-                ('output_limit', {'failed': 'output limit'}, parsed(), False),
-                ('killed', {'failed': 'killed', 'exit': -1}, parsed(), False),
-                ('killed', {'failed': 'killed', 'exit': -1}, parsed(), True),
-                ('killed', {'failed': 'killed', 'exit': -1}, limited, False),
-                ('memory', {'failed': 'killed', 'exit': -1}, limited, True),
-                ('open_pipes', {'failed': 'output pipes'}, parsed(), False),
-                ('not_started', {'failed': 'start'}, parsed(), False),
-                ('pass', {'peak_rss_kib': 32 * 1024}, limited, False),
-                ('memory', {'peak_rss_kib': 32 * 1024 + 1}, limited, False),
-                ('pass', {'peak_rss_kib': 10 ** 9}, parsed(), False),
-                ('stdout', {'peak_rss_kib': 10 ** 9, 'stdout': b'other'}, limited, False)):
+        limited, over = parsed(memory_mib=32), {'peak_kib': 32 * 1024 + 1}
+        for expected, fields, one in (
+                ('pass', {}, parsed()),
+                ('exit', {'exit': 1}, parsed()),
+                ('exit', {'exit': 1, 'stdout': b'other'}, parsed()),
+                ('stdout', {'stdout': b'other'}, parsed()),
+                ('stdout', {'stdout': b'', 'stderr': b'in\n'}, parsed()),
+                ('stderr', {'stderr': b'noise\n'}, parsed()),
+                ('timeout', {'timed_out': True, 'exit': -1}, parsed()),
+                ('timeout', {'timed_out': True, 'exit': -1, **over}, limited),
+                ('output_limit', {'failed': 'output limit'}, parsed()),
+                ('open_pipes', {'failed': 'output pipes'}, parsed()),
+                ('open_pipes', {'failed': 'output pipes', 'exit': 1}, parsed(exit=1)),
+                ('not_started', {'failed': 'start'}, parsed()),
+                ('pass', {'peak_kib': 32 * 1024}, limited),
+                ('memory', over, limited),
+                ('pass', {'peak_kib': 10 ** 9}, parsed()),
+                ('stdout', {**over, 'stdout': b'other'}, limited)):
             with self.subTest(expected=expected, fields=fields):
-                self.assertEqual(bench.outcome(one, result(**fields), oom), expected)
+                self.assertEqual(bench.outcome(one, result(**fields)), expected)
+
+    def test_a_kill_is_a_memory_failure_only_if_the_case_held_more_than_its_limit(self):
+        limited = parsed(memory_mib=32)
+        # `killed`: a signal ended the program. `lost`: the launcher went silent.
+        for failed in ('killed', 'lost'):
+            ended = {'failed': failed, 'exit': -1}
+            for expected, fields, one in (
+                    ('killed', ended, parsed()),
+                    ('killed', {**ended, 'peak_kib': bench.CONTAINER_MEMORY_MIB * 1024}, parsed()),
+                    ('killed', {**ended, 'peak_kib': 32 * 1024}, limited),
+                    ('memory', {**ended, 'peak_kib': 32 * 1024 + 1}, limited)):
+                with self.subTest(failed=failed, expected=expected, fields=fields):
+                    self.assertEqual(bench.outcome(one, result(**fields)), expected)
+        self.assertNotIn('killed', bench.REJECTING)
+        # A container that ended without a result says as little as it knows.
+        self.assertEqual(bench.outcome(limited, bench.absent(timed_out=True)), 'timeout')
+        self.assertEqual(bench.outcome(limited, bench.absent(failed='killed')), 'killed')
 
     def test_a_stream_of_the_right_length_and_wrong_bytes_differs(self):
-        self.assertEqual(bench.outcome(parsed(), result(stdout=b'ni\n'), False), 'stdout')
+        self.assertEqual(bench.outcome(parsed(), result(stdout=b'ni\n')), 'stdout')
         wrong_size = result()
         wrong_size['stderr']['bytes'] = 1
-        self.assertEqual(bench.outcome(parsed(), wrong_size, False), 'stderr')
+        self.assertEqual(bench.outcome(parsed(), wrong_size), 'stderr')
 
     def test_a_case_that_did_not_get_its_input_is_not_an_answer(self):
         for failed in ('input', 'execution', 'something new'):
             with self.subTest(failed=failed), self.assertRaises(bench.Refused) as refused:
-                bench.outcome(parsed(), result(failed=failed), False)
+                bench.outcome(parsed(), result(failed=failed))
             self.assertEqual((refused.exception.reason, refused.exception.status), ('infra_error', 3))
 
     def test_the_reason_does_not_depend_on_case_order(self):
@@ -297,19 +529,16 @@ class Outcomes(unittest.TestCase):
             self.assertEqual(bench.reason_for(['pass', *kinds[:count]]), reasons[count - 1])
             self.assertEqual(bench.reason_for([*reversed(kinds[:count]), 'pass']), reasons[count - 1])
 
-    def test_results_that_are_cut_short_or_altered_are_infrastructure_failures(self):
-        lines = [json.dumps(result()).encode() + b'\n' for _ in range(3)]
-        sound = b''.join(lines) + hashlib.sha256(b''.join(lines)).hexdigest().encode() + b'\n'
-        self.assertEqual(len(bench.parse_results(sound, 3)), 3)
-        for damaged, count in ((sound, 2), (sound, 4), (sound[:-1], 3), (b''.join(lines), 3), (b'', 0),
-                               (sound.replace(b'1024', b'1025', 1), 3), (sound + b'\n', 3)):
-            with self.subTest(damaged=damaged[-40:], count=count), self.assertRaises(bench.Refused) as refused:
-                bench.parse_results(damaged, count)
+    def test_a_result_with_the_wrong_fields_is_an_infrastructure_failure(self):
+        self.assertEqual(bench.parse_result(json.dumps(result()).encode()), result())
+        for wrong in ({'exit': '0'}, {'timed_out': 0}, {'stdout': {'sha256': 'x'}}, {'surprise': 1},
+                      {'peak_kib': 1.5}, {'failed': 1}):
+            with self.subTest(wrong=wrong), self.assertRaises(bench.Refused) as refused:
+                bench.parse_result(json.dumps({**result(), **wrong}).encode())
             self.assertEqual(refused.exception.reason, 'infra_error')
-        for wrong in ({'exit': '0'}, {'timed_out': 0}, {'stdout': {'sha256': 'x'}}, {'surprise': 1}):
-            body = json.dumps({**result(), **wrong}).encode() + b'\n'
-            with self.subTest(wrong=wrong), self.assertRaises(bench.Refused):
-                bench.parse_results(body + hashlib.sha256(body).hexdigest().encode() + b'\n', 1)
+        for line in (b'', b'[]', b'{"exit": 0, "exit": 0}', json.dumps(result()).encode()[:-1]):
+            with self.subTest(line=line[-20:]), self.assertRaises(bench.Refused):
+                bench.parse_result(line)
 
 
 class Verdicts(unittest.TestCase):
@@ -349,9 +578,19 @@ class Verdicts(unittest.TestCase):
 
     def test_a_private_suite_must_be_private_and_sound(self):
         missing = self.temp / 'missing.bundle'
-        self.suite.chmod(0o644)
-        self.refused('score', '--suite-sha256', self.digest(), missing, self.suite, *self.shas)
+
+        def accepted(suite=self.suite):
+            # The digest is recorded once the suite has been read and found sound. The bundle is looked for after.
+            verdict = self.refused('score', '--suite-sha256', self.digest(), missing, suite, *self.shas)
+            return 'suite_sha256' in verdict
+
+        self.assertTrue(accepted())
+        for mode in (0o644, 0o640, 0o604):
+            with self.subTest(mode=oct(mode)):
+                self.suite.chmod(mode)
+                self.assertFalse(accepted())
         self.suite.chmod(0o600)
+        self.assertTrue(accepted())
         for body in (b'', suite_bytes(), suite_bytes(case(self.marker, exit=126)),
                      suite_bytes(case(self.marker, stdin_gen={'repeat': 1, 'block': [self.marker], 'x': 1}))):
             with self.subTest(body=body[:40]):
@@ -359,11 +598,15 @@ class Verdicts(unittest.TestCase):
                 self.assertNotIn('suite_sha256', self.refused(
                     'score', '--suite-sha256', self.digest(), missing, self.suite, *self.shas))
         self.suite.write_bytes(suite_bytes(case(self.marker)))
+        # A link is read as the file it names, and that file's own mode decides.
         link = self.temp / 'link.json'
         link.symlink_to(self.suite)
-        self.suite.with_name('fifo').touch()
-        for suite in (self.temp, self.temp / 'absent.json'):
-            self.refused('score', '--suite-sha256', self.digest(), missing, suite, *self.shas)
+        self.assertTrue(accepted(link))
+        fifo = self.temp / 'fifo'
+        os.mkfifo(fifo, 0o600)
+        for suite in (self.temp, self.temp / 'absent.json', fifo):
+            with self.subTest(suite=suite.name):
+                self.assertFalse(accepted(suite))
 
     def test_a_suite_elsewhere_in_the_checkout_is_refused(self):
         with tempfile.NamedTemporaryFile(dir=ORACLE) as inside:
@@ -464,36 +707,60 @@ class Verdicts(unittest.TestCase):
         self.assertEqual((status, verdict['reason']), (3, 'invalid_bundle'))
 
 
-@unittest.skipUnless(shutil.which('go'), 'needs a Go toolchain')
+    def test_a_reproduction_that_never_started_is_a_sandbox_failure(self):
+        entry = {'id': 'F1', 'args': [], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
+        request = json.dumps({'schema': 1, 'cases': [entry, {**entry, 'id': 'F2'}]})
+        bundle = self.temp / 'bundle'
+        bundle.touch()
+        handlers = {sig: signal.getsignal(sig) for sig in bench.STOP_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in handlers.items()])
+        for outcomes, status, verdict in (
+                (['pass', 'stdout'], 0, {'schema': 1, 'results': {'F1': 'match', 'F2': 'differ'}}),
+                (['timeout', 'killed'], 0, {'schema': 1, 'results': {'F1': 'differ', 'F2': 'differ'}}),
+                (['pass', 'not_started'], 3, {'schema': 1, 'result': 'infra', 'reason': 'case_not_started'})):
+            with self.subTest(outcomes=outcomes), \
+                    mock.patch.multiple(bench, build_runner=lambda: b'', build_tree=lambda *_args, **_more: b'',
+                                        run_cases=lambda *_args, outcomes=outcomes: (outcomes, [])), \
+                    mock.patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(request.encode()))), \
+                    contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(bench.main(['repro', str(bundle), *self.shas]), status)
+            self.assertEqual(json.loads(stdout.getvalue()), verdict)
+        # The reviewer's adapter turns that verdict into no answer at all.
+        answer = json.dumps({'schema': 1, 'result': 'infra', 'reason': 'case_not_started'})
+        sandbox = command_sandbox([sys.executable, '-c', f'print({answer!r}); raise SystemExit(3)'])
+        with self.assertRaises(SandboxError):
+            sandbox([entry])
+
+
+@unittest.skipUnless(DOCKER, 'opt-in Docker canaries')
 class Runner(unittest.TestCase):
-    """benchrun on the host, against shell scripts. The container adds isolation, not protocol."""
+    """benchrun in its case container, against shell scripts and stand-ins for itself."""
 
     @classmethod
     def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.temp.cleanup)
-        cls.runner = Path(cls.temp.name) / 'benchrun'
-        subprocess.run(['go', 'build', '-o', str(cls.runner), str(bench.RUNNER_SOURCE)], check=True, timeout=300,
-                       env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'}, cwd=cls.temp.name)
+        cls.runner = bench.build_runner()
 
-    def run_cases(self, script, *cases, damage=None):
-        # benchrun runs ./program and nothing else.
-        directory = Path(self.temp.name) / uuid.uuid4().hex
-        directory.mkdir()
-        (directory / 'program').write_text('#!/bin/sh\n' + script)
-        (directory / 'program').chmod(0o700)
+    def setUp(self):
+        self.addCleanup(assert_no_containers, os.getpid())
+
+    def run_cases(self, script, *cases, runner=None, deadline=None):
+        program = script if isinstance(script, bytes) else ('#!/bin/sh\n' + script).encode()
         cases = bench.parse_suite(suite_bytes(*cases))
-        request = io.BytesIO()
-        bench.write_request(cases, request)
-        frames = damage(request.getvalue()) if damage else request.getvalue()
-        done = subprocess.run([str(self.runner)], cwd=directory, input=frames, capture_output=True, timeout=120)
-        return cases, done
+        with tempfile.TemporaryFile() as request:
+            frames = bench.write_request(cases, request)
+            return bench.run_cases(program, runner or self.runner, request, frames, cases, deadline)
 
-    def outcomes(self, script, *cases):
-        cases, done = self.run_cases(script, *cases)
-        self.assertEqual((done.returncode, done.stderr), (0, b''))
-        results = bench.parse_results(done.stdout, len(cases))
-        return [bench.outcome(one, got, False) for one, got in zip(cases, results, strict=True)]
+    def outcomes(self, script, *cases, **options):
+        return self.run_cases(script, *cases, **options)[0]
+
+    def one_frame(self, damage):
+        """Run one echo case whose frame `damage` has changed, and return benchrun's result."""
+        request = io.BytesIO()
+        bench.write_request(bench.parse_suite(suite_bytes(case('one'))), request)
+        with bench.mounted(b'#!/bin/sh\ncat\n', self.runner) as mount, tempfile.TemporaryFile() as frame:
+            frame.write(damage(request.getvalue()))
+            frame.seek(0)
+            return bench.case_container(frame, mount, 10, None)
 
     def test_each_case_is_a_process_with_its_own_arguments_and_input(self):
         script = 'case "$1" in echo) cat;; args) printf "%s|" "$@";; code) exit 7;; esac\n'
@@ -503,7 +770,17 @@ class Runner(unittest.TestCase):
             case('c', 'code', exit=7, stdout=''), case('d', stdin='four\n', stdout='four\n'),
             case('e', 'code', stdout='')), ['pass', 'pass', 'pass', 'pass', 'exit'])
 
-    def test_input_the_program_did_not_read_does_not_reach_the_next_case(self):
+    def test_a_program_runs_as_another_user_than_the_runner_with_nothing_in_its_environment(self):
+        script = ('echo "$(id -u):$(id -g) $(grep -c . /proc/$$/environ)"\n'
+                  'stat -c %u /proc/1 /proc/1/fd /proc/$PPID /proc/$PPID/fd /proc/$PPID/mem\n'
+                  'grep -E "^(CapEff|NoNewPrivs|THP_enabled):" /proc/self/status\n')
+        # The launcher is the program's parent and has its user. Its files in /proc are root's all
+        # the same, because it has given up being traceable.
+        expected = ('65534:65534 0\n65533\n65533\n65534\n0\n0\n'
+                    'THP_enabled:\t0\nCapEff:\t0000000000000000\nNoNewPrivs:\t1\n')
+        self.assertEqual(self.outcomes(script, case('one', stdout=expected)), ['pass'])
+
+    def test_input_the_program_did_not_read_does_not_hold_up_the_case(self):
         big = {'repeat': 20000, 'block': ['{i} some input that nothing reads']}
         ignored = case('ignores', 'none', stdin_gen=big, stdout='')
         del ignored['stdin']
@@ -519,6 +796,12 @@ class Runner(unittest.TestCase):
         self.assertGreater(len(data), 1024 * 1024)
         self.assertEqual(self.outcomes('test -p /dev/fd/0 && cat\n', generated), ['pass'])
 
+    def test_arguments_at_the_frame_limit_arrive(self):
+        # Refused one argument further on: Suites.test_arguments_that_do_not_fit_a_frame_once_escaped_are_refused.
+        long = case('long', args=['\x01' * 4096] * 42, stdout='42 4096')
+        self.assertEqual(self.outcomes('printf "%s %s" "$#" "${#1}"\n', long, case('after', stdout='1 4')),
+                         ['pass', 'pass'])
+
     def test_timeouts_and_output_limits_end_the_case_and_not_the_run(self):
         script = 'case "$1" in slow) sleep 60;; flood) exec yes;; *) cat;; esac\n'
         started = time.monotonic()
@@ -526,45 +809,103 @@ class Runner(unittest.TestCase):
                                        case('fine')), ['timeout', 'output_limit', 'pass'])
         self.assertLess(time.monotonic() - started, 60)
 
+    def test_output_left_open_is_reported_whatever_the_exit_status(self):
+        # The program exits at once. A process it started keeps both of its output pipes.
+        script = 'sleep 20 &\ncat\nexit "$1"\n'
+        started = time.monotonic()
+        self.assertEqual(self.outcomes(script, case('zero', '0'), case('nonzero', '1', exit=1),
+                                       case('wrong-as-well', '1')), ['open_pipes'] * 3)
+        self.assertLess(time.monotonic() - started, 20)
+        # Control: with its output closed, the same process left behind changes nothing.
+        closed = 'sleep 20 >/dev/null 2>&1 &\ncat\nexit "$1"\n'
+        self.assertEqual(self.outcomes(closed, case('zero', '0'), case('nonzero', '1', exit=1)), ['pass', 'pass'])
+
     def test_a_program_that_cannot_start_is_reported(self):
-        cases = bench.parse_suite(suite_bytes(case('one')))
-        request = io.BytesIO()
-        bench.write_request(cases, request)
-        with tempfile.TemporaryDirectory() as empty:
-            done = subprocess.run([str(self.runner)], cwd=empty, input=request.getvalue(),
-                                  capture_output=True, timeout=60)
-            self.assertEqual(bench.outcome(cases[0], bench.parse_results(done.stdout, 1)[0], False), 'not_started')
-            # The program is not something an argument can choose.
-            chosen = subprocess.run([str(self.runner), '/bin/cat'], cwd=empty, input=request.getvalue(),
-                                    capture_output=True, timeout=60)
-            self.assertEqual((chosen.returncode, chosen.stdout), (2, b''))
+        outcomes, results = self.run_cases(b'not something the kernel can run\n', case('one'))
+        self.assertEqual((outcomes, results[0]['failed']), (['not_started'], 'start'))
+        # The program is not something an argument can choose.
+        with bench.mounted(b'#!/bin/sh\ncat\n', self.runner) as mount:
+            for args in (['/bin/cat'], ['launch', '/bin/cat'], ['serve']):
+                with self.subTest(args=args):
+                    done = subprocess.run(
+                        ['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only',
+                         '--cap-drop', 'ALL', '--user', bench.RUNNER_USER, '--log-driver', 'none',
+                         '--label', f'org.gascity.oracle.pid={os.getpid()}',
+                         '--mount', f'type=bind,src={mount},dst=/oracle,readonly', '--workdir', '/oracle',
+                         '--entrypoint', '/oracle/benchrun', bench.IMAGE, *args],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                    self.assertEqual((done.returncode, done.stdout), (2, b''))
 
     def test_damaged_input_is_never_an_answer(self):
-        def flip(frames):
-            return frames.replace(b'in\n', b'ni\n', 1)
+        self.assertEqual(bench.outcome(parsed(), self.one_frame(lambda frame: frame)), 'pass')
+        flipped = self.one_frame(lambda frame: frame.replace(b'in\n', b'ni\n', 1))
+        self.assertEqual(flipped['failed'], 'input')
+        with self.assertRaises(bench.Refused):
+            bench.outcome(parsed(), flipped)
+        for damage in (lambda frame: frame[:-10], lambda frame: frame[:20], lambda frame: b'',
+                       lambda frame: frame.replace(b'"stdin_bytes": 3', b'"stdin_bytes": 3, "expect": 0', 1)):
+            with self.assertRaises(bench.Refused) as refused:
+                self.one_frame(damage)
+            self.assertEqual((refused.exception.reason, refused.exception.status), ('infra_error', 3))
 
-        cases, done = self.run_cases('cat\n', case('one'), case('two'), damage=flip)
-        results = bench.parse_results(done.stdout, 2)
-        self.assertEqual(results[0]['failed'], 'input')
-        self.assertEqual(bench.outcome(cases[1], results[1], False), 'pass')
-        for damage in (lambda frames: frames[:-10], lambda frames: frames + b'{"args":[]}\n',
-                       lambda frames: frames.replace(b'"stdin_bytes": 3', b'"stdin_bytes": 3, "expect": 0', 1)):
-            _, done = self.run_cases('cat\n', case('one'), damage=damage)
-            self.assertEqual(done.returncode, 2)
-            with self.assertRaises(bench.Refused):
-                bench.parse_results(done.stdout, 1)
+    def stand_in(self, body):
+        """A runner that says it is ready and then does `body`. Its launcher only waits."""
+        return f'#!/bin/sh\n[ "$1" = launch ] && exec sleep 60\necho ready\n{body}\n'.encode()
 
-    def test_only_arguments_and_input_are_sent(self):
-        marker = 'expected-' + uuid.uuid4().hex
-        secret = case('name-' + marker, requirements=['R-' + marker], stdout=marker, stderr=marker,
-                      memory_mib=99, timeout_seconds=77)
-        request = io.BytesIO()
-        bench.write_request(bench.parse_suite(suite_bytes(secret)), request)
-        header, body, digest, end = request.getvalue().split(b'\n')
-        self.assertEqual(json.loads(header), {'args': ['echo'], 'timeout_seconds': 77, 'stdin_bytes': 3})
-        self.assertEqual((body, end), (b'in', b''))
-        self.assertEqual(digest.decode(), hashlib.sha256(header + b'\nin\n').hexdigest())
-        self.assertNotIn(marker.encode(), request.getvalue())
+    def test_a_runner_the_kernel_ended_for_memory_is_this_cases_memory_and_no_other_end_is(self):
+        # The kernel ends the container's first process when the container, which holds one case, is at its limit.
+        grows = self.stand_in('x=xxxxxxxxxxxxxxxx\nwhile :; do x=$x$x; done')
+        outcomes, results = self.run_cases('cat\n', case('limited', memory_mib=64), case('unlimited'), runner=grows)
+        self.assertEqual(outcomes, ['memory', 'killed'])
+        self.assertEqual(results[0], bench.absent(failed='killed', peak_kib=bench.CONTAINER_MEMORY_MIB * 1024))
+        self.assertFalse(bench.REJECTING.intersection(outcomes[1:]))
+        # A runner that ends any other way, or says anything but one result and its hash, is not an answer.
+        line = json.dumps(result()).encode()
+        digest, zeros = hashlib.sha256(line + b'\n').hexdigest(), '0' * 64
+        forged = line.decode().replace('"', '\\"')
+        for body in ('sleep 2; exit 137', 'sleep 2; exit 0', 'exit 1', f'echo "{forged}"; echo {zeros}',
+                     f'echo "{forged}"', f'echo "{forged}"; echo {digest}; exit 1',
+                     f'echo "{forged}"; echo {digest}; echo more'):
+            with self.subTest(body=body[-40:]), self.assertRaises(bench.Refused) as refused:
+                self.run_cases('cat\n', case('limited', memory_mib=64), runner=self.stand_in(body))
+            self.assertEqual((refused.exception.reason, refused.exception.status), ('infra_error', 3))
+        # Control: the stand-in can give a result that is accepted.
+        sound = self.stand_in(f'sleep 2; echo "{forged}"; echo {digest}')
+        self.assertEqual(self.outcomes('cat\n', case('one'), runner=sound), ['pass'])
+
+    def test_a_container_that_stops_responding_is_ended_from_outside_and_is_a_timeout(self):
+        # The first case's container is frozen as soon as its program has started: nothing in it
+        # runs, and nothing can be run in it. This stands for one that is stuck at its memory limit.
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = docker_shim(scratch / 'shim', (
+            f'frozen = pathlib.Path({str(scratch / "frozen")!r})\n'
+            'if sys.argv[1] == "exec" and not frozen.exists():\n'
+            '    status = subprocess.call([real, *sys.argv[1:]])\n'
+            '    name = sys.argv[sys.argv.index("--user") + 2]\n'
+            '    subprocess.check_call([real, "pause", name], stdout=subprocess.DEVNULL)\n'
+            '    refused = subprocess.run([real, "exec", name, "true"], capture_output=True)\n'
+            '    frozen.write_text(f"{name} {refused.returncode}")\n'
+            '    sys.exit(status)\n'))
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, env), mock.patch.multiple(bench, START_SECONDS=5, CASE_MARGIN=2):
+            outcomes, results = self.run_cases(
+                'sleep "$1"\n', case('frozen', '60', timeout_seconds=2, memory_mib=64, stdout=''),
+                case('after', '0', stdout=''))
+        self.assertEqual((outcomes, results[0]), (['timeout', 'pass'], bench.absent(timed_out=True)))
+        self.assertLess(time.monotonic() - started, 60)
+        name, refused = (scratch / 'frozen').read_text().split()
+        self.assertNotEqual(refused, '0')  # the container could not be asked anything
+        gone = subprocess.run(['docker', 'inspect', name], capture_output=True, timeout=30)
+        self.assertIn(b'no such object', gone.stderr.lower())
+
+    def test_the_callers_deadline_ends_the_run_as_an_infrastructure_failure(self):
+        for wait, most in ((0, 5), (4, 30)):
+            started = time.monotonic()
+            with self.subTest(wait=wait), self.assertRaises(bench.Refused) as refused:
+                self.run_cases('sleep 60\n', case('slow', timeout_seconds=60), case('never'),
+                               deadline=started + wait)
+            self.assertEqual((refused.exception.reason, refused.exception.status), ('docker_timeout', 3))
+            self.assertLess(time.monotonic() - started, most)
 
 
 @unittest.skipUnless(DOCKER, 'opt-in Docker canaries')
@@ -627,13 +968,7 @@ class DockerCanaries(unittest.TestCase):
 
     def docker_shim(self, action):
         # Run `action` in a wrapper around the real client, on this test's PATH only.
-        directory = self.temp / 'shim'
-        directory.mkdir(exist_ok=True)
-        (directory / 'docker').write_text(
-            f'#!{sys.executable}\nimport os, pathlib, signal, sys, time, uuid\n{action}'
-            f'real = {shutil.which("docker")!r}\nos.execv(real, [real, *sys.argv[1:]])\n')
-        (directory / 'docker').chmod(0o700)
-        return dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}')
+        return docker_shim(self.temp / 'shim', action)
 
     def test_a_known_good_candidate_passes_with_counts_for_each_requirement(self):
         candidate = self.candidate()
@@ -696,7 +1031,9 @@ class DockerCanaries(unittest.TestCase):
                     'if sys.argv[1] == "start":\n    print("daemon trouble", file=sys.stderr)\n    sys.exit(1)\n')),
                 ('runner output cut short', cases, 'infra', self.docker_shim(
                     'if sys.argv[1] == "start" and "gascity-bench-" in sys.argv[-1]:\n'
-                    '    print(\'{"exit": 0}\')\n    sys.exit(0)\n'))):
+                    '    print(\'ready\\n{"exit": 0}\')\n    sys.exit(0)\n')),
+                ('the program cannot be started', cases, 'infra', self.docker_shim(
+                    'if sys.argv[1] == "exec":\n    sys.exit(1)\n'))):
             with self.subTest(label=label):
                 verdict = self.score(chosen, candidate, reveal=False, env=env)
                 self.assertEqual(verdict['result'], result_)
@@ -772,19 +1109,30 @@ class DockerCanaries(unittest.TestCase):
         self.assertEqual(recorded.count(b'"arg-' + sent.encode()), 5)
         self.assertNotIn(expected.encode(), recorded.replace(self.bundle.read_bytes(), b''))
         self.assertNotIn(hashlib.sha256(f'{expected}-{sent[6:]}\n'.encode()).hexdigest().encode(), recorded)
-        # One container runs all five cases as separate processes, and its configuration holds no limit of theirs.
+        # Each case has a container of its own, whose configuration holds no limit of the case's.
         cases_in = [argv for argv in creates if '/oracle/benchrun' in argv]
-        self.assertEqual((len(creates), len(cases_in)), (4, 1), creates)
-        argv = cases_in[0]
-        for flag in ('--name', '--label', '--mount'):  # the only values that change from run to run
-            argv[argv.index(flag) + 1] = '*'
+        self.assertEqual((len(creates), len(cases_in)), (8, 5), creates)
+        names = set()
         proxies = [part for key in bench.PROXIES for part in ('--env', f'{key}=', '--env', f'{key.lower()}=')]
-        self.assertEqual(argv, [
-            'create', '-i', '--name', '*', '--pull', 'never', '--label', '*', '--network', 'none', '--ipc', 'none',
-            '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '65534:65534',
-            '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
-            '--ulimit', 'msgqueue=0', '--log-driver', 'none',
-            '--mount', '*', '--workdir', '/oracle', '--entrypoint', '/oracle/benchrun', *proxies, bench.IMAGE])
+        for argv in cases_in:
+            names.add(argv[argv.index('--name') + 1])
+            for flag in ('--name', '--label', '--mount'):  # the only values that change from run to run
+                argv[argv.index(flag) + 1] = '*'
+            self.assertEqual(argv, [
+                'create', '-i', '--name', '*', '--pull', 'never', '--label', '*', '--network', 'none', '--ipc', 'none',
+                '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '65533:65533',
+                '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
+                '--ulimit', 'msgqueue=0', '--log-driver', 'none',
+                '--mount', '*', '--workdir', '/oracle', '--entrypoint', '/oracle/benchrun', *proxies, bench.IMAGE])
+        # The program is started in it as another user, with nothing of the case in the command.
+        started = [argv for argv in map(lambda path: path.read_text().split('\0'), log.glob('*.argv'))
+                   if argv[0] == 'exec']
+        self.assertEqual(len(names), 5)
+        self.assertEqual(sorted(started), sorted(
+            ['exec', '-d', '--user', '65534:65534', name, '/oracle/benchrun', 'launch'] for name in names))
+        # Nothing else is asked of Docker about a case container: its result comes over the attached client.
+        asked = {argv[0] for argv in map(lambda path: path.read_text().split('\0'), log.glob('*.argv'))}
+        self.assertEqual(asked, {'create', 'start', 'exec', 'inspect', 'rm'})
 
     def test_a_program_cannot_keep_its_input_in_a_file(self):
         gen = {'repeat': 3000, 'seed': 5, 'block': ['{t} RECV AB-{r%900+100} {i}']}
@@ -797,10 +1145,88 @@ class DockerCanaries(unittest.TestCase):
         verdict = self.score(cases, self.candidate())
         self.assertEqual(verdict['cases'], {'in-memory': 'pass', 'in-a-file': 'exit'})
 
-    def test_a_process_left_behind_does_not_reach_the_next_case(self):
-        verdict = self.score([case('alone', 'count', stdout='2\n'), case('leaves-a-process', 'spawn'),
-                              case('alone-again', 'count', stdout='2\n')], self.candidate())
-        self.assertEqual(verdict['cases'], {'alone': 'pass', 'leaves-a-process': 'pass', 'alone-again': 'pass'})
+    def test_a_program_cannot_keep_its_input_outside_the_memory_that_is_measured(self):
+        # 48 MiB of input under a 32 MiB limit: a program that streams passes, and one that
+        # holds the input fails wherever it holds it. Each of these gives the right output.
+        gen = {'repeat': 750_000, 'seed': 5, 'block': ['{t} RECV AB-{r%900+100} {i:08} padding to sixty-four bytes']}
+        data = bench.expand_stdin(gen)
+        self.assertGreater(len(data), 48 * 1024 * 1024)
+        generated = {'stdin_gen': gen, 'stdout_sha256': hashlib.sha256(data).hexdigest(), 'stdout_bytes': len(data),
+                     'memory_mib': 32, 'timeout_seconds': 60}
+        modes = {'streams': 'echo', 'in-its-own-memory': 'inmemory', 'in-an-anonymous-file': 'memfd',
+                 'in-pipe-buffers': 'pipes', 'in-a-descendant': 'child'}
+        cases = [case(name, mode, **generated) for name, mode in modes.items()]
+        for one in cases:
+            del one['stdin'], one['stdout']
+        verdict = self.score(cases, self.candidate())
+        self.assertEqual(verdict['cases'], {name: 'pass' if name == 'streams' else 'memory' for name in modes})
+        # Control: without the limit each of them is a right answer.
+        for one in cases:
+            del one['memory_mib']
+        self.assertEqual(self.score(cases, self.candidate(PROGRAM + '// again\n'))['cases'], dict.fromkeys(modes, 'pass'))
+
+    def test_nothing_a_case_leaves_reaches_the_next_case(self):
+        # Three processes: the runner, the launcher and the program.
+        cases = [case('alone', 'count', stdout='3\n'), case('finds-nothing', 'find', memory_mib=32),
+                 case('leaves-a-process', 'spawn'),
+                 case('leaves-a-segment-and-memory', 'leave'),
+                 case('alone-again', 'count', stdout='3\n', memory_mib=32),
+                 case('finds-nothing-again', 'find', memory_mib=32)]
+        verdict = self.score(cases, self.candidate())
+        self.assertEqual(verdict['cases'], dict.fromkeys((one['id'] for one in cases), 'pass'))
+        # Control: the segment and the memory are there for the case that makes them.
+        limited = self.score([case('over', 'leave', memory_mib=32)], self.candidate(PROGRAM + '// again\n'))
+        self.assertEqual(limited['cases'], {'over': 'memory'})
+
+    def test_a_kill_is_a_memory_failure_only_for_the_case_that_held_the_memory(self):
+        # One case is ended by the kernel with no limit of its own to break. The others end themselves
+        # under a limit they kept. In either order, none has given a wrong answer or broken a limit.
+        kernel = case('ended-by-kernel', 'huge')
+        own = [case('ended-by-itself', 'selfkill', memory_mib=64), case('ended-with-its-launcher', 'killall', memory_mib=64)]
+        program = self.candidate()
+        for order in ([kernel, *own], [*own, kernel]):
+            with self.subTest(first=order[0]['id']):
+                verdict = self.score(order, program)
+                self.assertEqual(verdict['cases'], dict.fromkeys((one['id'] for one in order), 'killed'))
+                self.assertEqual((verdict['result'], verdict['reason']), ('fail', 'case_killed'))
+        # A base that fails in these ways alone has not been shown to fail the suite.
+        self.seed_program(PROGRAM + '// base\n')
+        candidate = self.candidate(ECHO)
+        for order in ([kernel, *own], [*own, kernel]):
+            with self.subTest(base_first=order[0]['id']):
+                verdict = self.score(order, candidate)
+                self.assertEqual((verdict['result'], verdict['reason'], verdict['passed']),
+                                 ('infra', 'base_inconclusive', 3))
+                self.assertEqual(self.score(order, candidate, reveal=False)['result'], 'infra')
+        # Control: the same kill under a limit that the case did break is that case's memory failure.
+        verdict = self.score([case('ended-by-kernel', 'huge', memory_mib=256), *own], candidate)
+        self.assertEqual((verdict['result'], verdict['base_passed']), ('pass', 0))
+
+    def test_a_launcher_lost_before_it_starts_the_program_is_not_the_programs_doing(self):
+        program = self.candidate()
+        for said, expected in (('', ('infra', 'infra_error')), ('"starting"', ('fail', 'case_killed'))):
+            with self.subTest(said=said):
+                # The candidate's own binary is run in the launcher's place, in a mode that does what a
+                # launcher does up to the point named and then exits.
+                env = self.docker_shim(
+                    'if sys.argv[1] == "exec":\n'
+                    f'    sys.argv[-2:] = ["/oracle/program", "launcher", {said}]\n')
+                verdict = self.score([case('one')], program, env=env)
+                self.assertEqual((verdict['result'], verdict['reason']), expected)
+                self.assertEqual(verdict.get('cases'), {'one': 'killed'} if said else None)
+
+    def test_a_program_cannot_act_on_the_runner(self):
+        # Every attempt is refused, so the program's own answer stands: right in one case, wrong in the next.
+        cases = [case('refused', 'attack'), case('still-wrong', args=['attack', 'wrong']),
+                 case('stops-its-launcher', 'stop', timeout_seconds=2),
+                 case('uses-up-the-processes', 'bomb'), case('after')]
+        verdict = self.score(cases, self.candidate())
+        self.assertIn(verdict['cases'].pop('uses-up-the-processes'), ('stdout', 'exit'))
+        self.assertEqual(verdict['cases'], {'refused': 'pass', 'still-wrong': 'stdout',
+                                            'stops-its-launcher': 'timeout', 'after': 'pass'})
+        self.assertEqual((verdict['result'], verdict['reason']), ('fail', 'case_mismatch'))
+        private = self.score(cases, self.candidate(PROGRAM + '// again\n'), reveal=False)
+        self.assertEqual(private['result'], 'fail')
 
     def test_a_suite_the_base_passes_is_refused(self):
         self.seed_program(ECHO)

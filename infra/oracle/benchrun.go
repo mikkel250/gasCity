@@ -1,23 +1,39 @@
-// Command benchrun runs benchmark oracle cases against one prebuilt program
+// Command benchrun runs one benchmark oracle case against a prebuilt program
 // inside the oracle's case container. It receives arguments and input only.
 // Expected output, case names and requirements stay with bench.py on the host,
 // which compares what this reports.
 //
-// Usage: benchrun, started in the directory that holds the program as
-// ./program. Standard input is a sequence of frames:
+// It has two roles, in two processes with different users, so that the program
+// under test cannot signal, trace, limit or write to the one that measures it:
+//
+//	benchrun         the container's first process. It reads one frame on
+//	                 standard input, owns the program's pipes, and reports.
+//	benchrun launch  started by `docker exec` as the program's user, in the
+//	                 directory that holds the program as ./program. It takes
+//	                 the pipes and arguments from the first process over a
+//	                 socket, starts the program and passes on how it ended.
+//
+// A frame is:
 //
 //	{"args":[...],"timeout_seconds":N,"stdin_bytes":M}\n
 //	M bytes of input for the program
 //	SHA-256 of the two parts above, as 64 hex digits, then \n
 //
-// One JSON line per case goes to standard output, followed by the SHA-256 of
-// those lines. Each case is a separate process.
+// Standard output gets "ready" once `benchrun launch` may be started, then
+// one JSON line for the case, then the SHA-256 of that line. The first process
+// then exits, which ends every process the case left in the container.
+//
+// The program runs as the launcher's user, so it can end the launcher or stop
+// it. It cannot make it say anything: the launcher gives up being traceable
+// before the program exists. A launcher that goes silent once it has said it
+// is starting the program is a case that was killed, and one that is stopped
+// is a case that ran out of time. One that goes silent sooner failed with no
+// program there to blame, and the first process then gives no result at all.
 package main
 
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,9 +41,12 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -35,10 +54,27 @@ import (
 const (
 	// outputLimit ends a case whose output is absurdly large.
 	outputLimit = 256 * 1024 * 1024
+	// headerLimit is the longest frame header. bench.py refuses a suite that would need more.
 	headerLimit = 1024 * 1024
-	// programName is the program under test, in benchrun's working directory.
+	// programName is the program under test, in the launcher's working directory.
 	// It is fixed so that nothing benchrun is given can choose what it runs.
 	programName = "program"
+	// socketName is in the abstract namespace of the container's own network
+	// namespace: the container has no directory a socket file could go in.
+	socketName = "@gascity-benchrun"
+	// reportLimit is more than the launcher's report can come to.
+	reportLimit = 4096
+	// launchWait bounds the wait for `docker exec` to start the launcher.
+	launchWait = 30 * time.Second
+	// pipeWait bounds the wait for output pipes a descendant still holds after the program exits.
+	pipeWait = time.Second
+	// peakFile is the most memory the container's control group has held, in
+	// bytes: every process in it and the kernel memory charged to them.
+	peakFile = "/sys/fs/cgroup/memory.peak"
+	// spareThreads is more than this process has blocked in system calls at once.
+	spareThreads = 8
+	// prctl(2) options that package syscall does not name.
+	prSetTHPDisable, prGetTHPDisable = 41, 42
 )
 
 type request struct {
@@ -58,7 +94,19 @@ type result struct {
 	Failed   string `json:"failed,omitempty"` // the case did not run to a normal end
 	Stdout   stream `json:"stdout"`
 	Stderr   stream `json:"stderr"`
-	PeakKiB  int64  `json:"peak_rss_kib"`
+	PeakKiB  int64  `json:"peak_kib"`
+}
+
+// starting is what the launcher says first, when all that is left is to start the program.
+type starting struct {
+	Starting bool `json:"starting"`
+}
+
+// ending is what the launcher reports about the program.
+type ending struct {
+	Started bool `json:"started"`
+	Exit    int  `json:"exit"`
+	Signal  int  `json:"signal"` // nonzero if a signal ended it
 }
 
 type capture struct {
@@ -83,13 +131,10 @@ func (c *capture) result() stream {
 	return stream{SHA256: hex.EncodeToString(c.hash.Sum(nil)), Bytes: c.total}
 }
 
-// readRequest returns the next frame's header line and its decoded form, or io.EOF at a clean end of input.
+// readRequest returns the frame's header line and its decoded form.
 func readRequest(in *bufio.Reader) ([]byte, request, error) {
 	var req request
 	line, err := in.ReadSlice('\n')
-	if err == io.EOF && len(line) == 0 {
-		return nil, req, io.EOF
-	}
 	if err != nil {
 		return nil, req, fmt.Errorf("incomplete or oversized header")
 	}
@@ -102,118 +147,308 @@ func readRequest(in *bufio.Reader) ([]byte, request, error) {
 	return line, req, nil
 }
 
-// runCase runs the program once. It always consumes the whole frame, so the next one starts in the right place.
-func runCase(header []byte, req request, in *bufio.Reader) (result, error) {
-	var res result
+// pipe returns a pipe whose `ours` end can be closed while a read or write on
+// it is blocked, and whose `theirs` end blocks as a program expects.
+func pipe(oursReads bool) (ours *os.File, theirs *os.File, err error) {
+	var fds [2]int
+	if err := syscall.Pipe2(fds[:], syscall.O_CLOEXEC); err != nil {
+		return nil, nil, err
+	}
+	mine, other := fds[1], fds[0]
+	if oursReads {
+		mine, other = fds[0], fds[1]
+	}
+	if err := syscall.SetNonblock(mine, true); err != nil {
+		return nil, nil, err
+	}
+	return os.NewFile(uintptr(mine), "ours"), os.NewFile(uintptr(other), "theirs"), nil
+}
+
+// keepThreads leaves this process with idle threads. The container's limit on
+// processes counts threads, and the program can use up the rest of it: a Go
+// program that cannot start a thread when it needs one is ended on the spot.
+func keepThreads() {
+	var held, release sync.WaitGroup
+	held.Add(spareThreads)
+	release.Add(1)
+	done := make(chan struct{})
+	for range spareThreads {
+		go func() {
+			runtime.LockOSThread() // each waits on a thread of its own
+			held.Done()
+			release.Wait()
+			runtime.UnlockOSThread()
+			done <- struct{}{}
+		}()
+	}
+	held.Wait()
+	release.Done()
+	for range spareThreads {
+		<-done
+	}
+}
+
+// serve is the container's first process: it runs the one case on `in` and writes its result to `out`.
+func serve(in *bufio.Reader, out io.Writer) error {
+	header, req, err := readRequest(in)
+	if err != nil {
+		return err
+	}
+	keepThreads()
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socketName, Net: "unix"})
+	if err != nil {
+		return err
+	}
+	stdinW, stdinR, err := pipe(false)
+	if err != nil {
+		return err
+	}
+	stdoutR, stdoutW, err := pipe(true)
+	if err != nil {
+		return err
+	}
+	stderrR, stderrW, err := pipe(true)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(out, "ready\n"); err != nil {
+		return err
+	}
+	// Only the launcher can connect: nothing else runs in the container yet,
+	// and nothing is accepted after it.
+	if err := listener.SetDeadline(time.Now().Add(launchWait)); err != nil {
+		return err
+	}
+	conn, err := listener.AcceptUnix()
+	listener.Close()
+	if err != nil {
+		return fmt.Errorf("no launcher")
+	}
+	rights := syscall.UnixRights(int(stdinR.Fd()), int(stdoutW.Fd()), int(stderrW.Fd()))
+	if _, _, err := conn.WriteMsgUnix([]byte{'F'}, rights, nil); err != nil {
+		return err
+	}
+	// The header as it came, so that it is no longer than the one this process could read.
+	if _, err := conn.Write(header); err != nil {
+		return err
+	}
+	stdinR.Close()
+	stdoutW.Close()
+	stderrW.Close()
+	started := time.Now()
+
 	digest := sha256.New()
 	digest.Write(header)
 	input := &io.LimitedReader{R: io.TeeReader(in, digest), N: req.Stdin}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.Timeout)*time.Second)
-	defer cancel()
+	fed := make(chan error, 1)
+	go func() {
+		// A program may exit, or be cut off, without reading all of its input.
+		// The rest still belongs to this frame.
+		_, _ = io.Copy(stdinW, input)
+		stdinW.Close()
+		_, err := io.Copy(io.Discard, input)
+		fed <- err
+	}()
 	stdout, stderr := newCapture(), newCapture()
-	cmd := exec.CommandContext(ctx, "./"+programName, req.Args...)
-	// A process group of its own, so that a timeout also reaches descendants.
-	// WaitDelay bounds the wait for pipes a descendant still holds after the program exits.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = time.Second
-	cmd.Cancel = func() error {
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return os.ErrProcessDone
-		}
-		return err
+	read := make(chan struct{}, 2)
+	for _, pair := range []struct {
+		from *os.File
+		to   *capture
+	}{{stdoutR, stdout}, {stderrR, stderr}} {
+		go func() {
+			_, _ = io.Copy(pair.to, pair.from)
+			pair.from.Close() // past the limit, the program's next write fails
+			read <- struct{}{}
+		}()
 	}
-	cmd.Env = []string{} // the program must not depend on its environment
-	// The input is not an *os.File, so the program reads it from a pipe it cannot rewind.
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
-	err := cmd.Run()
-	res.TimedOut = ctx.Err() != nil
+	begun, ended := make(chan bool, 1), make(chan *ending, 1)
+	go func() {
+		reports := json.NewDecoder(io.LimitReader(conn, reportLimit))
+		var first starting
+		err := reports.Decode(&first)
+		begun <- err == nil && first.Starting
+		var end ending
+		if err != nil || reports.Decode(&end) != nil {
+			ended <- nil // the launcher is gone, or what it sent is not a report
+			return
+		}
+		ended <- &end
+	}()
+
+	var res result
+	var end *ending
+	closed, reported := 0, false
+	timer := time.NewTimer(time.Until(started.Add(time.Duration(req.Timeout) * time.Second)))
+	for !reported && !res.TimedOut {
+		select {
+		case end = <-ended:
+			reported = true
+		case <-timer.C:
+			// This process may not signal the program. Its own exit ends everything in the container.
+			res.TimedOut = true
+		case <-read:
+			closed++
+		}
+	}
+	// Output that a descendant still holds open after the program ended is not waited for long.
+	grace := time.After(pipeWait)
+	for waiting := reported; waiting && closed < 2; {
+		select {
+		case <-read:
+			closed++
+		case <-grace:
+			waiting = false
+		}
+	}
+	if reported && !<-begun {
+		return fmt.Errorf("the launcher failed before it started the program")
+	}
+	complete := closed == 2
+	stdoutR.Close()
+	stderrR.Close()
+	for ; closed < 2; closed++ {
+		<-read
+	}
 	res.Stdout, res.Stderr = stdout.result(), stderr.result()
-	var exitErr *exec.ExitError
 	switch {
-	case cmd.ProcessState == nil:
+	case end != nil && !end.Started:
 		res.Failed = "start"
 	case res.TimedOut:
 	case stdout.exceeded || stderr.exceeded:
 		res.Failed = "output limit"
-	case errors.Is(err, exec.ErrWaitDelay):
-		res.Failed = "output pipes"
-	case cmd.ProcessState.ExitCode() < 0:
+	case end == nil:
+		res.Failed = "lost"
+	case end.Signal != 0:
 		res.Failed = "killed"
-	case err != nil && !errors.As(err, &exitErr):
-		res.Failed = "execution"
+	case !complete:
+		res.Failed = "output pipes"
 	}
-	if cmd.ProcessState != nil {
-		res.Exit = cmd.ProcessState.ExitCode()
-		if usage, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
-			res.PeakKiB = int64(usage.Maxrss)
-			if runtime.GOOS == "darwin" { // reported in bytes there
-				res.PeakKiB /= 1024
-			}
-		}
+	res.Exit = -1
+	if end != nil && end.Started && end.Signal == 0 {
+		res.Exit = end.Exit
 	}
-	endStragglers()
-	// A program may exit without reading all of its input. The rest still belongs to this frame.
-	if _, err := io.Copy(io.Discard, input); err != nil || input.N != 0 {
-		return res, fmt.Errorf("incomplete input")
+	peak, err := os.ReadFile(peakFile)
+	if err != nil {
+		return err
+	}
+	bytesHeld, err := strconv.ParseInt(string(bytes.TrimSpace(peak)), 10, 64)
+	if err != nil {
+		return err
+	}
+	res.PeakKiB = (bytesHeld + 1023) / 1024
+
+	stdinW.Close() // a program that never read its input must not hold up the rest of the frame
+	if err := <-fed; err != nil || input.N != 0 {
+		return fmt.Errorf("incomplete input")
 	}
 	want := make([]byte, sha256.Size*2+1)
 	if _, err := io.ReadFull(in, want); err != nil {
-		return res, fmt.Errorf("incomplete frame")
+		return fmt.Errorf("incomplete frame")
 	}
 	if string(want) != hex.EncodeToString(digest.Sum(nil))+"\n" {
 		res.Failed = "input" // not what the host sent, so the result says nothing about the program
 	}
-	return res, nil
-}
-
-// endStragglers kills and reaps whatever a case left running, so it cannot disturb a later case.
-// It acts only as the container's first process, where "every other process" means the cases' leftovers.
-func endStragglers() {
-	if os.Getpid() != 1 {
-		return
+	line, err := json.Marshal(res)
+	if err != nil {
+		return err
 	}
-	_ = syscall.Kill(-1, syscall.SIGKILL)
-	for {
-		if _, err := syscall.Wait4(-1, nil, 0, nil); err != nil && !errors.Is(err, syscall.EINTR) {
-			return // ECHILD: nothing is left
-		}
-	}
-}
-
-func run(in *bufio.Reader, out io.Writer) error {
-	sent := sha256.New()
-	out = io.MultiWriter(out, sent)
-	for {
-		header, req, err := readRequest(in)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		res, err := runCase(header, req, in)
-		if err != nil {
-			return err
-		}
-		line, err := json.Marshal(res)
-		if err != nil {
-			return err
-		}
-		if _, err := out.Write(append(line, '\n')); err != nil {
-			return err
-		}
-	}
-	_, err := fmt.Fprintf(out, "%s\n", hex.EncodeToString(sent.Sum(nil)))
+	line = append(line, '\n')
+	sent := sha256.Sum256(line)
+	_, err = fmt.Fprintf(out, "%s%s\n", line, hex.EncodeToString(sent[:]))
 	return err
 }
 
-func main() {
-	if len(os.Args) != 1 {
-		fmt.Fprintln(os.Stderr, "usage: benchrun, in the directory that holds ./program")
-		os.Exit(2)
+// launch runs as the program's user: it starts the program on the pipes the first process hands over.
+func launch() error {
+	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: socketName, Net: "unix"})
+	if err != nil {
+		return err
 	}
-	if err := run(bufio.NewReaderSize(os.Stdin, headerLimit), os.Stdout); err != nil {
+	defer conn.Close()
+	marker, control := make([]byte, 1), make([]byte, syscall.CmsgSpace(3*4))
+	n, controlN, _, _, err := conn.ReadMsgUnix(marker, control)
+	if err != nil || n != 1 {
+		return fmt.Errorf("no pipes")
+	}
+	messages, err := syscall.ParseSocketControlMessage(control[:controlN])
+	if err != nil || len(messages) != 1 {
+		return fmt.Errorf("no pipes")
+	}
+	fds, err := syscall.ParseUnixRights(&messages[0])
+	if err != nil || len(fds) != 3 {
+		return fmt.Errorf("no pipes")
+	}
+	_, req, err := readRequest(bufio.NewReaderSize(conn, headerLimit))
+	if err != nil {
+		return fmt.Errorf("no arguments")
+	}
+	// If the container runs out of memory, the kernel should end the program,
+	// not the process that measures it. The program can undo this, and then
+	// the host sees that the container's first process was the one ended.
+	_ = os.WriteFile("/proc/self/oom_score_adj", []byte("1000"), 0)
+	// From here on no process of this user can trace this one, read its
+	// memory or take its socket, so what it reports is its own. The program
+	// starts with this off again.
+	if _, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, syscall.PR_SET_DUMPABLE, 0, 0); errno != 0 {
+		return errno
+	}
+	cmd := exec.Command("./"+programName, req.Args...)
+	cmd.Env = []string{} // the program must not depend on its environment
+	files := []*os.File{os.NewFile(uintptr(fds[0]), "stdin"), os.NewFile(uintptr(fds[1]), "stdout"),
+		os.NewFile(uintptr(fds[2]), "stderr")}
+	// The input is a pipe, which the program cannot rewind.
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
+	reports := json.NewEncoder(conn)
+	if err := reports.Encode(starting{Starting: true}); err != nil {
+		return err
+	}
+	err = cmd.Start()
+	for _, file := range files {
+		file.Close() // so that the pipes end when the program and its descendants let go
+	}
+	var end ending
+	if err == nil {
+		end.Started = true
+		_ = cmd.Wait()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			end.Signal = int(status.Signal())
+		}
+		end.Exit = cmd.ProcessState.ExitCode()
+	}
+	return reports.Encode(end)
+}
+
+// withoutHugePages returns in a process that uses ordinary pages only, as will
+// everything it starts. Where the kernel gives transparent huge pages to every
+// process, each would otherwise hold megabytes it never asked for, and how many
+// would depend on the host. The setting applies to memory mapped after it is
+// made, so this program starts again under it.
+func withoutHugePages() error {
+	off, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prGetTHPDisable, 0, 0, 0, 0, 0)
+	if errno != 0 {
+		return errno
+	}
+	if off == 1 {
+		return nil
+	}
+	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetTHPDisable, 1, 0, 0, 0, 0); errno != 0 {
+		return errno
+	}
+	return syscall.Exec("/proc/self/exe", os.Args, os.Environ())
+}
+
+func main() {
+	err := withoutHugePages()
+	switch {
+	case err != nil:
+	case len(os.Args) == 1:
+		err = serve(bufio.NewReaderSize(os.Stdin, headerLimit), os.Stdout)
+	case len(os.Args) == 2 && os.Args[1] == "launch":
+		err = launch()
+	default:
+		err = errors.New("usage: benchrun | benchrun launch, in the directory that holds ./program")
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "benchrun:", err)
 		os.Exit(2)
 	}
