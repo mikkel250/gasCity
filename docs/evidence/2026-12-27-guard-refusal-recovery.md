@@ -1,8 +1,8 @@
 # Recovery after a guard hold (Lane B P6)
 
-Run on December 27, 2026 at `1c3c794`, with the guard merged in PR #60 and Gas City 1.5.1.
+Initial runs on December 27, 2026 at `1c3c794`, with the guard merged in PR #60 and Gas City 1.5.1.
 
-**Result:** Gas City claims ready work again after a guard hold is cleared and the city resumed. With `gc resume` alone it can take up to about six minutes. With `gc reload` straight after `gc resume`, all ten runs claimed within 29 s. The design's P6 fallback and a guard change are not needed.
+**Result:** Gas City claims ready work again after a guard hold is cleared and the city resumed. With `gc resume` alone it can take up to about six minutes. With `gc reload` straight after `gc resume`, the first ten reload runs claimed within 29 s. The design's P6 fallback and a guard change are not needed.
 
 ## Operator steps
 
@@ -45,6 +45,23 @@ Each run uses one disposable, network-none city with a fake CLI. A pass needs on
 | CLI exits 1 | the restart script | 35, 95, 240 | 321, 263, 117 |
 
 In the three control runs, demand reappeared 326 to 330 s after the last forced rebuild, whatever the hold time. The control fails if work is claimed within 60 s, so it shows that the reload is what shortens the wait.
+
+### Review reruns with refusal counting
+
+The earlier 16 runs used an earlier build from the same branch and did not count refusals: the CLI call log only shows launches that reach the CLI. The rehearsal now counts one to four pre-recovery guard starts from the incident's `native-suspend.log` and checks for quarantine during the hold and after recovery. In the CLI-exit case, the first guard start is the exit that caused the hold, not a refusal.
+
+The original local image was no longer present. The reruns used `gascity-p6rec-city` rebuilt from the same worktree, image ID `sha256:e64f16519a4010f1fbc55df96617e1cb6f88678c7a9b596b1c16a4c024e96efd`.
+
+| Stop | Recovery | Held (s) | Guard starts | Refusals | Resume to claim (s) |
+|---|---|---:|---:|---:|---:|
+| Gate hold refusal | clear, resume, reload | 35 | 1 | 1 | 9 |
+| Gate hold refusal | clear, resume, reload | 125 | 1 | 1 | 10 |
+| CLI exits 1 | clear, resume, reload | 35 | 1 | 0 | 8 |
+| Gate hold refusal | clear, resume (control) | 35 | 1 | 1 | 323 |
+
+All four passed with one pre-recovery guard start and no quarantine. The counted runs support the same P6 conclusion: reloading after resume avoids the cache delay without a guard change.
+
+### One-off runs
 
 Three one-off runs used a local script that is not in the repository:
 
