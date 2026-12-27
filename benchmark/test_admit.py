@@ -4,10 +4,11 @@ Run with `python3 -m unittest benchmark/test_admit.py`. No Docker, no network an
 oracle's containers are replaced by fakes. The five admission rules against real builds are proved by `admit.py`
 itself, and the oracle that judges the cases by infra/tests/test_bench_oracle.py.
 """
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -193,7 +194,7 @@ class Oracle(unittest.TestCase):
                 raise admit.bench.Refused('unsupported_tree')
             return None if no_program == len(asked) else f'program {len(asked)}'.encode()
 
-        def run_cases(program, runner, request, frames, sent, deadline):
+        def run_cases(program, runner, request, frames, sent, deadline, _retried):
             request.seek(0)
             sent_bytes = request.read()
             self.assertEqual((runner, sent, sent_bytes.count(b'\nin'), frames, deadline),
@@ -440,9 +441,10 @@ class DockerAdmission(unittest.TestCase):
     as caserun prints it, the oracle's two builds by the tree's name, and each case container by a
     result as benchrun gives it. Everything between them is the real code."""
 
-    def admit(self, name='D2', timeout=1200, seconds=None, **changed):
+    def admit(self, name='D2', timeout=1200, seconds=None, failing=None, **changed):
         """`changed` maps a tree to result fields that replace the right answer in every case
-        (`wrong` for every wrong solution). `seconds` maps a stage to how long it takes."""
+        (`wrong` for every wrong solution). `seconds` maps a stage to how long it takes. `failing`
+        maps a tree to what its first case containers raise, one each."""
         suite = admit.bench.parse_suite((DEV / name / 'suite.json').read_bytes())
         seconds, clock = dict(seconds or {}), Clock()
         self.sandbox_timeouts, self.built, self.ran, self.deadlines = [], [], {}, set()
@@ -484,6 +486,8 @@ class DockerAdmission(unittest.TestCase):
         def case_container(frame, mount, case_timeout, deadline):
             tree = (mount / 'program').read_text()
             self.assertEqual((mount / 'benchrun').read_bytes(), b'runner')
+            if failing and failing.get(tree):
+                raise failing[tree].pop(0)
             case = suite[self.ran.setdefault(tree, 0)]
             self.ran[tree] += 1
             self.deadlines.add(deadline)
@@ -550,6 +554,54 @@ class DockerAdmission(unittest.TestCase):
                          [{'killed'}, {'timeout'}])
         # A seed that gives the right output and holds too much is the one D7 admits.
         self.assertTrue(self.admit('D7', seed={'right': True, **over})['admitted'])
+
+    def test_the_report_says_which_docker_call_failed_and_what_was_run_again(self):
+        failure = admit.bench.CaseFailure
+        self.assertEqual(self.admit()['retried'], {})
+        # A container that failed before its program existed is run again by the oracle, and the report says so.
+        report = self.admit(failing={'seed': [failure('docker_timeout', 'start', True)],
+                                     'reference': [failure('infra_error', 'create', True)]})
+        self.assertTrue(report['admitted'], report)
+        self.assertEqual(report['retried'], {'seed': ['docker_timeout at start'], 'reference': ['infra_error at create']})
+        for failing, problem in (
+                ([failure('docker_timeout', 'launch')], 'docker_timeout at launch'),
+                ([failure('docker_timeout', 'start', True), failure('infra_error', 'create', True)],
+                 'infra_error at create; retried before that: docker_timeout at start'),
+                ([admit.bench.Refused('infra_error')], 'infra_error')):
+            with self.subTest(problem=problem):
+                with self.assertRaises(admit.Problem) as refused:
+                    self.admit(failing={'reference': failing})
+                self.assertEqual(str(refused.exception), f'reference: the oracle gave no result ({problem})')
+
+    def test_a_docker_failure_for_a_case_container_is_a_refusal_in_the_report(self):
+        # Each of these was an error of Python's own before: a traceback, or a problem that was a whole command line.
+        for call, does, problem in (('create', 'sys.exit(1)', 'infra_error at create; retried before that: '
+                                     'infra_error at create'),
+                                    ('inspect', 'print("{}")', 'infra_error at inspect'),
+                                    ('inspect', 'sys.exit(1)', 'infra_error at inspect'),
+                                    ('rm', 'sys.exit("in use")', 'cleanup_failed at remove')):
+            with self.subTest(call=call, does=does), tempfile.TemporaryDirectory() as temp:
+                # A container that says it is ready and ends without a result, so that Docker is asked what became of it.
+                (Path(temp) / 'docker').write_text(
+                    f'#!{sys.executable}\nimport sys\nif sys.argv[1] == {call!r}:\n    {does}\n'
+                    'if sys.argv[1] == "start":\n    sys.stdin.buffer.read()\n    print("ready", flush=True)\n'
+                    '    sys.exit(2)\n')
+                (Path(temp) / 'docker').chmod(0o700)
+
+                def run_docker(job_dir, _left):
+                    trees = json.loads((job_dir / 'job.json').read_text())['trees']
+                    return ''.join(json.dumps({'tree': tree['name'], 'built': True, 'tests': True, 'cases': []}) + '\n'
+                                   for tree in trees).encode()
+
+                with mock.patch.dict(os.environ, PATH=f'{temp}{os.pathsep}{os.environ["PATH"]}'), \
+                        mock.patch.object(admit, 'run_docker', run_docker), \
+                        mock.patch.multiple(admit.bench, build_runner=lambda: b'runner',
+                                            build_tree=lambda *_args: b'program'), \
+                        mock.patch.object(sys, 'argv', ['admit.py', str(DEV / 'D2')]), \
+                        redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()):
+                    status = admit.main()
+                self.assertEqual((status, json.loads(stdout.getvalue())['tasks']), (1, {'D2': {
+                    'admitted': False, 'problems': [f'seed: the oracle gave no result ({problem})']}}))
 
     def test_one_deadline_covers_the_sandbox_and_the_oracle(self):
         # The sandbox gets what is left of the task's time, and the oracle the same deadline.

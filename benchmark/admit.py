@@ -281,11 +281,16 @@ def run_oracle(trees_dir, names, trees, cases, deadline):
                     if program is None:
                         raise bench.Refused('build_failed')
                     in_time(f'ran {name}')
+                    retried = trees[name]['retried'] = []
                     trees[name]['outcomes'], trees[name]['cases'] = bench.run_cases(
-                        program, runner, request, frames, cases, deadline)
+                        program, runner, request, frames, cases, deadline, retried)
                 except bench.Refused as exc:
                     in_time(f'finished {name}')
-                    raise Problem(f'{name}: the oracle gave no result ({exc.reason})') from None
+                    # Which Docker call it was, and what was retried before it, is for whoever runs this.
+                    what = exc.reason + (f' at {exc.stage}' if isinstance(exc, bench.CaseFailure) else '')
+                    if earlier := trees[name].get('retried'):
+                        what += f'; retried before that: {", ".join(earlier)}'
+                    raise Problem(f'{name}: the oracle gave no result ({what})') from None
 
 
 def failed_cases(tree, cases):
@@ -403,6 +408,8 @@ def admit(task_dir, sandbox, timeout):
         'reference_failed_cases': failures['reference'],
         'wrong': {name: {'failed_cases': failures[name], 'passes_seed_tests': name in passing} for name in names[2:]},
         'peak_kib': {name: max((c['peak_kib'] for c in trees[name]['cases']), default=0) for name in names},
+        # Cases the oracle ran a second time because Docker failed before their program existed.
+        'retried': {name: trees[name]['retried'] for name in names if trees[name].get('retried')},
     }
     return {'admitted': all(rules.values()) and not problems, 'problems': problems, **report}
 

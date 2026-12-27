@@ -51,6 +51,8 @@ HEADER_LIMIT = 1024 * 1024  # benchrun.go's headerLimit
 RUNNER_USER = '65533:65533'
 PROGRAM_USER = '65534:65534'
 START_SECONDS = 30  # for Docker to start a case container, and then the program in it
+DOCKER_SECONDS = 15  # for Docker to create a case container, or to describe one
+REMOVE_SECONDS = 30  # for Docker to remove one, running or not
 # What a case container gets beyond its case's own timeout: the rest of its
 # input, benchrun's wait for open pipes, and Docker's own delay.
 CASE_MARGIN = 30
@@ -91,6 +93,34 @@ CASE_REASONS = (
 )
 # Only these show that a tree fails the suite. The others can depend on the host.
 REJECTING = {*WRONG_ANSWER, 'memory'}
+
+
+class CaseFailure(Refused):
+    """A case container that Docker did not create, start, describe or remove, or not in time.
+
+    `stage` names the call: `create`, `start` (benchrun did not say it was ready), `launch` (the
+    `docker exec` that starts the launcher), `inspect`, `remove`, or `deadline` when it was the
+    caller's own time that ran out. It is for the operator. Admission prints it. A verdict never does:
+    `score` and `repro` print the reason they always printed, and for a private suite not that.
+
+    `before_program` is True only if the failure came before Docker was asked to start the launcher.
+    No program existed then, so nothing about the candidate was seen and the case may be run again.
+    """
+
+    def __init__(self, reason, stage, before_program=False):
+        super().__init__(reason, 3)
+        self.stage = stage
+        self.before_program = before_program
+
+
+def docker_call(stage, command, seconds, before_program=False, **options):
+    """Run one Docker command for a case container. Failing, or taking more than `seconds`, is a CaseFailure."""
+    try:
+        return subprocess.run(command, check=True, timeout=seconds, **options)
+    except subprocess.TimeoutExpired:
+        raise CaseFailure('docker_timeout', stage, before_program) from None
+    except subprocess.CalledProcessError:
+        raise CaseFailure('infra_error', stage, before_program) from None
 
 
 def expand_stdin(gen):
@@ -405,27 +435,29 @@ def case_container(frame, mount, timeout, deadline):
         # Finish the create request before handling a stop signal, so cleanup
         # can see the resulting container even if the operator interrupted us.
         with defer_interrupts():
-            subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=True, timeout=15, start_new_session=True)
+            docker_call('create', command, DOCKER_SECONDS, True, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, start_new_session=True)
         attached = Attached(name, frame)
-        # No program is running yet, so whatever goes wrong up to here is not its doing.
-        if not attached.read(within(START_SECONDS)[0], b'ready\n'):
-            raise Refused('docker_timeout', 3)
+        # No program exists yet, so whatever goes wrong up to here is not its doing.
+        limit, callers = within(START_SECONDS)
+        if not attached.read(limit, b'ready\n'):
+            raise CaseFailure('docker_timeout', 'deadline' if callers else 'start', True)
         if not attached.stdout.startswith(b'ready\n'):
-            raise Refused('infra_error')
+            raise CaseFailure('infra_error', 'start', True)
+        # From this call on a program may exist, whatever Docker says of the call itself.
+        limit, callers = within(START_SECONDS)
         try:
-            subprocess.run(['docker', 'exec', '-d', '--user', PROGRAM_USER, name, '/oracle/benchrun', 'launch'],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
-                           timeout=max(1, within(START_SECONDS)[0] - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            raise Refused('docker_timeout', 3) from None
-        except subprocess.CalledProcessError:
-            raise Refused('infra_error') from None
+            docker_call('launch', ['docker', 'exec', '-d', '--user', PROGRAM_USER, name, '/oracle/benchrun', 'launch'],
+                        max(1, limit - time.monotonic()), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except CaseFailure as exc:
+            if callers and exc.reason == 'docker_timeout':
+                exc.stage = 'deadline'
+            raise
         limit, callers = within(START_SECONDS + timeout + CASE_MARGIN)
         status = attached.status(limit) if attached.read(limit) else None
         if status is None:
             if callers:
-                raise Refused('docker_timeout', 3)
+                raise CaseFailure('docker_timeout', 'deadline')
             # The container outlasted its case. Whether the program brought that
             # about or not, the case did not end in its time, and that is all
             # this says. The container is ended from outside, below.
@@ -435,9 +467,14 @@ def case_container(frame, mount, timeout, deadline):
                 and hashlib.sha256(lines[1] + b'\n').hexdigest().encode() == lines[2]:
             return parse_result(lines[1])
         # benchrun gave no result of its own.
-        state = json.loads(subprocess.check_output(
-            ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15))
-        if state['Status'] == 'exited' and not state['Error'] and state['OOMKilled']:
+        described = docker_call('inspect', ['docker', 'inspect', '--format', '{{json .State}}', name],
+                                DOCKER_SECONDS, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            state = json.loads(described.stdout)
+            ended_for_memory = state['Status'] == 'exited' and not state['Error'] and state['OOMKilled']
+        except (ValueError, KeyError, TypeError):
+            raise CaseFailure('infra_error', 'inspect') from None
+        if ended_for_memory:
             # The kernel ended benchrun because this container, which holds this
             # one case, reached its memory limit.
             return absent(failed='killed', peak_kib=CONTAINER_MEMORY_MIB * 1024)
@@ -448,10 +485,14 @@ def case_container(frame, mount, timeout, deadline):
             if attached is not None:
                 attached.close()
             # This also ends a container that no longer responds.
-            cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                     timeout=30, start_new_session=True)
-            if cleanup.returncode and b'No such container' not in cleanup.stderr:
-                raise Refused('cleanup_failed')
+            try:
+                cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                         timeout=REMOVE_SECONDS, start_new_session=True)
+            except subprocess.TimeoutExpired:
+                cleanup = None
+            if cleanup is None or cleanup.returncode and b'No such container' not in cleanup.stderr:
+                # The container may still be there, so this is the answer whatever the case came to.
+                raise CaseFailure('cleanup_failed', 'remove')
 
 
 def parse_result(line):
@@ -516,19 +557,22 @@ def mounted(program, runner):
         yield mount
 
 
-def run_cases(program, runner, framed, frames, cases, deadline=None):
+def run_cases(program, runner, framed, frames, cases, deadline=None, retried=None):
     """Run every case against a built program, each in its own container. Returns (outcomes, benchrun's results).
 
     `frames` is what write_request returned for the file `framed`. Past `deadline`, on
     time.monotonic(), the run ends as an infrastructure failure.
+
+    A case whose container failed before Docker was asked to start the launcher is run once more, in
+    a new container: no program existed, so there was nothing to see and nothing is hidden. After
+    that request a program may have run, and what it did must stand, so nothing is run again.
+    `retried`, if given, is a list that gets what failed each time, as "reason at stage".
     """
     outcomes, results = [], []
     with mounted(program, runner) as mount:
         # Every case runs, whatever the earlier ones did: stopping at a failure
         # would turn a count into that case's position.
         for case, (offset, size) in zip(cases, frames, strict=True):
-            if deadline is not None and time.monotonic() >= deadline:
-                raise Refused('docker_timeout', 3)
             with tempfile.TemporaryFile() as frame:
                 # A container's client reads its input to the end, so it is given this frame alone.
                 framed.seek(offset)
@@ -538,8 +582,18 @@ def run_cases(program, runner, framed, frames, cases, deadline=None):
                         raise Refused('infra_error')
                     frame.write(chunk)
                     size -= len(chunk)
-                frame.seek(0)
-                result = case_container(frame, mount, case['timeout'], deadline)
+                for again in (False, True):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise CaseFailure('docker_timeout', 'deadline')
+                    frame.seek(0)  # a container that failed may have read some of it
+                    try:
+                        result = case_container(frame, mount, case['timeout'], deadline)
+                        break
+                    except CaseFailure as exc:
+                        if again or not exc.before_program or exc.stage == 'deadline':
+                            raise
+                        if retried is not None:
+                            retried.append(f'{exc.reason} at {exc.stage}')
             results.append(result)
             outcomes.append(outcome(case, result))
     return outcomes, results

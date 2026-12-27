@@ -335,6 +335,17 @@ is off, and neither case content nor limits appear in the container's configurat
 the container goes with its case, nothing a case leaves reaches the next one: no process, no System V object and no
 memory.
 
+If Docker fails to create or start a case container, or `benchrun` in it never says it is ready, the case is run
+once more in a new container. No program existed in the first one, so nothing about the candidate was seen. Once
+Docker has been asked to start `benchrun launch`, a program may have run and nothing is run again, whatever Docker
+reports about that request: a second run could replace a wrong answer with a right one. A second failure, or any
+failure after that request, ends the run as `infra`.
+
+Such a failure carries the Docker call it came from: `create`, `start` (no `ready` within 30 seconds), `launch` (the
+`docker exec`), `inspect`, `remove`, or `deadline` when the caller's own time ran out. That is for the operator.
+Admission prints it, and lists what it ran again. No verdict holds it: `score` and `repro` print what they printed
+before, and for a suite outside `benchmark/dev` that is no reason at all.
+
 One container per case costs about 0.3 seconds a case on the development machine: 59 seconds for a suite of 200
 trivial cases, against under a second when one container ran them all.
 
@@ -369,7 +380,9 @@ python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate
 
 `benchmark/admit.py` builds and tests each tree of a task package in its own sandbox and runs every case through
 `bench.py`'s runner and comparison, as a library. Its `--timeout` covers both: the oracle starts no build and no case
-container after the task's deadline, and ends the one that is running. It is an authoring tool: it reads the suite and
+container after the task's deadline, and ends the one that is running. When the oracle gives no result, the problem
+names the Docker call that failed, as in `the oracle gave no result (docker_timeout at start)`, and `retried` in a
+task's report lists, for each tree, the failures after which a case was run again. It is an authoring tool: it reads the suite and
 prints which cases each tree failed, for whichever package it is given. Run it on a held-out package only in the
 private session that owns that package.
 
