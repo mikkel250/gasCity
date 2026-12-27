@@ -25,7 +25,6 @@ planner() {
 }
 batch() { python3 -I "$tools/pilot-batch" "$@"; }
 is_batch() { jq -e '.kind == "batch"' "$dir/manifest.json" >/dev/null; }
-is_replay() { jq -e '.kind == "batch" and has("replay")' "$dir/manifest.json" >/dev/null; }
 
 install_config() {
     local template=/opt/factory/city-template file staged
@@ -85,16 +84,17 @@ prepare_batch() {
     # Not a local: the exit trap removes it after a refusal, when this function has gone.
     staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
     trap 'rm -rf -- "$staged"' EXIT
+    # Read the plan once: every later step sees these bytes.
     if [[ -n $commit ]]; then
         # Finds the one run with a passing red verdict for the commit and reruns the judging rules
         # on every accepted commit up to it. A commit the batch would not build on is refused here.
-        replay_source=$(batch replay "$runs" "$commit") ||
+        # The plan it writes is the one that run's manifest names and these commits were judged against.
+        replay_source=$(batch replay "$runs" "$commit" "$staged/plan.json") ||
             fail "cannot replay from $commit; nothing was prepared"
         replay=$(jq -ce .replay <<<"$replay_source") || fail "could not read the replay source"
-        plan=$runs/$(jq -er .source_run <<<"$replay")/plan.json
+    else
+        cat -- "$plan" > "$staged/plan.json" || fail "cannot read the plan: $plan"
     fi
-    # Read the plan once: every later step sees these bytes.
-    cat -- "$plan" > "$staged/plan.json" || fail "cannot read the plan: $plan"
     mkdir "$staged/checkout"
     git -C "$repo" archive "$base" | tar -xf - -C "$staged/checkout"
     # The planner's own checks again, on this base; they also render the workers' context packs.
@@ -109,9 +109,6 @@ prepare_batch() {
     : > "$staged/ledger.jsonl"
     if [[ -n $commit ]]; then
         formula='catalog-replay'
-        # The plan read above must be the one the source run's verdicts are for.
-        jq -e --arg plan "$plan_hash" '.plan_sha256 == $plan' <<<"$replay_source" >/dev/null ||
-            fail "the plan of the source run changed while it was read; nothing was prepared"
         jq -ce '.ledger[]' <<<"$replay_source" > "$staged/ledger.jsonl" || fail "could not read the replay source"
     fi
     gc_city formula show "$formula" >/dev/null || fail "no protected formula $formula"
@@ -218,13 +215,14 @@ launch() {
             done < <(jq -er '.beads[]' "$dir/manifest.json")
             [[ ${#task_vars[@]} == $((2 * ${formula##*-} + 2)) ]] ||
                 fail "the manifest does not list ${formula##*-} beads"
-            ! is_replay || fail "the manifest of a replay names a batch formula; prepare a new run"
+            jq -e 'has("replay") | not' "$dir/manifest.json" >/dev/null ||
+                fail "the manifest of a replay names a batch formula; prepare a new run"
             ;;
         catalog-replay:batch)
             # One green step. The bead is the one whose accepted tests the manifest names.
-            is_replay || fail "the manifest names the replay formula but no test commit; prepare a new run"
-            task_vars=(--var "plan_sha256=$(jq -er .plan_sha256 "$dir/manifest.json")"
-                --var "bead=$(jq -er '.replay.bead | select(type == "string" and length > 0)' "$dir/manifest.json")")
+            bead=$(jq -er '.replay.bead | select(type == "string" and length > 0)' "$dir/manifest.json") ||
+                fail "the manifest names the replay formula but no bead to replay; prepare a new run"
+            task_vars=(--var "plan_sha256=$(jq -er .plan_sha256 "$dir/manifest.json")" --var "bead=$bead")
             ;;
         catalog-cli:help|catalog-cli:quiet)
             local brief assertion

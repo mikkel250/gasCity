@@ -85,6 +85,11 @@ class Case(unittest.TestCase):
                          iteration=2),
         ], config=OLD_CONFIG)
 
+    def copy(self):
+        """A new path for the plan a replay writes."""
+        self.copies = getattr(self, 'copies', 0) + 1
+        return self.root / f'plan-copy-{self.copies}.json'
+
     def judge(self, **mode):
         (self.root / 'mode').write_text(json.dumps(mode))
 
@@ -137,18 +142,30 @@ class Case(unittest.TestCase):
 
 
 class ReplaySource(Case):
-    """pilot-batch replay RUNS TEST_COMMIT: where a replay starts, or why there is none."""
+    """pilot-batch replay RUNS TEST_COMMIT PLAN_COPY: where a replay starts, or why there is none."""
 
     def test_names_the_run_bead_and_plan_that_accepted_the_tests(self):
-        source = self.answer('replay', self.runs, self.c2_red)
+        source = self.answer('replay', self.runs, self.c2_red, self.copy())
         self.assertEqual(source['replay'], {
             'source_run': SOURCE, 'bead': 'C2', 'test_commit': self.c2_red, 'start': self.c1_green,
             'source_profile': 'composer-pilot-v2', 'source_config_sha256': OLD_CONFIG})
-        self.assertEqual(source['plan_sha256'], PLAN_SHA256)
+        self.assertEqual(source.keys(), {'replay', 'ledger'})
+
+    def test_writes_the_plan_the_tests_were_accepted_for(self):
+        """The replay run takes this copy as its plan, so it is the plan the source run's manifest names."""
+        copy = self.copy()
+        self.answer('replay', self.runs, self.c2_red, copy)
+        self.assertEqual(copy.read_bytes(), PLAN)
+
+    def test_refuses_a_plan_copy_that_exists(self):
+        copy = self.copy()
+        copy.write_bytes(b'another plan')
+        self.refused(f'cannot write the plan copy {copy}', 'replay', self.runs, self.c2_red, copy)
+        self.assertEqual((copy.read_bytes(), self.judged()), (b'another plan', []))
 
     def test_the_ledger_starts_with_the_accepted_verdicts_up_to_the_tests(self):
         """The gate reads its lineage from these. Failed attempts and later stages are left out."""
-        seeds = self.answer('replay', self.runs, self.c2_red)['ledger']
+        seeds = self.answer('replay', self.runs, self.c2_red, self.copy())['ledger']
         self.assertEqual([(seed['bead'], seed['stage'], seed['commit'], seed['parent'], seed['class'])
                           for seed in seeds],
                          [('C1', 'red', self.c1_red, BASE, 'pass'), ('C1', 'green', self.c1_green, self.c1_red, 'pass'),
@@ -170,14 +187,15 @@ class ReplaySource(Case):
         return re.fullmatch(pattern, attempt) is not None
 
     def test_the_first_bead_starts_from_the_base(self):
-        source = self.answer('replay', self.runs, self.c1_red)
+        source = self.answer('replay', self.runs, self.c1_red, self.copy())
         self.assertEqual((source['replay']['bead'], source['replay']['start']), ('C1', BASE))
         self.assertEqual([seed['commit'] for seed in source['ledger']], [self.c1_red])
 
     def test_reruns_the_judging_rules_on_every_commit_up_to_the_tests(self):
-        self.answer('replay', self.runs, self.c2_red)
-        plan = str(self.runs / SOURCE / 'plan.json')
-        common = {'--git-dir': str(self.batch.GIT_DIR), '--plan': plan, '--seed': '7'}
+        copy = self.copy()
+        self.answer('replay', self.runs, self.c2_red, copy)
+        # Judged against the copy the replay run will use, not a second read of the source run's file.
+        common = {'--git-dir': str(self.batch.GIT_DIR), '--plan': str(copy), '--seed': '7'}
         self.assertEqual(self.judged(), [
             {**common, '--bead': 'C1', '--stage': 'red', '--parent': BASE, '--commit': self.c1_red},
             {**common, '--bead': 'C1', '--stage': 'green', '--parent': BASE, '--commit': self.c1_green,
@@ -187,35 +205,35 @@ class ReplaySource(Case):
     def test_refuses_tests_the_judging_rules_no_longer_accept(self):
         self.judge(refuse=[self.c2_red])
         self.refused(f'the judging rules no longer accept, in {SOURCE}: C2 red (red:tests)',
-                     'replay', self.runs, self.c2_red)
+                     'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_tests_built_on_a_commit_the_judging_rules_no_longer_accept(self):
         self.judge(refuse=[self.c1_green])
-        self.refused('the judging rules no longer accept', 'replay', self.runs, self.c2_red)
+        self.refused('the judging rules no longer accept', 'replay', self.runs, self.c2_red, self.copy())
         self.judge(silent=[self.c1_red])
-        self.refused('C1 red (infra:judge-output)', 'replay', self.runs, self.c2_red)
+        self.refused('C1 red (infra:judge-output)', 'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_a_commit_that_is_not_a_full_id(self):
         for commit in (self.c2_red[:12], self.c2_red.upper(), self.c2_red + '0', 'HEAD', ''):
-            self.refused('full 40-character ID', 'replay', self.runs, commit)
+            self.refused('full 40-character ID', 'replay', self.runs, commit, self.copy())
         self.assertEqual(self.judged(), [])
 
     def test_refuses_a_commit_no_run_accepted_as_tests(self):
-        self.refused(f"no run has a passing red verdict for {sha('other')}", 'replay', self.runs, sha('other'))
-        self.refused(f'no run has a passing red verdict for {BASE}', 'replay', self.runs, BASE)
+        self.refused(f"no run has a passing red verdict for {sha('other')}", 'replay', self.runs, sha('other'), self.copy())
+        self.refused(f'no run has a passing red verdict for {BASE}', 'replay', self.runs, BASE, self.copy())
         # An accepted implementation commit is not a test commit, and says so.
-        self.refused(f'{SOURCE} has it as C1 green (pass)', 'replay', self.runs, self.c1_green)
+        self.refused(f'{SOURCE} has it as C1 green (pass)', 'replay', self.runs, self.c1_green, self.copy())
         self.assertEqual(self.judged(), [])
 
     def test_refuses_tests_that_failed_the_red_check(self):
         commit = sha('c2 red, no tests')
         self.refused(f'no run has a passing red verdict for {commit}: {SOURCE} has it as C2 red (quality)',
-                     'replay', self.runs, commit)
+                     'replay', self.runs, commit, self.copy())
         self.assertEqual(self.judged(), [])
 
     def test_refuses_a_red_verdict_without_an_accepted_commit_before_it(self):
         self.edit_ledger(SOURCE, lambda rows: [row for row in rows if row['attempt'] != 'ff-2'])
-        self.refused('C1 has 0 accepted green commits, not one', 'replay', self.runs, self.c2_red)
+        self.refused('C1 has 0 accepted green commits, not one', 'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_a_red_verdict_that_is_not_on_the_accepted_commit_before_it(self):
         def move(rows):
@@ -223,7 +241,7 @@ class ReplaySource(Case):
             return rows
         self.edit_ledger(SOURCE, move)
         self.refused('the accepted C2 red commit is not on the accepted commit before it',
-                     'replay', self.runs, self.c2_red)
+                     'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_a_red_verdict_for_another_plan(self):
         """The same plan and bead: the verdict must be for the plan its run stores."""
@@ -232,47 +250,47 @@ class ReplaySource(Case):
             return rows
         self.edit_ledger(SOURCE, other_plan)
         self.refused('the accepted C2 red verdict belongs to another run, plan, profile or config',
-                     'replay', self.runs, self.c2_red)
+                     'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_a_source_run_whose_plan_is_not_the_one_in_its_manifest(self):
         (self.runs / SOURCE / 'plan.json').write_bytes(PLAN + b'\n')
         self.refused(f'plan.json of {SOURCE} does not match the manifest plan_sha256',
-                     'replay', self.runs, self.c2_red)
+                     'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_a_red_verdict_for_a_bead_the_plan_does_not_have(self):
         self.edit_ledger(SOURCE, lambda rows: rows + [
             self.verdict(SOURCE, 'C9', 'red', sha('c9 red'), self.c1_green, attempt='ff-9')])
         self.refused(f"{SOURCE} accepted {sha('c9 red')} for 'C9', which is not a bead of its plan",
-                     'replay', self.runs, sha('c9 red'))
+                     'replay', self.runs, sha('c9 red'), self.copy())
 
     def test_refuses_a_commit_two_runs_accepted(self):
         self.write_run('run-other', [self.verdict('run-other', 'C1', 'red', self.c1_red, BASE, attempt='ff-7')])
         self.refused(f'more than one passing red verdict names {self.c1_red}: run-other, {SOURCE}',
-                     'replay', self.runs, self.c1_red)
+                     'replay', self.runs, self.c1_red, self.copy())
 
     def test_a_copy_of_the_verdict_in_another_run_is_not_a_source(self):
         """A replay run's ledger starts with its source's verdicts. They are still the source's."""
-        seeds = self.answer('replay', self.runs, self.c2_red)['ledger']
+        seeds = self.answer('replay', self.runs, self.c2_red, self.copy())['ledger']
         self.write_run(REPLAY, seeds)
         # Control: the copy neither hides the source nor counts as a second one.
-        self.assertEqual(self.answer('replay', self.runs, self.c2_red)['replay']['source_run'], SOURCE)
+        self.assertEqual(self.answer('replay', self.runs, self.c2_red, self.copy())['replay']['source_run'], SOURCE)
         # Without the source's own record, the copy alone supports nothing.
         self.edit_ledger(SOURCE, lambda rows: [row for row in rows if row['attempt'] != 'ff-4'])
-        self.refused(f'no run has a passing red verdict for {self.c2_red}', 'replay', self.runs, self.c2_red)
+        self.refused(f'no run has a passing red verdict for {self.c2_red}', 'replay', self.runs, self.c2_red, self.copy())
 
     def test_single_bead_runs_are_not_searched(self):
         directory = self.runs / 'run-single'
         directory.mkdir()
         (directory / 'manifest.json').write_text(json.dumps({'run': 'run-single', 'task': 'help'}))
-        self.assertEqual(self.answer('replay', self.runs, self.c2_red)['replay']['source_run'], SOURCE)
+        self.assertEqual(self.answer('replay', self.runs, self.c2_red, self.copy())['replay']['source_run'], SOURCE)
 
     def test_refuses_when_a_run_cannot_be_read(self):
         directory = self.runs / 'run-damaged'
         directory.mkdir()
         (directory / 'manifest.json').write_text('{')
-        self.refused('cannot read', 'replay', self.runs, self.c2_red)
+        self.refused('cannot read', 'replay', self.runs, self.c2_red, self.copy())
         (directory / 'manifest.json').write_text(json.dumps({'kind': 'batch'}))
-        self.refused('cannot read the ledger of run-damaged', 'replay', self.runs, self.c2_red)
+        self.refused('cannot read the ledger of run-damaged', 'replay', self.runs, self.c2_red, self.copy())
 
 
 class ReplayRun(Case):
@@ -280,7 +298,7 @@ class ReplayRun(Case):
 
     def setUp(self):
         super().setUp()
-        source = self.answer('replay', self.runs, self.c2_red)
+        source = self.answer('replay', self.runs, self.c2_red, self.copy())
         (self.root / 'calls').unlink()
         self.c2_green = sha('c2 green replayed')
         self.seeds = source['ledger']

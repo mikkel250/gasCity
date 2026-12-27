@@ -10,9 +10,10 @@
       verify-*.json beside the ledger, and print the approved chain only if all pass.
   pilot-batch report RUN_DIR
       Print every attempt and its verdict.
-  pilot-batch replay RUNS TEST_COMMIT
-      Find the one run that accepted TEST_COMMIT as a bead's tests, rerun the judging rules
-      on it and on every accepted commit before it, and print what a replay of that bead's
+  pilot-batch replay RUNS TEST_COMMIT PLAN_COPY
+      Find the one run that accepted TEST_COMMIT as a bead's tests, write the plan it was
+      accepted for to the new file PLAN_COPY, rerun the judging rules with that copy on the
+      commit and on every accepted commit before it, and print what a replay of that bead's
       green step starts from: the source, and the first records of the new run's ledger.
 
 For a replay run, chain and verify print what the replay accepted instead. That is not an
@@ -44,8 +45,8 @@ class Invalid(Exception):
     """The run's records cannot support the answer."""
 
 
-def read_run(directory):
-    """Return (manifest, complete ledger records) for a batch run."""
+def read_plan(directory):
+    """Return (manifest, plan bytes) for a batch run. The bytes are the ones its manifest names."""
     try:
         manifest = json.loads((directory / 'manifest.json').read_bytes())
         plan = (directory / 'plan.json').read_bytes()
@@ -62,7 +63,12 @@ def read_run(directory):
         raise Invalid(f'{directory.name} has no valid batch manifest')
     if hashlib.sha256(plan).hexdigest() != manifest['plan_sha256']:
         raise Invalid(f'plan.json of {directory.name} does not match the manifest plan_sha256')
-    return manifest, read_ledger(directory)
+    return manifest, plan
+
+
+def read_run(directory):
+    """Return (manifest, complete ledger records) for a batch run."""
+    return read_plan(directory)[0], read_ledger(directory)
 
 
 def read_ledger(directory):
@@ -195,9 +201,9 @@ def accepted_result(manifest, records):
     return chain, replayed(manifest, replay, chain)
 
 
-def rejudge(directory, manifest, entry):
+def rejudge(plan, manifest, entry):
     """One accepted commit through the judging rules again, with the arguments of its verdict."""
-    argv = ['/usr/bin/python3', '-I', str(JUDGE), '--git-dir', str(GIT_DIR), '--plan', str(directory / 'plan.json'),
+    argv = ['/usr/bin/python3', '-I', str(JUDGE), '--git-dir', str(GIT_DIR), '--plan', str(plan),
             '--bead', entry['bead'], '--stage', entry['stage'], '--parent', entry['start'],
             '--commit', entry['commit'], '--seed', str(entry['seed'])]
     expected = dict(stage=entry['stage'], bead=entry['bead'], parent=entry['start'], commit=entry['commit'],
@@ -225,7 +231,7 @@ def rejudge(directory, manifest, entry):
 def verify(directory):
     manifest, records = read_run(directory)
     chain, answer = accepted_result(manifest, records)
-    results = [rejudge(directory, manifest, entry) for entry in chain]
+    results = [rejudge(directory / 'plan.json', manifest, entry) for entry in chain]
     ok = all(result['ok'] for result in results)
     at = datetime.now(timezone.utc)
     record = {'schema': 1, **{key: manifest[key] for key in IDENTITY}, 'base': manifest['base'],
@@ -282,10 +288,12 @@ def report(directory):
     return lines
 
 
-def replay_source(runs, commit):
+def replay_source(runs, commit, plan_copy):
     """Find the run that accepted this commit as a bead's tests, and check that it still holds.
 
-    Returns what the replay's manifest records, the plan hash, and the first records of its ledger.
+    Returns what the replay's manifest records and the first records of its ledger. The source
+    run's plan is read once: the bytes that match its manifest are written to plan_copy, the
+    commits are judged against that copy, and the replay run takes it as its plan.
     """
     if not SHA.fullmatch(commit):
         raise Invalid('name the test commit by its full 40-character ID')
@@ -310,15 +318,21 @@ def replay_source(runs, commit):
         raise Invalid(f'more than one passing red verdict names {commit}: '
                       + ', '.join(sorted({directory.name for directory, _ in passing})))
     (directory, record), = passing
-    manifest, records = read_run(directory)
+    manifest, plan = read_plan(directory)
+    records = read_ledger(directory)
     bead = record.get('bead')
     if bead not in manifest['beads']:
         raise Invalid(f'{directory.name} accepted {commit} for {bead!r}, which is not a bead of its plan')
     # The same plan and bead: every stage up to these tests was accepted by this run, for this plan.
     chain = accepted_chain(manifest, records, (bead, 'red'))
+    try:
+        with plan_copy.open('xb') as out:
+            out.write(plan)
+    except OSError as exc:
+        raise Invalid(f'cannot write the plan copy {plan_copy}: {exc}') from None
     # The rules of this image, not those of the source run, decide. A batch would have judged
     # these commits with them before it reached this green step.
-    refused = [result for result in (rejudge(directory, manifest, entry) for entry in chain) if not result['ok']]
+    refused = [result for result in (rejudge(plan_copy, manifest, entry) for entry in chain) if not result['ok']]
     if refused:
         raise Invalid(f'the judging rules no longer accept, in {directory.name}: '
                       + ', '.join(f"{r['bead']} {r['stage']} ({r['check']})" for r in refused))
@@ -329,7 +343,7 @@ def replay_source(runs, commit):
         seeds.append(dict(source, attempt=f"{directory.name}/{source.get('attempt')}"))
     return {'replay': {'source_run': directory.name, 'bead': bead, 'test_commit': commit, 'start': chain[-1]['start'],
                        'source_profile': manifest['profile'], 'source_config_sha256': manifest['config_sha256']},
-            'plan_sha256': manifest['plan_sha256'], 'ledger': seeds}
+            'ledger': seeds}
 
 
 def main(args):
@@ -338,15 +352,15 @@ def main(args):
             print('\n'.join(exhausted(Path(args[1]), args[2], int(args[3]))), end='')
         elif len(args) == 2 and args[0] == 'chain':
             print(json.dumps(accepted_result(*read_run(Path(args[1])))[1]))
-        elif len(args) == 3 and args[0] == 'replay':
-            print(json.dumps(replay_source(Path(args[1]), args[2])))
+        elif len(args) == 4 and args[0] == 'replay':
+            print(json.dumps(replay_source(Path(args[1]), args[2], Path(args[3]))))
         elif len(args) == 2 and args[0] == 'verify':
             print(json.dumps(verify(Path(args[1]))))
         elif len(args) == 2 and args[0] == 'report':
             print('\n'.join(report(Path(args[1]))))
         else:
             print('usage: pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS | chain RUN_DIR | verify RUN_DIR | '
-                  'report RUN_DIR | replay RUNS TEST_COMMIT', file=sys.stderr)
+                  'report RUN_DIR | replay RUNS TEST_COMMIT PLAN_COPY', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)
