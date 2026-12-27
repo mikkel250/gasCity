@@ -1,7 +1,8 @@
 """Checks on the admission script and on the committed task packages.
 
-Run with `python3 -m unittest benchmark/test_admit.py`. No Docker, no network and no Go build: the sandbox is
-replaced by a fake. The five admission rules against real builds are proved by `admit.py` itself.
+Run with `python3 -m unittest benchmark/test_admit.py`. No Docker, no network and no Go build: the sandbox and the
+oracle's containers are replaced by fakes. The five admission rules against real builds are proved by `admit.py`
+itself, and the oracle that judges the cases by infra/tests/test_bench_oracle.py.
 """
 from contextlib import redirect_stderr
 import hashlib
@@ -113,34 +114,6 @@ class Suite(unittest.TestCase):
                     self.load({**self.CASE, f'{stream}_{field}': value})
 
 
-class Stdin(unittest.TestCase):
-    def test_placeholders(self):
-        gen = {'header': 'h\n', 'repeat': 3, 'start': '2026-01-01T23:59:59Z', 'step_seconds': 1,
-               'block': ['{t} {i} {i%2} {i%2+1:03}'], 'footer': 'f\n'}
-        self.assertEqual(admit.expand_stdin(gen), (b'h\n2026-01-01T23:59:59Z 0 0 001\n'
-                                                   b'2026-01-02T00:00:00Z 1 1 002\n'
-                                                   b'2026-01-02T00:00:01Z 2 0 001\nf\n'))
-
-    def test_random_values_depend_only_on_the_seed(self):
-        gen = {'repeat': 50, 'seed': 7, 'block': ['{r%1000}']}
-        self.assertEqual(admit.expand_stdin(gen), admit.expand_stdin(gen))
-        self.assertNotEqual(admit.expand_stdin(gen), admit.expand_stdin({**gen, 'seed': 8}))
-
-    def test_limit_counts_all_utf8_bytes(self):
-        gen = {'header': 'h', 'repeat': 1, 'block': ['é'], 'footer': 'f'}
-        with mock.patch.object(admit, 'STDIN_LIMIT', 5):
-            self.assertEqual(admit.expand_stdin(gen), 'hé\nf'.encode())
-            for change in ({'header': 'hhhhh'}, {'footer': 'ff'}, {'block': ['éé']}):
-                with self.subTest(change=change), self.assertRaisesRegex(admit.Problem, 'more than 64 MiB'):
-                    admit.expand_stdin({**gen, **change})
-
-    def test_bad_generators_are_refused(self):
-        for gen in ({'repeat': 0, 'block': ['x']}, {'repeat': 1, 'block': []}, {'repeat': 1, 'block': ['x'], 'x': 1},
-                    {'repeat': 1_000_000, 'block': ['x' * 100]}):
-            with self.subTest(gen=str(gen)[:60]), self.assertRaises(admit.Problem):
-                admit.expand_stdin(gen)
-
-
 class Sandbox(unittest.TestCase):
     def test_docker_run_is_networkless_and_removes_its_container_after_timeout(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.subprocess, 'run') as run:
@@ -181,6 +154,70 @@ class Sandbox(unittest.TestCase):
                     process.terminate.assert_called_once_with()
                     process.wait.assert_called_once_with(timeout=5)
                     process.kill.assert_not_called()
+
+
+class Oracle(unittest.TestCase):
+    """run_oracle with real Git and a fake oracle: which commits it asks for, and what it does with the answers."""
+
+    def run_oracle(self, built=('seed', 'reference', 'wrong-a'), refuse=None, no_program=None):
+        names, asked = ['seed', 'reference', 'wrong-a'], []
+        cases = admit.bench.parse_suite(json.dumps({'schema': 1, 'cases': [
+            {'id': 'one', 'requirements': ['R1'], 'args': [], 'stdin': 'in', 'exit': 0, 'stdout': '', 'stderr': ''}]}).encode())
+
+        def build_tree(bundle, base, candidate, target, _hashes, _name, base_reasons=False):
+            # Read the bundle as the oracle would: what each commit holds, and which commit is its parent.
+            with tempfile.TemporaryDirectory() as clone:
+                def git(*args):
+                    return subprocess.run(['git', f'--git-dir={clone}', *args], stdin=bundle, check=True,
+                                          capture_output=True, text=True, env=admit.GIT_ENV).stdout.split()
+
+                git('init', '--quiet', '--bare', '--object-format=sha1')
+                bundle.seek(0)
+                heads = dict(zip(*[iter(git('bundle', 'unbundle', '/dev/stdin'))] * 2))
+                label = {sha: f'{ref.removeprefix("refs/heads/")} {git("show", f"{sha}:main.go")[-1]}'
+                         for sha, ref in heads.items()}
+                parents = sorted(' '.join(label[sha] for sha in git('rev-list', '--parents', '-1', sha))
+                                 for sha in heads)
+            asked.append((parents, label[target], label[base], label[candidate], base_reasons))
+            if refuse == len(asked):
+                raise admit.bench.Refused('unsupported_tree')
+            return None if no_program == len(asked) else f'program {len(asked)}'.encode()
+
+        def run_cases(program, runner, request, sent):
+            request.seek(0)
+            self.assertEqual((runner, sent, request.read().count(b'\nin')), (b'runner', cases, 1))
+            return ['stdout'], [{'peak_rss_kib': int(program.split()[1])}]
+
+        with tempfile.TemporaryDirectory() as temp:
+            for name in names:
+                (Path(temp) / name).mkdir()
+                (Path(temp) / name / 'main.go').write_text(f'package main // {name}\n')
+            trees = {name: {'tree': name, 'built': name in built, 'cases': []} for name in names}
+            with mock.patch.multiple(admit.bench, build_tree=build_tree, run_cases=run_cases,
+                                     build_runner=lambda: b'runner'):
+                admit.run_oracle(Path(temp), names, trees, cases)
+        return trees, asked
+
+    def test_every_built_tree_is_judged_as_a_commit_of_its_own(self):
+        trees, asked = self.run_oracle()
+        seed, reference, wrong = 'seed seed', 'reference reference', 'wrong-a wrong-a'
+        # Each commit holds its own directory, and the seed is the parent of the other two.
+        parents = [f'{reference} {seed}', seed, f'{wrong} {seed}']
+        # The seed is built as the base of the reference. The others are built as candidates on the seed.
+        self.assertEqual(asked, [(parents, seed, seed, reference, True), (parents, reference, seed, reference, False),
+                                 (parents, wrong, seed, wrong, False)])
+        self.assertEqual({name: (tree['outcomes'], tree['cases']) for name, tree in trees.items()},
+                         {name: (['stdout'], [{'peak_rss_kib': number}])
+                          for number, name in enumerate(('seed', 'reference', 'wrong-a'), 1)})
+        self.assertEqual(admit.failed_cases(trees['seed'], [{'id': 'one'}]), {'one': 'stdout'})
+
+    def test_a_tree_that_did_not_build_is_not_sent_and_a_refusal_is_not_a_verdict(self):
+        trees, asked = self.run_oracle(built=('seed', 'reference'))
+        self.assertEqual((len(asked), trees['wrong-a']), (2, {'tree': 'wrong-a', 'built': False, 'cases': []}))
+        with self.assertRaisesRegex(admit.Problem, r'reference: the oracle gave no result \(unsupported_tree\)'):
+            self.run_oracle(refuse=2)
+        with self.assertRaisesRegex(admit.Problem, r'seed: the oracle gave no result \(build_failed\)'):
+            self.run_oracle(no_program=1)
 
 
 class Rules(unittest.TestCase):
@@ -248,7 +285,7 @@ class Rules(unittest.TestCase):
         self.assertTrue(accepted['admitted'], accepted)
         for tree, case in wrong.items():
             with self.subTest(tree=tree, case=case):
-                self.assertEqual(accepted['wrong'][tree]['failed_cases'], {case: 'output'})
+                self.assertEqual(accepted['wrong'][tree]['failed_cases'], {case: 'exit'})
                 report = self.admit('D1', wrong={'passes': True}, **{**overrides, tree: {}})
                 self.assertEqual(report['wrong'][tree]['failed_cases'], {})
                 self.assertIs(report['rules']['4_oracle_rejects_wrong_solutions'], False)
@@ -273,7 +310,7 @@ class Rules(unittest.TestCase):
             for change in ({'sha256': '0' * 64}, {'bytes': -1}):
                 with self.subTest(stream=stream, change=change):
                     report = self.admit('D2', reference={stream: change})
-                    self.assertIn('output', report['reference_failed_cases'].values())
+                    self.assertEqual(set(report['reference_failed_cases'].values()), {stream})
                     self.assertFalse(report['rules']['3_oracle_accepts_reference'])
 
     def test_timeouts_and_kills_do_not_prove_rejection(self):

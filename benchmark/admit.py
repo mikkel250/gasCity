@@ -7,7 +7,6 @@ Prints one JSON report and exits 0 only if every task is admitted. See
 benchmark/README.md for the package layout, the suite format and the rules.
 """
 import argparse
-from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -25,18 +24,17 @@ BENCHMARK = Path(__file__).resolve().parent
 SEED = BENCHMARK / 'stockroom'
 RUNNER = BENCHMARK / 'sandbox' / 'caserun.go'
 sys.path[:0] = [str(BENCHMARK.parent / 'infra' / 'planner'), str(BENCHMARK.parent / 'infra' / 'oracle')]
+import bench  # noqa: E402  the benchmark oracle, which runs and judges every case
 from catalog import IMAGE  # noqa: E402  the pinned Go image the oracle uses
 from preflight import spec_requirements  # noqa: E402  specs follow the form the planner checks
 
 PROTECTED = ('suite.json', 'reference.patch', 'seed.patch', 'wrong')
-CASE_LIMIT = 200
-STDIN_LIMIT = 64 * 1024 * 1024
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
-STAMP = '%Y-%m-%dT%H:%M:%SZ'
-PLACEHOLDER = re.compile(r'\{(t|[ir])(?:%([1-9][0-9]*))?(?:\+([0-9]+))?(?::0([1-9]))?\}')
 SPEC_CONFLICT = 'spec-conflict'
 GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': os.environ.get('PATH', '')}
+COMMIT_ENV = {**GIT_ENV, **{f'GIT_{who}_{what}': value for who in ('AUTHOR', 'COMMITTER') for what, value in (
+    ('NAME', 'admit'), ('EMAIL', 'admit@example.invalid'), ('DATE', '2026-01-01T00:00:00Z'))}}
 
 
 class Problem(Exception):
@@ -57,55 +55,6 @@ def git_tree(directory):
         return git('write-tree')
 
 
-def expand_stdin(gen):
-    """Expand a stdin_gen object into bytes. The same object always gives the same bytes."""
-    if not isinstance(gen, dict) or set(gen) - {'header', 'repeat', 'start', 'step_seconds', 'seed', 'block', 'footer'}:
-        raise Problem('stdin_gen: unknown or missing fields')
-    repeat, block = gen.get('repeat'), gen.get('block')
-    step, state = gen.get('step_seconds', 1), gen.get('seed', 0)
-    if not (isinstance(repeat, int) and 0 < repeat <= 1_000_000 and isinstance(block, list) and block
-            and all(isinstance(line, str) for line in block) and isinstance(step, int) and step >= 0
-            and isinstance(state, int) and 0 <= state < 2 ** 64):
-        raise Problem('stdin_gen: bad repeat, block, step_seconds or seed')
-    try:
-        start = datetime.strptime(gen.get('start', '2026-01-01T00:00:00Z'), STAMP).replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        raise Problem('stdin_gen: bad start') from None
-    header, footer = gen.get('header', ''), gen.get('footer', '')
-    if not isinstance(header, str) or not isinstance(footer, str):
-        raise Problem('stdin_gen: header and footer must be strings')
-    out = bytearray()
-
-    def append(text):
-        data = text.encode()
-        if len(out) + len(data) > STDIN_LIMIT:
-            raise Problem('stdin_gen: more than 64 MiB')
-        out.extend(data)
-
-    def value(match):
-        nonlocal state
-        kind, modulus, plus, width = match.groups()
-        if kind == 't':
-            return stamp
-        if kind == 'i':
-            number = i
-        else:  # one step of a 64-bit linear congruential generator per use
-            state = (state * 6364136223846793005 + 1442695040888963407) % 2 ** 64
-            number = state >> 33
-        if modulus:
-            number %= int(modulus)
-        number += int(plus or 0)
-        return str(number).zfill(int(width or 0))
-
-    append(header)
-    for i in range(repeat):
-        stamp = (start + timedelta(seconds=i * step)).strftime(STAMP)
-        for line in block:
-            append(PLACEHOLDER.sub(value, line) + '\n')
-    append(footer)
-    return bytes(out)
-
-
 def expected_stream(case, name):
     """Return (sha256, size) for an expected stream given as text or as a hash."""
     if name in case:
@@ -122,13 +71,14 @@ def expected_stream(case, name):
 
 
 def load_suite(path, requirements):
-    """Validate a suite and return its cases. Checks rule 5 in both directions."""
-    suite = json.loads(path.read_bytes())
+    """Validate a suite and return its cases as the oracle reads them. Checks rule 5 in both directions."""
+    raw = path.read_bytes()
+    suite = json.loads(raw)
     if not isinstance(suite, dict) or suite.get('schema') != 1 or not isinstance(suite.get('cases'), list):
         raise Problem('suite.json: expected {"schema": 1, "cases": [...]}')
     cases, covered = suite['cases'], set()
-    if not 0 < len(cases) <= CASE_LIMIT:
-        raise Problem(f'suite.json: needs 1 to {CASE_LIMIT} cases')
+    if not 0 < len(cases) <= bench.CASE_LIMIT:
+        raise Problem(f'suite.json: needs 1 to {bench.CASE_LIMIT} cases')
     allowed = {'id', 'requirements', 'args', 'stdin', 'stdin_gen', 'exit', 'stdout', 'stdout_sha256', 'stdout_bytes',
                'stderr', 'stderr_sha256', 'stderr_bytes', 'memory_mib', 'timeout_seconds'}
     seen = set()
@@ -154,12 +104,16 @@ def load_suite(path, requirements):
             raise Problem(f'{label}: exit must be 0 to 125')
         for name in ('stdout', 'stderr'):
             expected_stream(case, name)
-        for name, top in (('memory_mib', 4096), ('timeout_seconds', 120)):
+        for name, top in (('memory_mib', bench.MEMORY_LIMIT_MIB), ('timeout_seconds', bench.TIMEOUT_LIMIT)):
             if name in case and not (isinstance(case[name], int) and 0 < case[name] <= top):
                 raise Problem(f'{label}: {name} must be 1 to {top}')
     if missing := requirements.keys() - covered:
         raise Problem(f'no case tests {", ".join(sorted(missing))}')
-    return cases
+    try:
+        # The checks above explain a mistake to the author. The oracle's own reading decides.
+        return bench.parse_suite(raw)
+    except ValueError:
+        raise Problem('suite.json: the benchmark oracle does not accept this suite') from None
 
 
 def patch_paths(patch):
@@ -273,24 +227,61 @@ def run_sandbox(job_dir, sandbox, timeout):
     return trees
 
 
+def run_oracle(trees_dir, names, trees, cases):
+    """Run every case against every built tree through the benchmark oracle, and add what it found to `trees`."""
+    with tempfile.TemporaryDirectory(prefix='gascity-bench-git-') as temp:
+        repository, commits = Path(temp) / 'repository', {}
+
+        def git(*args, env=COMMIT_ENV):
+            return subprocess.run(['git', f'--git-dir={repository}', *args], env=env, check=True,
+                                  capture_output=True, text=True, timeout=60).stdout.strip()
+
+        git('init', '--quiet', '--object-format=sha1')
+        # The oracle takes a base commit and a descendant with another tree. Every other tree is a child of the seed.
+        for name in names:
+            index = {**COMMIT_ENV, 'GIT_INDEX_FILE': str(Path(temp) / f'index-{name}')}
+            git(f'--work-tree={trees_dir / name}', '-c', 'core.autocrlf=false', '-c', 'core.filemode=false',
+                'add', '--all', '--force', env=index)
+            parent = ['-p', commits['seed']] if commits else []
+            commits[name] = git('commit-tree', '-m', name, *parent, git('write-tree', env=index))
+            git('update-ref', f'refs/heads/{name}', commits[name])
+        git('bundle', 'create', str(Path(temp) / 'trees.bundle'), '--all')
+        with bench.open_regular(Path(temp) / 'trees.bundle') as bundle, tempfile.TemporaryFile() as request:
+            bench.write_request(cases, request)
+            try:
+                runner = bench.build_runner()
+            except bench.Refused as exc:
+                raise Problem(f'the oracle could not build its runner ({exc.reason})') from None
+            for name in names:
+                if not trees[name]['built']:
+                    continue
+                try:
+                    program = bench.build_tree(bundle, commits['seed'], commits['reference' if name == 'seed' else name],
+                                               commits[name], {}, 'tree', name == 'seed')
+                    if program is None:
+                        raise bench.Refused('build_failed')
+                    trees[name]['outcomes'], trees[name]['cases'] = bench.run_cases(program, runner, request, cases)
+                except bench.Refused as exc:
+                    raise Problem(f'{name}: the oracle gave no result ({exc.reason})') from None
+
+
 def failed_cases(tree, cases):
-    """Return {case id: reason} for the cases a tree does not pass."""
+    """Return {case id: what went wrong, in the oracle's words} for the cases a tree does not pass."""
     failures = {}
     if len(tree['cases']) != len(cases):
         raise Problem(f'{tree["tree"]}: sandbox did not report every case')
-    for case, result in zip(cases, tree['cases'], strict=True):
-        if result.get('id') != case['id']:
+    for number, (case, result) in enumerate(zip(cases, tree['cases'], strict=True)):
+        if result.get('id', case['id']) != case['id']:
             raise Problem(f'{tree["tree"]}: sandbox did not report the expected case {case["id"]}')
-        if result.get('failed') in ('input', 'start'):
-            raise Problem(f'{tree["tree"]}: case {case["id"]} could not run ({result["failed"]})')
-        if result['timed_out'] or result.get('failed'):
-            failures[case['id']] = 'timeout' if result['timed_out'] else result['failed']
-        elif (result['exit'] != case['exit'] or any(
-                (result[name]['sha256'], result[name]['bytes']) != expected_stream(case, name)
-                for name in ('stdout', 'stderr'))):
-            failures[case['id']] = 'output'
-        elif 'memory_mib' in case and result['peak_rss_kib'] > case['memory_mib'] * 1024:
-            failures[case['id']] = 'memory'
+        try:
+            # The host sandbox reports what the oracle's runner reports, and is judged the same way.
+            outcome = tree['outcomes'][number] if 'outcomes' in tree else bench.outcome(case, result, False)
+        except bench.Refused:
+            outcome = 'not_started'
+        if outcome == 'not_started':
+            raise Problem(f'{tree["tree"]}: case {case["id"]} could not run ({result.get("failed")})')
+        if outcome != 'pass':
+            failures[case['id']] = outcome
     return failures
 
 
@@ -347,27 +338,30 @@ def admit(task_dir, sandbox, timeout):
         shutil.copy(RUNNER, job / 'caserun.go')
         (job / 'cases').mkdir()
         job_cases = []
-        for number, case in enumerate(cases):
-            data = case['stdin'].encode() if 'stdin' in case else expand_stdin(case['stdin_gen'])
+        # In a container the sandbox builds and tests each tree, and the oracle runs the cases.
+        for number, case in enumerate(cases if sandbox == 'host' else ()):
+            data = case['stdin'] if case['stdin'] is not None else bench.expand_stdin(case['stdin_gen'])
             (job / 'cases' / str(number)).write_bytes(data)
             job_cases.append({'id': case['id'], 'args': case['args'], 'stdin': f'cases/{number}',
-                              'timeout_seconds': case.get('timeout_seconds', 10)})
+                              'timeout_seconds': case['timeout']})
         names = ['seed', 'reference', *(f'wrong-{patch.stem}' for patch in wrong)]
         (job / 'job.json').write_text(json.dumps(
             {'trees': [{'name': name, 'tests': True} for name in names], 'cases': job_cases}))
         trees = run_sandbox(job, sandbox, timeout)
+        if set(trees) != set(names):
+            raise Problem('sandbox did not report every tree')
+        for name in names:
+            if failure := trees[name].get('failed'):
+                raise Problem(f'{name}: {failure}')
+        if sandbox == 'docker':
+            run_oracle(job / 'trees', names, trees, cases)
 
-    if set(trees) != set(names):
-        raise Problem('sandbox did not report every tree')
-    for name in names:
-        if failure := trees[name].get('failed'):
-            raise Problem(f'{name}: {failure}')
     failures = {name: failed_cases(trees[name], cases) if trees[name]['built'] else None for name in names}
     seed, ref = trees['seed'], trees['reference']
 
     rules['1_seed_builds_and_passes_its_tests'] = bool(seed['built'] and seed['tests'])
     def rejected(name):
-        return bool(trees[name]['built'] and {'output', 'memory'}.intersection(failures[name].values()))
+        return bool(trees[name]['built'] and bench.REJECTING.intersection(failures[name].values()))
 
     rules['2_oracle_rejects_seed'] = rejected('seed')
     if task.get('preserves_output') and seed['built'] and set(failures['seed'].values()) - {'memory'}:
