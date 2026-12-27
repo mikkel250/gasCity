@@ -80,15 +80,18 @@ class Ledger:
     def pair_key(self, slot):
         return slot.unit, 1 if self.rule == 'e2-v1' else slot.repetition
 
+    def next_slot(self):
+        for index in range(self.position, len(self.slots)):
+            slot = self.slots[index]
+            if self.open_half is not None and slot.half != self.open_half:
+                break
+            if self.pair_key(slot) not in self.exclusions:
+                return index, slot
+        return None
+
     def next_action(self):
-        if self.stop is None:
-            while self.position < len(self.slots):
-                slot = self.slots[self.position]
-                if self.open_half is not None and slot.half != self.open_half:
-                    break
-                if self.pair_key(slot) not in self.exclusions:
-                    return {'event': 'run', **asdict(slot), 'retry': self.retry}
-                self.position += 1
+        if self.stop is None and (scheduled := self.next_slot()) is not None:
+            return {'event': 'run', **asdict(scheduled[1]), 'retry': self.retry}
         if self.open_half is not None:
             block, arm = self.open_half
             return {'event': 'quota', 'block': block, 'arm': arm}
@@ -131,17 +134,20 @@ class Ledger:
         fields(event, 'run event', 'event slot status data')
         require(pending and pending['event'] == 'run' and type(event['slot']) is int and
                 event['slot'] == pending['number'], 'run is not the next scheduled slot')
-        slot = self.slots[self.position]
+        index, slot = self.next_slot()
         unit = self.units[slot.unit]
         status, data = event['status'], event['data']
         require(status in ('ok', 'infra', 'contaminated'), 'invalid run status')
-        self.infra_retries += self.retry
-        self.open_half = slot.half
-        if status != 'ok':
+        if status == 'ok':
+            score = self.score_run(slot, unit, data)
+        else:
             fields(data, 'unscored run', 'reason receipt_sha256')
             require(matches(data['receipt_sha256'], SHA256) and
                     (data['reason'] in INFRA if status == 'infra' else data['reason'] == 'cross_run_read'),
                     'invalid infrastructure or contamination evidence')
+        self.infra_retries += self.retry
+        self.open_half = slot.half
+        if status != 'ok':
             if status == 'infra' and not self.retry:
                 self.retry = True
                 return
@@ -149,14 +155,12 @@ class Ledger:
                 'unit': slot.unit, 'repetition': self.pair_key(slot)[1], 'slot': slot.number,
                 'reason': 'infra_retry_failed' if status == 'infra' else 'contaminated',
             }
-            if status == 'contaminated' and self.rule == 'ab-v1':
-                self.rows.append(asdict(slot) | {'hygiene': ['scope_breach']})
             if len(self.exclusions) > 2:
                 self.stop = result('void', 'More than two task-run pairs were dropped.')
         else:
-            self.rows.append(asdict(slot) | {'kind': unit['kind']} | self.score_run(slot, unit, data))
+            self.rows.append(asdict(slot) | {'kind': unit['kind']} | score)
         self.retry = False
-        self.position += 1
+        self.position = index + 1
 
     def score_run(self, slot, unit, data):
         if self.rule in REVIEW_RULES:
@@ -206,6 +210,9 @@ class Ledger:
                 'oracle verdict is not for the next eligible candidate in a finished round')
         require(event['verdict'] in ('pass', 'fail'), 'invalid oracle verdict')
         row = next(row for row in self.rows if row['number'] == event['slot'])
+        if self.rule == 'e3-v1':
+            require(row['candidate_sha'] != row['original_sha'] or event['verdict'] == row['before'],
+                    'unchanged candidate must keep its E1 verdict')
         row['oracle'] = event['verdict']
         if self.rule == 'e3-v1':
             row['after'] = event['verdict']
@@ -231,14 +238,12 @@ class Ledger:
         readings, reason = window_readings(before, after, window)
         old, new = (Decimal(str(value)) for value in readings) if readings is not None else (None, None)
         points = new - old if readings is not None else None
-        scored_runs = sum(row['block'] == event['block'] and row['arm'] == event['arm'] and row['kind'] == 'scored'
-                          for row in self.included_rows())
         interval = [max(0, points - 1), points + 1] if points is not None else None
         self.quota.append({'block': event['block'], 'arm': event['arm'], 'pool': pool, 'points': points,
                            'range': interval, 'unavailable': reason, 'last_capture': times[-1] if times else None,
                            'used_before': old, 'used_after': new,
                            'reset': before[2][window][1].isoformat() if readings is not None else None,
-                           'scored_runs': scored_runs, **({'idle': event['idle']} if calibration else {})})
+                           **({'idle': event['idle']} if calibration else {})})
         self.open_half = None
         total = sum(block['points'] for block in self.quota if block['pool'] == pool and block['points'] is not None)
         if self.stop is None and total >= Decimal(str(self.reg['quota_cap_points'])):
@@ -261,7 +266,9 @@ class Ledger:
         if verdict['decision'] == 'extend':
             next_action = {'event': 'extend'}
         groups = {name: defaultdict(list) for name in sorted(self.units)}
+        scored = defaultdict(int)
         for row in self.included_rows():
+            scored[row['block'], row['arm']] += row['kind'] == 'scored'
             group = groups[row['unit']]
             arm = ('A' if not group else 'B') if self.rule == 'aa-v1' else row['arm']
             group[arm].append(row)
@@ -276,9 +283,11 @@ class Ledger:
         table_key = 'reviewer_artifacts' if self.rule in REVIEW_RULES else 'paired_outcomes'
         return {'id': self.reg['id'], 'question': self.reg['question'], 'decision_question': self.reg['decision'],
                 'rule': self.rule, **verdict, 'next': next_action, table_key: table,
+                **({'retry_of': self.reg['retry_of']} if 'retry_of' in self.reg else {}),
                 'exclusions': list(self.exclusions.values()), 'dropped_pairs': len(self.exclusions),
                 'infrastructure_retries': self.infra_retries,
-                'quota_by_block': [{k: v for k, v in block.items() if k != 'last_capture'} for block in self.quota],
+                'quota_by_block': [{k: v for k, v in block.items() if k != 'last_capture'} |
+                                   {'scored_runs': scored[block['block'], block['arm']]} for block in self.quota],
                 'quota_by_arm': {arm: {'pool': pool, **total_quota('arm', arm)}
                                  for arm, pool in self.reg['pools'].items()},
                 'quota_by_pool': {pool: total_quota('pool', pool) for pool in sorted(set(self.reg['pools'].values()))}}

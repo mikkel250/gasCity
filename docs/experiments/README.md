@@ -12,13 +12,13 @@ Use the §3.3 fields and these additional pins:
 | `freeze.analyzer_sha256`, `freeze.units_sha256` | Output of `experiment.py analyzer-sha256` and `experiment.py units-sha256 <approved-unit-metadata>`. |
 | `pools` | Per-arm quota window: `cursor`, `claude:five_hour`, or `claude:weekly`. Use the same window for both arms of A/A. |
 | `baseline_quota` | E3 only: `pool` (same as arm B), `points`, `task_runs`, and `evidence_sha256` from the measured E1 baseline. |
-| `retry_of` | Only for a registered A/A bias rerun or E2 qualification retry: SHA-256 of the previous report. Do not retry a retry. |
+| `retry_of` | Only for a registered A/A bias rerun or E2 qualification retry: SHA-256 of the previous report. Check that the previous report has no `retry_of`; the runner reports ancestry but does not open the referenced report. |
 
 Use these rule IDs and design fields. Entry names under `arms` are physical half-block labels. Their values are digests of the exact profile or review configuration, not model names.
 
 | Rule | Arms | `runs_per_arm` | `primary` | `extension` | `task_set.tasks` |
 |---|---|---:|---|---|---|
-| `e0-v1` | A | 2 | `task_success` | `none` | Scored dev tasks, not the easy control |
+| `e0-v1` | A | 2 | `task_success` | `none` | Three or at least five scored dev tasks, not the easy control |
 | `aa-v1` | A, B | 1 | `task_success` | `none` | 12 scored tasks, not the easy control |
 | `e2-v1` | A | 2 | `defects_caught` | `none` | 36 packets |
 | `e3-v1` | B (review/fix only) | 1 | `oracle_transition` | `none` | Gate-passing scored E1 candidates, up to 24 |

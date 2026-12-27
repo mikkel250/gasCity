@@ -72,7 +72,7 @@ def validate_registration(reg):
     count = task_set['tasks']
     require(type(count) is int and (count == 36 if rule_id in REVIEW_RULES else
                                    0 <= count <= 24 if e3 else
-                                   count == 12 if rule_id in ('aa-v1', 'ab-v1') else count >= 3),
+                                   count == 12 if rule_id in ('aa-v1', 'ab-v1') else count >= 3 and count != 4),
             'invalid task count for rule_id')
     require(matches(reg['plans_sha256'], SHA256), 'invalid plans_sha256')
     require(type(reg['runs_per_arm']) is int and reg['runs_per_arm'] == rule.repetitions,

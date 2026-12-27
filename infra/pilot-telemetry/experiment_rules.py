@@ -36,8 +36,8 @@ def e0(reg, rows, quota):
     q = points / n
     cap = Decimal(str(reg['quota_cap_points']))
     decision, reason = (
-        ('two_arms', 'The two-arm 12 × 2 design fits the cap.') if sizing_points * 48 <= cap * n else
-        ('one_arm', 'Only the single-arm 12 × 2 design fits the cap.') if sizing_points * 24 <= cap * n else
+        ('two_arms', 'The two-arm 12 × 2 design fits the cap.') if sizing_points * 48 < cap * n else
+        ('one_arm', 'Only the single-arm 12 × 2 design fits the cap.') if sizing_points * 24 < cap * n else
         ('replay_frozen_tests', 'The 12 × 2 design does not fit; replay frozen tests rather than reducing task count.'))
     return result(decision, reason, q=q, q_range=[max(0, points - 1) / n, (points + 1) / n],
                   low_precision=low_precision, window_points=points, scored_runs=n, sizing_q=sizing_points / n,

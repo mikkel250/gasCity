@@ -136,6 +136,15 @@ class ExperimentContractTest(unittest.TestCase):
         self.assertEqual(full[:48], contract.schedule(reg, units))
         self.assertEqual({slot.repetition for slot in full[48:]}, {3, 4})
 
+    def test_e0_requires_full_half_blocks_including_control(self):
+        for count in (3, 5, 6, 8):
+            reg, _ = fixture('e0-v1', count=count)
+            contract.validate_registration(reg)
+            self.assertTrue(all(size in (3, 4) for size in contract.block_sizes(count + 1)))
+        reg, _ = fixture('e0-v1', count=4)
+        with self.assertRaisesRegex(ValueError, 'invalid task count'):
+            contract.validate_registration(reg)
+
     def test_unit_roles_and_counts(self):
         for rule in contract.RULES:
             with self.subTest(rule=rule):

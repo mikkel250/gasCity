@@ -252,15 +252,16 @@ class RuleDecisionTest(unittest.TestCase):
                 self.assertEqual(out['metrics']['total_net_wins'], initial + (later or 0))
 
     def test_e0_sizing_uses_one_window_and_reports_single_pair_rounding(self):
-        for points, expected, low in ((0, 'two_arms', True), (9.9, 'one_arm', True), (10, 'one_arm', False),
-                                      (13.33, 'one_arm', False), (13.34, 'replay_frozen_tests', False)):
+        for points, expected, low in ((0, 'two_arms', True), (8.99, 'two_arms', True),
+                                      (9, 'one_arm', True), (10, 'one_arm', False),
+                                      (19.99, 'one_arm', False), (20, 'replay_frozen_tests', False)):
             with self.subTest(points=points):
-                reg, units = fixture('e0-v1', count=4)
+                reg, units = fixture('e0-v1', count=6)
                 out = finish(Ledger(reg, units), choose_worker(), lambda i: points if i == 0 else 0)
                 self.assertEqual(out['decision'], expected)
                 self.assertEqual(out['metrics']['low_precision'], low)
-                self.assertEqual(out['metrics']['q_range'], [max(0, Decimal(str(points)) - 1) / 8,
-                                                             (Decimal(str(points)) + 1) / 8])
+                self.assertEqual(out['metrics']['q_range'], [max(0, Decimal(str(points)) - 1) / 12,
+                                                             (Decimal(str(points)) + 1) / 12])
         reg, units = fixture('e0-v1', count=8)
         out = finish(Ledger(reg, units), choose_worker(), lambda i: 2 if i < 5 else 0)
         self.assertEqual(out['decision'], 'two_arms')

@@ -29,6 +29,11 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(ledger.next_action(), first | {'retry': True})
         with self.assertRaisesRegex(ValueError, 'next scheduled slot'):
             ledger.apply(unscored(first | {'number': first['number'] + 1}))
+        bad = run_event(first['number'], worker_data(first['number']))
+        bad['data']['manifest']['oracle']['batch'] = 'pass'
+        with self.assertRaisesRegex(ValueError, 'must withhold oracle verdicts'):
+            ledger.apply(bad)
+        self.assertEqual(ledger.report()['infrastructure_retries'], 0)
         out = finish(ledger, choose_worker(), lambda _: 2)
         self.assertEqual(out['dropped_pairs'], 0)
         self.assertEqual(out['infrastructure_retries'], 1)
@@ -55,6 +60,7 @@ class LedgerTest(unittest.TestCase):
                 self.assertEqual(out['infrastructure_retries'], 1)
                 self.assertEqual(out['exclusions'][0]['reason'], 'infra_retry_failed')
                 self.assertEqual(len(hits), 2 if first_arm_fails else 3)
+                self.assertEqual(sum(block['scored_runs'] for block in out['quota_by_block']), 22)
                 self.assertEqual(entries['T00'], {'unit': 'T00', 'class': 'task', 'kind': 'scored'})
                 self.assertTrue(all('A' in entries[unit] and 'B' in entries[unit] for unit in ('T01', 'T02')))
 
@@ -90,7 +96,7 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(out['metrics']['agreement_pairs'], 35)
         self.assertEqual(out['metrics']['self_agreement'], 35)
 
-    def test_contamination_excludes_pair_without_retry_but_does_not_hide_b_hygiene(self):
+    def test_contamination_excludes_pair_without_retry_or_hygiene_violation(self):
         reg, units = fixture('ab-v1')
         ledger = Ledger(reg, units)
 
@@ -100,9 +106,9 @@ class LedgerTest(unittest.TestCase):
             return choose_worker(lambda a: 'pass' if a['arm'] == 'B' else 'blocked')(ledger, action)
 
         out = finish(ledger, choose)
-        self.assertEqual(out['decision'], 'keep_a')
+        self.assertEqual(out['decision'], 'adopt_b')
         self.assertEqual(out['infrastructure_retries'], 0)
-        self.assertEqual(out['metrics']['b_hygiene'], ['scope_breach'])
+        self.assertEqual(out['metrics']['b_hygiene'], [])
         self.assertEqual(out['exclusions'][0]['reason'], 'contaminated')
         first_unit = next(row for row in out['paired_outcomes'] if row['unit'] == 'T00')
         self.assertEqual([row['repetition'] for row in first_unit['A'] + first_unit['B']], [2, 2])
@@ -191,6 +197,25 @@ class LedgerTest(unittest.TestCase):
         ledger.apply(reveal)
         with self.assertRaisesRegex(ValueError, 'finished round'):
             ledger.apply(reveal)
+
+    def test_unchanged_e3_candidate_must_keep_its_e1_verdict(self):
+        reg, units = fixture('e3-v1', count=1)
+        ledger = Ledger(reg, units)
+        action = ledger.next_action()
+        ledger.apply(run_event(action['number'], {'candidate_sha': units[0]['candidate_sha'],
+                                                 'attempts': 1, 'wall_seconds': 8}))
+        ledger.apply(quota_event(ledger.next_action(), 0, 0, 1))
+        reveal = ledger.next_action()
+        with self.assertRaisesRegex(ValueError, 'unchanged candidate must keep its E1 verdict'):
+            ledger.apply(reveal | {'verdict': 'pass'})
+        self.assertEqual(ledger.next_action(), reveal)
+        ledger.apply(reveal | {'verdict': 'fail'})
+        self.assertEqual(ledger.decision()['metrics']['rescued'], 0)
+
+    def test_retry_ancestry_is_reported_from_registration(self):
+        reg, units = fixture('e2-v1')
+        self.assertNotIn('retry_of', Ledger(reg, units).report())
+        self.assertEqual(Ledger(reg | {'retry_of': RECEIPT}, units).report()['retry_of'], RECEIPT)
 
     def test_gate_and_oracle_outcomes_not_inferred_from_unusual_results(self):
         reg, units = fixture('ab-v1')
