@@ -109,7 +109,7 @@ The judge handles a narrow kind of plan. Preflight refuses these shapes in a Cat
 - A produced `init`, and any produced name `_`. Go lets a package declare these any number of times, so nothing can check one.
 - A produced constant, or a variable without a type, whose value is absent or computed: `const Size = 1 << 20`, a constant that follows `iota`, `var errStream = errors.New("x")`. The judge can't write its zero value. State the variable's type, and give the constant a literal value.
 - `red.missing_symbols` that lists some of the bead's new produced symbols but not all of them.
-- A produced constant with a stated type, alone or in a group: `const Width int = 4`. The judge compares types through a variable, where an untyped constant takes its default type, so it would accept `const Width = 4`; then `n := Width + 0.0`, written to the plan, does not compile. Plan the constant without a type: `const Width = 4` is accepted.
+- A produced constant with a stated type, alone or in a group: `const Width int = 4`. The judge compares types through a variable, where an untyped constant takes its default type, so it would accept `const Width = 4`; then `n := Width + 0.0` is a `float64` instead of an `int`, and code written to the plan, such as `var _ int = n`, does not compile. Plan the constant without a type: `const Width = 4` is accepted.
 - A produced name that is the planned test name of any bead, the same bead included. The judge reserves the name for both, and one of the two beads could never pass.
 - A Go file whose name begins with `_` or `.`. Go ignores it, and the judge may write its stubs in a Go file that the bead creates.
 
@@ -119,6 +119,8 @@ These findings of the final review stay open:
 - Test names are reserved in the package under test, even for a bead whose test will be in the external test package.
 - A scratch or tool path that holds a double quote still breaks the command that runs each test binary. A space is fine.
 - The trusted commits of one judgement may hold 8 MiB of objects, and so may the judged commit's own. The publisher has no such limit, but four commits it accepts hold less.
+- A parent that already holds 999 or more files and directories may leave no room for the bead's required test, and then the worker is charged with `tree-size`. The Catalog base has 4 files.
+- When a bead creates several Go files, the judge puts its stubs in the first by name. If Go ignores that file on Linux, as it does `a_windows.go`, the stubs are missing.
 - `judge.py` and its test module are long single files.
 
 ## Running it on the host
