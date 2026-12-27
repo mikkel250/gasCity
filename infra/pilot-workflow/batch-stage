@@ -12,7 +12,7 @@ and verdicts and never counts attempts. It does stop things: prepare refuses a
 third launch of one attempt, and both commands fail when the ledger is missing,
 unsynced, damaged or out of order (see check_ledger).
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 from datetime import datetime, timezone
 import fcntl
@@ -77,6 +77,9 @@ TOOL_LIMIT = 20
 KILL_MARGIN = 20
 # A busy seat with no reservation: warm-up, a refusal or a clear in progress.
 UNRESERVED_LIMIT = 60
+# How long a gate waits for gate.lock, besides a worker's own deadline. Longer than one try can keep it:
+# the seat, the judge, and six waits of at most TOOL_LIMIT (three for the ledger lock, one gc, two git).
+GATE_LOCK_LIMIT = UNRESERVED_LIMIT + JUDGE_LIMIT + 8 * TOOL_LIMIT
 LIBC = ctypes.CDLL(None)
 stop_signal = None
 
@@ -154,6 +157,17 @@ def marker(path):
     return data if isinstance(data, dict) else None
 
 
+def seat_deadline():
+    """When the guard that reserved the seat must have freed it, or None without a live reservation."""
+    reservation = marker(INFLIGHT)
+    try:
+        if reservation and reservation.get('incarnation') == incarnation():
+            return float(reservation['deadline']) + KILL_MARGIN
+    except (KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 def die_with_parent():
     # For our own children only: a SIGKILLed gate must not leave a judge running.
     # The gate itself polls getppid instead (see gate()).
@@ -229,13 +243,13 @@ def git(*args, cwd=REPO, tick=lambda: None):
     return out.decode('utf-8', 'replace').strip()
 
 
-def wait_lock(path, tick=lambda: None, seconds=None):
+def wait_lock(path, tick, seconds):
     """Take an exclusive lock, polling so a waiting gate still notices a stop."""
     try:
         lock = path.open('a')
     except OSError as exc:
         raise Infrastructure('infra:lock', f'cannot open {path.name}: {exc}') from None
-    deadline = None if seconds is None else monotonic() + seconds
+    deadline = monotonic() + seconds
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -244,8 +258,8 @@ def wait_lock(path, tick=lambda: None, seconds=None):
             pass
         try:
             tick()
-            if deadline is not None and monotonic() > deadline:
-                raise Infrastructure('infra:lock', f'{path.name} stayed locked for {seconds} seconds')
+            if monotonic() > deadline:
+                raise Infrastructure('infra:lock', f'{path.name} stayed locked for {seconds:.0f} seconds')
         except BaseException:
             lock.close()
             raise
@@ -728,23 +742,36 @@ class Gate:
         self.log('gate-start', iteration=self.iteration, parent=self.parent)
         while True:
             # A gate that finds a gate hold goes straight to polling.
-            self.wait_for_hold(lambda held: held and held.get('class') == 'gate_infrastructure')
+            self.wait_for_hold(self.gate_hold)
             self.waited = False
             for number, seconds in enumerate(RETRY_PAUSES, 1):
                 self.pause(seconds)
-                try:
-                    # A check restarted by Gas City must not overlap its predecessor. Taken inside
-                    # the try, so a lock that cannot be opened ends in the hold as well.
-                    with wait_lock(self.run.directory / 'gate.lock', self.tick):
+                with ExitStack() as turn:
+                    try:
+                        # A check restarted by Gas City must not overlap its predecessor. Taken inside
+                        # the try, so a lock that cannot be opened or stays taken ends in the hold as well.
+                        turn.enter_context(self.gate_lock())
+                        if self.gate_hold(marker(HOLD)):
+                            break  # Another gate held while this one waited: poll, and use up no try.
                         return self.judge_once()
-                except (Stopped, Orphaned):
-                    raise
-                except Infrastructure as exc:
-                    failure = exc
-                except Exception as exc:  # An unexpected error is never the worker's fault.
-                    failure = Infrastructure('infra:error', f'{type(exc).__name__}: {exc}')
-                self.log('infrastructure', check=failure.check, reason=shorten(failure.reason, 600), number=number)
-            self.hold(failure)
+                    except (Stopped, Orphaned):
+                        raise
+                    except Infrastructure as exc:
+                        failure = exc
+                    except Exception as exc:  # An unexpected error is never the worker's fault.
+                        failure = Infrastructure('infra:error', f'{type(exc).__name__}: {exc}')
+                    self.log('infrastructure', check=failure.check, reason=shorten(failure.reason, 600), number=number)
+                    if number == len(RETRY_PAUSES):
+                        self.hold(failure, turn.close)
+
+    def gate_lock(self):
+        """Wait for gate.lock. A holder may itself be waiting at the barrier, until a worker's deadline."""
+        worker = max(0, (seat_deadline() or 0) - monotonic())
+        return wait_lock(self.run.directory / 'gate.lock', self.tick, worker + GATE_LOCK_LIMIT)
+
+    @staticmethod
+    def gate_hold(held):
+        return bool(held) and held.get('class') == 'gate_infrastructure'
 
     def wait_for_hold(self, blocking):
         logged = False
@@ -754,8 +781,11 @@ class Gate:
                 logged = True
             self.pause(1)
 
-    def hold(self, failure):
-        """Stop new launches and wait for the operator. No attempt is spent meanwhile."""
+    def hold(self, failure, release=lambda: None):
+        """Stop new launches and wait for the operator. No attempt is spent meanwhile.
+
+        release frees gate.lock. The hold is published first, so no other gate can start a try in between.
+        """
         incident = {'id': str(uuid4()), 'class': 'gate_infrastructure', 'provider': None, 'at': now(),
                     'run': self.run.name, 'bead': self.bead, 'stage': self.stage, 'attempt': self.attempt,
                     'check': failure.check, 'reason': shorten(failure.reason, 600),
@@ -777,6 +807,7 @@ class Gate:
             self.log('hold-error', reason=str(exc))
         self.log('hold', incident=incident['id'] if published else None, check=failure.check,
                  reason=incident['reason'], existing=(marker(HOLD) or {}).get('id'))
+        release()
         try:
             status, _, _ = call([GC, '--city', CITY, 'suspend', '--json'], cwd=CITY, seconds=10, tick=self.tick)
             self.log('suspend', ok=status == 0)
@@ -811,14 +842,9 @@ class Gate:
                 self.log('barrier-wait')
                 self.waited = True
             limit = unreserved
-            reservation = marker(INFLIGHT)
-            if may_wait and reservation and reservation.get('incarnation') == incarnation():
-                try:
-                    # The wait lasts until the reservation's own deadline plus the kill margin.
-                    limit = float(reservation['deadline']) + KILL_MARGIN
-                    unreserved = monotonic() + UNRESERVED_LIMIT
-                except (KeyError, TypeError, ValueError):
-                    pass
+            if may_wait and (deadline := seat_deadline()) is not None:
+                # The wait lasts until the reservation's own deadline plus the kill margin.
+                limit, unreserved = deadline, monotonic() + UNRESERVED_LIMIT
             if monotonic() > limit:
                 raise Infrastructure('infra:barrier', 'the seat is still held past its deadline')
             sleep(.1)

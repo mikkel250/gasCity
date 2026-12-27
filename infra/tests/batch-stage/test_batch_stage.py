@@ -1371,6 +1371,110 @@ def gate_setup(base):
     assert not HOLD.exists()
 
 
+def competing_gates(base):
+    """Two checks of one attempt: the hold of one binds the other, and neither waits for the other for ever."""
+    module = stage_module()
+    new_run('r-compete', base)
+    launch('C1', 'red', 'c1')
+    head = commit('C1', 'red', 'catalog_c1_test.go', 'package main // c1\n')
+    gate_ = in_stage('C1', 'red', 'c1')
+    lock, real_judge, real_write, seen = RUN / 'gate.lock', gate_.judge_once, module.write_file, []
+
+    def free():
+        """Whether another gate could start a try now."""
+        with lock.open('a') as other:
+            try:
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+        return True
+
+    def other_gate_holds():
+        """This gate's first try fails. While it sleeps, another gate uses up its tries and publishes a hold."""
+        seen.append(HOLD.exists())
+        gate_.judge_once = real_judge
+        HOLD.mkdir()
+        (HOLD / 'incident.json').write_text(json.dumps({'id': 'other', 'class': 'gate_infrastructure'}))
+        raise module.Infrastructure('infra:test', 'injected')
+
+    def acknowledge(calls, tries):
+        def respond():
+            sleep(2)  # Long enough for every remaining try, had the gate gone on.
+            seen.append((len(judge_calls()) - calls, len(events('infrastructure')) - tries, free()))
+            shutil.rmtree(HOLD)
+        return respond
+
+    judge('pass')
+    with patched(module, RETRY_PAUSES=(0, .1, .1)):
+        # Before judging: the retry finds the hold, uses up no try, frees the lock and waits for the operator.
+        gate_.judge_once = other_gate_holds
+        person = Operator(acknowledge(len(judge_calls()), 0))
+        assert gate_.decide() == 0 and person.held()['id'] == 'other'
+        assert seen == [False, (0, 1, True)], seen
+        verdict, = ledger('verdict')
+        assert verdict['commit'] == head and [row['number'] for row in events('infrastructure')] == [1]
+        # Before a replay: the recorded verdict waits for the acknowledgement as well.
+        gate_.judge_once = other_gate_holds
+        replays = len(events('replay'))
+        person = Operator(acknowledge(len(judge_calls()), 1))
+        assert gate_.decide() == 0 and person.held() and seen[2:] == [False, (0, 1, True)], seen
+        assert len(events('replay')) == replays + 1
+        # A gate publishes its own hold before it frees the lock, so no other try starts in between.
+        published = []
+
+        def write_file(path, data):
+            published.append((path.name, free()))
+            real_write(path, data)
+
+        broken = [module.Infrastructure('infra:test', f'injected {number}') for number in (1, 2, 3)]
+
+        def fail():
+            raise broken.pop(0)
+
+        gate_.judge_once = fail
+
+        def repair():
+            gate_.judge_once = real_judge
+            seen.append(free())
+            shutil.rmtree(HOLD)
+
+        person = Operator(lambda: (wait(lambda: events('hold-poll')[-1:] and free()), repair()))
+        with patched(module, write_file=write_file):
+            assert gate_.decide() == 0
+        assert person.held()['reason'] == 'injected 3' and published == [('incident.json', False)], published
+        assert seen[-1] is True and not broken
+        # A stalled process keeps the lock: each try gives up, and the gate holds with infra:lock.
+        tries = len(events('infrastructure'))
+        with lock.open('a') as stalled, patched(module, GATE_LOCK_LIMIT=.5):
+            fcntl.flock(stalled, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            person = Operator(lambda: (fcntl.flock(stalled, fcntl.LOCK_UN), shutil.rmtree(HOLD)))
+            # Were the wait unbounded, this would end it, and no hold would have been published.
+            release = Timer(20, fcntl.flock, (stalled, fcntl.LOCK_UN))
+            release.start()
+            assert gate_.decide() == 0
+            release.cancel()
+        assert person.held()['check'] == 'infra:lock'
+        assert [(row['check'], row['number']) for row in events('infrastructure')[tries:]] == [
+            ('infra:lock', number) for number in (1, 2, 3)]
+        # A holder may still wait at the barrier for a worker, so the wait includes that worker's deadline.
+        INFLIGHT.mkdir()
+        (INFLIGHT / 'incident.json').write_text(json.dumps({
+            'id': 'w', 'incarnation': incarnation(), 'deadline': monotonic() + 2}))
+        tries = len(events('infrastructure'))
+        with lock.open('a') as busy, patched(module, GATE_LOCK_LIMIT=.5, KILL_MARGIN=1):
+            fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            release = Timer(2, fcntl.flock, (busy, fcntl.LOCK_UN))
+            release.start()
+            assert gate_.decide() == 0
+            release.join()
+        assert len(events('infrastructure')) == tries, 'gave up on a gate that was waiting for its worker'
+        shutil.rmtree(INFLIGHT)
+    # Under the lock one try waits for three ledger locks, one gc and two git commands, each for TOOL_LIMIT,
+    # for a seat with no reservation, for the judge, and up to 10 seconds to stop the command that overran.
+    assert module.GATE_LOCK_LIMIT > module.UNRESERVED_LIMIT + module.JUDGE_LIMIT + 6 * module.TOOL_LIMIT + 10
+    assert not HOLD.exists()
+
+
 def single_bead_shapes(base):
     """Prepare answers run without a tree only for the single-bead pilots' own work directories."""
     new_run('r-single', base)
@@ -1576,7 +1680,8 @@ def gate_killed_after_pass(base):
 
 GROUPS = {group.__name__: group for group in (
     batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, native_stop, stale_blocked,
-    killed_add, gate_setup, single_bead_shapes, git_hardening, fail_closed_rules, gate_killed_after_pass)}
+    killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, fail_closed_rules,
+    gate_killed_after_pass)}
 
 
 def main(names):
