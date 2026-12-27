@@ -280,7 +280,7 @@ A held-out file in Git names the task set by hash and count only.
 
 The simulated figures below assume a 60% baseline. Each task's difficulty is drawn from a normal distribution on the logit scale with standard deviation 1.5, centered so the mean pass rate is 60%. Arm B adds a constant on the logit scale that gives its stated mean. Runs are independent given the task.
 
-**E0, calibration.** Compute `q`, the pool points used per scored task-run, from a block using at least 10 points. A single-arm 12 × 2 design costs about `24q`; two full arms cost about `48q`. Proceed at the largest design under the cap. The default cap is 40 points of the monthly pool per experiment. If 12 × 2 does not fit, replay from frozen test commits, which removes the test-author sessions. Do not shrink below 12 tasks.
+**E0, calibration.** Compute `q`, the pool points used per scored task-run, across one uninterrupted quota window covering E0's same-arm half-blocks. Keep the edge snapshots, use the same pool without a reset or other use (including between half-blocks), and keep infrastructure retry costs in the numerator. The range for `q` uses the first and last snapshots' rounding error (up to one point overall). Size from the observed `q` at 10 points or more; below 10 points, label it low-precision and size from `(points + 1) / scored task-runs` without adding runs. A single 3–4-task half-block that used at least 10 points would imply `24q` of at least 60 points, too high for the default cap. A single-arm 12 × 2 design costs about `24q`; two full arms cost about `48q`. Proceed at the largest design under the cap. The default cap is 40 points of the monthly pool per experiment. If 12 × 2 does not fit, replay from frozen test commits, which removes the test-author sessions. Do not shrink below 12 tasks.
 
 **E1, A/A (`aa-v1`).** Label the first run of each task A and the second B by the order seed.
 
@@ -305,6 +305,8 @@ The simulated figures below assume a 60% baseline. Each task's difficulty is dra
 - With six escapes, a loop that rescues 10% of them reaches two rescues 11% of the time; at 30% it is 58%; at 50%, 89%.
 - With fewer than four escapes, E3 cannot answer the question. Say so and use the E2 result with the advisory setting.
 - The 24 candidates come from 12 tasks. If both rescues are the same task, call the result inconclusive.
+
+In order: reject net harm first, then check for fewer than four escapes or same-task rescues, then check adoption, then reject six or more escapes with no rescue; otherwise keep review advisory.
 
 **E4, Composer against one pinned alternative.** Same packets, same prompt, same timeout. Score planted defects caught.
 
