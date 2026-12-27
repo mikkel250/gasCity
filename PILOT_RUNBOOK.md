@@ -115,7 +115,7 @@ The runner retries once, and only when the answer is not valid JSON or fails pre
 
 ### Batch image: build, install and roll back
 
-**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas, the worker prompts, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
+**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas and `catalog-replay`, the worker prompts, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
 
 ```sh
 bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
@@ -128,9 +128,12 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps installed-full
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps installed-single
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-replay
+python3 -B -m unittest infra/tests/test_pilot_replay.py
 ```
 
-The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The three `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, one single-bead `help` pilot, and one [replay](#replay-one-implementation-step) of a failed green step. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
 
 **Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/composer-pilot-v2.json`. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
 
@@ -154,7 +157,28 @@ docker compose exec -T city pilot-run verify "$RUN" > "approved-chain-$RUN.json"
 - `report` lists every attempt with its verdict, launches and times, from the ledger. `status` adds the workflow's beads.
 - `verify` makes the same snapshot checks, runs the judging rules again on every accepted commit, writes the results to a new `verify-*.json` in the run directory without touching the ledger, and prints the [approved chain](infra/publisher/README.md) only if all pass. Exit 3 means no chain: do not publish.
 
-`config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the six formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.
+`config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the seven formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.
+
+### Replay one implementation step
+
+**Built and rehearsed offline with the batch image; not installed on the current factory.** To run one bead's green step again from tests a batch already accepted, name the accepted test commit by its full ID. `report` on the batch shows it on the bead's passing red line.
+
+```sh
+RUN=$(docker compose exec -T city pilot-run prepare --from-test-commit TEST_COMMIT --trial 'REASON')
+docker compose exec -T city pilot-run launch "$RUN" | tee "launch-$RUN.txt"   # keep this file on the host
+docker compose exec -T city pilot-run wait "$RUN" --timeout 55m
+docker compose exec -T city pilot-run report "$RUN"
+docker compose exec -T city pilot-run verify "$RUN" > "replay-$RUN.json"
+```
+
+- `prepare` takes nothing but the commit. The run, bead and plan are those of the one run whose own ledger has a passing red verdict for it; the manifest names them under `replay`, and `launch` binds them in the snapshot. It prepares nothing for any other commit: an implementation commit, tests that failed the red check, an abbreviated ID, or tests whose run no longer has an accepted commit for every earlier stage.
+- Before it prepares anything it reruns the judging rules of this image on the test commit and on every accepted commit before it, so tests the current rules would refuse are refused here too. This takes about as long as `verify` on those stages.
+- It reruns preflight on the stored plan and renders new context packs, so the worker does not see the failed attempts of the earlier run.
+- A replay is a repeat of the plan. If the earlier run used both attempts of a step without a pass, which is the usual reason to replay, `prepare` refuses without `--trial 'REASON'`. The [failure policy](#phase-1b-batch-dispatch) still applies: a step that failed twice stops for the owner, and a replay is not a way around that. Use it when the owner asks for the trial, or to compare workers on the same tests.
+- The step is the batch's own green step: the same worker role and prompt, two attempts, the same guard and the same gate, which starts the tree at the test commit and judges the commit against those tests and the plan. The replay formula (`catalog-replay`) is generated from the batch formulas' green step, and the new run's ledger starts with copies of the earlier run's accepted verdicts up to the test commit, which is where the gate reads what the step builds on. The earlier run and its commits are not changed.
+- `wait`, `status` and `report` work as for a batch. `verify` reruns the judging rules on the one accepted commit and prints a replay result: the run, the source run, the bead, the test commit and the accepted commit. **It is not an approved chain and cannot be published**: the publisher accepts only a whole batch. Exit 3 means no result.
+
+The offline tests are `python3 -B -m unittest infra/tests/test_pilot_replay.py` and the `installed-replay` case of the [batch rehearsal](infra/tests/catalog-batch/README.md#the-built-image).
 
 ### Guard recovery
 

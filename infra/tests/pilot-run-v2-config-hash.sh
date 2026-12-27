@@ -27,7 +27,8 @@ covered=("$tools"/{batch-stage,pilot-run,pilot-batch,verification.sh,cursor-guar
 while IFS= read -r -d '' file; do
     covered+=("$file")
 done < <(find /opt/factory/bead_judge /opt/factory/planner -type f -print0)
-[[ ${#covered[@]} -ge 30 ]] || fail "expected the launcher, gates, six formulas and the judging module, found ${#covered[@]} files"
+[[ ${#covered[@]} -ge 30 && " ${covered[*]} " == *"/catalog-replay.formula.toml "* ]] ||
+    fail "expected the launcher, gates, seven formulas and the judging module, found ${#covered[@]} files"
 for file in "${covered[@]}"; do
     cp -p -- "$file" /tmp/kept
     printf '\n' >> "$file"

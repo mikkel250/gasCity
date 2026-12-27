@@ -56,6 +56,9 @@ def change(action, tree, bead, stage):
             (tree / 'batch.go').write_text('package main\n')
         elif action == 'undeclared':  # A green commit that changes a file the plan does not list.
             (tree / 'extra.go').write_text('package main\n')
+        elif action == 'edit-test':  # A green commit that also changes the accepted test.
+            with (tree / test).open('a') as out:
+                out.write('\n// Edited by the implementer.\n')
         elif action not in ('good', 'overstay', 'kill-guard'):
             raise ValueError(f'unknown action: {action}')
     commit(tree, f'{bead} {stage} ({action})')
