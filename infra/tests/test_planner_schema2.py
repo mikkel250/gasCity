@@ -330,6 +330,20 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(bead(protected_path_flags=['dependencies'])), 'unapproved protected_path_flags')
         self.reject(self.draft(bead(protected_path_flags=['made-up'])), 'unknown protected_path_flags')
 
+    def test_schema_example_passes_preflight(self):
+        # The planner copies the example's shape, so it must not pair fields that preflight refuses together.
+        example = json.loads((PLANNER / 'plan-schema.json').read_text(encoding='utf-8'))['beads']
+        self.assertTrue(any(item['cli_changes'] for item in example))
+        self.assertTrue(any(item['red']['missing_symbols'] for item in example))
+        self.spec.write_text('# Spec\n\n- **R3.** Print `record`.\n', encoding='utf-8')
+        (self.checkout / 'main.go').write_text('package main\n\nfunc main() {}\n', encoding='utf-8')
+        first = bead(path='dir/name.go', criteria=[{**bead()['criteria'][0], 'requirements': ['R3']}], produces=[
+            {'package': 'dir', 'declaration': declaration}
+            for declaration in ('type Type struct{}', 'type Result struct{}', 'func Name(value Type) Result')])
+        for item in example:  # The example names both actions, and its files exist by then.
+            item['files'] = [{**entry, 'action': 'modify'} for entry in item['files']]
+        self.assertEqual([item['id'] for item in self.accept(self.draft(first, *example))['beads']], ['B1', 'B2', 'B3'])
+
     def test_limits_and_exact_cli_changes(self):
         for field, good, bad, reason in (
             ('files', [{'path': f'{i}.go', 'action': 'create'} for i in range(3)], [], 'files must not be empty'),
@@ -361,6 +375,26 @@ class PlannerSchema2Tests(unittest.TestCase):
         seven = [bead(f'B{i}', f'file{i}.go') for i in range(7)]
         self.accept(self.draft(*seven[:6]))
         self.reject(self.draft(*seven), 'requires 1 to 6 beads')
+
+    def test_cli_change_and_missing_symbols_need_separate_beads(self):
+        # The bead judge stubs a missing symbol at red, so the planned test fails whatever the command answers.
+        produces = [{'package': '.', 'declaration': 'func newRecord()'}]
+        red = {'tests': ['TestRecord'], 'missing_symbols': ['newRecord']}
+        reason = 'a bead with cli_changes cannot have red.missing_symbols; put the command change in its own bead'
+        self.accept(self.draft(bead(produces=produces, red=red)))
+        self.accept(self.draft(bead(produces=produces, cli_changes=[['--record']])))
+        self.reject(self.draft(bead(produces=produces, red=red, cli_changes=[['--record']])), f'B1: {reason}')
+        # The Catalog plan with --batch folded into the bead that adds runBatch.
+        folded = self.catalog_draft()
+        records_bead, _, cli_bead, help_bead = folded['beads'][2:]
+        records_bead['criteria'].extend(cli_bead['criteria'])
+        records_bead['files'].extend(cli_bead['files'])
+        records_bead['cli_changes'] = cli_bead['cli_changes']
+        help_bead['needs'] = cli_bead['needs']
+        folded['beads'].remove(cli_bead)
+        self.reject(folded, f'C3: {reason}', checkout=ROOT / 'pilot')
+        records_bead['red']['missing_symbols'] = []
+        self.accept(folded, checkout=ROOT / 'pilot')
 
     def test_reads_and_exact_ancestor_interfaces(self):
         (self.checkout / 'base.go').write_text('package p\ntype Entry struct{}\nfunc (*Entry) Show() {}\n',
@@ -521,7 +555,126 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.accept(draft, checkout=ROOT / 'pilot')
         draft['beads'][1]['produces'].append(
             {'package': '.', 'declaration': 'func run(args []string, out, errOut io.Writer) int'})
-        self.reject(draft, "C2: produced symbol 'run' is already declared in 'main.go'", checkout=ROOT / 'pilot')
+        self.reject(draft, "C2: produced symbol 'run' is already declared in 'main.go', which this bead does not own",
+                    checkout=ROOT / 'pilot')
+        # Owning the file does not help a Catalog bead: the seed's tests call run as declared, whatever the new shape.
+        for declaration in ('func run(args []string, out, errOut io.Writer) int',
+                            'func run(args []string, input io.Reader, out, errOut io.Writer) int'):
+            with self.subTest(declaration=declaration):
+                draft = self.catalog_draft()
+                draft['beads'][4]['produces'].append({'package': '.', 'declaration': declaration})
+                self.reject(draft, "C5: produced symbol 'run' is already declared in 'main.go'; a Catalog bead cannot "
+                            'declare it again, so name it under reads', checkout=ROOT / 'pilot')
+
+    def test_catalog_missing_symbols_need_a_package_that_exists_before_the_bead(self):
+        # Go reports a missing import and never the missing name, so the bead judge could pass no test of such a bead.
+        # Other plans keep the rule they had: their tests may sit in the new package and import nothing.
+        item = {'package': 'new', 'declaration': 'func Count() int'}
+        self.accept(self.draft(bead(path='new/count.go', produces=[item],
+                                    red={'tests': ['TestCount'], 'missing_symbols': ['Count']})))
+
+        def plan(creator, path='internal/tally/tally.go', missing=('Count',)):
+            draft = self.catalog_draft()
+            second = draft['beads'][1]
+            draft['beads'][creator]['files'].append({'path': path, 'action': 'create'})
+            if creator != 1:
+                second['needs'].append(draft['beads'][creator]['id'])
+                second['files'].append({'path': 'internal/tally/tally.go', 'action': 'modify' if path.endswith('/tally.go') else 'create'})
+            second['produces'].append({'package': 'internal/tally', 'declaration': 'func Count() int'})
+            second['red']['missing_symbols'] += missing
+            return draft
+        reason = ("C2: red.missing_symbols names a symbol of package 'internal/tally', which has no Go file before "
+                  'this bead; create the package in an earlier bead')
+        self.reject(plan(1), reason, checkout=ROOT / 'pilot')
+        # A file of an ancestor that is no Go file does not make the package.
+        self.reject(plan(0, 'internal/tally/notes.txt'), reason, checkout=ROOT / 'pilot')
+        # Catalog now keeps all code in the root package, so the plans this rule used to accept are refused too.
+        outside = "Catalog code stays in the root package, so the plan cannot have 'internal/tally/tally.go'"
+        self.reject(plan(0), f'C1: {outside}', checkout=ROOT / 'pilot')
+        self.reject(plan(1, missing=()), f'C2: {outside}', checkout=ROOT / 'pilot')
+
+    def test_catalog_refuses_the_beads_its_judge_cannot_judge(self):
+        # Other plans keep every one of these shapes: the judge reads only Catalog plans.
+        (self.checkout / 'pkg').mkdir()
+        self.accept(self.draft(bead(path='pkg/caf\u00e9 new.go', produces=[
+            {'package': 'pkg', 'declaration': item} for item in ('func init()', 'var _ int', 'const Size = 1 << 20',
+                                                                 'func caf\u00e9()', 'func Count() int', 'const Width int = 4',
+                                                                 'type TestCaf\u00e9 struct{}')],
+            red={'tests': ['TestCaf\u00e9'], 'missing_symbols': ['Count']})))
+        self.accept(self.draft(bead(path='pkg/_new.go')))
+
+        # Each of these plans was accepted, and then no commit for the bead could pass red or green.
+        def plan(produces=(), missing=(), tests=None, test_file=None, path=None, bead=1):
+            draft = self.catalog_draft()
+            changed = draft['beads'][bead]
+            changed['produces'] += [{'package': '.', 'declaration': item} for item in produces]
+            changed['red']['missing_symbols'] += missing
+            if tests:
+                changed['red']['tests'] = tests
+            if test_file:
+                changed['test_files'] = [test_file]
+            if path:
+                changed['files'].append({'path': path, 'action': 'create'})
+            return draft
+        plain = ' is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'
+        outside = 'C2: Catalog code stays in the root package, so the plan cannot have '
+        unchecked = ', which the bead judge has no way to check'
+        zero = '; state the type of a variable, and give a constant a literal value'
+        ignored = 'C2: Go ignores a file whose name begins with "_" or ".", so the plan cannot have '
+        typed = ' from an untyped one; plan the constant without a type'
+        test = ', which is the name of a planned test'
+        for name, draft, reason in (
+            ('directory', plan(path='internal/record-parser/parser.go'), f"{outside}'internal/record-parser/parser.go'"),
+            ('directory-go-skips', plan(path='_extra/count.go'), f"{outside}'_extra/count.go'"),
+            ('space-in-a-path', plan(path='record parser.go'), f"C2: 'record parser.go'{plain}"),
+            ('space-in-the-test-path', plan(test_file='catalog c2_test.go'), f"C2: 'catalog c2_test.go'{plain}"),
+            ('accent-in-a-path', plan(path='caf\u00e9.go'), f"C2: 'caf\u00e9.go'{plain}"),
+            ('accent-in-a-test-name', plan(tests=['TestCaf\u00e9']), f"C2: 'TestCaf\u00e9'{plain}"),
+            ('accent-in-a-produced-name', plan(['func caf\u00e9() int'], ['caf\u00e9']), f"C2: 'caf\u00e9'{plain}"),
+            ('init', plan(['func init()']), f"C2: produces cannot declare 'init'{unchecked}"),
+            ('blank-function', plan(['func _()']), f"C2: produces cannot declare '_'{unchecked}"),
+            ('blank-variable', plan(['var _ int'], bead=3), f"C4: produces cannot declare '_'{unchecked}"),
+            ('blank-method', plan(['func (t Tally) _()']), f"C2: produces cannot declare 'Tally._'{unchecked}"),
+            ('computed-constant', plan(['const MaxRecordSize = 1 << 20'], ['MaxRecordSize']),
+             f"C2: the bead judge can write no zero value of 'const MaxRecordSize = 1 << 20'{zero}"),
+            ('computed-variable', plan(['var errStream = errors.New("stream failed")'], ['errStream']),
+             'C2: the bead judge can write no zero value of'),
+            ('constant-without-a-value', plan(['const (\n\tFirst = 0\n\tSecond\n)'], ['First', 'Second']),
+             'C2: the bead judge can write no zero value of'),
+            ('unlisted-type', plan(['type Tally struct { Count int }', 'func (t *Tally) Add(code string) int'], ['Tally.Add']),
+             "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
+            ('file-go-ignores', plan(path='_a.go'), f"{ignored}'_a.go'"),
+            ('hidden-file-go-ignores', plan(path='.a.go'), f"{ignored}'.a.go'"),
+            # With an untyped Width, n := Width + 0.0 is a float64, so var _ int = n compiles only with the typed one.
+            ('typed-constant', plan(['const Width int = 4'], ['Width']),
+             f"C2: the bead judge cannot tell the typed constant in 'const Width int = 4'{typed}"),
+            ('typed-constant-in-a-group', plan(['const (\n\tWidth = 4\n\tDepth int = 2\n)'], ['Width', 'Depth']),
+             'C2: the bead judge cannot tell the typed constant in'),
+            ('typed-constant-that-follows-iota', plan(['const (\n\tFirst int = iota\n\tSecond\n)'], ['First', 'Second']),
+             'C2: the bead judge cannot tell the typed constant in'),
+            # C1 passed with its test, and then the parent of C2 held the name that C2 was to declare.
+            ('test-name-of-an-earlier-bead', plan(['type TestCatalogC1 struct{}'], ['TestCatalogC1']),
+             f"C2: produces cannot declare 'TestCatalogC1'{test}"),
+            ('test-name-of-a-later-bead', plan(['type TestCatalogC3 struct{}'], ['TestCatalogC3']),
+             f"C2: produces cannot declare 'TestCatalogC3'{test}"),
+            ('test-name-of-the-bead', plan(['var TestCatalogC4 int'], bead=3), f"C4: produces cannot declare 'TestCatalogC4'{test}"),
+        ):
+            with self.subTest(name):
+                self.reject(draft, reason, checkout=ROOT / 'pilot')
+        for name, draft in (
+            ('file-that-is-not-go', plan(path='notes/records.txt')),
+            ('stated-type-and-literals', plan(['var errStream error = errors.New("stream failed")', 'const Limit = 8',
+                                               'const Floor = -(1)', 'var Strict = !false', 'var Width int = 4'],
+                                              ['errStream', 'Limit', 'Floor', 'Strict', 'Width'])),
+            ('file-go-builds', plan(path='a_.go')),
+            ('file-that-is-not-go-and-begins-like-one-go-ignores', plan(path='_notes.txt')),
+            ('name-like-a-test-name', plan(['type TestCatalogC9 struct{}'], ['TestCatalogC9'])),
+            ('every-new-symbol-listed', plan(['type Tally struct { Count int }', 'func (t *Tally) Add(code string) int'],
+                                             ['Tally', 'Tally.Add'])),
+            ('no-symbol-listed', plan(['type Tally struct { Count int }'], bead=3)),
+        ):
+            with self.subTest(name):
+                self.accept(draft, checkout=ROOT / 'pilot')
 
     def test_produces_refuses_duplicate_symbols_in_a_package(self):
         item = {'package': '.', 'declaration': 'func Read() bool'}
@@ -588,9 +741,9 @@ class PlannerSchema2Tests(unittest.TestCase):
     def test_pack_roles_verbatim_requirements_and_approved_flags(self):
         first = bead(files=[{'path': name, 'action': 'create'} for name in ('go.mod', 'record.go')],
                      protected_path_flags=['dependencies'],
-                     red={'tests': ['TestRecord'], 'missing_symbols': ['newRecord']}, cli_changes=[['--record']],
+                     red={'tests': ['TestRecord'], 'missing_symbols': ['newRecord']},
                      produces=[{'package': '.', 'declaration': 'func newRecord()'}])
-        second = bead('B2', 'src.go', needs=['B1'],
+        second = bead('B2', 'src.go', needs=['B1'], cli_changes=[['--record']],
                       consumes=[{'from': 'B1', **first['produces'][0]}])
         self.spec.write_bytes(b'- **R1.** Print `record`.\r\n  This is verbatim.\r\n')
         output = self.work / 'packs'
@@ -613,13 +766,14 @@ class PlannerSchema2Tests(unittest.TestCase):
             self.assertEqual(pack['may_edit'], editable)
             self.assertEqual(pack['red'], first['red'])
             self.assertEqual(pack['interfaces']['must_provide'], first['produces'])
-            self.assertEqual(pack['cli_changes'], [['--record']])
+            self.assertEqual(pack['cli_changes'], [])
             self.assertEqual(pack['protected_path_flags'], ['dependencies'])
             self.assertIn('public-interface', pack['risk']['flags'])
             self.assertIn('dependencies', pack['risk']['flags'])
             self.assertNotIn('excerpts', pack)
         pack = json.loads((output / 'B2.implementer.json').read_text(encoding='utf-8'))
         self.assertEqual(pack['interfaces']['available'], second['consumes'])
+        self.assertEqual(pack['cli_changes'], [['--record']])
         self.assertEqual(pack['protected_path_flags'], [])
         self.assertNotIn('public-interface', pack['risk']['flags'])
 
