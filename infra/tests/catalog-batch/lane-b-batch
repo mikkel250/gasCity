@@ -63,7 +63,8 @@ def meta(row, field):
 
 def profile_archive(wall_time):
     """A root-owned active profile for docker cp: the guard trusts no other owner."""
-    data = json.dumps({'worker_wall_time': wall_time}).encode()
+    data = json.dumps({'worker_wall_time': wall_time, 'provider': {
+        'name': 'cursor', 'command': '/opt/factory/pilot-workflow/cursor-guard'}}).encode()
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w') as archive:
         directory = tarfile.TarInfo('profiles')
