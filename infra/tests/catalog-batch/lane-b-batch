@@ -554,6 +554,10 @@ class Rehearsal:
         status, _, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan.replace(b'"R3"', b'"R99"', 1))
         require(status == 1 and 'did not pass preflight' in err
                 and self.x('sh', '-c', 'ls -A /factory/pilot-runs') == '', f'a bad plan was not refused cleanly: {err}')
+        status, _, err = self.pilot_run('prepare', '--plan', '/dev/stdin',
+                                        stdin=plan.replace(BASE.encode(), b'0' * 40, 1))
+        require(status == 1 and 'the plan is not on base' in err
+                and self.x('sh', '-c', 'ls -A /factory/pilot-runs') == '', f'a plan on another base was prepared: {err}')
         status, run, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
         require(status == 0, f'prepare failed: {err}')
         self.use_run(run)
@@ -641,6 +645,26 @@ class Rehearsal:
                 == [(bead, stage, True, 0) for bead in BEADS for stage in ('red', 'green')],
                 'verify did not rejudge the twelve commits apart from the ledger')
         (self.evidence / 'approved-chain.json').write_text(out + '\n')
+
+        # Workers can write the ledger. One that names a commit the rules reject yields no chain.
+        unchanged = self.x('sh', '-ec', '''export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@example.invalid
+            export GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@example.invalid
+            git -C /factory/pilot commit-tree "$1^{tree}" -p "$1" -m "No change"''', '_', commits[-2]['commit'])
+        self.x('sh', '-ec', '''cp "$1" /tmp/lane-b/ledger.kept
+            jq -c --arg old "$2" --arg new "$3" 'if .type == "verdict" and .commit == $old then .commit = $new else . end' \
+                /tmp/lane-b/ledger.kept > "$1"''', '_', f'{RUN}/ledger.jsonl', commits[-1]['commit'], unchanged)
+        try:
+            status, out, err = self.pilot_run('verify', run, timeout=3000)
+        finally:
+            self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
+        reruns = sorted(set(self.x('sh', '-c', f'ls {RUN}/verify-*.json').split()) - {rerun})
+        require(status == 3 and out == '' and 'no longer accept: C6 green' in err and 'no approved chain' in err
+                and len(reruns) == 1 and self.sha256(f'{RUN}/ledger.jsonl') == ledger,
+                f'a ledger naming a rejected commit was verified: {status} {out} {err}')
+        refused = json.loads(self.x('cat', reruns[0]))
+        require(refused['ok'] is False and refused['approved_chain'] is None
+                and [r['ok'] for r in refused['results']] == [True] * 11 + [False]
+                and json.loads(self.x('cat', rerun)) == results, 'the refused rerun was not recorded apart')
 
         # Completion compares what the launch bound (gate-audit F10). Each change is refused and, undone, accepted.
         changes = {
