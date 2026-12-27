@@ -3,8 +3,18 @@
 
 One pass per invocation; launchd runs it every 5 minutes. Rules: Part 4 of
 docs/plans/2026-12-25-haiku-contingency.md. It reaches the factory only through
-`cursor-guard status`, `cursor-guard clear` and `gc resume`, and makes no quota
-or model call unless the guard reports a stop.
+`cursor-guard status`, `cursor-guard clear`, `gc resume` and one `gc reload`
+after a resume that succeeded, and makes no quota or model call unless the
+guard reports a stop.
+
+The reload only shortens a wait. While the city is suspended Gas City caches an
+empty list of ready work, and `gc resume` does not refresh it, so work can stay
+unclaimed for about 5 to 6 minutes. `gc reload` rebuilds the list at once. The
+city is recorded as resumed before the reload starts, so a reload that fails,
+times out or is cut short by a crash is logged and saved on the incident
+(`reload`: `failed` or `interrupted`) and changes nothing else: the resume
+stands, its count stands, the hold is not handed to the owner, and no later
+pass runs clear, resume or reload again. A resume that failed gets no reload.
 
 Rules beyond Part 4. The plan does not ask for these. Each is a deliberate choice
 that can only leave a hold with the owner, never resume one the plan keeps held.
@@ -25,6 +35,10 @@ Its cost is a restart that a person does by hand.
   while `STATE_DIR/same-account-PROVIDER` holds the UTC time at which the
   operator checked that both use one account. With no valid record, or one
   removed or rewritten since a stop was confirmed, the hold goes to the owner.
+- A stop belongs to the CLI the guard ran. The guard names that CLI as `cli` on
+  every hold but as `provider` only on a CLI exit, so a time overrun of another
+  provider's CLI goes to the owner on `cli`. A hold with no `cli` is judged
+  without it.
 - An incident belongs to the provider whose quota confirmed it. A run under
   another `--provider` hands it to the owner.
 - Stops for which the guard names no task share one budget of two resumes, so no
@@ -68,12 +82,16 @@ STALE_STOP_SECONDS = 15 * 60
 CLOCK_SKEW_SECONDS = 60
 # How long after recording a stop the guard may still be stopping its workers. Its own limit is 1.5 seconds.
 LATCH_SETTLE_SECONDS = 60
+# How long `gc reload` may take. Its own limit is 5 minutes, which is when the next pass is due.
+RELOAD_TIMEOUT_SECONDS = 60
 # How long `cursor-guard status` may go unanswered before the owner is told.
 GUARD_SILENCE_SECONDS = 15 * 60
 # Switching rule 6: Haiku dispatch pauses at this share of the Claude week.
 CLAUDE_WEEKLY_PAUSE_PERCENT = 75
 # Guard hold classes a provider limit can produce: the CLI exited, or it hung until the deadline.
 RATE_LIMIT_CLASSES = ('cli_exit_failure', 'worker_wall_time_exceeded')
+# What a resume without a finished gc reload costs.
+RELOAD_DELAY = 'Ready work may take about 5 to 6 minutes to be claimed.'
 # Budget shared by every stop whose incident names no task, so the cap still holds.
 UNIDENTIFIED_TASK = 'unidentified-task'
 # Start of the key of a marker with no readable incident ID. The underscore keeps it apart from every ID.
@@ -96,6 +114,7 @@ UTC = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z'
 STATE_VERSION = 1
 # waiting: confirmed, before the reset. resuming: counted, clear and resume under way.
 # resumed, owner, closed: final; the script never acts on the incident again.
+# A resumed incident also records its one gc reload: pending, then done, failed or interrupted.
 STAGES = ('waiting', 'resuming', 'resumed', 'owner', 'closed')
 
 
@@ -255,7 +274,7 @@ def dispatch_pause(provider, windows):
     return None
 
 
-# The factory: the guard's own status and clear commands, and gc resume.
+# The factory: the guard's own status and clear commands, gc resume and gc reload.
 
 class Factory:
     def __init__(self, project_directory):
@@ -280,6 +299,11 @@ class Factory:
 
     def resume(self):
         return run_command([*self.exec, '-w', '/factory/city', 'city', 'gc', 'resume', '--json'], 60)[0] == 0
+
+    def reload(self):
+        """The exit code of `gc reload`, or None if it could not run or did not finish in time."""
+        return run_command([*self.exec, '-w', '/factory/city', 'city', 'gc', 'reload', '--json'],
+                           RELOAD_TIMEOUT_SECONDS)[0]
 
 
 def marker_key(marker):
@@ -320,6 +344,9 @@ def unconfirmable(marker, sole_hold, provider):
         return 'worker containment is unproven (reaped_all is not true)'
     if marker.get('provider') not in (None, provider):
         return f'the guard recorded provider {label(marker.get("provider"))}, not {provider}'
+    # A time overrun carries no provider, only the CLI that ran. Its quota is not the one read here.
+    if isinstance(marker.get('cli'), str) and marker['cli'] != provider:
+        return f'the guard recorded a stop of the {label(marker["cli"])} CLI, not {provider}'
     return None
 
 
@@ -573,9 +600,39 @@ class Run:
         if not self.factory.resume():
             return self.hand_to_owner(key, 'the hold was cleared but gc resume did not succeed. '
                                            'The city may still be suspended; the resume was counted.')
-        incident['stage'] = 'resumed'
+        # The city is resumed. Save that before the reload: from here on a failure or a crash
+        # can cost only the reload, and no later pass can read it as an interrupted resume.
+        incident.update(stage='resumed', reload='pending')
         self.save()
         self.log(f'incident {key}: hold cleared and city resumed ({number} of {MAX_AUTO_RESUMES} for task {task})')
+        self.reload(key)
+
+    def reload(self, key):
+        """Have Gas City look for ready work now instead of in about 5 minutes. Run once, after a resume."""
+        code = self.factory.reload()
+        if code == 0:
+            self.log(f'incident {key}: gc reload ran; ready work can be claimed without the wait')
+        else:
+            how = (f'could not run or did not finish within {RELOAD_TIMEOUT_SECONDS} seconds' if code is None
+                   else f'exited {code}')
+            self.log(f'incident {key}: gc reload {how}. The city is resumed and the resume stands; nothing '
+                     f'is repeated. {RELOAD_DELAY} Run `gc reload --json` in /factory/city to end the wait.')
+        self.incidents[key]['reload'] = 'done' if code == 0 else 'failed'
+        self.save()
+
+    def settle_interrupted_reloads(self):
+        """A pass that ended between gc resume and the end of gc reload: say so once and repeat nothing.
+
+        Whoever holds the lock sees `pending` only from a pass that is gone. The reload is not run
+        now: the wait it would have saved is mostly over, and a reload of a city that has been
+        suspended again would cache the empty list once more.
+        """
+        for key, incident in self.incidents.items():
+            if incident.get('reload') == 'pending':
+                self.log(f'incident {key}: the pass that resumed the city ended before gc reload finished. '
+                         f'The city is resumed and the resume stands; nothing is repeated. {RELOAD_DELAY}')
+                incident['reload'] = 'interrupted'
+                self.save()
 
     def guard_silent(self):
         """No answer from `cursor-guard status`: clear and resume nothing, but keep the owner informed."""
@@ -600,6 +657,7 @@ class Run:
         missing = [name for name in ('docker', QUOTA_COMMANDS[self.provider][0]) if shutil.which(name) is None]
         if missing:
             self.log(f'not found on PATH: {", ".join(missing)}. No stop can be confirmed until this is fixed')
+        self.settle_interrupted_reloads()
         answer = self.factory.markers()
         if answer is None:
             return self.guard_silent()
