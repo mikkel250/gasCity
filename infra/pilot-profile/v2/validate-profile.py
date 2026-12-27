@@ -5,8 +5,8 @@ Do not print resolved config or provider environment values on failures.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
@@ -28,6 +28,23 @@ SINGLE_BEAD_STEPS = {
     'implement': ('implementation', 'green', ['write-test']),
 }
 BATCH_COUNTS = range(5, 9)
+# The two approved worker routes: a profile, its provider and the options that provider resolves to.
+# Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
+# defaults to effort = max, so the Claude route states its effort.
+ROUTES = {
+    'composer-pilot-v2': ('cursor', {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
+    'haiku-pilot-v1': ('claude', {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
+}
+# The flags a provider may turn a permission mode into: none for Cursor, the built-in's for Claude.
+PERMISSION_MODES = {
+    'cursor': None,
+    'claude': {'auto-edit': '--permission-mode acceptEdits', 'full-auto': '--permission-mode dontAsk',
+               'plan': '--permission-mode plan', 'unrestricted': '--dangerously-skip-permissions'},
+}
+# Claude Code ranks this variable above --effort and its settings files, so it must say the same.
+# Workers inherit the container's environment, which is also this process's.
+EFFORT_VARIABLE = 'CLAUDE_CODE_EFFORT_LEVEL'
+ENVIRONMENT = os.environ
 POLICY = {
     'schema_version': 2,
     'max_worker_seats': 1,
@@ -115,7 +132,7 @@ def validate():
         'name', 'provider', 'roles', 'max_active_sessions', 'skipped_orders', 'formulas', 'superpowers_revision',
     }:
         raise ValueError('invalid profile fields')
-    if not isinstance(profile['name'], str) or not re.fullmatch(r'[a-z0-9]+(-[a-z0-9]+)*-v[1-9][0-9]*', profile['name']):
+    if not isinstance(profile['name'], str) or profile['name'] not in ROUTES:
         raise ValueError('invalid profile name')
     for key, value in POLICY.items():
         require_equal(key, profile[key], value)
@@ -132,22 +149,33 @@ def validate():
     if config.get('daemon', {}).get('auto_reap_closed_bead_worktrees', False) is not False:
         raise ValueError('profile/config mismatch: auto_reap_closed_bead_worktrees must stay off')
     declared = profile['provider']
-    if not isinstance(declared, dict) or not isinstance(declared.get('name'), str):
+    if not isinstance(declared, dict):
         raise ValueError('invalid profile fields')
-    provider = json.loads(gc_output('config', 'explain', '--provider', declared['name'], '--json'))
+    route, options = ROUTES[profile['name']]
+    require_equal('provider and model pair', [declared.get('name'), declared.get('option_defaults')], [route, options])
+    if 'effort' in options:
+        require_equal(EFFORT_VARIABLE + ' in the environment', ENVIRONMENT.get(EFFORT_VARIABLE), options['effort'])
+    provider = json.loads(gc_output('config', 'explain', '--provider', route, '--json'))
     resolved = provider['resolved']
     require_equal('provider ancestry and executable',
                   [provider['ok'], provider['builtin_ancestor'], resolved['command']],
-                  [True, declared['name'], str(TOOLS / (declared['name'] + '-guard'))])
-    if resolved['env'] or resolved['resume_command'] or resolved['permission_modes']:
+                  [True, route, str(TOOLS / (route + '-guard'))])
+    if (resolved['env'] or resolved['resume_command'] or
+            (resolved['permission_modes'] or None) != PERMISSION_MODES[route]):
         raise ValueError('profile/config mismatch: provider launch overrides')
     require_equal('provider', declared, {
         'name': provider['name'], 'builtin_ancestor': provider['builtin_ancestor'],
         **{key: resolved[key] for key in ('command', 'args', 'option_defaults')},
     })
-    model = declared['option_defaults']['model']
-    if not isinstance(model, str) or not model or model.endswith('-fast'):
-        raise ValueError('unsupported model slug')
+    model = options['model']
+    # An agent on the other approved provider (the manual cursor-smoke probe in a Claude city) must
+    # launch through that provider's guard, which refuses a provider the profile does not name.
+    for other in sorted({agent['provider'] for agent in config['agent'] if 'provider' in agent} - {route}):
+        if other not in PERMISSION_MODES:
+            raise ValueError('profile/config mismatch: an agent names an unapproved provider')
+        explained = json.loads(gc_output('config', 'explain', '--provider', other, '--json'))
+        require_equal(other + ' provider executable', [explained['ok'], explained['resolved']['command']],
+                      [True, str(TOOLS / (other + '-guard'))])
 
     def agent(name):
         matches = [a for a in config['agent'] if a['name'] == name]
@@ -166,7 +194,7 @@ def validate():
             raise ValueError(f'profile/config mismatch: {name} has unsupported agent overrides')
         require_equal(name + ' options', {'model': model}, role['option_defaults'])
         require_equal(name + ' routing', [role['provider'], role['wake_mode'], role['prompt_template']],
-                      [declared['name'], 'fresh', str(Path.cwd() / 'agents' / name / 'prompt.md')])
+                      [route, 'fresh', str(Path.cwd() / 'agents' / name / 'prompt.md')])
         roles[name] = {
             'provider': role['provider'], 'model': role['option_defaults']['model'],
             'wake_mode': role['wake_mode'], 'work_dir': role['work_dir'],
@@ -187,7 +215,7 @@ def validate():
     require_equal('Superpowers revision', profile['superpowers_revision'], skills)
     return {
         'profile': profile['name'], 'profile_schema_version': profile['schema_version'],
-        'profile_sha256': hashlib.sha256(raw).hexdigest(), 'provider': declared['name'],
+        'profile_sha256': hashlib.sha256(raw).hexdigest(), 'provider': route,
         'requested_model': model, 'superpowers_revision': skills,
     }
 
@@ -198,6 +226,6 @@ if __name__ == '__main__':
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         # JSON/TOML and GC errors can embed config; print only our own labels.
         message = str(error) if type(error) is ValueError and str(error).startswith((
-            'profile/config mismatch:', 'invalid profile', 'duplicate profile', 'profile must', 'unsupported model',
+            'profile/config mismatch:', 'invalid profile', 'duplicate profile', 'profile must',
         )) else 'missing, malformed or unreadable profile/config input'
         sys.exit(f'pilot profile: {message}')

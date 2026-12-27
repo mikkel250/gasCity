@@ -1,8 +1,9 @@
-"""The v2 profile, its validator and the generated batch formulas. No Docker and no Gas City.
+"""The two schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
 
     python3 -m unittest infra/tests/test_pilot_profile_v2.py
 """
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -18,8 +19,10 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 V2 = ROOT / 'infra/pilot-profile/v2'
 PROFILE = ROOT / 'profiles/composer-pilot-v2.json'
+HAIKU_PROFILE = ROOT / 'profiles/haiku-pilot-v1.json'
 GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
+CLAUDE_GUARD = '/opt/factory/pilot-workflow/claude-guard'
 CONFIG = '''
 [workspace]
 max_active_sessions = 2
@@ -28,29 +31,38 @@ skip = ["mol-dog-stale-db"]
 {daemon}
 [[agent]]
 name = "cursor-smoke"
+provider = "cursor"
 max_active_sessions = 0
 [[agent]]
 name = "pilot-test-author"
 description = "Write only the test"
-provider = "cursor"
+provider = "{provider}"
 work_dir = "/factory/pilot-seats/test-author"
 wake_mode = "fresh"
 sleep_after_idle = "2m"
 prompt_template = "{city}/agents/pilot-test-author/prompt.md"
 [agent.option_defaults]
-model = "composer-2.5"
+model = "{model}"
 [[agent]]
 name = "pilot-implementer"
-provider = "cursor"
+provider = "{provider}"
 work_dir = "/factory/pilot-seats/implementer"
 wake_mode = "fresh"
 prompt_template = "{city}/agents/pilot-implementer/prompt.md"
 [agent.option_defaults]
-model = "composer-2.5"
-'''
-PROVIDER = {'ok': True, 'name': 'cursor', 'builtin_ancestor': 'cursor', 'resolved': {
-    'command': GUARD, 'args': ['-f', '--trust'], 'env': None, 'resume_command': '', 'permission_modes': None,
-    'option_defaults': {'mcp_approval': 'prompt', 'model': 'composer-2.5'}}}
+model = "{model}"
+{agents}'''
+# What `gc config explain --provider NAME --json` answered in the batch image on December 27 (the fields read here).
+EXPLAINED = {
+    'cursor': {'ok': True, 'name': 'cursor', 'builtin_ancestor': 'cursor', 'resolved': {
+        'command': GUARD, 'args': ['-f', '--trust'], 'env': None, 'resume_command': '', 'permission_modes': None,
+        'option_defaults': {'mcp_approval': 'prompt', 'model': 'composer-2.5'}}},
+    'claude': {'ok': True, 'name': 'claude', 'builtin_ancestor': 'claude', 'resolved': {
+        'command': CLAUDE_GUARD, 'args': None, 'env': None, 'resume_command': '',
+        'permission_modes': {'auto-edit': '--permission-mode acceptEdits', 'full-auto': '--permission-mode dontAsk',
+                             'plan': '--permission-mode plan', 'unrestricted': '--dangerously-skip-permissions'},
+        'option_defaults': {'effort': 'low', 'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted'}}},
+}
 
 
 def load(path, name):
@@ -60,8 +72,10 @@ def load(path, name):
     return module
 
 
-class Validator(unittest.TestCase):
-    """Each rejection is paired with the accepted control in test_accepts_the_checked_in_profile."""
+class ValidatorCase(unittest.TestCase):
+    """A fake city that resolves to what the checked-in profile declares."""
+    CHECKED_IN = PROFILE
+    ENVIRONMENT = {}
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -73,24 +87,47 @@ class Validator(unittest.TestCase):
         self.validator.FORMULAS = self.root / 'pack/formulas'
         self.validator.REVISION = self.root / 'superpowers-revision'
         shutil.copytree(V2 / 'formulas', self.root / 'pack/formulas')
-        self.profile = json.loads(PROFILE.read_text())
+        self.profile = json.loads(self.CHECKED_IN.read_text())
         self.validator.REVISION.write_text(self.profile['superpowers_revision'] + '\n')
-        self.daemon = ''
-        self.provider = json.loads(json.dumps(PROVIDER))
+        self.validator.ENVIRONMENT = dict(self.ENVIRONMENT)
+        self.daemon = self.agents = ''
+        self.explained = json.loads(json.dumps(EXPLAINED))
+        self.route = self.profile['provider']['name']
+        self.model = self.profile['provider']['option_defaults']['model']
+        self.asked = []
         self.validator.gc_output = self.gc_output
         (self.root / 'city').mkdir()
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root / 'city')
 
     def gc_output(self, *args):
+        self.asked.append(args)
         if args == ('config', 'show'):
-            return CONFIG.format(city=self.root / 'city', daemon=self.daemon)
-        self.assertEqual(args, ('config', 'explain', '--provider', self.profile['provider']['name'], '--json'))
-        return json.dumps(self.provider)
+            return CONFIG.format(city=self.root / 'city', daemon=self.daemon, agents=self.agents,
+                                 provider=self.route, model=self.model)
+        self.assertEqual((args[:3], args[4:]), (('config', 'explain', '--provider'), ('--json',)))
+        return json.dumps(self.explained[args[3]])
 
     def validate(self, raw=None):
+        self.asked = []
         self.validator.PROFILE.write_bytes(json.dumps(self.profile).encode() if raw is None else raw)
         return self.validator.validate()
+
+    def reset(self):
+        self.profile = json.loads(self.CHECKED_IN.read_text())
+        self.explained = json.loads(json.dumps(EXPLAINED))
+        self.route = self.profile['provider']['name']
+        self.model = self.profile['provider']['option_defaults']['model']
+        self.agents = ''
+
+    def city_agrees(self):
+        """Make the fake city resolve to whatever the profile now declares, so only a pinned rule can refuse it."""
+        declared = self.profile['provider']
+        self.route, self.model = declared['name'], declared['option_defaults']['model']
+        self.explained[self.route]['resolved'].update(
+            {key: declared[key] for key in ('command', 'args', 'option_defaults')})
+        for role in self.profile['roles'].values():
+            role.update(provider=self.route, model=self.model)
 
     def refused(self, reason):
         with self.assertRaises(ValueError) as caught:
@@ -103,6 +140,10 @@ class Validator(unittest.TestCase):
         self.assertIn(old, text)
         path.write_text(text.replace(old, new))
 
+
+class Validator(ValidatorCase):
+    """Each rejection is paired with the accepted control in test_accepts_the_checked_in_profile."""
+
     def test_accepts_the_checked_in_profile(self):
         raw = PROFILE.read_bytes()
         identity = self.validate(raw)
@@ -110,6 +151,9 @@ class Validator(unittest.TestCase):
         self.assertEqual(identity['profile_schema_version'], 2)
         self.assertEqual(identity['provider'], 'cursor')
         self.assertEqual(identity['requested_model'], 'composer-2.5')
+        self.assertEqual(identity['profile_sha256'], hashlib.sha256(raw).hexdigest())
+        # The Composer route asks Gas City what it always did, and nothing about Claude.
+        self.assertEqual(self.asked, [('config', 'show'), ('config', 'explain', '--provider', 'cursor', '--json')])
         self.assertEqual(self.profile['max_attempts_per_step'], 2)
         self.assertEqual(self.profile['worker_wall_time'], '30m')
         self.assertEqual(self.profile['gate_timeout'], '168h')
@@ -184,20 +228,19 @@ class Validator(unittest.TestCase):
                 self.refused('profile/config mismatch: planner')
 
     def test_rejects_a_provider_that_is_not_the_one_gas_city_resolves(self):
-        self.provider['resolved']['command'] = '/opt/cursor-agent/cursor-agent'
+        self.explained['cursor']['resolved']['command'] = '/opt/cursor-agent/cursor-agent'
         self.refused('profile/config mismatch: provider ancestry and executable')
-        self.provider = json.loads(json.dumps(PROVIDER))
-        self.provider['resolved']['env'] = {'CURSOR_API_KEY': 'x'}
+        self.reset()
+        self.explained['cursor']['resolved']['env'] = {'CURSOR_API_KEY': 'x'}
+        self.refused('profile/config mismatch: provider launch overrides')
+        self.reset()
+        self.explained['cursor']['resolved']['permission_modes'] = {'unrestricted': '--model composer-2.5-fast'}
         self.refused('profile/config mismatch: provider launch overrides')
 
-    def test_reads_the_provider_name_from_the_profile(self):
-        """A profile for another CLI is checked against that provider, not against Cursor."""
-        self.profile['provider'].update(name='claude', builtin_ancestor='claude',
-                                        command='/opt/factory/pilot-workflow/claude-guard')
-        self.provider.update(name='claude', builtin_ancestor='claude')
-        self.provider['resolved']['command'] = '/opt/factory/pilot-workflow/claude-guard'
-        # The checked-in roles still name Cursor, so validation gets past the provider and stops there.
-        self.refused('profile/config mismatch: pilot-test-author routing')
+    def test_ignores_the_claude_effort_variable(self):
+        """Only a route that states an effort reads it from the environment."""
+        self.validator.ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'max'}
+        self.validate()
 
     def test_rejects_the_v1_profile(self):
         with self.assertRaises(ValueError) as caught:
@@ -214,6 +257,192 @@ class Validator(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.validator.validate()
         self.assertEqual(str(caught.exception), 'profile must not be a symlink')
+
+
+class Routes(ValidatorCase):
+    """The validator accepts two profiles, each with one provider and one model, and no other combination.
+
+    The controls are test_accepts_the_checked_in_profile above and test_accepts_the_checked_in_profile below.
+    Each case first makes the city agree with the profile, so only the pinned pair can refuse it.
+    """
+    PAIR = 'profile/config mismatch: provider and model pair'
+
+    def each_profile(self):
+        for path, environment in ((PROFILE, {}), (HAIKU_PROFILE, {'CLAUDE_CODE_EFFORT_LEVEL': 'low'})):
+            self.CHECKED_IN = path
+            self.validator.ENVIRONMENT = dict(environment)
+            self.reset()
+            yield path.stem
+
+    def test_the_city_agreeing_with_the_checked_in_profiles_is_accepted(self):
+        for name in self.each_profile():
+            with self.subTest(profile=name):
+                self.city_agrees()
+                self.assertEqual(self.validate()['profile'], name)
+
+    def test_rejects_a_mixed_pair(self):
+        other = {'composer-pilot-v2': HAIKU_PROFILE, 'haiku-pilot-v1': PROFILE}
+        for name in self.each_profile():
+            theirs = json.loads(other[name].read_text())['provider']
+            with self.subTest(profile=name, mixed='model'):
+                self.profile['provider']['option_defaults']['model'] = theirs['option_defaults']['model']
+                self.city_agrees()
+                self.refused(self.PAIR)
+            with self.subTest(profile=name, mixed='provider'):
+                self.reset()
+                mine = self.profile['provider']['option_defaults']['model']
+                self.profile['provider'] = json.loads(json.dumps(theirs))
+                self.profile['provider']['option_defaults']['model'] = mine
+                self.city_agrees()
+                self.refused(self.PAIR)
+            with self.subTest(profile=name, mixed='provider name alone'):
+                self.reset()
+                self.profile['provider']['name'] = theirs['name']
+                self.city_agrees()
+                self.refused(self.PAIR)
+            with self.subTest(profile=name, mixed='whole provider under the other name'):
+                self.reset()
+                self.profile['provider'] = json.loads(json.dumps(theirs))
+                self.city_agrees()
+                self.validator.ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}
+                self.refused(self.PAIR)
+
+    def test_rejects_an_altered_model(self):
+        models = {'composer-pilot-v2': ('composer-2.5-fast', 'composer-2', 'composer-3', 'auto', '', None),
+                  'haiku-pilot-v1': ('claude-haiku-5-5-fast', 'claude-haiku-5', 'haiku', 'claude-sonnet-5-5',
+                                     'claude-opus-5-6', '', None)}
+        for name in self.each_profile():
+            for model in models[name]:
+                with self.subTest(profile=name, model=model):
+                    self.reset()
+                    self.profile['provider']['option_defaults']['model'] = model
+                    self.city_agrees()
+                    self.refused(self.PAIR)
+
+    def test_rejects_altered_options(self):
+        cases = {'composer-pilot-v2': ({'mcp_approval': 'allow'}, {'effort': 'low'}, {'mcp_approval': None}),
+                 'haiku-pilot-v1': ({'effort': 'max'}, {'effort': 'medium'}, {'effort': None},
+                                    {'permission_mode': 'plan'}, {'mcp_approval': 'prompt'})}
+        for name in self.each_profile():
+            for change in cases[name]:
+                with self.subTest(profile=name, change=change):
+                    self.reset()
+                    options = self.profile['provider']['option_defaults']
+                    for key, value in change.items():
+                        options.pop(key, None) if value is None else options.update({key: value})
+                    self.city_agrees()
+                    self.refused(self.PAIR)
+
+    def test_rejects_another_profile_name(self):
+        for name in self.each_profile():
+            for renamed in ('composer-pilot-v1', 'composer-pilot-v3', 'haiku-pilot-v2', 'opus-pilot-v1', '', None, 2):
+                with self.subTest(profile=name, renamed=renamed):
+                    self.profile['name'] = renamed
+                    self.refused('invalid profile name')
+
+
+class HaikuValidator(ValidatorCase):
+    """haiku-pilot-v1 in a city that also keeps the guarded Cursor provider for the manual probe."""
+    CHECKED_IN = HAIKU_PROFILE
+    ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}
+
+    def test_accepts_the_checked_in_profile(self):
+        raw = HAIKU_PROFILE.read_bytes()
+        identity = self.validate(raw)
+        self.assertEqual(identity, {
+            'profile': 'haiku-pilot-v1', 'profile_schema_version': 2, 'profile_sha256': hashlib.sha256(raw).hexdigest(),
+            'provider': 'claude', 'requested_model': 'claude-haiku-5-5',
+            'superpowers_revision': self.profile['superpowers_revision']})
+        self.assertEqual(self.profile['provider'], {
+            'name': 'claude', 'builtin_ancestor': 'claude', 'command': CLAUDE_GUARD, 'args': None,
+            'option_defaults': {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}})
+        # The cursor-smoke probe still names Cursor, so its provider is checked as well.
+        self.assertEqual(self.asked, [('config', 'show'), ('config', 'explain', '--provider', 'claude', '--json'),
+                                      ('config', 'explain', '--provider', 'cursor', '--json')])
+
+    def test_differs_from_the_composer_profile_only_in_the_worker_route(self):
+        composer = json.loads(PROFILE.read_text())
+        self.assertEqual({key for key in composer if composer[key] != self.profile[key]}, {'name', 'provider', 'roles'})
+        self.assertEqual(self.profile['planner'],
+                         {'mode': 'one-shot', 'provider': 'cursor', 'model': 'composer-2.5', 'timeout': '10m'})
+
+    def test_rejects_another_planner(self):
+        """The only planner is the host's Composer runner; the profile records that one."""
+        self.profile['planner'].update(provider='claude', model='claude-haiku-5-5')
+        self.refused('profile/config mismatch: planner')
+
+    def test_rejects_an_effort_the_environment_does_not_pin(self):
+        for value in (None, 'max', 'medium', 'LOW', ''):
+            with self.subTest(value=value):
+                self.validator.ENVIRONMENT = {} if value is None else {'CLAUDE_CODE_EFFORT_LEVEL': value}
+                self.refused('profile/config mismatch: CLAUDE_CODE_EFFORT_LEVEL in the environment')
+
+    def test_rejects_a_city_that_resolves_another_effort_or_model(self):
+        for key, value in (('effort', 'max'), ('model', 'claude-opus-5-6'), ('permission_mode', 'plan')):
+            with self.subTest(key=key):
+                self.reset()
+                self.explained['claude']['resolved']['option_defaults'][key] = value
+                self.refused('profile/config mismatch: provider')
+        self.reset()
+        del self.explained['claude']['resolved']['option_defaults']['effort']
+        self.refused('profile/config mismatch: provider')
+        self.reset()
+        self.explained['claude']['resolved']['args'] = ['--effort', 'max']
+        self.refused('profile/config mismatch: provider')
+
+    def test_rejects_a_claude_provider_outside_its_guard(self):
+        for command in ('/opt/claude/claude', GUARD, 'claude'):
+            with self.subTest(command=command):
+                self.explained['claude']['resolved']['command'] = command
+                self.refused('profile/config mismatch: provider ancestry and executable')
+        self.reset()
+        self.explained['claude']['builtin_ancestor'] = 'codex'
+        self.refused('profile/config mismatch: provider ancestry and executable')
+
+    def test_rejects_launch_overrides(self):
+        for change in ({'unrestricted': '--dangerously-skip-permissions --model claude-opus-5-6'},
+                       {'yolo': '--effort max'}):
+            with self.subTest(change=change):
+                self.reset()
+                self.explained['claude']['resolved']['permission_modes'].update(change)
+                self.refused('profile/config mismatch: provider launch overrides')
+        for key, value in (('permission_modes', None), ('env', {'ANTHROPIC_BASE_URL': 'x'}),
+                           ('resume_command', 'claude --resume')):
+            with self.subTest(key=key):
+                self.reset()
+                self.explained['claude']['resolved'][key] = value
+                self.refused('profile/config mismatch: provider launch overrides')
+
+    def test_rejects_a_role_on_another_provider_or_with_its_own_options(self):
+        self.model = 'composer-2.5'
+        self.refused('profile/config mismatch: pilot-test-author options')
+        self.reset()
+        self.route = 'cursor'
+        self.refused('profile/config mismatch: pilot-test-author routing')
+        self.reset()
+        self.model = 'claude-haiku-5-5"\neffort = "max'
+        self.refused('profile/config mismatch: pilot-test-author options')
+
+    def test_rejects_an_agent_on_an_unguarded_or_unapproved_provider(self):
+        self.explained['cursor']['resolved']['command'] = '/opt/cursor-agent/cursor-agent'
+        self.refused('profile/config mismatch: cursor provider executable')
+        self.reset()
+        self.explained['cursor']['ok'] = False
+        self.refused('profile/config mismatch: cursor provider executable')
+        self.reset()
+        self.agents = '[[agent]]\nname = "extra"\nprovider = "codex"\n'
+        self.refused('profile/config mismatch: an agent names an unapproved provider')
+
+
+class ComposerCityWithClaude(ValidatorCase):
+    """The same rule from the other side: a Composer city that adds a Claude agent."""
+
+    def test_rejects_an_agent_on_an_unguarded_claude_provider(self):
+        self.agents = '[[agent]]\nname = "extra"\nprovider = "claude"\n'
+        self.validate()  # Guarded: that guard refuses Claude under this profile.
+        self.assertEqual(self.asked[-1], ('config', 'explain', '--provider', 'claude', '--json'))
+        self.explained['claude']['resolved']['command'] = '/opt/claude/claude'
+        self.refused('profile/config mismatch: claude provider executable')
 
 
 class BatchFormulas(unittest.TestCase):

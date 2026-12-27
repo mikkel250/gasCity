@@ -1,0 +1,52 @@
+{
+  "name": "haiku-pilot-v1",
+  "schema_version": 2,
+  "provider": {
+    "name": "claude",
+    "builtin_ancestor": "claude",
+    "command": "/opt/factory/pilot-workflow/claude-guard",
+    "args": null,
+    "option_defaults": {"model": "claude-haiku-5-5", "permission_mode": "unrestricted", "effort": "low"}
+  },
+  "roles": {
+    "pilot-test-author": {
+      "provider": "claude",
+      "model": "claude-haiku-5-5",
+      "wake_mode": "fresh",
+      "work_dir": "/factory/pilot-seats/test-author"
+    },
+    "pilot-implementer": {
+      "provider": "claude",
+      "model": "claude-haiku-5-5",
+      "wake_mode": "fresh",
+      "work_dir": "/factory/pilot-seats/implementer"
+    }
+  },
+  "planner": {
+    "mode": "one-shot",
+    "provider": "cursor",
+    "model": "composer-2.5",
+    "timeout": "10m"
+  },
+  "max_active_sessions": 2,
+  "max_worker_seats": 1,
+  "max_open_pilot_workflows": 1,
+  "skipped_orders": ["mol-dog-stale-db"],
+  "max_attempts_per_step": 2,
+  "worker_wall_time": "30m",
+  "gate_timeout": "168h",
+  "formulas": {
+    "catalog-batch-5": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-batch-6": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-batch-7": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-batch-8": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-cli": {"max_attempts_per_step": 1, "gate_timeout": "2m"},
+    "catalog-whitespace": {"max_attempts_per_step": 1, "gate_timeout": "2m"}
+  },
+  "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "review_stages": [],
+  "escalation": null,
+  "optional_verification": [],
+  "pr_grouping_policy": "one-per-plan",
+  "objective": "accepted-beads-per-unit-of-included-quota"
+}
