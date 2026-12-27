@@ -325,7 +325,8 @@ class Rehearsal:
 
     def save_evidence(self):
         for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/stage.log', 'stage.log'),
-                             ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'), (f'{GUARD_STATE}/.', 'guard')):
+                             ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'), (f'{GUARD_STATE}/.', 'guard'),
+                             ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl')):
             subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
                            capture_output=True, timeout=60)
         try:

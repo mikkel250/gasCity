@@ -434,6 +434,42 @@ class HaikuValidator(ValidatorCase):
         self.refused('profile/config mismatch: an agent names an unapproved provider')
 
 
+class HaikuImageSources(unittest.TestCase):
+    """What build-image.sh --haiku installs agrees with the profile. The built image is checked by the
+    validator itself against the real Gas City; this catches a drift before a build."""
+
+    def setUp(self):
+        self.profile = json.loads(HAIKU_PROFILE.read_text())
+        self.city = tomllib.loads((V2 / 'haiku/city.toml').read_text())
+
+    def test_the_city_template_routes_both_workers_as_the_profile_says(self):
+        declared = self.profile['provider']
+        claude = self.city['providers']['claude']
+        # Gas City adds permission_mode from the built-in; the template states the model and the effort.
+        self.assertEqual(claude, {'base': 'builtin:claude', 'command': declared['command'], 'option_defaults': {
+            key: declared['option_defaults'][key] for key in ('model', 'effort')}})
+        self.assertEqual(self.city['providers']['cursor']['command'], GUARD)
+        self.assertEqual(set(self.city['providers']), {'claude', 'cursor'})
+        self.assertEqual(self.city['workspace']['max_active_sessions'], self.profile['max_active_sessions'])
+        self.assertEqual(self.city['orders']['skip'], self.profile['skipped_orders'])
+        for name, role in self.profile['roles'].items():
+            agent = tomllib.loads((V2 / 'haiku/agents' / name / 'agent.toml').read_text())
+            self.assertEqual({'provider': agent['provider'], 'model': agent['option_defaults']['model'],
+                              'wake_mode': agent['wake_mode'], 'work_dir': agent['work_dir']}, role)
+            self.assertEqual(agent['option_defaults'], {'model': declared['option_defaults']['model']})
+
+    def test_the_image_pins_the_effort_variable_the_validator_requires(self):
+        dockerfile = (V2 / 'Dockerfile.haiku').read_text()
+        self.assertIn(f"CLAUDE_CODE_EFFORT_LEVEL={self.profile['provider']['option_defaults']['effort']}\n", dockerfile)
+        self.assertNotIn('CLAUDE_CODE_EFFORT_LEVEL', (V2 / 'Dockerfile').read_text())
+
+    def test_the_default_build_installs_the_composer_profile(self):
+        script = (V2 / 'build-image.sh').read_text()
+        self.assertIn("profile=composer-pilot-v2 claude_image=''\n", script)
+        self.assertEqual(script.count('profile=haiku-pilot-v1'), 1)
+        self.assertIn('if [[ ${1:-} == --haiku ]]; then', script)
+
+
 class ComposerCityWithClaude(ValidatorCase):
     """The same rule from the other side: a Composer city that adds a Claude agent."""
 
