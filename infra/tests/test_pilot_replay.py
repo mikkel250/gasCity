@@ -51,7 +51,8 @@ CONFIG, OLD_CONFIG = 'c' * 64, 'd' * 64
 
 
 def sha(text):
-    return hashlib.sha1(text.encode()).hexdigest()
+    """A stand-in commit ID: 40 hex characters that differ for each text."""
+    return hashlib.sha256(text.encode()).hexdigest()[:40]
 
 
 def load():
