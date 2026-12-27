@@ -1465,13 +1465,17 @@ def competing_gates(base):
         (INFLIGHT / 'incident.json').write_text(json.dumps({
             'id': 'w', 'incarnation': incarnation(), 'deadline': monotonic() + 2}))
         tries = len(events('infrastructure'))
-        with lock.open('a') as busy, patched(module, GATE_LOCK_LIMIT=.5, KILL_MARGIN=1):
+
+        def no_hold(failure, _release):
+            raise AssertionError(f'gave up on a gate that was waiting for its worker: {failure.check}')
+
+        with lock.open('a') as busy, patched(module, GATE_LOCK_LIMIT=.5, KILL_MARGIN=1), patched(gate_, hold=no_hold):
             fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
             release = Timer(2, fcntl.flock, (busy, fcntl.LOCK_UN))
             release.start()
             assert gate_.decide() == 0
             release.join()
-        assert len(events('infrastructure')) == tries, 'gave up on a gate that was waiting for its worker'
+        assert len(events('infrastructure')) == tries, 'a try gave up on a gate that was waiting for its worker'
         shutil.rmtree(INFLIGHT)
     # Under the lock one try waits for three ledger locks, one gc and two git commands, each for TOOL_LIMIT,
     # for a seat with no reservation, for the judge, and up to 10 seconds to stop the command that overran.
