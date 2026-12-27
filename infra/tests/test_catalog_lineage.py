@@ -1160,14 +1160,18 @@ class Judgements(Offline):
             (self.root / name).write_bytes(content)
         plan = self.root / 'plan.json'
         plan.write_bytes(PLAN)
-        parent, red, _ = CHAIN.beads['C1']
-        done = subprocess.run(
-            [sys.executable, '-I', '-B', str(self.root / 'infra/bead_judge/judge.py'), '--git-dir', str(self.repo.path),
-             '--plan', str(plan), '--bead', 'C1', '--stage', 'red', '--parent', parent, '--commit', red],
-            cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
-        verdict = json.loads(done.stdout)
-        self.assertEqual((done.returncode, verdict['check'], verdict['plan_sha256']), (0, 'red:pass', digest(PLAN)),
-                         verdict)
+        parent, red, green = CHAIN.beads['C1']
+        # Both stages: only green runs the planned tests against an implementation.
+        for stage, commit, more in (('red', red, []), ('green', green, ['--test-commit', red])):
+            with self.subTest(stage=stage):
+                done = subprocess.run(
+                    [sys.executable, '-I', '-B', str(self.root / 'infra/bead_judge/judge.py'),
+                     '--git-dir', str(self.repo.path), '--plan', str(plan), '--bead', 'C1', '--stage', stage,
+                     '--parent', parent, '--commit', commit, *more],
+                    cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
+                verdict = json.loads(done.stdout)
+                self.assertEqual((done.returncode, verdict['check'], verdict['plan_sha256']),
+                                 (0, f'{stage}:pass', digest(PLAN)), verdict)
 
     def test_unexpected_host_error_is_infrastructure_not_a_pass(self):
         for error in (OSError('disk'), ValueError('value'), TypeError('type'), KeyError('key'), AttributeError('name'),
