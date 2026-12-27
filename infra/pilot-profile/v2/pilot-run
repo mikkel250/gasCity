@@ -381,6 +381,8 @@ valid_wait_timeout() {
 # Called on every exit, including a signal delivered only to the waiter PID.
 # The watcher is an exec-ed direct child, not a foreground gc_city subshell.
 cleanup_wait() {
+    # A child signalled between its fork and its exec runs this trap too. It owns none of this.
+    [[ $BASHPID == "$$" ]] || return 0
     if [[ -n ${pause_pid:-} ]]; then
         kill -TERM "$pause_pid" 2>/dev/null || true
         pause_pid=

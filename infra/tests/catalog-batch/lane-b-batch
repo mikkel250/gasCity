@@ -2,6 +2,9 @@
 """Lane B batch rehearsal: the real guard, batch-stage and judge on local Gas City 1.5.1.
 
 A scripted fake worker stands in for Cursor. One disposable, network-less container per case.
+
+The installed-* cases take the image built by infra/pilot-profile/v2/build-image.sh instead and
+drive it only through pilot-run, as the operator would. Nothing under test is mounted into them.
 """
 import argparse
 import hashlib
@@ -30,6 +33,8 @@ IMAGE = 'gascity-pilot-rehearsal-city:latest'
 PLAN = ROOT / 'infra/planner/catalog-batch-v2.json'
 SPEC = ROOT / 'infra/planner/specs/catalog-batch-v1.md'
 BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
+BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
+SINGLE_BEAD_WORKER = ROOT / 'infra/tests/cursor-agent-pilot-fixture'
 OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
 
 
@@ -63,7 +68,8 @@ def meta(row, field):
 
 def profile_archive(wall_time):
     """A root-owned active profile for docker cp: the guard trusts no other owner."""
-    data = json.dumps({'worker_wall_time': wall_time}).encode()
+    data = json.dumps({'worker_wall_time': wall_time, 'provider': {
+        'name': 'cursor', 'command': '/opt/factory/pilot-workflow/cursor-guard'}}).encode()
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode='w') as archive:
         directory = tarfile.TarInfo('profiles')
@@ -152,21 +158,9 @@ class Rehearsal:
             binds[2:3] = [(self.work / 'bead_judge', '/opt/factory/judge-under-test/bead_judge'),
                           (self.work / 'planner', '/opt/factory/judge-under-test/planner'),
                           (self.work / 'lane-b-judge', '/opt/factory/bead_judge/judge.py')]
-        mounts = [arg for path, target in binds
-                  for arg in ('--mount', f'type=bind,source={path},target={target},readonly')]
-        self.container = self.docker('create', '--name', self.name, '--label', f'{OWNER_LABEL}={self.name}',
-                                     '--pull', 'never', '--network', 'none', '--init', '--cap-drop', 'ALL',
-                                     '--security-opt', 'no-new-privileges:true', *mounts, image)
-        spec, = json.loads(self.docker('inspect', self.container))
-        cfg = spec['HostConfig']
-        require(spec['Image'] == image and cfg['NetworkMode'] == 'none' and cfg['CapDrop'] == ['ALL']
-                and not cfg['Privileged'] and all(m['Type'] == 'bind' and not m['RW'] for m in spec['Mounts']),
-                'not the isolated rehearsal container')
+        self.create(image, binds)
         self.wall_time(wall_time)
-        self.docker('start', self.container)
-        self.wait_city()
-        require(self.x('gc', 'version') == '1.5.1' and self.x('id', '-u') == '10001',
-                'expected Gas City 1.5.1 and uid 10001')
+        self.boot()
         self.x('bash', '-euc', '''
             run=$1 city=$2
             test "$(grep -c '^base = "builtin:cursor"$' "$city/city.toml")" -eq 1
@@ -190,6 +184,47 @@ class Rehearsal:
             gc --city "$city" reload --timeout 45s >/dev/null
         ''', '_', RUN, CITY, timeout=120)
         self.script(script or {})
+
+    def create(self, image, binds):
+        mounts = [arg for path, target in binds
+                  for arg in ('--mount', f'type=bind,source={path},target={target},readonly')]
+        self.container = self.docker('create', '--name', self.name, '--label', f'{OWNER_LABEL}={self.name}',
+                                     '--pull', 'never', '--network', 'none', '--init', '--cap-drop', 'ALL',
+                                     '--security-opt', 'no-new-privileges:true', *mounts, image)
+        spec, = json.loads(self.docker('inspect', self.container))
+        cfg = spec['HostConfig']
+        require(spec['Image'] == image and cfg['NetworkMode'] == 'none' and cfg['CapDrop'] == ['ALL']
+                and not cfg['Privileged'] and all(m['Type'] == 'bind' and not m['RW'] for m in spec['Mounts'])
+                and len(spec['Mounts']) == len(binds), 'not the isolated rehearsal container')
+
+    def boot(self):
+        self.docker('start', self.container)
+        self.wait_city()
+        require(self.x('gc', 'version') == '1.5.1' and self.x('id', '-u') == '10001',
+                'expected Gas City 1.5.1 and uid 10001')
+
+    def start_installed(self, image, worker, *extra):
+        """The built factory image as it is. Only a fake CLI, and what that fake needs, is mounted."""
+        self.create(image, [(worker, '/opt/cursor-agent/cursor-agent'), *extra])
+        self.boot()
+        self.x('mkdir', '-p', '/tmp/lane-b')
+
+    def pilot_run(self, *args, stdin=b'', poll=None, timeout=180):
+        """One operator command. Returns (exit status, stdout, stderr)."""
+        env = ['--env', f'PILOT_WAIT_POLL={poll}'] if poll else []
+        done = subprocess.run(['docker', 'exec', '-i', *env, self.container, 'pilot-run', *args], input=stdin,
+                              capture_output=True, timeout=timeout)
+        (self.evidence / 'pilot-run.log').open('a').write(
+            f'$ pilot-run {" ".join(args)}\nexit {done.returncode}\n{done.stdout.decode()}{done.stderr.decode()}\n')
+        return done.returncode, done.stdout.decode().strip(), done.stderr.decode().strip()
+
+    def use_run(self, run):
+        """Point the helpers at a run that pilot-run prepared and named."""
+        global RUN_ID, RUN
+        RUN_ID, RUN = run, f'/factory/pilot-runs/{run}'
+
+    def sha256(self, path):
+        return self.x('sha256sum', path).split()[0]
 
     def wall_time(self, value):
         """Install the root-owned active profile. The guard reads it at every launch."""
@@ -510,6 +545,165 @@ class Rehearsal:
                 and len(self.stage_log('infrastructure')) == 1 and not self.held(),
                 f'expected 12 accepted stages from 13 launches: {verdicts}')
 
+    # Test 22 from the built image: prepare, launch, wait, report and verify through pilot-run only.
+    def case_installed_full(self, image):
+        self.start_installed(image, self.work / 'lane-b-worker', (self.work / 'solutions', '/rehearsal/solutions'))
+        plan = PLAN.read_bytes()
+        plan_sha256 = hashlib.sha256(plan).hexdigest()
+        # Prepare reruns preflight: a plan citing an unknown requirement leaves nothing behind.
+        status, _, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan.replace(b'"R3"', b'"R99"', 1))
+        require(status == 1 and 'did not pass preflight' in err
+                and self.x('sh', '-c', 'ls -A /factory/pilot-runs') == '', f'a bad plan was not refused cleanly: {err}')
+        status, run, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
+        require(status == 0, f'prepare failed: {err}')
+        self.use_run(run)
+        manifest = json.loads(self.x('cat', f'{RUN}/manifest.json'))
+        identity = json.loads(self.x('sh', '-c', 'cd /factory/city && python3 -I /opt/factory/pilot-workflow/'
+                                                 'validate-profile.py'))
+        require(manifest['base'] == BASE and manifest['plan_sha256'] == plan_sha256 == self.sha256(f'{RUN}/plan.json')
+                and manifest['beads'] == list(BEADS) and manifest['formula'] == 'catalog-batch-6'
+                and manifest['profile'] == identity['profile'] == 'composer-pilot-v2' and manifest['trial'] is None
+                and identity['profile_sha256'] == self.sha256('/opt/factory/profiles/active.json')
+                and self.x('stat', '-c', '%a', f'{RUN}/plan.json') == '444'
+                and self.x('cat', f'{RUN}/ledger.jsonl') == '', f'unexpected prepared run: {manifest}')
+
+        self.script({'C3/green/1': 'undeclared'})
+        self.x('touch', '/tmp/lane-b/hold-seat')
+        status, out, err = self.pilot_run('launch', run)
+        require(status == 0 and 'Launch snapshot (keep a copy outside the container):' in out, f'launch failed: {err}')
+        self.root = next(line for line in out.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
+        snapshot = json.loads(out.splitlines()[-1])
+        require(dict(snapshot, **identity) == snapshot and snapshot['run'] == run and snapshot['base'] == BASE
+                and snapshot['plan_sha256'] == plan_sha256 and snapshot['beads'] == list(BEADS)
+                and snapshot['manifest_sha256'] == self.sha256(f'{RUN}/manifest.json')
+                and snapshot['config_sha256'] == manifest['config_sha256']
+                and snapshot['main'] == self.x('git', '-C', '/factory/pilot', 'rev-parse', 'refs/heads/main'),
+                f'the launch snapshot does not bind the run: {snapshot}')
+        first = wait('the first launch', lambda: self.ledger('launch'), seconds=300)[0]
+        attempts = self.attempts()
+        require(len(attempts) == 12 and all(len(rows) == 1 for rows in attempts.values())
+                and sum(bead['status'] == 'open' for rows in attempts.values() for bead in rows) >= 11
+                and (first['bead'], first['stage']) == ('C1', 'red'),
+                'prepare did not pick the one unblocked bead among the twelve first attempts')
+        self.submitted('C1/red/1')
+
+        # wait reports a reservation whose guard is frozen past its deadline, and nothing before that.
+        status, _, err = self.pilot_run('wait', run, '--timeout', '6s', poll=1)
+        require(status == 2 and 'overdue' not in err, f'wait reported an overdue reservation too early: {err}')
+        reservation = self.marker('inflight')
+        guard = self.x('ps', '-o', 'ppid=', '-p', str(self.worker('launch')[0]['pid'])).strip()
+        inflight = f'{GUARD_STATE}/inflight'
+        self.x('sh', '-ec', '''kill -STOP "$2"; cp "$1/incident.json" /tmp/lane-b/incident.kept
+               jq -c ".deadline = 0" /tmp/lane-b/incident.kept > /tmp/lane-b/incident.past
+               cp /tmp/lane-b/incident.past "$1/incident.json"''', '_', inflight, guard)
+        try:
+            status, _, err = self.pilot_run('wait', run, '--timeout', '10s', poll=1)
+        finally:
+            self.x('sh', '-ec', 'cp /tmp/lane-b/incident.kept "$1/incident.json"; kill -CONT "$2"', '_', inflight, guard)
+        require(status == 2 and f"reservation {reservation['id']} is overdue" in err,
+                f'wait did not report the overdue reservation: {err}')
+
+        self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-seat')
+        wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)
+        self.x('mv', f'{RUN}/manifest.away', f'{RUN}/manifest.json')
+        status, out, err = self.pilot_run('wait', run, '--timeout', '55m', timeout=3400)
+        require(status == 0 and out.endswith(f'Run {run}: pass (workflow {self.root})'), f'wait: {status} {out} {err}')
+        verdicts = self.verdicts()
+        accepted = [(bead, stage) for bead, stage, _, result, _ in verdicts if result == 'pass']
+        require(accepted == [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
+                and [row for row in verdicts if row[3] != 'pass'] == [('C3', 'green', 1, 'quality', 'green:scope')]
+                and len(self.worker('launch')) == 13 and len(self.ledger('launch')) == 13
+                and len(self.stage_log('infrastructure')) == 1 and not self.held(),
+                f'expected 12 accepted stages from 13 launches: {verdicts}')
+        status, out, err = self.pilot_run('report', run)
+        require(status == 0 and out.endswith('Accepted 12 of 12 stages; 1 failed attempts; 13 launches; '
+                                             '0 refused launches'), f'report: {out} {err}')
+
+        # verify judges every accepted commit again, leaves the ledger alone and prints the approved chain.
+        ledger = self.sha256(f'{RUN}/ledger.jsonl')
+        status, out, err = self.pilot_run('verify', run, timeout=3000)
+        require(status == 0, f'verify failed: {err}')
+        commits = [{'bead': row['bead'], 'stage': row['stage'], 'commit': row['commit']}
+                   for row in self.ledger('verdict') if row['class'] == 'pass']
+        require(json.loads(out) == {'schema': 1, 'base': BASE, 'plan_sha256': plan_sha256,
+                                    'profile': 'composer-pilot-v2', 'config_sha256': manifest['config_sha256'],
+                                    'commits': commits}, f'not the approved chain: {out}')
+        history = self.x('git', '-C', '/factory/pilot', 'rev-list', '--reverse', f"{BASE}..{commits[-1]['commit']}")
+        rerun, = self.x('sh', '-c', f'ls {RUN}/verify-*.json').split()
+        results = json.loads(self.x('cat', rerun))
+        require(history.split() == [entry['commit'] for entry in commits] and self.sha256(f'{RUN}/ledger.jsonl') == ledger
+                and results['ok'] and [(r['bead'], r['stage'], r['ok'], r['exit']) for r in results['results']]
+                == [(bead, stage, True, 0) for bead in BEADS for stage in ('red', 'green')],
+                'verify did not rejudge the twelve commits apart from the ledger')
+        (self.evidence / 'approved-chain.json').write_text(out + '\n')
+
+        # Completion compares what the launch bound (gate-audit F10). Each change is refused and, undone, accepted.
+        changes = {
+            'base': ('manifest changed since launch', f'''jq '.base = "{"0" * 40}"' "$1" > "$1.new"'''),
+            'bead order': ('manifest changed since launch', '''jq '.beads |= reverse' "$1" > "$1.new"'''),
+            'plan hash': ('manifest changed since launch', f'''jq '.plan_sha256 = "{"0" * 64}"' "$1" > "$1.new"'''),
+            'manifest bytes': ('manifest changed since launch', '''jq '.prepared_at = "later"' "$1" > "$1.new"'''),
+        }
+        for label, (reason, edit) in changes.items():
+            self.x('sh', '-ec', f'cp "$1" "$1.kept"; {edit}; mv "$1.new" "$1"', '_', f'{RUN}/manifest.json')
+            try:
+                status, out, err = self.pilot_run('wait', run, '--timeout', '5s', poll=1)
+            finally:
+                self.x('mv', f'{RUN}/manifest.json.kept', f'{RUN}/manifest.json')
+            require(status == 3 and reason in err, f'a changed {label} was not refused: {status} {out} {err}')
+        self.x('sh', '-ec', 'git -C /factory/pilot rev-parse main > /tmp/lane-b/main; '
+                            f"git -C /factory/pilot update-ref refs/heads/main {commits[0]['commit']}")
+        try:
+            status, out, err = self.pilot_run('verify', run)
+        finally:
+            self.x('sh', '-ec', 'git -C /factory/pilot update-ref refs/heads/main "$(cat /tmp/lane-b/main)"')
+        require(status == 3 and 'main changed since launch' in err and out == '', f'a moved main was not refused: {err}')
+        status, out, err = self.pilot_run('wait', run, '--timeout', '5s', poll=1)
+        require(status == 0, f'the restored run no longer completes: {err}')
+
+        # A plan with a step that failed every attempt is refused without --trial. This run had none.
+        status, again, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
+        require(status == 0, f'a plan with no exhausted bead was refused: {err}')
+        self.x('sh', '-ec', '''mkdir "$1"; cp "$2/manifest.json" "$2/plan.json" "$1/"
+               jq -c 'select(.type == "verdict" and .bead == "C3" and .class == "quality") | ., (.iteration = 2)' \
+                   "$2/ledger.jsonl" > "$1/ledger.jsonl"''', '_', '/factory/pilot-runs/run-exhausted', RUN)
+        status, out, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
+        require(status == 1 and 'run-exhausted' in err and '--trial REASON' in err and out == '',
+                f'an exhausted plan was prepared without --trial: {out} {err}')
+        status, trial, err = self.pilot_run('prepare', '--plan', '/dev/stdin', '--trial', 'A/A rerun', stdin=plan)
+        require(status == 0 and json.loads(self.x('cat', f'/factory/pilot-runs/{trial}/manifest.json'))['trial']
+                == 'A/A rerun' and len({run, again, trial}) == 3, f'--trial did not prepare a recorded trial: {err}')
+        require(sorted(self.x('ls', '/factory/pilot-runs').split()) == sorted([run, again, trial, 'run-exhausted',
+                                                                                'launch.lock']),
+                'a refused prepare left something behind')
+
+    # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
+    def case_installed_single(self, image):
+        self.start_installed(image, SINGLE_BEAD_WORKER)
+        status, run, err = self.pilot_run('prepare', '--task', 'help')
+        require(status == 0, f'prepare failed: {err}')
+        directory = f'/factory/pilot-runs/{run}'
+        self.x('sh', '-ec', 'printf "good\n" > "$1/rehearsal-case"', '_', directory)
+        manifest = json.loads(self.x('cat', f'{directory}/manifest.json'))
+        status, out, err = self.pilot_run('launch', run)
+        require(status == 0, f'launch failed: {err}')
+        snapshot = json.loads(out.splitlines()[-1])
+        require(manifest['profile'] == 'composer-pilot-v2' and manifest['formula'] == 'catalog-cli'
+                and snapshot['task'] == 'help' and snapshot['base'] == manifest['base'] == BASE
+                and snapshot['manifest_sha256'] == self.sha256(f'{directory}/manifest.json'),
+                f'the launch snapshot does not bind the run: {snapshot}')
+        status, out, err = self.pilot_run('wait', run, '--timeout', '20m', timeout=1300)
+        require(status == 0 and f'Run {run}: pass' in out, f'wait: {status} {out} {err}')
+        status, out, err = self.pilot_run('review', run)
+        green = json.loads(self.x('cat', f'{directory}/artifacts/green.json'))
+        require(status == 0 and f"Verified commit: {green['commit']}" in out and not self.held(), f'review: {err}')
+        # The same F10 comparison protects the single-bead run.
+        self.x('sh', '-ec', '''cp "$1" "$1.kept"; jq '.task = "quiet"' "$1.kept" > "$1"''', '_', f'{directory}/manifest.json')
+        status, out, err = self.pilot_run('review', run)
+        self.x('mv', f'{directory}/manifest.json.kept', f'{directory}/manifest.json')
+        require(status == 3 and 'manifest changed since launch' in err, f'a changed task was not refused: {err}')
+
     def await_verdicts(self, count):
         wait(f'verdict {count}', lambda: len(self.ledger('verdict')) >= count, seconds=420)
 
@@ -766,6 +960,8 @@ class Rehearsal:
 
 
 CASES = tuple(name.removeprefix('case_').replace('_', '-') for name in vars(Rehearsal) if name.startswith('case_'))
+# These need --image to be the built factory image, so they run only when named.
+INSTALLED = tuple(case for case in CASES if case.startswith('installed-'))
 
 
 def main(argv=None):
@@ -774,17 +970,20 @@ def main(argv=None):
     parser.add_argument('--image', default=IMAGE, help='local Docker image tag or ID (default: %(default)s)')
     parser.add_argument('--python-dependencies', required=True, type=Path,
                         help='directory holding markdown_it and mdurl for the judge (pip install --target)')
-    parser.add_argument('cases', nargs='*', metavar='CASE', help=', '.join(CASES) + ' (default: all)')
+    parser.add_argument('cases', nargs='*', metavar='CASE',
+                        help=', '.join(CASES) + ' (default: all but ' + ' and '.join(INSTALLED) + ')')
     args = parser.parse_args(argv)
     if invalid := set(args.cases) - set(CASES):
         parser.error(f'unknown cases: {sorted(invalid)}')
+    if set(args.cases) & set(INSTALLED) and set(args.cases) - set(INSTALLED):
+        parser.error('installed-* cases take the built factory image; run them apart from the others')
     args.evidence.mkdir(parents=True, exist_ok=True)
     image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image, timeout=15)
     with tempfile.TemporaryDirectory(prefix='lane-b-batch-', dir=os.environ.get('TMPDIR', '/tmp')) as scratch:
         work = Path(scratch).resolve()
         build_inputs(work, args.python_dependencies.resolve())
         results = [Rehearsal(case, args.evidence.resolve(), work, args.python_dependencies.resolve()).run(image)
-                   for case in args.cases or CASES]
+                   for case in args.cases or [case for case in CASES if case not in INSTALLED]]
     return 0 if all(result == 'pass' for result in results) else 1
 
 
