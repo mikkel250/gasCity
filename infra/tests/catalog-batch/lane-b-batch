@@ -568,7 +568,7 @@ class Rehearsal:
                 and self.x('cat', f'{RUN}/ledger.jsonl') == '', f'unexpected prepared run: {manifest}')
 
         self.script({'C3/green/1': 'undeclared'})
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         status, out, err = self.pilot_run('launch', run)
         require(status == 0 and 'Launch snapshot (keep a copy outside the container):' in out, f'launch failed: {err}')
         self.root = next(line for line in out.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
@@ -585,9 +585,10 @@ class Rehearsal:
                 and sum(bead['status'] == 'open' for rows in attempts.values() for bead in rows) >= 11
                 and (first['bead'], first['stage']) == ('C1', 'red'),
                 'prepare did not pick the one unblocked bead among the twelve first attempts')
-        self.submitted('C1/red/1')
+        wait('the first worker to start', lambda: self.worker('work'), seconds=300)
 
         # wait reports a reservation whose guard is frozen past its deadline, and nothing before that.
+        # The worker has not submitted yet, so no gate is looking at the same reservation.
         status, _, err = self.pilot_run('wait', run, '--timeout', '6s', poll=1)
         require(status == 2 and 'overdue' not in err, f'wait reported an overdue reservation too early: {err}')
         reservation = self.marker('inflight')
@@ -600,8 +601,11 @@ class Rehearsal:
             status, _, err = self.pilot_run('wait', run, '--timeout', '10s', poll=1)
         finally:
             self.x('sh', '-ec', 'cp /tmp/lane-b/incident.kept "$1/incident.json"; kill -CONT "$2"', '_', inflight, guard)
-        require(status == 2 and f"reservation {reservation['id']} is overdue" in err,
-                f'wait did not report the overdue reservation: {err}')
+        require(status == 2 and f"reservation {reservation['id']} is overdue" in err
+                and err.count('pilot-run: ') == 2 and 'timed out waiting' in err,
+                f'wait did not report the overdue reservation, or said more: {err}')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
 
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
         self.x('rm', '/tmp/lane-b/hold-seat')

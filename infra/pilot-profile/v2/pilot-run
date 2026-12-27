@@ -383,10 +383,6 @@ valid_wait_timeout() {
 cleanup_wait() {
     # A child signalled between its fork and its exec runs this trap too. It owns none of this.
     [[ $BASHPID == "$$" ]] || return 0
-    if [[ -n ${pause_pid:-} ]]; then
-        kill -TERM "$pause_pid" 2>/dev/null || true
-        pause_pid=
-    fi
     if [[ -n ${watch_pid:-} ]]; then
         kill -TERM "$watch_pid" 2>/dev/null || true
         wait "$watch_pid" 2>/dev/null || true
@@ -486,16 +482,18 @@ wait_run() {
     watch_pid=$!
     # Unlike a synchronous foreground command, wait is interrupted immediately
     # by our traps, which terminate/reap the child and remove its private files.
-    # Between looks at the guard, the same wait covers the watcher and a short sleep.
-    while [[ $finished != "$watch_pid" ]]; do
+    # Between looks at the guard, the same wait covers the watcher and a short sleep. The sleep is
+    # never signalled, only left to end: stopped before its exec, it would run this shell's traps.
+    while [[ ${finished:-} != "$watch_pid" ]]; do
         guard_notice
-        sleep "${PILOT_WAIT_POLL:-10}" &
-        pause_pid=$!
+        if [[ -z $pause_pid ]]; then
+            sleep "${PILOT_WAIT_POLL:-10}" </dev/null >/dev/null 2>&1 &
+            pause_pid=$!
+        fi
         watch_status=0
         wait -n -p finished "$watch_pid" "$pause_pid" || watch_status=$?
-        kill -TERM "$pause_pid" 2>/dev/null || true
-        wait "$pause_pid" 2>/dev/null || true
-        pause_pid=
+        [[ -n ${finished:-} ]] || die "lost the events watcher for $id"
+        [[ $finished != "$pause_pid" ]] || pause_pid=
     done
     watch_pid=
     watch_out=$(<"$watch_dir/events")
