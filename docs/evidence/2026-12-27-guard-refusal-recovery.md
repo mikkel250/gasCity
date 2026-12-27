@@ -75,7 +75,9 @@ In the last case Gas City had returned the claimed bead to open while the city w
 
 ## The restart script
 
-`restart-after-rate-limit.py` runs `clear`, then `gc resume`, and no reload. The rehearsal ran the real script against the real guard, with fake quota readings and a clock moved past the reset. It recovered in all three runs, after up to 321 s. Running `gc reload` after its resume would remove the wait. This change does not alter the script, because Part 4 of the Haiku plan limits it to the guard's commands and `gc resume`.
+`restart-after-rate-limit.py` runs `clear`, then `gc resume`, and no reload. The rehearsal ran the real script against the real guard, with fake quota readings and a clock moved past the reset. It recovered in all three runs, after up to 321 s. Running `gc reload` after its resume would remove the wait. That change did not alter the script, because Part 4 of the Haiku plan then limited it to the guard's commands and `gc resume`.
+
+**Update, same day (PR #85):** the script now runs `gc reload` once after a successful resume, and the rehearsal holds it to the reload's 60 s limit. Three more runs passed with holds of 35, 65 and 95 s. Work was claimed 9, 16 and 11 s after the resume, with no refused starts.
 
 ## Not covered
 

@@ -5,12 +5,13 @@ Nothing here reaches Docker, Gas City, Cursor or Claude. The script's child
 commands resolve through a PATH that holds only the fakes in
 restart-after-rate-limit/fake-commands.py:
 
-- `docker` accepts exactly the three factory commands the script may run.
+- `docker` accepts exactly the four factory commands the script may run.
   `status` and `clear` run the real guard's own functions, loaded from
   infra/experimental/cursor-guard, over a guard state directory in the test's
   temporary directory. The guard's `main` (seat lock, procfs check) and its
   `gc suspend` call are Linux- and container-only and are not run.
-  `gc resume --json` prints Gas City 1.5.1's reply.
+  `gc resume --json` prints Gas City 1.5.1's reply. `gc reload --json` records
+  whether the city was suspended when it ran.
 - `cursor-agent usage --json` and the one-line `claude` call print whatever
   quota fixture the test saved.
 
@@ -47,7 +48,7 @@ PLIST = REPO / 'infra/operator/restart-after-rate-limit.plist.example'
 NOW = 1_800_000_000  # An arbitrary fixed clock; every pass is told the time.
 HOUR = 3600
 YEAR_2099 = 4_070_908_800  # A reset time for batch.py's readers, which compare it with the real clock.
-TODAYS_GUARD = object()  # marker(): record the provider the way today's guard does.
+FROM_CLI = object()  # marker(): record the provider the way the guard does, from the CLI it ran.
 
 DRIVER = '''
 import importlib.util, sys
@@ -141,17 +142,19 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         text = utc(checked) if isinstance(checked, int) else checked
         (self.state_dir / f'same-account-{provider}').write_text(text + '\n')
 
-    def marker(self, name='hold', kind='cli_exit_failure', provider=TODAYS_GUARD, task='C1', reaped_all=True,
-               incarnation=None, deadline=100, at=NOW - 60):
+    def marker(self, name='hold', kind='cli_exit_failure', cli='cursor', provider=FROM_CLI, task='C1',
+               reaped_all=True, incarnation=None, deadline=100, at=NOW - 60):
         """Publish a guard marker with the fields the real guard records, and return its incident ID.
 
-        Unless a test names one, the provider is what today's guard writes: 'cursor' on
-        every CLI exit and null otherwise. 'claude' is what a two-CLI guard (H3) would write.
+        `cli` is the CLI the profile names, which the guard records on every reservation.
+        Unless a test names one, the provider is what the guard writes: that CLI on a CLI
+        exit and null otherwise.
         """
         incident = str(uuid4())
-        if provider is TODAYS_GUARD:
-            provider = 'cursor' if kind == 'cli_exit_failure' else None
-        data = {'id': incident, 'role': 'pilot-implementer', 'incarnation': incarnation or self.incarnation,
+        if provider is FROM_CLI:
+            provider = cli if kind == 'cli_exit_failure' else None
+        data = {'id': incident, 'role': 'pilot-implementer', 'cli': cli,
+                'incarnation': incarnation or self.incarnation,
                 'start': 10.0, 'budget_seconds': 1800, 'at': utc(at) if isinstance(at, int) else at,
                 'phase': 'worker', 'deadline': deadline, 'class': kind, 'provider': provider,
                 'reaped_all': reaped_all, 'recovery': 'explicit_acknowledgement_and_native_resume'}
@@ -216,15 +219,32 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         path = self.root / 'resumed'
         return len(path.read_text().splitlines()) if path.exists() else 0
 
+    def reloads(self):
+        """What the city was, 'suspended' or 'resumed', each time a `gc reload` ran to its end."""
+        path = self.root / 'reloaded'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def actions(self, start=0):
+        """The commands that change the factory, in the order the script ran them."""
+        return [command for command in self.commands(start) if command in ('clear', 'resume', 'reload')]
+
     def assert_owner(self, incident, text):
-        """The incident went to the owner with one notice, and nothing was cleared or resumed."""
+        """The incident went to the owner with one notice, and nothing was cleared, resumed or reloaded."""
         self.assertEqual(self.stage(incident), 'owner')
         notices = [notice for notice in self.notices() if incident in notice]
         self.assertEqual(len(notices), 1, self.notices())
         self.assertIn(text, notices[0])
-        self.assertNotIn('clear', self.commands())
-        self.assertNotIn('resume', self.commands())
+        self.assertEqual(self.actions(), [])
         self.assertTrue(self.suspended())
+
+    def assert_resume_stands(self, incident, reload):
+        """Resumed once and counted once, whatever became of the reload: nothing repeated, no handover."""
+        saved = self.state()['incidents'][incident]
+        self.assertEqual((saved['stage'], saved.get('reload')), ('resumed', reload))
+        self.assertEqual(self.state()['resume_counts'], {'C1': 1})
+        self.assertEqual(self.actions(), ['clear', 'resume', 'reload'])
+        self.assertEqual((self.held(), self.suspended(), self.resumes()), (False, False, 1))
+        self.assertEqual(self.notices(), [])
 
     def confirmed_stop(self, reset=NOW + HOUR, **marker):
         """A rate-limit hold seen once while Cursor reports an exhausted allowance."""
@@ -290,7 +310,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                                 (1, 'the Claude call failed without showing an exhausted window')):
             with self.subTest(exit_code=exit_code):
                 self.setUp()
-                incident = self.marker(provider='claude')
+                incident = self.marker(cli='claude')
                 self.claude(five=(0.999, NOW + HOUR), week=(0.999, NOW + 2 * HOUR), exit_code=exit_code)
                 self.run_pass(NOW, 'claude')
                 self.assert_owner(incident, text)
@@ -314,7 +334,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.cursor(3, NOW + 30 * 24 * HOUR)
         before = len(self.calls())
         result = self.run_pass(NOW + HOUR + 60)
-        self.assertEqual(self.commands(before), ['status', 'quota', 'clear', 'status', 'resume'])
+        self.assertEqual(self.commands(before), ['status', 'quota', 'clear', 'status', 'resume', 'reload'])
         clear = self.calls(before)[2]['argv']
         self.assertEqual(clear[-4:-1], ['clear', incident, '--reason'])
         self.assertIn('confirmed cursor rate limit', clear[-1])
@@ -418,7 +438,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         for changes, text in cases:
             with self.subTest(changes=changes):
                 self.setUp()
-                incident = self.marker(provider='claude')
+                incident = self.marker(cli='claude')
                 self.claude(**changes)
                 result = self.run_pass(NOW, 'claude')
                 self.assert_owner(incident, 'not a confirmed rate limit: claude quota data is unreadable')
@@ -426,7 +446,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertNotIn('private', result.stderr + self.notices()[0])
 
     def test_claude_call_that_fails_on_an_exhausted_window_is_a_confirmation(self):
-        incident = self.marker(provider='claude')
+        incident = self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1, status='rejected')
         self.run_pass(NOW, 'claude')
         saved = self.state()['incidents'][incident]
@@ -444,15 +464,14 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         for windows, reset in cases:
             with self.subTest(windows=windows):
                 self.setUp()
-                incident = self.marker(provider='claude')
+                incident = self.marker(cli='claude')
                 self.claude(**windows)
                 self.run_pass(NOW, 'claude')
                 self.assertEqual(self.state()['incidents'][incident]['reset_at'], utc(reset))
 
     def test_claude_resumes_after_the_five_hour_reset(self):
-        # A CLI exit the guard recorded for Claude (after H3), and a time overrun, which today's
-        # guard already records with no provider.
-        for marker in (dict(provider='claude'), dict(kind='worker_wall_time_exceeded')):
+        # A Claude CLI exit, and a time overrun, which the guard records with no provider.
+        for marker in (dict(cli='claude'), dict(cli='claude', kind='worker_wall_time_exceeded')):
             with self.subTest(marker=marker):
                 self.setUp()
                 incident = self.marker(**marker)
@@ -462,10 +481,11 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.run_pass(NOW + 2 * HOUR + 60, 'claude')
                 self.assertEqual(self.stage(incident), 'resumed')
                 self.assertFalse(self.suspended())
-                self.assertIn('confirmed claude rate limit', self.calls()[-3]['argv'][-1])
+                clear = next(call for call in self.calls() if call['command'] == 'clear')
+                self.assertIn('confirmed claude rate limit', clear['argv'][-1])
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
-        incident = self.marker(provider='claude')
+        incident = self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR))
         self.run_pass(NOW, 'claude')
         self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.75, NOW + 100 * HOUR))
@@ -481,7 +501,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.run_pass(NOW - 300, 'claude')
         self.assertEqual(model_calls(), [])  # Healthy: no model call.
         (self.guard / 'inflight').rename(self.guard / 'released')
-        self.marker(provider='claude')
+        self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1)
         self.run_pass(NOW, 'claude')
         self.assertEqual(len(model_calls()), 1)  # The stop is first seen.
@@ -584,11 +604,43 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assert_owner(incident, text)
 
     def test_hold_recorded_for_another_provider_goes_to_the_owner(self):
-        incident = self.marker()  # Today's guard records 'cursor' on every CLI exit, whatever the profile.
+        incident = self.marker()  # A Cursor CLI exit, seen by a job that reads Claude's quota.
         self.claude(five=(1.0, NOW + HOUR))
         self.run_pass(NOW, 'claude')
         self.assert_owner(incident, 'the guard recorded provider cursor, not claude')
         self.assertEqual(self.commands(), ['status'])
+
+    def test_time_overrun_of_another_providers_cli_goes_to_the_owner(self):
+        # The guard latches a time overrun with no provider, so only `cli` says whose quota explains it.
+        overrun = dict(kind='worker_wall_time_exceeded')
+        for cli, job in (('claude', 'cursor'), ('cursor', 'claude')):
+            with self.subTest(cli=cli, job=job):
+                self.setUp()
+                incident = self.marker(cli=cli, **overrun)
+                self.cursor(100, NOW + HOUR)
+                self.claude(five=(1.0, NOW + HOUR))
+                for later in (0, HOUR + 60):
+                    self.run_pass(NOW + later, job)
+                self.assert_owner(incident, f'the guard recorded a stop of the {cli} CLI, not {job}')
+                self.assertEqual(self.commands(), ['status', 'status'])  # The other provider's quota is not read.
+                self.assertTrue(self.held())
+        # Controls: the job's own CLI, and a hold that names no CLI, are still left to the quota data.
+        for control in ('cursor', None, 'absent'):
+            with self.subTest(control=control):
+                self.setUp()
+                incident = self.marker(cli='cursor' if control == 'absent' else control, **overrun)
+                if control == 'absent':
+                    record = self.guard / 'hold' / 'incident.json'
+                    data = json.loads(record.read_text())
+                    del data['cli']
+                    record.write_text(json.dumps(data))
+                self.cursor(100, NOW + HOUR)
+                self.run_pass(NOW)
+                self.assertEqual(self.stage(incident), 'waiting')
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                self.run_pass(NOW + HOUR + 60)
+                self.assertEqual(self.stage(incident), 'resumed')
+                self.assertEqual(self.notices(), [])
 
     def test_abandoned_inflight_reservation_always_goes_to_the_owner(self):
         cases = (dict(incarnation='older-container'),  # The container restarted under it.
@@ -652,7 +704,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertEqual(self.stage(incident), 'waiting')
         self.assertEqual(self.notices(), [])
 
-    def test_factory_is_reached_only_through_guard_status_guard_clear_and_gc_resume(self):
+    def test_factory_is_reached_only_through_guard_status_guard_clear_gc_resume_and_gc_reload(self):
         self.confirmed_stop()
         self.cursor(3, NOW + 30 * 24 * HOUR)
         self.run_pass(NOW + HOUR + 60)
@@ -661,11 +713,14 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         shapes = {'status': [*exec_prefix, 'city', guard, 'status'],
                   'clear': [*exec_prefix, 'city', guard, 'clear'],
                   'resume': [*exec_prefix, '-w', '/factory/city', 'city', 'gc', 'resume', '--json'],
+                  'reload': [*exec_prefix, '-w', '/factory/city', 'city', 'gc', 'reload', '--json'],
                   'quota': ['cursor-agent', 'usage', '--json']}
         self.assertEqual({call['command'] for call in self.calls()}, set(shapes))  # Never 'unexpected'.
         for call in self.calls():
             shape = shapes[call['command']]
             self.assertEqual(call['argv'][:len(shape)], shape)
+            if call['command'] != 'clear':  # Only clear takes more: the incident ID and the reason.
+                self.assertEqual(call['argv'], shape)
             # No Compose override, API key or base URL reaches a child, so nothing can redirect
             # the command to another project, profile, model or billing route.
             self.assertLessEqual(set(call['env']) - {'__CF_USER_TEXT_ENCODING', 'LC_CTYPE'},
@@ -717,7 +772,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
     def test_hold_that_changed_while_waiting_is_judged_again_before_the_resume(self):
         cases = ((dict(reaped_all=False), 'containment is unproven'),
                  ({'class': 'gate_infrastructure'}, 'is not a provider stop'),
-                 (dict(provider='claude'), 'the guard recorded provider claude, not cursor'))
+                 (dict(provider='claude'), 'the guard recorded provider claude, not cursor'),
+                 (dict(cli='claude'), 'the guard recorded a stop of the claude CLI, not cursor'))
         for change, text in cases:
             with self.subTest(change=change):
                 self.setUp()
@@ -764,7 +820,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                     (self.state_dir / f'same-account-{provider}').unlink()  # The other provider's stays.
                     if record is not None:
                         self.same_account(provider, record)
-                    incident = self.marker(provider=provider)
+                    incident = self.marker(cli=provider)
                     self.cursor(100, NOW + HOUR)
                     self.claude(five=(1.0, NOW + HOUR))
                     self.run_pass(NOW, provider)
@@ -860,7 +916,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             self.assertEqual(self.run_in_process(module, NOW + HOUR + 360), 0)
         self.assertEqual(self.stage(incident), 'owner')
         self.assertIn('the hold was cleared, then', self.notices()[0])
-        self.assertNotIn('resume', self.commands())
+        self.assertEqual(self.actions(), ['clear'])
         self.assertEqual((self.held(), self.suspended(), self.state()['resume_counts']), (False, True, {'C1': 1}))
 
     # When the guard gives no answer
@@ -981,27 +1037,29 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         guard.incarnation = lambda: self.incarnation
         guard.suspend = lambda marker=None, recovery=False: True
         module = load_script()
-        for kind, code in (('cli_exit_failure', 1), ('worker_wall_time_exceeded', 124)):
-            with self.subTest(kind=kind):
-                data = guard.reserve('pilot-implementer', 1800)
-                data.update(phase='worker')  # launch() records this when the CLI starts,
-                if kind == 'cli_exit_failure':
-                    data['cli_exit_code'] = code  # and this when it exits.
-                with redirect_stderr(StringIO()):
-                    guard.latch(data, kind, code, SimpleNamespace(empty=True))  # The whole tree was reaped.
-                latched = json.loads((guard.HOLD / 'incident.json').read_text())
-                self.marker(kind=kind, task=None)
-                fixture = json.loads((self.guard / 'hold' / 'incident.json').read_text())
-                self.assertEqual(sorted(fixture), sorted(latched))
-                for field in ('class', 'provider', 'reaped_all', 'exit_code', 'recovery', 'phase', 'role',
-                              'budget_seconds'):
-                    self.assertEqual(fixture[field], latched[field], field)
-                # The script accepts the guard's own record as a stop the quota data may confirm.
-                latched['guard'] = 'hold'
-                self.assertIsNone(module.unconfirmable(latched, True, 'cursor'))
-                self.assertIsNone(module.stale_stop(latched, time.time()))
-                shutil.rmtree(guard.HOLD)
-                shutil.rmtree(self.guard / 'hold')
+        self.assertEqual(set(guard.CLIS), set(module.QUOTA_READERS))  # One quota reader per CLI the guard runs.
+        for cli in guard.CLIS:
+            for kind, code in (('cli_exit_failure', 1), ('worker_wall_time_exceeded', 124)):
+                with self.subTest(cli=cli, kind=kind):
+                    data = guard.reserve('pilot-implementer', 1800, cli)  # As launch() does, from the profile.
+                    data.update(phase='worker')  # launch() records this when the CLI starts,
+                    if kind == 'cli_exit_failure':
+                        data['cli_exit_code'] = code  # and this when it exits.
+                    with redirect_stderr(StringIO()):
+                        guard.latch(data, kind, code, SimpleNamespace(empty=True))  # The whole tree was reaped.
+                    latched = json.loads((guard.HOLD / 'incident.json').read_text())
+                    self.marker(kind=kind, cli=cli, task=None)
+                    fixture = json.loads((self.guard / 'hold' / 'incident.json').read_text())
+                    shutil.rmtree(guard.HOLD)
+                    shutil.rmtree(self.guard / 'hold')
+                    self.assertEqual(sorted(fixture), sorted(latched))
+                    for field in ('class', 'cli', 'provider', 'reaped_all', 'exit_code', 'recovery', 'phase',
+                                  'role', 'budget_seconds'):
+                        self.assertEqual(fixture[field], latched[field], field)
+                    # The script accepts the guard's own record as a stop the quota data may confirm.
+                    latched['guard'] = 'hold'
+                    self.assertIsNone(module.unconfirmable(latched, True, cli))
+                    self.assertIsNone(module.stale_stop(latched, time.time()))
 
     def test_claude_call_and_windows_match_the_batch_telemetry_reader(self):
         module, batch = load_script(), load_source(BATCH)
@@ -1192,11 +1250,12 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 crashed = self.run_pass(NOW + HOUR + 60, check=False)
                 self.assertEqual(crashed.returncode, -signal.SIGKILL)
                 self.assertEqual((self.stage(incident), self.state()['resume_counts']), ('resuming', {'C1': 1}))
-                actions = [command for command in self.commands() if command in ('clear', 'resume')]
+                actions = self.actions()
+                self.assertNotIn('reload', actions)
                 for later in (HOUR + 360, HOUR + 660, 2 * HOUR):
                     self.run_pass(NOW + later)
-                # The rerun repeats neither command, keeps the count, and tells the owner once.
-                self.assertEqual([command for command in self.commands() if command in ('clear', 'resume')], actions)
+                # The rerun repeats neither command, runs no reload, keeps the count, and tells the owner once.
+                self.assertEqual(self.actions(), actions)
                 self.assertEqual(self.state()['resume_counts'], {'C1': 1})
                 self.assertEqual(self.stage(incident), 'owner')
                 self.assertEqual(len(self.notices()), 1)
@@ -1235,9 +1294,116 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 notices = [notice for notice in self.notices() if incident in notice]
                 self.assertEqual(len(notices), 1)
                 self.assertIn(text, notices[0])
-                self.assertEqual([command for command in self.commands() if command in ('clear', 'resume')], actions)
+                self.assertEqual(self.actions(), actions)
                 self.assertEqual((self.held(), self.suspended()), (held, True))
                 self.assertEqual(self.state()['resume_counts'], {'C1': 1})
+
+    # The reload after a resume
+
+    def test_successful_resume_is_followed_by_one_gc_reload(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        result = self.run_pass(NOW + HOUR + 60)
+        self.assertEqual(self.commands()[-2:], ['resume', 'reload'])
+        self.assertEqual(self.reloads(), ['resumed'])  # Gas City looked for work with the city already resumed.
+        self.assert_resume_stands(incident, 'done')
+        self.assertIn(f'incident {incident}: gc reload ran', result.stderr)
+        self.assertNotIn('5 to 6 minutes', result.stderr)
+        for later in (HOUR + 360, HOUR + 660):
+            self.assertEqual(self.run_pass(NOW + later).stderr, '')
+        self.assert_resume_stands(incident, 'done')  # Once: no later pass reloads again.
+
+    def test_failed_gc_reload_is_reported_and_leaves_the_resume_standing(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        self.faults(reload_fails=True)
+        result = self.run_pass(NOW + HOUR + 60)  # Exit 0: the resume succeeded.
+        self.assertIn(f'incident {incident}: gc reload exited 1. The city is resumed and the resume stands; '
+                      'nothing is repeated. Ready work may take about 5 to 6 minutes to be claimed.', result.stderr)
+        self.assertIn('hold cleared and city resumed', result.stderr)
+        self.assertNotIn('OWNER', result.stderr)
+        self.assertEqual(self.reloads(), [])
+        self.assert_resume_stands(incident, 'failed')
+        self.faults()
+        for later in (HOUR + 360, HOUR + 660):
+            self.assertEqual(self.run_pass(NOW + later).stderr, '')
+        self.assert_resume_stands(incident, 'failed')  # Not retried, not handed over, count unchanged.
+        # The failed reload cost the task nothing: its second automatic resume is still available.
+        self.assertEqual(self.stage(self.resume_once('C1', NOW + 3 * HOUR)), 'resumed')
+        self.assertEqual(self.state()['resume_counts'], {'C1': 2})
+
+    def test_gc_reload_that_times_out_is_reported_and_leaves_the_resume_standing(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        module = load_script()
+        self.assertEqual(module.RELOAD_TIMEOUT_SECONDS, 60)
+        self.faults(block='reload')  # The fake holds the command open for 30 seconds.
+        stderr = StringIO()
+        started = time.monotonic()
+        with patch.object(module, 'RELOAD_TIMEOUT_SECONDS', 1):
+            self.assertEqual(self.run_in_process(module, NOW + HOUR + 60, stderr=stderr), 0)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue((self.root / 'blocked').exists())  # The reload had started when it was cut off.
+        self.assertIn(f'incident {incident}: gc reload could not run or did not finish within 1 seconds. The city '
+                      'is resumed and the resume stands; nothing is repeated. Ready work may take about 5 to 6 '
+                      'minutes to be claimed.', stderr.getvalue())
+        self.assertEqual(self.reloads(), [])
+        self.assert_resume_stands(incident, 'failed')
+        self.faults()
+        self.assertEqual(self.run_pass(NOW + HOUR + 360).stderr, '')
+        self.assert_resume_stands(incident, 'failed')
+
+    def test_crash_between_gc_resume_and_the_end_of_gc_reload_repeats_nothing(self):
+        cases = (('before', False, []),          # Killed as the reload started,
+                 ('after', False, ['resumed']),  # after it ran but before that was saved,
+                 ('before', True, []))           # and with the guard giving no answer on the passes that follow.
+        for point, guard_silent, reloads in cases:
+            with self.subTest(point=point, guard_silent=guard_silent):
+                self.setUp()
+                incident = self.confirmed_stop()
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                self.faults(**{'kill_' + point: 'reload'})
+                crashed = self.run_pass(NOW + HOUR + 60, check=False)
+                self.assertEqual(crashed.returncode, -signal.SIGKILL)
+                # Saved as resumed before the reload began: the crash cost the reload, not the resume.
+                self.assert_resume_stands(incident, 'pending')
+                self.faults(**(dict(docker_exit=1) if guard_silent else {}))
+                before = len(self.calls())
+                later = [self.run_pass(NOW + HOUR + seconds, check=False) for seconds in (360, 660, 960)]
+                self.assertEqual([result.returncode for result in later], [1 if guard_silent else 0] * 3)
+                # No later pass runs clear, resume or reload again.
+                self.assertEqual(self.commands(before), ['status'] * 3)
+                self.assertEqual(self.reloads(), reloads)
+                self.assertIn(f'incident {incident}: the pass that resumed the city ended before gc reload '
+                              'finished. The city is resumed and the resume stands; nothing is repeated. Ready '
+                              'work may take about 5 to 6 minutes to be claimed.', later[0].stderr)
+                for result in later[1:]:  # Said once.
+                    self.assertNotIn('gc reload', result.stderr)
+                self.assert_resume_stands(incident, 'interrupted')
+
+    def test_gc_reload_never_runs_unless_this_pass_saw_gc_resume_succeed(self):
+        cases = ((dict(resume_fails=True), 'gc resume did not succeed', True),
+                 (dict(suspend_fails=True), 'cursor-guard clear did not succeed', True),
+                 (dict(marker_after_clear=True), 'the guard does not report clear', True),
+                 (dict(kill_before='resume'), 'an automatic resume was interrupted', True),
+                 # The city did resume, but the pass died before it knew: a later pass does not reload for it.
+                 (dict(kill_after='resume'), 'an automatic resume was interrupted', False))
+        for fault, text, suspended in cases:
+            with self.subTest(fault=fault):
+                self.setUp()
+                incident = self.confirmed_stop()
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                self.faults(**fault)
+                self.run_pass(NOW + HOUR + 60, check=False)
+                self.faults()
+                for later in (HOUR + 360, HOUR + 660):
+                    self.run_pass(NOW + later)
+                self.assertNotIn('reload', self.commands())
+                self.assertEqual(self.reloads(), [])
+                self.assertEqual(self.stage(incident), 'owner')
+                self.assertNotIn('reload', self.state()['incidents'][incident])
+                self.assertIn(text, next(notice for notice in self.notices() if incident in notice))
+                self.assertEqual(self.suspended(), suspended)
 
     def test_owner_is_notified_through_one_function_once_per_incident(self):
         incident = self.marker()
@@ -1422,6 +1588,10 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                       section)
         self.assertIn('restart-after-rate-limit/same-account-cursor', section)
         self.assertIn('Without a valid record for its `--provider` the script reads no quota', section)
+        # Every command the script sends the factory is named, with what a failed reload means.
+        self.assertIn('`cursor-guard status`, `cursor-guard clear`, `gc resume --json` and `gc reload --json`', section)
+        self.assertIn('After a successful resume it runs `gc reload` once', section)
+        self.assertIn('the resume stands', section)
         # The rules Part 4 does not ask for are named as this script's own choices.
         self.assertIn('**Rules beyond Part 4:**', section)
         self.assertIn('Each can only leave a hold with the owner', section)
@@ -1431,12 +1601,21 @@ class RestartAfterRateLimitTest(unittest.TestCase):
     def test_script_docstring_names_each_rule_beyond_the_plan_as_its_own_choice(self):
         heading, rules = ' '.join(load_script().__doc__.split()).split('Rules beyond Part 4. ')
         self.assertIn('Rules: Part 4 of docs/plans/2026-12-25-haiku-contingency.md', heading)
+        # The reload is in the plan, and the docstring says what it can and cannot change.
+        self.assertIn('`gc resume` and one `gc reload` after a resume that succeeded', heading)
+        self.assertIn('no later pass runs clear, resume or reload again. A resume that failed gets no reload.',
+                      heading)
+        plan = (REPO / 'docs/plans/2026-12-25-haiku-contingency.md').read_text(encoding='utf-8')
+        part_4 = plan.split('\n## Part 4: Automatic restart after a rate limit\n')[1].split('\n## ')[0]
+        self.assertIn('-> clear the hold, resume the city, reload once', part_4)
+        self.assertIn('After a `gc resume` that succeeded, run `gc reload` once.', part_4)
         self.assertIn('The plan does not ask for these.', rules)
         self.assertIn('can only leave a hold with the owner, never resume one the plan keeps held', rules)
         for rule in ('Only a hold of class `cli_exit_failure` or `worker_wall_time_exceeded`, alone,',
                      'is left to the next pass',
                      'first seen more than 15 minutes after the guard recorded it',
                      '`STATE_DIR/same-account-PROVIDER`',
+                     'a time overrun of another provider\'s CLI goes to the owner on `cli`',
                      'A run under another `--provider` hands it to the owner',
                      'share one budget of two resumes',
                      'A failed or interrupted resume keeps its count and is never repeated',

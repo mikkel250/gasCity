@@ -54,6 +54,26 @@ The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a s
 
 Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the [historical suspended migration procedure](docs/evidence/suspended-profile-rollout/README.md).
 
+## Claude Code image and subscription login (H2, offline only)
+
+The `factory-claude` Docker target adds the pinned CLI. It does not activate a Claude profile or change the default Cursor image. To check the CLI without any login, network, or factory mounts:
+
+```sh
+image=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)
+(unset CLAUDE_CODE_OAUTH_TOKEN; bash infra/operator/claude-offline \
+  "$image" /opt/claude/claude --version)
+```
+
+**Owner only:** Run `claude setup-token` once in a private, unrecorded terminal, approve with the Claude subscription, and paste the printed token into a dedicated macOS Keychain entry. Do not reuse the security-audit token.
+
+```sh
+security add-generic-password -a "$USER" -s gascity-factory-claude -w
+```
+
+For an authorized launch, the launcher takes `CLAUDE_CODE_OAUTH_TOKEN` from its environment and passes only the name to Docker; leave the token in Keychain until needed. Do not put its value in commands, shell profiles, `.env`, Compose, build inputs, or run evidence. Do not dump the container environment or inspect a token-bearing container: workers and people with local Docker access can read the value while it runs. The H2 launcher is offline; H4 owns the live launch and profile wiring.
+
+**Remove or revoke:** Stop any token-bearing container, unset `CLAUDE_CODE_OAUTH_TOKEN` in any shell that loaded it, and run `security delete-generic-password -a "$USER" -s gascity-factory-claude`. That removes local access, not server-side authorization. In Claude account security settings, sign out the corresponding session if you can identify it; contact Anthropic Support to confirm revocation if it cannot be identified or the token was exposed. [Individual revocation of `setup-token` tokens is not documented](https://github.com/anthropics/claude-code/issues/119211); minting another token does not revoke the old one.
+
 ## Phase 1b batch dispatch
 
 The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above still operate single-bead pilots. Do not use the rehearsal launcher against the live factory.
@@ -206,7 +226,7 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 **Draft, not installed.** `infra/operator/restart-after-rate-limit.py` implements [Part 4 of the Haiku contingency plan](docs/plans/2026-12-25-haiku-contingency.md#part-4-automatic-restart-after-a-rate-limit). It has been tested only offline (`python3 -B infra/tests/test_restart_after_rate_limit.py`): the tests run the guard's own `status` and `clear` code over a temporary directory, with a fake `docker`, fake `gc` and fake quota sources. Do not load it against the live factory until it is qualified against the real guard and a clean restart of an interrupted task (Lane B slice 2). Until then every hold follows the manual recovery above.
 
-Each run makes one pass and exits. It reaches the factory only through `cursor-guard status`, `cursor-guard clear` and `gc resume --json`, by `docker compose exec` in the Compose project of the worktree it runs from. While the guard reports no stop it runs `status` and nothing else. When a hold first appears it reads the provider's quota once: `cursor-agent usage --json` for `--provider cursor`, or one small Haiku call for `--provider claude`. It reads quota only while the operator's same-account record (below) is in place. It clears the hold and resumes the city only if the hold was first seen within 15 minutes of the stop, that reading showed an exhausted window, the provider's reset time plus one minute has passed, a second reading from the same provider shows quota available, and the task has had fewer than two automatic resumes. It never changes the profile or model. It does not run `gc reload`, so ready work can stay unclaimed for up to about six minutes after it resumes the city ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)). That is a delay, not a failed resume; run `gc reload --json` in `/factory/city` to end it early.
+Each run makes one pass and exits. It reaches the factory only through `cursor-guard status`, `cursor-guard clear`, `gc resume --json` and `gc reload --json`, by `docker compose exec` in the Compose project of the worktree it runs from. While the guard reports no stop it runs `status` and nothing else. When a hold first appears it reads the provider's quota once: `cursor-agent usage --json` for `--provider cursor`, or one small Haiku call for `--provider claude`. It reads quota only while the operator's same-account record (below) is in place. It clears the hold and resumes the city only if the hold was first seen within 15 minutes of the stop, that reading showed an exhausted window, the provider's reset time plus one minute has passed, a second reading from the same provider shows quota available, and the task has had fewer than two automatic resumes. It never changes the profile or model. After a successful resume it runs `gc reload` once, because ready work can otherwise stay unclaimed for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)). If that reload fails, the script logs it and repeats nothing: the resume stands and work starts late. Run `gc reload --json` in `/factory/city` to end the wait early.
 
 Everything else stays held and goes to the owner, once per incident: a stop the quota data does not confirm, including a time overrun; missing or unreadable quota data; a missing, invalid or changed same-account record; a hold of any other class; an abandoned `inflight` reservation; more than one marker or incomplete evidence; unproven containment; a hold first seen more than 15 minutes after the stop, for example one the Mac slept through; a reset more than six hours away; a resume that was interrupted or failed; a task at its cap; a hold that is back after the script finished with it, as after a snapshot restore; and, on Claude, weekly usage at 75% or more. Recover those by hand as above. A handover is final: the script does not resume that hold later, even after the reset. A failed or interrupted resume still counts toward the cap and is not retried. One case waits instead: a hold the guard recorded less than a minute ago with `reaped_all: false` is left to the next pass, because the guard may still be stopping its workers.
 

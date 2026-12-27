@@ -11,7 +11,8 @@ bead to be claimed and closed.
 --recover reload          cursor-guard clear, gc resume, gc reload
 --recover resume          the control: cursor-guard clear, gc resume. It must reproduce the delay.
 --recover restart-script  infra/operator/restart-after-rate-limit.py itself, with fake quota
-                          readings and a clock moved past the reset (needs --stop exit)
+                          readings and a clock moved past the reset (needs --stop exit).
+                          It reloads after its resume, so it has the reload's time limit
 
 Evidence: docs/evidence/2026-12-27-guard-refusal-recovery.md.
 """
@@ -289,6 +290,7 @@ def recover_restart_script(city, incident):
         restart.main(args, now=reset + restart.RESET_MARGIN_SECONDS + 1)
         state = json.loads(Path(directory, 'state.json').read_text(encoding='utf-8'))
     require(state['incidents'][incident]['stage'] == 'resumed', f'the script did not resume: {state}')
+    require(state['incidents'][incident]['reload'] == 'done', f'the script did not reload: {state}')
     return issued
 
 
@@ -326,8 +328,8 @@ def rehearse(city, recover):
         require(city.observe_guard_starts(incident) >= 1, 'missing guard starts in the archived hold')
         require_no_quarantine(result['startup_health'])
         require(not city.suspended(), 'the city was suspended again')
-        if recover == 'reload':
-            require(seconds <= PROMPT_SECONDS, f'reload took {seconds:.0f}s, over {PROMPT_SECONDS}s')
+        if recover != 'resume':
+            require(seconds <= PROMPT_SECONDS, f'{recover} took {seconds:.0f}s, over {PROMPT_SECONDS}s')
         else:
             require(seconds <= CACHED_SECONDS, f'claim took {seconds:.0f}s, over {CACHED_SECONDS}s')
         if recover == 'resume':
