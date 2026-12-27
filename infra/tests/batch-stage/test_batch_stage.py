@@ -1015,6 +1015,8 @@ def ledger_order(base):
         'a judged verdict with no commit': [started, judged, dict(quality, commit=None)],
         'two verdicts': [started, judged, quality, quality],
         'a failure and a pass for one attempt': [started, judged, quality, passed],
+        'two verdicts without a judge': [started, lost, dict(unjudged, check='worker:blocked')],
+        'a verdict without a judge after a pass': [started, judged, passed, lost],
         'a launch after the verdict': [started, judged, passed, started],
         'a refused launch after the verdict': [started, judged, passed, limit],
         'judging after the verdict': [started, dict(unjudged, check='worker:blocked'), judged],
@@ -1045,7 +1047,7 @@ def ledger_order(base):
     assert gate_.judge_once() == 0
     # Prepare builds the next stage on accepted verdicts through the same check.
     beads(['v2'], v1=('closed', attempt('C1', 'red', 1)), v2=('open', attempt('C1', 'green', 1)))
-    for rows in ([started, judged, quality, passed], [started, passed], [judged, passed],
+    for rows in ([started, judged, quality, passed], [started, passed], [judged, passed], [held, judged, passed],
                  [*every(started, judged, passed, attempt='v0'), started, judged, passed]):
         write_ledger(*rows)
         prepare('pilot-implementer', expected=1)
@@ -1434,15 +1436,17 @@ def competing_gates(base):
         gate_.judge_once = fail
 
         def repair():
+            wait(lambda: len(events('hold-poll')) > polls)
             gate_.judge_once = real_judge
             seen.append(free())
             shutil.rmtree(HOLD)
 
-        person = Operator(lambda: (wait(lambda: events('hold-poll')[-1:] and free()), repair()))
+        polls = len(events('hold-poll'))
+        person = Operator(repair)
         with patched(module, write_file=write_file):
             assert gate_.decide() == 0
         assert person.held()['reason'] == 'injected 3' and published == [('incident.json', False)], published
-        assert seen[-1] is True and not broken
+        assert seen[-1] is True and not broken, 'the gate polls with gate.lock still taken'
         # A stalled process keeps the lock: each try gives up, and the gate holds with infra:lock.
         tries = len(events('infrastructure'))
         with lock.open('a') as stalled, patched(module, GATE_LOCK_LIMIT=.5):
