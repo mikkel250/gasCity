@@ -36,7 +36,7 @@ The command prints one JSON object.
 
 **Git.** Objects are read by hash through an empty scratch repository and hashed again, starting from the commit ID. The target repository's config, attributes, hooks, grafts and replace refs are never loaded. Each run uses a fresh export whose paths and blob hashes match the commit.
 
-**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 64 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths. The judge has one size limit of its own: the objects a judgement reads (the base, the parent, the test commit and the commit) may hold 8 MiB in all (`object-size`). That is more than the publisher lets four commits hold, and it bounds the judge's memory and scratch space. A suite may write 512 KiB of test events, half of what the publisher allows for its two runs.
+**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 64 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths. The judge has size limits of its own. The trusted commits a judgement reads (the base, the parent and, at green, the test commit) may hold 8 MiB of objects in all (`object-size`), and the files of each may hold 8 MiB, where a file listed many times is counted each time (`tree-size`). Both are `input:parent` or the like, and nobody is charged. The objects that only the judged commit has may hold 8 MiB too, and more is that commit's `object-size`. The two counts are kept apart so that neither verdict depends on the other's objects: a large parent cannot use up a commit's room and have its author charged, and the author of a bad commit cannot add objects until the charge falls on nobody. Each limit is more than the publisher lets four commits hold, and together they bound the judge's memory and scratch space. The limit of 1,000 files and directories is counted as a tree's entries are read, so one tree cannot list more. A suite may write 512 KiB of test events, half of what the publisher allows for its two runs.
 
 **Red**
 
@@ -118,7 +118,7 @@ These findings of the final review stay open:
 - A constant planned without a type may have any type.
 - Test names are reserved in the package under test, even for a bead whose test will be in the external test package.
 - A scratch or tool path that holds a double quote still breaks the command that runs each test binary. A space is fine.
-- All the objects of one judgement may hold 8 MiB. The publisher has no such limit, but four commits it accepts hold less.
+- The trusted commits of one judgement may hold 8 MiB of objects, and so may the judged commit's own. The publisher has no such limit, but four commits it accepts hold less.
 - `judge.py` and its test module are long single files.
 
 ## Running it on the host

@@ -1334,6 +1334,42 @@ class PublisherRules(JudgeCase):
         parent = self.repo.commit([CHAIN.beads['C2'][0]], files)
         self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent', 'object-size: the commits hold more than',
                      'infrastructure')
+        # One file of 64 KiB, listed 200 times, is a few small objects and 12.5 MiB in every export.
+        blob = self.repo.git('hash-object', '-w', '--stdin', data=b'x' * 65535 + b'\n')
+        parent = self.with_tree(CHAIN.beads['C2'][0], ''.join(f'100644 blob {blob}\t{n:03}.txt\n' for n in range(200)))
+        self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent', 'tree-size: the files hold more than',
+                     'infrastructure')
+
+    def test_commit_is_charged_for_its_own_objects_and_not_for_its_parents(self):
+        start, limit = CHAIN.beads['C2'][0], bead_judge.STORE_LIMIT
+
+        def held(commit):
+            listed = ''.join(line[:40] + '\n' for line in self.repo.git('rev-list', '--objects', commit).splitlines())
+            return sum(map(int, self.repo.git('cat-file', '--batch-check=%(objectsize)', data=listed.encode()).split()))
+        files = {f'notes/{n:03}.txt': f'{n:03}\n'.encode() * 15000 for n in range((limit - 8192 - held(start)) // 60000)}
+        parent = self.repo.commit([start], files)
+        # One more file, with the tree that lists it, the root tree and the commit, leaves the parent about 100 bytes:
+        # less than any object of a commit on it.
+        added = sum(int(self.repo.git('cat-file', '-s', parent + name)) for name in ('', '^{tree}', ':notes')) + len('100644 last.txt') + 21
+        parent = self.repo.commit([parent], {'notes/last.txt': b'x\n' * ((limit - 100 - held(parent) - added) // 2)})
+        self.assertIn(limit - held(parent), (100, 101))
+        test = fixture_test('C2') + b'\n// ' + b'x' * 60000 + b'\n'
+        verdict = self.red('C2', test, parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+        # Nor does a large commit on a large parent move the charge for its own fault to nobody.
+        self.refused(self.red('C2', test + b'\nvar  _ = 1\n', parent=parent), 'red:format')
+        # The judge reads a commit's trees before it knows the commit's files. Alone, these hold more than the limit.
+        _, red, _ = CHAIN.beads['C2']
+        blob = self.repo.git('hash-object', '-w', '--stdin', data=b'x\n')
+        trees = [self.repo.git('mktree', data=f'100644 blob {blob}\t{n:03}{"x" * 65000}\n'.encode()) for n in range(limit // 65000 + 1)]
+        commit = self.with_tree(red, ''.join(f'040000 tree {tree}\t{n:03}\n' for n, tree in enumerate(trees)))
+        self.refused(self.judge('C2', 'green', commit), 'green:object-size', 'the commits hold more than')
+
+    def with_tree(self, parent, listing, name='notes'):
+        """Commit, on the parent, its files and a directory with this listing."""
+        tree = self.repo.git('mktree', data=listing.encode())
+        root = self.repo.git('ls-tree', parent) + f'\n040000 tree {tree}\t{name}\n'
+        return self.repo.git('commit-tree', self.repo.git('mktree', data=root.encode()), '-p', parent, data=b'Many\n')
 
     def test_tree_that_repeats_a_directory_is_refused(self):
         # Three small objects name 40,000 files.
@@ -1344,6 +1380,17 @@ class PublisherRules(JudgeCase):
             tree = self.repo.git('mktree', data=''.join(f'040000 tree {tree}\t{n:03}\n' for n in range(200)).encode())
         listing = self.repo.git('ls-tree', red) + f'\n040000 tree {tree}\tdeep\n'
         commit = self.repo.git('commit-tree', self.repo.git('mktree', data=listing.encode()), '-p', red, data=b'Many\n')
+        self.refused(self.judge('C2', 'green', commit), 'green:tree-size')
+        # So does one small tree. With the root, its files and the directory, the first commit has exactly the limit.
+        rest = bead_judge.TREE_LIMIT - 2 - len(self.repo.git('ls-tree', red).splitlines())
+        for count, rule in ((rest, 'scope'), (rest + 1, 'tree-size')):
+            with self.subTest(files=count):
+                commit = self.with_tree(red, ''.join(f'100644 blob {blob}\t{n:04}\n' for n in range(count)))
+                self.refused(self.judge('C2', 'green', commit), f'green:{rule}')
+        # A directory counts when it is listed, before it is read. These are too deep to read.
+        for _ in range(16):
+            tree = self.repo.git('mktree', data=f'040000 tree {tree}\tdeep\n'.encode())
+        commit = self.with_tree(red, ''.join(f'040000 tree {tree}\t{n:04}\n' for n in range(1100)))
         self.refused(self.judge('C2', 'green', commit), 'green:tree-size')
 
     def test_malformed_commit_is_refused(self):
@@ -1459,6 +1506,10 @@ class Inputs(JudgeCase):
             ('unlisted-symbol', produce('type Tally struct{}'), "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
             ('accent-in-a-test-name', self.plan(lambda plan: plan['beads'][1]['red'].update(tests=['TestCaf\u00e9'])),
              'is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'),
+            ('typed-constant', produce('const Width int = 4', ['Width']), 'C2: the bead judge cannot tell the typed constant'),
+            # C1 passed both stages under this plan, and then no C2 commit could: its parent held the name.
+            ('test-name-of-an-earlier-bead', produce('type TestCatalogC1 struct{}', ['TestCatalogC1']),
+             "C2: produces cannot declare 'TestCatalogC1', which is the name of a planned test"),
         ):
             with self.subTest(name):
                 self.infrastructure('input:plan', reason, plan=plan)
@@ -1506,10 +1557,6 @@ class Inputs(JudgeCase):
         def change(plan):
             for bead in plan['beads']:
                 for item in bead['produces'] + bead['consumes']:
-            ('typed-constant', produce('const Width int = 4', ['Width']), 'C2: the bead judge cannot tell the typed constant'),
-            # C1 passed both stages under this plan, and then no C2 commit could: its parent held the name.
-            ('test-name-of-an-earlier-bead', produce('type TestCatalogC1 struct{}', ['TestCatalogC1']),
-             "C2: produces cannot declare 'TestCatalogC1', which is the name of a planned test"),
                     if 'readRecords' in item['declaration']:
                         item['declaration'] = 'func readRecords(input nowhere.Reader) ([]string, error)'
         self.infrastructure('infra:gosource', plan=self.plan(change))

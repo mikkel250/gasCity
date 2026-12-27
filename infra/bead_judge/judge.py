@@ -32,8 +32,9 @@ EXIT = {'pass': 0, 'quality': 10, 'infrastructure': 3}
 SHA = re.compile(r'[0-9a-f]{40}')
 # The publisher refuses larger or empty objects, and anything but ASCII text.
 OBJECT_LIMIT = 64 * 1024
-# All the objects one judgement reads may hold this much: more than the publisher lets four commits hold.
-# It bounds the judge's memory, and the size of each of its exports.
+# The trusted commits one judgement reads may hold this much in all: more than the publisher lets four commits
+# hold. So may the objects that only the judged commit has, and so may the files of one trusted commit, where a
+# file listed many times is counted each time. That bounds the judge's memory and the size of each of its exports.
 STORE_LIMIT = 8 * 1024 * 1024
 # Far more files and directories than a Catalog commit has. One tree listed many times is counted each time.
 TREE_LIMIT = 1000
@@ -249,7 +250,7 @@ class ObjectStore:
                     'GIT_TERMINAL_PROMPT': '0', 'GIT_NO_LAZY_FETCH': '1'}
         # The reader borrows the target's objects. The checker holds copies whose hashes were checked.
         self.reader, self.checker = work / 'objects.git', work / 'checked.git'
-        self.work, self.loaded, self.size, self.until = work, {}, 0, until
+        self.work, self.loaded, self.size, self.until = work, {}, {False: 0, True: 0}, until
         for repo in (self.reader, self.checker):
             self.git(work, 'init', '--bare', '--template=', '--object-format=sha1', '-q', str(repo))
         (self.reader / 'objects/info').mkdir(exist_ok=True)
@@ -259,8 +260,13 @@ class ObjectStore:
         return run_tool(['git', *args], check='input:git', refusals=refusals, cwd=cwd, env=self.env, seconds=30,
                         limit=16 * OUTPUT_LIMIT, stdin=stdin, until=self.until)
 
-    def read(self, kind, oids, refuse):
-        """Return {ID: bytes}. An object over the publisher's limit is refused before it is read."""
+    def read(self, kind, oids, refuse, judged):
+        """Return {ID: bytes}. An object over the publisher's limit is refused before it is read.
+
+        The trusted commits are read first, so an object first read for the judged commit is its own.
+        Those are counted apart. A shared count would charge the author when a large parent left no room,
+        or, were that infrastructure, let the author of a bad commit add objects until nobody was charged.
+        """
         wanted = sorted(set(oids) - self.loaded.keys())
         if wanted:
             request = ''.join(f'{oid}\n' for oid in wanted).encode()
@@ -271,8 +277,8 @@ class ObjectStore:
                     raise Infrastructure('input:git', f'{oid} is not a readable {kind}')
                 if not 0 < int(parts[2]) <= OBJECT_LIMIT:
                     refuse('object-size', f'{kind} {oid} is {parts[2]} bytes; the limit is 1 to {OBJECT_LIMIT}')
-                self.size += int(parts[2])
-            if self.size > STORE_LIMIT:
+                self.size[judged] += int(parts[2])
+            if self.size[judged] > STORE_LIMIT:
                 refuse('object-size', f'the commits hold more than {STORE_LIMIT} bytes in all')
             batch = self.git(self.reader, 'cat-file', '--batch', stdin=request)[1]
             for oid, line in zip(wanted, sizes, strict=True):
@@ -395,7 +401,7 @@ class Judge:
 
     def commit(self, oid, owner):
         refuse = self.refuser(owner)
-        raw = self.store.read('commit', [oid], refuse)[oid]
+        raw = self.store.read('commit', [oid], refuse, owner == 'commit')[oid]
         header = re.match(rb'tree ([0-9a-f]{40})\n((?:parent [0-9a-f]{40}\n)*)author ', raw)
         if not header:
             refuse('git-object', 'malformed commit')
@@ -406,10 +412,11 @@ class Judge:
         while pending:
             prefix, tree, depth = pending.pop()
             walked += 1
-            if walked + len(commit.entries) > TREE_LIMIT:
-                refuse('tree-size', f'the commit has more than {TREE_LIMIT} files and directories')
-            raw = self.store.read('tree', [tree], refuse)[tree] if depth <= 16 else b'too deep'
+            raw = self.store.read('tree', [tree], refuse, owner == 'commit')[tree] if depth <= 16 else b'too deep'
             while raw:
+                # Counted before each entry is kept, because one tree may list them all.
+                if walked + len(pending) + len(commit.entries) >= TREE_LIMIT:
+                    refuse('tree-size', f'the commit has more than {TREE_LIMIT} files and directories')
                 match = re.match(rb'([0-7]{5,6}) ([^\0/]+)\0(.{20})', raw, re.S)
                 if not match:
                     refuse('git-object', f'malformed tree {tree}')
@@ -432,8 +439,11 @@ class Judge:
                 refuse('file-mode', f'{path!r} is not a regular non-executable file (mode {mode})')
             if not preflight.PRINTABLE.fullmatch(path):
                 refuse('text', f'the path {path!r} is not plain ASCII text')
-        blobs = self.store.read('blob', [oid for _, oid in commit.entries.values()], refuse)
+        blobs = self.store.read('blob', [oid for _, oid in commit.entries.values()], refuse, commit.owner == 'commit')
         commit.files = {path: blobs[oid] for path, (_, oid) in commit.entries.items()}
+        # The judged commit differs from a trusted one only in the bead's few files, so it needs no limit of its own.
+        if commit.owner != 'commit' and sum(map(len, commit.files.values())) > STORE_LIMIT:
+            refuse('tree-size', f'the files hold more than {STORE_LIMIT} bytes in all')
         for path, content in sorted(commit.files.items()):
             if UNPUBLISHABLE.search(content):
                 refuse('text', f'{path!r} is not plain ASCII text')
