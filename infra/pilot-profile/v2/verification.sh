@@ -1,0 +1,120 @@
+# Sourced only by pilot-run. Everything here reads the image's one active profile.
+gate_pack=/opt/factory/pilot-gates
+profile_path=/opt/factory/profiles/active.json
+judging=(/opt/factory/bead_judge /opt/factory/planner)
+formulas=(catalog-batch-{5,6,7,8} catalog-cli catalog-whitespace)
+
+profile_identity() (
+    cd "$city" && python3 -I "$tools/validate-profile.py"
+)
+
+record_matches_profile() {
+    jq -es --argjson identity "$1" '
+        length == 1 and (.[0] | type == "object" and (. + $identity == .))' >/dev/null
+}
+
+# Hash an explicit set of pilot inputs, not runtime files or worker output: the launcher, the
+# guard, both gates, the judging module with every file it ships, the formulas and the profile.
+# A missing, unreadable or unexpected input fails closed.
+config_hash() (
+    cd "$city" || return 1
+    local file stray files=(city.toml pack.toml
+        agents/pilot-{test-author,implementer}/{agent.toml,prompt.md}
+        "$tools"/{check,flat-test.go,pilot-run,pilot-batch,verification.sh,cursor-guard,batch-stage}
+        "$tools"/{superpowers-revision,catalog-v1.json,validate-profile.py}
+        "$profile_path" "$gate_pack"/pack.toml "$gate_pack"/assets/pilot/check-{red,green,batch}
+        /opt/factory/skills/test-driven-development/{SKILL.md,writing-good-tests.md}
+        /opt/factory/skills/verification-before-completion/SKILL.md)
+    for file in "${formulas[@]}"; do
+        files+=("$gate_pack/formulas/$file.formula.toml")
+    done
+    # The judging module is hashed whole, so a file added to it later cannot go unnoticed.
+    stray=$(find "${judging[@]}" ! -type f ! -type d -print -quit) || return 1
+    [[ -z $stray ]] || { printf 'invalid config input: %s\n' "$stray" >&2; return 1; }
+    while IFS= read -r -d '' file; do
+        files+=("$file")
+    done < <(find "${judging[@]}" -type f -print0 | LC_ALL=C sort -z)
+    for file in "${files[@]}"; do
+        [[ -f $file && ! -L $file ]] || { printf 'invalid config input: %s\n' "$file" >&2; return 1; }
+    done
+    [[ -f /opt/factory/bead_judge/judge.py && -f /opt/factory/planner/preflight.py ]] || return 1
+    sha256sum -- "${files[@]}" | sha256sum | cut -d ' ' -f 1
+)
+
+# An existing volume is not silently migrated. Refuse to prepare or cook a
+# workflow with other gate paths or other worker instructions.
+layout_matches() {
+    local file expected
+    for file in agents/pilot-{test-author,implementer}/prompt.md; do
+        cmp -s -- "/opt/factory/city-template/$file" "$city/$file" ||
+            { printf 'city template mismatch: %s\n' "$file" >&2; return 1; }
+    done
+    expected=$(printf '%s\n' "${formulas[@]}" | jq -Rn --arg pack "$gate_pack" \
+        '[inputs | [., $pack + "/formulas/" + . + ".formula.toml"]] | sort') || return 1
+    gc_city formula list --json | jq -e --argjson expected "$expected" '
+        .ok and ([.formulas[] | select(.name | test("\\Acatalog-")) | [.name, .source]] | sort) == $expected' >/dev/null ||
+        { printf 'pilot formulas do not resolve to the protected pack\n' >&2; return 1; }
+}
+
+require_layout() {
+    layout_matches || fail "protected pilot layout not in use; no workflow dispatched"
+}
+
+manifest_matches_config() {
+    jq -es --arg run "$id" --arg hash "$1" '
+        length == 1 and (.[0] | .run == $run and .config_sha256 == $hash)' "$dir/manifest.json" >/dev/null
+}
+
+main_ref() {
+    git -C "$repo" show-ref --verify --hash refs/heads/main
+}
+
+sha256_of() {
+    local sum
+    sum=$(sha256sum -- "$1") || return 1
+    printf '%s\n' "${sum%% *}"
+}
+
+# What a launch binds, read from the prepared manifest: the base, the task or the plan hash and
+# bead order, and the manifest's own hash (gate-audit.md F10).
+launch_binding() {
+    local manifest_hash
+    manifest_hash=$(sha256_of "$dir/manifest.json") || return 1
+    jq -ces --arg hash "$manifest_hash" 'select(length == 1) | .[0] |
+        select((.base | strings | test("\\A[0-9a-f]{40}\\z"))) |
+        {base, manifest_sha256: $hash} +
+        if .kind == "batch" then
+            select((.plan_sha256 | strings | test("\\A[0-9a-f]{64}\\z")) and (.beads | arrays | length > 0)) |
+            {plan_sha256, beads}
+        else {task: (.task // "whitespace")} end' "$dir/manifest.json"
+}
+
+verify_completion() {
+    local snapshot expected_hash main hash identity binding
+    snapshot=$(jq -ces --arg run "$id" '
+        select(length == 1) | .[0].pre_launch | objects |
+        select(.run == $run and (.main | strings | test("\\A[0-9a-f]{40}\\z")) and
+            (.config_sha256 | strings | test("\\A[0-9a-f]{64}\\z")) and
+            (.manifest_sha256 | strings | test("\\A[0-9a-f]{64}\\z")))' "$dir/dispatch.json") ||
+        die "missing or invalid pre-launch snapshot for $id; status shows unverified workflow state"
+    expected_hash=$(jq -er .config_sha256 <<<"$snapshot")
+    binding=$(launch_binding) || die "missing or invalid manifest for $id"
+    jq -e --argjson binding "$binding" '. + $binding == .' <<<"$snapshot" >/dev/null ||
+        die "manifest changed since launch for $id (base, task, plan hash, bead order or another field)"
+    if jq -e 'has("plan_sha256")' <<<"$binding" >/dev/null; then
+        hash=$(sha256_of "$dir/plan.json") || die "could not read the stored plan for $id"
+        jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$snapshot" >/dev/null ||
+            die "stored plan changed since launch for $id"
+    fi
+    manifest_matches_config "$expected_hash" || die "prepared config_sha256 disagrees with launch snapshot for $id"
+    main=$(main_ref) || die "could not read current refs/heads/main for $id"
+    jq -e --arg main "$main" '.main == $main' <<<"$snapshot" >/dev/null ||
+        die "main changed since launch for $id (found $main)"
+    identity=$(profile_identity) || die "could not validate current pilot profile for $id"
+    record_matches_profile "$identity" <<<"$snapshot" || die "profile changed since launch or snapshot is invalid for $id"
+    record_matches_profile "$identity" < "$dir/manifest.json" || die "prepared profile disagrees with launch snapshot for $id"
+    hash=$(config_hash) || die "could not compute current config_sha256 for $id"
+    jq -e --arg hash "$hash" '.config_sha256 == $hash' <<<"$snapshot" >/dev/null ||
+        die "configuration changed since launch for $id (expected $expected_hash, found $hash)"
+    layout_matches || die "protected pilot layout no longer in use for $id"
+}

@@ -1,0 +1,530 @@
+#!/bin/bash
+set -euo pipefail
+
+city=${PILOT_CITY:-/factory/city}
+repo=${PILOT_REPO:-/factory/pilot}
+runs=${PILOT_RUNS:-/factory/pilot-runs}
+tools=${PILOT_TOOLS:-/opt/factory/pilot-workflow}
+formula=catalog-whitespace
+catalog="$tools/catalog-v1.json"
+spec=/opt/factory/planner/specs/catalog-batch-v1.md
+
+fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
+die() { printf 'pilot-run: %s\n' "$1" >&2; exit "${2:-3}"; }
+gc_city() { (cd "$city" && gc "$@"); }
+
+source "$tools/verification.sh"
+
+# The guard and the worker CLI behind it are the ones the active profile names.
+guard() { "$(jq -er '.provider.command | select(type == "string" and startswith("/"))' "$profile_path")" "$@"; }
+planner() {
+    local module=$1
+    shift
+    python3 -I -c 'import sys; sys.path.insert(0, "/opt/factory"); from planner.'"$module"' import main; main()' "$@"
+}
+batch() { python3 -I "$tools/pilot-batch" "$@"; }
+is_batch() { jq -e '.kind == "batch"' "$dir/manifest.json" >/dev/null; }
+
+install_config() {
+    local template=/opt/factory/city-template file staged
+    local files=(agents/pilot-{test-author,implementer}/{agent.toml,prompt.md})
+    for file in "${files[@]}"; do
+        if [[ -e $city/$file ]] && ! cmp -s -- "$template/$file" "$city/$file"; then
+            fail "live file differs: $city/$file; merge it before installing"
+        fi
+    done
+    staged=$(mktemp "$city/.pilot-city.XXXXXXXX")
+    if ! awk '
+        /^[[:space:]]*\[/ { workspace = ($0 ~ /^[[:space:]]*\[workspace\][[:space:]]*$/) }
+        workspace && /^[[:space:]]*max_active_sessions[[:space:]]*=/ {
+            if ($0 !~ /^[[:space:]]*max_active_sessions[[:space:]]*=[[:space:]]*[12][[:space:]]*$/) exit 1
+            ++seen
+            sub(/1[[:space:]]*$/, "2")
+        }
+        { print }
+        END { if (seen != 1) exit 1 }
+    ' "$city/city.toml" > "$staged"; then
+        rm -f -- "$staged"
+        fail "expected the bootstrap workspace session cap of 1 or 2 in city.toml"
+    fi
+    for file in "${files[@]}"; do
+        [[ ! -e $city/$file ]] || continue
+        install -D -m 0644 "$template/$file" "$city/$file"
+    done
+    if cmp -s -- "$staged" "$city/city.toml"; then
+        rm -f -- "$staged"
+    else
+        chmod --reference="$city/city.toml" "$staged"
+        mv -- "$staged" "$city/city.toml"
+    fi
+    gc_city reload --timeout 45s
+    for formula in "${formulas[@]}"; do
+        gc_city formula show "$formula"
+    done
+}
+
+# prepare --plan FILE [--trial REASON]: an accepted schema 2 plan becomes a run directory with the
+# plan, its context packs, an empty ledger and, last, the manifest that makes it launchable.
+prepare_batch() {
+    local plan=$1 trial=$2 base plan_hash count attempts earlier identity hash dir id
+    base=$(jq -er .base "$catalog")
+    [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
+        fail "the pilot repository does not have base $base"
+    require_layout
+    identity=$(profile_identity) || fail "could not validate pilot profile"
+    hash=$(config_hash) || fail "could not compute prepared config_sha256"
+    mkdir -p "$runs"
+    # Not a local: the exit trap removes it after a refusal, when this function has gone.
+    staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
+    trap 'rm -rf -- "$staged"' EXIT
+    # Read the plan once: every later step sees these bytes.
+    cat -- "$plan" > "$staged/plan.json" || fail "cannot read the plan: $plan"
+    mkdir "$staged/checkout"
+    git -C "$repo" archive "$base" | tar -xf - -C "$staged/checkout"
+    # The planner's own checks again, on this base; they also render the workers' context packs.
+    planner render_packs --checkout "$staged/checkout" --spec "$spec" --output "$staged/packs" "$staged/plan.json" ||
+        fail "the plan did not pass preflight; nothing was prepared"
+    rm -rf -- "$staged/checkout"
+    jq -e --arg base "$base" '.base_commit == $base' "$staged/plan.json" >/dev/null ||
+        fail "the plan is not on base $base"
+    plan_hash=$(sha256_of "$staged/plan.json")
+    count=$(jq -er '.beads | length' "$staged/plan.json")
+    formula=catalog-batch-$count
+    gc_city formula show "$formula" >/dev/null || fail "no protected formula for $count beads"
+    attempts=$(jq -er '.max_attempts_per_step' "$profile_path")
+    earlier=$(batch exhausted "$runs" "$plan_hash" "$attempts") || fail "could not read the earlier runs of this plan"
+    if [[ -n $earlier && -z $trial ]]; then
+        fail "plan $plan_hash already used every attempt of a step in $(tr '\n' ' ' <<<"$earlier")" \
+            "without a pass. Change the plan, or repeat it on purpose with --trial REASON"
+    fi
+    chmod 0444 "$staged/plan.json"
+    : > "$staged/ledger.jsonl"
+    dir=$(mktemp -d "$runs/run-XXXXXXXX")
+    id=${dir##*/}
+    mv -- "$staged/plan.json" "$staged/packs" "$staged/ledger.jsonl" "$dir/"
+    jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg plan "$plan_hash" \
+        --arg trial "$trial" --argjson beads "$(jq -c '[.beads[].id]' "$dir/plan.json")" \
+        --arg city_version "$(gc version)" --arg provider_version "$(guard --version)" \
+        --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        '$identity + {schema: 1, kind: "batch", run: $run, base: $base, formula: $formula, beads: $beads,
+          plan_sha256: $plan, config_sha256: $config, gas_city: $city_version, worker_cli: $provider_version,
+          trial: (if $trial == "" then null else $trial end), prepared_at: $time}' > "$dir/.manifest.tmp"
+    mv "$dir/.manifest.tmp" "$dir/manifest.json"
+    printf '%s\n' "$id"
+}
+
+prepare() {
+    local ref=refs/heads/main base dir id hash identity task=whitespace plan= trial=
+    if [[ ${1:-} == --plan ]]; then
+        [[ $# == 2 || ($# == 4 && $3 == --trial && -n $4) ]] || fail "expected --plan FILE [--trial REASON]"
+        plan=$2 trial=${4:-}
+        prepare_batch "$plan" "$trial"
+        return
+    fi
+    if [[ ${1:-} == --task ]]; then
+        [[ $# -ge 2 ]] || fail "expected --task whitespace|help|quiet"
+        task=$2
+        shift 2
+        case "$task" in
+            whitespace) ;;
+            help|quiet) formula=catalog-cli ;;
+            *) fail "unknown catalog task: $task" ;;
+        esac
+        ref=$(jq -er .base "$catalog")
+    fi
+    [[ $# -le 1 ]] || fail "prepare takes at most one base ref"
+    ref=${1:-$ref}
+    base=$(git -C "$repo" rev-parse --verify --end-of-options "$ref^{commit}")
+    require_layout
+    identity=$(profile_identity) || fail "could not validate pilot profile"
+    gc_city formula show "$formula" >/dev/null
+    hash=$(config_hash) || fail "could not compute prepared config_sha256"
+    mkdir -p "$runs"
+    dir=$(mktemp -d "$runs/run-XXXXXXXX")
+    id=${dir##*/}
+    mkdir "$dir/artifacts"
+    # An interrupted prepare leaves an inspectable directory but no launchable manifest.
+    git -C "$repo" worktree add -b "pilot/$id/tests" "$dir/tests" "$base" >&2
+    git -C "$repo" worktree add -b "pilot/$id/implementation" "$dir/implementation" "$base" >&2
+    jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg task "$task" \
+        --arg city_version "$(gc version)" --arg provider_version "$(guard --version)" \
+        --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+        '$identity + {run: $run, base: $base, formula: $formula, task: $task, config_sha256: $config, gas_city: $city_version,
+          worker_cli: $provider_version,
+          risk: "routine", reason: "one-file change with a deterministic CLI oracle", prepared_at: $time}' \
+        > "$dir/.manifest.tmp"
+    mv "$dir/.manifest.tmp" "$dir/manifest.json"
+    printf '%s\n' "$id"
+}
+
+use_run() {
+    [[ $# == 1 && $1 =~ ^run-[a-zA-Z0-9]+$ ]] || fail "supply the printed run ID"
+    id=$1
+    dir="$runs/$id"
+    [[ -f $dir/manifest.json ]] || fail "no prepared run at $dir"
+}
+
+launch() {
+    local prior root hash main identity task binding bead
+    local -a task_vars=()
+    use_run "$@"
+    exec 9>"$runs/launch.lock"
+    flock -n 9 || fail "launch already in progress"
+    [[ ! -e $dir/dispatch.json ]] || fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
+    # Do not enqueue a fresh pilot while the model route is active or held.
+    guard_state="$city/.gc/runtime/cursor-guard"
+    [[ ! -e $guard_state/hold && ! -e $guard_state/inflight ]] ||
+        fail "guard active or held; no pilot dispatched"
+    formula=$(jq -er .formula "$dir/manifest.json")
+    task=$(jq -er 'if .kind == "batch" then "batch" else .task // "whitespace" end' "$dir/manifest.json")
+    case "$formula:$task" in
+        catalog-whitespace:whitespace) ;;
+        catalog-batch-[5-8]:batch)
+            # The formula is fixed by the bead count. The plan supplies only these values.
+            task_vars=(--var "plan_sha256=$(jq -er .plan_sha256 "$dir/manifest.json")")
+            while IFS= read -r bead; do
+                task_vars+=(--var "bead_$((${#task_vars[@]} / 2))=$bead")
+            done < <(jq -er '.beads[]' "$dir/manifest.json")
+            [[ ${#task_vars[@]} == $((2 * ${formula##*-} + 2)) ]] ||
+                fail "the manifest does not list ${formula##*-} beads"
+            ;;
+        catalog-cli:help|catalog-cli:quiet)
+            local brief assertion
+            brief=$(jq -er --arg t "$task" '.tasks[$t].brief' "$catalog")
+            assertion=$(jq -er --arg t "$task" '.tasks[$t] | "\(.test): \(.example); use t.Fatalf with the marker \(.marker) and observed values on mismatch"' "$catalog")
+            task_vars=(--var "task=$task" --var "brief=$brief" --var "assertion=$assertion")
+            ;;
+        *) fail "unexpected formula/task in manifest: $formula/$task" ;;
+    esac
+    shopt -s nullglob
+    for prior in "$runs"/run-*/dispatch.json; do
+        root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$prior") ||
+            fail "unconfirmed earlier launch in $prior; reconcile it before launching again"
+        gc_city bd show "$root" --json | jq -e '.[0].status == "closed"' >/dev/null ||
+            fail "earlier workflow $root is still open or unreadable"
+    done
+    # Capture an exclusive lower-bound event cursor before cook so wait can
+    # replay a completion that lands between launch and subscription.
+    events_after=$(gc_city events --seq) || fail "could not read events cursor before launch"
+    events_after=$(printf '%s' "$events_after" | tr -d '[:space:]')
+    [[ $events_after =~ ^[0-9]+$ ]] || fail "events cursor before launch was not a seq: $events_after"
+    identity=$(profile_identity) || fail "could not validate pilot profile"
+    record_matches_profile "$identity" < "$dir/manifest.json" ||
+        fail "profile changed since prepare (or invalid manifest); prepare a new run"
+    hash=$(config_hash) || fail "could not compute current config_sha256"
+    manifest_matches_config "$hash" ||
+        fail "configuration changed since prepare; prepare a new run"
+    require_layout
+    main=$(main_ref) || fail "could not read refs/heads/main before launch"
+    binding=$(launch_binding) || fail "invalid manifest; prepare a new run"
+    # Record an unconfirmed dispatch before cook. Ambiguous/partial cook must
+    # leave this snapshot and no confirmed root, so no new launch can follow it.
+    jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after" \
+        --argjson identity "$identity" --argjson binding "$binding" \
+        '{events_after:$seq, pre_launch:($identity + $binding + {run:$run, main:$main, config_sha256:$hash})}' \
+        > "$dir/dispatch.json.tmp"
+    mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
+    if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
+        ! jq -es --arg formula "$formula" --slurpfile dispatch "$dir/dispatch.json" 'select(length == 1) | .[0] |
+            select(.ok == true and .mode == "cook" and .formula == $formula and
+                (.root_id | type == "string" and length > 0) and .id_mapping[$formula] == .root_id) |
+            . + $dispatch[0] + {workflow_id: .root_id}' "$dir/cook.json" > "$dir/dispatch.json.tmp"; then
+        rm -f -- "$dir/dispatch.json.tmp"
+        fail "launch did not confirm success; inspect the dispatch record before attempting another run"
+    fi
+    root=$(jq -er .workflow_id "$dir/dispatch.json.tmp")
+    mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
+    # Retain the legacy cursor file for inspecting runs with an older helper.
+    printf '%s\n' "$events_after" > "$dir/.events-after.tmp"
+    mv -- "$dir/.events-after.tmp" "$dir/events-after"
+    printf 'Run: %s\nWorkflow bead: %s\nEvents after: %s\n' "$id" "$root" "$events_after"
+    # The run directory is writable by workers. This copy lets completion be checked against the launch.
+    printf 'Launch snapshot (keep a copy outside the container):\n%s\n' "$(jq -cS .pre_launch "$dir/dispatch.json")"
+}
+
+status() {
+    local stage
+    use_run "$@"
+    root=$(jq -er '.workflow_id' "$dir/dispatch.json") || fail "no confirmed workflow ID"
+    gc_city bd show "$root" --json |
+        jq -r '.[] | "Workflow \(.id): \(.status) (\(.metadata["gc.outcome"] // "pending"))"'
+    gc_city bd list --all --limit 0 --metadata-field "gc.root_bead_id=$root" --json |
+        jq -r '.[] | [.id, .status, (.metadata["gc.outcome"] // "-"), .title] | @tsv'
+    for stage in red green; do
+        if [[ -f $dir/artifacts/$stage.json ]]; then
+            jq -r '"\(.stage): \(.result) — \(.reason // .commit)"' "$dir/artifacts/$stage.json"
+        fi
+    done
+    if is_batch; then
+        batch report "$dir" || die "could not read the batch records of $id"
+    else
+        printf 'Artifacts: %s/artifacts\n' "$dir"
+    fi
+}
+
+# report RUN: every attempt of a batch and its verdict, from the ledger.
+report() {
+    use_run "$@"
+    is_batch || fail "report is for a batch run; use status"
+    batch report "$dir" || die "could not read the batch records of $id"
+}
+
+# verify RUN: rerun the judging rules on every accepted commit and print the approved chain.
+verify() {
+    local state
+    use_run "$@"
+    is_batch || fail "verify is for a batch run; use review"
+    root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$dir/dispatch.json") ||
+        fail "no confirmed workflow ID"
+    state=$(workflow_resolution "$root") || die "could not read workflow bead $root"
+    [[ $state != open ]] || fail "workflow has not passed"
+    # main, config_sha256, the profile and the manifest must be what the launch recorded.
+    verify_completion
+    [[ $state == pass ]] || fail "workflow has not passed"
+    batch verify "$dir" || die "the accepted commits of $id did not verify; no approved chain"
+}
+
+review() {
+    local state base commit
+    use_run "$@"
+    ! is_batch || fail "review is for a single-bead run; use verify"
+    root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$dir/dispatch.json") ||
+        fail "no confirmed workflow ID"
+    state=$(workflow_resolution "$root") || die "could not read workflow bead $root"
+    [[ $state != open ]] || fail "workflow has not passed"
+    verify_completion
+    [[ $state == pass ]] || fail "workflow has not passed"
+    base=$(jq -er '.base' "$dir/manifest.json")
+    commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
+        fail "no passing green result"
+    printf 'Verified commit: %s\nLocal review only; nothing was published.\n' "$commit"
+    git -C "$repo" --no-pager diff "$base" "$commit" --
+}
+
+# Authoritative workflow resolution for wait. Prints: open | pass | <non-pass outcome>
+workflow_resolution() {
+    local json
+    json=$(gc_city bd show "$1" --json) || return 3
+    jq -er --arg root "$1" --arg run "$id" '
+        if type != "array" or length != 1 then
+            error("unreadable bead")
+        else
+            .[0] |
+            if type != "object" or (.id | type) != "string" or .id != $root then
+                error("bead id mismatch")
+            elif (.metadata | type) != "object" then
+                error("invalid bead metadata")
+            elif .metadata["gc.kind"] != "workflow" or .metadata["gc.var.run"] != $run then
+                error("bead is not this run workflow root")
+            elif (.status | type) != "string" or (.status | length) == 0 then
+                error("invalid bead status")
+            elif .metadata["gc.outcome"] != null and
+                ((.metadata["gc.outcome"] | type) != "string" or (.metadata["gc.outcome"] | length) == 0) then
+                error("invalid bead outcome")
+            elif .status != "closed" then
+                "open"
+            else
+                (.metadata["gc.outcome"] // "fail")
+            end
+        end
+    ' <<<"$json"
+}
+
+# Exit 0 only for closed pass with a passing green gate and intact snapshot.
+# Exit 1 for closed non-pass with intact snapshot. Exit 3 for invalid state.
+# Returns 1 (without exiting) when still open so the caller can wait.
+settle_wait() {
+    local state=$1
+    [[ $state != open ]] || return 1
+    verify_completion
+    case "$state" in
+        pass)
+            if is_batch; then
+                batch chain "$dir" >/dev/null ||
+                    die "workflow $root reports pass but the ledger lacks an accepted commit for every stage"
+                printf 'Run %s: pass (workflow %s)\n' "$id" "$root"
+                exit 0
+            fi
+            if [[ -f $dir/artifacts/green.json ]] &&
+                jq -e '.result == "pass"' "$dir/artifacts/green.json" >/dev/null 2>&1; then
+                printf 'Run %s: pass (workflow %s)\n' "$id" "$root"
+                exit 0
+            fi
+            die "workflow $root reports pass but green gate artifact is missing or not pass"
+            ;;
+        *)
+            printf 'Run %s: %s (workflow %s)\n' "$id" "$state" "$root"
+            exit 1
+            ;;
+    esac
+}
+
+# Accept positive Go-style durations using ASCII units. Sum truncated component
+# nanoseconds as Go does, rejecting even positive text that would become zero.
+valid_wait_timeout() {
+    [[ $1 =~ ^([0-9]+([.][0-9]+)?(ns|us|ms|s|m|h))+$ ]] || return 1
+    LC_ALL=C awk -v duration="$1" 'BEGIN {
+        scale["ns"]=1; scale["us"]=1000; scale["ms"]=1000000
+        scale["s"]=1000000000; scale["m"]=60000000000; scale["h"]=3600000000000
+        total=0
+        while (match(duration, /^[0-9]+([.][0-9]+)?/)) {
+            value=substr(duration, 1, RLENGTH)+0
+            duration=substr(duration, RLENGTH+1)
+            match(duration, /^[a-z]+/)
+            total+=int(value*scale[substr(duration, 1, RLENGTH)])
+            duration=substr(duration, RLENGTH+1)
+        }
+        exit !(total >= 1)
+    }'
+}
+
+# Called on every exit, including a signal delivered only to the waiter PID.
+# The watcher is an exec-ed direct child, not a foreground gc_city subshell.
+cleanup_wait() {
+    if [[ -n ${pause_pid:-} ]]; then
+        kill -TERM "$pause_pid" 2>/dev/null || true
+        pause_pid=
+    fi
+    if [[ -n ${watch_pid:-} ]]; then
+        kill -TERM "$watch_pid" 2>/dev/null || true
+        wait "$watch_pid" 2>/dev/null || true
+        watch_pid=
+    fi
+    if [[ -n ${watch_dir:-} ]]; then
+        rm -f -- "$watch_dir/events" "$watch_dir/error"
+        rmdir -- "$watch_dir"
+    fi
+}
+
+# Say once what holds the seat: a hold, or a reservation past its deadline. A frozen or killed
+# guard cannot report its own overrun, and nothing else bounds its worker.
+guard_notice() {
+    local markers id
+    markers=$(guard status 2>/dev/null) || true
+    while IFS= read -r id; do
+        [[ " ${noticed:-} " == *" hold:$id "* ]] || printf 'pilot-run: the worker route is held (incident %s); %s\n' \
+            "$id" 'see "Guard recovery" in PILOT_RUNBOOK.md' >&2
+        noticed="${noticed:-} hold:$id"
+    done < <(jq -r '.markers[]? | select(.guard == "hold") | .id // "unreadable"' <<<"$markers" 2>/dev/null)
+    id=$(jq -r '[.markers[]? | select(.guard == "inflight" and .overdue == true) | .id][0] // empty' \
+        <<<"$markers" 2>/dev/null) || id=
+    # The guard needs up to 20 s after the deadline to stop its worker; three sightings outlast that.
+    if [[ -n $id && $id == "${overdue_id:-}" ]]; then
+        overdue_count=$((overdue_count + 1))
+    else
+        overdue_id=$id overdue_count=$((${#id} > 0))
+    fi
+    if [[ -n $id && $overdue_count -ge 3 && " ${noticed:-} " != *" overdue:$id "* ]]; then
+        printf 'pilot-run: reservation %s is overdue: its guard is frozen or gone and its worker is not bounded; %s\n' \
+            "$id" 'restart the container (see "Restart recovery" in PILOT_RUNBOOK.md)' >&2
+        noticed="${noticed:-} overdue:$id"
+    fi
+}
+
+wait_run() {
+    local timeout=30m cursor state watch_status watch_out err watch_dir= watch_pid= pause_pid= finished=
+    local noticed= overdue_id= overdue_count=0
+    id=
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --timeout)
+                [[ $# -ge 2 && -n $2 ]] || die "wait --timeout requires a duration (for example 30m)"
+                timeout=$2
+                shift 2
+                ;;
+            -*)
+                die "unknown wait option: $1"
+                ;;
+            *)
+                [[ -z $id ]] || die "usage: pilot-run wait RUN_ID [--timeout DURATION]"
+                id=$1
+                shift
+                ;;
+        esac
+    done
+    [[ -n $id ]] || die "usage: pilot-run wait RUN_ID [--timeout DURATION]"
+    valid_wait_timeout "$timeout" || die "wait --timeout must be a positive duration (for example 30m or 1.5s)"
+    [[ $id =~ ^run-[a-zA-Z0-9]+$ ]] || die "supply the printed run ID"
+    dir=$runs/$id
+    [[ -f $dir/manifest.json ]] || die "no prepared run at $dir"
+    [[ -f $dir/dispatch.json ]] || die "no dispatch.json for $id; launch first or reconcile"
+    root=$(jq -er '.workflow_id | select(type == "string" and length > 0)' "$dir/dispatch.json" 2>/dev/null) ||
+        die "malformed or missing workflow_id in $dir/dispatch.json"
+
+    trap cleanup_wait EXIT
+    trap 'die "wait interrupted"' INT TERM
+
+    state=$(workflow_resolution "$root") || die "could not read workflow bead $root"
+    settle_wait "$state" || true
+
+    if cursor=$(jq -er '.events_after | select(type == "number" or (type == "string" and test("^[0-9]+$")))' \
+        "$dir/dispatch.json" 2>/dev/null); then
+        :
+    elif [[ -f $dir/events-after ]]; then
+        cursor=$(tr -d '[:space:]' <"$dir/events-after")
+        [[ $cursor =~ ^[0-9]+$ ]] || die "malformed events-after cursor for $id"
+    else
+        # Legacy runs: bracket cursor capture with authoritative reads. A close
+        # at/before this exclusive cursor must settle before we subscribe.
+        cursor=$(gc_city events --seq) || die "could not read events cursor"
+        cursor=$(printf '%s' "$cursor" | tr -d '[:space:]')
+        [[ $cursor =~ ^[0-9]+$ ]] || die "events cursor was not a seq: $cursor"
+        state=$(workflow_resolution "$root") || die "could not read workflow bead $root after cursor"
+        settle_wait "$state" || true
+    fi
+    [[ $cursor =~ ^[0-9]+$ ]] || die "malformed events cursor for $id"
+
+    watch_dir=$(mktemp -d "${TMPDIR:-/tmp}/pilot-wait.XXXXXXXX") || die "could not create watch temp directory"
+    watch_status=0
+    (cd "$city" && exec gc events --watch --timeout "$timeout" --after "$cursor" \
+        --type bead.closed \
+        --payload-match "bead.id=$root" \
+        --payload-match bead.metadata.gc.kind=workflow \
+        --payload-match "bead.metadata.gc.var.run=$id") >"$watch_dir/events" 2>"$watch_dir/error" &
+    watch_pid=$!
+    # Unlike a synchronous foreground command, wait is interrupted immediately
+    # by our traps, which terminate/reap the child and remove its private files.
+    # Between looks at the guard, the same wait covers the watcher and a short sleep.
+    while [[ $finished != "$watch_pid" ]]; do
+        guard_notice
+        sleep "${PILOT_WAIT_POLL:-10}" &
+        pause_pid=$!
+        watch_status=0
+        wait -n -p finished "$watch_pid" "$pause_pid" || watch_status=$?
+        kill -TERM "$pause_pid" 2>/dev/null || true
+        wait "$pause_pid" 2>/dev/null || true
+        pause_pid=
+    done
+    watch_pid=
+    watch_out=$(<"$watch_dir/events")
+    if [[ $watch_status -ne 0 ]]; then
+        err=$(tr '\n' ' ' <"$watch_dir/error" 2>/dev/null || true)
+        die "events watch failed${err:+: $err}"
+    fi
+
+    # Event lines are a wake signal only; authoritative bead + gate state decides.
+    state=$(workflow_resolution "$root") || die "could not read workflow bead $root after events"
+    if settle_wait "$state"; then
+        :
+    fi
+    if [[ -z $watch_out ]]; then
+        printf 'pilot-run: timed out waiting for workflow %s (run %s) after %s\n' \
+            "$root" "$id" "$timeout" >&2
+        exit 2
+    fi
+    die "received a matching event for $id but workflow $root is still open"
+}
+
+action=${1:-}
+[[ $# == 0 ]] || shift
+case "$action" in
+    install-config) [[ $# == 0 ]] || fail "install-config takes no arguments"; install_config ;;
+    prepare) prepare "$@" ;;
+    launch) launch "$@" ;;
+    status) status "$@" ;;
+    review) review "$@" ;;
+    report) report "$@" ;;
+    verify) verify "$@" ;;
+    wait) wait_run "$@" ;;
+    *) fail "usage: pilot-run {install-config|prepare [--task whitespace|help|quiet] [base-ref]|prepare --plan FILE [--trial REASON]|launch RUN|status RUN|wait RUN [--timeout DURATION]|review RUN|report RUN|verify RUN}" ;;
+esac
