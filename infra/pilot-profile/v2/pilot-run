@@ -5,7 +5,7 @@ city=${PILOT_CITY:-/factory/city}
 repo=${PILOT_REPO:-/factory/pilot}
 runs=${PILOT_RUNS:-/factory/pilot-runs}
 tools=${PILOT_TOOLS:-/opt/factory/pilot-workflow}
-formula=catalog-whitespace
+formula='catalog-whitespace'
 catalog="$tools/catalog-v1.json"
 spec=/opt/factory/planner/specs/catalog-batch-v1.md
 
@@ -13,6 +13,7 @@ fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
 die() { printf 'pilot-run: %s\n' "$1" >&2; exit "${2:-3}"; }
 gc_city() { (cd "$city" && gc "$@"); }
 
+# shellcheck source-path=SCRIPTDIR source=verification.sh
 source "$tools/verification.sh"
 
 # The guard and the worker CLI behind it are the ones the active profile names.
@@ -114,7 +115,7 @@ prepare_batch() {
 }
 
 prepare() {
-    local ref=refs/heads/main base dir id hash identity task=whitespace plan= trial=
+    local ref=refs/heads/main base dir id hash identity task=whitespace plan='' trial=''
     if [[ ${1:-} == --plan ]]; then
         [[ $# == 2 || ($# == 4 && $3 == --trial && -n $4) ]] || fail "expected --plan FILE [--trial REASON]"
         plan=$2 trial=${4:-}
@@ -127,7 +128,7 @@ prepare() {
         shift 2
         case "$task" in
             whitespace) ;;
-            help|quiet) formula=catalog-cli ;;
+            help|quiet) formula='catalog-cli' ;;
             *) fail "unknown catalog task: $task" ;;
         esac
         ref=$(jq -er .base "$catalog")
@@ -420,8 +421,8 @@ guard_notice() {
 }
 
 wait_run() {
-    local timeout=30m cursor state watch_status watch_out err watch_dir= watch_pid= pause_pid= finished=
-    local noticed= overdue_id= overdue_count=0
+    local timeout=30m cursor state watch_status watch_out err watch_dir='' watch_pid='' pause_pid='' finished=''
+    local noticed='' overdue_id='' overdue_count=0
     id=
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -487,7 +488,8 @@ wait_run() {
     while [[ ${finished:-} != "$watch_pid" ]]; do
         guard_notice
         if [[ -z $pause_pid ]]; then
-            sleep "${PILOT_WAIT_POLL:-10}" </dev/null >/dev/null 2>&1 &
+            # Its output goes nowhere, so a sleep that outlives this command holds no pipe of the caller open.
+            sleep "${PILOT_WAIT_POLL:-10}" >/dev/null 2>&1 &
             pause_pid=$!
         fi
         watch_status=0

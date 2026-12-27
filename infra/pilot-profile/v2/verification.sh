@@ -1,4 +1,7 @@
-# Sourced only by pilot-run. Everything here reads the image's one active profile.
+# shellcheck shell=bash
+# Sourced only by pilot-run, which sets city, tools, repo, id and dir.
+# Everything here reads the image's one active profile.
+# shellcheck disable=SC2154
 gate_pack=/opt/factory/pilot-gates
 profile_path=/opt/factory/profiles/active.json
 judging=(/opt/factory/bead_judge /opt/factory/planner)

@@ -39,7 +39,11 @@ put() {
 put 0755 pilot-workflow infra/experimental/cursor-guard infra/pilot-workflow/{batch-stage,check} "$v2"/{pilot-run,pilot-batch}
 put 0644 pilot-workflow infra/pilot-workflow/flat-test.go "$v2"/{verification.sh,validate-profile.py}
 put 0644 bead_judge infra/bead_judge/*
-put 0644 planner $(find infra/planner -maxdepth 1 -type f)
+planner=()
+while IFS= read -r file; do
+    planner+=("$file")
+done < <(find infra/planner -maxdepth 1 -type f)
+put 0644 planner "${planner[@]}"
 put 0644 planner/specs infra/planner/specs/*
 put 0644 pilot-gates/formulas "$v2"/formulas/*.formula.toml
 put 0755 pilot-gates/assets/pilot "$v2"/assets/pilot/check-batch
