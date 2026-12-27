@@ -56,7 +56,7 @@ Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pil
 
 ## Phase 1b batch dispatch
 
-The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above still operate single-bead pilots. Do not use the rehearsal launcher against the live factory.
+The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; on the current factory the commands above still operate single-bead pilots. The [batch image](#batch-image-build-install-and-roll-back) that runs a plan natively is built and rehearsed offline but not installed. Do not use the rehearsal launcher against the live factory.
 
 Before an unattended batch, verify the approved manifest and base, native red and green gates, per-bead attempt and worker wall-time limits, the one-seat and workflow limits, and the stop/recovery steps below. The fake-edit timeout and `pilot-run wait --timeout` do not enforce worker wall time. Run the [gate canaries](#gate-canaries) before live dispatch. Live acceptance also needs the external oracle and a host-side integration and publishing path that stops at an open PR.
 
@@ -65,6 +65,14 @@ Follow [charter §9](gas_city_software_factory_setup_brief.md#9-failure-handling
 - The test author can add public tests in the test stage. The implementer chooses how to implement within the bead's `Files`; neither role changes accepted tests, the spec, the plan, factory configuration, or the bead queue.
 - The planner can split, deduplicate, or propose fix and integration beads within the approved scope. Keep replacement lineage and the existing attempt budget. Stop the bead and its dependents when the qualified gate policy says to stop; do not create a new bead to repeat the same work with a fresh budget.
 - Escalate changes to an approved spec, accepted tests, gates or profiles to the owner, along with any operator hard stop. On a provider or quota error, stop dispatch and preserve the evidence; do not switch models or providers. Follow the separate acknowledgement and recovery steps below before any resume.
+
+Who decides what during a batch:
+
+> **Workers decide** how to do the work inside their bead's `Files` or test file. They never edit accepted tests, the spec, the plan, gates or factory config, and never create beads.
+> **The planner decides** how to split an approved spec into beads, their order and their `Files`. It can't add scope.
+> **The factory retries** a quality failure once per step, and infrastructure failures within the gate's own limit. It never changes a model or a limit to get a pass.
+> **The batch stops for the operator** on a provider or quota error, a wall-time overrun, a gate that can't reach a verdict, or a change to `main` or the config hash.
+> **The batch stops for the owner** when a bead fails a step twice, and for any change to the spec, accepted tests, gates or profile. The `AGENTS.md` hard stops always apply.
 
 ### Plan a batch
 
@@ -84,6 +92,69 @@ python3 infra/planner/runner.py \
 Use the login volume of the [current factory](FACTORY_SETUP.md#current-factory). Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
 
 The runner retries once, and only when the answer is not valid JSON or fails preflight. After a timeout, a nonzero CLI exit, a wrong reported model or a non-login key source, keep the output directory, treat it as a provider failure and don't rerun to get past it. If the live planner is refused twice, the [roadmap fallback](docs/plans/frontier/roadmap-phase-1b.md#what-can-wait) is the hand-written plan, and the planner build item stays open.
+
+### Batch image: build, install and roll back
+
+**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas, the worker prompts, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
+
+```sh
+bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
+IMAGE=sha256:IMAGE_ID
+python3 -B infra/tests/test_pilot_profile_v2.py
+infra/tests/pilot-run-v2-wait.sh "$IMAGE"
+infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
+python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-full
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-single
+```
+
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+
+**Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/composer-pilot-v2.json`. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
+
+**Roll back** by selecting the previous project name and image ID in `compose.yaml` again, as recorded in the [current factory](FACTORY_SETUP.md#current-factory) history. First `gc suspend --json` in the batch factory, let `pilot-run wait` settle or record the open run, and keep that project's volumes as evidence. Never start the old image on volumes the batch image prepared, or the reverse: each refuses the other's layout.
+
+### Run a batch
+
+On a factory running the batch image, with an accepted plan from [Plan a batch](#plan-a-batch):
+
+```sh
+RUN=$(docker compose exec -T city pilot-run prepare --plan /dev/stdin < plan.json)
+docker compose exec -T city pilot-run launch "$RUN" | tee "launch-$RUN.txt"   # keep this file on the host
+docker compose exec -T city pilot-run wait "$RUN" --timeout 55m
+docker compose exec -T city pilot-run report "$RUN"
+docker compose exec -T city pilot-run verify "$RUN" > "approved-chain-$RUN.json"
+```
+
+- `prepare` reruns the planner's preflight on base `2aff2b21b6a5fb9d9b192013db169ab83738b9b6`, stores the plan read-only with its SHA-256 and renders the workers' context packs. It prepares nothing for a plan that fails preflight or names another base. If an earlier run of the same plan used both attempts of a step without a pass, it refuses; change the plan, or repeat it on purpose with `--trial 'REASON'`, which the manifest records. The formula is chosen by bead count (5 to 8); a plan never adds or edits one.
+- `launch` prints the launch snapshot: base, plan hash, bead order, the manifest's own hash, `main`, `config_sha256` and the profile identity. Workers can write the run directory, so the copy you keep outside the container is the record to compare against.
+- `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, `main`, profile, `config_sha256` or formula layout). Rerun it after a timeout; it is safe to repeat. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).
+- `report` lists every attempt with its verdict, launches and times, from the ledger. `status` adds the workflow's beads.
+- `verify` makes the same snapshot checks, runs the judging rules again on every accepted commit, writes the results to a new `verify-*.json` in the run directory without touching the ledger, and prints the [approved chain](infra/publisher/README.md) only if all pass. Exit 3 means no chain: do not publish.
+
+`config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the six formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.
+
+### Guard recovery
+
+A batch holds when a worker overruns its 30-minute wall time, the worker CLI exits with an error, a gate cannot reach a verdict after its retries, or the same attempt is relaunched a third time. No attempt is spent. `pilot-run wait` names the incident.
+
+1. In `/factory/city`, run `/opt/factory/pilot-workflow/cursor-guard status` and read each marker. Preserve the evidence listed under [Worker-only guard](#worker-only-guard-stop-recover-or-roll-back), plus the run's `ledger.jsonl` and `stage.log`. Find and fix the cause first; on a provider or quota error, do not switch models.
+2. If any marker is an `inflight` reservation, or a guard incident without `reaped_all: true`, do [Restart recovery](#restart-recovery) first. A gate hold (`class: gate_infrastructure`) or an incident with `reaped_all: true` needs no restart.
+3. Run `cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` for each marker, and check that `status` reports `clear`.
+4. Run `gc resume --json`, then `gc reload --json`. Do not skip the reload: `gc resume` does not wake the controller, which can go on using the empty work list it cached while suspended for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)).
+5. Run `pilot-run wait` on the **original** run again. The same attempt relaunches on a clean tree; after a gate hold, the commit already submitted is judged with no new worker. If nothing is claimed, wait at least six minutes before treating it as a fault.
+
+### Restart recovery
+
+Restart the container when `pilot-run wait` reports an overdue reservation (the guard is frozen or was killed, so nothing bounds its worker), when a hold has `reaped_all: false`, or when an `inflight` marker remains with no guard behind it. A restart is the only proof that no worker process survives.
+
+1. In `/factory/city`, run `gc suspend --json` and verify `.city.suspended == true` in `.gc/runtime/suspension-state.json`.
+2. Record `cursor-guard status`, then run `docker compose restart city` and wait for the city to answer. Check that the suspension held and that the marker's `incarnation` is no longer the container's; for an `inflight` reservation, `status` then shows `overdue: true`.
+3. Continue with steps 3 to 5 of [Guard recovery](#guard-recovery). `clear` is refused before the restart and accepted after it.
+
+A commit submitted before the restart is still judged. An interrupted gate is rerun by Gas City and replays or judges from the ledger. The interrupted attempt is not spent and gets a clean tree. These paths are rehearsed offline by the `restarts`, `overrun`, `guard-killed` and `two-holds` cases of the [batch rehearsal](infra/tests/catalog-batch/README.md#lane-b-batch-rehearsal-prepare-and-gate).
 
 ### Gate canaries
 

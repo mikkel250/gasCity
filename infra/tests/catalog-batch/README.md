@@ -148,6 +148,23 @@ The numbers are the qualification tests in [`lane-b-design.md`](../../../docs/pl
 | `two-holds` | 21 | The guard's deadline arrives while a gate is failing: one hold, the worker tree is dead, the overrun and the gate's failure are both on record, nothing is judged or launched, and after clearing the same commit passes |
 | `full` | 18, 22 | C1 to C6 with an undeclared file at C3 green and a missing manifest at C1 red: prepare picks the one unblocked bead of twelve, and 12 stages are accepted from 13 launches |
 
+### The built image
+
+The cases above mount the programs under test into a rehearsal image. Two more take the batch factory image built by [`infra/pilot-profile/v2/build-image.sh`](../../pilot-profile/v2/build-image.sh) and drive it only through `pilot-run`, as the operator would. Nothing under test is mounted: only the fake Cursor and, for the batch, its reference changes. They run only when named, and apart from the other cases:
+
+```sh
+IMAGE=$(bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2)
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-full
+```
+
+| Case | Test | What must happen |
+| --- | --- | --- |
+| `installed-full` | 18, 22 | `prepare --plan` refuses a plan that fails preflight and one on another base, leaving nothing behind, then stores the approved plan read-only with its hash. `launch` prints a snapshot binding base, plan hash, bead order and the manifest's hash. `wait` reports an overdue reservation while the guard is frozen, and not before. C1 to C6 pass with an undeclared file at C3 green and a missing manifest at C1 red: 12 stages from 13 launches. `report` counts them. `verify` rejudges the twelve commits into a separate file and prints the approved chain; with a ledger that names an unchanged commit as C6 green it prints none. A changed base, bead order, plan hash, manifest or `main` is refused with exit 3, and accepted again once restored. A plan with an exhausted step is refused without `--trial REASON` |
+| `installed-single` | – | The single-bead `help` pilot through the same guard and profile: prepare, launch, wait and review pass, and a changed task in the manifest is refused |
+
+Two smaller checks run against the same image: [`pilot-run-v2-wait.sh`](../pilot-run-v2-wait.sh) repeats a workflow that closes while `wait` is looking at the guard, and [`pilot-run-v2-config-hash.sh`](../pilot-run-v2-config-hash.sh) changes each file `config_sha256` must cover.
+
 ### What only the offline suites cover
 
 `infra/tests/batch-stage/run` drives `batch-stage` alone, with real Git and stand-ins for Gas City and the judge. Four things can't be forced through a real city, so they are checked only there or in `infra/tests/cursor-guard/run`:
