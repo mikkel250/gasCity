@@ -438,16 +438,15 @@ func launch() error {
 	// The input is a pipe, which the program cannot rewind.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	reports := json.NewEncoder(conn)
-	asked := time.Now()
+	// The first process answers when it has told the host and started the case's
+	// timer. That timer has run for no longer than this wait.
+	if err := conn.SetReadDeadline(time.Now().Add(ackWait)); err != nil {
+		return err
+	}
 	if err := reports.Encode(starting{Starting: true}); err != nil {
 		return err
 	}
-	// The first process answers when it has told the host and started the case's
-	// timer. The time since `asked` is no less than that timer has run.
-	if err := conn.SetReadDeadline(asked.Add(ackWait)); err != nil {
-		return err
-	}
-	if answer, err := in.ReadByte(); err != nil || answer != ack || time.Since(asked) > ackWait {
+	if answer, err := in.ReadByte(); err != nil || answer != ack {
 		if err := reports.Encode(ending{Unasked: true}); err != nil {
 			return err
 		}
