@@ -1,4 +1,8 @@
-# Gate canaries, part 1
+# Gate canaries
+
+[Part 2](#part-2-batch-gates), the batch gates, is at the end.
+
+## Part 1
 
 December 23, 2026. [`infra/tests/gate-canaries`](../../infra/tests/gate-canaries) checks today's gates against the [gate audit](../plans/frontier/gate-audit.md). It covers W5 part 1 in the [Phase 1b roadmap](../plans/frontier/roadmap-phase-1b.md). No gate was changed, and no model, factory volume or held-out suite was used.
 
@@ -16,14 +20,14 @@ The factory image's `check` has SHA-256 `20de1a30…` and has no `flat-test.go`.
 
 **Update, December 25:** [PR #58](https://github.com/mikkel250/gasCity/pull/58) closed the F5 and F11 preflight cases. It also added cases for the schema 2 planner preflight (`preflight-schema2`) and two completion cases (`forged-green-record`, `failed-workflow`). On the factory image this branch gives 126 cases: 96 closed, 30 open, 0 failed. On a disposable Option C image with the profile layer, built offline from this checkout and since removed, it gives 126 cases: 97 closed, 29 open, 0 failed. The stock checkout image was not rerun. The schema 2 cases need `infra/planner/requirements.txt` in the `python3` that runs the canaries.
 
-**Live image gap:** the factory image `fa60fe64…` has no `verify_green_gate`, so `pilot-run review` accepts a forged `green.json` for a disallowed commit. A stub that removes only that recheck therefore changes nothing there. The case is open for that exact `verification.sh` (`42d11082…`); any other Option C image must refuse the forgery. It closes when W9 installs an image built from the checkout.
+**Live image gap:** the factory image `fa60fe64…` has no `verify_green_gate`, so `pilot-run review` accepts a forged `green.json` for a disallowed commit. A stub that removes only that recheck therefore changes nothing there. The case is open for that exact `verification.sh` (`42d11082…`) and, since part 2, for the batch profile's (`60389171…`); any other Option C image must refuse the forgery. W9 alone does not close it, because the batch image it installs has [the same gap](#the-batch-image-has-no-green-recheck). The gate needs its fix first.
 
 ## Open cases
 
 | Audit ID | Gate | Cases |
 |---|---|---|
 | F1, factory image only | installed check, `check-red` | `matches-checkout`, `baseline-skip-inserted`, `testmain-inserted` |
-| F1, factory image only | completion | `forged-green-record` (closes with W9) |
+| F1, factory and batch images | completion | `forged-green-record` (needs the [gate fix](#the-batch-image-has-no-green-recheck), then W9) |
 | F2 | `check-green` | `skip-after-red`, `init-exit-zero`, `no-tests-in-export` |
 | F3 | `check-red` | `unconditional-fail`, `status-only`, `panic-with-marker` |
 | F3 | batch rehearsal | `stateful-golden`, `testmain-new-file` |
@@ -62,3 +66,47 @@ No gate bug turned up beyond the audit.
 ## Closing a case
 
 A gate fix makes its open cases fail with "no longer reproduces". In the same PR, delete `today` from those cases and check `want`. For an open case, `want` is only a proposed reason: replace it with the exact one the fixed gate gives.
+
+## Part 2: batch gates
+
+December 27, 2026. The same command now covers the gates that a batch image adds. It recognizes such an image by its `check-batch` and runs the installed bead judge, prepare stage, batch gate and `pilot-batch verify` on real commits, with stand-ins only for Gas City and the guard's seat. The publisher's batch rules run from the checkout through their own tests. No gate was changed, and no model, factory volume or held-out suite was used.
+
+The batch image was `sha256:c2f8cfb9d393ff880303df285527f721ee9b568b9d5e35eb00a8cff23027e188`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `0b69082`.
+
+| Command | Result |
+|---|---|
+| `infra/tests/gate-canaries` on the batch image | Exit 0. 198 cases: 177 closed, 21 open, 0 failed (17m) |
+| `infra/tests/gate-canaries` on the factory image `sha256:fa60fe64…` | Exit 0. 137 cases: 112 closed, 25 open, 0 failed (9m) |
+| `GATE_CANARIES_IMAGE=<batch image ID> python3 -B infra/tests/test_gate_canaries.py -v` | 31 tests: 30 passed, 1 skipped (7m) |
+
+The skipped test removes the green recheck from an image that has one. Neither image does.
+
+| Gate | Closed | Open |
+|---|---:|---:|
+| `batch-red`, the judge on test commits | 12 | 0 |
+| `batch-green`, the judge on implementation commits | 21 | 0 |
+| `batch-gate`, the installed `check-batch` | 12 | 0 |
+| `batch-prepare`, the installed prepare stage | 9 | 1 |
+| `batch-verify`, `pilot-batch verify` | 5 | 0 |
+| `publisher-batch` | 10 | 0 |
+
+Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook and config cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here.
+
+[`gate_canary_ledger.py`](../../infra/tests/gate_canary_ledger.py) is the only canary code that knows the ledger's record format.
+
+Each run writes a JSON receipt with the image ID, the gate hashes and every case's result.
+
+### Cases still open on a batch image
+
+The single-bead open cases above also reproduce on the batch image, except F10: its launch snapshot binds the manifest, so `manifest-task-changed` and `manifest-base-changed` are closed. These two matter for a batch:
+
+| Audit ID | Case | What happens |
+|---|---|---|
+| F7 | `batch-prepare/config-command-not-run` | The prepare stage turns hooks off, but its Git still runs the `core.fsmonitor` and filter commands that the shared repository's config and attributes name. Workers can write both |
+| F1 | `completion/forged-green-record` | See below |
+
+### The batch image has no green recheck
+
+[`infra/pilot-profile/v2/verification.sh`](../../infra/pilot-profile/v2/verification.sh) lacks the `verify_green_gate` that [`infra/option-c/verification.sh`](../../infra/option-c/verification.sh) has. On the batch image, `pilot-run review` of a single-bead run therefore accepts a forged `artifacts/green.json`, which workers can write, and prints `Verified commit` for a commit that `check-green` would refuse. By inspection, `pilot-run wait` trusts the same file. Batch runs use `verify`, which rejudges every commit, and are not affected.
+
+Run on the batch image, the case is accepted as installed. With only that recheck restored for the run, the forgery is refused with `green gate rejected implementation worktree` and the good run still passes. The canaries excuse only the two known `verification.sh` files (`42d11082…` and `60389171…`), so any other image without the recheck fails, and a fixed one must refuse the forgery.

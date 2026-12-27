@@ -178,7 +178,7 @@ A commit submitted before the restart is still judged. An interrupted gate is re
 
 ### Gate canaries
 
-Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes. An image without batch gates takes about five minutes; a batch image (one with `check-batch`) takes __BATCH_TIME__:
+Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes. On a busy ten-core host, an image without batch gates took five to nine minutes and a batch image (one with `check-batch`) about 17:
 
 ```sh
 infra/tests/gate-canaries sha256:IMAGE_ID
