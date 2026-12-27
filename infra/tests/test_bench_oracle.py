@@ -38,6 +38,7 @@ HASHES = {'schema', 'result', 'image', 'base', 'candidate', 'suite_sha256', 'tre
 PROGRAM = r'''package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
@@ -241,10 +242,14 @@ func main() {
 		if err != nil {
 			os.Exit(3)
 		}
-		conn.Read(make([]byte, 1))
+		// The byte that came with the pipes, then the case's header line. What the runner sends after
+		// those is its answer, so the wait below is for that and not for a byte of the header.
+		sent := bufio.NewReader(conn)
+		sent.ReadByte()
+		sent.ReadString('\n')
 		answered := func() { // says it is starting the program, and waits for the runner's answer
 			conn.Write([]byte("{\"starting\":true}\n"))
-			conn.Read(make([]byte, 1))
+			sent.ReadByte()
 		}
 		switch append(os.Args, "")[2] {
 		case "starting": // is gone once it is answered
@@ -1868,8 +1873,12 @@ class DockerCanaries(unittest.TestCase):
         self.assertEqual(sorted(started), sorted(
             ['exec', '-d', '--user', '65534:65534', name, '/oracle/benchrun', 'launch'] for name in names))
         # Nothing else is asked of Docker about a case container: its result comes over the attached client.
-        asked = {argv[0] for argv in map(lambda path: path.read_text().split('\0'), log.glob('*.argv'))}
-        self.assertEqual(asked, {'create', 'start', 'exec', 'inspect', 'rm'})
+        # The one listing is the search for what earlier runs left, and it names nothing of this run.
+        asked = [path.read_text().split('\0') for path in log.glob('*.argv')]
+        self.assertEqual({argv[0] for argv in asked}, {'ps', 'create', 'start', 'exec', 'inspect', 'rm'})
+        self.assertEqual([argv for argv in asked if argv[0] == 'ps'], [[
+            'ps', '-a', '--filter', 'label=org.gascity.oracle.pid', '--format',
+            '{{.Names}}\t{{.Label "org.gascity.oracle.pid"}}\t{{.CreatedAt}}']])
 
     def test_a_program_cannot_keep_its_input_in_a_file(self):
         gen = {'repeat': 3000, 'seed': 5, 'block': ['{t} RECV AB-{r%900+100} {i}']}
