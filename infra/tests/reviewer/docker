@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Fake `docker` for the reviewer tests. Plays a reviewer container; calls no model.
+
+REVIEWER_FAKE_DIR holds `scenario.json`, a list with one step per review call:
+{"lines": [stdout lines], "stderr": "", "exit": 0, "sleep": 0}. The fake
+records every argument list in `calls.jsonl` and each prompt it was given in
+`prompt-<n>.txt`.
+"""
+import csv
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+state = Path(os.environ['REVIEWER_FAKE_DIR'])
+argv = sys.argv[1:]
+with open(state / 'calls.jsonl', 'a', encoding='utf-8') as calls:
+    calls.write(json.dumps(argv) + '\n')
+settings = json.loads((state / 'settings.json').read_text()) if (state / 'settings.json').exists() else {}
+
+if argv[:2] == ['rm', '-f']:
+    if settings.get('rm_fails'):
+        print('Error response from daemon: cannot remove container', file=sys.stderr)
+        raise SystemExit(1)
+    # The container ran with --rm, so it is already gone.
+    print(f'Error response from daemon: No such container: {argv[2]}', file=sys.stderr)
+    raise SystemExit(1)
+if argv[0] != 'run':
+    raise SystemExit(f'fake docker: unexpected command {argv[0]}')
+if argv[-1] == '--version':
+    print(settings.get('version', '2026.12.01-fake'))
+    sys.stderr.write(settings.get('version_stderr', ''))
+    raise SystemExit(settings.get('version_exit', 0))
+
+prompt = None
+for index, value in enumerate(argv):
+    if value == '--mount':
+        fields = next(csv.reader([argv[index + 1]]))
+        if 'dst=/packet/prompt.txt' in fields:
+            source = next(field[4:] for field in fields if field.startswith('src='))
+            prompt = Path(source).read_text(encoding='utf-8')
+steps = json.loads((state / 'scenario.json').read_text())
+number = len(list(state.glob('prompt-*.txt'))) + 1
+(state / f'prompt-{number}.txt').write_text(prompt if prompt is not None else '', encoding='utf-8')
+step = steps[number - 1]
+for line in step.get('lines', []):
+    print(line, flush=True)
+sys.stderr.write(step.get('stderr', ''))
+sys.stderr.flush()
+time.sleep(step.get('sleep', 0))  # after the output: a CLI can report an error and then hang
+raise SystemExit(step.get('exit', 0))

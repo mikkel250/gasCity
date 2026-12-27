@@ -431,6 +431,8 @@ Use `MAX_FINDINGS = 8`. Tune wording only on the dev corpus. A changed prompt is
 
 `repro` may be `null`. Its `exit`, `stdout` and `stderr` are the **expected** results, in the oracle's case format. Confidence accepts only 50, 75 or 100.
 
+The runner does not accept every well-formed answer as a clean review. A review that marks every requirement `not_shown` is not clean and goes to a person, and a review whose stream reports any tool use is rejected. Raw sandbox output stays out of failure records, because it can carry oracle material; a record keeps the exit status and a fixed reason.
+
 ### 4.4 Deterministic post-processing
 
 The model does not issue a verdict. The script does, in this order:
@@ -440,8 +442,8 @@ The model does not issue a verdict. The script does, in this order:
 3. Check each `quote` as an exact substring of the named packet file. Drop the finding if it is absent, and count the drop.
 4. Run each `repro` against the candidate in the oracle sandbox. Mark it `reproduced` when actual output differs from the stated expectation, or `not_reproduced` when it matches. A `not_reproduced` finding is dropped to advisory. Reproduction shows what the code does. Whether the expectation follows from the spec still needs triage.
 5. Raise `Routine` to `Complex` when `specific_fix` is empty (§10).
-6. Request changes on any remaining P0, or any P1 with confidence of at least 75 (§10).
-7. Give every finding a disposition: `fixed`, `declined` with a reason, or `advisory`.
+6. Request changes on any remaining P0, or any P1 with confidence of at least 75 (§10). If nothing requests changes but a requirement is `not_met` and no remaining finding names it, return `cannot_review` and flag for a human.
+7. Give every finding a disposition: `fixed`, `declined` with a reason, or `advisory`. A surviving P0 or P1 is `pending` until triage and the fix round record one.
 
 ### 4.5 Fix round
 
