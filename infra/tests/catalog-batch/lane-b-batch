@@ -42,7 +42,7 @@ CLAUDE_SINGLE_BEAD_WORKER = ROOT / 'infra/tests/claude-pilot-fixture'
 # process name Gas City then sees, and the flags every worker launch carries.
 PROFILES = {
     'composer-pilot-v2': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
-                          'flags': ['--model', 'composer-2.5', '-f', '--trust'], 'credentials': set(),
+                          'flags': ['-f', '--trust', '--model', 'composer-2.5'], 'credentials': set(),
                           'effort_variable': None},
     'haiku-pilot-v1': {'provider': 'claude', 'cli': '/opt/claude/claude', 'comm': 'claude',
                        'flags': ['--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5'],

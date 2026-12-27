@@ -4,6 +4,7 @@
 """
 import contextlib
 import hashlib
+from importlib.machinery import SourceFileLoader
 import importlib.util
 import io
 import json
@@ -468,6 +469,54 @@ class HaikuImageSources(unittest.TestCase):
         self.assertIn("profile=composer-pilot-v2 claude_image=''\n", script)
         self.assertEqual(script.count('profile=haiku-pilot-v1'), 1)
         self.assertIn('if [[ ${1:-} == --haiku ]]; then', script)
+
+
+class RehearsalLaunchCheck(unittest.TestCase):
+    """The launch check of the installed-* rehearsals, against launches the real Gas City made."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = SourceFileLoader('lane_b_batch', str(ROOT / 'infra/tests/catalog-batch/lane-b-batch'))
+        cls.batch = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.batch)
+
+    def check(self, profile, **launch):
+        rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+        rehearsal.profile = profile
+        rehearsal.launched_by_profile([launch])
+
+    def refused(self, profile, **launch):
+        with self.assertRaisesRegex(self.batch.Failure, f'not launched as {profile} says'):
+            self.check(profile, **launch)
+
+    def test_accepts_the_recorded_composer_launches_and_refuses_altered_ones(self):
+        # The argument lists Gas City gave the Composer baseline's workers on December 7.
+        calls = ROOT / 'docs/evidence/2026-12-07-guard-diagnosis/final-rate-limit/probe/calls.jsonl'
+        recorded = [json.loads(line)['argv'] for line in calls.read_text().splitlines()]
+        self.assertEqual(len(recorded), 3)
+        good = {'comm': 'cursor-agent', 'credentials': [], 'effort_variable': None}
+        for *flags, _prompt in recorded:
+            self.check('composer-pilot-v2', argv=[*flags, '[omitted]'], **good)
+        for argv in (['-f', '--trust', '--model', 'auto'], ['-f', '--trust'], ['--model', 'composer-2.5'],
+                     [*flags, '--model', 'auto'], [*flags, '--effort', 'max']):
+            with self.subTest(argv=argv):
+                self.refused('composer-pilot-v2', argv=argv, **good)
+        for change in ({'comm': 'claude'}, {'credentials': ['CURSOR_API_KEY']}, {'effort_variable': 'low'}):
+            with self.subTest(change=change):
+                self.refused('composer-pilot-v2', argv=flags, **{**good, **change})
+
+    def test_accepts_the_recorded_haiku_launch_and_refuses_altered_ones(self):
+        # As recorded in the Haiku image on December 27.
+        flags = ['--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5']
+        good = {'comm': 'claude', 'credentials': [], 'effort_variable': 'low'}
+        self.check('haiku-pilot-v1', argv=[*flags, '[omitted]'], **good)
+        self.check('haiku-pilot-v1', argv=flags, **{**good, 'credentials': ['CLAUDE_CODE_OAUTH_TOKEN']})
+        for argv in ([*flags[:2], 'max', *flags[3:]], [*flags[:4], 'claude-opus-5-6'], flags[:3]):
+            with self.subTest(argv=argv):
+                self.refused('haiku-pilot-v1', argv=argv, **good)
+        for change in ({'comm': 'cursor-agent'}, {'credentials': ['ANTHROPIC_API_KEY']}, {'effort_variable': None}):
+            with self.subTest(change=change):
+                self.refused('haiku-pilot-v1', argv=flags, **{**good, **change})
 
 
 class ComposerCityWithClaude(ValidatorCase):
