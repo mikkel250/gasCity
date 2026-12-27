@@ -138,6 +138,8 @@ class Validator(unittest.TestCase):
         for name, key, value in (('catalog-batch-6', 'max_attempts_per_step', 3),
                                  ('catalog-batch-8', 'gate_timeout', '2m'),
                                  ('catalog-cli', 'max_attempts_per_step', 2),
+                                 ('catalog-replay', 'max_attempts_per_step', 3),
+                                 ('catalog-replay', 'gate_timeout', '2m'),
                                  ('catalog-whitespace', 'gate_timeout', '168h')):
             with self.subTest(name=name, key=key):
                 self.profile = json.loads(PROFILE.read_text())
@@ -149,6 +151,9 @@ class Validator(unittest.TestCase):
         self.refused('profile/config mismatch: formulas')
         self.profile = json.loads(PROFILE.read_text())
         self.profile['formulas']['catalog-batch-9'] = {'max_attempts_per_step': 2, 'gate_timeout': '168h'}
+        self.refused('profile/config mismatch: formulas')
+        self.profile = json.loads(PROFILE.read_text())
+        del self.profile['formulas']['catalog-replay']
         self.refused('profile/config mismatch: formulas')
 
     def test_rejects_an_installed_formula_that_disagrees(self):
@@ -162,6 +167,26 @@ class Validator(unittest.TestCase):
             ('catalog-batch-6', 'needs = ["b2-green"]', 'needs = []', 'catalog-batch-6/b3-red routing'),
             ('catalog-batch-6', 'check-batch', 'check-red', 'catalog-batch-6/b1-red gate'),
             ('catalog-batch-6', '[vars.plan_sha256]\nrequired = true\n', '', 'catalog-batch-6 variables'),
+            # The replay formula is one batch green step: any other gate, limit, role, tree or shape is refused.
+            ('catalog-replay', 'max_attempts = 2', 'max_attempts = 3', 'catalog-replay/green gate'),
+            ('catalog-replay', 'timeout = "168h"', 'timeout = "2m"', 'catalog-replay/green gate'),
+            ('catalog-replay', 'check-batch', 'check-green', 'catalog-replay/green gate'),
+            ('catalog-replay', '"gc.on_fail" = "abort_scope"', '"gc.on_fail" = "continue"',
+             'catalog-replay/green routing'),
+            ('catalog-replay', '"gc.run_target" = "pilot-implementer"', '"gc.run_target" = "pilot-test-author"',
+             'catalog-replay/green routing'),
+            ('catalog-replay', '"gc.work_dir" = "/factory/pilot-runs/{{run}}/{{bead}}/green"',
+             '"gc.work_dir" = "/factory/pilot-runs/{{run}}/{{bead}}/red"', 'catalog-replay/green routing'),
+            ('catalog-replay', '"gc.scope_ref" = "replay"', '"gc.scope_ref" = "other"',
+             'catalog-replay/green routing'),
+            ('catalog-replay', 'id = "green"\ntitle = "{{bead}} green"\nneeds = []',
+             'id = "green"\ntitle = "{{bead}} green"\nneeds = ["replay"]', 'catalog-replay/green routing'),
+            ('catalog-replay', 'needs = ["green"]', 'needs = []', 'catalog-replay scope'),
+            ('catalog-replay', '"gc.kind" = "scope"', '"gc.kind" = "task"', 'catalog-replay scope'),
+            ('catalog-replay', '[vars.bead]\nrequired = true\n', '', 'catalog-replay variables'),
+            ('catalog-replay', '[vars.bead]\nrequired = true\n', '[vars.bead]\nrequired = false\n',
+             'catalog-replay variables'),
+            ('catalog-replay', 'id = "green"', 'id = "implement"', 'catalog-replay step IDs'),
         )
         for name, old, new, label in cases:
             with self.subTest(label=label, new=new):
@@ -169,6 +194,12 @@ class Validator(unittest.TestCase):
                 shutil.copytree(V2 / 'formulas', self.root / 'pack/formulas')
                 self.formula(name, old, new)
                 self.refused('profile/config mismatch: ' + label)
+
+    def test_rejects_a_replay_formula_with_a_second_worker_step(self):
+        path = self.root / 'pack/formulas/catalog-replay.formula.toml'
+        step = path.read_text().split('\n[[steps]]\n')[2]
+        path.write_text(path.read_text() + '\n[[steps]]\n' + step.replace('id = "green"', 'id = "red"', 1))
+        self.refused('profile/config mismatch: catalog-replay step IDs')
 
     def test_rejects_auto_reap_closed_bead_worktrees(self):
         self.daemon = '[daemon]\nauto_reap_closed_bead_worktrees = false\n'
@@ -262,6 +293,29 @@ class BatchFormulas(unittest.TestCase):
         self.assertTrue(os.access(script, os.X_OK))
 
 
+class ReplayFormula(unittest.TestCase):
+    def setUp(self):
+        self.text = (V2 / 'formulas/catalog-replay.formula.toml').read_text()
+        self.document = tomllib.loads(self.text)
+
+    def test_it_is_one_green_step_in_its_own_scope(self):
+        scope, green = self.document['steps']
+        self.assertEqual((scope['id'], scope['needs'], scope['metadata']['gc.kind']), ('replay', ['green'], 'scope'))
+        self.assertEqual((green['id'], green['needs']), ('green', []))
+        self.assertEqual(set(self.document['vars']), {'run', 'plan_sha256', 'bead'})
+        self.assertNotRegex(self.text, r'\bC[1-9]\b')
+
+    def test_its_step_is_a_batch_green_step(self):
+        """Same gate, attempts, role, tree, failure policy and worker instructions as in a batch."""
+        batch = (V2 / 'formulas/catalog-batch-5.formula.toml').read_text().replace('{{bead_1}}', '{{bead}}')
+        expected = next(step for step in tomllib.loads(batch)['steps'] if step['id'] == 'b1-green')
+        expected.update(id='green', needs=[])
+        expected['metadata']['gc.scope_ref'] = 'replay'
+        self.assertEqual(self.document['steps'][1], expected)
+        self.assertEqual(expected['check'], {'max_attempts': 2, 'check': {
+            'mode': 'exec', 'path': '/opt/factory/pilot-gates/assets/pilot/check-batch', 'timeout': '168h'}})
+
+
 class Generator(unittest.TestCase):
     def run_check(self, generator):
         return subprocess.run([sys.executable, str(generator), '--check'], capture_output=True, text=True)
@@ -282,15 +336,21 @@ class Generator(unittest.TestCase):
             edited.write_text(edited.read_text().replace('max_attempts = 2', 'max_attempts = 3', 1))
             (copy / 'formulas/catalog-batch-8.formula.toml').unlink()
             (copy / 'formulas/catalog-batch-9.formula.toml').write_text('formula = "catalog-batch-9"\n')
+            replay = copy / 'formulas/catalog-replay.formula.toml'
+            replay.write_text(replay.read_text().replace('check-batch', 'check-green'))
             result = self.run_check(generator)
             self.assertEqual(result.returncode, 1)
             self.assertEqual(result.stderr, 'render-batch-formulas: not what the generator writes: '
                              'catalog-batch-6.formula.toml, catalog-batch-8.formula.toml, '
-                             'catalog-batch-9.formula.toml\n')
+                             'catalog-batch-9.formula.toml, catalog-replay.formula.toml\n')
             self.assertEqual(subprocess.run([sys.executable, str(generator)]).returncode, 0)
-            # Rewriting restores 5 to 8; the stray file is left for a person to remove.
+            # Rewriting restores 5 to 8 and the replay; the stray file is left for a person to remove.
             (copy / 'formulas/catalog-batch-9.formula.toml').unlink()
             self.assertEqual(self.run_check(generator).returncode, 0)
+            replay.unlink()
+            result = self.run_check(generator)
+            self.assertEqual((result.returncode, result.stderr), (1, 'render-batch-formulas: not what the generator '
+                                                                     'writes: catalog-replay.formula.toml\n'))
 
     def test_usage(self):
         with contextlib.redirect_stderr(io.StringIO()):

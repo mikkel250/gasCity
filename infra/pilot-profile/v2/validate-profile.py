@@ -28,6 +28,8 @@ SINGLE_BEAD_STEPS = {
     'implement': ('implementation', 'green', ['write-test']),
 }
 BATCH_COUNTS = range(5, 9)
+# One bead's green step alone, with the batch's gate and limits (pilot-run prepare --from-test-commit).
+REPLAY_FORMULA = 'catalog-replay'
 POLICY = {
     'schema_version': 2,
     'max_worker_seats': 1,
@@ -106,6 +108,20 @@ def check_batch(formula, count, document, limits):
         previous = [name]
 
 
+def check_replay(formula, document, limits):
+    """The green step of a batch formula and nothing else: same role, tree, gate and limits."""
+    require_equal(formula + ' variables', {name: {'required': True} for name in ('run', 'plan_sha256', 'bead')},
+                  document['vars'])
+    steps = document['steps']
+    require_equal(formula + ' step IDs', ['replay', 'green'], [step['id'] for step in steps])
+    require_equal(formula + ' scope', [['green'], 'scope', 'body', '{{plan_sha256}}'],
+                  [steps[0]['needs'], steps[0]['metadata']['gc.kind'], steps[0]['metadata']['gc.scope_role'],
+                   steps[0]['metadata']['factory.plan_sha256']])
+    require_equal(formula + '/green routing',
+                  [ROLES['green'], RUN + '{{bead}}/green', 'abort_scope', 'replay', 'member', []], routing(steps[1]))
+    require_equal(formula + '/green gate', gate('check-batch', limits), steps[1]['check'])
+
+
 def validate():
     if PROFILE.is_symlink():
         raise ValueError('profile must not be a symlink')
@@ -122,6 +138,7 @@ def validate():
     batch = {key: profile[key] for key in SINGLE_BEAD}
     require_equal('formulas', profile['formulas'], {
         **{f'catalog-batch-{count}': batch for count in BATCH_COUNTS},
+        REPLAY_FORMULA: batch,
         **dict.fromkeys(SINGLE_BEAD_FORMULAS, SINGLE_BEAD),
     })
 
@@ -180,6 +197,8 @@ def validate():
         require_equal(formula + ' name', formula, document['formula'])
         if formula in SINGLE_BEAD_FORMULAS:
             check_single_bead(formula, document, limits)
+        elif formula == REPLAY_FORMULA:
+            check_replay(formula, document, limits)
         else:
             check_batch(formula, int(formula.rsplit('-', 1)[1]), document, limits)
 
