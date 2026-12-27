@@ -33,8 +33,11 @@ launch() {
 }
 launch EXPECT_TOKEN=absent
 launch EXPECT_TOKEN=present CLAUDE_CODE_OAUTH_TOKEN="$marker"
-test "$(grep -A1 -x -- '--env' "$fixture/args" | tail -n 1)" = CLAUDE_CODE_OAUTH_TOKEN
-test "$(grep -A1 -x -- '--network' "$fixture/args" | tail -n 1)" = none
+# The whole command: a dropped isolation flag or an added mount must fail here.
+printf '%s\n' --context local-fixture run --rm --pull never --network none --log-driver none \
+    --init --cap-drop ALL --security-opt no-new-privileges:true \
+    --env CLAUDE_CODE_OAUTH_TOKEN "$image" /opt/claude/claude --version > "$fixture/expected"
+diff "$fixture/expected" "$fixture/args"
 if grep -Fq "$marker" "$fixture/out" "$fixture/args"; then
     echo 'OAuth marker escaped into output or Docker arguments' >&2
     exit 1
@@ -52,6 +55,14 @@ for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL \
         test ! -e "$fixture/docker-contacted"
         grep -qx "claude-offline: unset $name before launch" "$fixture/out"
     done
+done
+for bad in gascity:latest --privileged sha256:0123 "$image-x"; do
+    if image=$bad launch EXPECT_TOKEN=absent; then
+        printf 'Launch accepted %s as an image ID\n' "$bad" >&2
+        exit 1
+    fi
+    test ! -e "$fixture/docker-contacted"
+    grep -q '^claude-offline: usage: ' "$fixture/out"
 done
 if launch EXPECT_TOKEN=absent ENDPOINT=tcp://example.invalid:2376; then
     echo 'Launch accepted a non-local Docker endpoint' >&2
