@@ -96,20 +96,27 @@ class LedgerTest(unittest.TestCase):
                 self.assertEqual(out['infrastructure_retries'], 2)
 
     def test_e2_drop_discards_both_repetitions_even_if_first_was_scored(self):
-        reg, units = fixture('e2-v1')
-        ledger = Ledger(reg, units)
+        for dropped_repetition in (1, 2):
+            with self.subTest(dropped_repetition=dropped_repetition):
+                reg, units = fixture('e2-v1')
+                ledger = Ledger(reg, units)
+                attempted = []
 
-        def choose(_, action):
-            if action['unit'] == 'T00' and action['repetition'] == 2:
-                return unscored(action)
-            return choose_review(lambda a: int(a['unit'][1:]) < 24)(ledger, action)
+                def choose(l, action):
+                    if action['unit'] == 'T00':
+                        attempted.append(action['repetition'])
+                        if action['repetition'] == dropped_repetition:
+                            return unscored(action)
+                    return choose_review(lambda a: int(a['unit'][1:]) < 24)(l, action)
 
-        out = finish(ledger, choose)
-        self.assertEqual(out['decision'], 'enable_for_e3')
-        self.assertEqual(out['metrics']['scored_defects'], 23)
-        self.assertEqual(out['metrics']['caught'], 23)
-        self.assertEqual(out['metrics']['agreement_pairs'], 35)
-        self.assertEqual(out['metrics']['self_agreement'], 35)
+                out = finish(ledger, choose)
+                self.assertEqual(attempted, [1, 1] if dropped_repetition == 1 else [1, 2, 2])
+                self.assertEqual(out['exclusions'][0]['repetition'], 1)
+                self.assertEqual(out['decision'], 'enable_for_e3')
+                self.assertEqual(out['metrics']['scored_defects'], 23)
+                self.assertEqual(out['metrics']['caught'], 23)
+                self.assertEqual(out['metrics']['agreement_pairs'], 35)
+                self.assertEqual(out['metrics']['self_agreement'], 35)
 
     def test_contamination_excludes_pair_without_retry_or_hygiene_violation(self):
         reg, units = fixture('ab-v1')
@@ -500,6 +507,36 @@ class LedgerTest(unittest.TestCase):
         self.assertNotIn('retry_of', Ledger(reg, units).report())
         self.assertEqual(Ledger(reg | {'retry_of': RECEIPT}, units).report()['retry_of'], RECEIPT)
 
+    def test_excluded_easy_control_is_distinct_from_a_failed_control(self):
+        for rule in ('aa-v1', 'e0-v1'):
+            for control in ('pass', 'blocked', 'infra', 'contaminated'):
+                with self.subTest(rule=rule, control=control):
+                    reg, units = fixture(rule, count=5 if rule == 'e0-v1' else 12)
+                    ledger = Ledger(reg, units)
+                    last_control = [slot.number for slot in ledger.slots if slot.unit == 'C'][-1]
+                    def outcome(action):
+                        if action['unit'] == 'C':
+                            return 'blocked' if action['number'] == last_control and control == 'blocked' else 'pass'
+                        return 'pass' if int(action['unit'][1:]) < 4 else 'blocked'
+
+                    worker = choose_worker(outcome)
+
+                    def choose(l, action):
+                        if action['number'] == last_control and control in ('infra', 'contaminated'):
+                            return unscored(action, control, 'controller' if control == 'infra' else 'cross_run_read')
+                        return worker(l, action)
+
+                    out = finish(ledger, choose)
+                    if control == 'pass':
+                        self.assertEqual(out['decision'], 'continue' if rule == 'aa-v1' else 'two_arms')
+                    else:
+                        self.assertEqual(out['decision'], 'pipeline_fault')
+                        if control == 'blocked':
+                            self.assertEqual(out['reason'], 'The easy control did not pass both times.')
+                        else:
+                            self.assertEqual(out['reason'], 'Exclusions left fewer than two easy-control verdicts.')
+                            self.assertEqual(out['exclusions'][0]['unit'], 'C')
+
     def test_gate_and_oracle_outcomes_not_inferred_from_unusual_results(self):
         reg, units = fixture('ab-v1')
         outcomes = ['pass', 'escape', 'blocked', 'capped', 'timeout']
@@ -735,6 +772,62 @@ class ExperimentCliTest(unittest.TestCase):
             row['profile'] = 'unknown'
         self.record(unknown, error='worker profile is not committed')
         self.record(good)
+
+    def test_committed_profile_drift_voids_and_replays_after_profile_restoration(self):
+        self.commit()
+        self.begin('init', self.ledger)
+        first = self.report()['next']
+        accepted = json.loads(self.record(run_event(first['number'], worker_data(first['number']))))
+        pending = accepted['next']
+        self.assertEqual(pending['event'], 'run')
+
+        profile = self.root / PROFILE_PATH
+        profile.write_bytes(PROFILE_BYTES + b'\n')
+        self.git('add', str(PROFILE_PATH))
+        self.git('commit', '-qm', 'change profile')
+        changed = contract.profile_sha256(self.root, PROFILE_PATH.stem)
+        self.assertNotEqual(changed, self.reg['arms']['A'])
+        self.save(self.receipt, self.observed | {'arms': dict.fromkeys(self.reg['arms'], changed)})
+        self.record(unscored(pending), error='frozen input arms differs')
+        voided = self.report()
+        self.assertEqual(voided['decision'], 'void')
+        self.assertEqual(voided['reason'], 'frozen input arms differs')
+        data = json.loads(self.ledger.read_bytes())
+        self.assertEqual([event['event'] for event in data['events']], ['run', 'drift'])
+
+        profile.write_bytes(PROFILE_BYTES)
+        self.git('add', str(PROFILE_PATH))
+        self.git('commit', '-qm', 'restore profile')
+        self.save(self.receipt, self.observed)
+        self.assertEqual(self.report(), voided)
+        self.record(unscored(pending), error='next scheduled slot')
+        self.assertEqual(self.report(), voided)
+
+    def test_drifted_receipt_can_close_the_voided_half_with_valid_quota(self):
+        self.commit()
+        self.begin('init', self.ledger)
+        first = self.report()['next']
+        pending = json.loads(self.record(run_event(first['number'], worker_data(first['number']))))['next']
+        self.save(self.receipt, self.observed | {'cursor_agent_version': 'changed'})
+        self.record(unscored(pending), error='frozen input cursor_agent_version differs')
+        quota = {'event': 'quota', 'arm': first['arm'], 'block': first['block']}
+        voided = self.report()
+        self.assertEqual(voided['decision'], 'void')
+        self.assertEqual(voided['next'], quota)
+        before = self.ledger.read_bytes()
+        self.record(unscored(pending), error='invalid or unexpected frozen input drift')
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.record(quota_event(quota | {'block': first['block'] + 1}, 0, 0, 2),
+                    error='invalid or unexpected frozen input drift')
+        self.assertEqual(self.ledger.read_bytes(), before)
+        self.record(quota_event(quota, 1, 0, 2), error='before snapshot follows ledger start')
+        self.assertEqual(self.ledger.read_bytes(), before)
+        closed = json.loads(self.record(quota_event(quota, 0, 0, 2)))
+        self.assertEqual(closed, self.report())
+        self.assertEqual(closed['decision'], 'void')
+        self.assertEqual(closed['reason'], voided['reason'])
+        self.assertEqual(closed['quota_by_pool']['cursor']['observed_points'], 2)
+        self.assertIsNone(closed['next'])
 
     def test_observed_drift_at_extension_handoff_persists_the_void(self):
         self.reg, units = fixture('ab-v1')

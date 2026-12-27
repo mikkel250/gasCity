@@ -16,15 +16,22 @@ def paired(rows):
     return groups.values()
 
 
+def control_failure(controls):
+    if len(controls) < 2:
+        return 'Exclusions left fewer than two easy-control verdicts.'
+    if controls != ['pass', 'pass']:
+        return 'The easy control did not pass both times.'
+    return None
+
+
 def e0(reg, rows, quota):
     scored = [row for row in rows if row['kind'] == 'scored']
     rate = sum(row['result'] == 'pass' for row in scored) / len(scored) if scored else None
     difficulty = ('unavailable' if rate is None else 'harder_tasks' if rate > .8 else
                   'split_requirements' if rate < .3 else 'in_range')
-    controls = [row for row in rows if row['kind'] == 'control']
-    if len(controls) != 2 or any(row['result'] != 'pass' for row in controls):
-        return result('pipeline_fault', 'The easy control did not pass both times.', pass_rate=rate,
-                      difficulty=difficulty)
+    controls = [row['result'] for row in rows if row['kind'] == 'control']
+    if fault := control_failure(controls):
+        return result('pipeline_fault', fault, pass_rate=rate, difficulty=difficulty)
     error = calibration_error(quota)
     if error or not scored:
         return result('calibrate_again', error or 'No scored task-runs in the calibration window.',
@@ -72,10 +79,11 @@ def aa(reg, rows):
             first_passes += a
             disagreements += a != b
             net += b - a
-    checks = {'bias': abs(net) <= 4, 'range': 4 <= first_passes <= 9, 'control': controls == ['pass', 'pass']}
+    fault = control_failure(controls)
+    checks = {'bias': abs(net) <= 4, 'range': 4 <= first_passes <= 9, 'control': fault is None}
     actions = []
-    if not checks['control']:
-        actions.append(('pipeline_fault', 'The easy control did not pass both times.'))
+    if fault:
+        actions.append(('pipeline_fault', fault))
     if not checks['bias']:
         actions.append(('bias_fault' if 'retry_of' in reg else 'investigate_and_rerun_once',
                         'Absolute net wins exceeded four.'))

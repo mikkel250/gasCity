@@ -16,7 +16,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider, require,
                    validate_manifest, validate_quota_bounds, validate_snapshot, window_readings)
-from experiment_contract import (FingerprintDrift, REVIEW_RULES, RULES, analyzer_sha256, check_fingerprint,
+from experiment_contract import (FingerprintDrift, REVIEW_RULES, analyzer_sha256, check_fingerprint,
                                  check_inputs, profile_sha256, read_registration, schedule, units_sha256)
 from experiment_rules import decide, result, simulate
 
@@ -83,15 +83,15 @@ class Ledger:
         self.arm_pins = {}
         self.swapped_tasks = set()
 
-    def pair_key(self, slot):
-        return slot.unit, 1 if self.rule == 'e2-v1' else slot.repetition
+    def pair_key(self, unit, repetition):
+        return unit, 1 if self.rule == 'e2-v1' else repetition
 
     def next_slot(self):
         for index in range(self.position, len(self.slots)):
             slot = self.slots[index]
             if self.open_half is not None and slot.half != self.open_half:
                 break
-            if self.pair_key(slot) not in self.exclusions:
+            if self.pair_key(slot.unit, slot.repetition) not in self.exclusions:
                 return index, slot
         return None
 
@@ -110,12 +110,12 @@ class Ledger:
                     return {'event': 'oracle', 'slot': row['number'], 'candidate_sha': row['candidate_sha']}
         return None
 
-    def apply(self, event):
+    def apply(self, event, *, replaying=False):
         require(isinstance(event, dict), 'ledger event must be an object')
         action = event.get('event')
         pending = self.next_action()
         if action == 'run':
-            self.record_run(event, pending)
+            self.record_run(event, pending, replaying=replaying)
         elif action == 'quota':
             self.record_quota(event, pending)
         elif action == 'oracle':
@@ -143,7 +143,7 @@ class Ledger:
         else:
             raise ValueError('unknown ledger event')
 
-    def record_run(self, event, pending):
+    def record_run(self, event, pending, *, replaying):
         fields(event, 'run event', 'event slot status data')
         require(pending and pending['event'] == 'run' and type(event['slot']) is int and
                 event['slot'] == pending['number'], 'run is not the next scheduled slot')
@@ -152,7 +152,7 @@ class Ledger:
         status, data = event['status'], event['data']
         require(status in ('ok', 'infra', 'contaminated'), 'invalid run status')
         if status == 'ok':
-            score = self.score_run(slot, unit, data)
+            score = self.score_run(slot, unit, data, replaying=replaying)
         else:
             fields(data, 'unscored run', 'reason receipt_sha256')
             require(matches(data['receipt_sha256'], SHA256) and
@@ -164,8 +164,9 @@ class Ledger:
             if status == 'infra' and not self.retry:
                 self.retry = True
                 return
-            self.exclusions[self.pair_key(slot)] = {
-                'unit': slot.unit, 'repetition': self.pair_key(slot)[1], 'slot': slot.number,
+            pair = self.pair_key(slot.unit, slot.repetition)
+            self.exclusions[pair] = {
+                'unit': slot.unit, 'repetition': pair[1], 'slot': slot.number,
                 'reason': 'infra_retry_failed' if status == 'infra' else 'contaminated',
             }
             if len(self.exclusions) > 2:
@@ -180,7 +181,7 @@ class Ledger:
         self.retry = False
         self.position = index + 1
 
-    def score_run(self, slot, unit, data):
+    def score_run(self, slot, unit, data, *, replaying):
         if self.rule in REVIEW_RULES:
             fields(data, 'review evidence', 'signal receipt_sha256 wall_seconds')
             require(type(data['signal']) is bool and matches(data['receipt_sha256'], SHA256),
@@ -210,7 +211,8 @@ class Ledger:
         config = {key: run[key] for key in ('profile', 'config_sha256', 'tool_versions')}
         if arm_key in self.arm_pins:
             require(config == self.arm_pins[arm_key], 'worker configuration differs from the arm pin')
-        else:
+        elif not replaying:
+            # The private ledger already passed this check when the event was recorded; HEAD can change later.
             require(profile_sha256(self.root, run['profile']) == self.reg['arms'][slot.arm],
                     'worker profile digest differs from the registered arm')
         task_pin = run['base_commit'], run['spec_sha256'], run['oracle']['suite_sha256']
@@ -321,8 +323,7 @@ class Ledger:
         return None
 
     def included_rows(self):
-        return [row for row in self.rows if (row['unit'], 1 if self.rule == 'e2-v1' else row['repetition'])
-                not in self.exclusions]
+        return [row for row in self.rows if self.pair_key(row['unit'], row['repetition']) not in self.exclusions]
 
     def decision(self):
         if self.stop is not None:
@@ -419,7 +420,7 @@ def replay_ledger(data, reg, registration_sha, root):
     ledger = (resume_with_reserves(root, reg, data['units'], data['prior']) if replacement
               else Ledger(reg, data['units'], root))
     for event in data['events']:
-        ledger.apply(event)
+        ledger.apply(event, replaying=True)
     return ledger
 
 
@@ -482,11 +483,15 @@ def main():
             try:
                 check_fingerprint(reg, read_json(args.observed))
             except FingerprintDrift as exc:
-                drift = {'event': 'drift', 'reason': str(exc)}
-                ledger.apply(drift)
-                data['events'].append(drift)
-                write_ledger(args.ledger, data)
-                raise
+                closing_drifted_half = (ledger.stop is not None and ledger.stop['reason'].startswith('frozen input ') and
+                                        isinstance(event, dict) and event.get('event') == 'quota' and
+                                        ledger.open_half == (event.get('block'), event.get('arm')))
+                if not closing_drifted_half:
+                    drift = {'event': 'drift', 'reason': str(exc)}
+                    ledger.apply(drift)
+                    data['events'].append(drift)
+                    write_ledger(args.ledger, data)
+                    raise
             ledger.apply(event)
             data['events'].append(event)
             write_ledger(args.ledger, data)
