@@ -59,6 +59,7 @@ def validate_registration(reg):
     rule_id = reg['rule_id']
     require(isinstance(rule_id, str) and rule_id in RULES, 'unknown rule_id')
     rule = RULES[rule_id]
+    require(reg['variable'] != 'planner' or rule_id == 'ab-v1', 'planner variable requires ab-v1')
     fields(reg['arms'], 'arms', ' '.join(rule.arms))
     require(all(matches(value, SHA256) for value in reg['arms'].values()), 'invalid arms profile hash')
     fields(reg['pools'], 'pools', ' '.join(rule.arms))
@@ -102,6 +103,10 @@ def git_file(root, spec, error):
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
     require(result.returncode == 0, error)
     return result.stdout
+
+
+def profile_sha256(root, profile):
+    return sha256(git_file(root, f'HEAD:profiles/{profile}.json', 'worker profile is not committed')).hexdigest()
 
 
 def read_registration(root, experiment_id):

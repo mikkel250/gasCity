@@ -11,6 +11,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'pilot-telemetry'))
 import experiment_contract as contract
 
 
+PROFILE = 'composer-pilot-v1'
+PROFILE_PATH = Path('profiles') / f'{PROFILE}.json'
+PROFILE_BYTES = (Path(__file__).resolve().parents[2] / PROFILE_PATH).read_bytes()
+
+
 def fixture(rule='aa-v1', count=None):
     info = contract.RULES[rule]
     count = count if count is not None else (36 if rule in ('e2-v1', 'e4-v1') else 12)
@@ -23,8 +28,8 @@ def fixture(rule='aa-v1', count=None):
     if rule == 'e3-v1':
         for unit in units:
             unit.update(task=unit['id'], candidate_sha='b' * 40, before='fail')
-    arms = {arm: 'a' * 64 for arm in info.arms}
-    if rule in ('e4-v1', 'ab-v1'):
+    arms = dict.fromkeys(info.arms, hashlib.sha256(PROFILE_BYTES).hexdigest())
+    if rule == 'e4-v1':
         arms['B'] = 'b' * 64
     reg = {
         'schema': 1, 'id': 'fixture', 'question': 'Question?', 'decision': 'Decision?', 'arms': arms,
@@ -135,6 +140,13 @@ class ExperimentContractTest(unittest.TestCase):
         full = contract.schedule(reg, units, extended=True)
         self.assertEqual(full[:48], contract.schedule(reg, units))
         self.assertEqual({slot.repetition for slot in full[48:]}, {3, 4})
+
+    def test_only_ab_can_register_a_planner_variable(self):
+        reg, _ = fixture('ab-v1')
+        contract.validate_registration(reg | {'variable': 'planner'})
+        reg, _ = fixture('e0-v1')
+        with self.assertRaisesRegex(ValueError, 'planner variable requires ab-v1'):
+            contract.validate_registration(reg | {'variable': 'planner'})
 
     def test_e0_requires_full_half_blocks_including_control(self):
         for count in (3, 5, 6, 8):

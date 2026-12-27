@@ -14,7 +14,9 @@ Use the §3.3 fields and these additional pins:
 | `baseline_quota` | E3 only: `pool` (same as arm B), `points`, `task_runs`, and `evidence_sha256` from the measured E1 baseline. |
 | `retry_of` | Only for a registered A/A bias rerun or E2 qualification retry: SHA-256 of the previous report. Check that the previous report has no `retry_of`; the runner reports ancestry but does not open the referenced report. |
 
-Use these rule IDs and design fields. Entry names under `arms` are physical half-block labels. Their values are digests of the exact profile or review configuration, not model names.
+Use these rule IDs and design fields. Entry names under `arms` are physical half-block labels. Their values are digests of the exact profile or review configuration, not model names. For worker manifests, hash the committed `profiles/<profile>.json` named by W6; this is not W6's aggregate `config_sha256`.
+
+Use `variable: "planner"` only for a planner comparison under `ab-v1`. In that comparison, freeze the plan and bead list per task and arm; the base, spec and oracle still match across arms. Other comparisons use the same plan and beads for both arms.
 
 | Rule | Arms | `runs_per_arm` | `primary` | `extension` | `task_set.tasks` |
 |---|---|---:|---|---|---|

@@ -3,7 +3,7 @@ from decimal import Decimal
 from pathlib import Path
 import unittest
 
-from test_experiment_contract import fixture
+from test_experiment_contract import PROFILE, fixture
 from experiment import Ledger, read_json
 from experiment_rules import simulate
 
@@ -16,9 +16,10 @@ def worker_data(slot, outcome='pass', hygiene=(), *, half=0):
     end = WORKER_END[outcome]
     run = read_json(MANIFESTS / ('clean.json' if end == 'gates_passed' else 'blocked.json'))
     run['run_id'] = f'fixture-{slot}'
+    run['profile'] = PROFILE
     start = datetime(2027, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=half * 2)
     for i, row in enumerate(run['ledger']):
-        row['run'] = run['run_id']
+        row.update(run=run['run_id'], profile=PROFILE)
         row['started_at'] = (start + timedelta(seconds=i * 4 + 1)).isoformat().replace('+00:00', 'Z')
         row['ended_at'] = (start + timedelta(seconds=i * 4 + 3)).isoformat().replace('+00:00', 'Z')
     run['quota'] = {'before': None, 'after': None}

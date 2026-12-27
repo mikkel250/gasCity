@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 
-from test_experiment_contract import contract, fixture
+from test_experiment_contract import PROFILE_BYTES, PROFILE_PATH, contract, fixture
 from test_experiment_rules import choose_review, choose_worker, finish, quota_event, run_event, snapshot, worker_data
 from experiment import Ledger
 
@@ -284,7 +284,7 @@ class LedgerTest(unittest.TestCase):
         candidate = run_event(action['number'], worker_data(action['number'], half=1))
         wrong = copy.deepcopy(candidate)
         wrong['data']['manifest']['oracle']['suite_sha256'] = 'a' * 64
-        with self.assertRaisesRegex(ValueError, 'paired task plan, base, spec, beads or oracle differs'):
+        with self.assertRaisesRegex(ValueError, 'paired task base, spec or oracle differs'):
             ledger.apply(wrong)
         ledger.apply(candidate)
         while (action := ledger.next_action())['event'] == 'run':
@@ -305,6 +305,91 @@ class LedgerTest(unittest.TestCase):
         ledger.apply(reveal)
         with self.assertRaisesRegex(ValueError, 'finished round'):
             ledger.apply(reveal)
+
+    def test_worker_configuration_and_tools_are_pinned_to_arm_and_shared_in_aa(self):
+        for rule in ('aa-v1', 'ab-v1'):
+            with self.subTest(rule=rule):
+                reg, units = fixture(rule)
+                ledger = Ledger(reg, units)
+                while (action := ledger.next_action())['arm'] == 'A':
+                    if action['event'] == 'quota':
+                        ledger.apply(quota_event(action, 0, 0, 1))
+                    else:
+                        ledger.apply(run_event(action['number'], worker_data(action['number'])))
+                event = run_event(action['number'], worker_data(action['number'], half=1))
+                manifest = event['data']['manifest']
+                manifest['config_sha256'] = 'c' * 64
+                for row in manifest['ledger']:
+                    row['config_sha256'] = 'c' * 64
+                if rule == 'aa-v1':
+                    with self.assertRaisesRegex(ValueError, 'worker configuration differs from the arm pin'):
+                        ledger.apply(event)
+                    ledger.apply(run_event(action['number'], worker_data(action['number'], half=1)))
+                else:
+                    ledger.apply(event)
+                action = ledger.next_action()
+                good = copy.deepcopy(event)
+                good['slot'] = action['number']
+                manifest = good['data']['manifest']
+                manifest['run_id'] = 'fixture-other'
+                for row in manifest['ledger']:
+                    row['run'] = 'fixture-other'
+                    row['config_sha256'] = 'a' * 64 if rule == 'aa-v1' else 'c' * 64
+                manifest['config_sha256'] = manifest['ledger'][0]['config_sha256']
+                bad = copy.deepcopy(good)
+                bad['data']['manifest']['tool_versions']['gas_city'] = 'drifted'
+                with self.assertRaisesRegex(ValueError, 'worker configuration differs from the arm pin'):
+                    ledger.apply(bad)
+                ledger.apply(good)
+
+    def test_plan_and_bead_pins_only_vary_by_arm_for_planner(self):
+        for variable in ('planner', 'review'):
+            with self.subTest(variable=variable):
+                reg, units = fixture('ab-v1')
+                ledger = Ledger(reg | {'variable': variable}, units)
+                while (action := ledger.next_action())['event'] == 'run':
+                    ledger.apply(run_event(action['number'], worker_data(action['number'])))
+                ledger.apply(quota_event(action, 0, 0, 1))
+                action = ledger.next_action()
+                good = run_event(action['number'], worker_data(action['number'], half=1))
+                changed = copy.deepcopy(good)
+                manifest = changed['data']['manifest']
+                manifest['plan_sha256'] = 'a' * 64
+                original_bead = manifest['beads'][0]
+                manifest['beads'][0] = 'replacement-bead'
+                for row in manifest['ledger']:
+                    row['plan_sha256'] = 'a' * 64
+                    if row['bead'] == original_bead:
+                        row['bead'] = 'replacement-bead'
+                if variable == 'review':
+                    with self.assertRaisesRegex(ValueError, 'paired task plan'):
+                        ledger.apply(changed)
+                    ledger.apply(good)
+                    continue
+                for key, path in (('spec_sha256', ()), ('suite_sha256', ('oracle',))):
+                    bad = copy.deepcopy(changed)
+                    target = bad['data']['manifest']
+                    for component in path:
+                        target = target[component]
+                    target[key] = '0' * 64
+                    with self.assertRaisesRegex(ValueError, 'paired task base, spec or oracle differs'):
+                        ledger.apply(bad)
+                ledger.apply(changed)
+                first_unit = action['unit']
+                while (action := ledger.next_action()) is not None:
+                    if action['event'] == 'quota':
+                        index = len(ledger.quota)
+                        ledger.apply(quota_event(action, index, 1, 1))
+                    else:
+                        data = worker_data(action['number'], half=len(ledger.quota))
+                        if (action['unit'], action['arm']) == (first_unit, 'B'):
+                            self.assertEqual(action['repetition'], 2)
+                            with self.assertRaisesRegex(ValueError, 'paired task plan'):
+                                ledger.apply(run_event(action['number'], data))
+                            break
+                        ledger.apply(run_event(action['number'], data))
+                else:
+                    self.fail('expected a second run for the same task and arm')
 
     def test_unchanged_e3_candidate_must_keep_its_e1_verdict(self):
         reg, units = fixture('e3-v1', count=1)
@@ -343,7 +428,10 @@ class ExperimentCliTest(unittest.TestCase):
         self.git('init', '-q')
         self.git('config', 'user.name', 'Synthetic Test')
         self.git('config', 'user.email', 'synthetic@example.invalid')
-        self.git('commit', '-qm', 'base', '--allow-empty')
+        (self.root / PROFILE_PATH.parent).mkdir()
+        (self.root / PROFILE_PATH).write_bytes(PROFILE_BYTES)
+        self.git('add', str(PROFILE_PATH))
+        self.git('commit', '-qm', 'base')
         self.reg, units = fixture()
         self.path = self.root / 'docs/experiments/fixture.json'
         self.path.parent.mkdir(parents=True)
@@ -409,6 +497,26 @@ class ExperimentCliTest(unittest.TestCase):
         self.report(error='working copy differs')
         self.commit()
         self.report(error='committed registration differs from the initialized ledger')
+
+    def test_first_manifest_profile_must_match_committed_arm_digest(self):
+        other = self.root / PROFILE_PATH.with_name('other.json')
+        other.write_bytes(b'{"profile":"other"}\n')
+        self.git('add', str(other))
+        self.commit()
+        self.begin('init', self.ledger)
+        first = self.report()['next']
+        good = run_event(first['number'], worker_data(first['number']))
+        wrong = copy.deepcopy(good)
+        wrong['data']['manifest']['profile'] = 'other'
+        for row in wrong['data']['manifest']['ledger']:
+            row['profile'] = 'other'
+        self.record(wrong, error='worker profile digest differs from the registered arm')
+        unknown = copy.deepcopy(wrong)
+        unknown['data']['manifest']['profile'] = 'unknown'
+        for row in unknown['data']['manifest']['ledger']:
+            row['profile'] = 'unknown'
+        self.record(unknown, error='worker profile is not committed')
+        self.record(good)
 
     def test_observed_drift_at_extension_handoff_persists_the_void(self):
         self.reg, units = fixture('ab-v1')

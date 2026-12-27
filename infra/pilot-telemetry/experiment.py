@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider, require,
                    validate_manifest, validate_quota_bounds, validate_snapshot, window_readings)
 from experiment_contract import (FingerprintDrift, REVIEW_RULES, RULES, analyzer_sha256, check_fingerprint,
-                                 check_inputs, read_registration, schedule, units_sha256)
+                                 check_inputs, profile_sha256, read_registration, schedule, units_sha256)
 from experiment_rules import decide, result, simulate
 
 
@@ -60,8 +60,9 @@ def check_wall(data):
 class Ledger:
     """Replay a single writer's ordered evidence; never infer a verdict from a missing row."""
 
-    def __init__(self, reg, units):
+    def __init__(self, reg, units, root=ROOT):
         self.reg = reg
+        self.root = root
         self.rule = reg['rule_id']
         self.units = {unit['id']: unit for unit in units}
         self.slots = schedule(reg, units)
@@ -77,6 +78,8 @@ class Ledger:
         self.rows = []
         self.manifest_ids = set()
         self.task_pins = {}
+        self.plan_pins = {}
+        self.arm_pins = {}
 
     def pair_key(self, slot):
         return slot.unit, 1 if self.rule == 'e2-v1' else slot.repetition
@@ -200,9 +203,18 @@ class Ledger:
                 'worker manifest provider differs from the arm pool')
         require(provider != 'cursor' or run['tool_versions']['cursor_agent'] == self.reg['freeze']['cursor_agent_version'],
                 'worker manifest Cursor version differs from the freeze')
-        pins = tuple(run[key] for key in ('plan_sha256', 'base_commit', 'spec_sha256', 'beads')) + (
-            run['oracle']['suite_sha256'],)
-        require(pins == self.task_pins.get(slot.unit, pins), 'paired task plan, base, spec, beads or oracle differs')
+        arm_key = 'A' if self.rule == 'aa-v1' else slot.arm
+        config = {key: run[key] for key in ('profile', 'config_sha256', 'tool_versions')}
+        if arm_key in self.arm_pins:
+            require(config == self.arm_pins[arm_key], 'worker configuration differs from the arm pin')
+        else:
+            require(profile_sha256(self.root, run['profile']) == self.reg['arms'][slot.arm],
+                    'worker profile digest differs from the registered arm')
+        task_pin = run['base_commit'], run['spec_sha256'], run['oracle']['suite_sha256']
+        require(task_pin == self.task_pins.get(slot.unit, task_pin), 'paired task base, spec or oracle differs')
+        plan_key = (slot.unit, slot.arm if self.reg['variable'] == 'planner' else None)
+        plan_pin = run['plan_sha256'], tuple(run['beads'])
+        require(plan_pin == self.plan_pins.get(plan_key, plan_pin), 'paired task plan or beads differ')
         end = data['end']
         require(run['oracle']['batch'] == 'not_run' and not run['oracle']['beads'],
                 'worker manifest must withhold oracle verdicts until the round ends')
@@ -210,9 +222,11 @@ class Ledger:
                 (end in ('blocked', 'capped', 'timeout') and run['outcome'] == 'blocked'),
                 'terminal worker evidence disagrees with W6 gates')
         self.manifest_ids.add(run['run_id'])
-        self.task_pins[slot.unit] = pins
+        self.task_pins[slot.unit] = task_pin
+        self.plan_pins[plan_key] = plan_pin
+        self.arm_pins[arm_key] = config | {'tool_versions': config['tool_versions'].copy()}
         return {'result': end, 'candidate_sha': run['ledger'][-1]['commit'] if end == 'gates_passed' else None,
-                'run_id': run['run_id'], 'attempts': len(run['ledger']), 'wall_seconds': data['wall_seconds'],
+                'run_id': run['run_id'], **config, 'attempts': len(run['ledger']), 'wall_seconds': data['wall_seconds'],
                 'hygiene': data['hygiene'], 'attempt_bounds': attempt_bounds}
 
     def record_oracle(self, event, pending):
@@ -355,14 +369,14 @@ class Ledger:
                 'quota_by_pool': {pool: total_quota('pool', pool) for pool in sorted(set(self.reg['pools'].values()))}}
 
 
-def read_ledger(path, reg, registration_sha):
+def read_ledger(path, reg, registration_sha, root):
     data = read_json(path)
     fields(data, 'experiment ledger', 'schema registration_sha256 units observed events')
     require(type(data['schema']) is int and data['schema'] == 1, 'unsupported experiment ledger schema')
     require(data['registration_sha256'] == registration_sha, 'committed registration differs from the initialized ledger')
     check_inputs(reg, data['units'], data['observed'])
     require(isinstance(data['events'], list), 'ledger events must be an array')
-    ledger = Ledger(reg, data['units'])
+    ledger = Ledger(reg, data['units'], root)
     for event in data['events']:
         ledger.apply(event)
     return data, ledger
@@ -411,7 +425,7 @@ def main():
                 write_ledger(args.ledger, {'schema': 1, 'registration_sha256': registration_sha, 'units': units,
                                            'observed': observed, 'events': []}, new=True)
             return
-        data, ledger = read_ledger(args.ledger, reg, registration_sha)
+        data, ledger = read_ledger(args.ledger, reg, registration_sha, args.repo)
         if args.command == 'record':
             event = read_json(args.event)
             require(not isinstance(event, dict) or event.get('event') != 'drift', 'drift is recorded from observed inputs')

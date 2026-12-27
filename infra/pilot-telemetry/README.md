@@ -244,6 +244,9 @@ For `run` with `status: "ok"`:
   `hygiene` (`[]` or violations from `test_edits`, `scope_breach`, `moved_main`).
   Withhold oracle quality (`batch: "not_run"`, empty `beads`) in this projection;
   use the `oracle` event for quality later. A gate pass alone is not task success.
+  The first manifest must match the committed profile digest for its arm. The
+  manifest profile, aggregate `config_sha256` and tool versions must then match
+  that arm's first manifest (one shared pin for both arms of `aa-v1`).
 - E2, E4: `data` holds `signal` (true if that planted defect was caught, or if
   changes were requested on that clean packet), `wall_seconds`, and the scoring
   receipt's `receipt_sha256`. No private findings or oracle output go in the ledger.
