@@ -645,7 +645,7 @@ class PlannerSchema2Tests(unittest.TestCase):
              "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
             ('file-go-ignores', plan(path='_a.go'), f"{ignored}'_a.go'"),
             ('hidden-file-go-ignores', plan(path='.a.go'), f"{ignored}'.a.go'"),
-            # Code written to the plan may hold n := Width + 0.0, which compiles only with an untyped Width.
+            # With an untyped Width, n := Width + 0.0 is a float64, so var _ int = n compiles only with the typed one.
             ('typed-constant', plan(['const Width int = 4'], ['Width']),
              f"C2: the bead judge cannot tell the typed constant in 'const Width int = 4'{typed}"),
             ('typed-constant-in-a-group', plan(['const (\n\tWidth = 4\n\tDepth int = 2\n)'], ['Width', 'Depth']),
