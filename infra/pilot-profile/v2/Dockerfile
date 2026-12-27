@@ -3,3 +3,5 @@
 ARG BASE
 FROM ${BASE}
 COPY factory/ /opt/factory/
+# Stated, not changed: the base image already runs as this user. The copied files stay root-owned.
+USER factory
