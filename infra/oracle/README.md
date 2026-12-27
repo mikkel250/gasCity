@@ -468,8 +468,9 @@ docker events --since 30m --until 0s --filter type=container --filter "label=org
 ```
 
 Docker keeps only its most recent events, so the second command is run at once, or left running beside a rerun
-without `--since` and `--until`. A case container shows `create`, `attach`, `start`, `exec_create` and `exec_start`
-(the launcher), `die` with the first process's exit status, and `destroy`.
+without `--since` and `--until`. A case container shows `create`, `attach`, `start`, then `exec_create`, `exec_start`
+and `exec_die` (the launcher), `die` with the first process's exit status, and `destroy`. A build container shows no
+`exec_…` events.
 
 #### A container that appears late
 
@@ -493,8 +494,9 @@ without `--since` and `--until`. A case container shows `create`, `attach`, `sta
   which is a container whose `benchrun` ended without a result after its program was to start.
 - **Confirm.** Run the events command with the run's process number. The last container shows how far it got: no
   `start` is a create or start failure, `start` with no `exec_start` is the launch, and a `die` gives `benchrun`'s
-  exit status (`2` is `benchrun` giving up, `137` a kill). A `die` with status `2` about half a second after
-  `exec_start` is the launcher that was [not answered in time](#a-program-that-runs-before-its-time-is-counted).
+  exit status (`2` is `benchrun` giving up, `137` a kill). An `exec_die` half a second after its `exec_start`,
+  followed by a `die` with status `2`, is the launcher that was
+  [not answered in time](#a-program-that-runs-before-its-time-is-counted).
 - **Do.** Run it again, alone, with the events command running beside it. A failure that does not come back was the
   host or Docker under load. One that comes back with the same events is a fault in the oracle: report it.
 - **Keep.** The verdict or report, the events for that run, `uptime`, and `docker version`.
@@ -537,7 +539,8 @@ and pass. The launcher now waits for that process to [answer](#how-cases-run).
   infra.tests.test_bench_oracle.Runner.test_no_program_runs_before_its_time_is_counted` holds the first process up
   at both points and fails if a program gets an answer.
 - **What the fix costs.** Under load the answer can be late. The case is then `infra` with no stage, as above, and
-  the events show the `die` half a second after `exec_start`. Run it again alone.
+  the events show the launcher's `exec_die` half a second after its `exec_start`, then a `die` with status `2`. Run
+  it again alone.
 - **Keep.** The events for the run, the case's `timeout_seconds`, the outcome, and `uptime`.
 
 ## Synthetic canaries
