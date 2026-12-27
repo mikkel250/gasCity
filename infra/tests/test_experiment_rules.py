@@ -109,7 +109,8 @@ class RuleDecisionTest(unittest.TestCase):
     def test_aa_counts_first_chronologically_and_applies_bias_range_control_boundaries(self):
         for a, b, net, expected in ((6, 9, 3, 'continue'), (6, 10, 4, 'continue'),
                                     (6, 11, 5, 'investigate_and_rerun_once'), (6, 1, -5, 'investigate_and_rerun_once'),
-                                    (6, 2, -4, 'continue'), (3, 3, 0, 'replace_with_reserves'),
+                                    (6, 2, -4, 'continue'), (6, 3, -3, 'continue'),
+                                    (3, 3, 0, 'replace_with_reserves'),
                                     (4, 4, 0, 'continue'), (5, 5, 0, 'continue'), (8, 8, 0, 'continue'),
                                     (9, 9, 0, 'continue'), (10, 10, 0, 'replace_with_reserves')):
             with self.subTest(a=a, b=b):
@@ -118,9 +119,11 @@ class RuleDecisionTest(unittest.TestCase):
                 self.assertEqual(out['metrics']['net_wins'], net)
                 self.assertEqual(out['metrics']['first_passes'], a)
                 self.assertTrue(any(row['A'][0]['arm'] == 'B' for row in out['paired_outcomes']))
-        out = self.aa_report(range(6), range(6, 12))
-        self.assertEqual((out['decision'], out['metrics']['disagreements']), ('continue', 12))
-        self.assertEqual(self.aa_report(range(6), range(6))['metrics']['disagreements'], 0)
+        for second, disagreements in ((range(6), 0), (range(5), 1), (range(4), 2), (range(3), 3),
+                                      (range(3, 9), 6), (range(3, 10), 7), (range(4, 10), 8), (range(6, 12), 12)):
+            with self.subTest(disagreements=disagreements):
+                out = self.aa_report(range(6), second)
+                self.assertEqual((out['decision'], out['metrics']['disagreements']), ('continue', disagreements))
         self.assertEqual(self.aa_report(range(6), range(11), retry=True)['decision'], 'bias_fault')
         for control in (('pass', 'blocked'), ('blocked', 'pass')):
             self.assertEqual(self.aa_report(range(6), range(6), control)['decision'], 'pipeline_fault')
@@ -155,9 +158,11 @@ class RuleDecisionTest(unittest.TestCase):
                 (3, 1, 2, 0, True, 'reject', 'More passing'),
                 (3, 2, 0, 0, False, 'advisory', 'Fewer than four'),
                 (3, 2, 0, 0, True, 'advisory', 'Fewer than four'),
-                (4, 2, 0, 6, False, 'adopt', 'thresholds'),
-                (4, 2, 0, 5, False, 'adopt', 'thresholds'),
-                (4, 2, 0, 7, False, 'advisory', 'thresholds'),
+                (4, 2, 0, 2, False, 'adopt', 'thresholds'),
+                (4, 2, 0, 3, False, 'adopt', 'thresholds'),
+                (4, 2, 0, 4, False, 'advisory', 'thresholds'),
+                (5, 2, 0, 3, False, 'adopt', 'thresholds'),
+                (4, 1, 1, 0, False, 'advisory', 'thresholds'),
                 (4, 2, 0, 0, True, 'advisory', 'same task'),
                 (4, 3, 1, 0, False, 'adopt', 'thresholds'),
                 (4, 4, 1, 0, False, 'adopt', 'thresholds'),
@@ -169,6 +174,7 @@ class RuleDecisionTest(unittest.TestCase):
                 (6, 1, 0, 0, False, 'advisory', 'thresholds')):
             with self.subTest(escapes=escapes, rescued=rescued, broken=broken, quota=quota, same=same):
                 reg, units = fixture('e3-v1')
+                reg['baseline_quota']['points'] = 12
                 for i, unit in enumerate(units):
                     if i >= escapes:
                         unit['before'] = 'pass'
@@ -181,14 +187,19 @@ class RuleDecisionTest(unittest.TestCase):
                     return run_event(action['number'], {'candidate_sha': 'f' * 40, 'attempts': 1, 'wall_seconds': 8}) | {
                         '_fixture_oracle': 'pass' if passed else 'fail'}
 
-                out = finish(Ledger(reg, units), evidence, lambda i: quota if i == 0 else 0)
+                # Split nonzero spend across two half-blocks; the baseline is 0.5 points per candidate.
+                first_half = min(quota, 1)
+                out = finish(Ledger(reg, units), evidence,
+                             lambda i: first_half if i == 0 else quota - first_half if i == 1 else 0)
                 self.assertEqual(out['decision'], expected)
                 self.assertIn(reason, out['reason'])
                 self.assertEqual(out['metrics']['escapes'], escapes)
                 self.assertEqual(out['metrics']['rescued'], rescued)
                 self.assertEqual(out['metrics']['broken'], broken)
-                self.assertAlmostEqual(float(out['metrics']['added_quota_ratio']), quota / 12)
-                if (escapes, rescued, broken, quota, same) == (4, 2, 0, 6, False):
+                self.assertEqual(out['metrics']['baseline_points_per_task'], Decimal('.5'))
+                self.assertEqual(out['metrics']['added_points_per_task'], Decimal(quota) / 12)
+                self.assertAlmostEqual(float(out['metrics']['added_quota_ratio']), quota / 6)
+                if (escapes, rescued, broken, quota, same) == (4, 2, 0, 3, False):
                     unavailable = finish(Ledger(reg, units), evidence,
                                          alter_quota=lambda q, i: q | {'after': None} if i == 2 else q)
                     self.assertEqual(unavailable['decision'], 'advisory')
@@ -198,7 +209,8 @@ class RuleDecisionTest(unittest.TestCase):
         for a, b, extra, expected in (
                 (range(10), range(13), 1, 'keep_composer'), (range(10), range(14), 1, 'prefer_alternative'),
                 (range(10), range(15), 0, 'prefer_alternative'), (range(10), range(14), 2, 'keep_composer'),
-                (range(7), range(3, 11), 0, 'keep_composer'), (range(7), range(4, 11), 0, 'follow_up_both'),
+                (range(7), range(3, 11), 0, 'keep_composer'), (range(7), range(4, 10), 0, 'keep_composer'),
+                (range(7), range(4, 11), 0, 'follow_up_both'),
                 (range(7), range(4, 15), 0, 'follow_up_both'), (range(7), range(5, 13), 0, 'follow_up_both')):
             with self.subTest(a=a, b=b, extra=extra):
                 reg, units = fixture('e4-v1')
@@ -218,14 +230,14 @@ class RuleDecisionTest(unittest.TestCase):
                 self.assertEqual(set(out['quota_by_pool']), {'cursor', 'claude:weekly'})
 
     def test_ab_thresholds_single_extension_escapes_and_hygiene(self):
-        def run(initial, later=None, escapes=0, hygiene=(), hygiene_arm='B'):
+        def run(initial, later=None, escapes=0, hygiene=(), hygiene_arm='B', a_escapes=0):
             reg, units = fixture('ab-v1')
             ledger = Ledger(reg, units)
 
             def outcome(action):
                 idx = ((action['repetition'] - 1) % 2) * 12 + int(action['unit'][1:])
                 if action['arm'] == 'A':
-                    return 'pass' if idx < 6 else 'blocked'
+                    return 'pass' if idx < 6 else 'escape' if idx >= 24 - a_escapes else 'blocked'
                 net = initial if action['repetition'] <= 2 else later
                 return 'pass' if idx < net + 6 else 'escape' if idx >= 24 - escapes else 'blocked'
 
@@ -257,11 +269,33 @@ class RuleDecisionTest(unittest.TestCase):
                 self.assertEqual(out['decision'], expected)
                 self.assertEqual(out['metrics']['initial_net_wins'], initial)
                 self.assertEqual(out['metrics']['total_net_wins'], initial + (later or 0))
+        for b_escapes, expected in ((2, 'adopt_b'), (3, 'adopt_b'), (4, 'keep_a')):
+            with self.subTest(a_escapes=2, b_escapes=b_escapes):
+                out = run(5, escapes=b_escapes, a_escapes=2)
+                self.assertEqual(out['metrics']['escapes'], {'A': 2, 'B': b_escapes})
+                self.assertEqual(out['decision'], expected)
+
+    def test_e0_difficulty_boundaries(self):
+        reg, units = fixture('e0-v1', count=5)
+        for passes, difficulty in ((2, 'split_requirements'), (3, 'in_range'), (4, 'in_range'),
+                                   (7, 'in_range'), (8, 'in_range'), (9, 'harder_tasks')):
+            with self.subTest(passes=passes):
+                def outcome(action):
+                    if action['unit'] == 'C':
+                        return 'pass'
+                    index = (action['repetition'] - 1) * 5 + int(action['unit'][1:])
+                    return 'pass' if index < passes else 'blocked'
+
+                out = finish(Ledger(reg, units), choose_worker(outcome))
+                self.assertEqual(out['decision'], 'two_arms')
+                self.assertEqual(out['metrics']['pass_rate'], passes / 10)
+                self.assertEqual(out['metrics']['difficulty'], difficulty)
 
     def test_e0_sizing_uses_one_window_and_reports_single_pair_rounding(self):
-        for points, expected, low in ((0, 'two_arms', True), (8.99, 'two_arms', True),
-                                      (9, 'one_arm', True), (10, 'one_arm', False),
-                                      (19.99, 'one_arm', False), (20, 'replay_frozen_tests', False)):
+        for points, expected, low in ((0, 'two_arms', True), (8.99, 'two_arms', True), (9, 'one_arm', True),
+                                      (9.01, 'one_arm', True), (9.99, 'one_arm', True), (10, 'one_arm', False),
+                                      (10.01, 'one_arm', False), (19.99, 'one_arm', False),
+                                      (20, 'replay_frozen_tests', False), (20.01, 'replay_frozen_tests', False)):
             with self.subTest(points=points):
                 reg, units = fixture('e0-v1', count=6)
                 out = finish(Ledger(reg, units), choose_worker(), lambda i: points if i == 0 else 0)

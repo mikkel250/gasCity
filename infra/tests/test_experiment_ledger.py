@@ -128,6 +128,29 @@ class LedgerTest(unittest.TestCase):
         first_unit = next(row for row in out['paired_outcomes'] if row['unit'] == 'T00')
         self.assertEqual([row['repetition'] for row in first_unit['A'] + first_unit['B']], [2, 2])
 
+    def test_ab_hygiene_in_a_dropped_pair_still_blocks_adoption(self):
+        for violation in ((), ('test_edits',)):
+            with self.subTest(violation=violation):
+                reg, units = fixture('ab-v1')
+                ledger = Ledger(reg, units)
+                first_b = next(slot for slot in ledger.slots if slot.block == 2 and slot.arm == 'B')
+
+                def is_dropped_pair(action):
+                    return (action['unit'], action['repetition']) == (first_b.unit, first_b.repetition)
+
+                worker = choose_worker(lambda a: 'pass' if a['arm'] == 'B' else 'blocked',
+                                       lambda a: violation if a['arm'] == 'B' and is_dropped_pair(a) else ())
+
+                def choose(l, action):
+                    return unscored(action) if action['arm'] == 'A' and is_dropped_pair(action) else worker(l, action)
+
+                out = finish(ledger, choose)
+                self.assertEqual(out['dropped_pairs'], 1)
+                self.assertEqual(out['exclusions'][0]['unit'], first_b.unit)
+                self.assertEqual(out['metrics']['initial_net_wins'], 23)
+                self.assertEqual(out['metrics']['b_hygiene'], list(violation))
+                self.assertEqual(out['decision'], 'keep_a' if violation else 'adopt_b')
+
     def test_quota_or_provider_stops_immediately_but_accounts_for_attempted_half(self):
         for reason in ('provider', 'quota'):
             for first_slot in (True, False):
@@ -148,13 +171,13 @@ class LedgerTest(unittest.TestCase):
                     self.assertIsNone(ledger.next_action())
 
     def test_cumulative_cap_boundary_and_quota_windows(self):
-        for points, expected in ((19, 'replace_with_reserves'), (20, 'stopped'), (21, 'stopped')):
+        for points, expected in ((39, 'replace_with_reserves'), (40, 'stopped'), (41, 'stopped')):
             with self.subTest(points=points):
                 reg, units = fixture()
                 ledger = Ledger(reg, units)
-                out = finish(ledger, choose_worker(), lambda i: points if i < 2 else 0)
+                out = finish(ledger, choose_worker(), lambda i: 20 if i == 0 else points - 20 if i == 1 else 0)
                 self.assertEqual(out['decision'], expected)
-                self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 2 * points)
+                self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], points)
         for window, expected, points in (('weekly', 'keep_composer', 21), ('five_hour', 'stopped', 40)):
             with self.subTest(window=window):
                 reg, units = fixture('e4-v1')
