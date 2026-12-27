@@ -227,6 +227,12 @@ python3 -I infra/pilot-telemetry/experiment.py record E1-aa-baseline ledger.json
 python3 -I infra/pilot-telemetry/experiment.py analyze E1-aa-baseline ledger.json
 ```
 
+For a registered A/A reserve swap, pass `--prior-ledger <earlier-ledger.json>`
+to `check`, `order`, and `init`. Use the earlier ledger exactly as written by
+the runner. The new private ledger embeds and replays the hash-pinned prior
+ledger, so `record` and `analyze` need only the new ledger. The new order
+contains only replacement slots, and quota already spent still counts.
+
 Each `event.json` holds one event:
 
 | `event` | Other fields |

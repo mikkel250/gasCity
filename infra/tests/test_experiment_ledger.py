@@ -1,4 +1,5 @@
 import copy
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -8,7 +9,7 @@ import unittest
 
 from test_experiment_contract import PROFILE_BYTES, PROFILE_PATH, contract, fixture
 from test_experiment_rules import choose_review, choose_worker, finish, quota_event, run_event, snapshot, worker_data
-from experiment import Ledger
+from experiment import Ledger, json_text
 
 
 TOOL = Path(contract.__file__).with_name('experiment.py')
@@ -466,15 +467,132 @@ class ExperimentCliTest(unittest.TestCase):
         self.git('commit', '-qm', 'register')
 
     def begin(self, name, *args, error=None):
-        return self.cli(name, 'fixture', *args, '--units', self.units, '--observed', self.receipt, error=error)
+        return self.cli(name, self.reg['id'], *args, '--units', self.units, '--observed', self.receipt, error=error)
 
     def record(self, data, error=None):
         file = self.save('event.json', data)
-        return self.cli('record', 'fixture', self.ledger, file, '--observed', self.receipt, error=error)
+        return self.cli('record', self.reg['id'], self.ledger, file, '--observed', self.receipt, error=error)
 
     def report(self, error=None):
-        text = self.cli('analyze', 'fixture', self.ledger, error=error)
+        text = self.cli('analyze', self.reg['id'], self.ledger, error=error)
         return json.loads(text) if error is None else None
+
+    def finish_registered_aa(self, passes=('C',), points=1, expected='replace_with_reserves'):
+        self.commit()
+        self.begin('init', self.ledger)
+        reg, units = fixture()
+        ledger = RecordingLedger(reg, units)
+        choose = choose_worker(lambda a: 'pass' if a['unit'] in passes else 'blocked')
+        finish(ledger, choose, lambda _: points)
+        data = json.loads(self.ledger.read_bytes())
+        self.ledger.write_text(json_text(data | {'events': ledger.events}), encoding='utf-8')
+        self.assertEqual(self.report()['decision'], expected)
+
+    def register_replacement(self, replacements, adjust=lambda reg, units: None):
+        prior, reg_path = self.ledger, self.path
+        old_id = self.reg['id']
+        new_id = old_id + '-reserve'
+        self.reg = copy.deepcopy(self.reg) | {'id': new_id, 'replacement': {
+            'prior_id': old_id, 'registration_sha256': sha256(reg_path.read_bytes()).hexdigest(),
+            'ledger_sha256': sha256(prior.read_bytes()).hexdigest(), 'tasks': replacements,
+        }}
+        self.reg['task_set']['sha256'] = '8' * 64
+        self.reg['plans_sha256'] = '9' * 64
+        units = json.loads(self.units.read_bytes())
+        units = [unit | {'id': replacements.get(unit['id'], unit['id'])} for unit in units]
+        adjust(self.reg, units)
+        self.reg['freeze']['units_sha256'] = contract.units_sha256(units)
+        self.path = self.save(reg_path.with_name(f'{new_id}.json'), self.reg)
+        self.units = self.save(f'{new_id}.units.json', units)
+        self.receipt = self.save(f'{new_id}.observed.json', contract.expected_fingerprint(self.reg))
+        self.ledger = self.root / f'{new_id}.ledger.json'
+        self.commit()
+        return prior
+
+    def finish_replacement(self, order):
+        at_start = self.report()
+        index = len(at_start['quota_by_block'])
+        used = at_start['quota_by_pool']['cursor']['observed_points']
+        while (action := self.report()['next']) is not None:
+            if action['event'] == 'run':
+                self.assertEqual(action['number'], order.pop(0)['number'])
+                self.record(run_event(action['number'], worker_data(action['number'], half=index)))
+            elif action['event'] == 'quota':
+                self.record(quota_event(action, index, used, used))
+                index += 1
+            else:
+                self.record(action | {'verdict': 'pass'})
+        self.assertEqual(order, [])
+        return self.report()
+
+    def test_aa_reserve_registration_replays_untouched_pairs_and_schedules_only_replacements(self):
+        self.finish_registered_aa()
+        previous = self.report()
+        replacements = {f'T{i:02}': f'R{i:02}' for i in range(4)}
+        prior = self.register_replacement(replacements)
+        self.begin('check', error='prior ledger is required')
+        self.begin('check', '--prior-ledger', prior)
+        order = json.loads(self.begin('order', '--prior-ledger', prior))
+        self.assertEqual(len(order), 8)
+        self.assertEqual({slot['unit'] for slot in order}, set(replacements.values()))
+        self.assertGreater(min(slot['number'] for slot in order), 26)
+        self.begin('init', self.ledger, '--prior-ledger', prior)
+        out = self.finish_replacement(order)
+        retained = [row for row in previous['paired_outcomes'] if row['unit'] not in replacements]
+        self.assertEqual([row for row in out['paired_outcomes'] if row['unit'] not in replacements.values()], retained)
+        self.assertEqual(out['decision'], 'continue')
+        self.assertEqual(out['metrics']['first_passes'], 4)
+        self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 8)
+        self.assertEqual(out['replacement'], self.reg['replacement'])
+        altered = json.loads(self.ledger.read_bytes())
+        altered['prior']['events'].pop()
+        self.save(self.ledger, altered)
+        self.report(error='prior ledger hash differs')
+
+    def test_aa_reserve_registration_refuses_changed_freeze_or_retained_units(self):
+        self.finish_registered_aa()
+        original = self.reg, self.path, self.units, self.receipt, self.ledger
+        for task, mutate, error in (
+                ('T00', lambda r, u: r['freeze'].update(image_sha256='0' * 64), 'freeze differs'),
+                ('T00', lambda r, u: u[1].update({'class': 'changed'}), 'retained unit metadata differs'),
+                ('T00', lambda r, u: r['replacement'].update(registration_sha256='0' * 64),
+                 'prior registration hash differs'),
+                ('C', lambda r, u: None, 'only scored tasks')):
+            with self.subTest(error=error):
+                self.reg, self.path, self.units, self.receipt, self.ledger = original
+                prior = self.register_replacement({task: 'R00'}, mutate)
+                self.begin('check', '--prior-ledger', prior, error=error)
+
+    def test_aa_reserve_registration_requires_a_range_failure(self):
+        self.finish_registered_aa(('C', 'T00', 'T01', 'T02', 'T03'), expected='continue')
+        self.begin('check', '--prior-ledger', self.ledger, error='only for a reserve registration')
+        prior = self.register_replacement({'T00': 'R00'})
+        other = self.save('wrong-prior.json', {'events': []})
+        self.begin('check', '--prior-ledger', other, error='prior ledger hash differs')
+        self.begin('check', '--prior-ledger', prior, error='did not decide to replace tasks')
+
+    def test_aa_reserve_registration_cannot_reset_cap(self):
+        self.finish_registered_aa(points=5)
+        prior = self.register_replacement({'T00': 'R00'})
+        self.begin('check', '--prior-ledger', prior, error='no verified quota headroom')
+
+    def test_aa_reserve_registration_refuses_swapping_the_same_slot_twice(self):
+        self.finish_registered_aa()
+        prior = self.register_replacement({'T00': 'R00'})
+        order = json.loads(self.begin('order', '--prior-ledger', prior))
+        self.begin('init', self.ledger, '--prior-ledger', prior)
+        self.assertEqual(self.finish_replacement(order)['decision'], 'replace_with_reserves')
+        finished = self.reg, self.path, self.units, self.receipt, self.ledger
+        original_pairs = {row['unit']: row for row in self.report()['paired_outcomes']}
+        same = self.register_replacement({'R00': 'R01'})
+        self.begin('check', '--prior-ledger', same, error='already swapped')
+        self.reg, self.path, self.units, self.receipt, self.ledger = finished
+        disjoint = self.register_replacement({'T01': 'R01', 'T02': 'R02', 'T03': 'R03'})
+        order = json.loads(self.begin('order', '--prior-ledger', disjoint))
+        self.begin('init', self.ledger, '--prior-ledger', disjoint)
+        out = self.finish_replacement(order)
+        self.assertEqual(out['decision'], 'continue')
+        self.assertIn(original_pairs['R00'], out['paired_outcomes'])
 
     def test_check_order_init_and_replay_bind_registration_and_observed_identity(self):
         self.begin('check', error='not committed')

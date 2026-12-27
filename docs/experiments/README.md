@@ -13,6 +13,7 @@ Use the §3.3 fields and these additional pins:
 | `pools` | Per-arm quota window: `cursor`, `claude:five_hour`, or `claude:weekly`. Use the same window for both arms of A/A. |
 | `baseline_quota` | E3 only: `pool` (same as arm B), `points`, `task_runs`, and `evidence_sha256` from the measured E1 baseline. |
 | `retry_of` | Only for a registered A/A bias rerun or E2 qualification retry: SHA-256 of the previous report. Check that the previous report has no `retry_of`; the runner reports ancestry but does not open the referenced report. |
+| `replacement` | Only for an A/A range failure: `prior_id`, `registration_sha256` (earlier committed registration), `ledger_sha256` (earlier ledger as written by the runner), and `tasks` (old opaque scored IDs mapped to new reserve IDs). |
 
 Use these rule IDs and design fields. Entry names under `arms` are physical half-block labels. Their values are digests of the exact profile or review configuration, not model names. For worker manifests, hash the committed `profiles/<profile>.json` named by W6; this is not W6's aggregate `config_sha256`.
 
@@ -28,3 +29,5 @@ Use `variable: "planner"` only for a planner comparison under `ab-v1`. In that c
 | `ab-v1` | A, B | 2 | `task_success` | `ab-v1` | 12 scored tasks |
 
 A/A uses `variable: "none"` and the same profile digest twice. Use `exclusions: "infra-v1"` and record the cap in pool percentage points. For a different committed registration use a new ledger. Do not edit the initial registration to accommodate a run or the results.
+
+For an A/A reserve swap, commit a new registration under a new ID, leave the prior registration intact, and update the task-set, plan and units digests for the revised set. Preserve the other frozen inputs, run parameters, and retained unit metadata. Use opaque IDs only. The swap keeps prior quota spend and only reruns replaced pairs; a slot may be swapped once.

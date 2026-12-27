@@ -49,9 +49,10 @@ def units_sha256(units):
 def validate_registration(reg):
     e3 = isinstance(reg, dict) and reg.get('rule_id') == 'e3-v1'
     retry = isinstance(reg, dict) and 'retry_of' in reg
+    replacement = isinstance(reg, dict) and 'replacement' in reg
     fields(reg, 'registration', 'schema id question decision arms variable task_set plans_sha256 '
            'runs_per_arm order_seed primary rule_id quota_cap_points exclusions extension pools freeze' +
-           (' baseline_quota' if e3 else '') + (' retry_of' if retry else ''))
+           (' baseline_quota' if e3 else '') + (' retry_of' if retry else '') + (' replacement' if replacement else ''))
     require(type(reg['schema']) is int and reg['schema'] == 1, 'unsupported registration schema')
     require(matches(reg['id'], ID), 'invalid experiment id')
     for key in ('question', 'decision', 'variable'):
@@ -90,6 +91,16 @@ def validate_registration(reg):
     fields(freeze, 'freeze', ' '.join((*hash_keys, 'cursor_agent_version')))
     require(all(matches(freeze[key], SHA256) for key in hash_keys), 'invalid freeze hash')
     require(nonblank(freeze['cursor_agent_version']), 'invalid frozen cursor_agent_version')
+    if replacement:
+        prior = reg['replacement']
+        fields(prior, 'replacement', 'prior_id registration_sha256 ledger_sha256 tasks')
+        require(rule_id == 'aa-v1' and matches(prior['prior_id'], ID) and prior['prior_id'] != reg['id'] and
+                all(matches(prior[key], SHA256) for key in ('registration_sha256', 'ledger_sha256')),
+                'replacement must bind an earlier A/A registration and ledger')
+        tasks = prior['tasks']
+        require(isinstance(tasks, dict) and tasks and all(matches(key, ID) and matches(value, ID)
+                for key, value in tasks.items()) and not tasks.keys() & tasks.values() and
+                len(tasks) == len(set(tasks.values())), 'replacement tasks must map old IDs to distinct reserve IDs')
     if e3:
         baseline = reg['baseline_quota']
         fields(baseline, 'baseline_quota', 'pool points task_runs evidence_sha256')

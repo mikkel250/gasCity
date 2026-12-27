@@ -141,6 +141,20 @@ class ExperimentContractTest(unittest.TestCase):
         self.assertEqual(full[:48], contract.schedule(reg, units))
         self.assertEqual({slot.repetition for slot in full[48:]}, {3, 4})
 
+    def test_replacement_registration_requires_aa_ancestry_and_distinct_reserve_ids(self):
+        handoff = {'prior_id': 'prior', 'registration_sha256': 'a' * 64, 'ledger_sha256': 'b' * 64,
+                   'tasks': {'T00': 'R00', 'T01': 'R01'}}
+        contract.validate_registration(self.reg | {'replacement': handoff})
+        wrong_rule, _ = fixture('ab-v1')
+        with self.assertRaisesRegex(ValueError, 'earlier A/A registration'):
+            contract.validate_registration(wrong_rule | {'replacement': handoff})
+        for change in ({'prior_id': self.reg['id']}, {'ledger_sha256': '-'}):
+            with self.assertRaisesRegex(ValueError, 'earlier A/A registration'):
+                contract.validate_registration(self.reg | {'replacement': handoff | change})
+        for tasks in ({}, {'T00': 'T00'}, {'T00': 'R00', 'T01': 'R00'}):
+            with self.assertRaisesRegex(ValueError, 'distinct reserve IDs'):
+                contract.validate_registration(self.reg | {'replacement': handoff | {'tasks': tasks}})
+
     def test_only_ab_can_register_a_planner_variable(self):
         reg, _ = fixture('ab-v1')
         contract.validate_registration(reg | {'variable': 'planner'})

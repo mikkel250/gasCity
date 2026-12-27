@@ -3,8 +3,9 @@
 
 import argparse
 from collections import defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from decimal import Decimal
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,7 @@ class Ledger:
         self.task_pins = {}
         self.plan_pins = {}
         self.arm_pins = {}
+        self.swapped_tasks = set()
 
     def pair_key(self, slot):
         return slot.unit, 1 if self.rule == 'e2-v1' else slot.repetition
@@ -357,7 +359,7 @@ class Ledger:
         table_key = 'reviewer_artifacts' if self.rule in REVIEW_RULES else 'paired_outcomes'
         return {'id': self.reg['id'], 'question': self.reg['question'], 'decision_question': self.reg['decision'],
                 'rule': self.rule, **verdict, 'next': next_action, table_key: table,
-                **({'retry_of': self.reg['retry_of']} if 'retry_of' in self.reg else {}),
+                **{key: self.reg[key] for key in ('retry_of', 'replacement') if key in self.reg},
                 'exclusions': list(self.exclusions.values()), 'dropped_pairs': len(self.exclusions),
                 'infrastructure_retries': self.infra_retries,
                 'quota_cap_reached': self.cap_reached(),
@@ -369,17 +371,55 @@ class Ledger:
                 'quota_by_pool': {pool: total_quota('pool', pool) for pool in sorted(set(self.reg['pools'].values()))}}
 
 
-def read_ledger(path, reg, registration_sha, root):
-    data = read_json(path)
-    fields(data, 'experiment ledger', 'schema registration_sha256 units observed events')
+def resume_with_reserves(root, reg, units, prior):
+    handoff = reg['replacement']
+    earlier, digest = read_registration(root, handoff['prior_id'])
+    require(digest == handoff['registration_sha256'], 'prior registration hash differs')
+    require(sha256(json_text(prior).encode()).hexdigest() == handoff['ledger_sha256'], 'prior ledger hash differs')
+    ledger = replay_ledger(prior, earlier, digest, root)
+    require(ledger.decision()['decision'] == 'replace_with_reserves', 'prior A/A ledger did not decide to replace tasks')
+    require(not ledger.quota_blocker(earlier['pools'].values()), 'prior A/A ledger has no verified quota headroom')
+
+    def frozen(registration):
+        vary = ('id', 'question', 'decision', 'task_set', 'plans_sha256', 'replacement', 'freeze')
+        return ({key: value for key, value in registration.items() if key not in vary},
+                {key: value for key, value in registration['freeze'].items() if key != 'units_sha256'})
+
+    require(frozen(reg) == frozen(earlier), 'replacement registration freeze differs')
+    current = {unit['id']: unit for unit in units}
+    swaps = handoff['tasks']
+    changed = swaps.keys() | swaps.values()
+    require(not changed & ledger.swapped_tasks, 'replacement includes a task slot already swapped')
+    require(swaps.keys() <= ledger.units.keys() and set(swaps.values()) <= current.keys() and
+            not swaps.keys() & current.keys() and not swaps.values() & ledger.units.keys() and
+            all(ledger.units[old]['kind'] == current[new]['kind'] == 'scored' for old, new in swaps.items()),
+            'replacement must swap only scored tasks for new reserve tasks')
+    require({key: unit for key, unit in ledger.units.items() if key not in swaps} ==
+            {key: unit for key, unit in current.items() if key not in changed}, 'retained unit metadata differs')
+    ledger.position = len(ledger.slots)
+    block_offset = ledger.slots[-1].block
+    replaces = [slot for slot in ledger.slots if slot.unit in swaps]
+    ledger.slots.extend(replace(slot, unit=swaps[slot.unit], number=number, block=slot.block + block_offset)
+                        for number, slot in enumerate(replaces, ledger.position + 1))
+    ledger.rows = [row for row in ledger.rows if row['unit'] not in swaps]
+    ledger.reg, ledger.units = reg, current
+    ledger.swapped_tasks.update(changed)
+    return ledger
+
+
+def replay_ledger(data, reg, registration_sha, root):
+    replacement = 'replacement' in reg
+    fields(data, 'experiment ledger', 'schema registration_sha256 units observed events' +
+           (' prior' if replacement else ''))
     require(type(data['schema']) is int and data['schema'] == 1, 'unsupported experiment ledger schema')
     require(data['registration_sha256'] == registration_sha, 'committed registration differs from the initialized ledger')
     check_inputs(reg, data['units'], data['observed'])
     require(isinstance(data['events'], list), 'ledger events must be an array')
-    ledger = Ledger(reg, data['units'], root)
+    ledger = (resume_with_reserves(root, reg, data['units'], data['prior']) if replacement
+              else Ledger(reg, data['units'], root))
     for event in data['events']:
         ledger.apply(event)
-    return data, ledger
+    return ledger
 
 
 def main():
@@ -393,6 +433,7 @@ def main():
             cmd.add_argument('ledger', type=Path)
         if name in ('check', 'order', 'init'):
             cmd.add_argument('--units', required=True, type=Path)
+            cmd.add_argument('--prior-ledger', type=Path)
         if name != 'analyze':
             cmd.add_argument('--observed', required=True, type=Path)
         if name == 'record':
@@ -417,15 +458,23 @@ def main():
             return
         reg, registration_sha = read_registration(args.repo, args.id)
         if args.command in ('check', 'order', 'init'):
-            units, observed = read_json(args.units), read_json(args.observed)
-            check_inputs(reg, units, observed)
+            data = {'schema': 1, 'registration_sha256': registration_sha, 'units': read_json(args.units),
+                    'observed': read_json(args.observed), 'events': []}
+            if 'replacement' in reg:
+                require(args.prior_ledger is not None, 'prior ledger is required for a reserve registration')
+                raw = args.prior_ledger.read_bytes()
+                require(sha256(raw).hexdigest() == reg['replacement']['ledger_sha256'], 'prior ledger hash differs')
+                data['prior'] = parse_json(raw)
+            else:
+                require(args.prior_ledger is None, 'prior ledger is only for a reserve registration')
+            ledger = replay_ledger(data, reg, registration_sha, args.repo)
             if args.command == 'order':
-                print(json_text([asdict(slot) for slot in schedule(reg, units)]), end='')
+                print(json_text([asdict(slot) for slot in ledger.slots[ledger.position:]]), end='')
             elif args.command == 'init':
-                write_ledger(args.ledger, {'schema': 1, 'registration_sha256': registration_sha, 'units': units,
-                                           'observed': observed, 'events': []}, new=True)
+                write_ledger(args.ledger, data, new=True)
             return
-        data, ledger = read_ledger(args.ledger, reg, registration_sha, args.repo)
+        data = read_json(args.ledger)
+        ledger = replay_ledger(data, reg, registration_sha, args.repo)
         if args.command == 'record':
             event = read_json(args.event)
             require(not isinstance(event, dict) or event.get('event') != 'drift', 'drift is recorded from observed inputs')
