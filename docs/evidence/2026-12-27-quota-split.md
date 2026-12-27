@@ -35,7 +35,7 @@ The full review cost $8.9 and the single-reviewer one $1.3. A Sol-written PR cos
 
 - Moving Sol's coding and personas to Claude frees about 60% of the Codex window.
 - Claude-written code then needs an Astra review. That uses the freed quota again if every review is `--full`, and about breaks even if most are single-reviewer. Estimated use at the point where Codex ran out: Codex 65%, Claude 60%. With one more full review, Codex would be at about 90%.
-- About 60% of Claude's recorded spend this session was Fable, but Fable has only about $205 of the roughly $640 left this week. At about a third of Claude use, both would run out together.
+- Fable's own weekly limit is left out of the split. The owner has resets, and Opus takes the work if Fable runs out.
 - By weekly use alone, each side has five to six full windows left. After Claude resets on December 30, Codex becomes the tighter one until January 3.
 
 These are estimates from one unusually review-heavy session. Repeat the measurement after a week on the new split.
