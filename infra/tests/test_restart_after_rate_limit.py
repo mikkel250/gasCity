@@ -5,12 +5,13 @@ Nothing here reaches Docker, Gas City, Cursor or Claude. The script's child
 commands resolve through a PATH that holds only the fakes in
 restart-after-rate-limit/fake-commands.py:
 
-- `docker` accepts exactly the three factory commands the script may run.
+- `docker` accepts exactly the four factory commands the script may run.
   `status` and `clear` run the real guard's own functions, loaded from
   infra/experimental/cursor-guard, over a guard state directory in the test's
   temporary directory. The guard's `main` (seat lock, procfs check) and its
   `gc suspend` call are Linux- and container-only and are not run.
-  `gc resume --json` prints Gas City 1.5.1's reply.
+  `gc resume --json` prints Gas City 1.5.1's reply. `gc reload --json` records
+  whether the city was suspended when it ran.
 - `cursor-agent usage --json` and the one-line `claude` call print whatever
   quota fixture the test saved.
 
@@ -218,15 +219,32 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         path = self.root / 'resumed'
         return len(path.read_text().splitlines()) if path.exists() else 0
 
+    def reloads(self):
+        """What the city was, 'suspended' or 'resumed', each time a `gc reload` ran to its end."""
+        path = self.root / 'reloaded'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def actions(self, start=0):
+        """The commands that change the factory, in the order the script ran them."""
+        return [command for command in self.commands(start) if command in ('clear', 'resume', 'reload')]
+
     def assert_owner(self, incident, text):
-        """The incident went to the owner with one notice, and nothing was cleared or resumed."""
+        """The incident went to the owner with one notice, and nothing was cleared, resumed or reloaded."""
         self.assertEqual(self.stage(incident), 'owner')
         notices = [notice for notice in self.notices() if incident in notice]
         self.assertEqual(len(notices), 1, self.notices())
         self.assertIn(text, notices[0])
-        self.assertNotIn('clear', self.commands())
-        self.assertNotIn('resume', self.commands())
+        self.assertEqual(self.actions(), [])
         self.assertTrue(self.suspended())
+
+    def assert_resume_stands(self, incident, reload):
+        """Resumed once and counted once, whatever became of the reload: nothing repeated, no handover."""
+        saved = self.state()['incidents'][incident]
+        self.assertEqual((saved['stage'], saved.get('reload')), ('resumed', reload))
+        self.assertEqual(self.state()['resume_counts'], {'C1': 1})
+        self.assertEqual(self.actions(), ['clear', 'resume', 'reload'])
+        self.assertEqual((self.held(), self.suspended(), self.resumes()), (False, False, 1))
+        self.assertEqual(self.notices(), [])
 
     def confirmed_stop(self, reset=NOW + HOUR, **marker):
         """A rate-limit hold seen once while Cursor reports an exhausted allowance."""
@@ -316,7 +334,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.cursor(3, NOW + 30 * 24 * HOUR)
         before = len(self.calls())
         result = self.run_pass(NOW + HOUR + 60)
-        self.assertEqual(self.commands(before), ['status', 'quota', 'clear', 'status', 'resume'])
+        self.assertEqual(self.commands(before), ['status', 'quota', 'clear', 'status', 'resume', 'reload'])
         clear = self.calls(before)[2]['argv']
         self.assertEqual(clear[-4:-1], ['clear', incident, '--reason'])
         self.assertIn('confirmed cursor rate limit', clear[-1])
@@ -463,7 +481,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.run_pass(NOW + 2 * HOUR + 60, 'claude')
                 self.assertEqual(self.stage(incident), 'resumed')
                 self.assertFalse(self.suspended())
-                self.assertIn('confirmed claude rate limit', self.calls()[-3]['argv'][-1])
+                clear = next(call for call in self.calls() if call['command'] == 'clear')
+                self.assertIn('confirmed claude rate limit', clear['argv'][-1])
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
         incident = self.marker(cli='claude')
@@ -685,7 +704,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assertEqual(self.stage(incident), 'waiting')
         self.assertEqual(self.notices(), [])
 
-    def test_factory_is_reached_only_through_guard_status_guard_clear_and_gc_resume(self):
+    def test_factory_is_reached_only_through_guard_status_guard_clear_gc_resume_and_gc_reload(self):
         self.confirmed_stop()
         self.cursor(3, NOW + 30 * 24 * HOUR)
         self.run_pass(NOW + HOUR + 60)
@@ -694,11 +713,14 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         shapes = {'status': [*exec_prefix, 'city', guard, 'status'],
                   'clear': [*exec_prefix, 'city', guard, 'clear'],
                   'resume': [*exec_prefix, '-w', '/factory/city', 'city', 'gc', 'resume', '--json'],
+                  'reload': [*exec_prefix, '-w', '/factory/city', 'city', 'gc', 'reload', '--json'],
                   'quota': ['cursor-agent', 'usage', '--json']}
         self.assertEqual({call['command'] for call in self.calls()}, set(shapes))  # Never 'unexpected'.
         for call in self.calls():
             shape = shapes[call['command']]
             self.assertEqual(call['argv'][:len(shape)], shape)
+            if call['command'] != 'clear':  # Only clear takes more: the incident ID and the reason.
+                self.assertEqual(call['argv'], shape)
             # No Compose override, API key or base URL reaches a child, so nothing can redirect
             # the command to another project, profile, model or billing route.
             self.assertLessEqual(set(call['env']) - {'__CF_USER_TEXT_ENCODING', 'LC_CTYPE'},
@@ -894,7 +916,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             self.assertEqual(self.run_in_process(module, NOW + HOUR + 360), 0)
         self.assertEqual(self.stage(incident), 'owner')
         self.assertIn('the hold was cleared, then', self.notices()[0])
-        self.assertNotIn('resume', self.commands())
+        self.assertEqual(self.actions(), ['clear'])
         self.assertEqual((self.held(), self.suspended(), self.state()['resume_counts']), (False, True, {'C1': 1}))
 
     # When the guard gives no answer
@@ -1228,11 +1250,12 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 crashed = self.run_pass(NOW + HOUR + 60, check=False)
                 self.assertEqual(crashed.returncode, -signal.SIGKILL)
                 self.assertEqual((self.stage(incident), self.state()['resume_counts']), ('resuming', {'C1': 1}))
-                actions = [command for command in self.commands() if command in ('clear', 'resume')]
+                actions = self.actions()
+                self.assertNotIn('reload', actions)
                 for later in (HOUR + 360, HOUR + 660, 2 * HOUR):
                     self.run_pass(NOW + later)
-                # The rerun repeats neither command, keeps the count, and tells the owner once.
-                self.assertEqual([command for command in self.commands() if command in ('clear', 'resume')], actions)
+                # The rerun repeats neither command, runs no reload, keeps the count, and tells the owner once.
+                self.assertEqual(self.actions(), actions)
                 self.assertEqual(self.state()['resume_counts'], {'C1': 1})
                 self.assertEqual(self.stage(incident), 'owner')
                 self.assertEqual(len(self.notices()), 1)
@@ -1271,7 +1294,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 notices = [notice for notice in self.notices() if incident in notice]
                 self.assertEqual(len(notices), 1)
                 self.assertIn(text, notices[0])
-                self.assertEqual([command for command in self.commands() if command in ('clear', 'resume')], actions)
+                self.assertEqual(self.actions(), actions)
                 self.assertEqual((self.held(), self.suspended()), (held, True))
                 self.assertEqual(self.state()['resume_counts'], {'C1': 1})
 
