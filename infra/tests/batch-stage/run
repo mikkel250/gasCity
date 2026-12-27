@@ -11,6 +11,7 @@ cid=$(docker create --pull never --network none --init --cap-drop ALL --security
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
     --mount "type=bind,source=$tests,target=/fixtures,readonly" \
     --mount "type=bind,source=$PWD/city/formulas,target=/formulas,readonly" \
+    --mount "type=bind,source=$PWD/infra/bead_judge/judge.py,target=/judge.py,readonly" \
     --mount "type=bind,source=$tests/gc,target=/usr/local/bin/gc,readonly" \
     --mount "type=bind,source=$tests/git,target=/usr/local/bin/git,readonly" \
     --mount "type=bind,source=$tests/judge.py,target=/opt/factory/bead_judge/judge.py,readonly" \

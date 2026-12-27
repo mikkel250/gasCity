@@ -9,9 +9,10 @@
 
 Gas City owns attempts, dependencies and scheduling. The ledger records launches
 and verdicts and never counts attempts. It does stop things: prepare refuses a
-third launch of one attempt, and both commands fail when a record is missing,
-unsynced or inconsistent.
+third launch of one attempt, and both commands fail when the ledger is missing,
+unsynced, damaged or out of order (see check_ledger).
 """
+from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
 import fcntl
@@ -53,10 +54,15 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
 STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 PR_SET_PDEATHSIG = 1
-# What every launch of an attempt, its judging record and its verdict must agree on.
-LAUNCHED = ('bead', 'stage', 'iteration', 'parent')
+# What all records of an attempt must agree on.
+ORIGIN = ('bead', 'stage', 'iteration', 'parent')
+# What may follow the latest launch, judging or verdict of an attempt. A refused launch changes nothing.
+FOLLOWS = {None: ('launch', 'refused'), 'launch': ('launch', 'refused', 'judging', 'verdict'),
+           'judging': ('verdict',), 'verdict': ()}
 # Verdicts that no judge made. They have no commit.
 UNJUDGED = ('worker:blocked', 'worker:self-failed', 'gate:missing-verdict')
+# Names judge.py puts after a stage only when it has no verdict. A test compares this with judge.py.
+NO_VERDICT = ('parent-suite', 'build-unstable', 'suite-unstable', 'cli-parent', 'cli-unstable')
 RELAUNCH_LIMIT = 2
 # How long prepare waits for Gas City to reopen a dead session's claim. At most half of the guard's
 # PREPARE_LIMIT (30 s): the Gas City and Git calls around the wait slow down under the same load that delays the reopen.
@@ -246,6 +252,73 @@ def wait_lock(path, tick=lambda: None, seconds=None):
         sleep(.05)
 
 
+def canonical(record):
+    return json.dumps(record, sort_keys=True).encode()
+
+
+def chain_digest(previous, record):
+    """The digest of a record: over the digest before it and everything else in the record."""
+    body = {key: value for key, value in record.items() if key != 'digest'}
+    return hashlib.sha256(previous.encode() + canonical(body)).hexdigest()
+
+
+def verdict_fits(stage, result, check, commit):
+    """Whether a verdict may have this check name, from the judge as in the ledger."""
+    if check in UNJUDGED:
+        return result == 'quality' and commit is None
+    owner, _, rule = check.partition(':')
+    return owner == stage and (rule == 'pass' if result == 'pass' else
+                               result == 'quality' and rule not in ('', 'pass', *NO_VERDICT))
+
+
+def check_ledger(records, identity):
+    """Refuse records that are damaged, or that prepare and the gate could not have written in this order.
+
+    Every read and every append passes here, so nothing uses or writes a record that a later read
+    refuses. The chain starts from the run identity. It detects damage and is no defence against
+    someone who recomputes it. It cannot show that the last records are missing.
+    """
+    previous, attempts, passed = chain_digest('', identity), {}, set()
+    for number, record in enumerate(records, 1):
+        try:
+            kind, step = record['type'], (record['bead'], record['stage'])
+            origin = [record[key] for key in ORIGIN]
+            known, latest = attempts.get(record['attempt'], (origin, {}))
+            if record['digest'] != chain_digest(previous, record):
+                problem = 'does not continue the digest chain'
+            elif any(record[key] != value for key, value in identity.items()):
+                problem = 'is for another run, profile, configuration or plan'
+            elif origin != known:
+                problem = 'disagrees with the earlier records of its attempt'
+            elif kind not in FOLLOWS[latest.get('type')]:
+                problem = f'cannot follow the {latest.get("type", "start")} of its attempt'
+            elif kind == 'verdict' and not verdict_fits(record['stage'], record['class'], record['check'],
+                                                        record['commit']):
+                problem = f'is a {record["class"]} verdict that cannot have check {record["check"]}'
+            elif kind == 'verdict' and record['check'] not in UNJUDGED and (
+                    'judging', record['commit'], record['seed']) != tuple(
+                    latest.get(key) for key in ('type', 'commit', 'seed')):
+                problem = 'does not match the judging record of its attempt'
+            elif kind == 'verdict' and record['class'] == 'pass' and step in passed:
+                problem = 'is a second pass for its bead and stage'
+            else:
+                problem = None
+        except (KeyError, TypeError, AttributeError) as exc:
+            problem = f'is incomplete: {exc!r}'
+        if problem:
+            raise Infrastructure('infra:ledger', f'ledger record {number} {problem}')
+        previous = record['digest']
+        attempts[record['attempt']] = (origin, latest if kind == 'refused' else record)
+        if kind == 'verdict' and record['class'] == 'pass':
+            passed.add(step)
+
+
+def find(records, **fields):
+    """The latest record with these values, or None."""
+    return next((record for record in reversed(records)
+                 if all(record.get(key) == value for key, value in fields.items())), None)
+
+
 class Run:
     """One batch run's trusted inputs and its ledger."""
 
@@ -292,8 +365,9 @@ class Run:
         except OSError:
             pass
 
-    def records(self, tick=lambda: None):
-        """Every complete ledger record, on disk and with its verdicts checked. Call load() first.
+    @contextmanager
+    def open_ledger(self, tick):
+        """The locked ledger file and its checked records, all on disk. Call load() first.
 
         An unfinished last line was never returned: drop it. A complete one may be a killed writer's
         and still only in memory, so sync before anyone replays it or builds on it.
@@ -303,97 +377,63 @@ class Run:
             raise Infrastructure('infra:ledger', self.suspect)
         with wait_lock(self.directory / 'ledger.lock', tick, TOOL_LIMIT):
             try:
-                with self.ledger.open('r+b') as source:
-                    data = source.read()
+                with self.ledger.open('r+b', buffering=0) as ledger:
+                    data = ledger.read()
                     if data and not data.endswith(b'\n'):
                         data = data[:data.rfind(b'\n') + 1]
-                        source.truncate(len(data))
+                        ledger.truncate(len(data))
                     try:
-                        os.fsync(source.fileno())
+                        os.fsync(ledger.fileno())
                     except OSError as exc:
                         self.suspect = f'a ledger sync failed, so its records may not be on disk: {exc}'
                         raise
+                    try:
+                        lines = data.split(b'\n')[:-1]
+                        records = [json.loads(line) for line in lines]
+                        if [canonical(record) for record in records] != lines:
+                            raise ValueError('not written by this program')
+                    except ValueError as exc:
+                        raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
+                    check_ledger(records, self.identity)
+                    yield ledger, records
             except FileNotFoundError:
                 raise Infrastructure('infra:ledger', 'the run has no ledger') from None
             except OSError as exc:
-                raise Infrastructure('infra:ledger', f'cannot read the ledger: {exc}') from None
-        try:
-            records = [json.loads(line) for line in data.splitlines()]
-            if not all(isinstance(record, dict) and record['type'] in ('launch', 'refused', 'judging', 'verdict')
-                       and isinstance(record['attempt'], str) for record in records):
-                raise ValueError('unknown record')
-        except (ValueError, KeyError, TypeError) as exc:
-            raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
-        for record in records:
-            if record['type'] == 'verdict' and (problem := verdict_problem(records, self, record)):
-                raise Infrastructure('infra:ledger', f'the verdict for attempt {record["attempt"]} {problem}')
-        return records
+                raise Infrastructure('infra:ledger', f'cannot read or write the ledger: {exc}') from None
+
+    def records(self, tick=lambda: None):
+        with self.open_ledger(tick) as (_, records):
+            return records
 
     def append(self, kind, tick=lambda: None, **fields):
-        record = dict(type=kind, **self.identity, **fields)
-        line = (json.dumps(record, sort_keys=True) + '\n').encode()
-        if self.suspect:
-            raise Infrastructure('infra:ledger', self.suspect)
-        with wait_lock(self.directory / 'ledger.lock', tick, TOOL_LIMIT):
+        """Write one record, if the ledger with it still passes the check of every read."""
+        with self.open_ledger(tick) as (ledger, records):
+            record = dict(type=kind, **self.identity, **fields)
+            record['digest'] = chain_digest(records[-1]['digest'] if records else chain_digest('', self.identity),
+                                            record)
+            check_ledger([*records, record], self.identity)
+            line = canonical(record) + b'\n'
             tick()  # The last look at a stop before the record exists. wait_lock looks only while it waits.
+            size = ledger.seek(0, os.SEEK_END)
             try:
-                with self.ledger.open('r+b', buffering=0) as out:  # Never create it here.
-                    size = out.seek(0, os.SEEK_END)
-                    try:
-                        if out.write(line) != len(line):
-                            raise OSError('short write')
-                        os.fsync(out.fileno())
-                    except OSError:
-                        # The record may be complete in memory and absent on disk. Take it back, so
-                        # that no retry finds it and replays it.
-                        try:
-                            os.ftruncate(out.fileno(), size)
-                            os.fsync(out.fileno())
-                        except OSError as exc:
-                            self.suspect = f'a ledger write failed and could not be taken back: {exc}'
-                        raise
-            except OSError as exc:
-                raise Infrastructure('infra:ledger', f'cannot write the ledger: {exc}') from None
+                if ledger.write(line) != len(line):
+                    raise OSError('short write')
+                os.fsync(ledger.fileno())
+            except OSError:
+                # The record may be complete in memory and absent on disk. Take it back, so
+                # that no retry finds it and replays it.
+                try:
+                    os.ftruncate(ledger.fileno(), size)
+                    os.fsync(ledger.fileno())
+                except OSError as exc:
+                    self.suspect = f'a ledger write failed and could not be taken back: {exc}'
+                raise
         return record
 
 
-def verdict_problem(records, run, verdict):
-    """Why the rest of the ledger does not bear out a verdict record, or None.
-
-    A verdict is replayed to Gas City and later stages start from its commit, so a damaged one
-    must never be read as an answer.
-    """
-    own = [record for record in records if record['attempt'] == verdict['attempt']]
-    launches = [record for record in own if record['type'] == 'launch']
-    judging = [record for record in own if record['type'] == 'judging']
-    check = verdict.get('check')
-    if verdict.get('class') not in ('pass', 'quality'):
-        return 'is neither a pass nor a quality failure'
-    if any(verdict.get(key) != value for key, value in run.identity.items()):
-        return 'is for another run, profile, configuration or plan'
-    if not isinstance(check, str) or not check:
-        return 'names no check'
-    if not launches or any(launch.get(key) != verdict.get(key) for launch in launches for key in LAUNCHED):
-        return 'does not match the launches of that attempt'
-    if check in UNJUDGED:
-        return None if verdict['class'] == 'quality' and verdict.get('commit') is None else (
-            f'is {check} with a commit or a pass')
-    if len(judging) != 1 or any(judging[0].get(key) != verdict.get(key) for key in (*LAUNCHED, 'commit', 'seed')):
-        return 'does not match one judging record'
-    if not SHA.fullmatch(str(verdict.get('commit'))) or not isinstance(verdict.get('seed'), int):
-        return 'has no commit or no seed'
-    if (verdict['class'] == 'pass') != (check == f'{verdict.get("stage")}:pass'):
-        return f'is a {verdict["class"]} with check {check}'
-    return None
-
-
 def accepted(records, bead, stage):
-    """The one accepted commit for a stage, or None."""
-    found = [record for record in records if record['type'] == 'verdict' and record.get('class') == 'pass'
-             and record.get('bead') == bead and record.get('stage') == stage]
-    if len(found) > 1 or any(not SHA.fullmatch(str(record.get('commit'))) for record in found):
-        raise Infrastructure('infra:ledger', f'the ledger does not have one accepted {stage} commit for {bead}')
-    return found[0] if found else None
+    """The accepted verdict of a stage, or None. check_ledger allows one."""
+    return find(records, type='verdict', bead=bead, stage=stage, **{'class': 'pass'})
 
 
 def lineage(records, run, bead, stage):
@@ -408,16 +448,9 @@ def lineage(records, run, bead, stage):
     if stage == 'red':
         return start, None
     red = accepted(records, bead, 'red')
-    if red is None or red.get('parent') != start:
+    if red is None or red['parent'] != start:
         raise Infrastructure('infra:ledger', f'{bead} has no accepted red commit on {start}')
     return start, red['commit']
-
-
-def verdict_of(records, attempt):
-    found = [record for record in records if record['type'] == 'verdict' and record['attempt'] == attempt]
-    if len(found) > 1:
-        raise Infrastructure('infra:ledger', f'attempt {attempt} has more than one verdict')
-    return found[0] if found else None
 
 
 # Prepare
@@ -464,8 +497,8 @@ def record_gaps(run, records, bead, stage, iteration):
     Gas City skips the check when a worker sets gc.outcome=fail, and still spends the attempt.
     """
     for launch in records:
-        if (launch['type'] != 'launch' or (launch.get('bead'), launch.get('stage')) != (bead, stage)
-                or launch.get('iteration', iteration) >= iteration or verdict_of(records, launch['attempt'])):
+        if (launch['type'] != 'launch' or (launch['bead'], launch['stage']) != (bead, stage)
+                or launch['iteration'] >= iteration or find(records, type='verdict', attempt=launch['attempt'])):
             continue
         failed = show(launch['attempt']).get('gc.outcome') == 'fail'
         at = now()
@@ -618,12 +651,12 @@ def prepare(role, launch):
         if where[3] != stage or bead not in run.beads or iteration < 1:
             raise Infrastructure('infra:bead', f'bead {attempt} does not belong to {role} in this run')
         records = run.records()
-        if verdict_of(records, attempt):
+        if find(records, type='verdict', attempt=attempt):
             raise Infrastructure('infra:ledger', f'attempt {attempt} already has a verdict')
         record_gaps(run, records, bead, stage, iteration)
         start, red = lineage(records, run, bead, stage)
         parent = red or start
-        common = dict(bead=bead, stage=stage, attempt=attempt, iteration=iteration, launch=launch)
+        common = dict(bead=bead, stage=stage, attempt=attempt, iteration=iteration, parent=parent, launch=launch)
         count = launches_since_clear(records, attempt)
         if count >= RELAUNCH_LIMIT:
             run.append('refused', **common, **{'class': 'relaunch_limit'}, at=now())
@@ -644,7 +677,7 @@ def prepare(role, launch):
         if iteration > 1:
             add_retry_context(run, records, bead, stage, iteration)
         # Last, so a launch that was killed earlier leaves no record and costs no relaunch.
-        run.append('launch', **common, n=count + 1, parent=parent, branch=branch, at=now())
+        run.append('launch', **common, n=count + 1, branch=branch, at=now())
         run.log('launch', attempt=attempt, launch=launch, parent=parent)
         return 'run'
     except (Infrastructure, OSError, ValueError, KeyError, TypeError) as exc:
@@ -819,12 +852,12 @@ class Gate:
         start, red = lineage(records, run, self.bead, self.stage)
         common = dict(bead=self.bead, stage=self.stage, attempt=self.attempt, iteration=self.iteration,
                       parent=red or start)
-        launches = [record for record in records if record['type'] == 'launch' and record['attempt'] == self.attempt]
-        if not launches or any(launch.get(key) != common[key] for launch in launches for key in LAUNCHED):
+        launch = find(records, type='launch', attempt=self.attempt)
+        if launch is None or any(launch[key] != common[key] for key in ORIGIN):
             raise Infrastructure('infra:ledger', 'the ledger has no matching launch for this attempt')
-        if verdict := verdict_of(records, self.attempt):
-            # A crash between our write and Gas City's: return what was decided. records() matched the
-            # verdict to its launches, and those are this check's, so it is the answer to this check.
+        if verdict := find(records, type='verdict', attempt=self.attempt):
+            # A crash between our write and Gas City's: return what was decided. All records of an attempt
+            # share the launch's origin, which is this check's, so this is the answer to this check.
             self.log('replay', check=verdict['check'])
             return 0 if verdict['class'] == 'pass' else 1
         self.barrier()
@@ -835,15 +868,15 @@ class Gate:
         if blocked:
             return self.finish(common, started, 'quality', 'worker:blocked',
                                f'the worker reported that it is blocked: {shorten(blocked, 400)}')
-        judging = [record for record in records if record['type'] == 'judging' and record['attempt'] == self.attempt]
+        judging = find(records, type='judging', attempt=self.attempt)
         head = git('rev-parse', '--verify', '--quiet', 'HEAD^{commit}', cwd=self.tree, tick=self.tick)
         common_dir = git('rev-parse', '--path-format=absolute', '--git-common-dir', cwd=self.tree, tick=self.tick)
         if not SHA.fullmatch(head) or common_dir != str(GIT_DIR):
             raise Infrastructure('infra:commit', 'the stage tree is not a worktree of the pilot repository')
         if judging:
             # Resolve the commit once: a rerun judges the same commit with the same seed.
-            seed = judging[0]['seed']
-            if judging[0]['commit'] != head:
+            seed = judging['seed']
+            if judging['commit'] != head:
                 raise Infrastructure('infra:commit', 'the stage tree moved after judging began')
         else:
             seed = secrets.randbits(48)
@@ -882,7 +915,7 @@ class Gate:
             raise Infrastructure('infra:judge-output', 'the verdict is for another request')
         if verdict.get('plan_sha256') != run.plan_sha256:
             raise Infrastructure('infra:plan-mismatch', 'the judge read a different plan')
-        if (result == 'pass') != (check == f'{self.stage}:pass'):
+        if not verdict_fits(self.stage, result, check, commit):
             raise Infrastructure('infra:judge-output', f'result {result} with check {check}')
         return result, check, reason, verdict.get('detail') or ''
 

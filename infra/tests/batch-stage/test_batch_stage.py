@@ -4,6 +4,7 @@ Real Git and a real seat lock; Gas City and the judging module are stand-ins.
 `batch` shares one run and executes in order, like the stages of a batch. Every
 other group makes its own run, so `./run GROUP...` can run it alone.
 """
+import ast
 from contextlib import contextmanager
 import errno
 import fcntl
@@ -149,6 +150,15 @@ def setup():
     git('add', 'main.go')
     git('commit', '-qm', 'Seed')
     return git('rev-parse', 'HEAD')
+
+
+def fresh_fixtures():
+    """Forget what an earlier group left in the stand-ins and beside the guard's markers, so any order works."""
+    os.chdir('/')
+    assert not HOLD.exists() and not INFLIGHT.exists()
+    for name in ('gc-state.json', 'gc-suspends', 'judge-mode', 'judge-calls', 'judge-stopped', 'killed-git'):
+        Path('/tmp', name).unlink(missing_ok=True)
+    (STATE / 'stage.log').unlink(missing_ok=True)
 
 
 def new_run(name, base, count=3):
@@ -716,8 +726,148 @@ def batch(base):
     never_a_guess(accepted)
 
 
+@contextmanager
+def collected(name, wrong):
+    """Note a failed case and go on, so one run names every case that fails."""
+    try:
+        yield
+    except AssertionError as exc:
+        wrong.append(f'{name}: {exc}')
+
+
+def sealed(*rows):
+    """The rows with the digest chain that batch-stage would give them, computed here from its description."""
+    def digest(previous, body):
+        return hashlib.sha256((previous + json.dumps(body, sort_keys=True)).encode()).hexdigest()
+
+    manifest = json.loads((RUN / 'manifest.json').read_text())
+    previous = digest('', {key: manifest[key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')})
+    done = []
+    for row in rows:
+        body = {key: value for key, value in row.items() if key != 'digest'}
+        previous = digest(previous, body)
+        done.append(dict(body, digest=previous))
+    return done
+
+
 def write_ledger(*rows):
-    (RUN / 'ledger.jsonl').write_text(''.join(json.dumps(row, sort_keys=True) + '\n' for row in rows))
+    """Replace the ledger with these rows in a valid digest chain."""
+    (RUN / 'ledger.jsonl').write_text(''.join(json.dumps(row, sort_keys=True) + '\n' for row in sealed(*rows)))
+
+
+def ledger_chain(base):
+    """A changed, repeated, moved or missing record is an infrastructure fault, before anything is judged or built."""
+    module = stage_module()
+    new_run('r-chain', base)
+    launch('C1', 'red', 'v1')
+    head = commit('C1', 'red', 'catalog_c1_test.go', 'package main // v1\n')
+    judge('infrastructure', 'infra:toolchain')
+    gate_ = in_stage('C1', 'red', 'v1')
+    refused(module, 'infra:toolchain', gate_.judge_once)
+    path, calls = RUN / 'ledger.jsonl', len(judge_calls())
+    # Damage is refused before a verdict exists too: not judged and then refused by the next read.
+    judge('pass')
+    started, judging = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(started + judging + judging)
+    refused(module, 'infra:ledger', gate_.judge_once)
+    assert len(judge_calls()) == calls and len(ledger()) == 3, 'judged on a damaged ledger'
+    path.write_bytes(started + judging)
+    assert gate_.judge_once() == 0 and ledger() == sealed(*ledger())
+    good = path.read_bytes()
+    started, judging, verdict = good.splitlines(keepends=True)
+    calls, before = calls + 1, len(ledger())
+    beads(['v2'], v1=('closed', attempt('C1', 'red', 1)), v2=('open', attempt('C1', 'green', 1)))
+
+    def changed(line, **change):
+        return json.dumps(dict(json.loads(line), **change), sort_keys=True).encode() + b'\n'
+
+    bare = json.dumps({key: value for key, value in json.loads(verdict).items() if key != 'digest'},
+                      sort_keys=True).encode() + b'\n'
+
+    wrong = []
+    for name, lines in {
+        'a changed launch': [changed(started, n=2), judging, verdict],
+        'a launch for another plan': [changed(started, plan_sha256='d' * 64), judging, verdict],
+        'a changed judging record': [started, changed(judging, at='2026-01-01T00:00:00Z'), verdict],
+        'a judging record of another run': [started, changed(judging, run='r1'), verdict],
+        'a changed verdict': [started, judging, changed(verdict, reason='other words')],
+        'an added field': [started, judging, changed(verdict, note='x')],
+        'a record with no digest': [started, judging, bare],
+        'a repeated launch': [started, started, judging, verdict],
+        'a repeated judging record': [started, judging, judging, verdict],
+        'a repeated verdict': [started, judging, verdict, verdict],
+        'records in another order': [judging, started, verdict],
+        'no first record': [judging, verdict],
+        'no middle record': [started, verdict],
+        'the same values in other bytes': [started, judging.replace(b'": ', b'":', 1), verdict],
+        'another line ending': [started, judging[:-1] + b'\r\n', verdict],
+        'an empty line': [started, b'\n', judging, verdict],
+        'a line that is not an object': [started, b'[]\n', judging, verdict],
+    }.items():
+        path.write_bytes(b''.join(lines))
+        with collected(name, wrong):
+            refused(module, 'infra:ledger', gate_.judge_once)
+            assert len(judge_calls()) == calls and path.read_bytes() == b''.join(lines)
+    assert not wrong, wrong
+    # Prepare reads through the same check, and so does every append.
+    path.write_bytes(started + judging + judging + verdict)
+    prepare('pilot-implementer', expected=1)
+    assert events('prepare-failed')[-1]['check'] == 'infra:ledger' and not (RUN / 'C1/green').exists()
+    refused(module, 'infra:ledger', lambda: gate_.run.append('launch', bead='C1', stage='green', attempt='v2',
+                                                              iteration=1, parent=head))
+    # The ledger of another run, whole and undamaged, is not this run's.
+    manifest = (RUN / 'manifest.json').read_text()
+    path.write_bytes(good)
+    (RUN / 'manifest.json').write_text(manifest.replace('test-profile', 'other-profile'))
+    refused(module, 'infra:ledger', gate_.judge_once)
+    (RUN / 'manifest.json').write_text(manifest)
+    # A missing tail cannot be seen, and accepts nothing: with the pass gone the next stage does not start,
+    # and the gate judges the recorded commit again, or finds no launch to judge.
+    path.write_bytes(started + judging)
+    prepare('pilot-implementer', expected=1)
+    fault = events('prepare-failed')[-1]
+    assert fault['check'] == 'infra:ledger' and 'no accepted red commit' in fault['reason'], fault
+    judge('quality', 'red:scope', reason='outside the test')
+    assert gate_.judge_once() == 1 and len(judge_calls()) == calls + 1
+    assert judge_calls()[-1]['seed'] == json.loads(judging)['seed'] and len(ledger()) == before
+    path.write_bytes(b'')
+    refused(module, 'infra:ledger', gate_.judge_once)
+    prepare('pilot-implementer', expected=1)
+    assert len(judge_calls()) == calls + 1
+    path.write_bytes(good)
+    assert gate_.judge_once() == 0 and prepare('pilot-implementer')[0] == 'run\n'
+    clean('C1', 'green', head)
+
+
+def seeded_ledger(base):
+    """A program that makes a run can fill its ledger through Run.append, and the next stage starts from it."""
+    module = stage_module()
+    commits, parent = [], base
+    git('checkout', '-q', '-b', 'seeded', base)
+    for stage in ('red', 'green'):
+        (REPO / f'{stage}.go').write_text('package main\n')
+        git('add', '.')
+        git('commit', '-qm', stage)
+        commits.append(git('rev-parse', 'HEAD'))
+    git('checkout', '-q', 'main')
+    new_run('r-seeded', base)
+    run = module.Run(RUN)
+    run.load()
+    for stage, head in zip(('red', 'green'), commits):
+        origin = dict(bead='C1', stage=stage, attempt=f'source/{stage}', iteration=1, parent=parent)
+        run.append('launch', **origin)
+        run.append('judging', **origin, commit=head, seed=7)
+        run.append('verdict', **origin, commit=head, seed=7, check=f'{stage}:pass', reason='accepted in run source',
+                   **{'class': 'pass'})
+        parent = head
+    assert ledger() == sealed(*ledger())
+    launch('C2', 'red', 'q1')
+    clean('C2', 'red', commits[1])
+    head = commit('C2', 'red', 'catalog_c2_test.go', 'package main // q1\n')
+    judge('pass')
+    gate('C2', 'red', 'q1', 1, 0)
+    assert ledger('verdict')[-1]['commit'] == head
+    git('branch', '-qD', 'seeded')
 
 
 def durability(base):
@@ -731,12 +881,16 @@ def durability(base):
     calls, real_fsync, fault = len(judge_calls()), os.fsync, {'mode': None}
 
     def fsync(descriptor):
-        """Fail as a disk would: always, or once for the write of a verdict, which is how Linux reports a lost page."""
+        """Fail as a disk would: always, or once for the write of a verdict, which is how Linux reports a lost page.
+
+        'rollback' fails that write and then the sync after it was taken back.
+        """
         ledger_file = RUN / 'ledger.jsonl'
         if os.fstat(descriptor).st_ino == ledger_file.stat().st_ino:
             last = ledger_file.read_bytes().splitlines()[-1:]
-            if fault['mode'] == 'always' or (fault['mode'] == 'verdict' and last and b'"verdict"' in last[0]):
-                fault['mode'] = 'always' if fault['mode'] == 'always' else None
+            written = bool(last) and json.loads(last[0])['type'] == 'verdict'
+            if fault['mode'] in ('always', 'taken back') or (fault['mode'] in ('verdict', 'rollback') and written):
+                fault['mode'] = {'always': 'always', 'rollback': 'taken back'}.get(fault['mode'])
                 raise OSError(errno.EIO, 'injected fsync failure')
         return real_fsync(descriptor)
 
@@ -779,12 +933,24 @@ def durability(base):
         assert len(events('replay')) == 1
         # A later gate process finds a complete record like any killed writer's: it syncs, then replays.
         assert in_stage('C1', 'green', 'd2').judge_once() == 0 and len(events('replay')) == 2
+        # Taken back, but the sync of that fails: the disk may still hold the record, so the same holds.
+        launch('C2', 'red', 'd3')
+        commit('C2', 'red', 'catalog_c2_test.go', 'package main // d3\n')
+        gate_ = in_stage('C2', 'red', 'd3')
+        fault['mode'] = 'rollback'
+        refused(module, 'infra:ledger', gate_.judge_once)
+        assert fault['mode'] is None and len(ledger('verdict')) == 2, 'the record was not taken back'
+        calls = len(judge_calls())
+        for _ in range(2):
+            refused(module, 'infra:ledger', gate_.judge_once)
+        assert len(judge_calls()) == calls and len(ledger('verdict')) == 2
+        assert in_stage('C2', 'red', 'd3').judge_once() == 0 and len(judge_calls()) == calls + 1
 
 
-def replay_validation(base):
-    """A recorded verdict is replayed or built on only when the rest of the ledger agrees with it."""
+def ledger_order(base):
+    """Records that nobody could have written in that order are refused, although each digest is right."""
     module = stage_module()
-    new_run('r-replay', base)
+    new_run('r-order', base)
     launch('C1', 'red', 'v1')
     head = commit('C1', 'red', 'catalog_c1_test.go', 'package main // v1\n')
     judge('quality', 'red:scope', reason='outside the test')
@@ -795,65 +961,82 @@ def replay_validation(base):
     calls = len(judge_calls())
     passed = dict(quality, **{'class': 'pass'}, check='red:pass')
     unjudged = {key: value for key, value in dict(quality, commit=None).items() if key != 'seed'}
+    held = dict(started, type='refused', **{'class': 'claim_held'}, n=1)
+    limit = dict(held, **{'class': 'relaunch_limit'})
+    lost = dict(unjudged, check='gate:missing-verdict')
 
     def without(row, key):
         return {name: value for name, value in row.items() if name != key}
 
-    def consistent(**change):
-        """A launch, judging record and verdict that agree with each other."""
-        return [dict(started, **change), dict(judged, **change), dict(passed, **change)]
+    def every(*rows, **change):
+        """The same records, changed alike."""
+        return [dict(row, **change) for row in rows]
 
-    # Controls: the gate's own verdicts replay, and so do the three that never have a commit.
+    # Controls: every order that prepare and the gate do write.
     for rows, expected in (
         ([started, judged, quality], 1),
         ([started, judged, passed], 0),
         ([started, started, judged, passed], 0),  # A crash relaunch of the same attempt.
+        # Held claims, and a relaunch limit that the operator cleared.
+        ([held, started, held, held, started, limit, limit, started, judged, passed], 0),
         *(([started, dict(unjudged, check=check)], 1)
           for check in ('worker:blocked', 'worker:self-failed', 'gate:missing-verdict')),
         ([started, judged, dict(unjudged, check='worker:blocked')], 1),  # Blocked was read after a failed try.
+        ([started, judged, lost, *every(started, judged, passed, attempt='v2', iteration=2)], 1),  # A recorded gap.
     ):
         write_ledger(*rows)
         assert gate_.judge_once() == expected and len(judge_calls()) == calls, rows[-1]
-    # Damage: each is an infrastructure fault, never exit 0 or 1.
+    wrong = []
     for name, rows in {
-        'only a type, an attempt and a class': [started, judged, {'type': 'verdict', 'attempt': 'v1', 'class': 'pass'}],
+        'an unknown record': [started, dict(started, type='note')],
         'no class': [started, judged, without(quality, 'class')],
         'a class that is not a verdict': [started, judged, dict(quality, **{'class': 'infrastructure'})],
-        'another run': [started, judged, dict(passed, run='r1')],
-        'another profile': [started, judged, dict(passed, profile='other-profile')],
-        'another configuration': [started, judged, dict(passed, config_sha256='d' * 64)],
-        'another plan': [started, judged, dict(passed, plan_sha256='d' * 64)],
         'no check': [started, judged, without(quality, 'check')],
+        'a verdict for another run': [started, judged, dict(passed, run='r1')],
+        'a launch of another plan': [dict(started, plan_sha256='d' * 64), judged, passed],
+        'judging under another profile': [started, dict(judged, profile='other-profile'), passed],
+        'everything under another configuration': every(started, judged, passed, config_sha256='d' * 64),
         'no launch': [judged, passed],
+        'only a refused launch': [held, judged, passed],
         'a launch for another bead': [dict(started, bead='C2'), judged, passed],
         'one launch of two disagrees': [dict(started, stage='green'), started, judged, passed],
-        'a launch from another parent': [dict(started, parent=head), judged, passed],
-        'a launch of another iteration': [dict(started, iteration=2), judged, passed],
-        'another bead, consistently': consistent(bead='C2'),
-        'another stage, consistently': consistent(stage='green'),
-        'another iteration, consistently': consistent(iteration=2),
-        'another parent, consistently': consistent(parent=head),
+        'a refused launch of another iteration': [started, dict(held, iteration=2), judged, passed],
+        'judging from another parent': [started, dict(judged, parent=head), passed],
+        'a verdict for another iteration': [started, judged, dict(passed, iteration=2)],
+        'a launch after judging': [started, judged, started],
+        'a refused launch after judging': [started, judged, held],
+        'two judging records': [started, judged, judged],
+        'two judging records and a verdict': [started, judged, judged, passed],
         'no judging record': [started, passed],
-        'two judging records': [started, judged, judged, passed],
+        'no judging record, commit or seed': [started, dict(passed, commit=None, seed=None)],
         'the judge was asked about another commit': [started, dict(judged, commit=base), passed],
-        'judging for another iteration': [started, dict(judged, iteration=2), passed],
         'another seed': [started, judged, dict(passed, seed=judged['seed'] + 1)],
         'no seed': [started, without(judged, 'seed'), without(passed, 'seed')],
-        'a judged verdict with no commit': [started, dict(judged, commit=None), dict(passed, commit=None)],
-        'a commit that is not a SHA': [started, dict(judged, commit='HEAD'), dict(passed, commit='HEAD')],
-        'a pass with a failing check': [started, judged, dict(passed, check='red:scope')],
-        'a failure with the passing check': [started, judged, dict(quality, check='red:pass')],
+        'a judged verdict with no commit': [started, judged, dict(quality, commit=None)],
+        'two verdicts': [started, judged, quality, quality],
+        'a failure and a pass for one attempt': [started, judged, quality, passed],
+        'a launch after the verdict': [started, judged, passed, started],
+        'a refused launch after the verdict': [started, judged, passed, limit],
+        'judging after the verdict': [started, dict(unjudged, check='worker:blocked'), judged],
+        'a second pass for the stage': [*every(started, judged, passed, attempt='v0'), started, judged, passed],
         'a blocked worker with a commit': [started, dict(unjudged, check='worker:blocked', commit=head)],
         'a blocked worker that passes': [started, dict(unjudged, check='worker:blocked', **{'class': 'pass'})],
-        'a blocked worker on a bead it was not launched for': [started, dict(unjudged, check='worker:blocked', bead='C2')],
-        'two verdicts': [started, judged, quality, quality],
+        'another bead, consistently': every(started, judged, passed, bead='C2'),
+        'another stage, consistently': every(started, judged, passed, stage='green', check='green:pass'),
+        'another iteration, consistently': every(started, judged, passed, iteration=2),
+        'another parent, consistently': every(started, judged, passed, parent=head),
+        # A failure whose check name says that there is no verdict, or belongs to another stage.
+        **{f'a failure with check {check!r}': [started, judged, dict(quality, check=check)]
+           for check in (*NOT_A_FAILURE, 'worker:blocked')},
+        'a pass with a failing check': [started, judged, dict(passed, check='red:scope')],
+        'a pass with the check of the other stage': [started, judged, dict(passed, check='green:pass')],
     }.items():
         write_ledger(*rows)
-        try:
+        before = len(judge_calls())
+        with collected(name, wrong):
             refused(module, 'infra:ledger', gate_.judge_once)
-        except AssertionError as exc:
-            raise AssertionError(f'{name}: {exc}') from None
-        assert len(judge_calls()) == calls, name
+            assert len(judge_calls()) == before, 'refused only after it was judged'
+    assert not wrong, wrong
     # Replay reads the manifest first, so a damaged one is an infrastructure fault too.
     write_ledger(started, judged, passed)
     (RUN / 'manifest.json').rename(RUN / 'manifest.away')
@@ -861,16 +1044,84 @@ def replay_validation(base):
     (RUN / 'manifest.away').rename(RUN / 'manifest.json')
     assert gate_.judge_once() == 0
     # Prepare builds the next stage on accepted verdicts through the same check.
-    beads(['v2'], v2=('open', attempt('C1', 'green', 1)))
-    for rows in ([started, passed], [started, judged, dict(passed, commit=base)], [judged, passed],
-                 [dict(started, parent=head), judged, passed],
-                 consistent() + consistent(attempt='v0')):  # The last: two accepted red commits.
+    beads(['v2'], v1=('closed', attempt('C1', 'red', 1)), v2=('open', attempt('C1', 'green', 1)))
+    for rows in ([started, judged, quality, passed], [started, passed], [judged, passed],
+                 [*every(started, judged, passed, attempt='v0'), started, judged, passed]):
         write_ledger(*rows)
         prepare('pilot-implementer', expected=1)
         assert events('prepare-failed')[-1]['check'] == 'infra:ledger' and not (RUN / 'C1/green').exists()
+    # The gate writes no verdict that the next read would refuse, and returns none.
+    rows = [*every(started, judged, passed, attempt='v0'), started]
+    write_ledger(*rows)
+    judge('pass')
+    refused(module, 'infra:ledger', gate_.judge_once)
+    assert len(judge_calls()) == calls + 1 and [row['type'] for row in ledger()[len(rows):]] == ['judging']
+    judge('quality', 'red:scope', reason='outside the test')
+    assert gate_.judge_once() == 1
     write_ledger(started, judged, passed)
     assert prepare('pilot-implementer')[0] == 'run\n'
     clean('C1', 'green', head)
+
+
+# Checks that no quality verdict on red may carry.
+NOT_A_FAILURE = ('infra:timeout', 'input:plan', 'red:pass', 'red:', 'red', '', 'scope', 'green:pass', 'green:scope',
+                 'red:suite-unstable', 'red:parent-suite')
+
+
+def verdict_names(base):
+    """Only a check name that judge.py uses for a verdict spends an attempt, from the judge as from the ledger."""
+    module = stage_module()
+    new_run('r-names', base)
+    launch('C1', 'red', 'n1')
+    head = commit('C1', 'red', 'catalog_c1_test.go', 'package main // n1\n')
+    gate_ = in_stage('C1', 'red', 'n1')
+    wrong, judged = [], (RUN / 'ledger.jsonl').read_bytes()
+    for check in (*filter(None, NOT_A_FAILURE), *module.UNJUDGED):
+        judge('quality', check)
+        with collected(check, wrong):
+            refused(module, 'infra:judge-output', gate_.judge_once)
+        (RUN / 'ledger.jsonl').write_bytes(judged)
+    assert not wrong, wrong
+    judge('quality', 'red:scope', reason='stand-in')
+    assert gate_.judge_once() == 1
+    # The rule against the names in judge.py itself. Every name there with a stage in front is either the
+    # check of a Quality or means that there is no verdict.
+    tree = ast.parse(Path('/judge.py').read_text())
+
+    def names(node):
+        """The check names a string can stand for: {self.stage} is either stage, anything else some rule."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found = [node.value]
+        elif isinstance(node, ast.JoinedStr):
+            found = [''.join(part.value if isinstance(part, ast.Constant) else
+                             stage if ast.unparse(part.value).endswith('.stage') else 'some-rule'
+                             for part in node.values) for stage in ('red', 'green')]
+        else:
+            found = []
+        return {name for name in found if re.fullmatch(r'(red|green):[\w-]+', name)}
+
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    charges = [list(ast.walk(node.args[0])) for node in calls if getattr(node.func, 'id', None) == 'Quality']
+    found = [set().union(*map(names, nodes)) for nodes in charges]
+    assert len(charges) > 20 and all(found), 'a quality check without a stage in front'
+    charged, inside = set().union(*found), {id(node) for nodes in charges for node in nodes}
+    no_verdict = set().union(*(names(node) for node in ast.walk(tree) if id(node) not in inside))
+    no_verdict -= {'red:pass', 'green:pass'}
+    # Rules that reach a Quality through a variable: refuse(RULE, ...), and a suite check's (RULE, reason).
+    rules = {node.args[0].value for node in calls
+             if getattr(node.func, 'id', None) == 'refuse' and isinstance(node.args[0], ast.Constant)}
+    returned = [node.value.elts[0] for node in ast.walk(tree)
+                if isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple)]
+    rules |= {part.value for node in returned for part in ast.walk(node)
+              if isinstance(part, ast.Constant) and isinstance(part.value, str)}
+    assert {'scope', 'vet', 'test-skipped', 'panic', 'suite', 'regression'} <= rules and len(no_verdict) >= 6, (
+        rules, no_verdict)
+    charged |= {f'{stage}:{rule}' for stage in ('red', 'green') for rule in rules} | {'green:test:TestListQuiet'}
+    for name in sorted(charged):
+        assert module.verdict_fits(name.partition(':')[0], 'quality', name, head), f'{name} is a quality check'
+    for name in sorted(no_verdict):
+        assert not module.verdict_fits(name.partition(':')[0], 'quality', name, head), f'{name} is no verdict'
+    assert {name.partition(':')[2] for name in no_verdict} == set(module.NO_VERDICT)
 
 
 def native_stop(base):
@@ -1069,17 +1320,16 @@ def gate_setup(base):
             gate_.hold(module.Infrastructure('infra:test', 'injected'))
         assert person.held()['check'] == 'infra:test'
         assert len(events('suspend')) == suspends + 1 and events('suspend')[-1]['ok'] is False
-        # An unexpected error in a try is never the worker's fault: here a judging record without its seed.
+        # An unexpected error in a try is never the worker's fault.
         launch('C1', 'green', 'g2')
         commit('C1', 'green', 'code.go', 'package main // g2\n')
         gate_ = in_stage('C1', 'green', 'g2')
-        good = (RUN / 'ledger.jsonl').read_bytes()
-        seedless = {key: value for key, value in dict(ledger('judging')[0], attempt='g2', stage='green').items()
-                    if key != 'seed'}
-        with (RUN / 'ledger.jsonl').open('a') as out:
-            out.write(json.dumps(seedless) + '\n')
-        faults = len(events('infrastructure'))
-        person = repaired(lambda: (RUN / 'ledger.jsonl').write_bytes(good))
+        def broken():
+            raise KeyError('injected')
+
+        faults, whole = len(events('infrastructure')), gate_.barrier
+        person = repaired(lambda: setattr(gate_, 'barrier', whole))
+        gate_.barrier = broken
         assert gate_.decide() == 0
         held = person.held()
         assert held['check'] == 'infra:error' and 'KeyError' in held['reason'], held
@@ -1286,8 +1536,6 @@ def fail_closed_rules(base):
         'green on a red that failed': lambda: module.lineage([dict(red, **{'class': 'quality'})], run, 'C1', 'green'),
         'red accepted on another parent': lambda: module.lineage([dict(red, parent=three)], run, 'C1', 'green'),
         'the previous bead has no accepted green': lambda: module.lineage([red], run, 'C2', 'red'),
-        'two accepted commits for one stage': lambda: module.accepted([red, dict(red, attempt='z', commit=three)],
-                                                                      'C1', 'red'),
     }.items():
         try:
             refused(module, 'infra:ledger', action)
@@ -1327,8 +1575,8 @@ def gate_killed_after_pass(base):
 
 
 GROUPS = {group.__name__: group for group in (
-    batch, durability, replay_validation, native_stop, stale_blocked, killed_add, gate_setup, single_bead_shapes,
-    git_hardening, fail_closed_rules, gate_killed_after_pass)}
+    batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, native_stop, stale_blocked,
+    killed_add, gate_setup, single_bead_shapes, git_hardening, fail_closed_rules, gate_killed_after_pass)}
 
 
 def main(names):
@@ -1338,6 +1586,7 @@ def main(names):
         return 2
     base = setup()
     for name in names or GROUPS:
+        fresh_fixtures()
         GROUPS[name](base)
         print(f'Passed: {name}', flush=True)
     if not names:
