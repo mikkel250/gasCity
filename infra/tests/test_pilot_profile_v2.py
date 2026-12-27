@@ -138,8 +138,6 @@ class Validator(unittest.TestCase):
         for name, key, value in (('catalog-batch-6', 'max_attempts_per_step', 3),
                                  ('catalog-batch-8', 'gate_timeout', '2m'),
                                  ('catalog-cli', 'max_attempts_per_step', 2),
-                                 ('catalog-replay', 'max_attempts_per_step', 3),
-                                 ('catalog-replay', 'gate_timeout', '2m'),
                                  ('catalog-whitespace', 'gate_timeout', '168h')):
             with self.subTest(name=name, key=key):
                 self.profile = json.loads(PROFILE.read_text())
@@ -152,9 +150,25 @@ class Validator(unittest.TestCase):
         self.profile = json.loads(PROFILE.read_text())
         self.profile['formulas']['catalog-batch-9'] = {'max_attempts_per_step': 2, 'gate_timeout': '168h'}
         self.refused('profile/config mismatch: formulas')
-        self.profile = json.loads(PROFILE.read_text())
-        del self.profile['formulas']['catalog-replay']
+
+    def test_the_replay_formula_is_not_in_the_profile(self):
+        """It has the batch's limits and none of its own, so no profile changes to allow it."""
+        self.assertNotIn('catalog-replay', self.profile['formulas'])
+        self.validate(PROFILE.read_bytes())
+        self.profile['formulas']['catalog-replay'] = {'max_attempts_per_step': 2, 'gate_timeout': '168h'}
         self.refused('profile/config mismatch: formulas')
+
+    def test_rejects_an_installed_formula_the_validator_does_not_name(self):
+        formulas = self.root / 'pack/formulas'
+        replay = formulas / 'catalog-replay.formula.toml'
+        for name in ('catalog-replay-2.formula.toml', 'catalog-batch-9.formula.toml', 'other.formula.toml', 'notes'):
+            with self.subTest(name=name):
+                (formulas / name).write_text(replay.read_text())
+                self.refused('profile/config mismatch: installed formulas')
+                (formulas / name).unlink()
+                self.validate(PROFILE.read_bytes())
+        replay.unlink()
+        self.refused('profile/config mismatch: installed formulas')
 
     def test_rejects_an_installed_formula_that_disagrees(self):
         cases = (

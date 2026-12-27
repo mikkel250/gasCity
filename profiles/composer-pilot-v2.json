@@ -41,7 +41,6 @@
     "catalog-batch-7": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
     "catalog-batch-8": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
     "catalog-cli": {"max_attempts_per_step": 1, "gate_timeout": "2m"},
-    "catalog-replay": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
     "catalog-whitespace": {"max_attempts_per_step": 1, "gate_timeout": "2m"}
   },
   "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",

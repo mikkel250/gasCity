@@ -28,7 +28,8 @@ SINGLE_BEAD_STEPS = {
     'implement': ('implementation', 'green', ['write-test']),
 }
 BATCH_COUNTS = range(5, 9)
-# One bead's green step alone, with the batch's gate and limits (pilot-run prepare --from-test-commit).
+# One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
+# list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
 REPLAY_FORMULA = 'catalog-replay'
 POLICY = {
     'schema_version': 2,
@@ -138,7 +139,6 @@ def validate():
     batch = {key: profile[key] for key in SINGLE_BEAD}
     require_equal('formulas', profile['formulas'], {
         **{f'catalog-batch-{count}': batch for count in BATCH_COUNTS},
-        REPLAY_FORMULA: batch,
         **dict.fromkeys(SINGLE_BEAD_FORMULAS, SINGLE_BEAD),
     })
 
@@ -192,7 +192,11 @@ def validate():
     if len({role['work_dir'] for role in roles.values()}) != len(roles):
         raise ValueError('profile/config mismatch: worker seats are not distinct')
 
-    for formula, limits in profile['formulas'].items():
+    # The installed formulas are the profile's and the replay formula, which takes the batch limits.
+    installed = {**profile['formulas'], REPLAY_FORMULA: batch}
+    require_equal('installed formulas', sorted(formula + '.formula.toml' for formula in installed),
+                  sorted(path.name for path in FORMULAS.iterdir()))
+    for formula, limits in installed.items():
         document = tomllib.loads((FORMULAS / (formula + '.formula.toml')).read_text())
         require_equal(formula + ' name', formula, document['formula'])
         if formula in SINGLE_BEAD_FORMULAS:
