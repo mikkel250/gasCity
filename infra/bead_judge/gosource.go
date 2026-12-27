@@ -13,6 +13,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"sort"
 	"strconv"
@@ -95,8 +96,19 @@ func inspect() (any, error) {
 
 // unconditionalFailure finds a test that fails whatever the code under test
 // returns, because it reaches a failure call without branching on a value.
+// It reads the statements of one file and proves nothing: a test it does not
+// report may still be unable to pass.
 func unconditionalFailure(file *ast.File) token.Pos {
 	failing := map[string]token.Pos{} // functions in this file that always fail
+	packages := map[string]bool{}     // names the file gives its imports
+	for _, spec := range file.Imports {
+		name := strings.Trim(spec.Path.Value, "\"`")
+		name = name[strings.LastIndex(name, "/")+1:]
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		packages[name] = true
+	}
 	for changed := true; changed; {
 		changed = false
 		for _, decl := range file.Decls {
@@ -104,7 +116,7 @@ func unconditionalFailure(file *ast.File) token.Pos {
 			if !ok || fn.Recv != nil || fn.Body == nil || failing[fn.Name.Name].IsValid() {
 				continue
 			}
-			path := path{failing: failing, literals: map[string]bool{}}
+			path := path{failing: failing, packages: packages, literals: map[string]bool{}, assigned: assignments(fn.Body)}
 			if pos := path.block(fn.Body.List); pos.IsValid() {
 				failing[fn.Name.Name] = pos
 				changed = true
@@ -123,8 +135,32 @@ func unconditionalFailure(file *ast.File) token.Pos {
 // path follows the statements that always run in one function body.
 type path struct {
 	failing  map[string]token.Pos
+	packages map[string]bool // imported packages: slog.Error fails no test
 	literals map[string]bool // local names holding a nonempty composite literal
+	assigned map[string]int  // how often the function sets each name
 	left     bool            // an earlier branch may have left this path
+}
+
+// assignments counts how often a function body sets each name. A name set twice may hold
+// its literal on one branch only, so it is not followed as a nonempty table.
+func assignments(body *ast.BlockStmt) map[string]int {
+	counts := map[string]int{}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, name := range n.Lhs {
+				if ident, ok := name.(*ast.Ident); ok {
+					counts[ident.Name]++
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range n.Names {
+				counts[name.Name]++
+			}
+		}
+		return true
+	})
+	return counts
 }
 
 func (p *path) block(list []ast.Stmt) token.Pos {
@@ -143,6 +179,8 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 	switch stmt := stmt.(type) {
 	case *ast.ExprStmt:
 		return p.call(stmt.X)
+	case *ast.DeferStmt: // Nothing the test does later cancels it.
+		return p.call(stmt.Call)
 	case *ast.BlockStmt:
 		return p.block(stmt.List)
 	case *ast.LabeledStmt:
@@ -150,7 +188,7 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 	case *ast.AssignStmt:
 		for i, name := range stmt.Lhs {
 			if ident, ok := name.(*ast.Ident); ok && len(stmt.Lhs) == len(stmt.Rhs) {
-				p.literals[ident.Name] = nonemptyLiteral(stmt.Rhs[i])
+				p.literals[ident.Name] = nonemptyLiteral(stmt.Rhs[i]) && p.assigned[ident.Name] == 1
 			}
 		}
 	case *ast.DeclStmt:
@@ -158,7 +196,8 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 			for _, spec := range decl.Specs {
 				value := spec.(*ast.ValueSpec)
 				for i, name := range value.Names {
-					p.literals[name.Name] = len(value.Names) == len(value.Values) && nonemptyLiteral(value.Values[i])
+					p.literals[name.Name] = len(value.Names) == len(value.Values) && nonemptyLiteral(value.Values[i]) &&
+						p.assigned[name.Name] == 1
 				}
 			}
 		}
@@ -192,9 +231,11 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 	return token.NoPos
 }
 
-// branch follows a nested statement without ending the enclosing path.
+// branch follows a nested statement without ending the enclosing path. The
+// statement may not run, so what it assigns is not known to that path.
 func (p *path) branch(stmt ast.Stmt) token.Pos {
 	nested := *p
+	nested.literals = maps.Clone(p.literals)
 	return nested.stmt(stmt)
 }
 
@@ -217,7 +258,7 @@ func (p *path) call(expr ast.Expr) token.Pos {
 	case *ast.FuncLit:
 		return body(fun)
 	case *ast.SelectorExpr:
-		if _, ok := fun.X.(*ast.Ident); !ok {
+		if receiver, ok := fun.X.(*ast.Ident); !ok || p.packages[receiver.Name] {
 			return token.NoPos
 		}
 		switch fun.Sel.Name {
@@ -390,9 +431,10 @@ func stubs() (any, error) {
 
 // contract writes blank declarations that compile only if the package declares
 // each planned name with the planned type, as a variable or constant where the
-// plan says so. A struct must have the planned fields and may have more.
-// Generic declarations are not checked, an untyped value may have any type,
-// and a type defined from a named type is only required to exist.
+// plan says so, so that code written against the plan compiles. A struct may
+// have more fields than planned, and a literal must be able to set the planned
+// ones. Any other type must have the planned underlying type. Generic
+// declarations are not checked, and a value planned without a type may have any.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -425,7 +467,10 @@ func contract() (any, error) {
 					case group.Tok == token.CONST && spec.Type == nil:
 						print("const _ = %s\n", name)
 					case group.Tok == token.CONST:
+						// A constant has no address, so a variable takes its type. For an untyped constant
+						// that is its default type, which code such as n := Name gets too.
 						print("const _ %s = %s\n", spec.Type, name)
+						print("var _ = func() *%s { value := %s; return &value }\n", spec.Type, name)
 					case spec.Type == nil: // Only a variable has an address.
 						print("var _ = &%s\n", name)
 					default:
@@ -436,25 +481,29 @@ func contract() (any, error) {
 				if spec.TypeParams != nil {
 					continue
 				}
-				switch planned := spec.Type.(type) {
-				case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.IndexListExpr, *ast.ParenExpr:
-					print("var _ *%s\n", spec.Name)
-				case *ast.StructType:
-					print("var _ *%s\n", spec.Name)
-					for _, field := range planned.Fields.List {
-						names := field.Names
-						if len(names) == 0 {
-							names = []*ast.Ident{embedded(field.Type)}
-						}
-						for _, name := range names {
-							if name != nil && name.Name != "_" {
-								print("var _ *%s = &new(%s).%s\n", field.Type, spec.Name, name)
-							}
+				planned, ok := spec.Type.(*ast.StructType)
+				if !ok {
+					// Pointers convert only between types with the same underlying type, so an
+					// interface has exactly the planned methods.
+					print("var _ = (*%s)((*%s)(nil))\n", spec.Type, spec.Name)
+					continue
+				}
+				// A literal cannot set a field promoted through an embedded pointer, nor, before Go 1.27,
+				// any promoted field. Without planned fields it still shows a type that takes a literal.
+				literal, set := "var _ = %s{", []any{spec.Name}
+				for _, field := range planned.Fields.List {
+					names := field.Names
+					if len(names) == 0 {
+						names = []*ast.Ident{embedded(field.Type)}
+					}
+					for _, name := range names {
+						if name != nil && name.Name != "_" {
+							print("var _ *%s = &new(%s).%s\n", field.Type, spec.Name, name)
+							literal, set = literal+"%s: *new(%s), ", append(set, name, field.Type)
 						}
 					}
-				default: // Another type literal, which the declared type must be assignable to.
-					print("var _ %s = *new(%s)\n", spec.Type, spec.Name)
 				}
+				print(literal+"}\n", set...)
 			}
 		}
 		return nil
@@ -548,13 +597,15 @@ func zeroLiteral(expr ast.Expr) ast.Expr {
 }
 
 // probe rewrites a command so that the given argument lists print fixed text
-// and exit with a fixed status. Other argument lists are unaffected. It covers
-// main and any function shaped like run(args []string, out, errOut io.Writer) int.
+// and exit with a fixed status, after creating the marker file to show that
+// they were given. Other argument lists are unaffected. It covers main and any
+// function shaped like run(args []string, out, errOut io.Writer) int.
 func probe() (any, error) {
 	var request struct {
 		Sources map[string]string
 		Suffix  string
 		Args    [][]string
+		Marker  string
 		Status  int
 		Stdout  string
 		Stderr  string
@@ -603,6 +654,7 @@ func judgeMatch%[1]s(args []string) bool {
 }
 
 func judgeWrite%[1]s(out, errOut io.Writer) int {
+	os.WriteFile(%[6]q, nil, 0o600)
 	io.WriteString(out, %[3]q)
 	io.WriteString(errOut, %[4]q)
 	return %[5]d
@@ -613,7 +665,7 @@ func judgeMain%[1]s() {
 		os.Exit(judgeWrite%[1]s(os.Stdout, os.Stderr))
 	}
 }
-`, request.Suffix, request.Args, request.Stdout, request.Stderr, request.Status)
+`, request.Suffix, request.Args, request.Stdout, request.Stderr, request.Status, request.Marker)
 	return request.Sources, nil
 }
 

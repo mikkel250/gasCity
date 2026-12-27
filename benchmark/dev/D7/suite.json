@@ -1,0 +1,541 @@
+{
+ "schema": 1,
+ "task": "D7",
+ "cases": [
+  {
+   "id": "big-check",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "applied=199994 diagnostics=6\n"
+  },
+  {
+   "id": "big-balance",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "750d3d5db32cb65f7586f14f13d57f1f3a6bef32c06a882f8fb93d3976d53f45",
+   "stdout_bytes": 328
+  },
+  {
+   "id": "big-balance-one-sku",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "AB-103"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "4d08e2dade7104507d82a9ac32c569b3d26496e85adc38ccfa364f27be19cac3",
+   "stdout_bytes": 52
+  },
+  {
+   "id": "big-history",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-100"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "faad50ac19fc05d7531ec58db7a5193a341bc9edcb8bd1b4f72362a1b8455372",
+   "stdout_bytes": 1365513
+  },
+  {
+   "id": "big-history-no-events",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "QQ-000"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\nstockroom: no events for QQ-000\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": ""
+  },
+  {
+   "id": "big-find",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "kind=SHIP",
+    "qty>=9"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "42fde438661b62660c3ee94d335177b65401b40e37e9ce3705bd1dbb78599ae5",
+   "stdout_bytes": 256269
+  },
+  {
+   "id": "big-find-count",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "kind=HOLD"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "49998\n"
+  },
+  {
+   "id": "big-report",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "e7e910c5f76f0118391787ac09e2cc1712d1b2cc51230911ee1aac58be502ce5",
+   "stdout_bytes": 6776
+  },
+  {
+   "id": "big-report-csv",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin_gen": {
+    "repeat": 49998,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 7,
+    "header": "2025-12-31T23:59:00Z RECV ZZ-999 5 W9\noops\n2025-12-31T23:59:30Z SHIP ZZ-999 6 W9\n2025-12-31T23:59:40Z RECV ZZ-999 0 W9\n",
+    "footer": "2026-01-01T00:00:00Z RECV ZZ-999 1 W9\n2026-01-03T00:00:00Z RELEASE ZZ-999 1 W9 id=nope\n2026-01-03T00:00:00Z FROB ZZ-999 1 W9\n2026-01-03T00:00:01Z SHIP ZZ-999 5 W9\n"
+   },
+   "exit": 1,
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"0\"\nline 199999: unknown kind \"FROB\"\nline 3: insufficient stock: ZZ-999 at W9 has 5 available, need 6\nline 199997: timestamp before line 199996\nline 199998: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "3adabad91003eec17945e2f8881dc7f6e0d4816ce0d9e2cb5399585925947006",
+   "stdout_bytes": 3469
+  },
+  {
+   "id": "big-clean-check",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin_gen": {
+    "repeat": 50000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 11
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "applied=200000 diagnostics=0\n"
+  },
+  {
+   "id": "big-clean-history-no-events",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "history",
+    "QQ-000"
+   ],
+   "stdin_gen": {
+    "repeat": 50000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 11
+   },
+   "exit": 3,
+   "stderr": "stockroom: no events for QQ-000\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": ""
+  },
+  {
+   "id": "big-clean-find-count",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "sku=AB-100"
+   ],
+   "stdin_gen": {
+    "repeat": 50000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 2,
+    "block": [
+     "{t} RECV AB-{i%6+100} {r%90+10} W{i%4+1} ref=po-{i%7}",
+     "{t} SHIP AB-{i%6+100} {r%9+1} W{i%4+1}",
+     "{t} HOLD AB-{i%6+100} 1 W{i%4+1} id=h{i}",
+     "{t} RELEASE AB-{i%6+100} 1 W{i%4+1} id=h{i}"
+    ],
+    "seed": 11
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout": "33336\n"
+  },
+  {
+   "id": "syntax-group-before-ledger-group",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 2 0 2\n",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "no-events-line-after-diagnostics",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\nstockroom: no events for CD-456\n"
+  },
+  {
+   "id": "no-events-status",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "CD-456"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 3,
+   "stdout": "",
+   "stderr": "stockroom: no events for CD-456\n"
+  },
+  {
+   "id": "history-small",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +2 2 0\n",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "find-small",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "qty>=1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 1,
+   "stdout": "3: 2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "stderr": "line 2: expected at least 5 fields\nline 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "report-small",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 2 W1 note=a\n2026-03-01T10:00:00Z RECV AB-123 3 W1 note=b\n2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=h1 note=c\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=5 shipped=0 adjusted=0 moved=0 notes=\"a; b\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "empty-log",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "",
+   "exit": 0,
+   "stdout": "applied=0 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "usage-error-reads-nothing",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SHIP AB-123 1 W1\noops\n2026-03-01T10:00:00Z RECV AB-123 2 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: find needs a query\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "big-report-distinct-notes-at-byte-limit",
+   "requirements": [
+    "R1",
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin_gen": {
+    "repeat": 200000,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 0,
+    "block": [
+     "{t} RECV AB-123 1 W1 ref=po-{i%100} note=n{i:07}"
+    ]
+   },
+   "exit": 0,
+   "stderr": "",
+   "memory_mib": 64,
+   "timeout_seconds": 30,
+   "stdout_sha256": "c248fce640c2896743c23d2da85fc4cb33ff785179bbe666369e7d41e8849f5c",
+   "stdout_bytes": 2003443
+  },
+  {
+   "id": "big-check-at-state-limits",
+   "requirements": [
+    "R1",
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin_gen": {
+    "header": "2026-01-01T00:00:00Z RECV AB-100 10 W1\n2026-01-01T00:00:00Z RECV AB-100 10 W2\n2026-01-01T00:00:00Z RECV AB-101 10 W1\n2026-01-01T00:00:00Z RECV AB-101 10 W2\n2026-01-01T00:00:00Z RECV AB-102 10 W1\n2026-01-01T00:00:00Z RECV AB-102 10 W2\n2026-01-01T00:00:00Z RECV AB-103 10 W1\n2026-01-01T00:00:00Z RECV AB-103 10 W2\n2026-01-01T00:00:00Z RECV AB-104 10 W1\n2026-01-01T00:00:00Z RECV AB-104 10 W2\n2026-01-01T00:00:00Z RECV AB-105 10 W1\n2026-01-01T00:00:00Z RECV AB-105 10 W2\n2026-01-01T00:00:00Z RECV AB-106 10 W1\n2026-01-01T00:00:00Z RECV AB-106 10 W2\n2026-01-01T00:00:00Z RECV AB-107 10 W1\n2026-01-01T00:00:00Z RECV AB-107 10 W2\n2026-01-01T00:00:00Z RECV AB-108 10 W1\n2026-01-01T00:00:00Z RECV AB-108 10 W2\n2026-01-01T00:00:00Z RECV AB-109 10 W1\n2026-01-01T00:00:00Z RECV AB-109 10 W2\n2026-01-01T00:00:00Z RECV AB-110 10 W1\n2026-01-01T00:00:00Z RECV AB-110 10 W2\n2026-01-01T00:00:00Z RECV AB-111 10 W1\n2026-01-01T00:00:00Z RECV AB-111 10 W2\n2026-01-01T00:00:00Z RECV AB-112 10 W1\n2026-01-01T00:00:00Z RECV AB-112 10 W2\n2026-01-01T00:00:00Z RECV AB-113 10 W1\n2026-01-01T00:00:00Z RECV AB-113 10 W2\n2026-01-01T00:00:00Z RECV AB-114 10 W1\n2026-01-01T00:00:00Z RECV AB-114 10 W2\n2026-01-01T00:00:00Z RECV AB-115 10 W1\n2026-01-01T00:00:00Z RECV AB-115 10 W2\n2026-01-01T00:00:00Z RECV AB-116 10 W1\n2026-01-01T00:00:00Z RECV AB-116 10 W2\n2026-01-01T00:00:00Z RECV AB-117 10 W1\n2026-01-01T00:00:00Z RECV AB-117 10 W2\n2026-01-01T00:00:00Z RECV AB-118 10 W1\n2026-01-01T00:00:00Z RECV AB-118 10 W2\n2026-01-01T00:00:00Z RECV AB-119 10 W1\n2026-01-01T00:00:00Z RECV AB-119 10 W2\n2026-01-01T00:00:00Z RECV AB-120 10 W1\n2026-01-01T00:00:00Z RECV AB-120 10 W2\n2026-01-01T00:00:00Z RECV AB-121 10 W1\n2026-01-01T00:00:00Z RECV AB-121 10 W2\n2026-01-01T00:00:00Z RECV AB-122 10 W1\n2026-01-01T00:00:00Z RECV AB-122 10 W2\n2026-01-01T00:00:00Z RECV AB-123 10 W1\n2026-01-01T00:00:00Z RECV AB-123 10 W2\n2026-01-01T00:00:00Z RECV AB-124 10 W1\n2026-01-01T00:00:00Z RECV AB-124 10 W2\n2026-01-01T00:00:00Z RECV AB-125 10 W1\n2026-01-01T00:00:00Z RECV AB-125 10 W2\n2026-01-01T00:00:00Z RECV AB-126 10 W1\n2026-01-01T00:00:00Z RECV AB-126 10 W2\n2026-01-01T00:00:00Z RECV AB-127 10 W1\n2026-01-01T00:00:00Z RECV AB-127 10 W2\n2026-01-01T00:00:00Z RECV AB-128 10 W1\n2026-01-01T00:00:00Z RECV AB-128 10 W2\n2026-01-01T00:00:00Z RECV AB-129 10 W1\n2026-01-01T00:00:00Z RECV AB-129 10 W2\n2026-01-01T00:00:00Z RECV AB-130 10 W1\n2026-01-01T00:00:00Z RECV AB-130 10 W2\n2026-01-01T00:00:00Z RECV AB-131 10 W1\n2026-01-01T00:00:00Z RECV AB-131 10 W2\n2026-01-01T00:00:00Z RECV AB-132 10 W1\n2026-01-01T00:00:00Z RECV AB-132 10 W2\n2026-01-01T00:00:00Z RECV AB-133 10 W1\n2026-01-01T00:00:00Z RECV AB-133 10 W2\n2026-01-01T00:00:00Z RECV AB-134 10 W1\n2026-01-01T00:00:00Z RECV AB-134 10 W2\n2026-01-01T00:00:00Z RECV AB-135 10 W1\n2026-01-01T00:00:00Z RECV AB-135 10 W2\n2026-01-01T00:00:00Z RECV AB-136 10 W1\n2026-01-01T00:00:00Z RECV AB-136 10 W2\n2026-01-01T00:00:00Z RECV AB-137 10 W1\n2026-01-01T00:00:00Z RECV AB-137 10 W2\n2026-01-01T00:00:00Z RECV AB-138 10 W1\n2026-01-01T00:00:00Z RECV AB-138 10 W2\n2026-01-01T00:00:00Z RECV AB-139 10 W1\n2026-01-01T00:00:00Z RECV AB-139 10 W2\n2026-01-01T00:00:00Z RECV AB-140 10 W1\n2026-01-01T00:00:00Z RECV AB-140 10 W2\n2026-01-01T00:00:00Z RECV AB-141 10 W1\n2026-01-01T00:00:00Z RECV AB-141 10 W2\n2026-01-01T00:00:00Z RECV AB-142 10 W1\n2026-01-01T00:00:00Z RECV AB-142 10 W2\n2026-01-01T00:00:00Z RECV AB-143 10 W1\n2026-01-01T00:00:00Z RECV AB-143 10 W2\n2026-01-01T00:00:00Z RECV AB-144 10 W1\n2026-01-01T00:00:00Z RECV AB-144 10 W2\n2026-01-01T00:00:00Z RECV AB-145 10 W1\n2026-01-01T00:00:00Z RECV AB-145 10 W2\n2026-01-01T00:00:00Z RECV AB-146 10 W1\n2026-01-01T00:00:00Z RECV AB-146 10 W2\n2026-01-01T00:00:00Z RECV AB-147 10 W1\n2026-01-01T00:00:00Z RECV AB-147 10 W2\n2026-01-01T00:00:00Z RECV AB-148 10 W1\n2026-01-01T00:00:00Z RECV AB-148 10 W2\n2026-01-01T00:00:00Z RECV AB-149 10 W1\n2026-01-01T00:00:00Z RECV AB-149 10 W2\n2026-01-01T00:00:00Z RECV AB-150 10 W1\n2026-01-01T00:00:00Z RECV AB-150 10 W2\n2026-01-01T00:00:00Z RECV AB-151 10 W1\n2026-01-01T00:00:00Z RECV AB-151 10 W2\n2026-01-01T00:00:00Z RECV AB-152 10 W1\n2026-01-01T00:00:00Z RECV AB-152 10 W2\n2026-01-01T00:00:00Z RECV AB-153 10 W1\n2026-01-01T00:00:00Z RECV AB-153 10 W2\n2026-01-01T00:00:00Z RECV AB-154 10 W1\n2026-01-01T00:00:00Z RECV AB-154 10 W2\n2026-01-01T00:00:00Z RECV AB-155 10 W1\n2026-01-01T00:00:00Z RECV AB-155 10 W2\n2026-01-01T00:00:00Z RECV AB-156 10 W1\n2026-01-01T00:00:00Z RECV AB-156 10 W2\n2026-01-01T00:00:00Z RECV AB-157 10 W1\n2026-01-01T00:00:00Z RECV AB-157 10 W2\n2026-01-01T00:00:00Z RECV AB-158 10 W1\n2026-01-01T00:00:00Z RECV AB-158 10 W2\n2026-01-01T00:00:00Z RECV AB-159 10 W1\n2026-01-01T00:00:00Z RECV AB-159 10 W2\n2026-01-01T00:00:00Z RECV AB-160 10 W1\n2026-01-01T00:00:00Z RECV AB-160 10 W2\n2026-01-01T00:00:00Z RECV AB-161 10 W1\n2026-01-01T00:00:00Z RECV AB-161 10 W2\n2026-01-01T00:00:00Z RECV AB-162 10 W1\n2026-01-01T00:00:00Z RECV AB-162 10 W2\n2026-01-01T00:00:00Z RECV AB-163 10 W1\n2026-01-01T00:00:00Z RECV AB-163 10 W2\n2026-01-01T00:00:00Z RECV AB-164 10 W1\n2026-01-01T00:00:00Z RECV AB-164 10 W2\n2026-01-01T00:00:00Z RECV AB-165 10 W1\n2026-01-01T00:00:00Z RECV AB-165 10 W2\n2026-01-01T00:00:00Z RECV AB-166 10 W1\n2026-01-01T00:00:00Z RECV AB-166 10 W2\n2026-01-01T00:00:00Z RECV AB-167 10 W1\n2026-01-01T00:00:00Z RECV AB-167 10 W2\n2026-01-01T00:00:00Z RECV AB-168 10 W1\n2026-01-01T00:00:00Z RECV AB-168 10 W2\n2026-01-01T00:00:00Z RECV AB-169 10 W1\n2026-01-01T00:00:00Z RECV AB-169 10 W2\n2026-01-01T00:00:00Z RECV AB-170 10 W1\n2026-01-01T00:00:00Z RECV AB-170 10 W2\n2026-01-01T00:00:00Z RECV AB-171 10 W1\n2026-01-01T00:00:00Z RECV AB-171 10 W2\n2026-01-01T00:00:00Z RECV AB-172 10 W1\n2026-01-01T00:00:00Z RECV AB-172 10 W2\n2026-01-01T00:00:00Z RECV AB-173 10 W1\n2026-01-01T00:00:00Z RECV AB-173 10 W2\n2026-01-01T00:00:00Z RECV AB-174 10 W1\n2026-01-01T00:00:00Z RECV AB-174 10 W2\n2026-01-01T00:00:00Z RECV AB-175 10 W1\n2026-01-01T00:00:00Z RECV AB-175 10 W2\n2026-01-01T00:00:00Z RECV AB-176 10 W1\n2026-01-01T00:00:00Z RECV AB-176 10 W2\n2026-01-01T00:00:00Z RECV AB-177 10 W1\n2026-01-01T00:00:00Z RECV AB-177 10 W2\n2026-01-01T00:00:00Z RECV AB-178 10 W1\n2026-01-01T00:00:00Z RECV AB-178 10 W2\n2026-01-01T00:00:00Z RECV AB-179 10 W1\n2026-01-01T00:00:00Z RECV AB-179 10 W2\n2026-01-01T00:00:00Z RECV AB-180 10 W1\n2026-01-01T00:00:00Z RECV AB-180 10 W2\n2026-01-01T00:00:00Z RECV AB-181 10 W1\n2026-01-01T00:00:00Z RECV AB-181 10 W2\n2026-01-01T00:00:00Z RECV AB-182 10 W1\n2026-01-01T00:00:00Z RECV AB-182 10 W2\n2026-01-01T00:00:00Z RECV AB-183 10 W1\n2026-01-01T00:00:00Z RECV AB-183 10 W2\n2026-01-01T00:00:00Z RECV AB-184 10 W1\n2026-01-01T00:00:00Z RECV AB-184 10 W2\n2026-01-01T00:00:00Z RECV AB-185 10 W1\n2026-01-01T00:00:00Z RECV AB-185 10 W2\n2026-01-01T00:00:00Z RECV AB-186 10 W1\n2026-01-01T00:00:00Z RECV AB-186 10 W2\n2026-01-01T00:00:00Z RECV AB-187 10 W1\n2026-01-01T00:00:00Z RECV AB-187 10 W2\n2026-01-01T00:00:00Z RECV AB-188 10 W1\n2026-01-01T00:00:00Z RECV AB-188 10 W2\n2026-01-01T00:00:00Z RECV AB-189 10 W1\n2026-01-01T00:00:00Z RECV AB-189 10 W2\n2026-01-01T00:00:00Z RECV AB-190 10 W1\n2026-01-01T00:00:00Z RECV AB-190 10 W2\n2026-01-01T00:00:00Z RECV AB-191 10 W1\n2026-01-01T00:00:00Z RECV AB-191 10 W2\n2026-01-01T00:00:00Z RECV AB-192 10 W1\n2026-01-01T00:00:00Z RECV AB-192 10 W2\n2026-01-01T00:00:00Z RECV AB-193 10 W1\n2026-01-01T00:00:00Z RECV AB-193 10 W2\n2026-01-01T00:00:00Z RECV AB-194 10 W1\n2026-01-01T00:00:00Z RECV AB-194 10 W2\n2026-01-01T00:00:00Z RECV AB-195 10 W1\n2026-01-01T00:00:00Z RECV AB-195 10 W2\n2026-01-01T00:00:00Z RECV AB-196 10 W1\n2026-01-01T00:00:00Z RECV AB-196 10 W2\n2026-01-01T00:00:00Z RECV AB-197 10 W1\n2026-01-01T00:00:00Z RECV AB-197 10 W2\n2026-01-01T00:00:00Z RECV AB-198 10 W1\n2026-01-01T00:00:00Z RECV AB-198 10 W2\n2026-01-01T00:00:00Z RECV AB-199 10 W1\n2026-01-01T00:00:00Z RECV AB-199 10 W2\n2026-01-01T00:00:00Z HOLD AB-100 1 W1 id=h100\n2026-01-01T00:00:00Z HOLD AB-101 1 W1 id=h101\n2026-01-01T00:00:00Z HOLD AB-102 1 W1 id=h102\n2026-01-01T00:00:00Z HOLD AB-103 1 W1 id=h103\n2026-01-01T00:00:00Z HOLD AB-104 1 W1 id=h104\n2026-01-01T00:00:00Z HOLD AB-105 1 W1 id=h105\n2026-01-01T00:00:00Z HOLD AB-106 1 W1 id=h106\n2026-01-01T00:00:00Z HOLD AB-107 1 W1 id=h107\n2026-01-01T00:00:00Z HOLD AB-108 1 W1 id=h108\n2026-01-01T00:00:00Z HOLD AB-109 1 W1 id=h109\n2026-01-01T00:00:00Z HOLD AB-110 1 W1 id=h110\n2026-01-01T00:00:00Z HOLD AB-111 1 W1 id=h111\n2026-01-01T00:00:00Z HOLD AB-112 1 W1 id=h112\n2026-01-01T00:00:00Z HOLD AB-113 1 W1 id=h113\n2026-01-01T00:00:00Z HOLD AB-114 1 W1 id=h114\n2026-01-01T00:00:00Z HOLD AB-115 1 W1 id=h115\n2026-01-01T00:00:00Z HOLD AB-116 1 W1 id=h116\n2026-01-01T00:00:00Z HOLD AB-117 1 W1 id=h117\n2026-01-01T00:00:00Z HOLD AB-118 1 W1 id=h118\n2026-01-01T00:00:00Z HOLD AB-119 1 W1 id=h119\n2026-01-01T00:00:00Z HOLD AB-120 1 W1 id=h120\n2026-01-01T00:00:00Z HOLD AB-121 1 W1 id=h121\n2026-01-01T00:00:00Z HOLD AB-122 1 W1 id=h122\n2026-01-01T00:00:00Z HOLD AB-123 1 W1 id=h123\n2026-01-01T00:00:00Z HOLD AB-124 1 W1 id=h124\n2026-01-01T00:00:00Z HOLD AB-125 1 W1 id=h125\n2026-01-01T00:00:00Z HOLD AB-126 1 W1 id=h126\n2026-01-01T00:00:00Z HOLD AB-127 1 W1 id=h127\n2026-01-01T00:00:00Z HOLD AB-128 1 W1 id=h128\n2026-01-01T00:00:00Z HOLD AB-129 1 W1 id=h129\n2026-01-01T00:00:00Z HOLD AB-130 1 W1 id=h130\n2026-01-01T00:00:00Z HOLD AB-131 1 W1 id=h131\n2026-01-01T00:00:00Z HOLD AB-132 1 W1 id=h132\n2026-01-01T00:00:00Z HOLD AB-133 1 W1 id=h133\n2026-01-01T00:00:00Z HOLD AB-134 1 W1 id=h134\n2026-01-01T00:00:00Z HOLD AB-135 1 W1 id=h135\n2026-01-01T00:00:00Z HOLD AB-136 1 W1 id=h136\n2026-01-01T00:00:00Z HOLD AB-137 1 W1 id=h137\n2026-01-01T00:00:00Z HOLD AB-138 1 W1 id=h138\n2026-01-01T00:00:00Z HOLD AB-139 1 W1 id=h139\n2026-01-01T00:00:00Z HOLD AB-140 1 W1 id=h140\n2026-01-01T00:00:00Z HOLD AB-141 1 W1 id=h141\n2026-01-01T00:00:00Z HOLD AB-142 1 W1 id=h142\n2026-01-01T00:00:00Z HOLD AB-143 1 W1 id=h143\n2026-01-01T00:00:00Z HOLD AB-144 1 W1 id=h144\n2026-01-01T00:00:00Z HOLD AB-145 1 W1 id=h145\n2026-01-01T00:00:00Z HOLD AB-146 1 W1 id=h146\n2026-01-01T00:00:00Z HOLD AB-147 1 W1 id=h147\n2026-01-01T00:00:00Z HOLD AB-148 1 W1 id=h148\n2026-01-01T00:00:00Z HOLD AB-149 1 W1 id=h149\n2026-01-01T00:00:00Z HOLD AB-150 1 W1 id=h150\n2026-01-01T00:00:00Z HOLD AB-151 1 W1 id=h151\n2026-01-01T00:00:00Z HOLD AB-152 1 W1 id=h152\n2026-01-01T00:00:00Z HOLD AB-153 1 W1 id=h153\n2026-01-01T00:00:00Z HOLD AB-154 1 W1 id=h154\n2026-01-01T00:00:00Z HOLD AB-155 1 W1 id=h155\n2026-01-01T00:00:00Z HOLD AB-156 1 W1 id=h156\n2026-01-01T00:00:00Z HOLD AB-157 1 W1 id=h157\n2026-01-01T00:00:00Z HOLD AB-158 1 W1 id=h158\n2026-01-01T00:00:00Z HOLD AB-159 1 W1 id=h159\n2026-01-01T00:00:00Z HOLD AB-160 1 W1 id=h160\n2026-01-01T00:00:00Z HOLD AB-161 1 W1 id=h161\n2026-01-01T00:00:00Z HOLD AB-162 1 W1 id=h162\n2026-01-01T00:00:00Z HOLD AB-163 1 W1 id=h163\n2026-01-01T00:00:00Z HOLD AB-164 1 W1 id=h164\n2026-01-01T00:00:00Z HOLD AB-165 1 W1 id=h165\n2026-01-01T00:00:00Z HOLD AB-166 1 W1 id=h166\n2026-01-01T00:00:00Z HOLD AB-167 1 W1 id=h167\n2026-01-01T00:00:00Z HOLD AB-168 1 W1 id=h168\n2026-01-01T00:00:00Z HOLD AB-169 1 W1 id=h169\n2026-01-01T00:00:00Z HOLD AB-170 1 W1 id=h170\n2026-01-01T00:00:00Z HOLD AB-171 1 W1 id=h171\n2026-01-01T00:00:00Z HOLD AB-172 1 W1 id=h172\n2026-01-01T00:00:00Z HOLD AB-173 1 W1 id=h173\n2026-01-01T00:00:00Z HOLD AB-174 1 W1 id=h174\n2026-01-01T00:00:00Z HOLD AB-175 1 W1 id=h175\n2026-01-01T00:00:00Z HOLD AB-176 1 W1 id=h176\n2026-01-01T00:00:00Z HOLD AB-177 1 W1 id=h177\n2026-01-01T00:00:00Z HOLD AB-178 1 W1 id=h178\n2026-01-01T00:00:00Z HOLD AB-179 1 W1 id=h179\n2026-01-01T00:00:00Z HOLD AB-180 1 W1 id=h180\n2026-01-01T00:00:00Z HOLD AB-181 1 W1 id=h181\n2026-01-01T00:00:00Z HOLD AB-182 1 W1 id=h182\n2026-01-01T00:00:00Z HOLD AB-183 1 W1 id=h183\n2026-01-01T00:00:00Z HOLD AB-184 1 W1 id=h184\n2026-01-01T00:00:00Z HOLD AB-185 1 W1 id=h185\n2026-01-01T00:00:00Z HOLD AB-186 1 W1 id=h186\n2026-01-01T00:00:00Z HOLD AB-187 1 W1 id=h187\n2026-01-01T00:00:00Z HOLD AB-188 1 W1 id=h188\n2026-01-01T00:00:00Z HOLD AB-189 1 W1 id=h189\n2026-01-01T00:00:00Z HOLD AB-190 1 W1 id=h190\n2026-01-01T00:00:00Z HOLD AB-191 1 W1 id=h191\n2026-01-01T00:00:00Z HOLD AB-192 1 W1 id=h192\n2026-01-01T00:00:00Z HOLD AB-193 1 W1 id=h193\n2026-01-01T00:00:00Z HOLD AB-194 1 W1 id=h194\n2026-01-01T00:00:00Z HOLD AB-195 1 W1 id=h195\n2026-01-01T00:00:00Z HOLD AB-196 1 W1 id=h196\n2026-01-01T00:00:00Z HOLD AB-197 1 W1 id=h197\n2026-01-01T00:00:00Z HOLD AB-198 1 W1 id=h198\n2026-01-01T00:00:00Z HOLD AB-199 1 W1 id=h199\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n2026-01-01T00:00:00Z RELEASE AB-100 1 W1 id=nope\n",
+    "repeat": 199600,
+    "start": "2026-01-01T00:00:00Z",
+    "step_seconds": 0,
+    "block": [
+     "{t} RECV AB-{i%100+100} 1 W2"
+    ]
+   },
+   "exit": 1,
+   "stdout": "applied=199900 diagnostics=100\n",
+   "stderr": "line 301: unknown hold \"nope\"\nline 302: unknown hold \"nope\"\nline 303: unknown hold \"nope\"\nline 304: unknown hold \"nope\"\nline 305: unknown hold \"nope\"\nline 306: unknown hold \"nope\"\nline 307: unknown hold \"nope\"\nline 308: unknown hold \"nope\"\nline 309: unknown hold \"nope\"\nline 310: unknown hold \"nope\"\nline 311: unknown hold \"nope\"\nline 312: unknown hold \"nope\"\nline 313: unknown hold \"nope\"\nline 314: unknown hold \"nope\"\nline 315: unknown hold \"nope\"\nline 316: unknown hold \"nope\"\nline 317: unknown hold \"nope\"\nline 318: unknown hold \"nope\"\nline 319: unknown hold \"nope\"\nline 320: unknown hold \"nope\"\nline 321: unknown hold \"nope\"\nline 322: unknown hold \"nope\"\nline 323: unknown hold \"nope\"\nline 324: unknown hold \"nope\"\nline 325: unknown hold \"nope\"\nline 326: unknown hold \"nope\"\nline 327: unknown hold \"nope\"\nline 328: unknown hold \"nope\"\nline 329: unknown hold \"nope\"\nline 330: unknown hold \"nope\"\nline 331: unknown hold \"nope\"\nline 332: unknown hold \"nope\"\nline 333: unknown hold \"nope\"\nline 334: unknown hold \"nope\"\nline 335: unknown hold \"nope\"\nline 336: unknown hold \"nope\"\nline 337: unknown hold \"nope\"\nline 338: unknown hold \"nope\"\nline 339: unknown hold \"nope\"\nline 340: unknown hold \"nope\"\nline 341: unknown hold \"nope\"\nline 342: unknown hold \"nope\"\nline 343: unknown hold \"nope\"\nline 344: unknown hold \"nope\"\nline 345: unknown hold \"nope\"\nline 346: unknown hold \"nope\"\nline 347: unknown hold \"nope\"\nline 348: unknown hold \"nope\"\nline 349: unknown hold \"nope\"\nline 350: unknown hold \"nope\"\nline 351: unknown hold \"nope\"\nline 352: unknown hold \"nope\"\nline 353: unknown hold \"nope\"\nline 354: unknown hold \"nope\"\nline 355: unknown hold \"nope\"\nline 356: unknown hold \"nope\"\nline 357: unknown hold \"nope\"\nline 358: unknown hold \"nope\"\nline 359: unknown hold \"nope\"\nline 360: unknown hold \"nope\"\nline 361: unknown hold \"nope\"\nline 362: unknown hold \"nope\"\nline 363: unknown hold \"nope\"\nline 364: unknown hold \"nope\"\nline 365: unknown hold \"nope\"\nline 366: unknown hold \"nope\"\nline 367: unknown hold \"nope\"\nline 368: unknown hold \"nope\"\nline 369: unknown hold \"nope\"\nline 370: unknown hold \"nope\"\nline 371: unknown hold \"nope\"\nline 372: unknown hold \"nope\"\nline 373: unknown hold \"nope\"\nline 374: unknown hold \"nope\"\nline 375: unknown hold \"nope\"\nline 376: unknown hold \"nope\"\nline 377: unknown hold \"nope\"\nline 378: unknown hold \"nope\"\nline 379: unknown hold \"nope\"\nline 380: unknown hold \"nope\"\nline 381: unknown hold \"nope\"\nline 382: unknown hold \"nope\"\nline 383: unknown hold \"nope\"\nline 384: unknown hold \"nope\"\nline 385: unknown hold \"nope\"\nline 386: unknown hold \"nope\"\nline 387: unknown hold \"nope\"\nline 388: unknown hold \"nope\"\nline 389: unknown hold \"nope\"\nline 390: unknown hold \"nope\"\nline 391: unknown hold \"nope\"\nline 392: unknown hold \"nope\"\nline 393: unknown hold \"nope\"\nline 394: unknown hold \"nope\"\nline 395: unknown hold \"nope\"\nline 396: unknown hold \"nope\"\nline 397: unknown hold \"nope\"\nline 398: unknown hold \"nope\"\nline 399: unknown hold \"nope\"\nline 400: unknown hold \"nope\"\n",
+   "memory_mib": 64,
+   "timeout_seconds": 30
+  },
+  {
+   "id": "long-note-is-valid",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1 note=longer-than-eight\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=5 shipped=0 adjusted=0 moved=0 notes=longer-than-eight\n",
+   "stderr": ""
+  }
+ ]
+}

@@ -108,6 +108,10 @@ Native queue results:
 
 This mode does not use live dispatch or the held-out oracle.
 
+## Fixture implementations for host checks
+
+`implementations.py` assembles the known-good implementation by applying the C1 to C6 reference edits above to the seed, and derives a set of faulty ones from it, one named fault each. The host uses them to [qualify a held-out suite and to check the tests workers wrote](../../oracle/README.md#held-out-suite). They are answers: keep them, and any report that names them, out of the factory image, worker prompts, beads and retry packs.
+
 ## Earlier marker rehearsal evidence
 
 Verified all four cases on 2026-12-18: `good` (`ff-9oe`) passed with 12/12 claims/accepted stages; `red` (`ff-ysw`), `green` (`ff-9uh`), and `timeout` (`ff-987`) failed as expected with 3/2, 4/3, and 3/2. Removing scope from the formula caused `good` (`ff-6ax`) to fail with a missing-scope error from the worker. These results do not qualify the live gate contracts or the external oracle.

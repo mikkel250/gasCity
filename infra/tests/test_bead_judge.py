@@ -128,6 +128,11 @@ def setUpModule():
     CHAIN = Chain(path)
     # Only these tests share a warm build cache. The command always starts with an empty one.
     CACHE = Path(temp.name) / 'go-build'
+    unittest.addModuleCleanup(lambda: print(f'slowest judgement: {max(SECONDS, default=None)}; the limit is '
+                                            f'{bead_judge.JUDGEMENT_SECONDS} s', file=sys.stderr))
+
+
+SECONDS = []  # (seconds, bead, stage, check) of each judgement made in this process
 
 
 class JudgeCase(unittest.TestCase):
@@ -141,7 +146,9 @@ class JudgeCase(unittest.TestCase):
         request = argparse.Namespace(git_dir=git_dir or self.repo.path, plan=plan, bead=bead, stage=stage,
                                      parent=accepted[0] if parent is None else parent, test_commit=test_commit, commit=commit, seed=seed)
         with tempfile.TemporaryDirectory() as work:
-            return bead_judge.judge(request, work, CACHE)
+            verdict = bead_judge.judge(request, work, CACHE)
+        SECONDS.append((verdict['seconds'], bead, stage, verdict['check']))
+        return verdict
 
     def refused(self, verdict, check, reason=None, result='quality', detail=None):
         self.assertEqual((verdict['result'], verdict['check']), (result, check), verdict)
@@ -179,15 +186,46 @@ def changed_plan(case, change):
     return path
 
 
-def slow_runs(*indexes):
-    """Make only the suite runs of a judgement with these numbers report a timeout."""
+def any_plan_shape():
+    """Have preflight refuse no bead shape, to see what the judge itself does with a plan it should never be given."""
+    return mock.patch.object(bead_judge.preflight, 'judge_refusal', lambda *_: None)
+
+
+TIMEOUT = bead_judge.Binary('exit', 2, 10.0)
+KILLED = bead_judge.Binary('signal', 9, 0.1)
+
+
+def ended_runs(binary, *indexes, status=1):
+    """Make only the suite runs of a judgement with these numbers end the way the binary record says.
+
+    With no record, no test binary started.
+    """
     original, calls = bead_judge.Judge.suite, itertools.count(1)
 
     def suite(self, *args, **kwargs):
         if next(calls) in indexes:
-            return bead_judge.Suite({}, [2], 1, False, 'panic: test timed out after 10s\n')
+            return bead_judge.Suite({}, [binary] if binary else [], status, False, '')
         return original(self, *args, **kwargs)
     return mock.patch.object(bead_judge.Judge, 'suite', suite)
+
+
+def slow_runs(*indexes):
+    return ended_runs(TIMEOUT, *indexes)
+
+
+def changed_suites(label, change):
+    """Pass the result of each suite run in a directory whose name ends with the label to change()."""
+    original = bead_judge.Judge.suite
+
+    def suite(self, source, *args, **kwargs):
+        result = original(self, source, *args, **kwargs)
+        return change(result) or result if source.name.endswith(label) else result
+    return mock.patch.object(bead_judge.Judge, 'suite', suite)
+
+
+def failing_control():
+    """Make the parent's suite fail whenever it runs after the commit's, as on a machine with a full disk."""
+    return changed_suites('-parent-again', lambda suite: bead_judge.Suite({}, [], 1, True, 'no space left on device\n'))
 
 
 # Runs only while the package is under test.
@@ -221,6 +259,7 @@ func TestCatalogC6(t *testing.T) {
 
 
 HELPER = '\nfunc fail(t *testing.T, status int) {\n\tt.Fatal(status)\n}\n'
+PROBLEMS = '\nvar problems []string\n'  # A package table that only a test function fills.
 WANT_HELP = 'want := "usage: catalog-check CODE\\n       catalog-check --batch\\n"\n\t'
 
 
@@ -240,7 +279,20 @@ class RedRules(JudgeCase):
              'red:test-unconditional-failure'),
             ('unconditional-over-declared-table', 'var cases = []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
              'red:test-unconditional-failure'),
+            ('unconditional-over-assigned-table', 'cases := []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
+             'red:test-unconditional-failure'),
             ('unconditional-in-helper', 'fail(t, status)', 'red:test-unconditional-failure'),
+            ('unconditional-over-package-table', 'problems = []string{"always"}\n\tfor _, problem := range problems {\n'
+             '\t\tt.Error(problem, status)\n\t}', 'red:test-unconditional-failure'),
+            # Nothing the test does later cancels a deferred call.
+            ('unconditional-deferred', 'defer t.Error("no", status)', 'red:test-unconditional-failure'),
+            ('unconditional-in-deferred-function', 'defer func() {\n\t\tt.Error("no", status)\n\t}()',
+             'red:test-unconditional-failure'),
+            # A break leaves only its switch, and a break or continue only its own loop.
+            ('unconditional-after-switch-break', 'switch {\n\tcase status == 0:\n\t\tbreak\n\t}\n\tt.Fatal(status)',
+             'red:test-unconditional-failure'),
+            ('unconditional-after-inner-loop', 'for i := 0; i < status; i++ {\n\t\tif i == 1 {\n\t\t\tcontinue\n\t\t}\n'
+             '\t\tbreak\n\t}\n\tt.Fatal(status)', 'red:test-unconditional-failure'),
             ('status-only', 'if status == 1 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}', 'red:test-accepts-wrong-output'),
             ('stdout-ignored', 'if status != 0 || errOut.Len() != 0 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}',
              'red:test-accepts-wrong-output', 'wrong stdout'),
@@ -253,7 +305,7 @@ class RedRules(JudgeCase):
             ('asserts-nothing', '_ = status', 'red:test-passes-early'),
         ):
             with self.subTest(name):
-                self.refused(self.red('C6', HELP_TEST % body + HELPER), check, *reason)
+                self.refused(self.red('C6', HELP_TEST % body + HELPER + PROBLEMS), check, *reason)
 
     def test_bead_that_changes_two_argument_lists_is_refused(self):
         def fold(plan):  # One bead adds both flags.
@@ -264,29 +316,40 @@ class RedRules(JudgeCase):
             del plan['beads'][5]
         plan = changed_plan(self, fold)
         # The accepted C5 test and implementation know nothing of --help, and nothing at red can show it.
-        # Preflight may refuse the plan first, so only the check and its class are fixed here.
         _, red, green = CHAIN.beads['C5']
         for stage, commit in (('red', red), ('green', green)):
             with self.subTest(stage):
-                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan', result='infrastructure')
+                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan', 'one changed argument list',
+                             'infrastructure')
 
-    def test_judge_refuses_two_argument_lists_without_preflight(self):
-        # The judge's own rule, for a plan that preflight accepted.
-        original = bead_judge.preflight.preflight_schema2
-
-        def accepted(*args, **kwargs):
-            plan, *rest = original(*args, **kwargs)
-            bead, = (bead for bead in plan['beads'] if bead['id'] == 'C5')
-            bead['cli_changes'] = [*bead['cli_changes'], ['--help']]
-            return plan, *rest
+    def test_judge_refuses_the_bead_shapes_that_preflight_refuses(self):
+        # The judge has no shape rule of its own. One function decides, for every bead of the plan, before any is judged.
         _, red, green = CHAIN.beads['C5']
-        with mock.patch.object(bead_judge.preflight, 'preflight_schema2', accepted):
+
+        def refusal(bead, *_):
+            return 'a shape the judge cannot judge' if bead['id'] == 'C6' else None
+        with mock.patch.object(bead_judge.preflight, 'judge_refusal', refusal):
             for stage, commit in (('red', red), ('green', green)):
                 with self.subTest(stage):
-                    self.refused(self.judge('C5', stage, commit), 'input:plan', 'one changed argument list per bead',
+                    self.refused(self.judge('C5', stage, commit), 'input:plan', 'C6: a shape the judge cannot judge',
                                  'infrastructure')
-            # A bead that changes no argument list is judged as before.
-            self.assertEqual(self.judge('C2', 'red', CHAIN.beads['C2'][1])['result'], 'pass')
+
+    def test_command_change_with_missing_symbols_is_refused(self):
+        def fold(plan):  # The bead that adds runBatch also adds --batch.
+            records, _, batch, usage = plan['beads'][2:]
+            records['criteria'] += batch['criteria']
+            records['files'] += batch['files']
+            records['cli_changes'] = batch['cli_changes']
+            usage['needs'] = batch['needs']
+            plan['beads'].remove(batch)
+        plan = changed_plan(self, fold)
+        # The accepted C3 test never runs --batch. At red it fails on the stub of runBatch whatever --batch answers,
+        # and green does not compare a call the bead declares as changed.
+        _, red, green = CHAIN.beads['C3']
+        for stage, commit in (('red', red), ('green', green)):
+            with self.subTest(stage):
+                self.refused(self.judge('C3', stage, commit, plan=plan), 'input:plan', 'cannot have red.missing_symbols',
+                             'infrastructure')
 
     def test_one_timeout_is_not_blamed_on_the_commit(self):
         # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
@@ -297,6 +360,142 @@ class RedRules(JudgeCase):
         # A wrong answer that makes the tests time out twice in a row is the test's fault.
         with slow_runs(4, 5):
             self.refused(self.judge('C6', 'red', CHAIN.beads['C6'][1]), 'red:test-timeout')
+        # A kill is judged the same way: once is unclear, twice is the test.
+        with ended_runs(KILLED, 2):
+            self.refused(self.judge('C2', 'red', CHAIN.beads['C2'][1]), 'red:suite-unstable', result='infrastructure')
+        with ended_runs(KILLED, 2, 3):
+            self.refused(self.judge('C2', 'red', CHAIN.beads['C2'][1]), 'red:test-killed', 'signal 9')
+
+    def test_stopped_probe_did_not_reject_the_wrong_answer(self):
+        # The planned test reports a failure, and then the binary is killed.
+        def kill(suite):
+            suite.binaries = [KILLED]
+        with changed_suites('-wrong-stdout', kill):
+            self.refused(self.judge('C6', 'red', CHAIN.beads['C6'][1]), 'red:test-killed')
+        calls = itertools.count()
+        with changed_suites('-wrong-stdout', lambda suite: kill(suite) if next(calls) == 0 else None):
+            self.refused(self.judge('C6', 'red', CHAIN.beads['C6'][1]), 'red:suite-unstable', result='infrastructure')
+
+    def test_failures_need_a_passing_parent_afterwards(self):
+        # A red pass rests on failures, which a full disk also produces.
+        with failing_control():
+            for bead in ('C2', 'C6'):
+                with self.subTest(bead):
+                    self.refused(self.judge(bead, 'red', CHAIN.beads[bead][1]), 'infra:control', 'not green',
+                                 'infrastructure')
+            # So does a charge, from each kind of red run. Without the fault these tests are refused as
+            # red:test-passes-on-stub, red:test-passes-early and red:test-accepts-wrong-output.
+            use = 'if records, err := readRecords(strings.NewReader("")); len(records) != 0 || err != nil {\n\t\tt.Fatal()\n\t}'
+            self.refused(self.red('C2', self.c2(use, '"strings"\n\t"testing"')), 'infra:control', result='infrastructure')
+            self.refused(self.red('C6', HELP_TEST % '_ = status'), 'infra:control', result='infrastructure')
+            status_only = HELP_TEST % 'if status == 1 {\n\t\tt.Fatal("PILOT_HELP_FAILED")\n\t}'
+            self.refused(self.red('C6', status_only), 'infra:control', result='infrastructure')
+        # Events that say "pass" are not enough: a test binary must have started and exited 0.
+        for name, binaries in (('no-binary', []), ('exit-1', [bead_judge.Binary('exit', 1, 0.1)])):
+            with self.subTest(name), changed_suites('-parent-again', lambda suite: setattr(suite, 'binaries', binaries)):
+                self.refused(self.judge('C2', 'red', CHAIN.beads['C2'][1]), 'infra:control', result='infrastructure')
+
+    def test_test_output_does_not_decide_blame(self):
+        # R5 asks for an injected write failure, and a full disk is a natural one to inject.
+        source = edit(fixture_test('C4').decode(), 'errors.New("injected stream failure")', 'error(syscall.ENOSPC)')
+        source = edit(source, '\t"errors"\n\t"strings"\n', '\t"strings"\n\t"syscall"\n')
+        source = edit(source, 'func TestCatalogC4(t *testing.T) {\n', 'func TestCatalogC4(t *testing.T) {\n'
+                      '\tt.Log("writes fail with:", c4StreamError)\n')
+        verdict = self.red('C4', source)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_unbuildable_test_file_is_the_commits_fault(self):
+        # The go command names no line for these, and the parent builds.
+        good = fixture_test('C2').decode()
+        for name, source in (('build-line', '//go:build (linux\n\n' + good),
+                             ('cgo', edit(good, 'import (\n', 'import "C"\n\nimport (\n'))):
+            with self.subTest(name):
+                self.refused(self.red('C2', source), 'red:build')
+
+    def test_second_run_must_fail_the_same_way(self):
+        # Both runs fail, under another subtest name the second time.
+        body = ('name, marker := "first", filepath.Join(os.TempDir(), "marker")\n'
+                '\tif _, err := os.Stat(marker); err == nil {\n\t\tname = "second"\n\t}\n'
+                '\tos.WriteFile(marker, nil, 0o600)\n'
+                '\tt.Run(name, func(t *testing.T) {\n'
+                '\t\tif records, _ := readRecords(strings.NewReader("a")); len(records) != 1 {\n\t\t\tt.Fatal(records)\n\t\t}\n\t})')
+        self.refused(self.red('C2', self.c2(body, '"os"\n\t"path/filepath"\n\t"strings"\n\t"testing"')),
+                     'red:not-repeatable', 'other subtests')
+
+    def test_follow_on_errors_of_a_missing_symbol_are_allowed(self):
+        # With readRecords undefined, the compiler also reports the call to must, at the same place.
+        helper = ('\nfunc must(records []string, err error) []string {\n\tif err != nil {\n\t\tpanic(err)\n\t}\n'
+                  '\treturn records\n}\n')
+        body = 'if got := must(readRecords(strings.NewReader("a"))); len(got) != 1 {\n\t\tt.Fatal(got)\n\t}'
+        verdict = self.red('C2', self.c2(body, '"strings"\n\t"testing"', helper))
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_follow_on_error_of_a_missing_method_is_allowed(self):
+        # The compiler reports the call to must at tally and the missing method at Add: one line, two columns.
+        def change(plan):
+            bead = plan['beads'][1]
+            bead['produces'].append({'package': '.', 'declaration': 'func (t *Tally) Add(code string) (int, error)'})
+            bead['red']['missing_symbols'].append('Tally.Add')
+        plan = changed_plan(self, change)
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], {'tally.go': b'package main\n\ntype Tally struct{}\n'})
+        helper = '\nfunc must(total int, err error) int {\n\tif err != nil {\n\t\tpanic(err)\n\t}\n\treturn total\n}\n'
+        body = 'var tally Tally\n\tif total := must(tally.Add("a")); total != 1 {\n\t\tt.Fatal(total)\n\t}'
+        verdict = self.red('C2', self.c2(body, extra=helper), plan=plan, parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_unrelated_error_on_the_line_of_a_missing_symbol_is_refused(self):
+        # The first build allows it as a follow-on error. The build against the stubs does not.
+        body = ('if got, _ := readRecords(strings.NewReader("a")); len(got) != unrelatedName {\n'
+                '\t\tt.Fatal(got)\n\t}')
+        self.refused(self.red('C2', self.c2(body, '"strings"\n\t"testing"')), 'red:build',
+                     'does not compile against the planned declarations', detail='undefined: unrelatedName')
+
+    def test_package_without_tests_is_not_a_build_error(self):
+        # go test names such a package on a line of its own beside the errors.
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], {'internal/code/code.go': b'package code\n'})
+        verdict = self.red('C2', fixture_test('C2'), parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_missing_symbol_in_a_new_package_is_a_plan_fault(self):
+        # The test must import a package that does not exist at the parent, so Go never reports the missing name.
+        tally = {'path': 'internal/tally/tally.go', 'action': 'create'}
+
+        def change(plan, missing, creator=1):
+            bead = plan['beads'][1]
+            plan['beads'][creator]['files'].append(tally)
+            if creator != 1:
+                bead['needs'].append(plan['beads'][creator]['id'])
+                bead['files'].append({**tally, 'action': 'modify'})
+            bead['produces'].append({'package': 'internal/tally', 'declaration': 'func Count() int'})
+            bead['red']['missing_symbols'] += missing
+            if missing:
+                bead['red']['tests'].append('TestCatalogC2Count')
+        source = edit(fixture_test('C2').decode(), '\t"testing/iotest"\n', '\t"testing/iotest"\n\n'
+                      '\t"example.invalid/gascity/catalog-check/internal/tally"\n') + (
+            '\nfunc TestCatalogC2Count(t *testing.T) {\n\tif tally.Count() != 1 {\n\t\tt.Fatal()\n\t}\n}\n')
+        # A bead that creates the package itself can never be judged, so the plan is refused before any work.
+        self.refused(self.red('C2', source, plan=changed_plan(self, lambda plan: change(plan, ['Count']))), 'input:plan',
+                     "C2: red.missing_symbols names a symbol of package 'internal/tally'", 'infrastructure')
+        # Catalog preflight now refuses every package beside the root one, so that rule decides only for other bases.
+        late = changed_plan(self, lambda plan: change(plan, ['Count'], creator=0))
+        self.refused(self.red('C2', source, plan=late), 'input:plan', "C1: Catalog code stays in the root package",
+                     'infrastructure')
+        with any_plan_shape():
+            # When C1 was to create it and its accepted commit did not, the C2 author is not charged for the import error.
+            self.refused(self.red('C2', source, plan=late), 'input:parent', "earlier bead was to create: 'internal/tally'",
+                         'infrastructure')
+            # A new package whose symbols the test need not use is judged as before.
+            verdict = self.red('C2', fixture_test('C2'), plan=changed_plan(self, lambda plan: change(plan, [])))
+            self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_work_done_early_is_not_blamed_on_the_test(self):
+        # An accepted C2 commit that also declares C3's function: no C3 test can fail first.
+        early = self.repo.commit([CHAIN.beads['C2'][1]], {'batch.go': self.reference('C3', 'batch.go').encode()})
+        self.refused(self.red('C3', fixture_test('C3'), parent=early), 'input:parent', 'runBatch', 'infrastructure')
+        # C4 has no symbol to miss. When C3 already handles failed writes, a good C4 test and a weak one look the same.
+        careful = self.repo.commit([CHAIN.beads['C3'][1]], {'batch.go': self.reference('C4', 'batch.go').encode()})
+        self.assertEqual(self.judge('C3', 'green', careful)['result'], 'pass')
+        self.refused(self.red('C4', fixture_test('C4'), parent=careful), 'red:already-satisfied')
 
     def test_source_text_tests_are_refused(self):
         source = ('package main\n\nimport (\n\t"os"\n\t"strings"\n\t"testing"\n)\n\nfunc TestCatalogC1(t *testing.T) {\n'
@@ -306,6 +505,29 @@ class RedRules(JudgeCase):
         self.refused(self.red('C1', source % ''), 'red:missing-symbol-unused', 'validCatalogCode')
         # Naming the function is not calling it. The stub is declared where the implementation will be.
         self.refused(self.red('C1', source % '\n\t_ = validCatalogCode'), 'red:test-passes-on-stub')
+
+    def test_command_must_run_with_the_declared_arguments(self):
+        # A search of main.go fails at the parent, and fails the same way whatever --batch answers.
+        search = ('package main\n\nimport (\n\t"os"\n\t"strings"\n\t"testing"\n)\n\nfunc TestCatalogC5(t *testing.T) {\n'
+                  '\tsource, _ := os.ReadFile("main.go")\n'
+                  '\tif !strings.Contains(string(source), "\\"--batch\\"") || !strings.Contains(string(source), "runBatch(") {\n'
+                  '\t\tt.Fatal("main.go does not handle --batch")\n\t}\n}\n')
+        self.refused(self.red('C5', search), 'red:command-not-run', r"\['--batch'\]")
+        # So does a test that runs the command, but never with the declared arguments.
+        mistyped = fixture_test('C5').decode()
+        self.assertEqual(mistyped.count('[]string{"--batch"}, '), 3)
+        self.refused(self.red('C5', mistyped.replace('[]string{"--batch"}, ', '[]string{"-batch"}, ')),
+                     'red:command-not-run')
+        # The same in process, where test_adequate_in_process_test_passes is the control.
+        body = WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'
+        self.refused(self.red('C6', edit(HELP_TEST % body, '[]string{"--help"}', '[]string{"-help"}')),
+                     'red:command-not-run', r"\['--help'\]")
+
+    def test_panic_on_a_wrong_answer_is_not_an_assertion(self):
+        # The test fails by assertion at the parent, and crashes only when the help text is wrong.
+        body = WANT_HELP + ('if status != 0 || errOut.Len() != 0 {\n\t\tt.Fatal(status, &errOut)\n\t}\n'
+                            '\tif out.String() != want {\n\t\tpanic("wrong help")\n\t}')
+        self.refused(self.red('C6', HELP_TEST % body), 'red:panic', 'not a failed assertion')
 
     def test_skipped_subtest_is_refused(self):
         # Red refuses the selector, so reach Skip by reflection.
@@ -329,13 +551,44 @@ class RedRules(JudgeCase):
             # A failure behind a false constant never runs.
             ('constant-false', WANT_HELP + 'if 1 == 2 {\n\t\tt.Fatal("unreachable")\n\t}\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
+            # A continue or a break skips the rest of the loop body, and a return in a switch the rest of the test.
+            ('continue-in-table', WANT_HELP + 'for _, ok := range []bool{status == 0, out.String() == want, errOut.Len() == 0} {\n'
+             '\t\tif ok {\n\t\t\tcontinue\n\t\t}\n\t\tt.Error(status, &out, &errOut)\n\t}'),
+            ('break-in-loop', WANT_HELP + 'for range []int{1} {\n'
+             '\t\tif status == 0 && out.String() == want && errOut.Len() == 0 {\n\t\t\tbreak\n\t\t}\n'
+             '\t\tt.Fatal(status, &out, &errOut)\n\t}'),
+            ('return-in-switch', WANT_HELP + 'switch {\n\tcase status == 0 && out.String() == want && errOut.Len() == 0:\n'
+             '\t\treturn\n\t}\n\tt.Fatal(status, &out, &errOut)'),
+            # A table filled on one branch only may be empty.
+            ('table-set-in-a-branch', WANT_HELP + 'var problems []string\n'
+             '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tproblems = []string{"wrong help"}\n\t}\n'
+             '\tfor _, problem := range problems {\n\t\tt.Error(problem, status, &out, &errOut)\n\t}'),
+            # So may a package table, which the function sets only once.
+            ('package-table-set-in-a-branch', WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n'
+             '\t\tproblems = []string{"wrong help"}\n\t}\n'
+             '\tfor _, problem := range problems {\n\t\tt.Error(problem, status, &out, &errOut)\n\t}'),
+            # A deferred check depends on the result, and so does one deferred after an early return.
+            ('deferred-check', WANT_HELP + 'defer func() {\n\t\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n'
+             '\t\t\tt.Error(status, &out, &errOut)\n\t\t}\n\t}()'),
+            ('deferred-after-early-return', WANT_HELP + 'if status == 0 && out.String() == want && errOut.Len() == 0 {\n'
+             '\t\treturn\n\t}\n\tdefer t.Error(status, &out, &errOut)'),
             # A table declared empty runs no iteration.
             ('empty-table', WANT_HELP + 'var none []int\n\tfor range none {\n\t\tt.Fatal("unreachable")\n\t}\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
         ):
             with self.subTest(name):
-                verdict = self.red('C6', HELP_TEST % body)
+                verdict = self.red('C6', HELP_TEST % body + PROBLEMS)
                 self.assertEqual(verdict['result'], 'pass', verdict)
+        # A function of an imported package fails no test, whatever its name. The same call on t does.
+        body = WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'
+        for name, imported in (('slog', '"log/slog"'), ('note', 'note "log/slog"')):
+            with self.subTest(name):
+                source = edit(HELP_TEST % (f'{name}.Error("checking the help text")\n\t' + body),
+                              '\t"bytes"\n', f'\t"bytes"\n\t{imported}\n')
+                verdict = self.red('C6', source)
+                self.assertEqual(verdict['result'], 'pass', verdict)
+                self.refused(self.red('C6', edit(source, f'{name}.Error("checking the help text")',
+                                                 f't.Error({name}.Default() == nil)')), 'red:test-unconditional-failure')
 
     def test_golden_file_tests_are_refused(self):  # Audit F3.
         body = ('got, err := readRecords(strings.NewReader("AA-123"))\n'
@@ -396,9 +649,40 @@ class RedRules(JudgeCase):
         judging.test_file = 'catalog_c2_test.go'
         line = './catalog_c2_test.go:9:4: tally.Add undefined (type *Tally has no field or method Add)\n'
         judging.check_missing_symbols('# catalog\n' + line, ['Tally.Add'])
-        for errors in (line, line.replace('catalog_c2', 'other'), './catalog_c2_test.go:9:4: undefined: Tally.Add x\n'):
+        # The compiler prints the whole receiver expression.
+        judging.check_missing_symbols(line.replace('tally.Add', 'newTally(1, 2).Add'), ['Tally.Add'])
+        must = ('./catalog_c2_test.go:9:4: undefined: readRecords\n'
+                './catalog_c2_test.go:9:4: not enough arguments in call to must\n\thave (unknown type)\n'
+                '\twant ([]string, error)\n')
+        judging.check_missing_symbols(must, ['readRecords'])
+        # For a method the compiler reports the call to must at the receiver, before the missing name.
+        judging.check_missing_symbols('./catalog_c2_test.go:9:4: not enough arguments in call to must\n'
+                                      '\thave (unknown type)\n\twant (int, error)\n' + line.replace('9:4', '9:9'),
+                                      ['Tally.Add'])
+        # go test names a package without tests beside the errors.
+        no_tests = '?   \texample.invalid/gascity/catalog-check/internal/code\t[no test files]\n'
+        judging.check_missing_symbols(no_tests + line, ['Tally.Add'])
+        for errors, missing in (
+            # Only that status line is skipped.
+            (no_tests.replace('[no test files]', '[build failed]') + line, ['Tally.Add']),
+            (no_tests.replace('?   ', 'ok  ') + line, ['Tally.Add']),
+            (no_tests.replace(']\n', '] and more\n') + line, ['Tally.Add']),
+            (no_tests, ['Tally.Add']),
+            (line, ['Tally.Sub']),
+            (line.replace('catalog_c2', 'other'), ['Tally.Add']),
+            ('./catalog_c2_test.go:9:4: undefined: Tally.Add x\n', ['Tally.Add']),
+            # Another error counts as a follow-on only on the line of a missing symbol, in the test file.
+            (must.replace('9:4: not', '8:4: not'), ['readRecords']),
+            (must.replace('./catalog_c2_test.go:9:4: not', './other/catalog_c2_test.go:9:4: not'), ['readRecords']),
+            (must, ['other']),
+            ('\thave (unknown type)\n' + line, ['Tally.Add']),
+            # A failure that names no missing symbol is not the planned one.
+            ('# catalog\n', ['Tally.Add']),
+            ('# catalog\nFAIL\tcatalog [build failed]\n', ['Tally.Add']),
+            ('', ['Tally.Add']),
+        ):
             with self.subTest(errors), self.assertRaises(bead_judge.Quality):
-                judging.check_missing_symbols(errors, ['Tally.Sub'])
+                judging.check_missing_symbols(errors, missing)
 
     def test_build_may_fail_only_on_missing_symbols(self):
         good = fixture_test('C2').decode()
@@ -435,6 +719,61 @@ class RedRules(JudgeCase):
         # The names stay out of the tests green expects to run.
         verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=red, test_commit=red)
         self.assertEqual(verdict['result'], 'pass', verdict)
+
+    def test_test_file_may_not_declare_a_planned_name(self):
+        # The file a later bead adds could not sit beside this one, and that bead's author could not change it.
+        records = '\nfunc readRecords(s string) string { return s }\n'
+        batch = '\nfunc runBatch(input io.Reader, stdout, stderr io.Writer) int { return 0 }\n'
+        self.refused(self.red('C1', fixture_test('C1').decode() + records), 'red:produces-early', r'readRecords \(C2\)')
+        taken = self.red('C2', fixture_test('C2').decode() + batch)
+        self.refused(taken, 'red:produces-early', r'runBatch \(C3\)')
+        # A variable takes the name as a function does. The bead's own name is no better: no stub fits beside it.
+        self.refused(self.red('C2', fixture_test('C2').decode() + '\nvar runBatch, unplanned = 1, 2\n'),
+                     'red:produces-early', r'runBatch \(C3\)$')
+        self.refused(self.red('C1', fixture_test('C1').decode() + '\nfunc validCatalogCode(string) bool { return true }\n'),
+                     'red:produces-early', r'validCatalogCode \(C1\)')
+        # Another bead's test needs its planned name too, and its author could not change this file either.
+        self.refused(self.red('C1', fixture_test('C1').decode() + '\ntype TestCatalogC2 struct{}\n'),
+                     'red:produces-early', r'other files: TestCatalogC2 \(C2\)$')
+        # A name that Go lets every file declare is nobody's, whatever the plan says of it.
+        blank = changed_plan(self, lambda plan: plan['beads'][2]['produces'].append({'package': '.', 'declaration': 'var _ int'}))
+        with any_plan_shape():  # Catalog preflight refuses a plan that produces such a name.
+            verdict = self.red('C2', fixture_test('C2').decode() + '\nvar _ int\n', plan=blank)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+        # A test in the external test package declares nothing in the package it tests.
+        outside = edit(fixture_test('C5').decode(), 'package main\n', 'package main_test\n')
+        verdict = self.red('C5', outside + '\nfunc runBatch() int { return 0 }\n')
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+
+    def test_planned_name_in_an_accepted_test_file_is_not_blamed_on_a_later_bead(self):
+        # Accepted before the rule above. No commit for the bead that owns the name can be right.
+        for bead, helper in (('C2', 'func readRecords(s string) string { return s }'),
+                             ('C3', 'func runBatch(t *testing.T, input string) []string { return nil }')):
+            with self.subTest(bead):
+                source = f'package main\n\nimport "testing"\n\n{helper}\n\nfunc TestHelper(t *testing.T) {{}}\n'
+                parent = self.repo.commit([CHAIN.beads[bead][0]], {'helper_test.go': source.encode()})
+                self.refused(self.red(bead, fixture_test(bead), parent=parent), 'input:parent',
+                             f"the parent declares the planned names \\['{helper[5:].partition('(')[0]}'\\] where",
+                             'infrastructure')
+        # The name of the bead's test is taken the same way, by an accepted test file or by accepted code.
+        for path in ('helper_test.go', 'helper.go'):
+            with self.subTest(path):
+                parent = self.repo.commit([CHAIN.beads['C2'][0]], {path: b'package main\n\ntype TestCatalogC2 struct{}\n'})
+                self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent',
+                             r"the parent declares the planned names \['TestCatalogC2'\] where", 'infrastructure')
+        # A name another bead owns does not stop this one (it stops C3), and a test file outside the package
+        # takes no name.
+        source = 'package main\n\nfunc runBatch() int { return 0 }\n'
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], {
+            'helper_test.go': source.encode(), 'outside_test.go': b'package main_test\n\nfunc readRecords() {}\n'})
+        verdict = self.red('C2', fixture_test('C2'), parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+        # At green the accepted test commit is trusted, so the same fault there is nobody's.
+        _, red, green = CHAIN.beads['C2']
+        taken = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': fixture_test('C2') + (
+            b'\nfunc runBatch(input io.Reader, stdout, stderr io.Writer) int { return 0 }\n')})
+        verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=taken, test_commit=taken)
+        self.refused(verdict, 'input:test-commit', r'produces-early: .*runBatch \(C3\)', 'infrastructure')
 
     def test_tests_excluded_from_the_build_are_refused(self):
         self.refused(self.red('C6', '//go:build never\n\n' + fixture_test('C6').decode()), 'red:test-not-run')
@@ -505,15 +844,88 @@ class GreenRules(JudgeCase):
         code = edit(self.reference('C2', 'batch.go'), '\t"io"\n', '\t"io"\n\t"os"\n') + UNDER_TEST % frames
         self.refused(self.green('C2', {'batch.go': code.encode()}), 'green:test-not-run', 'TestRun')
 
-    def test_killed_test_binary_is_infrastructure(self):
+    def under_test(self, statement, *imports):
+        """Return C2's batch.go with a statement that runs when the package is under test."""
         code = edit(self.reference('C2', 'batch.go'), '\t"io"\n', '\t"io"\n\t"os"\n')
-        code = edit(code, '\t"strings"\n', '\t"strings"\n\t"syscall"\n')
-        code += UNDER_TEST % 'syscall.Kill(os.Getpid(), syscall.SIGKILL)'
-        self.refused(self.green('C2', {'batch.go': code.encode()}), 'infra:test-run', result='infrastructure')
+        code = edit(code, '\t"strings"\n', '\t"strings"\n' + ''.join(f'\t"{name}"\n' for name in imports))
+        return {'batch.go': (code + UNDER_TEST % statement).encode()}
 
-    def test_one_timeout_is_not_blamed_on_the_commit(self):
-        with slow_runs(1):
-            self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:suite-unstable', result='infrastructure')
+    def test_test_binary_killed_every_time_is_the_commits_fault(self):
+        # In a container with a memory limit, this is what a runaway allocation looks like.
+        verdict = self.green('C2', self.under_test('syscall.Kill(os.Getpid(), syscall.SIGKILL)', 'syscall'))
+        self.refused(verdict, 'green:test-killed', 'signal 9')
+        # Killing the recorder leaves no record of how the binary ended, which is not an exit either.
+        verdict = self.green('C2', self.under_test('syscall.Kill(os.Getppid(), syscall.SIGKILL)', 'syscall'))
+        self.refused(verdict, 'green:test-killed', 'no record')
+
+    def test_exit_status_of_the_code_is_not_a_signal(self):
+        # 255 and 137 are what a shell reports for other things. Here the code chose them.
+        for status in (-1, 137):
+            with self.subTest(status):
+                self.refused(self.green('C2', self.under_test(f'os.Exit({status})')), 'green:test-not-run')
+
+    def test_hang_before_the_tests_start_is_a_timeout(self):
+        # The test timeout starts after package initialization, so only the recorder can stop this.
+        verdict = self.green('C2', self.under_test('time.Sleep(time.Hour)', 'time'))
+        self.refused(verdict, 'green:test-timeout')
+        self.assertLess(verdict['seconds'], bead_judge.JUDGEMENT_SECONDS - 10)
+
+    def test_one_abnormal_end_is_not_blamed_on_the_commit(self):
+        for name, binary, status in (
+            ('timeout', TIMEOUT, 1), ('signal', KILLED, 1), ('hung', bead_judge.Binary('hung', 0, 20.0), 1),
+            ('no-end-record', bead_judge.Binary('unfinished'), 1), ('nothing-ran', None, 1),
+            ('go-test-status', bead_judge.Binary('exit', 0, 0.1), 2),
+        ):
+            with self.subTest(name), ended_runs(binary, 1, status=status):
+                self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:suite-unstable', result='infrastructure')
+        # The suite has passed once by the time the added failing test runs.
+        with slow_runs(2):
+            self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:suite-unstable', 'the suite passed, then',
+                         'infrastructure')
+
+    def test_failures_need_a_passing_parent_afterwards(self):
+        # Without the fault this commit is refused as green:test:TestCatalogC2.
+        wrong = edit(self.reference('C2', 'batch.go'), 'if line != "" {', 'if line != "" && err != io.EOF {')
+        with failing_control():
+            self.refused(self.green('C2', {'batch.go': wrong.encode()}), 'infra:control', 'not green', 'infrastructure')
+            killed = self.under_test('syscall.Kill(os.Getpid(), syscall.SIGKILL)', 'syscall')
+            self.refused(self.green('C2', killed), 'infra:control', result='infrastructure')
+
+    def test_unbuildable_file_is_the_commits_fault(self):
+        code = '//go:build (linux\n\n' + self.reference('C2', 'batch.go')
+        self.refused(self.green('C2', {'batch.go': code.encode()}), 'green:build')
+
+    def test_compile_failure_needs_a_building_parent_and_a_repeat(self):
+        original = bead_judge.run
+        error = (1, b'', b'# catalog\n./batch.go:1:1: syntax error\n')
+        for name, failures, check in (('parent-fails-too', 3, 'infra:build'), ('fails-once', 1, 'green:build-unstable')):
+            calls = itertools.count()
+
+            def fake(command, calls=calls, failures=failures, **kwargs):
+                if '-gcflags=-e' in command and next(calls) < failures:
+                    return error
+                return original(command, **kwargs)
+            with self.subTest(name), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), check, result='infrastructure')
+
+    def test_build_that_dies_or_says_nothing_is_never_a_pass(self):
+        original = bead_judge.run
+        for name, result, reason in (('killed', (-9, b'', b''), 'signal 9 killed go and said nothing'),
+                                     ('silent', (1, b'', b''), 'go exited 1 and said nothing'),
+                                     ('other-status', (2, b'', b'go: no such tool\n'), 'go exited 2$')):
+            # Only the build of the planned declarations fails. The parent builds, so nothing else stops a pass.
+            def fake(command, result=result, **kwargs):
+                return result if Path(kwargs['cwd']).name.endswith('-produced') else original(command, **kwargs)
+            with self.subTest(name), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                self.refused(self.judge('C3', 'green', CHAIN.beads['C3'][2]), 'infra:build', reason, 'infrastructure')
+
+    def test_declaration_of_a_later_bead_is_refused(self):
+        # C3's test could never fail first, and its author would be blamed.
+        verdict = self.green('C2', {'batch.go': self.reference('C3', 'batch.go').encode()})
+        self.refused(verdict, 'green:produces-early', r'runBatch \(C3\)')
+        # Nor could C3's test be added beside a declaration that has its name.
+        taken = self.reference('C2', 'batch.go') + '\ntype TestCatalogC3 struct{}\n'
+        self.refused(self.green('C2', {'batch.go': taken.encode()}), 'green:produces-early', r'other beads: TestCatalogC3 \(C3\)$')
 
     def test_control_must_be_the_only_failure(self):
         original = bead_judge.Judge.suite
@@ -543,11 +955,47 @@ class GreenRules(JudgeCase):
         code = edit(self.reference('C3', 'batch.go'), 'stdout, stderr io.Writer', 'stdout, stderr *strings.Builder')
         self.refused(self.green('C3', {'batch.go': code.encode()}), 'green:produces', detail='runBatch')
 
+    def test_declaration_of_an_earlier_bead_must_keep_its_planned_type(self):
+        # C4 produces nothing, and every accepted call still compiles. C5 is written against the plan's runBatch.
+        def drifted(bead):
+            return edit(self.reference(bead, 'batch.go'), 'stdout, stderr io.Writer', 'stdout, stderr io.Writer, _ ...int')
+        self.refused(self.green('C4', {'batch.go': drifted('C4').encode()}), 'green:produces', detail='runBatch')
+        # When an accepted C3 commit made the change, no C4 commit is charged for it.
+        parent = self.repo.commit([CHAIN.beads['C3'][1]], {'batch.go': drifted('C3').encode()})
+        red = self.repo.commit([parent], {'catalog_c4_test.go': fixture_test('C4')})
+        for name, code in (('kept', drifted('C4')), ('repaired', self.reference('C4', 'batch.go'))):
+            with self.subTest(name):
+                verdict = self.green('C4', {'batch.go': code.encode()}, on=red, parent=parent, test_commit=red)
+                self.refused(verdict, 'input:parent', 'earlier bead', 'infrastructure', 'runBatch')
+
+    def test_planned_declaration_in_a_package_no_program_imports_is_checked(self):
+        # Given a directory to write programs to, go build skips a package that main does not import.
+        def change(plan, declaration='func Count() int'):
+            bead = plan['beads'][1]
+            bead['files'].append({'path': 'extra/count.go', 'action': 'create'})
+            bead['produces'].append({'package': 'extra', 'declaration': declaration})
+        plan, batch = changed_plan(self, change), self.reference('C2', 'batch.go').encode()
+        count = b'package extra\n\nfunc Count() int {\n\treturn 1\n}\n'
+        with any_plan_shape():  # Catalog preflight refuses a package beside the root one.
+            self.refused(self.green('C2', {'batch.go': batch}, plan=plan), 'green:produces', detail='undefined: Count')
+            verdict = self.green('C2', {'batch.go': batch, 'extra/count.go': count}, plan=plan)
+            self.assertEqual((verdict['result'], verdict['check']), ('pass', 'green:pass'), verdict)
+            # The stubs are built the same way, so a plan whose declarations cannot compile is not blamed on the test.
+            broken = changed_plan(self, lambda plan: change(plan, 'func Count() nowhere'))
+            self.refused(self.red('C2', fixture_test('C2'), plan=broken), 'input:plan', 'do not compile', 'infrastructure',
+                         'undefined: nowhere')
+
     def test_produced_types_methods_and_values_must_match_the_plan(self):
         def change(plan):
             plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in (
                 'type Tally struct { Count int; Seen map[string]time.Time }',
-                'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"')]
+                'func (t *Tally) Add(codes ...string) (total int, err error)', 'var Limit int = 9', 'const Label = "tally"',
+                'type Counter int', 'type Pause time.Duration', 'type Score Counter', 'type Marker struct{}',
+                'type Source interface { Next() string }', 'type Feed <-chan string', 'const Ceiling uint64 = 8',
+                'const Width int = 4')]
+            plan['beads'][1]['red']['missing_symbols'] += [
+                'Tally', 'Tally.Add', 'Limit', 'Label', 'Counter', 'Pause', 'Score', 'Marker', 'Source', 'Feed', 'Ceiling',
+                'Width']
         plan = changed_plan(self, change)
         parent = CHAIN.beads['C2'][0]
         test = RedRules.c2(self, 'var tally Tally\n\tif total, err := tally.Add("a"); total != 1 || err != nil {\n'
@@ -556,18 +1004,40 @@ class GreenRules(JudgeCase):
         good = edit(self.reference('C2', 'batch.go'), '\t"strings"\n', '\t"strings"\n\t"time"\n') + (
             '\ntype Tally struct {\n\tCount int\n\tSeen  map[string]time.Time\n\tnote  string\n}\n'
             '\nfunc (t *Tally) Add(codes ...string) (total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil\n}\n'
-            '\nvar Limit int = 9\n\nconst Label = "tally"\n')
+            '\nvar Limit int = 9\n\nconst Label = "tally"\n'
+            '\ntype Counter int\n\ntype Pause time.Duration\n\ntype Score Counter\n\ntype Marker struct{}\n'
+            '\ntype Source interface {\n\tNext() string\n}\n\ntype Feed <-chan string\n'
+            '\nconst Ceiling uint64 = 8\n\nconst Width int = 4\n')
 
         def green(code):
-            return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
+            # Preflight refuses a typed constant, because the judge takes const Width = 4 for the planned one.
+            with any_plan_shape():
+                return self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
         # A struct may gain fields.
         self.assertEqual(green(good)['result'], 'pass')
+        # Go 1.27 lets Tally{Count: 1} set a field promoted from an embedded struct, but not through a pointer.
+        embedded = ('\tCount int\n\tSeen  map[string]time.Time\n\tnote  string\n}\n',
+                    '\tcounts\n\tSeen map[string]time.Time\n\tnote string\n}\n\ntype counts struct {\n\tCount int\n}\n')
+        self.assertEqual(green(edit(good, *embedded))['result'], 'pass')
         for name, old, new in (
             ('field-type', 'Seen  map[string]time.Time', 'Seen  map[string]time.Duration'),
             ('method-result', '(total int, err error) {\n\tt.Count += len(codes)\n\treturn t.Count, nil',
              '(total int64, err error) {\n\tt.Count += len(codes)\n\treturn int64(t.Count), nil'),
             ('constant-for-variable', 'var Limit int = 9', 'const Limit int = 9'),
             ('variable-for-constant', 'const Label = "tally"', 'var Label = "tally"'),
+            ('named-type', 'type Counter int', 'type Counter int64'),
+            ('named-type-from-a-package', 'type Pause time.Duration', 'type Pause time.Time'),
+            ('named-type-in-the-package', 'type Score Counter', 'type Score string'),
+            ('field-promoted-through-a-pointer', embedded[0], embedded[1].replace('\tcounts\n', '\t*counts\n')),
+            ('struct-is-not-a-struct', 'type Marker struct{}', 'type Marker int'),
+            # A type that implements only the planned methods must still be a Source.
+            ('interface-method-added', '\tNext() string\n', '\tNext() string\n\tClose()\n'),
+            ('interface-method-removed', '\tNext() string\n}', '}'),
+            ('channel-direction', 'type Feed <-chan string', 'type Feed chan string'),
+            # n := Ceiling would be an int, and a call that takes a uint64 would not compile.
+            ('untyped-constant-for-a-typed-one', 'const Ceiling uint64 = 8', 'const Ceiling = 8'),
+            ('constant-of-another-type', 'const Width int = 4', 'const Width int64 = 4'),
+            ('untyped-constant-of-another-kind', 'const Width int = 4', 'const Width = 4.0'),
         ):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
@@ -642,6 +1112,32 @@ func TestCatalogC2(t *testing.T) {
                 source = edit(code, '\treader := ', f'\t{change}\n\treader := ')
                 self.refused(self.green('C2', {'batch.go': source.encode()}), 'green:modifies-checkout')
 
+    def test_checkout_comparison_reads_no_more_than_it_expects(self):
+        # A test can leave a file of any size. Nothing is read from a new path, and one byte more than expected elsewhere.
+        commit = bead_judge.Commit('commit', '', '', [], files={'same': b'abc', 'longer': b'abc', 'other': b'abc'})
+        source = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name, content in (('same', b'abc'), ('longer', b'abc' + b'd' * 4096), ('other', b'abd'), ('new', b'e' * 4096)):
+            (source / name).write_bytes(content)
+        reads = []
+
+        class Reader:
+            def __init__(self, path, mode):
+                self.handle = open(path, mode)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.handle.close()
+
+            def read(self, size):
+                reads.append((Path(self.handle.name).name, size))
+                return self.handle.read(size)
+        with mock.patch.object(bead_judge, 'open', Reader, create=True), \
+                mock.patch.object(Path, 'read_bytes', side_effect=AssertionError('a whole file was read')):
+            self.assertEqual(bead_judge.Judge.differences(commit, source), ['longer', 'new', 'other'])
+        self.assertEqual(sorted(reads), [('longer', 4), ('other', 4), ('same', 4)])
+
     def test_undeclared_behavior_is_refused(self):  # Audit F8.
         help_main = self.reference('C6', 'main.go')
         condition = 'len(os.Args) == 2 && os.Args[1] == "--help"'
@@ -665,6 +1161,24 @@ func TestCatalogC2(t *testing.T) {
             verdict = self.green('C1', {'code.go': hard.encode(), 'main.go': main}, seed=seed)
             self.refused(verdict, 'green:cli-changed')
             self.assertEqual(verdict['seed'], seed)
+
+    def test_validator_that_skips_a_position_is_refused(self):
+        # The accepted tests try no code with the right shape and one wrong character, so only the generated
+        # calls can show these. Written by hand, a correct validator passes.
+        code = ('package main\n\nfunc validCatalogCode(code string) bool {\n'
+                '\tif len(code) != 6 || code[2] != \'-\' {\n\t\treturn false\n\t}\n'
+                '\tfor i := 0; i < 2; i++ {\n\t\tif code[i] < \'A\' || code[i] > \'Z\' {\n\t\t\treturn false\n\t\t}\n\t}\n'
+                '\tfor i := 3; i < len(code); i++ {\n\t\tif code[i] < \'0\' || code[i] > \'9\' {\n\t\t\treturn false\n\t\t}\n\t}\n'
+                '\treturn true\n}\n')
+        main = self.reference('C1', 'main.go').encode()
+        self.assertEqual(self.green('C1', {'code.go': code.encode(), 'main.go': main})['result'], 'pass')
+        for name, old, new in (('last-digit', 'i < len(code); i++', 'i < len(code)-1; i++'),
+                               ('every-digit', 'i := 3; i < len(code); i++', 'i := 3; i < 3; i++'),
+                               ('second-letter', 'i := 0; i < 2; i++', 'i := 0; i < 1; i++')):
+            for seed in (1, 2):
+                with self.subTest(name, seed=seed):
+                    verdict = self.green('C1', {'code.go': edit(code, old, new).encode(), 'main.go': main}, seed=seed)
+                    self.refused(verdict, 'green:cli-changed')
 
     def test_program_that_reads_stdin_or_hangs_is_refused(self):
         main = self.reference('C1', 'main.go')
@@ -697,6 +1211,28 @@ func TestCatalogC2(t *testing.T) {
                 return status, out, err
             with self.subTest(unsteady), mock.patch.object(bead_judge.Judge, 'invoke', invoke):
                 self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:cli-unstable', result='infrastructure')
+
+    def test_killed_program_is_judged_beside_the_parent(self):
+        main = edit(self.reference('C1', 'main.go'), 'func main() {\n', 'func main() {\n\tif len(os.Args) == 1 {\n'
+                    '\t\tsyscall.Kill(os.Getpid(), syscall.SIGKILL)\n\t}\n')
+        main = edit(main, '\t"os"\n', '\t"os"\n\t"syscall"\n')
+        self.refused(self.green('C1', {'code.go': self.reference('C1', 'code.go').encode(), 'main.go': main.encode()}),
+                     'green:cli-changed', detail='actual   .-9, ')
+        # A killed parent shows nothing about the commit, least of all when both are killed and so agree.
+        original = bead_judge.Judge.invoke
+        for killed in ('parent-program', 'program'):
+            def invoke(self, program, *args, killed=killed):
+                return (-9, b'', b'') if killed in str(program) else original(self, program, *args)
+            with self.subTest(killed), mock.patch.object(bead_judge.Judge, 'invoke', invoke):
+                self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:cli-parent', 'signal 9',
+                             'infrastructure')
+
+        # Nor does a parent that does not finish.
+        def unfinished(self, program, *args):
+            return None if 'parent-program' in str(program) else original(self, program, *args)
+        with mock.patch.object(bead_judge.Judge, 'invoke', unfinished):
+            self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'green:cli-parent', 'did not finish',
+                         'infrastructure')
 
     def test_slow_program_is_refused(self):
         main = edit(self.reference('C1', 'main.go'), 'func main() {\n', 'func main() {\n\ttime.Sleep(150 * time.Millisecond)\n')
@@ -746,18 +1282,21 @@ class PublisherRules(JudgeCase):
     def test_unpublishable_content_is_refused_at_both_stages(self):
         test, batch = fixture_test('C2'), self.reference('C2', 'batch.go').encode()
         for suffix, rule in ((b'\n// caf\xc3\xa9\n', 'text'), (b'\n// \x07\n', 'text'),
-                             (b'\n// ' + b'x' * 8192 + b'\n', 'object-size')):
+                             (b'\n// ' + b'x' * 65536 + b'\n', 'object-size')):
             with self.subTest(rule=rule, suffix=suffix[:12]):
                 self.refused(self.red('C2', test + suffix), f'red:{rule}')
                 self.refused(self.green('C2', {'batch.go': batch + suffix}), f'green:{rule}')
         self.refused(self.red('C2', b''), 'red:object-size')
+        # The publisher takes a file of up to 64 KiB, because a worker's test file can pass 8 KiB.
+        verdict = self.red('C2', test + b'\n// ' + b'x' * 60000 + b'\n')
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
         self.refused(self.green('C2', {'batch.go': b''}), 'green:object-size')
         self.refused(self.red('C2', test + b'\nvar  _ = 1\n'), 'red:format')
         self.refused(self.red('C2', test + b'\nfunc {\n'), 'red:syntax')
 
     def test_unpublishable_message_is_refused_at_both_stages(self):
         parent, red, _ = CHAIN.beads['C2']
-        for message, rule in (('Caf\u00e9', 'text'), ('x' * 8192, 'object-size')):
+        for message, rule in (('Caf\u00e9', 'text'), ('x' * 65536, 'object-size')):
             with self.subTest(rule):
                 commit = self.repo.commit([parent], {'catalog_c2_test.go': fixture_test('C2')}, message)
                 self.refused(self.judge('C2', 'red', commit), f'red:{rule}')
@@ -782,7 +1321,55 @@ class PublisherRules(JudgeCase):
         self.assertEqual(bead_judge.OBJECT_LIMIT, publisher.TEXT_LIMIT)
         self.assertIn(f"re.search(rb'{bead_judge.UNPUBLISHABLE.pattern.decode()}', raw)", source)
         self.assertIn(f' -timeout={bead_judge.SUITE_TIMEOUT} ', publisher.INTEGRATE)
-        self.assertIn(f'else {bead_judge.SUITE_OUTPUT_LIMIT // 1024} * 1024\n', source)
+        # The publisher's limit holds the suite's events twice: its own run and its control run.
+        self.assertEqual(2 * bead_judge.SUITE_OUTPUT_LIMIT, publisher.INTEGRATION_LIMIT)
+        # Whatever the publisher can accept fits in a judgement, which reads four commits in full
+        # (a commit, a tree and a blob for each path) and the commit objects between them.
+        largest = (4 * (2 + publisher.MAX_PATHS) + publisher.MAX_COMMITS) * publisher.TEXT_LIMIT
+        self.assertLessEqual(largest, bead_judge.STORE_LIMIT)
+
+    def test_commits_that_hold_too_much_in_all_are_refused(self):
+        # Each file is within the limit. Together they would fill the judge's memory and its scratch space.
+        files = {f'notes/{n:03}.txt': f'{n:03}'.encode() * 20000 for n in range(140)}
+        parent = self.repo.commit([CHAIN.beads['C2'][0]], files)
+        self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent', 'object-size: the commits hold more than',
+                     'infrastructure')
+        # One file of 64 KiB, listed 200 times, is a few small objects and 12.5 MiB in every export.
+        blob = self.repo.git('hash-object', '-w', '--stdin', data=b'x' * 65535 + b'\n')
+        parent = self.with_tree(CHAIN.beads['C2'][0], ''.join(f'100644 blob {blob}\t{n:03}.txt\n' for n in range(200)))
+        self.refused(self.red('C2', fixture_test('C2'), parent=parent), 'input:parent', 'tree-size: the files hold more than',
+                     'infrastructure')
+
+    def test_commit_is_charged_for_its_own_objects_and_not_for_its_parents(self):
+        start, limit = CHAIN.beads['C2'][0], bead_judge.STORE_LIMIT
+
+        def held(commit):
+            listed = ''.join(line[:40] + '\n' for line in self.repo.git('rev-list', '--objects', commit).splitlines())
+            return sum(map(int, self.repo.git('cat-file', '--batch-check=%(objectsize)', data=listed.encode()).split()))
+        files = {f'notes/{n:03}.txt': f'{n:03}\n'.encode() * 15000 for n in range((limit - 8192 - held(start)) // 60000)}
+        parent = self.repo.commit([start], files)
+        # One more file, with the tree that lists it, the root tree and the commit, leaves the parent about 100 bytes:
+        # less than any object of a commit on it.
+        added = sum(int(self.repo.git('cat-file', '-s', parent + name)) for name in ('', '^{tree}', ':notes')) + len('100644 last.txt') + 21
+        parent = self.repo.commit([parent], {'notes/last.txt': b'x\n' * ((limit - 100 - held(parent) - added) // 2)})
+        self.assertIn(limit - held(parent), (100, 101))
+        test = fixture_test('C2') + b'\n// ' + b'x' * 60000 + b'\n'
+        verdict = self.red('C2', test, parent=parent)
+        self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+        # Nor does a large commit on a large parent move the charge for its own fault to nobody.
+        self.refused(self.red('C2', test + b'\nvar  _ = 1\n', parent=parent), 'red:format')
+        # The judge reads a commit's trees before it knows the commit's files. Alone, these hold more than the limit.
+        _, red, _ = CHAIN.beads['C2']
+        blob = self.repo.git('hash-object', '-w', '--stdin', data=b'x\n')
+        trees = [self.repo.git('mktree', data=f'100644 blob {blob}\t{n:03}{"x" * 65000}\n'.encode()) for n in range(limit // 65000 + 1)]
+        commit = self.with_tree(red, ''.join(f'040000 tree {tree}\t{n:03}\n' for n, tree in enumerate(trees)))
+        self.refused(self.judge('C2', 'green', commit), 'green:object-size', 'the commits hold more than')
+
+    def with_tree(self, parent, listing, name='notes'):
+        """Commit, on the parent, its files and a directory with this listing."""
+        tree = self.repo.git('mktree', data=listing.encode())
+        root = self.repo.git('ls-tree', parent) + f'\n040000 tree {tree}\t{name}\n'
+        return self.repo.git('commit-tree', self.repo.git('mktree', data=root.encode()), '-p', parent, data=b'Many\n')
 
     def test_tree_that_repeats_a_directory_is_refused(self):
         # Three small objects name 40,000 files.
@@ -793,6 +1380,17 @@ class PublisherRules(JudgeCase):
             tree = self.repo.git('mktree', data=''.join(f'040000 tree {tree}\t{n:03}\n' for n in range(200)).encode())
         listing = self.repo.git('ls-tree', red) + f'\n040000 tree {tree}\tdeep\n'
         commit = self.repo.git('commit-tree', self.repo.git('mktree', data=listing.encode()), '-p', red, data=b'Many\n')
+        self.refused(self.judge('C2', 'green', commit), 'green:tree-size')
+        # So does one small tree. With the root, its files and the directory, the first commit has exactly the limit.
+        rest = bead_judge.TREE_LIMIT - 2 - len(self.repo.git('ls-tree', red).splitlines())
+        for count, rule in ((rest, 'scope'), (rest + 1, 'tree-size')):
+            with self.subTest(files=count):
+                commit = self.with_tree(red, ''.join(f'100644 blob {blob}\t{n:04}\n' for n in range(count)))
+                self.refused(self.judge('C2', 'green', commit), f'green:{rule}')
+        # A directory counts when it is listed, before it is read. These are too deep to read.
+        for _ in range(16):
+            tree = self.repo.git('mktree', data=f'040000 tree {tree}\tdeep\n'.encode())
+        commit = self.with_tree(red, ''.join(f'040000 tree {tree}\t{n:04}\n' for n in range(1100)))
         self.refused(self.judge('C2', 'green', commit), 'green:tree-size')
 
     def test_malformed_commit_is_refused(self):
@@ -885,6 +1483,57 @@ class Inputs(JudgeCase):
             with self.subTest(path):
                 self.infrastructure('input:plan', 'protected path', plan=self.plan(change))
 
+    def test_catalog_bead_cannot_declare_a_base_symbol_again(self):
+        # Accepted tests call run as the base declares it and no worker may change them, so a new shape never builds.
+        for name, declaration in (('extra-argument', 'func run(args []string, input io.Reader, out, errOut io.Writer) int'),
+                                  ('same-shape', 'func run(args []string, out, errOut io.Writer) int')):
+            def change(plan, declaration=declaration):
+                plan['beads'][4]['produces'].append({'package': '.', 'declaration': declaration})
+            with self.subTest(name):
+                self.infrastructure('input:plan', "C5: produced symbol 'run' is already declared in 'main.go'; a Catalog",
+                                    plan=self.plan(change))
+
+    def test_catalog_bead_shapes_the_judge_cannot_judge_are_plan_faults(self):
+        # Preflight decides, so no commit is read and nobody is charged. Its own tests cover every shape.
+        def produce(declaration, missing=()):
+            def change(plan):
+                plan['beads'][1]['produces'].append({'package': '.', 'declaration': declaration})
+                plan['beads'][1]['red']['missing_symbols'] += missing
+            return self.plan(change)
+        for name, plan, reason in (
+            ('init', produce('func init()'), "C2: produces cannot declare 'init'"),
+            ('computed-constant', produce('const MaxRecordSize = 1 << 20', ['MaxRecordSize']), 'C2: the bead judge can write no zero value'),
+            ('unlisted-symbol', produce('type Tally struct{}'), "C2: red.missing_symbols must list every new produced symbol or none, and it omits 'Tally'"),
+            ('accent-in-a-test-name', self.plan(lambda plan: plan['beads'][1]['red'].update(tests=['TestCaf\u00e9'])),
+             'is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'),
+            ('typed-constant', produce('const Width int = 4', ['Width']), 'C2: the bead judge cannot tell the typed constant'),
+            # C1 passed both stages under this plan, and then no C2 commit could: its parent held the name.
+            ('test-name-of-an-earlier-bead', produce('type TestCatalogC1 struct{}', ['TestCatalogC1']),
+             "C2: produces cannot declare 'TestCatalogC1', which is the name of a planned test"),
+        ):
+            with self.subTest(name):
+                self.infrastructure('input:plan', reason, plan=plan)
+
+    def test_preflight_refuses_exactly_the_values_the_judge_cannot_stub(self):
+        # One Go program decides for preflight and another writes the judge's stubs. They must agree.
+        literal = ('var Limit int = size()', 'var Limit int', 'const Label = "tally"', 'const Enabled = true', 'var Strict = !false',
+                   'const Floor = -(1)', 'var Offset = +2.5', "const Mark = 'x'", 'const Unit = 2i', 'var a, b = 1, "x"',
+                   'const Ceiling uint64 = 8', 'type Tally struct{}', 'func Count() int')
+        computed = ('const Size = 1 << 20', 'const Ceiling uint64 = 1 << 3', 'var errStream = errors.New("x")',
+                    'const (\n\tFirst = iota\n\tSecond\n)', 'const (\n\tFirst = 0\n\tSecond\n)', 'var a, b = 1, other',
+                    'var Empty = nil', 'var Mask = ^1', 'var Table = []int{1}', 'const Twice = (2 * 1)', 'var Size = len("x")')
+        found = bead_judge.preflight.parse_go({item: {'Declaration': item} for item in literal + computed})
+        self.assertEqual([item for item in found if found[item].get('unstubbable')], list(computed))
+        gosource = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'gosource'
+        environment = {**os.environ, 'GO111MODULE': 'off'}
+        subprocess.run(['go', 'build', '-o', gosource, JUDGE.with_name('gosource.go')], check=True, env=environment)
+        for item in literal + computed:
+            request = {'package': 'main', 'declarations': [item], 'known': {}, 'sources': []}
+            stub = subprocess.run([gosource, 'stubs'], input=json.dumps(request), capture_output=True, text=True, env=environment)
+            with self.subTest(item):
+                self.assertEqual((stub.returncode, 'no zero value' in stub.stderr), (1, True) if item in computed else (0, False),
+                                 stub.stderr)
+
     def test_wrong_parent_is_infrastructure(self):
         unrelated = self.repo.commit([], {'main.go': b'package main\n'}, 'Unrelated')
         self.infrastructure('input:parent', parent=unrelated)
@@ -918,26 +1567,41 @@ class Inputs(JudgeCase):
                     item['declaration'] = item['declaration'].replace('readRecords(input io.Reader)', 'readRecords(input Reader)')
         self.infrastructure('input:plan', 'do not compile', plan=self.plan(unknown_type))
 
+    def test_parser_runs_inside_the_judges_runner(self):
+        # preflight's own subprocess call has no judgement deadline and stops no process group.
+        outside = AssertionError('the parser ran outside the runner')
+        with mock.patch.object(bead_judge.preflight.subprocess, 'run', side_effect=outside):
+            for stage, commit in zip(('red', 'green'), CHAIN.beads['C3'][1:]):
+                with self.subTest(stage):
+                    self.assertEqual(self.judge('C3', stage, commit)['result'], 'pass')
+        # A parser that fails is a machine fault, and one that is too slow is stopped by the judgement's deadline.
+        original = bead_judge.run
+
+        def fake(command, **kwargs):
+            return (-9, b'', b'') if command[1:2] == ['run'] else original(command, **kwargs)
+        with mock.patch.object(bead_judge, 'run', side_effect=fake):
+            self.infrastructure('infra:gosource', 'signal 9 killed go')
+
     def test_judgement_has_one_deadline(self):
         with mock.patch.object(bead_judge, 'JUDGEMENT_SECONDS', 2):
             verdict = self.judge('C2', 'red', CHAIN.beads['C2'][1])
         self.refused(verdict, 'infra:deadline', result='infrastructure')
         self.assertLess(verdict['seconds'], 10)
 
-    def test_resource_and_unexpected_errors_are_infrastructure(self):
-        red = CHAIN.beads['C2'][1]
+    def test_unexpected_error_is_infrastructure(self):
         with mock.patch.object(bead_judge.Judge, 'red', side_effect=ZeroDivisionError('bug')):
             self.infrastructure('infra:error', 'ZeroDivisionError')
-        original = bead_judge.run
 
-        # Each fake result would otherwise read as a fault in the source: a vet refusal, a suite
-        # that ran nothing, and two compile errors.
+    def test_failing_machine_is_infrastructure(self):
+        # Every go command of one kind fails, for the parent as for the commit, whatever it prints.
+        red = CHAIN.beads['C2'][1]
+        original = bead_judge.run
         full = b'write /tmp/x: no space left on device\n'
         for name, flag, result, check in (
-            ('suite-resource', '-json', (1, b'{"Action":"build-fail"}\n', full), 'infra:test-run'),
-            ('suite-nothing-ran', '-json', (1, b'', b'exit status 1\n'), 'infra:test-run'),
-            ('compile-resource', '-gcflags=-e', (1, b'', b'# catalog\n./main.go:1:1: ' + full), 'infra:build'),
-            ('compile-unexplained', '-gcflags=-e', (1, b'', b'# catalog\ncompile: signal: killed\n'), 'infra:build'),
+            ('suite-cannot-build', '-json', (1, b'{"Action":"build-fail"}\n', full), 'red:parent-suite'),
+            ('suite-runs-nothing', '-json', (1, b'', b'exit status 1\n'), 'red:parent-suite'),
+            ('compile-looks-like-source', '-gcflags=-e', (1, b'', b'# catalog\n./main.go:1:1: syntax error\n'), 'infra:build'),
+            ('compile-killed', '-gcflags=-e', (-9, b'', b''), 'infra:build'),
         ):
             def fake(command, flag=flag, result=result, **kwargs):
                 return result if flag in command else original(command, **kwargs)
@@ -970,6 +1634,26 @@ class Command(JudgeCase):
                     self.assertEqual((verdict['seed'], verdict['stage'], verdict['bead']), (3, 'green', 'C2'))
                     self.assertRegex(verdict['plan_sha256'], '^[0-9a-f]{64}$')
 
+    def test_stray_module_file_above_the_scratch_directory_is_ignored(self):
+        # Workers and gates share a temporary directory, and Go would read this file for the helper build.
+        # Its name may hold a space, where Go would split the command that runs each test binary.
+        with tempfile.TemporaryDirectory(prefix='with space ') as temp:
+            Path(temp, 'go.mod').write_text('module stray\n\ngo 1.99\n')
+            done = subprocess.run(self.command(stage='red', bead='C1'), env={**os.environ, 'TMPDIR': temp},
+                                  capture_output=True, text=True, check=False)
+            self.assertEqual((done.returncode, json.loads(done.stdout)['check']), (0, 'red:pass'), done.stdout)
+
+    def test_linux_judge_that_cannot_adopt_orphans_judges_nothing(self):
+        # A detached process of the commit's would outlive the verdict. Elsewhere the judge has never adopted any.
+        refused = mock.Mock(prctl=mock.Mock(return_value=-1))
+        for platform, check in (('linux', 'infra:orphans'), ('darwin', 'input:git')):
+            with (self.subTest(platform), mock.patch.object(bead_judge.sys, 'platform', platform),
+                  mock.patch.object(bead_judge.ctypes, 'CDLL', return_value=refused), mock.patch.dict(os.environ),
+                  mock.patch.object(bead_judge.signal, 'signal'), mock.patch('builtins.print') as printed,
+                  mock.patch.object(bead_judge, 'judge', side_effect=bead_judge.Infrastructure('input:git', 'reached'))):
+                self.assertEqual(bead_judge.main(self.command()[3:]), 3)
+                self.assertEqual(json.loads(printed.call_args.args[0])['check'], check)
+
     def test_stop_signal_leaves_no_verdict_of_quality(self):
         with tempfile.TemporaryDirectory() as temp:
             child = subprocess.Popen(self.command(), env={**os.environ, 'TMPDIR': temp}, stdout=subprocess.PIPE, text=True)
@@ -995,6 +1679,23 @@ class Processes(unittest.TestCase):
         with self.assertRaises(bead_judge.TimedOut):
             self.run_shell('cat', seconds=1, stdin=b'a\n', hold_stdin=True)
 
+    def test_tool_end_is_classified_by_status_and_stated_reason(self):
+        def tool(script, **kwargs):
+            return bead_judge.run_tool(['/bin/sh', '-c', script], check='infra:tool', cwd=tempfile.gettempdir(),
+                                       env={'PATH': os.defpath}, seconds=5, **kwargs)
+        self.assertEqual(tool('echo out; echo err >&2'), (True, b'out\n'))
+        self.assertEqual(tool('echo out; echo err >&2; exit 1', refusals=(1,)), (False, 'out\nerr\n'))
+        for name, script, reason in (('silent-refusal', 'exit 1', 'sh exited 1 and said nothing'),
+                                     ('blank-refusal', 'echo; exit 1', 'sh exited 1 and said nothing'),
+                                     ('other-status', 'echo err >&2; exit 2', 'sh exited 2'),
+                                     ('signal', 'echo err >&2; kill -9 $$', 'signal 9 killed sh'),
+                                     ('silent-signal', 'kill -9 $$', 'signal 9 killed sh and said nothing')):
+            with self.subTest(name), self.assertRaises(bead_judge.Infrastructure) as caught:
+                tool(script, refusals=(1,))
+            self.assertEqual((caught.exception.check, caught.exception.reason), ('infra:tool', reason))
+        with self.assertRaises(bead_judge.Infrastructure):
+            tool('echo err >&2; exit 1')
+
     def test_no_command_outlasts_the_deadline(self):
         for until in (time.monotonic() + 0.5, time.monotonic() - 1):
             started = time.monotonic()
@@ -1002,6 +1703,59 @@ class Processes(unittest.TestCase):
                 self.run_shell('sleep 20', seconds=20, until=until)
             self.assertEqual((caught.exception.check, caught.exception.result), ('infra:deadline', 'infrastructure'))
             self.assertLess(time.monotonic() - started, 5)
+
+
+class GeneratedCalls(unittest.TestCase):
+    BEADS = [{'cli_changes': []}, {'cli_changes': [['--batch']]}, {'cli_changes': [['--help']]}]
+    # Worked out here, not read from the judge: both ends of each range and the character outside each end.
+    EDGES = sorted({chr(ord(end) + step) for low, high in ('09', 'AZ', 'az')
+                    for end, step in ((low, -1), (low, 0), (high, 0), (high, 1))} | {'-', ' '})
+
+    def calls(self, seed, bead=0):
+        return list(bead_judge.invocations(self.BEADS, self.BEADS[bead], bead_judge.random.Random(seed)))
+
+    def test_codes_one_character_from_a_valid_one(self):
+        edges = bead_judge.CODE_EDGES
+        self.assertEqual(sorted(edges), self.EDGES)
+        self.assertEqual(len(edges), 14)
+        near = list(bead_judge.near_codes('QW-456'))
+        self.assertEqual(len(near), 6 * (len(edges) + 2))
+        for index in range(6):
+            for item in ('QW-456'[:index] + 'QW-456'[index + 1:], 'QW-456'[:index] + 'QW-456'[index] + 'QW-456'[index:],
+                         *('QW-456'[:index] + edge + 'QW-456'[index + 1:] for edge in edges)):
+                self.assertIn(item, near)
+
+    def test_validator_wrong_at_one_position_answers_one_call_differently(self):
+        # The class the README states: a validator that judges each position alone and is wrong about one
+        # edge character there, or about the length by one character.
+        classes = ['[A-Z]', '[A-Z]', '-', '[0-9]', '[0-9]', '[0-9]']
+        right = re.compile(''.join(classes))
+        wrong = {}
+        for index, good in enumerate(classes):
+            def others(change):
+                return re.compile(''.join(classes[:index] + [change] + classes[index + 1:]))
+            for edge in self.EDGES:
+                if re.fullmatch(good, edge):  # A valid character that is refused.
+                    wrong[f'{index} refuses {edge!r}'] = others(f'(?!{re.escape(edge)}){good}')
+                else:
+                    wrong[f'{index} accepts {edge!r}'] = others(f'(?:{good}|{re.escape(edge)})')
+            wrong[f'{index} unchecked'] = others('.')
+            wrong[f'{index} optional'] = others(f'{good}?')
+            wrong[f'{index} twice'] = others(f'{good}{{1,2}}')
+        self.assertEqual(len(wrong), 6 * (14 + 3))
+        for seed in range(50):
+            codes = {args[0] for args, _, _ in self.calls(seed) if len(args) == 1}
+            for name, validator in wrong.items():
+                with self.subTest(name, seed=seed):
+                    self.assertTrue(any(bool(validator.fullmatch(code)) != bool(right.fullmatch(code)) for code in codes))
+
+    def test_seed_repeats_the_calls(self):
+        for bead in range(3):
+            self.assertEqual(self.calls(5, bead), self.calls(5, bead))
+            self.assertNotEqual(self.calls(5, bead), self.calls(6, bead))
+        # A declared argument list is never compared.
+        self.assertIn(('--batch',), [args for args, _, _ in self.calls(5)])
+        self.assertNotIn(('--batch',), [args for args, _, _ in self.calls(5, 1)])
 
 
 class ModuleContents(unittest.TestCase):
@@ -1033,7 +1787,9 @@ class PinnedImage(JudgeCase):
                 '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
                 '--user', '65534:65534', '--pids-limit', '512', '--memory', '2g', '--memory-swap', '2g', '--cpus', '2',
                 '--tmpfs', '/scratch:rw,nosuid,nodev,exec,size=1g,mode=1777', '--env', 'TMPDIR=/scratch',
-                '--mount', f'type=bind,src={ROOT}/infra,dst=/judge,readonly',
+                # Only the judge and the planner it reads: the reference solutions in infra/tests stay out of reach.
+                '--mount', f'type=bind,src={ROOT}/infra/bead_judge,dst=/judge/bead_judge,readonly',
+                '--mount', f'type=bind,src={ROOT}/infra/planner,dst=/judge/planner,readonly',
                 '--mount', f'type=bind,src={self.repo.path},dst=/repo.git,readonly',
                 '--entrypoint', *entry, '-I', '/judge/bead_judge/judge.py', '--git-dir', '/repo.git',
                 '--plan', '/judge/planner/catalog-batch-v2.json', '--bead', bead, '--stage', stage,
@@ -1054,7 +1810,17 @@ class PinnedImage(JudgeCase):
                     status, verdict = self.judge_in_container(bead, stage, commit)
                     self.assertEqual((status, verdict['check']), (0, f'{stage}:pass'), verdict)
         bad = self.repo.commit([CHAIN.beads['C6'][1]], {'main.go': self.repo.read(CHAIN.beads['C6'][1], 'main.go') + b'\n// x\n'})
-        self.assertEqual(self.judge_in_container('C6', 'green', bad)[0], 10)
+        status, verdict = self.judge_in_container('C6', 'green', bad)
+        self.assertEqual((status, verdict['check']), (10, 'green:test:TestCatalogC6'), verdict)
+
+    def test_runaway_allocation_is_the_commits_fault(self):
+        # The kernel kills the test binary at the container's memory limit, before the test timeout.
+        code = edit(self.reference('C2', 'batch.go'), '\t\tif err == io.EOF {\n\t\t\treturn records, nil\n\t\t}\n',
+                    '\t\tif err == io.EOF {\n\t\t\trecords = append(records, make([]string, 1<<20)...)\n\t\t\tcontinue\n\t\t}\n')
+        commit = self.repo.commit([CHAIN.beads['C2'][1]], {'batch.go': code.encode()})
+        status, verdict = self.judge_in_container('C2', 'green', commit)
+        self.assertEqual(status, 10, verdict)
+        self.assertIn(verdict['check'], ('green:test-killed', 'green:test-timeout'), verdict)
 
     def test_detached_process_does_not_outlive_the_verdict(self):
         # A process that leaves its session escapes the group kill. Only Linux lets the judge adopt and stop it.
@@ -1065,9 +1831,10 @@ class PinnedImage(JudgeCase):
         commit = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': source.encode()})
         # The wrapper's own process shows that the listing finds one. The judge has no claim on it.
         wrapper = ('sleep 31338 & "$@"; status=$?; for process in /proc/[0-9]*/cmdline; do tr "\\0" " " <"$process"; echo; done'
-                   ' 2>/dev/null | grep -c "^sleep 3133[78]"; exit $status')
+                   ' 2>/dev/null | grep -c "^sleep 3133[78]"; ls /judge | xargs; exit $status')
         status, verdict = self.judge_in_container('C2', 'red', commit, wrapper)
-        self.assertEqual((status, verdict['check'], verdict['after']), (0, 'red:pass', ['1']), verdict)
+        # The last line lists what the commit's code could read of this repository.
+        self.assertEqual((status, verdict['check'], verdict['after']), (0, 'red:pass', ['1', 'bead_judge planner']), verdict)
 
 
 if __name__ == '__main__':

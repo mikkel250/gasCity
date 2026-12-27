@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "D9",
+  "version": 1,
+  "class": "calendar-arithmetic",
+  "scored": true,
+  "beads": 2,
+  "base_tree": "395768656a967608af7ac745a488f6f5782be7f7",
+  "file_budget": 4,
+  "suite_sha256": "b9ef17287646bf8405b88eac395974792901e041a00164c2bf07824d5db68c6b"
+}

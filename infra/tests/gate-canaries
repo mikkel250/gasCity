@@ -189,7 +189,8 @@ SCHEMA2_BOUNDS = '; '.join((
     'B1: files must not be empty', 'B1: files: at most 3 files', 'B1: criteria: at most 8 criteria',
     'B1: traps: at most 3 traps', 'B1: test_files must not be empty', 'B1: red.tests must not be empty',
     'B1: title must be at most 600 characters', 'B1: title must be Unicode text',
-    'B1: cli_changes must be a list of exact argument lists', 'B1: duplicate cli_changes',
+    'B1: cli_changes must be a list of exact argument lists',
+    *('B1: cli_changes allows one changed argument list per bead',) * 2,
     'B1: cli_changes must be a list of exact argument lists', 'B1: cli_changes must not contain NUL',
     'ready plan requires 1 to 1 beads', 'ready plan requires 1 to 6 beads'))
 
@@ -248,8 +249,10 @@ HOST_CASES = [
          test='test_catalog_publisher.ScannerTests.test_timeout_failure_empty_skipped_or_malformed_scan'),
     Case('secret-scan', 'unscanned-bytes', 'scanner_failed',
          test='test_catalog_publisher.BoundaryTests.test_scanner_must_report_every_byte'),
-    # The audit accepts split-token as a risk for human review; the rest should close.
-    *(Case('secret-scan', name, 'secret_found', 'F12', ACCEPTED) for name in host_cases.SECRETS_MISSED),
+    # The publisher's own rules refuse these after Gitleaks passes them. The audit
+    # accepts split-token as a risk for human review.
+    *(Case('secret-scan', name, 'secret_found', 'F12', ACCEPTED if name == 'split-token' else '')
+      for name in host_cases.SECRETS_MISSED),
 
     Case('publisher', 'good-bundle', ACCEPTED, test=PUBLISHER_DOCKER + 'test_clean_control_offline'),
     Case('publisher', 'empty-bundle', 'invalid_bundle'),
@@ -267,7 +270,8 @@ HOST_CASES = [
     Case('publisher', 'skipped-test', 'integration_failed',
          test=PUBLISHER_DOCKER + 'test_skipped_test_is_not_a_pass'),
     Case('publisher', 'failing-test', 'integration_failed', test=PUBLISHER_DOCKER + 'test_integration_failure'),
-    Case('publisher', 'forged-test2json', 'integration_failed', 'F9', ACCEPTED),
+    Case('publisher', 'forged-test2json', 'integration_failed', 'F9'),
+    Case('publisher', 'forged-test2json-skip', 'integration_failed', 'F9'),
 ]
 
 

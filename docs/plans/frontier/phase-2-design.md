@@ -106,7 +106,7 @@ Build a new dependency-free Go program, `stockroom`, in a new `benchmark/` direc
 
 | Part | Content |
 |---|---|
-| Commands | `check`, `balance`, `history SKU`, `find QUERY`, `report --format text\|csv` |
+| Commands | `check`, `balance [--sku SKU] [--wh WAREHOUSE]`, `history SKU`, `find [--count] QUERY`, `report [--format text\|csv]`, `help`. The [seed README](../../../benchmark/stockroom/README.md#commands) is the behavior contract. |
 | Packages | `internal/event` (parse), `internal/ledger` (state), `internal/query`, `internal/render`, `internal/cli`, root `main.go` |
 | Seed size | 1,200–1,800 non-test lines, with a passing suite |
 | Shared contracts | one diagnostic format with line numbers, one exit-code precedence rule, stable output order, integer quantities only |
@@ -280,7 +280,7 @@ A held-out file in Git names the task set by hash and count only.
 
 The simulated figures below assume a 60% baseline. Each task's difficulty is drawn from a normal distribution on the logit scale with standard deviation 1.5, centered so the mean pass rate is 60%. Arm B adds a constant on the logit scale that gives its stated mean. Runs are independent given the task.
 
-**E0, calibration.** Compute `q`, the pool points used per scored task-run, from a block using at least 10 points. A single-arm 12 × 2 design costs about `24q`; two full arms cost about `48q`. Proceed at the largest design under the cap. The default cap is 40 points of the monthly pool per experiment. If 12 × 2 does not fit, replay from frozen test commits, which removes the test-author sessions. Do not shrink below 12 tasks.
+**E0, calibration.** Compute `q`, the pool points used per scored task-run, across one uninterrupted quota window covering E0's same-arm half-blocks. Keep the edge snapshots, use the same pool without a reset or other use (including between half-blocks), and keep infrastructure retry costs in the numerator. The range for `q` uses the first and last snapshots' rounding error (up to one point overall). Size from the observed `q` at 10 points or more; below 10 points, label it low-precision and size from `(points + 1) / scored task-runs` without adding runs. A single 3–4-task half-block that used at least 10 points would imply `24q` of at least 60 points, too high for the default cap. A single-arm 12 × 2 design costs about `24q`; two full arms cost about `48q`. Proceed at the largest design under the cap. The default cap is 40 points of the monthly pool per experiment. If 12 × 2 does not fit, replay from frozen test commits, which removes the test-author sessions. Do not shrink below 12 tasks.
 
 **E1, A/A (`aa-v1`).** Label the first run of each task A and the second B by the order seed.
 
@@ -305,6 +305,8 @@ The simulated figures below assume a 60% baseline. Each task's difficulty is dra
 - With six escapes, a loop that rescues 10% of them reaches two rescues 11% of the time; at 30% it is 58%; at 50%, 89%.
 - With fewer than four escapes, E3 cannot answer the question. Say so and use the E2 result with the advisory setting.
 - The 24 candidates come from 12 tasks. If both rescues are the same task, call the result inconclusive.
+
+In order: reject net harm first, then check for fewer than four escapes or same-task rescues, then check adoption, then reject six or more escapes with no rescue; otherwise keep review advisory.
 
 **E4, Composer against one pinned alternative.** Same packets, same prompt, same timeout. Score planted defects caught.
 
@@ -431,6 +433,8 @@ Use `MAX_FINDINGS = 8`. Tune wording only on the dev corpus. A changed prompt is
 
 `repro` may be `null`. Its `exit`, `stdout` and `stderr` are the **expected** results, in the oracle's case format. Confidence accepts only 50, 75 or 100.
 
+The runner does not accept every well-formed answer as a clean review. A review that marks every requirement `not_shown` is not clean and goes to a person, and a review whose stream reports any tool use is rejected. Raw sandbox output stays out of failure records, because it can carry oracle material; a record keeps the exit status and a fixed reason.
+
 ### 4.4 Deterministic post-processing
 
 The model does not issue a verdict. The script does, in this order:
@@ -440,8 +444,8 @@ The model does not issue a verdict. The script does, in this order:
 3. Check each `quote` as an exact substring of the named packet file. Drop the finding if it is absent, and count the drop.
 4. Run each `repro` against the candidate in the oracle sandbox. Mark it `reproduced` when actual output differs from the stated expectation, or `not_reproduced` when it matches. A `not_reproduced` finding is dropped to advisory. Reproduction shows what the code does. Whether the expectation follows from the spec still needs triage.
 5. Raise `Routine` to `Complex` when `specific_fix` is empty (§10).
-6. Request changes on any remaining P0, or any P1 with confidence of at least 75 (§10).
-7. Give every finding a disposition: `fixed`, `declined` with a reason, or `advisory`.
+6. Request changes on any remaining P0, or any P1 with confidence of at least 75 (§10). If nothing requests changes but a requirement is `not_met` and no remaining finding names it, return `cannot_review` and flag for a human.
+7. Give every finding a disposition: `fixed`, `declined` with a reason, or `advisory`. A surviving P0 or P1 is `pending` until triage and the fix round record one.
 
 ### 4.5 Fix round
 
@@ -559,7 +563,7 @@ A blocked plan has at least one question and no beads. A ready plan has no quest
 
 `red` generalizes today's per-task marker. The red gate requires that exactly these new tests fail, that existing tests still pass, and that any compile error names only `missing_symbols`. This changes a gate contract, so it needs `--full` review and an owner merge. W2 in the roadmap builds it.
 
-`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
+`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name, and a bead may declare at most one entry: the bead judge checks one changed argument list per bead, so a plan puts each changed invocation in its own bead. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
 
 `protected_path_flags` is optional and defaults to `[]`. A flag declared by a bead only applies if the operator independently supplies the same grant for that bead ID. Inferred risk flags never grant write access.
 
