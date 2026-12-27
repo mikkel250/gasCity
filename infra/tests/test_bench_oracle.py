@@ -692,7 +692,8 @@ class CaseContainers(unittest.TestCase):
         one = [case('one', timeout_seconds=1)]
         # The launcher was asked for and benchrun never said `starting`: it stalls, it ends, or it gives
         # what would be a passing result without it. There was no program, and the case is not run again.
-        for said, reason in (('ready hang', 'docker_timeout'), ('ready exit2', 'infra_error'), ('ready exit0', 'infra_error'),
+        for said, reason in (('ready hang', 'docker_timeout'), ('ready exit2', 'infra_error'),
+                             ('ready exit0', 'infra_error'),
                              ('ready result', 'infra_error'), ('ready result hang', 'docker_timeout')):
             with self.subTest(said=said):
                 failure = self.failure(cases=one, start=[said, 'ok'], inspect=[json.dumps(RUNNING)])
@@ -756,10 +757,27 @@ class CaseContainers(unittest.TestCase):
         self.assertEqual((failure.reason, failure.stage, self.calls), ('docker_timeout', 'deadline', []))
 
     def test_no_step_starts_after_the_callers_deadline(self):
-        # Docker creates the container, but only after the deadline: it is not started.
-        failure = self.failure(time.monotonic() + 1, seconds={'DOCKER_SECONDS': 5}, create=['slow'])
+        # Docker would create the container only after the deadline, or never: the create is given up
+        # at the deadline, which is sooner than a create's own time, and nothing is started.
+        for step in ('slow', 'hang'):
+            with self.subTest(create=step):
+                failure = self.failure(time.monotonic() + 1, seconds={'DOCKER_SECONDS': 5}, create=[step])
+                self.assertEqual((failure.reason, failure.stage, self.retried), ('docker_timeout', 'deadline', []))
+                self.assertEqual((self.calls.count('create'), self.calls.count('start')), (1, 0))
+        # Docker creates the container in time, and the deadline comes before it is started: it is not started.
+        real_popen, deadline = subprocess.Popen, time.monotonic() + 2
+
+        class Client(real_popen):
+            def wait(self, timeout=None):
+                status = super().wait(timeout)
+                if self.args[1] == 'create':
+                    time.sleep(max(0, deadline - time.monotonic()) + 0.01)
+                return status
+
+        with mock.patch.object(bench.subprocess, 'Popen', Client):
+            failure = self.failure(deadline)
         self.assertEqual((failure.reason, failure.stage, self.retried), ('docker_timeout', 'deadline', []))
-        self.assertEqual((self.calls.count('create'), self.calls.count('start')), (1, 0))
+        self.assertEqual(self.calls, ['create', 'rm'])
         # benchrun is ready, and the deadline comes before the launcher is asked for: it is not asked for.
         real_read, deadline = bench.Attached.read, time.monotonic() + 2
 
@@ -800,9 +818,10 @@ class Budget(unittest.TestCase):
         generated = case('generated', stdin_gen={'repeat': 5000, 'block': ['{i}']})
         del generated['stdin']
         cases = bench.parse_suite(suite_bytes(case('one'), generated))
-        with io.BytesIO() as out, self.assertRaises(bench.CaseFailure) as refused:
-            bench.write_request(cases, out, time.monotonic())
-        self.assertEqual((refused.exception.reason, refused.exception.stage), ('docker_timeout', 'deadline'))
+        for chosen in (cases[:1], cases[1:]):  # input that is written out, and input that is generated
+            with io.BytesIO() as out, self.assertRaises(bench.CaseFailure) as refused:
+                bench.write_request(chosen, out, time.monotonic())
+            self.assertEqual((refused.exception.reason, refused.exception.stage), ('docker_timeout', 'deadline'))
         # The generator stops part of the way through. The clock here says 0, 0 and then 1.
         with mock.patch.object(bench.time, 'monotonic', side_effect=[0, 0, 1]) as clock, \
                 self.assertRaises(bench.CaseFailure) as refused:
@@ -1237,7 +1256,8 @@ class Runner(unittest.TestCase):
         # However the stand-in ends without that line, there was no program: not its memory, not its time.
         grow = 'x=xxxxxxxxxxxxxxxx\nwhile :; do x=$x$x; done'
         with mock.patch.multiple(bench, START_SECONDS=8):
-            for body, reason in ((grow, 'infra_error'), ('sleep 2; exit 137', 'infra_error'), ('sleep 60', 'docker_timeout')):
+            for body, reason in ((grow, 'infra_error'), ('sleep 2; exit 137', 'infra_error'),
+                                 ('sleep 60', 'docker_timeout')):
                 with self.subTest(body=body[-20:]):
                     failure = self.refusal(self.stand_in(body, said='ready'), case('one', timeout_seconds=1, memory_mib=64))
                     self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, 'launcher'))
