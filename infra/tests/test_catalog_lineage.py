@@ -11,11 +11,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -32,6 +34,11 @@ PLAN = reference.PLAN.read_bytes()
 SEED = reference.SEED
 BEADS = reference.BEADS
 STAGES = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
+# Written out here as well, so that a file added to the verifier's list is a decision made twice.
+JUDGE_NEEDS = {'infra/bead_judge/judge.py', 'infra/bead_judge/gosource.go', 'infra/bead_judge/record-status.py',
+               'infra/planner/preflight.py', 'infra/planner/scope.py', 'infra/planner/context_packs.py',
+               'infra/planner/go_symbols.go', 'infra/planner/specs/catalog-batch-v1.md'}
+REAL_JUDGE_SANDBOX = lineage.judge_sandbox
 
 
 def setUpModule():
@@ -68,6 +75,8 @@ class Fixture(unittest.TestCase):
         self.repo = CHAIN.repo
         self.bundle = self.root / 'candidate.bundle'
         self.tip = CHAIN.beads['C6'][2]
+        # The command leaves stop signals blocked once its verdict is decided.
+        self.addCleanup(self.unblock, signal.pthread_sigmask(signal.SIG_BLOCK, []))
 
     def steps(self):
         """The reference changes, one dict per commit, for a test to rearrange or edit."""
@@ -106,6 +115,85 @@ class Fixture(unittest.TestCase):
             self.assertEqual(verdict.get(key), value, verdict)
         return verdict
 
+    @staticmethod
+    def unblock(mask):
+        """Restore the signal mask. A stop that a failed test left pending is taken first, or it would end the run."""
+        for pending in signal.sigpending() & set(lineage.STOP_SIGNALS):
+            signal.sigwait([pending])
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+    def plumbing(self, *args, data=None):
+        """Run Git on the fixture repository with a short time limit and return its raw output.
+
+        For objects that may be a tree bomb. Never read one into an index, check it out, diff it or list
+        it recursively: each of those writes out every path. Repository.commit reads its parent into an index.
+        """
+        return subprocess.run(['git', *args], cwd=self.repo.path, env=reference.replay.ENV, input=data, check=True,
+                              capture_output=True, timeout=20).stdout
+
+    def tree(self, entries):
+        """Write a tree from (mode, type, object ID, name) entries, which need not be ones git add would make."""
+        return self.plumbing('mktree', '-z', data=b''.join(
+            f'{mode} {kind} {oid}\t'.encode() + name + b'\0' for mode, kind, oid, name in entries)).decode().strip()
+
+    def blob(self, content=b'x\n'):
+        return self.plumbing('hash-object', '-w', '--stdin', data=content).decode().strip()
+
+    def listing(self, commit):
+        """The entries of a commit's root directory alone, for tree()."""
+        return [(*entry.partition(b'\t')[0].decode().split(' '), entry.partition(b'\t')[2])
+                for entry in self.plumbing('ls-tree', '-z', commit).split(b'\0')[:-1]]
+
+    def commit_tree(self, tree, *parents, message=b'Change files\n'):
+        return self.plumbing('commit-tree', tree, *(item for parent in parents for item in ('-p', parent)),
+                             data=message).decode().strip()
+
+    def recursive_listing(self, commit):
+        """What Git's own recursive listing says, as tree_entries returns it. Only for a tree known to be small."""
+        return {entry.partition(b'\t')[2]: tuple(entry.partition(b'\t')[0].split(b' '))
+                for entry in self.plumbing('ls-tree', '-r', '-t', '-z', commit).split(b'\0')[:-1]}
+
+    def bomb(self, levels=5, copies=10):
+        """A directory of `levels` small trees, each listing the one below `copies` times: copies ** levels files.
+
+        100,000 files by default. Listed recursively that is some 7 MB, enough to trip bounded_listings at once
+        and too little to trouble this machine if a regression ever does write it out.
+        """
+        tree = self.tree([('100644', 'blob', self.blob(), b'f')])
+        for _ in range(levels):
+            tree = self.tree([('040000', 'tree', tree, b'd%02d' % copy) for copy in range(copies)])
+        return tree
+
+    def bounded_listings(self, limit=1024 * 1024):
+        """Stop any one Git listing at `limit` bytes and fail the test, and give every other Git call 20 seconds.
+
+        A listing of ordinary trees is a few kilobytes. One that reaches the limit is writing out a tree bomb.
+        """
+        real, run, self.listings, self.unbounded = pub.git, subprocess.run, [], []
+        self.enterContext(mock.patch.object(subprocess, 'run', side_effect=lambda command, **kwargs: run(
+            command, **{**kwargs, 'timeout': min(kwargs.get('timeout') or 20, 20)})))
+
+        def git(repo, *args, reason='invalid_bundle', **kwargs):
+            if args[0] != 'ls-tree':
+                return real(repo, *args, reason=reason, **kwargs)
+            self.listings.append(args)
+            with subprocess.Popen(['git', *args], cwd=repo, env=pub.git_env(repo.parent), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+                watchdog = threading.Timer(20, child.kill)
+                watchdog.start()
+                try:
+                    raw = child.stdout.read(limit + 1)
+                finally:
+                    watchdog.cancel()
+                if len(raw) > limit:
+                    child.kill()
+                    self.unbounded.append(args)
+                    self.fail(f'git {" ".join(args)} wrote more than {limit} bytes')
+            if child.returncode:
+                raise pub.Refused(reason)
+            return raw
+        self.enterContext(mock.patch.object(pub, 'git', side_effect=git))
+
     def reference_map(self, check=True):
         commits = []
         for bead in BEADS:
@@ -137,8 +225,8 @@ class Offline(Fixture):
 
     def judge_sandbox(self, files, script):
         self.assertEqual(files['input.bundle'], self.bundle.read_bytes())
+        self.assertEqual(files.keys(), JUDGE_NEEDS | {'input.bundle', 'plan.json'})
         self.assertEqual(files['infra/bead_judge/judge.py'], (ROOT / 'infra/bead_judge/judge.py').read_bytes())
-        self.assertIn('infra/planner/scope.py', files)
         self.assertTrue(script.startswith(lineage.JUDGE))
         parser = argparse.ArgumentParser(allow_abbrev=False)
         for option in ('--bead', '--stage', '--parent', '--commit', '--test-commit'):
@@ -191,6 +279,66 @@ class Control(Offline):
             self.assertEqual(verdict['reason'], reason)
             # One line with its fields in a fixed order, so two verdicts can be compared as text.
             self.assertEqual(stdout.getvalue(), json.dumps(verdict, sort_keys=True) + '\n')
+
+    def test_publisher_accepts_the_printed_verdict(self):
+        # The verdict exists for the publisher to read. Both sides are otherwise tested on shapes written by hand.
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(lineage.main(self.arguments(self.tip)), 0)
+        record = self.root / 'lineage.json'
+        record.write_text(stdout.getvalue())
+        request = argparse.Namespace(lineage=record, candidate=self.tip, plan_sha256=digest(PLAN),
+                                     bundle_sha256=digest(self.bundle.read_bytes()))
+        chain = [dict(bead=item['bead'], stage=item['stage'], commit=item['commit'])
+                 for item in self.reference_map()]
+        tree = self.repo.git('rev-parse', f'{self.tip}^{{tree}}')
+        self.assertEqual(pub.CATALOG.base, SEED)
+        pub.lineage_verdict(request, pub.CATALOG, chain, tree)
+        # The publisher does compare what it was given: the same verdict is no pass for another chain or tree.
+        for name, arguments in (('chain', (chain[:-1], tree)), ('tree', (chain, SEED))):
+            with self.subTest(other=name), self.assertRaises(pub.Refused) as refusal:
+                pub.lineage_verdict(request, pub.CATALOG, *arguments)
+            self.assertEqual(refusal.exception.reason, 'lineage_mismatch')
+        # A refusal printed by the same command is none either.
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            self.assertEqual(lineage.main(self.arguments(CHAIN.beads['C6'][1])), 1)
+        record.write_text(stdout.getvalue())
+        with self.assertRaises(pub.Refused) as refusal:
+            pub.lineage_verdict(request, pub.CATALOG, chain, tree)
+        self.assertEqual(refusal.exception.reason, 'lineage_failed')
+
+    def test_beads_are_taken_in_the_planners_order_however_the_plan_lists_them(self):
+        for name, change in (('reversed', lambda plan, beads: plan['beads'].reverse()),
+                             ('last bead first', lambda plan, beads: plan['beads'].insert(0, plan['beads'].pop()))):
+            with self.subTest(name=name):
+                plan = edited_plan(change)
+                self.assertNotEqual([bead['id'] for bead in json.loads(plan)['beads']], list(BEADS))
+                status, verdict = self.verify(self.tip, plan=plan)
+                self.assertEqual((status, verdict['reason']), (0, 'pass'), verdict)
+                self.assertEqual([(item['bead'], item['stage']) for item in verdict['commits']], STAGES)
+
+    def test_stop_after_the_verdict_is_decided_neither_cuts_it_short_nor_adds_another(self):
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, lineage.interrupted))
+        before = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+
+        class StoppedWhilePrinting(io.StringIO):
+            def write(self, text):
+                if not self.getvalue():
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return super().write(text)
+        stdout = StoppedWhilePrinting()
+        with redirect_stdout(stdout):
+            self.assertEqual(lineage.main(self.arguments(self.tip)), 0)
+        self.assertEqual(json.loads(stdout.getvalue())['reason'], 'pass')
+        self.assertEqual(stdout.getvalue().count('\n'), 1)
+        # The stop was held back, not lost: it arrives once this test lets it.
+        self.assertIn(signal.SIGTERM, signal.sigpending())
+        with self.assertRaises(lineage.Refused) as refusal:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+            for _ in range(100):
+                time.sleep(0.01)
+        self.assertEqual(refusal.exception.reason, 'interrupted')
 
     def test_rebuilt_reference_steps_pass(self):
         # The other tests edit these steps, so the unedited steps must be acceptable.
@@ -624,7 +772,8 @@ class History(Offline):
         # comparison is made on it.
         oid = b'1' * 40
         for mode, kind in ((b'100644', b'blob'), (b'100755', b'blob'), (b'040000', b'tree'), (b'160000', b'commit')):
-            with mock.patch.object(pub, 'git', return_value=mode + b' ' + kind + b' ' + oid + b'\ta\nb c\0'):
+            # A directory is listed in turn. This one is empty.
+            with mock.patch.object(pub, 'git', side_effect=[mode + b' ' + kind + b' ' + oid + b'\ta\nb c\0', b'']):
                 self.assertEqual(lineage.tree_entries(self.root, self.tip), {b'a\nb c': (mode, kind, oid)})
         malformed = {
             'short mode': b'10644 blob ' + oid + b'\tcode.go',
@@ -666,10 +815,136 @@ class History(Offline):
         commits = [linked, *self.build(steps[1:], linked)]
         self.refused('test_commit_scope', 1, commits[-1], dict(bead='C1', stage='red', commit=linked))
 
+    def test_late_link_or_executable_is_refused_before_anything_runs(self):
+        # Git calls a symbolic link and an executable file blobs too. The judge refuses both, but by then the
+        # earlier beads' code has run. C3 is the third bead: four judgements would come before it.
+        steps = self.steps()
+        for mode, kind in (('120000', 'symbolic link'), ('100755', 'executable')):
+            for index, path, stage, reason in ((4, 'catalog_c3_test.go', 'red', 'test_commit_scope'),
+                                               (5, 'batch.go', 'green', 'implementation_scope')):
+                with self.subTest(kind=kind, stage=stage):
+                    content = b'main.go' if mode == '120000' else steps[index][path]
+                    odd = self.repo.commit([self.build(steps[:index])[-1]], {**steps[index], path: content},
+                                           modes={path: mode})
+                    self.assertEqual(lineage.tree_entries(self.repo.path, odd)[path.encode()][:2],
+                                     (mode.encode(), b'blob'))
+                    candidate = self.build(steps[index + 1:], parent=odd)[-1]
+                    verdict = self.refused(reason, 1, candidate, dict(bead='C3', stage=stage, commit=odd))
+                    self.assertEqual((verdict['judged'], self.requests), (0, []))
+
     def test_structure_is_checked_for_every_bead_before_anything_runs(self):
         steps = self.steps()
         steps[-1]['notes.txt'] = b'x\n'
         self.structure_refused('implementation_scope', steps, dict(bead='C6', stage='green', commit=11))
+
+
+class TreeSize(Offline):
+    """Commits whose listing is large, or would be if it were ever written out."""
+
+    def commit_with(self, parent, *extra):
+        """A commit on parent that adds entries to its root directory and changes nothing else."""
+        return self.commit_tree(self.tree(self.listing(parent) + list(extra)), parent)
+
+    def files(self, count, prefix=b'f'):
+        blob = self.blob()
+        return [('100644', 'blob', blob, prefix + b'%04d' % number) for number in range(count)]
+
+    def too_large(self, commit):
+        with self.assertRaises(lineage.TreeTooLarge):
+            lineage.tree_entries(self.repo.path, commit)
+
+    def test_listing_is_what_git_lists_recursively(self):
+        # The walk replaced one recursive listing, so on a tree of ordinary size the two must agree.
+        nested = self.tree([*self.files(3), ('040000', 'tree', self.tree(self.files(2)), b'inner'),
+                            ('040000', 'tree', self.tree([]), b'empty')])
+        twice = self.commit_with(self.tip, ('040000', 'tree', nested, b'one'), ('040000', 'tree', nested, b'two'),
+                                 ('160000', 'commit', SEED, b'link'), ('120000', 'blob', self.blob(), b'symlink'))
+        for commit in (SEED, self.tip, twice):
+            with self.subTest(commit=commit):
+                self.assertEqual(lineage.tree_entries(self.repo.path, commit), self.recursive_listing(commit))
+        entries = lineage.tree_entries(self.repo.path, twice)
+        self.assertEqual(entries[b'one/inner/f0001'], entries[b'two/inner/f0001'])
+        self.assertEqual((entries[b'two/empty'][1], entries[b'link'][1]), (b'tree', b'commit'))
+
+    def test_trees_that_list_each_other_many_times_are_refused_without_being_expanded(self):
+        # 100,000 files from six objects of a few hundred bytes each: no import limit notices them.
+        self.bounded_listings()
+        started = time.monotonic()
+        # The last commit of the chain, so that nothing here has to build on the large tree.
+        commits = self.build(self.steps()[:11])
+        hidden = self.commit_with(commits[-1], ('040000', 'tree', self.bomb(), b'deep'))
+        self.too_large(hidden)
+        self.assertEqual(self.unbounded, [])
+        # One listing for each directory reached before the count ran out, and none of them recursive.
+        self.assertLess(len(self.listings), lineage.TREE_LIMIT)
+        self.assertFalse([args for args in self.listings if args[1:-1] != ('-z',)], self.listings)
+        self.listings.clear()
+        verdict = self.refused('tree_too_large', 1, hidden, dict(bead='C6', stage='green', commit=hidden))
+        self.assertEqual((verdict['judged'], self.requests, self.unbounded), (0, [], []))
+        # Eleven commits of ordinary size were listed first, with one call each.
+        self.assertLess(len(self.listings), 12 + lineage.TREE_LIMIT)
+        self.assertLess(time.monotonic() - started, 60)
+
+    def test_base_that_is_too_large_is_not_the_candidates_fault(self):
+        self.bounded_listings()
+        base = self.commit_tree(self.tree(self.listing(SEED) + [('040000', 'tree', self.bomb(), b'deep')]),
+                                message=b'Seed with a large directory\n')
+        candidate = self.commit_with(base, ('100644', 'blob', self.blob(CHANGES['C1', 'red']['catalog_c1_test.go']),
+                                            b'catalog_c1_test.go'))
+        plan = edited_plan(lambda plan, beads: plan.update(base_commit=base))
+        verdict = self.refused('base_too_large', 3, candidate, plan=plan)
+        self.assertEqual((verdict['judged'], self.requests, self.unbounded), (0, [], []))
+        self.assertFalse({'bead', 'stage', 'commit'} & verdict.keys(), verdict)
+        self.assertLess(len(self.listings), lineage.TREE_LIMIT)
+
+    def test_limit_is_the_judges_and_a_directory_counts_each_time_it_is_listed(self):
+        self.assertEqual(lineage.TREE_LIMIT, reference.bead_judge.TREE_LIMIT)
+        nine = self.tree(self.files(9))
+        commits = {
+            # The root is one of the 1,000, so 999 entries are the most.
+            'flat': (lambda count: self.files(count), 999),
+            # 99 listings of one directory of nine files are 990 entries: 99 directories and 891 files.
+            'one directory many times': (lambda count: [('040000', 'tree', nine, b'd%04d' % number)
+                                                         for number in range(99)] + self.files(count - 990), 999),
+        }
+        for name, (entries, most) in commits.items():
+            with self.subTest(name=name):
+                allowed = self.commit_tree(self.tree(entries(most)))
+                listed = lineage.tree_entries(self.repo.path, allowed)
+                self.assertEqual((len(listed), listed), (most, self.recursive_listing(allowed)))
+                over = self.commit_tree(self.tree(entries(most + 1)))
+                self.too_large(over)
+                # The judge draws the line at the same commit.
+                self.assertEqual([self.judge_walks(commit) for commit in (allowed, over)], [most, 'red:tree-size'])
+
+    def judge_walks(self, commit):
+        """Have the bead judge's own tree walk read a commit: the number of entries, or its refusal."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        judge = reference.bead_judge.Judge(argparse.Namespace(stage='red', seed=1), work, work / 'cache',
+                                           time.monotonic() + 60)
+        judge.store = reference.bead_judge.ObjectStore(self.repo.path, work, judge.until)
+        try:
+            walked = judge.commit(commit, 'commit')
+        except reference.bead_judge.Quality as refusal:
+            return refusal.check
+        directories = {path.rpartition('/')[0] for path in walked.entries} - {''}
+        while parents := {path.rpartition('/')[0] for path in directories} - directories - {''}:
+            directories |= parents
+        return len(walked.entries) + len(directories)
+
+    def test_paths_of_one_commit_have_a_size_limit(self):
+        # Sixteen files in a directory with a 60,000-byte name are under a megabyte of paths. Eighteen are over.
+        for count, fits in ((16, True), (18, False)):
+            with self.subTest(count=count):
+                long = self.tree([('040000', 'tree', self.tree(self.files(count)), b'd' * 60_000)])
+                commit = self.commit_tree(long)
+                size = 60_000 + count * 60_006
+                self.assertEqual(size <= lineage.TREE_PATH_BYTES, fits)
+                if fits:
+                    listed = lineage.tree_entries(self.repo.path, commit)
+                    self.assertEqual((len(listed), sum(map(len, listed))), (count + 1, size))
+                else:
+                    self.too_large(commit)
 
 
 class Judgements(Offline):
@@ -690,6 +965,16 @@ class Judgements(Offline):
                 verdict = self.refused(f'{stage}_failed', 1, self.tip,
                                        dict(bead='C2', stage=stage, commit=commit, check=check, seed=asked))
                 self.assertEqual((verdict['judged'], len(self.requests)), (asked - 1, asked))
+
+    def test_failed_test_with_the_longest_name_the_planner_accepts_refuses_the_candidate(self):
+        longest = 'TestCatalog' + 'x' * (reference.bead_judge.preflight.MAX_TEXT - len('TestCatalog'))
+        self.assertTrue(reference.bead_judge.preflight.go_test_func_name(longest))
+        for name in ('TestCatalogC2' + '_case' * 30, longest, '_', 'T'):
+            with self.subTest(length=len(name)):
+                self.requests.clear()
+                check = f'green:test:{name}'
+                self.answer_at('C2', 'green', 10, lambda verdict: dict(verdict, result='quality', check=check))
+                self.refused('green_failed', 1, self.tip, dict(bead='C2', stage='green', check=check, judged=3))
 
     def test_anything_but_a_clear_verdict_is_infrastructure(self):
         quality = dict(result='quality', check='green:scope')
@@ -718,6 +1003,19 @@ class Judgements(Offline):
             'failing check is not an identifier': (10, lambda v: dict(v, result='quality', check='green scope\n')),
             'failing check is not text': (10, lambda v: dict(v, result='quality', check=7)),
             'failing check is too long': (10, lambda v: dict(v, result='quality', check='green:' + 'x' * 200)),
+            # Only a failed test has a long name, and only green names one.
+            'test name over the planner limit': (
+                10, lambda v: dict(v, result='quality', check='green:test:Test' + 'x' * 597)),
+            'long test name that is not an identifier': (
+                10, lambda v: dict(v, result='quality', check='green:test:Test' + 'x' * 200 + '.go')),
+            'long test name that starts with a digit': (
+                10, lambda v: dict(v, result='quality', check='green:test:1' + 'x' * 200)),
+            'long test name with more after it': (
+                10, lambda v: dict(v, result='quality', check='green:test:Test' + 'x' * 200 + '\n')),
+            'long test name that is not ASCII': (
+                10, lambda v: dict(v, result='quality', check='green:test:Test' + '\u00e9' * 200)),
+            'long test name from red': (10, lambda v: dict(v, result='quality', check='red:test:Test' + 'x' * 200)),
+            'long name of another check': (10, lambda v: dict(v, result='quality', check='green:scope:' + 'x' * 200)),
             'failing check has no stage': (10, lambda v: dict(v, result='quality', check=':scope')),
             'failing check has no name': (10, lambda v: dict(v, result='quality', check='green:')),
             'failing check has no colon': (10, lambda v: dict(v, result='quality', check='green.scope')),
@@ -726,6 +1024,9 @@ class Judgements(Offline):
             'no seed': (0, lambda v: [v.pop('seed'), v][1]),
             'seed is not a number': (0, lambda v: dict(v, seed='7')),
             'other schema': (0, lambda v: dict(v, schema=2)),
+            'boolean schema': (0, lambda v: dict(v, schema=True)),
+            'schema that is not an integer': (0, lambda v: dict(v, schema=1.0)),
+            'no schema': (0, lambda v: [v.pop('schema'), v][1]),
             'no plan digest': (0, lambda v: [v.pop('plan_sha256'), v][1]),
             'other plan': (0, lambda v: dict(v, plan_sha256='0' * 64)),
             'other bead': (0, lambda v: dict(v, bead='C2')),
@@ -738,7 +1039,7 @@ class Judgements(Offline):
         }
         parent, red, green = CHAIN.beads['C3']
         self.arguments(self.tip)
-        files = {'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN, **lineage.judge_files()}
+        files = {'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN, **lineage.judge_files({})}
         for name, (status, change) in cases.items():
             with self.subTest(name=name):
                 self.answer_at('C3', 'green', status, change)
@@ -788,33 +1089,113 @@ class Judgements(Offline):
                 if not helper:
                     self.assertEqual((verdict['bead'], verdict['stage']), ('C1', 'red'))
 
-    def test_judge_files_are_plain_files_from_this_checkout(self):
-        files = lineage.judge_files()
-        expected = {f'infra/{path.relative_to(ROOT / "infra").as_posix()}': path.read_bytes()
-                    for package in ('bead_judge', 'planner') for path in (ROOT / 'infra' / package).rglob('*')
-                    if path.is_file() and '__pycache__' not in path.parts}
-        self.assertEqual(files, expected)
-        self.assertIn('infra/bead_judge/gosource.go', files)
-        for package in ('bead_judge', 'planner'):
-            (self.root / package / '__pycache__').mkdir(parents=True)
-            (self.root / package / '__pycache__/judge.pyc').write_bytes(b'cached')
-            (self.root / package / 'rules.py').write_bytes(package.encode())
-        with mock.patch.object(lineage, 'INFRA', self.root):
-            self.assertEqual(lineage.judge_files(), {'infra/bead_judge/rules.py': b'bead_judge',
-                                                     'infra/planner/rules.py': b'planner'})
-            # A link could bring in a file from outside the checkout.
-            (self.root / 'planner/scope.py').symlink_to(ROOT / 'infra/planner/scope.py')
-            self.refused('infra_error', 3, self.tip, dict(judged=0))
-            (self.root / 'planner/scope.py').unlink()
-            os.mkfifo(self.root / 'planner/pipe')  # Neither a file nor a directory.
-            self.refused('infra_error', 3, self.tip, dict(judged=0))
-        self.judge.assert_not_called()
+    def checkout_copy(self):
+        """A copy of what the judge needs, for a test to add to or damage."""
+        for name in JUDGE_NEEDS:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, self.root / name)
+        return self.enterContext(mock.patch.object(lineage, 'INFRA', self.root / 'infra'))
+
+    def test_only_the_files_the_judge_needs_are_sent(self):
+        # The candidate's tests run in the judge's container and can read whatever is sent there.
+        files = lineage.judge_files({})
+        self.assertEqual(files, {name: (ROOT / name).read_bytes() for name in JUDGE_NEEDS})
+        # Files an operator may have beside them, which Git ignores or which nothing in a judgement reads.
+        self.checkout_copy()
+        unrelated = ('.env', 'bead_judge/.env', 'bead_judge/judge.py.orig', 'bead_judge/__pycache__/judge.pyc',
+                     'planner/.env', 'planner/notes.txt', 'planner/runner.py', 'planner/specs/draft.md',
+                     'planner/specs/.env')
+        for name in unrelated:
+            (self.root / 'infra' / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / 'infra' / name).write_bytes(b'CANARY-NOT-FOR-THE-CANDIDATE\n')
+        self.assertEqual(lineage.judge_files({}), files)
+        # What a run then puts in the container's tar, with Docker modelled.
+        archives = []
+
+        def docker(command, **kwargs):
+            if command[0] != 'docker':
+                return run(command, **kwargs)
+            return subprocess.CompletedProcess(command, 0, b'', b'')
+
+        def started(command, stdin, *limits):
+            archives.append(stdin.read())
+            raise lineage.Refused('judge_infrastructure')
+        run = subprocess.run
+        self.judge.side_effect = REAL_JUDGE_SANDBOX
+        with mock.patch.object(subprocess, 'run', side_effect=docker), \
+                mock.patch.object(lineage, 'bounded_output', side_effect=started):
+            self.refused('judge_infrastructure', 3, self.tip, dict(bead='C1', stage='red'))
+        archive, = archives
+        self.assertNotIn(b'CANARY', archive)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as sent:
+            self.assertEqual({entry.name: sent.extractfile(entry).read() for entry in sent},
+                             {**files, 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN})
+
+    def test_missing_judge_file_is_named(self):
+        self.checkout_copy()
+        self.assertEqual(self.verify(self.tip)[0], 0)  # The copy is complete.
+        self.requests.clear()
+        for name in sorted(JUDGE_NEEDS):
+            path = self.root / name
+            content = path.read_bytes()
+
+            def linked():  # A link could bring in a file from outside the checkout.
+                path.symlink_to(ROOT / name)
+            for damage in (lambda: None, linked, path.mkdir, lambda: os.mkfifo(path)):
+                with self.subTest(name=name, damage=damage):
+                    path.unlink()
+                    damage()
+                    self.refused('judge_file_missing', 3, self.tip, dict(path=name, judged=0))
+                    if path.is_dir() and not path.is_symlink():
+                        path.rmdir()
+                    else:
+                        path.unlink(missing_ok=True)
+                    path.write_bytes(content)
+        self.assertEqual(self.requests, [])
+
+    def test_real_judge_runs_from_the_files_sent_alone(self):
+        # Laid out as the container's script unpacks them, with nothing else from this checkout in reach.
+        for name, content in lineage.judge_files({}).items():
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / name).write_bytes(content)
+        plan = self.root / 'plan.json'
+        plan.write_bytes(PLAN)
+        parent, red, _ = CHAIN.beads['C1']
+        done = subprocess.run(
+            [sys.executable, '-I', '-B', str(self.root / 'infra/bead_judge/judge.py'), '--git-dir', str(self.repo.path),
+             '--plan', str(plan), '--bead', 'C1', '--stage', 'red', '--parent', parent, '--commit', red],
+            cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
+        verdict = json.loads(done.stdout)
+        self.assertEqual((done.returncode, verdict['check'], verdict['plan_sha256']), (0, 'red:pass', digest(PLAN)),
+                         verdict)
 
     def test_unexpected_host_error_is_infrastructure_not_a_pass(self):
         for error in (OSError('disk'), ValueError('value'), TypeError('type'), KeyError('key'), AttributeError('name'),
-                      RecursionError('depth'), subprocess.TimeoutExpired('git', 45)):
+                      RecursionError('depth'), subprocess.TimeoutExpired('git', 45), MemoryError(), IndexError('index'),
+                      RuntimeError('state'), AssertionError('assumption'), tarfile.TarError('tar'),
+                      lineage.TreeTooLarge()):
             with self.subTest(error=error), mock.patch.object(lineage, 'verify', side_effect=error):
                 self.refused('infra_error', 3, self.tip, dict(judged=0))
+
+    def test_unexpected_error_during_a_judgement_still_removes_the_container_and_the_scratch(self):
+        commands, run = [], subprocess.run
+
+        def docker(command, **kwargs):
+            if command[0] != 'docker':
+                return run(command, **kwargs)
+            commands.append(command)
+            return subprocess.CompletedProcess(command, 0, b'', b'')
+        scratch = self.root / 'scratch'
+        scratch.mkdir()
+        self.judge.side_effect = REAL_JUDGE_SANDBOX
+        with mock.patch.object(subprocess, 'run', side_effect=docker), \
+                mock.patch.object(lineage, 'bounded_output', side_effect=RuntimeError('unexpected')), \
+                mock.patch.object(tempfile, 'tempdir', str(scratch)):
+            self.refused('infra_error', 3, self.tip, dict(judged=0))
+        created, removed = commands
+        self.assertEqual((created[:2], removed), (['docker', 'create'],
+                                                  ['docker', 'rm', '-f', created[created.index('--name') + 1]]))
+        self.assertEqual(list(scratch.iterdir()), [])
 
     def test_verifier_that_judged_nothing_never_passes(self):
         for chain in ([], self.reference_map()[:-2], self.reference_map() + self.reference_map()[-2:]):
@@ -908,6 +1289,33 @@ class Sandbox(unittest.TestCase):
                 self.assertIs(raised.exception, error)
                 self.assertTrue(self.removed())
 
+    def test_stop_during_create_or_removal_waits_for_the_command(self):
+        # A stop that cut either command short would leave a container nobody removes or reports.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, lineage.interrupted))
+        for during in ('create', 'rm'):
+            with self.subTest(during=during):
+                self.docker()
+                finished, run = [], subprocess.run.side_effect
+
+                def stopped(command, **kwargs):
+                    if command[1] == during:
+                        os.kill(os.getpid(), signal.SIGTERM)
+                        for _ in range(100):  # Long enough for a handler that was not held back to run.
+                            time.sleep(0.001)
+                    done = run(command, **kwargs)
+                    finished.append(command[1])
+                    return done
+                subprocess.run.side_effect = stopped
+                with self.assertRaises(lineage.Refused) as refusal:
+                    lineage.judge_sandbox({}, 'true')
+                # The stop is answered once the command is done, and the container is removed either way.
+                self.assertEqual(refusal.exception.reason, 'interrupted')
+                self.assertNotIsInstance(refusal.exception, lineage.CleanupFailed)
+                self.assertEqual(finished, ['create', 'rm'])
+                self.assertTrue(self.removed())
+                self.assertEqual([command[1] for command in self.commands],
+                                 ['create', 'rm'] if during == 'create' else ['create', 'start', 'inspect', 'rm'])
+
     def test_uncertain_cleanup_is_reported_with_the_container_name(self):
         gone = (1, b'Error response from daemon: No such container: x')
         for name, options, clean in (('removal failed', dict(remove=(1, b'daemon error')), False),
@@ -962,6 +1370,41 @@ class Sandbox(unittest.TestCase):
                       ['--tmpfs', '/tmp:rw,nosuid,nodev,noexec,size=256m,mode=1777'], ['--env', 'HTTPS_PROXY=']):
             self.assertTrue(any(ours[i:i + len(flags)] == flags for i in range(len(ours))), flags)
         self.assertFalse({'--mount', '-v', '--volume', '--privileged'} & set(ours))
+
+
+class Script(Fixture):
+    """The command as an operator starts it. Every run here ends before Docker is needed."""
+
+    def launch(self, script, arguments, **kwargs):
+        return subprocess.run([sys.executable, '-I', '-B', str(script), *arguments], cwd=self.root, text=True,
+                              stderr=subprocess.PIPE, timeout=120, check=False, **kwargs)
+
+    def test_script_finds_its_own_modules_and_prints_the_verdict(self):
+        # Started from another directory with -I, so only the script's own path line can find the modules.
+        done = self.launch(VERIFIER, self.arguments(self.tip, plan_sha256='0' * 64), stdout=subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stderr), (3, ''))
+        self.assertEqual(json.loads(done.stdout), dict(schema=1, image=lineage.IMAGE, judged=0, reason='plan_mismatch'))
+
+    def test_crash_exits_with_the_infrastructure_status_and_a_verdict(self):
+        # Python exits 1 after an uncaught exception, and 1 is this command's refused candidate. Here the
+        # script is alone, so its first import of another module fails.
+        alone = self.root / 'infra/lineage/catalog.py'
+        alone.parent.mkdir(parents=True)
+        shutil.copyfile(VERIFIER, alone)
+        done = self.launch(alone, self.arguments(self.tip), stdout=subprocess.PIPE)
+        self.assertEqual((done.returncode, done.stdout),
+                         (3, json.dumps(dict(schema=1, reason='infra_error', judged=0), sort_keys=True) + '\n'))
+        self.assertIn('ModuleNotFoundError', done.stderr)  # What went wrong is still reported.
+
+    def test_verdict_that_cannot_be_printed_exits_with_the_infrastructure_status(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            done = self.launch(VERIFIER, self.arguments(self.tip, plan_sha256='0' * 64), stdout=writer)
+        finally:
+            os.close(writer)
+        self.assertEqual(done.returncode, 3)
+        self.assertIn('BrokenPipeError', done.stderr)
 
 
 def containers(label):
@@ -1046,7 +1489,7 @@ class DockerCanaries(Fixture):
                b'\t\t\thog = append(hog, block)\n\t\t}\n')
         commit = self.repo.commit([red], {'main.go': main.replace(entry, hog + entry)})
         self.arguments(commit)
-        files = {**lineage.judge_files(), 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN}
+        files = {**lineage.judge_files({}), 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN}
         started, result, bounded_output = [], dict(judged=0), lineage.bounded_output
 
         def start(*arguments):

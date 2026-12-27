@@ -21,12 +21,28 @@ import tempfile
 import uuid
 
 sys.dont_write_bytecode = True
+
+
+def report_crash(kind, error, trace):
+    """Answer an uncaught exception with an infrastructure verdict and exit status 3.
+
+    Python's own exit status for one is 1, which this command gives a refused candidate.
+    """
+    try:
+        sys.__excepthook__(kind, error, trace)
+        print(json.dumps(dict(schema=1, reason='infra_error', judged=0), sort_keys=True), flush=True)
+    finally:
+        os._exit(3)
+
+
+if __name__ == '__main__':
+    sys.excepthook = report_crash  # Before the imports below: they fail on a Python older than 3.11.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from oracle.catalog import (  # noqa: E402
     IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
     bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
 )
-from planner.preflight import BEAD_ID, ordered_ancestors  # noqa: E402
+from planner.preflight import BEAD_ID, MAX_TEXT, ordered_ancestors  # noqa: E402
 from planner.scope import protected_path_reason, protected_test_path_reason  # noqa: E402
 from publisher import catalog as publisher  # noqa: E402
 from publisher.catalog import CleanupFailed  # noqa: E402
@@ -39,12 +55,26 @@ VERDICT_LIMIT = 64 * 1024
 # container's start and the bundle setup, so that verdict can arrive. Those
 # took up to 5 s on a loaded host, and a judge starved of CPU answered in 111 s.
 JUDGE_SECONDS = 150
-CHECK = re.compile(r'[a-z]+:[A-Za-z0-9_.:-]{1,120}')
+# The judge's fixed check names are short. A failed test is named in full, and the planner
+# accepts a test name of up to MAX_TEXT characters. Committed files are ASCII, so its name is.
+CHECK = re.compile(r'[a-z]+:[A-Za-z0-9_.:-]{1,120}|green:test:[A-Za-z_][A-Za-z0-9_]{0,%d}' % (MAX_TEXT - 1))
+# The judge refuses a commit with more files and directories than this, counting the root and
+# counting a directory once for each place that lists it (TREE_LIMIT in ../bead_judge/judge.py).
+TREE_LIMIT = 1000
+# All the paths of one commit may hold this much. The judge has no such limit; a commit of 999
+# entries reaches it only with paths that average more than a kilobyte.
+TREE_PATH_BYTES = 1024 * 1024
+# Everything the judge reads from this checkout: itself, its two helpers, the planner modules it
+# imports, the planner's Go parser and the approved spec. Nothing else is sent to the container,
+# where the candidate's code could read it.
+JUDGE_FILES = ('bead_judge/judge.py', 'bead_judge/gosource.go', 'bead_judge/record-status.py',
+               'planner/preflight.py', 'planner/scope.py', 'planner/context_packs.py',
+               'planner/go_symbols.go', 'planner/specs/catalog-batch-v1.md')
 # The judge's container differs from the publisher's integration sandbox in
-# these two sizes only. Its green stage keeps the Go build cache in executable
-# scratch and needs up to 163 MB there, so the publisher's 128 MB runs out of
-# space. A tmpfs is charged to the container's memory: the peak was 444 MB on
-# beads C1 to C6, too close to 512 MB.
+# these two sizes and in the time limit above. Its green stage keeps the Go
+# build cache in executable scratch and needs up to 163 MB there, so the
+# publisher's 128 MB runs out of space. A tmpfs is charged to the container's
+# memory: the peak was 444 MB on beads C1 to C6, too close to 512 MB.
 JUDGE_EXEC_SCRATCH = '512m'
 JUDGE_MEMORY = '1g'
 # The bundle is opened only here, inside the container. A setup failure exits
@@ -60,6 +90,10 @@ export TMPDIR=/exec
 exec /usr/bin/python3 -I infra/bead_judge/judge.py --git-dir /tmp/repo --plan /tmp/plan.json '''
 
 Bead = namedtuple('Bead', 'id tests files')  # Paths are bytes, compared whole.
+
+
+class TreeTooLarge(Exception):
+    """A commit lists more entries or longer paths than tree_entries will hold."""
 
 
 def refuse(result, reason, status=1, **where):
@@ -162,16 +196,33 @@ def linear_history(repo, base, candidate):
 
 
 def tree_entries(repo, commit):
-    """Return {path: (mode, type, object ID)} for every file and directory, from NUL-delimited output."""
-    raw = publisher.git(repo, 'ls-tree', '-r', '-t', '-z', '--full-tree', commit)
-    if raw and not raw.endswith(b'\0'):
-        raise Refused('invalid_bundle')
-    entries = {}
-    for entry in raw.split(b'\0')[:-1]:
-        match = re.fullmatch(rb'([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t(.+)', entry, re.S)
-        if not match or match[4] in entries:
+    """Return {path: (mode, type, object ID)} for every file and directory of a commit.
+
+    A few small trees that list each other many times expand to more paths than memory holds,
+    so nothing is listed recursively. One tree is listed at a time, which the import's limit on
+    an object's size bounds, and each entry is counted before it is kept. A directory listed in
+    two places is walked and counted twice.
+    """
+    entries, size, pending = {}, 0, [(b'', commit)]
+    while pending:
+        prefix, tree = pending.pop()
+        raw = publisher.git(repo, 'ls-tree', '-z', tree)
+        if raw and not raw.endswith(b'\0'):
             raise Refused('invalid_bundle')
-        entries[match[4]] = match.group(1, 2, 3)
+        for entry in raw.split(b'\0')[:-1]:
+            match = re.fullmatch(rb'([0-7]{6}) (blob|tree|commit) ([0-9a-f]{40})\t(.+)', entry, re.S)
+            if not match:
+                raise Refused('invalid_bundle')
+            path = prefix + match[4]
+            size += len(path)
+            # The root is one of the judge's 1,000, so 999 entries are the most a commit may list.
+            if len(entries) + 1 >= TREE_LIMIT or size > TREE_PATH_BYTES:
+                raise TreeTooLarge
+            if path in entries:
+                raise Refused('invalid_bundle')
+            entries[path] = match.group(1, 2, 3)
+            if match[2] == b'tree':
+                pending.append((path + b'/', match[3].decode()))
     return entries
 
 
@@ -190,7 +241,19 @@ def bead_commits(repo, base, beads, commits, result):
     """Match commits to beads in order and return the commit map, without running anything."""
     accepted, chain = {}, []
     remaining = list(commits)
-    parent, before = base, tree_entries(repo, base)
+
+    def listed(sha, reason, status, **where):
+        try:
+            return tree_entries(repo, sha)
+        except TreeTooLarge:
+            refuse(result, reason, status, **where)
+
+    def regular(entries, paths):
+        # A link or an executable is a blob too. The judge refuses both, but only once it runs.
+        return all(entries[path][:2] == (b'100644', b'blob') for path in paths)
+
+    # The operator accepted the base with the plan. Its size is not the candidate's fault.
+    parent, before = base, listed(base, 'base_too_large', 3)
 
     def tests_unchanged(bead, stage, commit, entries):
         if any(entries.get(path) != entry for path, entry in accepted.items()):
@@ -201,21 +264,22 @@ def bead_commits(repo, base, beads, commits, result):
             refuse(result, 'commit_count', bead=bead.id)
         test, implementation = remaining.pop(0), remaining.pop(0)
 
-        entries = tree_entries(repo, test)
+        entries = listed(test, 'tree_too_large', 1, bead=bead.id, stage='red', commit=test)
         tests_unchanged(bead, 'red', test, entries)
         changed = changed_files(before, entries)
         if any(changed == other.tests for other in beads if other.id != bead.id):
             refuse(result, 'bead_out_of_order', bead=bead.id, stage='red', commit=test)
-        if changed != bead.tests or any(path in before or entries[path][1] != b'blob' for path in changed):
+        if changed != bead.tests or any(path in before for path in changed) or not regular(entries, changed):
             refuse(result, 'test_commit_scope', bead=bead.id, stage='red', commit=test)
         accepted.update((path, entries[path]) for path in bead.tests)
         chain.append(dict(bead=bead.id, stage='red', parent=parent, commit=test))
 
-        before, entries = entries, tree_entries(repo, implementation)
+        before, entries = entries, listed(implementation, 'tree_too_large', 1,
+                                          bead=bead.id, stage='green', commit=implementation)
         tests_unchanged(bead, 'green', implementation, entries)
         changed = changed_files(before, entries)
-        if not changed or not changed <= bead.files or any(
-                path not in entries or entries[path][1] != b'blob' for path in changed):
+        if (not changed or not changed <= bead.files or any(path not in entries for path in changed)
+                or not regular(entries, changed)):
             refuse(result, 'implementation_scope', bead=bead.id, stage='green', commit=implementation)
         # As in the factory's ledger, a green record's parent is its accepted red commit.
         chain.append(dict(bead=bead.id, stage='green', parent=test, commit=implementation))
@@ -225,23 +289,25 @@ def bead_commits(repo, base, beads, commits, result):
     return chain
 
 
-def judge_files():
-    """Return the judge and the planner rules it imports, as the container will see them."""
+def judge_files(result):
+    """Return the files the judge needs, as the container will see them."""
     files = {}
-    for package in ('bead_judge', 'planner'):
-        for path in sorted((INFRA / package).rglob('*')):
-            relative = path.relative_to(INFRA)
-            if '__pycache__' in relative.parts:
-                continue
-            if path.is_symlink() or not (path.is_file() or path.is_dir()):
-                raise Refused('infra_error')
-            if path.is_file():
-                files[f'infra/{relative.as_posix()}'] = path.read_bytes()
+    for name in JUDGE_FILES:
+        try:
+            with open_regular(INFRA / name) as handle:
+                files[f'infra/{name}'] = handle.read()
+        except (OSError, ValueError):
+            refuse(result, 'judge_file_missing', 3, path=f'infra/{name}')
     return files
 
 
 def judge_sandbox(files, script):
-    """Run a script in the publisher's integration sandbox, with more scratch and memory."""
+    """Run a script as the publisher's integration sandbox would, with more scratch, memory and time.
+
+    publisher.catalog.sandbox takes the two sizes but stops its container after 100 seconds,
+    before the judge's own 110-second deadline. Until it takes a time limit, its create, start,
+    inspect and remove sequence is repeated here.
+    """
     name = f'gascity-lineage-{uuid.uuid4().hex}'
     command = ['docker', 'create', '-i', '--name', name, '--pull', 'never',
                '--label', f'org.gascity.lineage.pid={os.getpid()}',
@@ -314,7 +380,8 @@ def judge(files, plan_sha256, start, test, item, result):
         where['check'] = verdict['check']
         # Anything but a clear pass or quality failure is no verdict at all.
         outcome = {0: 'pass', 10: 'quality'}[status]
-        if (any(verdict[key] != value for key, value in expected.items()) or verdict['result'] != outcome
+        if (type(verdict['schema']) is not int or any(verdict[key] != value for key, value in expected.items())
+                or verdict['result'] != outcome
                 or (stage == 'red' and 'test_commit' in verdict) or type(verdict['seed']) is not int
                 or (verdict['check'] == f'{stage}:pass') is not (outcome == 'pass')):
             raise ValueError('not a verdict on this request')
@@ -337,7 +404,7 @@ def verify(args, scratch, result):
     import_bundle(data, repo)
     chain = bead_commits(repo, base, beads, linear_history(repo, base, args.candidate), result)
     result['tree'] = publisher.git(repo, 'rev-parse', args.candidate + '^{tree}').decode().strip()
-    files = {**judge_files(), 'input.bundle': data, 'plan.json': plan}
+    files = {**judge_files(result), 'input.bundle': data, 'plan.json': plan}
     start = base
     for red, green in zip(chain[::2], chain[1::2]):
         for item in (red, green):
@@ -370,14 +437,17 @@ def run(argv):
     except Refused as exc:
         result['reason'] = exc.reason
         status = exc.status
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, subprocess.SubprocessError):
+    except Exception:  # Left uncaught, any error would end the command with status 1: a refused candidate.
         result['reason'] = 'infra_error'
     return status, result
 
 
 def main(argv):
     status, verdict = run(argv)
-    print(json.dumps(verdict, sort_keys=True))
+    # The verdict is decided. A stop from here on stays pending, so it can neither cut the
+    # verdict short nor follow it with a second one.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
+    print(json.dumps(verdict, sort_keys=True), flush=True)
     return status
 
 
