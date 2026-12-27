@@ -330,6 +330,20 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(bead(protected_path_flags=['dependencies'])), 'unapproved protected_path_flags')
         self.reject(self.draft(bead(protected_path_flags=['made-up'])), 'unknown protected_path_flags')
 
+    def test_schema_example_passes_preflight(self):
+        # The planner copies the example's shape, so it must not pair fields that preflight refuses together.
+        example = json.loads((PLANNER / 'plan-schema.json').read_text(encoding='utf-8'))['beads']
+        self.assertTrue(any(item['cli_changes'] for item in example))
+        self.assertTrue(any(item['red']['missing_symbols'] for item in example))
+        self.spec.write_text('# Spec\n\n- **R3.** Print `record`.\n', encoding='utf-8')
+        (self.checkout / 'main.go').write_text('package main\n\nfunc main() {}\n', encoding='utf-8')
+        first = bead(path='dir/name.go', criteria=[{**bead()['criteria'][0], 'requirements': ['R3']}], produces=[
+            {'package': 'dir', 'declaration': declaration}
+            for declaration in ('type Type struct{}', 'type Result struct{}', 'func Name(value Type) Result')])
+        for item in example:  # The example names both actions, and its files exist by then.
+            item['files'] = [{**entry, 'action': 'modify'} for entry in item['files']]
+        self.assertEqual([item['id'] for item in self.accept(self.draft(first, *example))['beads']], ['B1', 'B2', 'B3'])
+
     def test_limits_and_exact_cli_changes(self):
         for field, good, bad, reason in (
             ('files', [{'path': f'{i}.go', 'action': 'create'} for i in range(3)], [], 'files must not be empty'),
@@ -541,7 +555,44 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.accept(draft, checkout=ROOT / 'pilot')
         draft['beads'][1]['produces'].append(
             {'package': '.', 'declaration': 'func run(args []string, out, errOut io.Writer) int'})
-        self.reject(draft, "C2: produced symbol 'run' is already declared in 'main.go'", checkout=ROOT / 'pilot')
+        self.reject(draft, "C2: produced symbol 'run' is already declared in 'main.go', which this bead does not own",
+                    checkout=ROOT / 'pilot')
+        # Owning the file does not help a Catalog bead: the seed's tests call run as declared, whatever the new shape.
+        for declaration in ('func run(args []string, out, errOut io.Writer) int',
+                            'func run(args []string, input io.Reader, out, errOut io.Writer) int'):
+            with self.subTest(declaration=declaration):
+                draft = self.catalog_draft()
+                draft['beads'][4]['produces'].append({'package': '.', 'declaration': declaration})
+                self.reject(draft, "C5: produced symbol 'run' is already declared in 'main.go'; a Catalog bead cannot "
+                            'declare it again, so name it under reads', checkout=ROOT / 'pilot')
+
+    def test_catalog_missing_symbols_need_a_package_that_exists_before_the_bead(self):
+        # Go reports a missing import and never the missing name, so the bead judge could pass no test of such a bead.
+        # Other plans keep the rule they had: their tests may sit in the new package and import nothing.
+        item = {'package': 'new', 'declaration': 'func Count() int'}
+        self.accept(self.draft(bead(path='new/count.go', produces=[item],
+                                    red={'tests': ['TestCount'], 'missing_symbols': ['Count']})))
+
+        def plan(creator, path='internal/tally/tally.go', missing=('Count',)):
+            draft = self.catalog_draft()
+            second = draft['beads'][1]
+            draft['beads'][creator]['files'].append({'path': path, 'action': 'create'})
+            if creator != 1:
+                second['needs'].append(draft['beads'][creator]['id'])
+                second['files'].append({'path': 'internal/tally/tally.go', 'action': 'modify' if path.endswith('/tally.go') else 'create'})
+            second['produces'].append({'package': 'internal/tally', 'declaration': 'func Count() int'})
+            second['red']['missing_symbols'] += missing
+            return draft
+        reason = ("C2: red.missing_symbols names a symbol of package 'internal/tally', which has no Go file before "
+                  'this bead; create the package in an earlier bead')
+        self.reject(plan(1), reason, checkout=ROOT / 'pilot')
+        # An ancestor must create a Go file in that package that every platform builds.
+        for path in ('internal/other/other.go', 'internal/tally/tally_windows.go', 'internal/tally/notes.txt'):
+            with self.subTest(path=path):
+                self.reject(plan(0, path), reason, checkout=ROOT / 'pilot')
+        self.accept(plan(0), checkout=ROOT / 'pilot')
+        # A new package is fine while no missing symbol is in it.
+        self.accept(plan(1, missing=()), checkout=ROOT / 'pilot')
 
     def test_produces_refuses_duplicate_symbols_in_a_package(self):
         item = {'package': '.', 'declaration': 'func Read() bool'}

@@ -304,29 +304,23 @@ class RedRules(JudgeCase):
             del plan['beads'][5]
         plan = changed_plan(self, fold)
         # The accepted C5 test and implementation know nothing of --help, and nothing at red can show it.
-        # Preflight may refuse the plan first, so only the check and its class are fixed here.
         _, red, green = CHAIN.beads['C5']
         for stage, commit in (('red', red), ('green', green)):
             with self.subTest(stage):
-                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan', result='infrastructure')
+                self.refused(self.judge('C5', stage, commit, plan=plan), 'input:plan', 'one changed argument list',
+                             'infrastructure')
 
-    def test_judge_refuses_two_argument_lists_without_preflight(self):
-        # The judge's own rule, for a plan that preflight accepted.
-        original = bead_judge.preflight.preflight_schema2
-
-        def accepted(*args, **kwargs):
-            plan, *rest = original(*args, **kwargs)
-            bead, = (bead for bead in plan['beads'] if bead['id'] == 'C5')
-            bead['cli_changes'] = [*bead['cli_changes'], ['--help']]
-            return plan, *rest
+    def test_judge_refuses_the_bead_shapes_that_preflight_refuses(self):
+        # The judge has no shape rule of its own. One function decides, for every bead of the plan, before any is judged.
         _, red, green = CHAIN.beads['C5']
-        with mock.patch.object(bead_judge.preflight, 'preflight_schema2', accepted):
+
+        def refusal(bead, *_):
+            return 'a shape the judge cannot judge' if bead['id'] == 'C6' else None
+        with mock.patch.object(bead_judge.preflight, 'judge_refusal', refusal):
             for stage, commit in (('red', red), ('green', green)):
                 with self.subTest(stage):
-                    self.refused(self.judge('C5', stage, commit), 'input:plan', 'one changed argument list per bead',
+                    self.refused(self.judge('C5', stage, commit), 'input:plan', 'C6: a shape the judge cannot judge',
                                  'infrastructure')
-            # A bead that changes no argument list is judged as before.
-            self.assertEqual(self.judge('C2', 'red', CHAIN.beads['C2'][1])['result'], 'pass')
 
     def test_command_change_with_missing_symbols_is_refused(self):
         def fold(plan):  # The bead that adds runBatch also adds --batch.
@@ -342,20 +336,8 @@ class RedRules(JudgeCase):
         _, red, green = CHAIN.beads['C3']
         for stage, commit in (('red', red), ('green', green)):
             with self.subTest(stage):
-                self.refused(self.judge('C3', stage, commit, plan=plan), 'input:plan', result='infrastructure')
-        # The judge's own rule, for a plan that preflight accepted.
-        original = bead_judge.preflight.preflight_schema2
-
-        def accepted(*args, **kwargs):
-            plan, *rest = original(*args, **kwargs)
-            bead, = (bead for bead in plan['beads'] if bead['id'] == 'C3')
-            bead['cli_changes'] = [['--batch']]
-            return plan, *rest
-        with mock.patch.object(bead_judge.preflight, 'preflight_schema2', accepted):
-            for stage, commit in (('red', red), ('green', green)):
-                with self.subTest(stage, preflight=False):
-                    self.refused(self.judge('C3', stage, commit), 'input:plan',
-                                 'no command change in a bead with missing symbols', 'infrastructure')
+                self.refused(self.judge('C3', stage, commit, plan=plan), 'input:plan', 'cannot have red.missing_symbols',
+                             'infrastructure')
 
     def test_one_timeout_is_not_blamed_on_the_commit(self):
         # C2 runs the parent's suite, then the stubs twice. C6 runs the parent's suite, the submission twice,
@@ -464,20 +446,28 @@ class RedRules(JudgeCase):
 
     def test_missing_symbol_in_a_new_package_is_a_plan_fault(self):
         # The test must import a package that does not exist at the parent, so Go never reports the missing name.
-        def change(plan, missing):
+        tally = {'path': 'internal/tally/tally.go', 'action': 'create'}
+
+        def change(plan, missing, creator=1):
             bead = plan['beads'][1]
-            bead['files'].append({'path': 'internal/tally/tally.go', 'action': 'create'})
+            plan['beads'][creator]['files'].append(tally)
+            if creator != 1:
+                bead['needs'].append(plan['beads'][creator]['id'])
+                bead['files'].append({**tally, 'action': 'modify'})
             bead['produces'].append({'package': 'internal/tally', 'declaration': 'func Count() int'})
             bead['red']['missing_symbols'] += missing
+            if missing:
+                bead['red']['tests'].append('TestCatalogC2Count')
         source = edit(fixture_test('C2').decode(), '\t"testing/iotest"\n', '\t"testing/iotest"\n\n'
                       '\t"example.invalid/gascity/catalog-check/internal/tally"\n') + (
             '\nfunc TestCatalogC2Count(t *testing.T) {\n\tif tally.Count() != 1 {\n\t\tt.Fatal()\n\t}\n}\n')
-
-        def named(plan):
-            change(plan, ['Count'])
-            plan['beads'][1]['red']['tests'].append('TestCatalogC2Count')
-        self.refused(self.red('C2', source, plan=changed_plan(self, named)), 'input:plan',
-                     "package the bead creates: 'internal/tally'", 'infrastructure')
+        # A bead that creates the package itself can never be judged, so the plan is refused before any work.
+        self.refused(self.red('C2', source, plan=changed_plan(self, lambda plan: change(plan, ['Count']))), 'input:plan',
+                     "C2: red.missing_symbols names a symbol of package 'internal/tally'", 'infrastructure')
+        # When C1 was to create it and its accepted commit did not, the C2 author is not charged for the import error.
+        late = changed_plan(self, lambda plan: change(plan, ['Count'], creator=0))
+        self.refused(self.red('C2', source, plan=late), 'input:parent', "earlier bead was to create: 'internal/tally'",
+                     'infrastructure')
         # A new package whose symbols the test need not use is judged as before.
         verdict = self.red('C2', fixture_test('C2'), plan=changed_plan(self, lambda plan: change(plan, [])))
         self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
@@ -1360,6 +1350,16 @@ class Inputs(JudgeCase):
                 plan['beads'][1]['files'].append({'path': path, 'action': 'modify'})
             with self.subTest(path):
                 self.infrastructure('input:plan', 'protected path', plan=self.plan(change))
+
+    def test_catalog_bead_cannot_declare_a_base_symbol_again(self):
+        # Accepted tests call run as the base declares it and no worker may change them, so a new shape never builds.
+        for name, declaration in (('extra-argument', 'func run(args []string, input io.Reader, out, errOut io.Writer) int'),
+                                  ('same-shape', 'func run(args []string, out, errOut io.Writer) int')):
+            def change(plan, declaration=declaration):
+                plan['beads'][4]['produces'].append({'package': '.', 'declaration': declaration})
+            with self.subTest(name):
+                self.infrastructure('input:plan', "C5: produced symbol 'run' is already declared in 'main.go'; a Catalog",
+                                    plan=self.plan(change))
 
     def test_wrong_parent_is_infrastructure(self):
         unrelated = self.repo.commit([], {'main.go': b'package main\n'}, 'Unrelated')

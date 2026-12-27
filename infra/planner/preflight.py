@@ -417,11 +417,40 @@ def cli_changes(value, bead_id):
     for args in values:
         for arg in args:
             field_text(arg, label, blank=True)
-    if len(values) > 1:
-        # The bead judge can check only one changed list per bead: at red every declared list is
-        # still unimplemented, so a test of one list hides a missing test of another.
-        raise ValueError(f'{bead_id}: cli_changes allows one changed argument list per bead')
     return values
+
+
+def judge_refusal(bead, catalog, in_base, sourceless):
+    """Return why the bead judge could not judge this bead fairly, or None.
+
+    Every plan shape the judge refuses is listed here and nowhere else. The judge reads the list
+    through preflight_schema2, so it refuses no shape that preflight accepts. It judges only
+    Catalog plans, whose tests are in the root package, and the last two rules are for those.
+    in_base holds (symbol, path) for each produced symbol the base declares, and sourceless the
+    packages of this bead's missing symbols that have no Go file before the bead.
+    """
+    if len(bead['cli_changes']) > 1:
+        # At red every declared list is still unimplemented, so a test of one list hides a
+        # missing test of another.
+        return 'cli_changes allows one changed argument list per bead'
+    if bead['cli_changes'] and bead['red']['missing_symbols']:
+        # At red the judge stubs the missing symbol, so the planned test fails whatever the command
+        # answers, and a test that runs the command and ignores its answer would pass.
+        return 'a bead with cli_changes cannot have red.missing_symbols; put the command change in its own bead'
+    if not catalog:
+        return None
+    if sourceless:
+        # The test must import a package that does not exist yet. Go reports the import and never
+        # the missing name, so no test could pass red.
+        return (f'red.missing_symbols names a symbol of package {min(sourceless)!r}, which has no Go file before '
+                'this bead; create the package in an earlier bead')
+    if in_base:
+        # The accepted tests call it as declared and no worker may change them, so a new shape
+        # can never build. Red has nothing to stub either way.
+        symbol, path = min(in_base)
+        return (f'produced symbol {symbol!r} is already declared in {path!r}; a Catalog bead cannot declare '
+                'it again, so name it under reads')
+    return None
 
 
 def go_ignores_path(path):
@@ -554,7 +583,7 @@ def directory_parts(path):
     return normalized_parts(Path(path).parent.as_posix())
 
 
-def check_interfaces(beads, ancestors, checkout, created, parse=None):
+def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=False):
     produced_packages = {Path(item['package']) for bead in beads.values() for item in bead['produces']}
     test_directories = {Path(path).parent for bead in beads.values() for path in bead['test_files']}
     base_tests = list(base_test_files(checkout, test_directories | produced_packages))
@@ -601,9 +630,12 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None):
         writable = {entry['path'] for entry in bead['files']}
         go_directories = {Path(path).parent.as_posix() for path in writable
                           if path.endswith('.go') and go_filename_is_portable(Path(path).name)}
-        produced_symbols, new_symbols = set(), set()
+        produced_symbols, new_symbols, in_base, sourceless = set(), set(), [], set()
         for item in bead['produces']:
             package = item['package']
+            sourced = any(  # A Go file that every platform builds, in the base or from an ancestor.
+                Path(path).parent.as_posix() == package and path.endswith('.go') and go_filename_is_portable(Path(path).name)
+                for path in base_sources + [path for path, owner in created.items() if owner in ancestors[bead_id]])
             if package not in go_directories:
                 raise ValueError(f'{bead_id}: produces package {package!r} has no writable .go file that builds on every platform')
             for symbol in parsed['declaration', item['declaration']]['symbols']:
@@ -618,8 +650,11 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None):
                     if path not in writable:
                         raise ValueError(f'{bead_id}: produced symbol {symbol!r} is already declared in {path!r}, '
                                          'which this bead does not own')
+                    in_base.append((symbol, path))
                 if key not in base_declarations:
                     new_symbols.add(symbol)
+                    if symbol in bead['red']['missing_symbols'] and not sourced:
+                        sourceless.add(package)
                 symbol_producers[key] = bead_id
                 produced_symbols.add(symbol)
         for symbol in bead['red']['missing_symbols']:
@@ -627,6 +662,8 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None):
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which is not produced by this bead')
             if symbol not in new_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
+        if reason := judge_refusal(bead, catalog, in_base, sourceless):
+            raise ValueError(f'{bead_id}: {reason}')
         for consumed in bead['consumes']:
             parent = consumed['from']
             if parent not in ancestors[bead_id]:
@@ -742,11 +779,6 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 if requirement not in bead_requirements:
                     raise ValueError(f'{bead_id}: Catalog cli_changes for {flag} must cover {requirement}')
                 catalog_changes.add(flag)
-        if changes and bead['red']['missing_symbols']:
-            # At red the judge stubs the missing symbol, so the planned test fails whatever the command
-            # answers, and a test that runs the command and ignores its answer would pass.
-            raise ValueError(f'{bead_id}: a bead with cli_changes cannot have red.missing_symbols; '
-                             'put the command change in its own bead')
         requested = path_flags(bead.get('protected_path_flags', []), f'{bead_id}: protected_path_flags')
         approved = requested.intersection(grants.get(bead_id, ()))
         for entry in array(bead['files'], f'{bead_id}: files', minimum=1, maximum=MAX_FILES):
@@ -811,7 +843,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 created[path] = bead_id
             elif not in_base and created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: modify path does not exist in base or an ancestor: {path!r}')
-    producers = check_interfaces(beads, ancestors, checkout, created, parse)
+    producers = check_interfaces(beads, ancestors, checkout, created, parse, catalog)
     ordered = [beads[id_] for id_ in ancestors]
     risks = {id_: risk([item['path'] for item in beads[id_]['files']], id_ in shared, id_ in producers)
              for id_ in ancestors}

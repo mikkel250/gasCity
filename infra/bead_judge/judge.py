@@ -26,7 +26,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from planner import preflight  # noqa: E402
-from planner.scope import protected_path_reason, protected_test_path_reason  # noqa: E402
+from planner.scope import protected_path_reason  # noqa: E402
 
 EXIT = {'pass': 0, 'quality': 10, 'infrastructure': 3}
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -642,14 +642,7 @@ class Judge:
         found = [bead for bead in self.beads if bead['id'] == self.request.bead]
         if len(found) != 1:
             raise Infrastructure('input:bead', f'the plan has no bead {self.request.bead!r}')
-        self.bead, = found
-        if len(self.bead['cli_changes']) > 1:
-            # At red the other lists are not implemented either, so the planned test fails whatever one list answers.
-            raise Infrastructure('input:plan', 'the judge checks one changed argument list per bead')
-        if self.bead['cli_changes'] and self.bead['red']['missing_symbols']:
-            # At red the missing symbol is a stub, so the planned test fails whatever the command answers,
-            # and a test that runs the command and ignores its answer would pass.
-            raise Infrastructure('input:plan', 'the judge checks no command change in a bead with missing symbols')
+        self.bead, = found  # preflight.judge_refusal has refused every bead shape the judge cannot judge.
         self.test_file, = self.bead['test_files']
         self.declared = {entry['path'] for entry in self.bead['files']}
         self.module = re.search(rb'(?m)^module[ \t]+"?([^\s"]+)', self.base.files.get('go.mod', b''))
@@ -708,8 +701,6 @@ class Judge:
         changed = commit.changes(self.parent)
         if not changed:
             refuse('scope', 'the commit changes no files')
-        if reason := protected_test_path_reason(self.test_file):
-            raise Infrastructure('input:plan', f'{reason}: {self.test_file!r}')
         if changed != {self.test_file}:
             refuse('scope', f'only {self.test_file!r} may change, not {sorted(changed - {self.test_file})}')
         if self.test_file in self.parent.entries:
@@ -861,10 +852,10 @@ class Judge:
                    if not all((self.package(directory + 'x'), name) in existing for name in symbols[item]['symbols'])]
             if not self.package_sources(self.parent, directory)[0] and any(
                     name in self.bead['red']['missing_symbols'] for item in new for name in symbols[item]['symbols']):
-                # The test must import a package that does not exist yet. Go reports the import and
-                # never the missing name, so no test could pass, and no author is charged for that.
-                raise Infrastructure('input:plan', 'the judge checks no missing symbol in a package the bead '
-                                     f'creates: {directory.rstrip("/")!r}')
+                # Preflight requires an earlier bead to create the package. Without it Go reports the
+                # import and never the missing name, so no test could pass, and no author is charged.
+                raise Infrastructure('input:parent', 'the parent lacks the package of a missing symbol, which an '
+                                     f'earlier bead was to create: {directory.rstrip("/")!r}')
             stubbed.update(name for item in new for name in symbols[item]['symbols'])
             present.update(name for item in declarations for name in symbols[item]['symbols']
                            if (self.package(directory + 'x'), name) in existing)
