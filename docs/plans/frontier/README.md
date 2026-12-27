@@ -26,7 +26,7 @@ Updated December 26, 2026. Update this section in the PR that changes an item's 
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. The live call is documented and not yet run |
 | 13 (W8) | Merged in [PR #74](https://github.com/mikkel250/gasCity/pull/74): suite generator, qualification, `test-quality` and `public-checks`. The real held-out suite was generated and qualified on December 26; its [digest and result](../../evidence/2026-12-26-held-out-suite.md) go into the approved plan record when a plan is accepted |
-| 6 (W2) | Bead judge open in [PR #69](https://github.com/mikkel250/gasCity/pull/69). In its fifth fix round after a cross-family review found 3 P1 and 9 P2 findings |
+| 6 (W2) | Bead judge open in [PR #69](https://github.com/mikkel250/gasCity/pull/69). Five fix rounds done. The final cross-family review found 2 P1 and 9 P2, so fixing stopped under the agreed stop rule until the owner decides how to proceed |
 | 8 (Lane B slice 2) | Finished on `feat/lane-b-slice-2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
 | 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). Catalog publishing stays refused until the owner creates the fork and a further PR records its ID |
 | 11 (A2) | Host lineage verifier finished on `feat/gate-audit-a2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
