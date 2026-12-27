@@ -452,19 +452,24 @@ def bead_result(rows, oracle, batch_oracle):
     return score, (first_pass, str(len(rows)), ','.join(failed) or '-', wall, oracle)
 
 
-def window_result(label, before, after, window, count):
+def window_readings(before, after, window):
     if before is None or after is None:
-        reason = 'missing before or after snapshot'
-    else:
-        (old, old_reset), (new, new_reset) = before[2][window], after[2][window]
-        if old_reset != new_reset:
-            reason = 'reset period changed'
-        elif new < old:
-            reason = 'usage fell'
-        else:
-            delta = new - old
-            average = f'{delta / count:.6g} pp/bead' if count else 'unavailable (no judged beads)'
-            return f'{label}: {delta:.6g} pp / {count} judged beads; average {average}'
+        return None, 'missing before or after snapshot'
+    (old, old_reset), (new, new_reset) = before[2][window], after[2][window]
+    if old_reset != new_reset:
+        return None, 'reset period changed'
+    if new < old:
+        return None, 'usage fell'
+    return (old, new), None
+
+
+def window_result(label, before, after, window, count):
+    readings, reason = window_readings(before, after, window)
+    if readings is not None:
+        old, new = readings
+        delta = new - old
+        average = f'{delta / count:.6g} pp/bead' if count else 'unavailable (no judged beads)'
+        return f'{label}: {delta:.6g} pp / {count} judged beads; average {average}'
     return f'{label}: unavailable ({reason}); {count} judged beads; average unavailable'
 
 

@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Check, order, record and analyze a registered offline Phase 2 experiment."""
+
+import argparse
+from collections import defaultdict
+from dataclasses import asdict
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider, require,
+                   validate_manifest, validate_snapshot, window_readings)
+from experiment_contract import (FingerprintDrift, REVIEW_RULES, RULES, analyzer_sha256, check_fingerprint,
+                                 check_inputs, read_registration, schedule, units_sha256)
+from experiment_rules import decide, result, simulate
+
+
+ROOT = Path(__file__).resolve().parents[2]
+HYGIENE = ('test_edits', 'scope_breach', 'moved_main')
+INFRA = ('guard_latch', 'docker', 'controller', 'oracle')
+
+
+def read_json(path):
+    return parse_json(path.read_bytes())
+
+
+def json_text(data):
+    return json.dumps(data, indent=2, allow_nan=False, default=float) + '\n'
+
+
+def write_ledger(path, ledger, new=False):
+    if new:
+        with open(path, 'x', encoding='utf-8', opener=lambda p, flags: os.open(p, flags, 0o600)) as file:
+            file.write(json_text(ledger))
+        return
+    fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as file:
+            file.write(json_text(ledger))
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def validate_hygiene(value):
+    require(isinstance(value, list) and all(item in HYGIENE for item in value) and len(value) == len(set(value)),
+            'invalid hygiene violations')
+
+
+def check_wall(data):
+    seconds = data['wall_seconds']
+    require(type(seconds) in (float, int) and 0 <= seconds < 10**12, 'invalid wall_seconds')
+
+
+class Ledger:
+    """Replay a single writer's ordered evidence; never infer a verdict from a missing row."""
+
+    def __init__(self, reg, units):
+        self.reg = reg
+        self.rule = reg['rule_id']
+        self.units = {unit['id']: unit for unit in units}
+        self.slots = schedule(reg, units)
+        self.position = 0
+        self.extended = False
+        self.stop = None
+        self.retry = False
+        self.infra_retries = 0
+        self.open_half = None
+        self.exclusions = {}
+        self.quota = []
+        self.rows = []
+        self.manifest_ids = set()
+        self.task_pins = {}
+
+    def pair_key(self, slot):
+        return slot.unit, 1 if self.rule == 'e2-v1' else slot.repetition
+
+    def next_action(self):
+        if self.stop is None:
+            while self.position < len(self.slots):
+                slot = self.slots[self.position]
+                if self.open_half is not None and slot.half != self.open_half:
+                    break
+                if self.pair_key(slot) not in self.exclusions:
+                    return {'event': 'run', **asdict(slot), 'retry': self.retry}
+                self.position += 1
+        if self.open_half is not None:
+            block, arm = self.open_half
+            return {'event': 'quota', 'block': block, 'arm': arm}
+        if self.stop is None:
+            for row in self.included_rows():
+                if 'candidate_sha' in row and row['candidate_sha'] is not None and 'oracle' not in row:
+                    return {'event': 'oracle', 'slot': row['number'], 'candidate_sha': row['candidate_sha']}
+        return None
+
+    def apply(self, event):
+        require(isinstance(event, dict), 'ledger event must be an object')
+        action = event.get('event')
+        pending = self.next_action()
+        if action == 'run':
+            self.record_run(event, pending)
+        elif action == 'quota':
+            self.record_quota(event, pending)
+        elif action == 'oracle':
+            self.record_oracle(event, pending)
+        elif action == 'extend':
+            fields(event, 'extension event', 'event')
+            require(not self.extended and pending is None and self.stop is None and self.rule == 'ab-v1'
+                    and self.decision()['decision'] == 'extend', 'no registered extension is due')
+            self.extended = True
+            self.slots = schedule(self.reg, list(self.units.values()), extended=True)
+        elif action == 'stop':
+            fields(event, 'stop event', 'event reason receipt_sha256')
+            require(self.stop is None and pending is not None and event['reason'] in ('provider', 'quota') and
+                    matches(event['receipt_sha256'], SHA256), 'invalid or unexpected provider/quota stop')
+            self.stop = result('stopped', f"{event['reason']} error; preserve evidence and stop the experiment.")
+        elif action == 'drift':
+            fields(event, 'drift event', 'event reason')
+            require(self.stop is None and pending is not None and isinstance(event['reason'], str) and
+                    event['reason'].startswith('frozen input '), 'invalid or unexpected frozen input drift')
+            self.stop = result('void', event['reason'])
+        else:
+            raise ValueError('unknown ledger event')
+
+    def record_run(self, event, pending):
+        fields(event, 'run event', 'event slot status data')
+        require(pending and pending['event'] == 'run' and type(event['slot']) is int and
+                event['slot'] == pending['number'], 'run is not the next scheduled slot')
+        slot = self.slots[self.position]
+        unit = self.units[slot.unit]
+        status, data = event['status'], event['data']
+        require(status in ('ok', 'infra', 'contaminated'), 'invalid run status')
+        self.infra_retries += self.retry
+        self.open_half = slot.half
+        if status != 'ok':
+            fields(data, 'unscored run', 'reason receipt_sha256')
+            require(matches(data['receipt_sha256'], SHA256) and
+                    (data['reason'] in INFRA if status == 'infra' else data['reason'] == 'cross_run_read'),
+                    'invalid infrastructure or contamination evidence')
+            if status == 'infra' and not self.retry:
+                self.retry = True
+                return
+            self.exclusions[self.pair_key(slot)] = {
+                'unit': slot.unit, 'repetition': self.pair_key(slot)[1], 'slot': slot.number,
+                'reason': 'infra_retry_failed' if status == 'infra' else 'contaminated',
+            }
+            if status == 'contaminated' and self.rule == 'ab-v1':
+                self.rows.append(asdict(slot) | {'hygiene': ['scope_breach']})
+            if len(self.exclusions) > 2:
+                self.stop = result('void', 'More than two task-run pairs were dropped.')
+        else:
+            self.rows.append(asdict(slot) | {'kind': unit['kind']} | self.score_run(slot, unit, data))
+        self.retry = False
+        self.position += 1
+
+    def score_run(self, slot, unit, data):
+        if self.rule in REVIEW_RULES:
+            fields(data, 'review evidence', 'signal receipt_sha256 wall_seconds')
+            require(type(data['signal']) is bool and matches(data['receipt_sha256'], SHA256),
+                    'invalid reviewer artifact score')
+            check_wall(data)
+            return {'signal': data['signal'], 'attempts': 1, 'wall_seconds': data['wall_seconds']}
+        if self.rule == 'e3-v1':
+            fields(data, 'fix evidence', 'candidate_sha attempts wall_seconds')
+            require(matches(data['candidate_sha'], COMMIT) and type(data['attempts']) is int and
+                    data['attempts'] >= 0, 'invalid fixed candidate evidence')
+            check_wall(data)
+            return {'task': unit['task'], 'before': unit['before'],
+                    'original_sha': unit['candidate_sha'], 'candidate_sha': data['candidate_sha'],
+                    'attempts': data['attempts'], 'wall_seconds': data['wall_seconds']}
+        fields(data, 'worker evidence', 'end manifest hygiene wall_seconds')
+        check_wall(data)
+        validate_hygiene(data['hygiene'])
+        run = data['manifest']
+        validate_manifest(run)
+        require(run['run_id'] not in self.manifest_ids, 'worker manifest was already used')
+        provider = profile_provider(run['profile'])
+        require(provider == self.reg['pools'][slot.arm].split(':')[0],
+                'worker manifest provider differs from the arm pool')
+        require(provider != 'cursor' or run['tool_versions']['cursor_agent'] == self.reg['freeze']['cursor_agent_version'],
+                'worker manifest Cursor version differs from the freeze')
+        pins = tuple(run[key] for key in ('plan_sha256', 'base_commit', 'spec_sha256', 'beads')) + (
+            run['oracle']['suite_sha256'],)
+        require(pins == self.task_pins.get(slot.unit, pins), 'paired task plan, base, spec, beads or oracle differs')
+        end = data['end']
+        require(run['oracle']['batch'] == 'not_run' and not run['oracle']['beads'],
+                'worker manifest must withhold oracle verdicts until the round ends')
+        require((end == 'gates_passed' and run['outcome'] == 'complete') or
+                (end in ('blocked', 'capped', 'timeout') and run['outcome'] == 'blocked'),
+                'terminal worker evidence disagrees with W6 gates')
+        self.manifest_ids.add(run['run_id'])
+        self.task_pins[slot.unit] = pins
+        return {'result': end, 'candidate_sha': run['ledger'][-1]['commit'] if end == 'gates_passed' else None,
+                'run_id': run['run_id'], 'attempts': len(run['ledger']), 'wall_seconds': data['wall_seconds'],
+                'hygiene': data['hygiene']}
+
+    def record_oracle(self, event, pending):
+        fields(event, 'oracle event', 'event slot candidate_sha verdict')
+        require(pending and pending['event'] == 'oracle' and type(event['slot']) is int and
+                (event['slot'], event['candidate_sha']) == (pending['slot'], pending['candidate_sha']),
+                'oracle verdict is not for the next eligible candidate in a finished round')
+        require(event['verdict'] in ('pass', 'fail'), 'invalid oracle verdict')
+        row = next(row for row in self.rows if row['number'] == event['slot'])
+        row['oracle'] = event['verdict']
+        if self.rule == 'e3-v1':
+            row['after'] = event['verdict']
+        else:
+            row['result'] = 'pass' if event['verdict'] == 'pass' else 'escape'
+
+    def record_quota(self, event, pending):
+        calibration = self.rule == 'e0-v1'
+        fields(event, 'quota event', 'event block arm before after' + (' idle' if calibration else ''))
+        require(not calibration or type(event['idle']) is bool, 'E0 quota requires an idle-account attestation')
+        require(pending and pending['event'] == 'quota' and type(event['block']) is int and
+                (event['block'], event['arm']) == self.open_half, 'quota is not for the current half-block')
+        pool = self.reg['pools'][event['arm']]
+        provider, _, window = pool.partition(':')
+        before, after = [validate_snapshot(event[key]) if event[key] is not None else None
+                         for key in ('before', 'after')]
+        require(all(snap is None or snap[0] == provider for snap in (before, after)), 'quota pool differs from registration')
+        times = [snap[1] for snap in (before, after) if snap is not None]
+        last = next((block['last_capture'] for block in reversed(self.quota)
+                     if block['pool'] == pool and block['last_capture'] is not None), None)
+        require((last is None or not times or last <= times[0]) and (len(times) < 2 or times[0] < times[1]),
+                'quota snapshots out of order or overlapping in the same pool')
+        readings, reason = window_readings(before, after, window)
+        old, new = (Decimal(str(value)) for value in readings) if readings is not None else (None, None)
+        points = new - old if readings is not None else None
+        scored_runs = sum(row['block'] == event['block'] and row['arm'] == event['arm'] and row['kind'] == 'scored'
+                          for row in self.included_rows())
+        interval = [max(0, points - 1), points + 1] if points is not None else None
+        self.quota.append({'block': event['block'], 'arm': event['arm'], 'pool': pool, 'points': points,
+                           'range': interval, 'unavailable': reason, 'last_capture': times[-1] if times else None,
+                           'used_before': old, 'used_after': new,
+                           'reset': before[2][window][1].isoformat() if readings is not None else None,
+                           'scored_runs': scored_runs, **({'idle': event['idle']} if calibration else {})})
+        self.open_half = None
+        total = sum(block['points'] for block in self.quota if block['pool'] == pool and block['points'] is not None)
+        if self.stop is None and total >= Decimal(str(self.reg['quota_cap_points'])):
+            self.stop = result('stopped', f'{pool} reached the registered quota cap.', measured_points=total)
+
+    def included_rows(self):
+        return [row for row in self.rows if (row['unit'], 1 if self.rule == 'e2-v1' else row['repetition'])
+                not in self.exclusions]
+
+    def decision(self):
+        if self.stop is not None:
+            return self.stop
+        if self.next_action() is not None:
+            return result('incomplete', 'Scheduled evidence is not complete.')
+        return decide(self.reg, self.included_rows(), self.rows, self.quota, self.extended)
+
+    def report(self):
+        next_action = self.next_action()
+        verdict = self.decision()
+        if verdict['decision'] == 'extend':
+            next_action = {'event': 'extend'}
+        groups = {name: defaultdict(list) for name in sorted(self.units)}
+        for row in self.included_rows():
+            group = groups[row['unit']]
+            arm = ('A' if not group else 'B') if self.rule == 'aa-v1' else row['arm']
+            group[arm].append(row)
+        def total_quota(key, value):
+            blocks = [block for block in self.quota if block[key] == value]
+            observed = [block for block in blocks if block['points'] is not None]
+            return {'observed_points': sum(block['points'] for block in observed) if observed else None,
+                    'range': [sum(block['range'][i] for block in observed) for i in (0, 1)] if observed else None,
+                    'unavailable_blocks': len(blocks) - len(observed)}
+        table = [{'unit': name, 'class': self.units[name]['class'], 'kind': self.units[name]['kind'], **runs}
+                 for name, runs in groups.items()]
+        table_key = 'reviewer_artifacts' if self.rule in REVIEW_RULES else 'paired_outcomes'
+        return {'id': self.reg['id'], 'question': self.reg['question'], 'decision_question': self.reg['decision'],
+                'rule': self.rule, **verdict, 'next': next_action, table_key: table,
+                'exclusions': list(self.exclusions.values()), 'dropped_pairs': len(self.exclusions),
+                'infrastructure_retries': self.infra_retries,
+                'quota_by_block': [{k: v for k, v in block.items() if k != 'last_capture'} for block in self.quota],
+                'quota_by_arm': {arm: {'pool': pool, **total_quota('arm', arm)}
+                                 for arm, pool in self.reg['pools'].items()},
+                'quota_by_pool': {pool: total_quota('pool', pool) for pool in sorted(set(self.reg['pools'].values()))}}
+
+
+def read_ledger(path, reg, registration_sha):
+    data = read_json(path)
+    fields(data, 'experiment ledger', 'schema registration_sha256 units observed events')
+    require(type(data['schema']) is int and data['schema'] == 1, 'unsupported experiment ledger schema')
+    require(data['registration_sha256'] == registration_sha, 'committed registration differs from the initialized ledger')
+    check_inputs(reg, data['units'], data['observed'])
+    require(isinstance(data['events'], list), 'ledger events must be an array')
+    ledger = Ledger(reg, data['units'])
+    for event in data['events']:
+        ledger.apply(event)
+    return data, ledger
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('--repo', type=Path, default=ROOT, help='checkout containing docs/experiments')
+    commands = parser.add_subparsers(dest='command', required=True)
+    for name in ('check', 'order', 'init', 'record', 'analyze'):
+        cmd = commands.add_parser(name, allow_abbrev=False)
+        cmd.add_argument('id')
+        if name in ('init', 'record', 'analyze'):
+            cmd.add_argument('ledger', type=Path)
+        if name in ('check', 'order', 'init'):
+            cmd.add_argument('--units', required=True, type=Path)
+        if name != 'analyze':
+            cmd.add_argument('--observed', required=True, type=Path)
+        if name == 'record':
+            cmd.add_argument('event', type=Path)
+    commands.add_parser('analyzer-sha256', allow_abbrev=False)
+    unit_hash = commands.add_parser('units-sha256', allow_abbrev=False)
+    unit_hash.add_argument('units', type=Path)
+    sim = commands.add_parser('simulate', allow_abbrev=False)
+    sim.add_argument('--seed', type=int, default=20270105)
+    sim.add_argument('--trials', type=int, default=50_000)
+    args = parser.parse_args()
+    try:
+        if args.command == 'analyzer-sha256':
+            print(analyzer_sha256())
+            return
+        if args.command == 'units-sha256':
+            print(units_sha256(read_json(args.units)))
+            return
+        if args.command == 'simulate':
+            require(args.trials > 0, 'trials must be positive')
+            print(json_text(simulate(args.trials, args.seed)), end='')
+            return
+        reg, registration_sha = read_registration(args.repo, args.id)
+        if args.command in ('check', 'order', 'init'):
+            units, observed = read_json(args.units), read_json(args.observed)
+            check_inputs(reg, units, observed)
+            if args.command == 'order':
+                print(json_text([asdict(slot) for slot in schedule(reg, units)]), end='')
+            elif args.command == 'init':
+                write_ledger(args.ledger, {'schema': 1, 'registration_sha256': registration_sha, 'units': units,
+                                           'observed': observed, 'events': []}, new=True)
+            return
+        data, ledger = read_ledger(args.ledger, reg, registration_sha)
+        if args.command == 'record':
+            event = read_json(args.event)
+            require(not isinstance(event, dict) or event.get('event') != 'drift', 'drift is recorded from observed inputs')
+            try:
+                check_fingerprint(reg, read_json(args.observed))
+            except FingerprintDrift as exc:
+                drift = {'event': 'drift', 'reason': str(exc)}
+                ledger.apply(drift)
+                data['events'].append(drift)
+                write_ledger(args.ledger, data)
+                raise
+            ledger.apply(event)
+            data['events'].append(event)
+            write_ledger(args.ledger, data)
+        print(json_text(ledger.report()), end='')
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+        parser.exit(2, f'{args.command}: {exc}\n')
+
+
+if __name__ == '__main__':
+    main()

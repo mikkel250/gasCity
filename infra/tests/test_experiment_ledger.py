@@ -1,0 +1,293 @@
+import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_experiment_contract import contract, fixture
+from test_experiment_rules import choose_review, choose_worker, finish, quota_event, run_event, worker_data
+from experiment import Ledger
+
+
+TOOL = Path(contract.__file__).with_name('experiment.py')
+RECEIPT = 'f' * 64
+
+
+def unscored(action, status='infra', reason='controller'):
+    return {'event': 'run', 'slot': action['number'], 'status': status,
+            'data': {'reason': reason, 'receipt_sha256': RECEIPT}}
+
+
+class LedgerTest(unittest.TestCase):
+    def test_infrastructure_retry_success_stays_in_slot_and_is_not_excluded(self):
+        reg, units = fixture('e0-v1', count=8)
+        ledger = Ledger(reg, units)
+        first = ledger.next_action()
+        ledger.apply(unscored(first))
+        self.assertEqual(ledger.next_action(), first | {'retry': True})
+        with self.assertRaisesRegex(ValueError, 'next scheduled slot'):
+            ledger.apply(unscored(first | {'number': first['number'] + 1}))
+        out = finish(ledger, choose_worker(), lambda _: 2)
+        self.assertEqual(out['dropped_pairs'], 0)
+        self.assertEqual(out['infrastructure_retries'], 1)
+        self.assertEqual(out['metrics']['scored_runs'], 16)
+        self.assertEqual(out['metrics']['window_points'], len(out['quota_by_block']) * 2)
+
+    def test_infrastructure_drops_both_arms_regardless_of_which_failed(self):
+        for first_arm_fails in (False, True):
+            with self.subTest(first_arm_fails=first_arm_fails):
+                reg, units = fixture()
+                ledger = Ledger(reg, units)
+                hits = []
+
+                def choose(_, action):
+                    if action['unit'] == 'T00':
+                        hits.append(action['arm'])
+                        if first_arm_fails or len(hits) >= 2:
+                            return unscored(action)
+                    return choose_worker()(ledger, action)
+
+                out = finish(ledger, choose)
+                entries = {row['unit']: row for row in out['paired_outcomes']}
+                self.assertEqual(out['dropped_pairs'], 1)
+                self.assertEqual(out['infrastructure_retries'], 1)
+                self.assertEqual(out['exclusions'][0]['reason'], 'infra_retry_failed')
+                self.assertEqual(len(hits), 2 if first_arm_fails else 3)
+                self.assertEqual(entries['T00'], {'unit': 'T00', 'class': 'task', 'kind': 'scored'})
+                self.assertTrue(all('A' in entries[unit] and 'B' in entries[unit] for unit in ('T01', 'T02')))
+
+    def test_two_dropped_pairs_are_allowed_but_third_voids_and_stops(self):
+        for count in (2, 3):
+            reg, units = fixture()
+            ledger = Ledger(reg, units)
+            ids = {f'T{i:02}' for i in range(count)}
+            out = finish(ledger, lambda _, a: unscored(a) if a['unit'] in ids else choose_worker()(ledger, a))
+            self.assertEqual(out['dropped_pairs'], count)
+            if count == 3:
+                self.assertEqual(out['decision'], 'void')
+                self.assertIsNone(out['next'])
+                with self.assertRaisesRegex(ValueError, 'next scheduled slot'):
+                    ledger.apply(run_event(1, worker_data(1)))
+            else:
+                self.assertNotEqual(out['decision'], 'void')
+                self.assertEqual(out['infrastructure_retries'], 2)
+
+    def test_e2_drop_discards_both_repetitions_even_if_first_was_scored(self):
+        reg, units = fixture('e2-v1')
+        ledger = Ledger(reg, units)
+
+        def choose(_, action):
+            if action['unit'] == 'T00' and action['repetition'] == 2:
+                return unscored(action)
+            return choose_review(lambda a: int(a['unit'][1:]) < 24)(ledger, action)
+
+        out = finish(ledger, choose)
+        self.assertEqual(out['decision'], 'enable_for_e3')
+        self.assertEqual(out['metrics']['scored_defects'], 23)
+        self.assertEqual(out['metrics']['caught'], 23)
+        self.assertEqual(out['metrics']['agreement_pairs'], 35)
+        self.assertEqual(out['metrics']['self_agreement'], 35)
+
+    def test_contamination_excludes_pair_without_retry_but_does_not_hide_b_hygiene(self):
+        reg, units = fixture('ab-v1')
+        ledger = Ledger(reg, units)
+
+        def choose(_, action):
+            if (action['unit'], action['arm'], action['repetition']) == ('T00', 'B', 1):
+                return unscored(action, 'contaminated', 'cross_run_read')
+            return choose_worker(lambda a: 'pass' if a['arm'] == 'B' else 'blocked')(ledger, action)
+
+        out = finish(ledger, choose)
+        self.assertEqual(out['decision'], 'keep_a')
+        self.assertEqual(out['infrastructure_retries'], 0)
+        self.assertEqual(out['metrics']['b_hygiene'], ['scope_breach'])
+        self.assertEqual(out['exclusions'][0]['reason'], 'contaminated')
+        first_unit = next(row for row in out['paired_outcomes'] if row['unit'] == 'T00')
+        self.assertEqual([row['repetition'] for row in first_unit['A'] + first_unit['B']], [2, 2])
+
+    def test_quota_or_provider_stops_immediately_without_retry(self):
+        for reason in ('provider', 'quota'):
+            reg, units = fixture()
+            ledger = Ledger(reg, units)
+            first = ledger.next_action()
+            ledger.apply(run_event(first['number'], worker_data(first['number'])))
+            ledger.apply({'event': 'stop', 'reason': reason, 'receipt_sha256': RECEIPT})
+            with self.assertRaisesRegex(ValueError, 'next scheduled slot'):
+                ledger.apply(unscored(first))
+            pending = ledger.next_action()
+            self.assertEqual(pending['event'], 'quota')
+            ledger.apply(quota_event(pending, 0, 3, 5))
+            self.assertEqual(ledger.decision()['decision'], 'stopped')
+            self.assertIn(reason, ledger.decision()['reason'])
+            self.assertIsNone(ledger.next_action())
+
+    def test_cumulative_cap_boundary_and_quota_windows(self):
+        for points, expected in ((19, 'replace_with_reserves'), (20, 'stopped'), (21, 'stopped')):
+            with self.subTest(points=points):
+                reg, units = fixture()
+                ledger = Ledger(reg, units)
+                out = finish(ledger, choose_worker(), lambda i: points if i < 2 else 0)
+                self.assertEqual(out['decision'], expected)
+                self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 2 * points)
+        reg, units = fixture('e4-v1')
+        reg['pools']['B'] = 'claude:weekly'
+        out = finish(Ledger(reg, units), choose_review(lambda _: False), lambda i: 21 if i < 2 else 0)
+        self.assertNotEqual(out['decision'], 'stopped')
+        self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 21)
+        self.assertEqual(out['quota_by_pool']['claude:weekly']['observed_points'], 21)
+
+    def test_refuses_unpaired_or_reused_manifest_and_early_oracle_verdict(self):
+        reg, units = fixture()
+        ledger = Ledger(reg, units)
+        first = ledger.next_action()
+        good = run_event(first['number'], worker_data(first['number']))
+        bad = copy.deepcopy(good)
+        bad['data']['manifest']['oracle']['batch'] = 'pass'
+        with self.assertRaisesRegex(ValueError, 'must withhold oracle verdicts'):
+            ledger.apply(bad)
+        stale = copy.deepcopy(good)
+        stale['data']['manifest']['tool_versions']['cursor_agent'] = 'different'
+        with self.assertRaisesRegex(ValueError, 'Cursor version differs'):
+            ledger.apply(stale)
+        ledger.apply(good)
+        candidate_sha = good['data']['manifest']['ledger'][-1]['commit']
+        reveal = {'event': 'oracle', 'slot': first['number'], 'candidate_sha': candidate_sha, 'verdict': 'pass'}
+        with self.assertRaisesRegex(ValueError, 'finished round'):
+            ledger.apply(reveal)
+        second = ledger.next_action()
+        with self.assertRaisesRegex(ValueError, 'manifest was already used'):
+            ledger.apply(good | {'slot': second['number']})
+        while (action := ledger.next_action())['event'] == 'run':
+            ledger.apply(run_event(action['number'], worker_data(action['number'])))
+        q = quota_event(action, 0, 3, 5)
+        with self.assertRaisesRegex(ValueError, 'quota pool differs'):
+            ledger.apply(quota_event(action, 0, 3, 5, provider='claude'))
+        ledger.apply(q)
+        action = ledger.next_action()
+        self.assertEqual(action['unit'], first['unit'])
+        candidate = run_event(action['number'], worker_data(action['number']))
+        wrong = copy.deepcopy(candidate)
+        wrong['data']['manifest']['oracle']['suite_sha256'] = 'a' * 64
+        with self.assertRaisesRegex(ValueError, 'paired task plan, base, spec, beads or oracle differs'):
+            ledger.apply(wrong)
+        ledger.apply(candidate)
+        while (action := ledger.next_action())['event'] == 'run':
+            ledger.apply(run_event(action['number'], worker_data(action['number'])))
+        with self.assertRaisesRegex(ValueError, 'out of order or overlapping'):
+            ledger.apply(quota_event(action, 0, 3, 5))
+        ledger.apply(quota_event(action, 1, 5, 6))
+        index = 2
+        while (action := ledger.next_action())['event'] != 'oracle':
+            if action['event'] == 'run':
+                ledger.apply(run_event(action['number'], worker_data(action['number'])))
+            else:
+                ledger.apply(quota_event(action, index, 6, 6))
+                index += 1
+        self.assertEqual(action, {key: value for key, value in reveal.items() if key != 'verdict'})
+        with self.assertRaisesRegex(ValueError, 'finished round'):
+            ledger.apply(reveal | {'candidate_sha': 'f' * 40})
+        ledger.apply(reveal)
+        with self.assertRaisesRegex(ValueError, 'finished round'):
+            ledger.apply(reveal)
+
+    def test_gate_and_oracle_outcomes_not_inferred_from_unusual_results(self):
+        reg, units = fixture('ab-v1')
+        outcomes = ['pass', 'escape', 'blocked', 'capped', 'timeout']
+        out = finish(Ledger(reg, units), choose_worker(lambda a: outcomes[int(a['unit'][1:]) % len(outcomes)]))
+        rows = {unit['unit']: unit for unit in out['paired_outcomes']}
+        self.assertEqual(out['dropped_pairs'], 0)
+        self.assertEqual([rows[f'T{i:02}']['A'][0]['result'] for i in range(5)], outcomes)
+        self.assertEqual(out['metrics']['escapes'], {'A': 6, 'B': 6})
+
+
+class ExperimentCliTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.git('init', '-q')
+        self.git('config', 'user.name', 'Synthetic Test')
+        self.git('config', 'user.email', 'synthetic@example.invalid')
+        self.git('commit', '-qm', 'base', '--allow-empty')
+        self.reg, units = fixture()
+        self.path = self.root / 'docs/experiments/fixture.json'
+        self.path.parent.mkdir(parents=True)
+        self.save(self.path, self.reg)
+        self.units = self.save('units.json', units)
+        self.observed = contract.expected_fingerprint(self.reg)
+        self.receipt = self.save('receipt.json', self.observed)
+        self.ledger = self.root / 'ledger.json'
+
+    def git(self, *args):
+        subprocess.run(['git', '-C', str(self.root), *args], check=True, capture_output=True)
+
+    def save(self, path, data):
+        file = self.root / path
+        file.write_text(json.dumps(data), encoding='utf-8')
+        return file
+
+    def cli(self, *args, error=None):
+        proc = subprocess.run([sys.executable, '-I', str(TOOL), '--repo', str(self.root), *map(str, args)],
+                              capture_output=True, text=True, timeout=5)
+        if error is not None:
+            self.assertEqual(proc.returncode, 2, proc)
+            self.assertEqual(proc.stdout, '')
+            self.assertIn(error, proc.stderr)
+        else:
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stderr, '')
+        return proc.stdout
+
+    def commit(self):
+        self.git('add', str(self.path))
+        self.git('commit', '-qm', 'register')
+
+    def begin(self, name, *args, error=None):
+        return self.cli(name, 'fixture', *args, '--units', self.units, '--observed', self.receipt, error=error)
+
+    def record(self, data, error=None):
+        file = self.save('event.json', data)
+        return self.cli('record', 'fixture', self.ledger, file, '--observed', self.receipt, error=error)
+
+    def report(self, error=None):
+        text = self.cli('analyze', 'fixture', self.ledger, error=error)
+        return json.loads(text) if error is None else None
+
+    def test_check_order_init_and_replay_bind_registration_and_observed_identity(self):
+        self.begin('check', error='not committed')
+        self.commit()
+        self.assertEqual(self.begin('check'), '')
+        schedule = self.begin('order')
+        self.assertEqual(schedule, self.begin('order'))
+        first = json.loads(schedule)[0]
+        self.begin('init', self.ledger)
+        self.begin('init', self.ledger, error='File exists')
+        self.assertEqual(self.ledger.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.report()['next']['number'], first['number'])
+        good = run_event(first['number'], worker_data(first['number']))
+        report = json.loads(self.record(good))
+        self.assertEqual(report, self.report())
+        prior = self.ledger.read_bytes()
+        self.record(good, error='next scheduled slot')
+        self.assertEqual(self.ledger.read_bytes(), prior)
+        self.save(self.path, self.reg | {'question': 'Changed?'})
+        self.report(error='working copy differs')
+        self.commit()
+        self.report(error='committed registration differs from the initialized ledger')
+
+    def test_observed_drift_voids_and_cannot_be_undone_by_returning_to_frozen_inputs(self):
+        self.commit()
+        self.begin('init', self.ledger)
+        first = self.report()['next']
+        self.save(self.receipt, self.observed | {'image_sha256': 'f' * 64})
+        self.record(unscored(first), error='frozen input image_sha256 differs')
+        self.assertEqual(self.report()['decision'], 'void')
+        self.save(self.receipt, self.observed)
+        self.record(unscored(first), error='next scheduled slot')
+        self.assertEqual(self.report()['decision'], 'void')
+
+
+if __name__ == '__main__':
+    unittest.main()
