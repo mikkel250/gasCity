@@ -13,7 +13,7 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 25, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 26, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
@@ -25,7 +25,17 @@ Updated December 25, 2026. Update this section in the PR that changes an item's 
 | 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal recovery is unproven: after clearing the hold and resuming, ready work wasn't claimed within 180 s. The owner merged slice 1 first, so its recovery or the design's P6 fallback must be qualified before slice 3 installs the guard; slice 2 still needs the end-to-end check |
 | 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. Its recovery after a refused launch (P6) is still unqualified |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
+| 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. The live call is documented and not yet run |
+| 13 (W8) | Merged in [PR #74](https://github.com/mikkel250/gasCity/pull/74): suite generator, qualification, `test-quality` and `public-checks`. The real held-out suite was generated and qualified on December 26; its [digest and result](../../evidence/2026-12-26-held-out-suite.md) go into the approved plan record when a plan is accepted |
+| 6 (W2) | Bead judge open in [PR #69](https://github.com/mikkel250/gasCity/pull/69). Five fix rounds done. The final cross-family review found 2 P1 and 9 P2, so fixing stopped under the agreed stop rule until the owner decides how to proceed |
+| 8 (Lane B slice 2) | Finished on `feat/lane-b-slice-2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
+| 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). Catalog publishing stays refused until the owner creates the fork and a further PR records its ID |
+| 11 (A2) | Host lineage verifier finished on `feat/gate-audit-a2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
+| 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
+| 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |
+| G8 (Restart script) | Merged in [PR #73](https://github.com/mikkel250/gasCity/pull/73). It resumes nothing until the operator writes `STATE_DIR/same-account-PROVIDER` |
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
+| H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
 | H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
 | All others | Not started |
 

@@ -106,7 +106,7 @@ Build a new dependency-free Go program, `stockroom`, in a new `benchmark/` direc
 
 | Part | Content |
 |---|---|
-| Commands | `check`, `balance`, `history SKU`, `find QUERY`, `report --format text\|csv` |
+| Commands | `check`, `balance [--sku SKU] [--wh WAREHOUSE]`, `history SKU`, `find [--count] QUERY`, `report [--format text\|csv]`, `help`. The [seed README](../../../benchmark/stockroom/README.md#commands) is the behavior contract. |
 | Packages | `internal/event` (parse), `internal/ledger` (state), `internal/query`, `internal/render`, `internal/cli`, root `main.go` |
 | Seed size | 1,200–1,800 non-test lines, with a passing suite |
 | Shared contracts | one diagnostic format with line numbers, one exit-code precedence rule, stable output order, integer quantities only |
@@ -431,6 +431,8 @@ Use `MAX_FINDINGS = 8`. Tune wording only on the dev corpus. A changed prompt is
 
 `repro` may be `null`. Its `exit`, `stdout` and `stderr` are the **expected** results, in the oracle's case format. Confidence accepts only 50, 75 or 100.
 
+The runner does not accept every well-formed answer as a clean review. A review that marks every requirement `not_shown` is not clean and goes to a person, and a review whose stream reports any tool use is rejected. Raw sandbox output stays out of failure records, because it can carry oracle material; a record keeps the exit status and a fixed reason.
+
 ### 4.4 Deterministic post-processing
 
 The model does not issue a verdict. The script does, in this order:
@@ -440,8 +442,8 @@ The model does not issue a verdict. The script does, in this order:
 3. Check each `quote` as an exact substring of the named packet file. Drop the finding if it is absent, and count the drop.
 4. Run each `repro` against the candidate in the oracle sandbox. Mark it `reproduced` when actual output differs from the stated expectation, or `not_reproduced` when it matches. A `not_reproduced` finding is dropped to advisory. Reproduction shows what the code does. Whether the expectation follows from the spec still needs triage.
 5. Raise `Routine` to `Complex` when `specific_fix` is empty (§10).
-6. Request changes on any remaining P0, or any P1 with confidence of at least 75 (§10).
-7. Give every finding a disposition: `fixed`, `declined` with a reason, or `advisory`.
+6. Request changes on any remaining P0, or any P1 with confidence of at least 75 (§10). If nothing requests changes but a requirement is `not_met` and no remaining finding names it, return `cannot_review` and flag for a human.
+7. Give every finding a disposition: `fixed`, `declined` with a reason, or `advisory`. A surviving P0 or P1 is `pending` until triage and the fix round record one.
 
 ### 4.5 Fix round
 
@@ -559,7 +561,7 @@ A blocked plan has at least one question and no beads. A ready plan has no quest
 
 `red` generalizes today's per-task marker. The red gate requires that exactly these new tests fail, that existing tests still pass, and that any compile error names only `missing_symbols`. This changes a gate contract, so it needs `--full` review and an owner merge. W2 in the roadmap builds it.
 
-`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
+`cli_changes` is optional and defaults to `[]`. Each entry is one exact argument list, excluding the executable name, and a bead may declare at most one entry: the bead judge checks one changed argument list per bead, so a plan puts each changed invocation in its own bead. For example, `[["--batch"]]` allows only the standalone `--batch` invocation to change; `[]` allows no changes, and `[[]]` allows a change when invoked with no arguments. `stockroom` tasks change commands more broadly, so P4 must decide whether this field is enough for them.
 
 `protected_path_flags` is optional and defaults to `[]`. A flag declared by a bead only applies if the operator independently supplies the same grant for that bead ID. Inferred risk flags never grant write access.
 

@@ -3,9 +3,14 @@
 
 None terminates just because its parent exited. Do not put session/model output or
 raw environment in evidence. The installed GC, not this fixture, controls teardown.
+
+Installed under the file name `claude`, it is the fake Claude Code CLI instead: Gas City
+passes the session key as --session-id and the session-start hooks in --settings, and
+resumes a key only if the CLI left a transcript for it.
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -17,6 +22,11 @@ from pathlib import Path
 probe = Path('/factory/guard-lifecycle')
 state = Path('/factory/city/.gc/runtime/cursor-guard')
 conversation = 'b97ea24e-a430-4039-b1ed-a526eced971c'  # synthetic provider hook ID
+CLAUDE = Path(sys.argv[0]).name == 'claude'
+MODEL = 'claude-haiku-5-5' if CLAUDE else 'composer-2.5'
+# Flags recorded with their values. Never the prompt.
+SHOWN = ('--resume', '--model') + (('--session-id', '--effort') if CLAUDE else ())
+CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')
 
 
 def identity(pid):
@@ -108,18 +118,34 @@ if args[:1] == ['fixture-worker-proxy'] and guarded and not os.environ.get('GC_S
         sys.exit(0)
     while True:
         time.sleep(60)
-if args == ['--model', 'composer-2.5', 'fixture-inject-quota'] and guarded and not os.environ.get('GC_SESSION_ID'):
+if args == ['--model', MODEL, 'fixture-inject-quota'] and guarded and not os.environ.get('GC_SESSION_ID'):
     emit('injected.jsonl', dict(guarded=True, mode='synthetic-operator-test'))
     sys.exit(1)
 emit('calls.jsonl', dict(call=call, wrapper=identity(parent), cli=identity(os.getpid()), guarded=guarded,
                         session=os.environ.get('GC_SESSION_ID'), tty=all(os.isatty(i) for i in (0, 1, 2)),
-                        argv=[a if a in ('--resume', conversation, '--model', 'composer-2.5') else '[omitted]'
-                              for a in args]))
+                        comm=Path('/proc/self/comm').read_text().strip(),
+                        credentials=sorted(set(CREDENTIALS) & os.environ.keys()),  # names, never values
+                        argv=[a if a in SHOWN or (i and args[i - 1] in SHOWN) else '[omitted]'
+                              for i, a in enumerate(args)]))
 if not guarded or os.environ.get('GC_TEMPLATE') != 'cursor-smoke':
     sys.exit('unrecognized or unguarded lifecycle invocation')
-subprocess.run(['gc', '--city', '/factory/city', 'prime', '--hook'], check=True,
-               input=json.dumps(dict(hook_event_name='sessionStart', conversation_id=conversation)).encode(),
-               stdout=subprocess.DEVNULL, timeout=15)
+if CLAUDE:
+    if '--session-id' in args:
+        # Where Claude Code keeps a session's transcript. Synthetic content only.
+        key = args[args.index('--session-id') + 1]
+        transcript = Path.home() / '.claude/projects' / re.sub('[^a-zA-Z0-9]', '-', os.getcwd()) / f'{key}.jsonl'
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        transcript.write_text(json.dumps(dict(type='user', sessionId=key, cwd=os.getcwd(), message=dict(
+            role='user', content='synthetic lifecycle prompt'))) + '\n')
+    settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
+    for group in settings.get('hooks', {}).get('SessionStart', []):
+        for hook in group.get('hooks', []):
+            subprocess.run(['sh', '-c', hook['command']], check=True, stdout=subprocess.DEVNULL, timeout=15,
+                           input=json.dumps(dict(hook_event_name='SessionStart', source='startup')).encode())
+else:
+    subprocess.run(['gc', '--city', '/factory/city', 'prime', '--hook'], check=True,
+                   input=json.dumps(dict(hook_event_name='sessionStart', conversation_id=conversation)).encode(),
+                   stdout=subprocess.DEVNULL, timeout=15)
 subprocess.Popen([sys.executable, __file__, 'fixture-child', call])
 print('❯ ', flush=True)
 if Path('/test-pane.py').exists() and '--resume' not in args:
