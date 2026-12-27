@@ -9,6 +9,7 @@ temporary checkout, because bench.py offers no way to name another directory
 as the public one.
 """
 import contextlib
+from datetime import datetime, timedelta
 import hashlib
 import io
 import json
@@ -240,14 +241,22 @@ func main() {
 			os.Exit(3)
 		}
 		conn.Read(make([]byte, 1))
-		switch append(os.Args, "")[2] {
-		case "starting": // says it is starting the program, and is gone
+		answered := func() { // says it is starting the program, and waits for the runner's answer
 			conn.Write([]byte("{\"starting\":true}\n"))
+			conn.Read(make([]byte, 1))
+		}
+		switch append(os.Args, "")[2] {
+		case "starting": // is gone once it is answered
+			answered()
 		case "stall": // never says it
 			time.Sleep(time.Hour)
 		case "late": // says it late, and then that a program ran to a normal end
 			time.Sleep(4 * time.Second)
-			conn.Write([]byte("{\"starting\":true}\n{\"started\":true,\"exit\":0,\"signal\":0}\n"))
+			answered()
+			conn.Write([]byte("{\"started\":true,\"exit\":0,\"signal\":0}\n"))
+		case "unasked": // says that the answer came too late for it to start a program
+			answered()
+			conn.Write([]byte("{\"started\":false,\"exit\":0,\"signal\":0,\"unasked\":true}\n"))
 		}
 	case "selfkill":
 		syscall.Kill(os.Getpid(), syscall.SIGKILL)
@@ -626,8 +635,7 @@ class CaseContainers(unittest.TestCase):
     def test_a_container_that_failed_before_its_program_existed_is_run_once_more(self):
         self.assertEqual((self.run_cases(), self.retried), (['pass', 'pass'], []))
         self.assertEqual(self.calls, ['create', 'start', 'exec', 'rm'] * 2)
-        for call, step, what in (('create', 'fail', 'infra_error at create'), ('start', 'exit1', 'infra_error at start'),
-                                 ('start', 'hang', 'docker_timeout at start')):
+        for call, step, what in (('start', 'exit1', 'infra_error at start'), ('start', 'hang', 'docker_timeout at start')):
             with self.subTest(what=what):
                 # The first container fails. The case gets a second, which is sent the whole frame: the first
                 # had read it to the end. The next case is a container of its own, as ever.
@@ -638,11 +646,11 @@ class CaseContainers(unittest.TestCase):
         self.assertEqual(self.retried, ['infra_error at start'] * 2)
 
     def test_a_case_is_not_run_a_third_time(self):
-        for call, step, reason in (('create', 'fail', 'infra_error'), ('start', 'hang', 'docker_timeout')):
-            with self.subTest(call=call):
-                failure = self.failure(**{call: [step, step, 'ok']})
-                self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, call))
-                self.assertEqual((self.calls.count('create'), self.retried), (2, [f'{reason} at {call}']))
+        for step, reason in (('exit1', 'infra_error'), ('hang', 'docker_timeout')):
+            with self.subTest(step=step):
+                failure = self.failure(start=[step, step, 'ok'])
+                self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, 'start'))
+                self.assertEqual((self.calls.count('create'), self.retried), (2, [f'{reason} at start']))
 
     def test_nothing_is_run_again_once_the_launcher_was_asked_for(self):
         # In each of these the stand-in had a passing result ready, or would have had one the next time.
@@ -724,30 +732,58 @@ class CaseContainers(unittest.TestCase):
         failure = self.failure(cases=one, start=['ready starting hang'], inspect=['fail'])
         self.assertEqual((failure.reason, failure.stage), ('infra_error', 'inspect'))
 
-    def test_a_create_that_did_not_answer_is_not_run_again_and_its_container_is_accounted_for(self):
-        for plan, reason, stage, removals in (
+    def test_a_create_that_failed_or_did_not_answer_is_not_run_again_and_its_container_is_accounted_for(self):
+        for plan, reason, stage in (
                 # The removal names the container: Docker had made it, and it is gone.
-                ({'create': ['hang', 'ok']}, 'docker_timeout', 'create', 1),
+                ({'create': ['hang', 'ok']}, 'docker_timeout', 'create'),
                 # The client answers after all, one way or the other: Docker has done what it was going to.
-                ({'create': ['slow', 'ok'], 'rm': ['absent']}, 'docker_timeout', 'create', None),
-                ({'create': ['slow fail', 'ok'], 'rm': ['absent']}, 'docker_timeout', 'create', None),
+                ({'create': ['slow', 'ok'], 'rm': ['absent']}, 'docker_timeout', 'create'),
+                ({'create': ['slow fail', 'ok'], 'rm': ['absent']}, 'docker_timeout', 'create'),
                 # No answer, and nothing there to remove: the container may still appear, and is reported.
-                ({'create': ['hang', 'ok'], 'rm': ['absent']}, 'cleanup_failed', 'remove', None),
-                ({'create': ['hang', 'ok'], 'rm': ['fail']}, 'cleanup_failed', 'remove', 1)):
+                ({'create': ['hang', 'ok'], 'rm': ['absent']}, 'cleanup_failed', 'remove'),
+                ({'create': ['hang', 'ok'], 'rm': ['fail']}, 'cleanup_failed', 'remove'),
+                ({'create': ['hang', 'ok'], 'rm': ['hang']}, 'cleanup_failed', 'remove'),
+                # The client answered that it failed. It can fail after Docker took the request, so the
+                # case gets no second container either, whatever the removal finds.
+                ({'create': ['fail', 'ok']}, 'infra_error', 'create'),
+                ({'create': ['fail', 'ok'], 'rm': ['absent']}, 'infra_error', 'create'),
+                ({'create': ['fail', 'ok'], 'rm': ['fail']}, 'cleanup_failed', 'remove')):
             with self.subTest(plan=plan):
                 started = time.monotonic()
                 failure = self.failure(**plan)
                 self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, stage))
-                # Either way there is no second container for the case, and nothing was started.
-                self.assertEqual((self.calls.count('create'), self.calls.count('start'), self.retried), (1, 0, []))
-                if removals:
-                    self.assertEqual(self.calls.count('rm'), removals)
-                else:  # asked again until the client answered, or until the time for that was up
-                    self.assertGreater(self.calls.count('rm'), 1)
-                self.assertLess(time.monotonic() - started, 10)
-        # Control: a create that Docker refused is known to have made nothing, and the case is run again.
-        self.assertEqual(self.run_cases(create=['fail', 'ok'], rm=['absent']), ['pass', 'pass'])
-        self.assertEqual(self.retried, ['infra_error at create'])
+                # There is no second container for the case, nothing was started, and the removal is
+                # asked for once: the wait for the client and that removal are all the time it takes.
+                self.assertEqual((self.calls.count('create'), self.calls.count('start'), self.calls.count('rm'),
+                                  self.retried), (1, 0, 1, []))
+                self.assertLess(time.monotonic() - started, 1 + 3 + 1 + 2)  # create, the wait, the removal, and slack
+        # Control: a container that was made and did not start is known and removed, and the case is run again.
+        self.assertEqual(self.run_cases(start=['exit1', 'ok']), ['pass', 'pass'])
+        self.assertEqual(self.retried, ['infra_error at start'])
+
+    def test_a_stop_signal_that_waited_for_a_removal_that_failed_does_not_hide_it(self):
+        handlers = {sig: signal.getsignal(sig) for sig in bench.STOP_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in handlers.items()])
+        real = bench.remove_container
+
+        def verdict(sent, **plan):
+            def removing(name, creating=None):
+                os.kill(os.getpid(), sent)  # held back until the removal is over
+                return real(name, creating)
+
+            for sig in bench.STOP_SIGNALS:
+                signal.signal(sig, bench.interrupted)
+            with mock.patch.object(bench, 'remove_container', removing):
+                return bench.guarded(lambda: self.run_cases(**plan))
+
+        for sent in bench.STOP_SIGNALS:
+            with self.subTest(signal=sent):
+                # The container may still be there. That is the answer, and the signal does not replace it.
+                self.assertEqual(verdict(sent, rm=['fail']), ('infra', 'cleanup_failed'))
+                self.assertEqual(verdict(sent, rm=['hang']), ('infra', 'cleanup_failed'))
+                # Control: the container is gone, and the signal is what ended the run.
+                self.assertEqual(verdict(sent), ('infra', 'interrupted'))
+                self.assertEqual(self.calls, ['create', 'start', 'exec', 'rm'])
 
     def test_the_callers_deadline_is_not_a_reason_to_run_a_case_again(self):
         failure = self.failure(time.monotonic() + 0.3, start=['hang', 'ok'])
@@ -827,6 +863,26 @@ class Budget(unittest.TestCase):
                 self.assertRaises(bench.CaseFailure) as refused:
             bench.expand_stdin(cases[1]['stdin_gen'], 1)
         self.assertEqual((refused.exception.stage, clock.call_count), ('deadline', 3))
+        # However the work is laid out: one line of many placeholders, or many lines of none, in one repetition.
+        for block in (['{i%1}' * 10000], ['x'] * 10000):
+            with self.subTest(block=block[0][:5]), self.assertRaises(bench.CaseFailure) as refused, \
+                    mock.patch.object(bench.time, 'monotonic', side_effect=[0, 0, 1]) as clock:
+                bench.expand_stdin({'repeat': 1, 'block': block}, 1)
+            self.assertEqual((refused.exception.reason, refused.exception.stage, clock.call_count),
+                             ('docker_timeout', 'deadline', 3))
+        # The looks at the clock are a fixed amount of work apart, whatever the generator.
+        with mock.patch.object(bench.time, 'monotonic', return_value=0) as clock:
+            bench.expand_stdin({'repeat': 3, 'block': ['{i}{r}', 'x']}, 1)
+            self.assertEqual(clock.call_count, 1)
+            bench.expand_stdin({'repeat': bench.GENERATOR_STEPS, 'block': ['{i}{r}', 'x']}, 1)
+            self.assertEqual(clock.call_count, 1 + 1 + 4)  # one look as each call starts, and four steps a repetition
+        # Input that took until the deadline to make is not written: the clock says 0 before it and 1 after.
+        for chosen, clock in ((cases[:1], [0, 1]), (cases[1:], [0, 0, 0, 0, 1])):
+            out = io.BytesIO()
+            with self.assertRaises(bench.CaseFailure) as refused, \
+                    mock.patch.object(bench.time, 'monotonic', side_effect=clock):
+                bench.write_request(chosen, out, 1)
+            self.assertEqual((refused.exception.stage, out.getvalue()), ('deadline', b''))
         # Control: in time, and with no deadline, the frames are the same.
         with io.BytesIO() as timed, io.BytesIO() as plain:
             self.assertEqual(bench.write_request(cases, timed, time.monotonic() + 600), bench.write_request(cases, plain))
@@ -862,6 +918,163 @@ class Budget(unittest.TestCase):
         # Control: with time in hand the stand-in's build ends by itself, and is refused for what it printed.
         reasons, _, calls = builds(600, start=['ready'])
         self.assertEqual((reasons, calls), (['infra_error'] * 2, ['create', 'start', 'inspect', 'rm'] * 2))
+
+    def test_a_build_container_that_may_remain_is_the_answer_for_a_caller_with_a_deadline(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / 'docker').write_text(f'#!{sys.executable}\n{FAKE_DOCKER}')
+        (directory / 'docker').chmod(0o700)
+        bundle = self.enterContext(tempfile.TemporaryFile())
+        handlers = {sig: signal.getsignal(sig) for sig in bench.STOP_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in handlers.items()])
+        real_run = subprocess.run
+
+        def builds(deadline, rm, sent=None):
+            """What each kind of build ends with when its container's removal does `rm`, with the stop
+            signal `sent` arriving during that removal."""
+            def run(command, **options):
+                if command[:2] == ['docker', 'rm']:
+                    if sent:
+                        os.kill(os.getpid(), sent)  # held back until the removal is over
+                    if rm == 'hang':
+                        raise subprocess.TimeoutExpired(command, options['timeout'])
+                return real_run(command, **options)
+
+            (directory / 'plan.json').write_text(json.dumps({'start': ['ready'], 'rm': [rm]}))
+            ends = []
+            for build in (lambda: bench.build_runner(deadline),
+                          lambda: bench.build_tree(bundle, 'a' * 40, 'b' * 40, 'b' * 40, {}, 'tree', False, deadline)):
+                (directory / 'calls').write_text('')
+                for sig in bench.STOP_SIGNALS:
+                    signal.signal(sig, bench.interrupted)
+                with mock.patch.dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}'), \
+                        mock.patch.object(subprocess, 'run', run):
+                    try:
+                        build()
+                    except bench.Refused as exc:
+                        ends.append(exc.reason)
+                    except subprocess.TimeoutExpired:
+                        ends.append('TimeoutExpired')
+            self.assertEqual(len(set(ends)), 1, ends)
+            return ends[0]
+
+        for sent in (None, *bench.STOP_SIGNALS):
+            with self.subTest(sent=sent):
+                # With a deadline: whether the removal failed or did not end, and whatever signal waited for it.
+                self.assertEqual(builds(time.monotonic() + 600, 'fail', sent), 'cleanup_failed')
+                self.assertEqual(builds(time.monotonic() + 600, 'hang', sent), 'cleanup_failed')
+                # Control: the container is gone, so the build's own end, or the signal, is the answer.
+                self.assertEqual(builds(time.monotonic() + 600, 'ok', sent), 'interrupted' if sent else 'infra_error')
+        # Without a deadline it is as it was for the Catalog oracle.
+        self.assertEqual([builds(None, rm) for rm in ('fail', 'hang', 'ok')], ['cleanup_failed', 'TimeoutExpired', 'infra_error'])
+        self.assertEqual([builds(None, rm, signal.SIGTERM) for rm in ('fail', 'hang', 'ok')], ['interrupted'] * 3)
+
+
+class Leftovers(unittest.TestCase):
+    """What a run removes of what earlier runs left, with a stand-in for Docker that lists `lines` and logs removals."""
+
+    def setUp(self):
+        ended = subprocess.Popen([sys.executable, '-c', 'pass'])
+        ended.wait()
+        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        self.ended, self.running = ended.pid, other.pid
+
+    @staticmethod
+    def line(pid, kind='bench', minutes=1, name=None):
+        made = (datetime.now().astimezone() - timedelta(minutes=minutes)).strftime('%Y-%m-%d %H:%M:%S %z %Z')
+        return f'{name or f"gascity-{kind}-{uuid.uuid4().hex}"}\t{pid}\t{made}'
+
+    def sweep(self, lines, ps='', rm='print(sys.argv[-1])'):
+        """Return the names the sweep asked Docker to remove, what it said on stderr, and how long it took."""
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / 'lines').write_text(''.join(f'{line}\n' for line in lines))
+        (directory / 'removed').touch()
+        (directory / 'docker').write_text(
+            f'#!{sys.executable}\nimport pathlib, sys, time\nhere = pathlib.Path(__file__).parent\n'
+            f'if sys.argv[1] == "ps":\n    {ps or "pass"}\n    print((here / "lines").read_text(), end="")\n'
+            'if sys.argv[1] == "rm":\n    with (here / "removed").open("a") as log:\n'
+            f'        log.write(sys.argv[-1] + "\\n")\n    {rm}\n')
+        (directory / 'docker').chmod(0o700)
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}'), \
+                mock.patch.multiple(bench, DOCKER_SECONDS=2, REMOVE_SECONDS=2), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            bench.remove_leftovers()
+        return (directory / 'removed').read_text().split(), stderr.getvalue().splitlines(), time.monotonic() - started
+
+    def test_only_a_case_or_build_container_of_a_run_that_has_ended_is_removed(self):
+        case_left, build_left = self.line(self.ended), self.line(self.ended, 'oracle', minutes=9000)
+        hexes = uuid.uuid4().hex
+        removed, said, _ = self.sweep([
+            case_left, build_left,
+            # Another run's, and this process's own: their processes are there.
+            self.line(self.running), self.line(self.running, 'oracle'), self.line(os.getpid()), self.line(1),
+            # Not a case or build container, whatever its label says.
+            self.line(self.ended, name=f'gascity-bench-admit-{hexes}'), self.line(self.ended, name=f'gascity-other-{hexes}'),
+            self.line(self.ended, name=f'gascity-bench-{hexes}0'), self.line(self.ended, name=f'x-gascity-bench-{hexes}'),
+            self.line(self.ended, name=f'gascity-bench-{hexes[:31]}'),
+            # A label that names no process.
+            self.line(0), self.line(-1), self.line(-self.ended), self.line(''), self.line('all'),
+            self.line(f'{self.ended} 1'), self.line('9' * 10)])
+        self.assertEqual((removed, said), ([case_left.split('\t')[0], build_left.split('\t')[0]], []))
+
+    def test_a_container_older_than_any_run_beside_a_process_with_its_number_is_left_and_named(self):
+        old, undated = self.line(self.running, minutes=61), f'gascity-oracle-{uuid.uuid4().hex}\t{self.running}\tsome time ago'
+        removed, said, _ = self.sweep([old, undated, self.line(self.running, minutes=59)])
+        self.assertEqual(removed, [])
+        self.assertEqual(said, [f'bench: left container {line.split(chr(9))[0]} alone: process {self.running} exists, '
+                                'but the container is older than a run lasts' for line in (old, undated)])
+
+    def test_what_could_not_be_looked_for_or_removed_is_said_and_nothing_else_changes(self):
+        left = [self.line(self.ended), self.line(self.ended)]
+        names = [line.split('\t')[0] for line in left]
+        for ps in ('sys.exit(1)', 'time.sleep(600)'):
+            with self.subTest(ps=ps):
+                removed, said, took = self.sweep(left, ps=ps)
+                self.assertEqual((removed, said), ([], ['bench: could not look for containers that earlier runs left']))
+                self.assertLess(took, 10)
+        removed, said, _ = self.sweep(left, rm='sys.exit("in use")')
+        self.assertEqual(removed, names)
+        self.assertEqual(said, [f'bench: could not remove container {name}, left by process {self.ended}, which has ended'
+                                for name in names])
+        # Removals that do not end have one allowance between them, not one each.
+        removed, said, took = self.sweep(left * 4, rm='time.sleep(600)')
+        self.assertEqual((len(said), removed[0]), (8, names[0]))
+        self.assertLess(took, 2 + 6)
+        # Control: the same listing with a Docker that answers.
+        self.assertEqual(self.sweep(left)[:2], (names, []))
+
+    def test_a_run_looks_for_leftovers_once_before_it_first_asks_docker_for_anything(self):
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        suite, bundle = temp / 'suite.json', temp / 'bundle'
+        suite.write_bytes(suite_bytes(case('one')))
+        suite.chmod(0o600)
+        bundle.touch()
+        entry = {'id': 'F1', 'args': [], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
+        request = json.dumps({'schema': 1, 'cases': [entry]}).encode()
+        handlers = {sig: signal.getsignal(sig) for sig in bench.STOP_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in handlers.items()])
+        score = ['score', '--suite-sha256', hashlib.sha256(suite.read_bytes()).hexdigest(), str(bundle), str(suite)]
+
+        def done(argv):
+            did = []
+
+            def build_runner():
+                did.append('build')
+                raise bench.Refused('infra_error')
+
+            with mock.patch.multiple(bench, remove_leftovers=lambda: did.append('sweep'), build_runner=build_runner), \
+                    mock.patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(request))), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(bench.main(argv), 3)
+            return did
+
+        self.assertEqual(done([*score, 'a' * 40, 'b' * 40]), ['sweep', 'build'])
+        self.assertEqual(done(['repro', str(bundle), 'a' * 40, 'b' * 40]), ['sweep', 'build'])
+        # A run that is refused before it needs Docker asks nothing of it.
+        self.assertEqual(done([*score, 'a' * 40, 'a' * 40]), [])
+        self.assertEqual(done(['repro', str(temp / 'missing'), 'a' * 40, 'b' * 40]), [])
 
 
 class Verdicts(unittest.TestCase):
@@ -1265,6 +1478,37 @@ class Runner(unittest.TestCase):
             failure = self.refusal(self.stand_in('sleep 2', said='ready started'))
             self.assertEqual((failure.reason, failure.stage), ('infra_error', 'launcher'))
 
+    def held_up(self, before, milliseconds):
+        """benchrun built from its source with its first process asleep for that long just before the line `before`."""
+        source = bench.RUNNER_SOURCE.read_text()
+        self.assertEqual(source.count(before), 1)
+        changed = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'benchrun.go'
+        changed.write_text(source.replace(before, f'time.Sleep({milliseconds} * time.Millisecond)\n{before}'))
+        with mock.patch.object(bench, 'RUNNER_SOURCE', changed):
+            return bench.build_runner()
+
+    def test_no_program_runs_before_its_time_is_counted(self):
+        # The first process is held up for three seconds: after the launcher has said that it is
+        # starting the program and before the case's time is counted, or after that and before the
+        # launcher is answered. Either way the launcher waits for its answer and gives up on it, so
+        # there is no program and no result: not for a program that takes two seconds and has one,
+        # which could have ended before its time was counted, and not for a quick one, which would
+        # have been out of time before it existed.
+        slow, quick, one = 'sleep 2; cat\n', 'cat\n', case('one', timeout_seconds=1)
+        counted, answered = "\t// The host counts the case's time from this line", '\t// Only now may the program exist'
+        for before in (counted, answered):
+            runner = self.held_up(before, 3000)
+            for script in (slow, quick):
+                with self.subTest(before=before, script=script):
+                    failure = self.refusal(runner, one, script=script)
+                    self.assertEqual((failure.reason, failure.status), ('infra_error', 3))
+                    self.assertNotIsInstance(failure, bench.CaseFailure)
+        # Control: held up for less than the launcher waits, each program gets its own answer, as it
+        # does from the runner as it is.
+        for runner in (self.held_up(counted, 100), self.held_up(answered, 100), self.runner):
+            self.assertEqual([self.outcomes(script, one, runner=runner) for script in (slow, quick)],
+                             [['timeout'], ['pass']])
+
     def test_a_container_that_stops_responding_is_ended_from_outside_and_is_a_timeout(self):
         # The first case's container is frozen once benchrun has said that its program is starting:
         # nothing in it runs, and nothing can be run in it. This stands for one that is stuck at its
@@ -1524,6 +1768,30 @@ class DockerCanaries(unittest.TestCase):
                 self.assertNotIn(self.marker, stdout.decode())
                 assert_no_containers(process.pid)
 
+    def test_a_run_removes_what_a_run_that_has_ended_left_and_nothing_of_one_that_has_not(self):
+        candidate = self.candidate()
+        ended = subprocess.Popen([sys.executable, '-c', 'pass'])
+        ended.wait()
+        other = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        made = {}
+        for pid in (ended.pid, other.pid):
+            for kind in ('bench', 'oracle'):
+                name = f'gascity-{kind}-{uuid.uuid4().hex}'
+                self.addCleanup(subprocess.run, ['docker', 'rm', '-f', name], capture_output=True, timeout=60)
+                subprocess.check_call(
+                    ['docker', 'create', '--name', name, '--pull', 'never', '--network', 'none',
+                     '--label', f'org.gascity.oracle.pid={pid}', bench.IMAGE, 'true'],
+                    stdout=subprocess.DEVNULL, timeout=60)
+                made[name] = pid
+        # The run says nothing of either on stderr, which `score` checks.
+        self.assertEqual(self.score([case('one')], candidate)['result'], 'pass')
+        there = subprocess.check_output(['docker', 'ps', '-a', '--filter', 'label=org.gascity.oracle.pid',
+                                         '--format', '{{.Names}}'], timeout=15).decode().split()
+        self.assertEqual({name: pid for name, pid in made.items() if name in there},
+                         {name: pid for name, pid in made.items() if pid == other.pid})
+
     def test_expected_output_names_and_limits_never_reach_docker(self):
         log = self.temp / 'docker-log'
         log.mkdir()
@@ -1649,8 +1917,10 @@ class DockerCanaries(unittest.TestCase):
         # does up to the point named. The case has two seconds, and the stand-in for the launcher
         # takes none of them: one that never says it is starting the program is no answer, however
         # long it takes, and one that says so late is as good as one that says so at once.
+        # One that was answered too late to start a program, and says so, is no answer about a program.
         for said, results, cases in (('', {'infra'}, None), ('"starting"', {'fail'}, {'one': 'killed'}),
-                                     ('"stall"', {'infra'}, None), ('"late"', {'pass'}, {'one': 'pass'})):
+                                     ('"stall"', {'infra'}, None), ('"late"', {'pass'}, {'one': 'pass'}),
+                                     ('"unasked"', {'infra'}, None)):
             with self.subTest(said=said):
                 env = self.docker_shim(
                     'if sys.argv[1] == "exec":\n'

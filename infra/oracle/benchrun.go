@@ -29,6 +29,12 @@
 // the launcher has a time of its own to get there, and if it does not, the
 // first process ends with no result at all: there is no program to blame.
 //
+// The launcher starts the program only when the first process has answered
+// that line: by then the host has been told and the case's timer is running,
+// so no program runs unmeasured. The answer has ackWait to arrive. If it is
+// late, or does not come, the launcher starts nothing and says so, and there is
+// no result either: the time that had been running was not the program's.
+//
 // The program runs as the launcher's user, so it can end the launcher or stop
 // it. It cannot make it say anything: the launcher gives up being traceable
 // before the program exists. A launcher that goes silent once it has said it
@@ -72,6 +78,12 @@ const (
 	// launchWait bounds the wait for `docker exec` to start the launcher and for
 	// the launcher to say it is starting the program. None of it is the case's time.
 	launchWait = 30 * time.Second
+	// ackWait bounds the launcher's wait for the first process to answer that.
+	// The case's timer is running by then, so this is the most of a case's time
+	// that can pass before its program exists. It is less than any case's timeout.
+	ackWait = 500 * time.Millisecond
+	// ack is that answer.
+	ack = 'A'
 	// pipeWait bounds the wait for output pipes a descendant still holds after the program exits.
 	pipeWait = time.Second
 	// peakFile is the most memory the container's control group has held, in
@@ -112,7 +124,8 @@ type starting struct {
 type ending struct {
 	Started bool `json:"started"`
 	Exit    int  `json:"exit"`
-	Signal  int  `json:"signal"` // nonzero if a signal ended it
+	Signal  int  `json:"signal"`  // nonzero if a signal ended it
+	Unasked bool `json:"unasked"` // the first process did not answer in time, so no program was started
 }
 
 type capture struct {
@@ -262,6 +275,10 @@ func serve(in *bufio.Reader, out io.Writer) error {
 		return err
 	}
 	timer := time.NewTimer(time.Duration(req.Timeout) * time.Second)
+	// Only now may the program exist: the launcher starts it when it has read this.
+	if _, err := conn.Write([]byte{ack}); err != nil {
+		return fmt.Errorf("the launcher did not start the program")
+	}
 
 	digest := sha256.New()
 	digest.Write(header)
@@ -310,6 +327,9 @@ func serve(in *bufio.Reader, out io.Writer) error {
 		case <-read:
 			closed++
 		}
+	}
+	if end != nil && end.Unasked {
+		return fmt.Errorf("the launcher did not start the program")
 	}
 	// Output that a descendant still holds open after the program ended is not waited for long.
 	grace := time.After(pipeWait)
@@ -396,7 +416,8 @@ func launch() error {
 	if err != nil || len(fds) != 3 {
 		return fmt.Errorf("no pipes")
 	}
-	_, req, err := readRequest(bufio.NewReaderSize(conn, headerLimit))
+	in := bufio.NewReaderSize(conn, headerLimit)
+	_, req, err := readRequest(in)
 	if err != nil {
 		return fmt.Errorf("no arguments")
 	}
@@ -417,8 +438,20 @@ func launch() error {
 	// The input is a pipe, which the program cannot rewind.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	reports := json.NewEncoder(conn)
+	asked := time.Now()
 	if err := reports.Encode(starting{Starting: true}); err != nil {
 		return err
+	}
+	// The first process answers when it has told the host and started the case's
+	// timer. The time since `asked` is no less than that timer has run.
+	if err := conn.SetReadDeadline(asked.Add(ackWait)); err != nil {
+		return err
+	}
+	if answer, err := in.ReadByte(); err != nil || answer != ack || time.Since(asked) > ackWait {
+		if err := reports.Encode(ending{Unasked: true}); err != nil {
+			return err
+		}
+		return fmt.Errorf("not told to start the program in time")
 	}
 	err = cmd.Start()
 	for _, file := range files {

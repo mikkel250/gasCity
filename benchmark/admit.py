@@ -468,6 +468,8 @@ def main():
             parser.error(f'duplicate task directory name: {task_dir.name}')
         seen.add(task_dir.name)
     report = {'schema': 1, 'sandbox': args.sandbox, 'tasks': {}}
+    if args.sandbox == 'docker':
+        bench.remove_leftovers()  # what a run that was killed left behind
     for task_dir in tasks:
         try:
             report['tasks'][task_dir.name] = admit(task_dir, args.sandbox, args.timeout)

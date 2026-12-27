@@ -85,6 +85,22 @@ class Command(unittest.TestCase):
                 self.assertIn('duplicate task directory name: D2', stderr.getvalue())
                 check.assert_not_called()
 
+    def test_a_docker_run_first_removes_what_runs_that_have_ended_left(self):
+        for sandbox, order in (('docker', ['sweep', 'D2', 'D3']), ('host', ['D2', 'D3'])):
+            did = []
+
+            def check(task_dir, *_args):
+                did.append(task_dir.name)
+                return {'admitted': True, 'problems': []}
+
+            argv = ['admit.py', '--sandbox', sandbox, str(DEV / 'D2'), str(DEV / 'D3')]
+            with self.subTest(sandbox=sandbox), mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(admit, 'admit', check), \
+                    mock.patch.object(admit.bench, 'remove_leftovers', lambda: did.append('sweep')), \
+                    redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                self.assertEqual(admit.main(), 0)
+            self.assertEqual(did, order)
+
 
 class Suite(unittest.TestCase):
     CASE = {'id': 'one', 'requirements': ['R1'], 'args': ['check'], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
@@ -601,12 +617,12 @@ class DockerAdmission(unittest.TestCase):
         self.assertEqual(self.admit()['retried'], {})
         # A container that failed before its program existed is run again by the oracle, and the report says so.
         report = self.admit(failing={'seed': [failure('docker_timeout', 'start', True)],
-                                     'reference': [failure('infra_error', 'create', True)]})
+                                     'reference': [failure('infra_error', 'start', True)]})
         self.assertTrue(report['admitted'], report)
-        self.assertEqual(report['retried'], {'seed': ['docker_timeout at start'], 'reference': ['infra_error at create']})
+        self.assertEqual(report['retried'], {'seed': ['docker_timeout at start'], 'reference': ['infra_error at start']})
         for failing, problem in (
                 ([failure('docker_timeout', 'launch')], 'docker_timeout at launch'),
-                ([failure('docker_timeout', 'start', True), failure('infra_error', 'create', True)],
+                ([failure('docker_timeout', 'start', True), failure('infra_error', 'create')],
                  'infra_error at create; retried before that: docker_timeout at start'),
                 ([admit.bench.Refused('infra_error')], 'infra_error')):
             with self.subTest(problem=problem):
@@ -616,8 +632,7 @@ class DockerAdmission(unittest.TestCase):
 
     def test_a_docker_failure_for_a_case_container_is_a_refusal_in_the_report(self):
         # Each of these was an error of Python's own before: a traceback, or a problem that was a whole command line.
-        for call, does, problem in (('create', 'sys.exit(1)', 'infra_error at create; retried before that: '
-                                     'infra_error at create'),
+        for call, does, problem in (('create', 'sys.exit(1)', 'infra_error at create'),
                                     ('inspect', 'print("{}")', 'infra_error at inspect'),
                                     ('inspect', 'sys.exit(1)', 'infra_error at inspect'),
                                     ('rm', 'sys.exit("in use")', 'cleanup_failed at remove')):

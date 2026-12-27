@@ -316,10 +316,22 @@ def sandbox(stdin, entrypoint, args, *, binary=None, deadline=None):
     finally:
         # A timeout terminates only the attached Docker client. Explicitly
         # remove the container before honoring another stop signal.
-        with defer_interrupts():
-            cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                     timeout=15, start_new_session=True)
-            if cleanup.returncode and b'No such container' not in cleanup.stderr:
+        unremoved = False
+        try:
+            with defer_interrupts():
+                try:
+                    cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                             timeout=15, start_new_session=True)
+                    if cleanup.returncode and b'No such container' not in cleanup.stderr:
+                        raise Refused('cleanup_failed')
+                except (Refused, subprocess.TimeoutExpired):
+                    unremoved = deadline is not None
+                    raise
+        finally:
+            # For a caller with a deadline, that the container may remain is the answer: also when
+            # the removal did not end, and whatever stop signal waited for it and is handled as
+            # the block above ends.
+            if unremoved:
                 raise Refused('cleanup_failed')
 
 

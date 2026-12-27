@@ -56,8 +56,13 @@ START_SECONDS = 30
 DOCKER_SECONDS = 15  # for Docker to create a case container, or to describe one
 # Removing a container is not part of any deadline: it has this long, whatever time the run has left.
 REMOVE_SECONDS = 30
-# For a `docker create` that did not answer in its time to answer after all, before its container is given up as lost.
+# For a `docker create` that did not answer in its time to answer after all, before the one removal
+# that follows. The two together are all the time a case's cleanup can take.
 RECONCILE_SECONDS = 30
+# No case or build container lasts this long. One that has, and whose run still seems to be there, is reported.
+LEFTOVER_SECONDS = 3600
+# Between two looks at the caller's deadline while input is generated: this many lines or placeholders.
+GENERATOR_STEPS = 4096
 # What a case container gets beyond its case's own timeout: the rest of its
 # input, benchrun's wait for open pipes, and Docker's own delay.
 CASE_MARGIN = 30
@@ -68,6 +73,8 @@ MARKER = b'ready\nstarting\n'
 STATE_FIELDS = ('Status', 'Running', 'Error', 'OOMKilled', 'ExitCode')  # of `docker inspect`, as read here
 DEFAULT_TIMEOUT = 10
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
+# A case container of this file's, or a build container of catalog.py's, with the process that made it.
+LEFTOVER = re.compile(r'^(gascity-(?:bench|oracle)-[0-9a-f]{32})\t([1-9][0-9]{0,8})\t(.*)$', re.MULTILINE)
 SHA256 = re.compile(r'[0-9a-f]{64}')
 STAMP = '%Y-%m-%dT%H:%M:%SZ'
 PLACEHOLDER = re.compile(r'\{(t|[ir])(?:%([1-9][0-9]*))?(?:\+([0-9]+))?(?::0([1-9]))?\}')
@@ -114,9 +121,10 @@ class CaseFailure(Refused):
     prints it. A verdict never does: `score` and `repro` print the reason they always printed, and
     for a private suite not that.
 
-    `run_again` is True only if the case may be run again: Docker was not yet asked to start the
-    launcher, so no program existed and nothing about the candidate was seen, and Docker answered
-    what it was asked, so it is known what became of the container.
+    `run_again` is True only if the case may be run again: its container was made and Docker was
+    not yet asked to start the launcher, so no program existed, nothing about the candidate was
+    seen, and it is known what became of the container. A create that failed is not that: its
+    client can fail after Docker took the request, and the container may yet appear.
     """
 
     def __init__(self, reason, stage, run_again=False):
@@ -161,8 +169,17 @@ def expand_stdin(gen, deadline=None):
     if not isinstance(header, str) or not isinstance(footer, str):
         raise ValueError('stdin_gen: header and footer must be strings')
     out = bytearray()
+    worked = 0
+
+    def work():
+        # A block can be one line of many placeholders or many lines of none, so both are counted.
+        nonlocal worked
+        worked += 1
+        if not worked % GENERATOR_STEPS and out_of_time(deadline):
+            raise CaseFailure('docker_timeout', 'deadline')
 
     def append(text):
+        work()
         data = text.encode()
         if len(out) + len(data) > STDIN_LIMIT:
             raise ValueError('stdin_gen: more than 64 MiB')
@@ -170,6 +187,7 @@ def expand_stdin(gen, deadline=None):
 
     def value(match):
         nonlocal state
+        work()
         kind, modulus, plus, width = match.groups()
         if kind == 't':
             return stamp
@@ -183,10 +201,10 @@ def expand_stdin(gen, deadline=None):
         number += int(plus or 0)
         return str(number).zfill(int(width or 0))
 
+    if out_of_time(deadline):
+        raise CaseFailure('docker_timeout', 'deadline')
     append(header)
     for i in range(repeat):
-        if not i % 1024 and out_of_time(deadline):
-            raise CaseFailure('docker_timeout', 'deadline')
         try:
             stamp = (start + timedelta(seconds=i * step)).strftime(STAMP)
         except OverflowError:
@@ -346,6 +364,8 @@ def write_request(cases, out, deadline=None):
         digest = hashlib.sha256(header)
         digest.update(data)
         frame = header + data + digest.hexdigest().encode() + b'\n'
+        if out_of_time(deadline):  # making the input took time too
+            raise CaseFailure('docker_timeout', 'deadline')
         frames.append((out.tell(), len(frame)))
         out.write(frame)
     out.flush()
@@ -419,31 +439,74 @@ def remove_container(name, creating=None):
 
     `creating` is the `docker create` client if it did not answer in its time, else None. Until it
     answers, Docker may still make the container, and `docker rm -f` succeeds for a name that is
-    not there yet just as for one it removed. So the removal is repeated, for RECONCILE_SECONDS at
-    most, until the client has answered or the removal names the container as one it removed.
+    not there yet just as for one it removed. So the client first gets RECONCILE_SECONDS more to
+    answer. Then the container is removed, once, as any other is. If the client never answered,
+    only a removal that names the container shows that it is gone.
+
+    A client that answered with a failure may have failed after Docker took its request, and its
+    container can then appear after the removal found nothing. That is not waited for: the next
+    run removes it (remove_leftovers), and README.md says how to find it.
     """
-    settled_by = time.monotonic() + RECONCILE_SECONDS
     try:
-        while True:
-            answered = creating is None or creating.poll() is not None
-            try:
-                removal = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                         timeout=REMOVE_SECONDS, start_new_session=True)
-            except subprocess.TimeoutExpired:
-                return False
-            if removal.returncode and b'No such container' not in removal.stderr:
-                return False
-            if answered or name.encode() in removal.stdout.split():
-                return True
-            if time.monotonic() >= settled_by:
-                return False
+        if creating is not None:
             with contextlib.suppress(subprocess.TimeoutExpired):
-                creating.wait(timeout=0.5)
+                creating.wait(timeout=RECONCILE_SECONDS)
+        try:
+            removal = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                     timeout=REMOVE_SECONDS, start_new_session=True)
+        except subprocess.TimeoutExpired:
+            return False
+        if removal.returncode and b'No such container' not in removal.stderr:
+            return False
+        return creating is None or creating.poll() is not None or name.encode() in removal.stdout.split()
     finally:
         if creating is not None:
             if creating.poll() is None:
                 creating.kill()
             creating.wait()
+
+
+def remove_leftovers():
+    """Remove the case and build containers that oracle runs which have ended left on this Docker.
+
+    Every such container is labelled with the process that made it, and runs share one Docker. A
+    container whose process is gone is removed. One whose process is there is a running oracle's
+    and is never touched. Process numbers are used again, so that process may be another: a
+    container that has lasted LEFTOVER_SECONDS beside a process with its number is left and named
+    on stderr, as is one that could not be removed. Nothing here changes a verdict, and it all
+    takes REMOVE_SECONDS at most.
+    """
+    ends = time.monotonic() + REMOVE_SECONDS
+
+    def report(what):
+        print(f'bench: {what}', file=sys.stderr, flush=True)
+
+    try:
+        listed = subprocess.run(
+            ['docker', 'ps', '-a', '--filter', 'label=org.gascity.oracle.pid', '--format',
+             '{{.Names}}\t{{.Label "org.gascity.oracle.pid"}}\t{{.CreatedAt}}'],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=DOCKER_SECONDS).stdout
+    except (OSError, subprocess.SubprocessError):
+        return report('could not look for containers that earlier runs left')
+    for name, pid, created in LEFTOVER.findall(listed):
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            try:
+                subprocess.run(['docker', 'rm', '-f', name], check=True, capture_output=True,
+                               timeout=max(ends - time.monotonic(), 0.001), start_new_session=True)
+            except (OSError, subprocess.SubprocessError):
+                report(f'could not remove container {name}, left by process {pid}, which has ended')
+            continue
+        except OSError:
+            pass  # there is such a process, and it is another user's
+        try:
+            made = datetime.strptime(' '.join(created.split()[:3]), '%Y-%m-%d %H:%M:%S %z')
+            old = datetime.now(timezone.utc) - made > timedelta(seconds=LEFTOVER_SECONDS)
+        except ValueError:
+            old = True
+        if old:
+            report(f'left container {name} alone: process {pid} exists, but the container is older than a run lasts')
 
 
 def case_container(frame, mount, timeout, deadline):
@@ -546,7 +609,8 @@ def case_container(frame, mount, timeout, deadline):
                 raise CaseFailure('docker_timeout', 'deadline' if callers else 'create') from None
             creating = None
         if refused:
-            raise CaseFailure('infra_error', 'create', True)
+            # Not run again either: the client can fail after Docker took the request.
+            raise CaseFailure('infra_error', 'create')
         # No program exists yet, so whatever goes wrong up to here is not its doing.
         limit, callers = within(START_SECONDS)
         attached = Attached(name, frame)
@@ -591,12 +655,18 @@ def case_container(frame, mount, timeout, deadline):
         # Anything else is benchrun or the Docker client failing, never an answer from the program.
         raise Refused('infra_error')
     finally:
-        with defer_interrupts():
-            if attached is not None:
-                attached.close()
-            # This also ends a container that no longer responds.
-            if not remove_container(name, creating):
-                # The container may still be there, so this is the answer whatever the case came to.
+        gone = False
+        try:
+            with defer_interrupts():
+                if attached is not None:
+                    attached.close()
+                # This also ends a container that no longer responds.
+                gone = remove_container(name, creating)
+        finally:
+            if not gone:
+                # The container may still be there, so this is the answer whatever the case came to. It
+                # is raised out here so that a stop signal that waited for the removal, and is handled
+                # as the block above ends, does not take its place.
                 raise CaseFailure('cleanup_failed', 'remove')
 
 
@@ -668,10 +738,11 @@ def run_cases(program, runner, framed, frames, cases, deadline=None, retried=Non
     `frames` is what write_request returned for the file `framed`. Past `deadline`, on
     time.monotonic(), the run ends as an infrastructure failure.
 
-    A case whose container failed before Docker was asked to start the launcher is run once more, in
-    a new container: no program existed, so there was nothing to see and nothing is hidden. After
-    that request a program may have run, and what it did must stand, so nothing is run again. Nor
-    is a case whose `docker create` did not answer: its first container may yet appear.
+    A case whose container was made and failed before Docker was asked to start the launcher is run
+    once more, in a new container: no program existed, so there was nothing to see and nothing is
+    hidden. After that request a program may have run, and what it did must stand, so nothing is
+    run again. Nor is a case whose `docker create` failed or did not answer: its first container
+    may yet appear.
     `retried`, if given, is a list that gets what failed each time, as "reason at stage".
     """
     outcomes, results = [], []
@@ -767,6 +838,7 @@ def score(args, report):
             frames = write_request(cases, request)
         except ValueError:
             raise Refused('invalid_suite') from None
+        remove_leftovers()
         runner = build_runner()
         program = build_tree(bundle, args.base, args.candidate, args.candidate, report.hashes, 'tree')
         outcomes, _ = run_cases(program, runner, request, frames, cases)
@@ -808,6 +880,7 @@ def repro(args, report):
         raise Refused('invalid_bundle') from None
     with bundle, tempfile.TemporaryFile() as request:
         frames = write_request(cases, request)
+        remove_leftovers()
         runner = build_runner()
         program = build_tree(bundle, args.base, args.candidate, args.candidate, {}, 'tree')
         outcomes, _ = run_cases(program, runner, request, frames, cases)
