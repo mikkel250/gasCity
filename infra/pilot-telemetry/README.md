@@ -188,3 +188,104 @@ Offline checks (including fake Cursor and Claude CLIs and synthetic transcripts)
 python3 -B infra/tests/test_batch_telemetry.py
 python3 -B infra/tests/test_model_attribution.py
 ```
+
+## Phase 2 experiments
+
+`experiment.py` uses committed [registrations](../../docs/experiments/README.md),
+W6 batch manifests and saved quota snapshots. It does not launch runs, collect
+quota, open an oracle suite, read transcripts or enforce live isolation. The
+operator gathers receipts, keeps the account idle, and admits only the approved
+inputs. `--repo` optionally selects the checkout holding the registration.
+
+1. Prepare private `units.json`: an array of objects with `id` (opaque token),
+   `class` (report label token), and `kind`. E0 and E1 include a `control` in
+   addition to `scored` tasks; E2 and E4 have `defect` and `clean` packets. E3
+   uses `scored` entries for every gate-passing scored E1 candidate eligible
+   for comparison, with `task` (original E1 task ID), `candidate_sha` (original
+   commit), and `before` (`pass` or `fail`, from E1's oracle receipt). Give
+   each candidate its own unit ID even when two came from the same task.
+2. Save `observed.json` from fresh input receipts. Its keys are `arms`, `pools`,
+   `task_set_sha256`, `plans_sha256`, and all members of `freeze` (flattened).
+   Include `baseline_evidence_sha256` for E3, and `retry_of` for a registered
+   retry. Collect these from the actual inputs; copying them from registration
+   does not verify a run. Recheck the observed inputs before executing each
+   half-block. `record` checks them again and voids on reported drift. The
+   tool itself hashes the analyzer and unit metadata and checks the committed,
+   staged and working registration bytes.
+3. Run `check`, then `order` for the initial schedule. The seed shuffles sorted
+   unit IDs per repetition. Physical arm order alternates by block. A/A assigns
+   report label A to the chronological first run and B to the second, regardless
+   of physical arm. One-arm E3 can have short leftover blocks and never launches
+   a second worker. `init` creates a new 0600 ledger; one operator records its
+   events in order. Follow each report's `next`, not a stale copy of `order`.
+
+```sh
+python3 -I infra/pilot-telemetry/experiment.py check E1-aa-baseline --units units.json --observed observed.json
+python3 -I infra/pilot-telemetry/experiment.py order E1-aa-baseline --units units.json --observed observed.json
+python3 -I infra/pilot-telemetry/experiment.py init E1-aa-baseline ledger.json --units units.json --observed observed.json
+python3 -I infra/pilot-telemetry/experiment.py record E1-aa-baseline ledger.json event.json --observed observed.json
+python3 -I infra/pilot-telemetry/experiment.py analyze E1-aa-baseline ledger.json
+```
+
+For a registered A/A reserve swap, pass `--prior-ledger <earlier-ledger.json>`
+to `check`, `order`, and `init`. Use the earlier ledger exactly as written by
+the runner. The new private ledger embeds and replays the hash-pinned prior
+ledger, so `record` and `analyze` need only the new ledger. The new order
+contains only replacement slots, and quota already spent still counts.
+
+Each `event.json` holds one event:
+
+| `event` | Other fields |
+|---|---|
+| `run` | `slot` (the scheduled `number`), `status`, `data` (see below). |
+| `quota` | `block`, `arm`, `before`, `after` (W6 snapshot objects or `null` if missing). The receipts must bracket all recorded W6 attempts in the half. For E0 add `idle`: true only if there was no other account use during this half or the gap since the preceding half. An E0 reset, missing snapshot or inter-half drift invalidates calibration. |
+| `oracle` | `slot`, exported `candidate_sha`, `verdict` (`pass` or `fail`). Only record when prompted, after that round's runs and quota are complete. Check for infrastructure errors during runs without revealing quality outcomes. |
+| `extend` | No other fields. Accepted once if `ab-v1` requires it after the first two repetitions per arm. |
+| `stop` | `reason` (`provider` or `quota`) and `receipt_sha256`. Save the evidence; never retry the slot. The open half may still record its final quota. |
+
+For `run` with `status: "ok"`:
+
+- E0, E1, A/B: `data` holds the W6 `manifest`, terminal `end`
+  (`gates_passed`, `blocked`, `capped` or `timeout`), `wall_seconds`, and
+  `hygiene` (`[]` or violations from `test_edits`, `scope_breach`, `moved_main`).
+  Withhold oracle quality (`batch: "not_run"`, empty `beads`) in this projection;
+  use the `oracle` event for quality later. A gate pass alone is not task success.
+  The first manifest must match the committed profile digest for its arm. The
+  manifest profile, aggregate `config_sha256` and tool versions must then match
+  that arm's first manifest (one shared pin for both arms of `aa-v1`).
+- E2, E4: `data` holds `signal` (true if that planted defect was caught, or if
+  changes were requested on that clean packet), `wall_seconds`, and the scoring
+  receipt's `receipt_sha256`. No private findings or oracle output go in the ledger.
+- E3: `data` holds the post-review `candidate_sha`, `attempts`, and `wall_seconds`.
+  Keep the original SHA if review did not make a fix. Reveal the post-review
+  result through the `oracle` event, not the run event. An unchanged candidate
+  must keep its E1 verdict; the runner refuses a contradictory result.
+
+For `status: "infra"`, `data` holds `reason` (`guard_latch`, `docker`,
+`controller`, or `oracle`) and `receipt_sha256`. Repeat the same slot once. For
+`status: "contaminated"` use reason `cross_run_read` and `receipt_sha256`; there
+is no retry. If excluded, both sides of that task-run drop (both repetitions
+for E2). The third exclusion voids the experiment. Record cap/timeout/blocked
+quality failures as such; they are not exclusions.
+
+The JSON report keeps reviewer-artifact scores separate from oracle outcomes.
+Its paired table includes class, attempts, wall time and escape outcomes. It
+lists exclusions and each measured half-block plus totals by arm and pool. The
+quota ranges allow ±1 point per snapshot pair and are account-level estimates,
+not per-task charges; E0 instead uses the outer pair for its calibration range.
+An unaccounted quota gap blocks more runs in that pool and any extension that
+uses it. If the before snapshot is missing but the preceding same-pool after
+snapshot and this half's after snapshot are in the same reset period, the
+runner uses the enclosing delta plus one point for cap accounting only. For
+an unresolved gap, record another `quota` event for that half with a valid,
+bracketing pair. Do not run ahead of the ledger to get a new reading. Missing
+quota cannot justify E3 adoption. When all runs are finished, the ledger still
+scores their results and reports any quota gaps or pools at the cap; the cap
+blocks extensions. Do not compare or sum different pools.
+Use the report for the §3.6 experiment page and record any owner override and
+its reason separately, without changing the scripted decision.
+
+```sh
+python3 -B -m unittest discover -s infra/tests -p 'test_experiment*.py'
+python3 -I infra/pilot-telemetry/experiment.py simulate
+```
