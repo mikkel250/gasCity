@@ -73,7 +73,7 @@ install_config() {
 # run's accepted verdicts up to SHA, so the launcher and the gate start the step from SHA as they
 # would in the batch. Nothing else names the source: the run, bead and plan are the ones on record.
 prepare_batch() {
-    local plan=$1 trial=$2 commit=${3:-} base plan_hash count attempts earlier identity hash dir id source=''
+    local plan=$1 trial=$2 commit=${3:-} base plan_hash count attempts earlier identity hash dir id replay_source=''
     local replay=null
     base=$(jq -er .base "$catalog")
     [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
@@ -88,9 +88,9 @@ prepare_batch() {
     if [[ -n $commit ]]; then
         # Finds the one run with a passing red verdict for the commit and reruns the judging rules
         # on every accepted commit up to it. A commit the batch would not build on is refused here.
-        source=$(batch replay "$runs" "$commit") ||
+        replay_source=$(batch replay "$runs" "$commit") ||
             fail "cannot replay from $commit; nothing was prepared"
-        replay=$(jq -ce .replay <<<"$source") || fail "could not read the replay source"
+        replay=$(jq -ce .replay <<<"$replay_source") || fail "could not read the replay source"
         plan=$runs/$(jq -er .source_run <<<"$replay")/plan.json
     fi
     # Read the plan once: every later step sees these bytes.
@@ -108,11 +108,11 @@ prepare_batch() {
     formula=catalog-batch-$count
     : > "$staged/ledger.jsonl"
     if [[ -n $commit ]]; then
-        formula=catalog-replay
+        formula='catalog-replay'
         # The plan read above must be the one the source run's verdicts are for.
-        jq -e --arg plan "$plan_hash" '.plan_sha256 == $plan' <<<"$source" >/dev/null ||
+        jq -e --arg plan "$plan_hash" '.plan_sha256 == $plan' <<<"$replay_source" >/dev/null ||
             fail "the plan of the source run changed while it was read; nothing was prepared"
-        jq -ce '.ledger[]' <<<"$source" > "$staged/ledger.jsonl" || fail "could not read the replay source"
+        jq -ce '.ledger[]' <<<"$replay_source" > "$staged/ledger.jsonl" || fail "could not read the replay source"
     fi
     gc_city formula show "$formula" >/dev/null || fail "no protected formula $formula"
     attempts=$(jq -er '.max_attempts_per_step' "$profile_path")
