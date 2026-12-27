@@ -54,6 +54,26 @@ The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a s
 
 Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the [historical suspended migration procedure](docs/evidence/suspended-profile-rollout/README.md).
 
+## Claude Code image and subscription login (H2, offline only)
+
+The `factory-claude` Docker target adds the pinned CLI. It does not activate a Claude profile or change the default Cursor image. To check the CLI without any login, network, or factory mounts:
+
+```sh
+image=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)
+(unset CLAUDE_CODE_OAUTH_TOKEN; bash infra/operator/claude-offline \
+  "$image" /opt/claude/claude --version)
+```
+
+**Owner only:** Run `claude setup-token` once in a private, unrecorded terminal, approve with the Claude subscription, and paste the printed token into a dedicated macOS Keychain entry. Do not reuse the security-audit token.
+
+```sh
+security add-generic-password -a "$USER" -s gascity-factory-claude -w
+```
+
+For an authorized launch, the launcher takes `CLAUDE_CODE_OAUTH_TOKEN` from its environment and passes only the name to Docker; leave the token in Keychain until needed. Do not put its value in commands, shell profiles, `.env`, Compose, build inputs, or run evidence. Do not dump the container environment or inspect a token-bearing container: workers and people with local Docker access can read the value while it runs. The H2 launcher is offline; H4 owns the live launch and profile wiring.
+
+**Remove or revoke:** Stop any token-bearing container, unset `CLAUDE_CODE_OAUTH_TOKEN` in any shell that loaded it, and run `security delete-generic-password -a "$USER" -s gascity-factory-claude`. That removes local access, not server-side authorization. In Claude account security settings, sign out the corresponding session if you can identify it; contact Anthropic Support to confirm revocation if it cannot be identified or the token was exposed. [Individual revocation of `setup-token` tokens is not documented](https://github.com/anthropics/claude-code/issues/119211); minting another token does not revoke the old one.
+
 ## Phase 1b batch dispatch
 
 The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above still operate single-bead pilots. Do not use the rehearsal launcher against the live factory.
