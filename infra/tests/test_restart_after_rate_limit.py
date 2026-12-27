@@ -591,6 +591,38 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.assert_owner(incident, 'the guard recorded provider cursor, not claude')
         self.assertEqual(self.commands(), ['status'])
 
+    def test_time_overrun_of_another_providers_cli_goes_to_the_owner(self):
+        # The guard latches a time overrun with no provider, so only `cli` says whose quota explains it.
+        overrun = dict(kind='worker_wall_time_exceeded')
+        for cli, job in (('claude', 'cursor'), ('cursor', 'claude')):
+            with self.subTest(cli=cli, job=job):
+                self.setUp()
+                incident = self.marker(cli=cli, **overrun)
+                self.cursor(100, NOW + HOUR)
+                self.claude(five=(1.0, NOW + HOUR))
+                for later in (0, HOUR + 60):
+                    self.run_pass(NOW + later, job)
+                self.assert_owner(incident, f'the guard recorded a stop of the {cli} CLI, not {job}')
+                self.assertEqual(self.commands(), ['status', 'status'])  # The other provider's quota is not read.
+                self.assertTrue(self.held())
+        # Controls: the job's own CLI, and a hold that names no CLI, are still left to the quota data.
+        for control in ('cursor', None, 'absent'):
+            with self.subTest(control=control):
+                self.setUp()
+                incident = self.marker(cli='cursor' if control == 'absent' else control, **overrun)
+                if control == 'absent':
+                    record = self.guard / 'hold' / 'incident.json'
+                    data = json.loads(record.read_text())
+                    del data['cli']
+                    record.write_text(json.dumps(data))
+                self.cursor(100, NOW + HOUR)
+                self.run_pass(NOW)
+                self.assertEqual(self.stage(incident), 'waiting')
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                self.run_pass(NOW + HOUR + 60)
+                self.assertEqual(self.stage(incident), 'resumed')
+                self.assertEqual(self.notices(), [])
+
     def test_abandoned_inflight_reservation_always_goes_to_the_owner(self):
         cases = (dict(incarnation='older-container'),  # The container restarted under it.
                  dict(deadline=40))                    # Its deadline passed.
@@ -718,7 +750,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
     def test_hold_that_changed_while_waiting_is_judged_again_before_the_resume(self):
         cases = ((dict(reaped_all=False), 'containment is unproven'),
                  ({'class': 'gate_infrastructure'}, 'is not a provider stop'),
-                 (dict(provider='claude'), 'the guard recorded provider claude, not cursor'))
+                 (dict(provider='claude'), 'the guard recorded provider claude, not cursor'),
+                 (dict(cli='claude'), 'the guard recorded a stop of the claude CLI, not cursor'))
         for change, text in cases:
             with self.subTest(change=change):
                 self.setUp()
@@ -1440,6 +1473,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                      'is left to the next pass',
                      'first seen more than 15 minutes after the guard recorded it',
                      '`STATE_DIR/same-account-PROVIDER`',
+                     'a time overrun of another provider\'s CLI goes to the owner on `cli`',
                      'A run under another `--provider` hands it to the owner',
                      'share one budget of two resumes',
                      'A failed or interrupted resume keeps its count and is never repeated',

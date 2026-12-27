@@ -25,6 +25,10 @@ Its cost is a restart that a person does by hand.
   while `STATE_DIR/same-account-PROVIDER` holds the UTC time at which the
   operator checked that both use one account. With no valid record, or one
   removed or rewritten since a stop was confirmed, the hold goes to the owner.
+- A stop belongs to the CLI the guard ran. The guard names that CLI as `cli` on
+  every hold but as `provider` only on a CLI exit, so a time overrun of another
+  provider's CLI goes to the owner on `cli`. A hold with no `cli` is judged
+  without it.
 - An incident belongs to the provider whose quota confirmed it. A run under
   another `--provider` hands it to the owner.
 - Stops for which the guard names no task share one budget of two resumes, so no
@@ -320,6 +324,9 @@ def unconfirmable(marker, sole_hold, provider):
         return 'worker containment is unproven (reaped_all is not true)'
     if marker.get('provider') not in (None, provider):
         return f'the guard recorded provider {label(marker.get("provider"))}, not {provider}'
+    # A time overrun carries no provider, only the CLI that ran. Its quota is not the one read here.
+    if isinstance(marker.get('cli'), str) and marker['cli'] != provider:
+        return f'the guard recorded a stop of the {label(marker["cli"])} CLI, not {provider}'
     return None
 
 
