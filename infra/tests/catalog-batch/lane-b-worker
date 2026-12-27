@@ -133,7 +133,7 @@ def main():
     record('submitted', attempt=name, key=key, action=action, head=git(tree, 'rev-parse', 'HEAD').strip())
     if action == 'kill-guard':
         survivor(os.getppid())
-    if action in ('overstay', 'kill-guard'):  # Submitted, but never drains: only the wall-time limit ends it.
+    if action in ('overstay', 'kill-guard'):  # Submitted, but never drains: it stays until it is stopped.
         while True:
             signal.pause()
     while (CONTROL / 'hold-seat').exists():  # Lets the harness act while the seat is certainly busy.
