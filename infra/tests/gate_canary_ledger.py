@@ -1,8 +1,9 @@
 """The only place the batch canaries know the format of a run's ledger.jsonl.
 
 Every record a canary seeds, reads or tampers with goes through here, and so does
-the self-test's stand-in gate. A change to batch-stage's record format or to its
-integrity checks belongs in this file.
+the self-test's stand-in gate, so a new record format is adopted in this file.
+The refusal reasons that batch-stage's integrity checks give are expected by the
+batch cases in gate-canaries.
 """
 import json
 
