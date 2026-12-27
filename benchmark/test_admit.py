@@ -175,7 +175,8 @@ class Oracle(unittest.TestCase):
         cases = admit.bench.parse_suite(json.dumps({'schema': 1, 'cases': [
             {'id': 'one', 'requirements': ['R1'], 'args': [], 'stdin': 'in', 'exit': 0, 'stdout': '', 'stderr': ''}]}).encode())
 
-        def build_tree(bundle, base, candidate, target, _hashes, _name, base_reasons=False):
+        def build_tree(bundle, base, candidate, target, _hashes, _name, base_reasons, deadline):
+            self.assertEqual(deadline, self.deadline)
             # Read the bundle as the oracle would: what each commit holds, and which commit is its parent.
             with tempfile.TemporaryDirectory() as clone:
                 def git(*args):
@@ -206,9 +207,13 @@ class Oracle(unittest.TestCase):
                 (Path(temp) / name).mkdir()
                 (Path(temp) / name / 'main.go').write_text(f'package main // {name}\n')
             trees = {name: {'tree': name, 'built': name in built, 'cases': []} for name in names}
-            with mock.patch.multiple(admit.bench, build_tree=build_tree, run_cases=run_cases,
-                                     build_runner=lambda: b'runner'):
-                self.deadline = time.monotonic() + 600
+            self.deadline = time.monotonic() + 600
+
+            def build_runner(deadline):
+                self.assertEqual(deadline, self.deadline)
+                return b'runner'
+
+            with mock.patch.multiple(admit.bench, build_tree=build_tree, run_cases=run_cases, build_runner=build_runner):
                 admit.run_oracle(Path(temp), names, trees, cases, self.deadline)
         return trees, asked
 
@@ -275,6 +280,22 @@ class Rules(unittest.TestCase):
         report = self.admit('D2')
         self.assertTrue(report['admitted'], report)
         self.assertEqual(len(report['rules']), 5)
+
+    def test_generated_input_is_not_made_after_the_tasks_time(self):
+        # D7's input is generated. The clock passes the deadline while that is being done.
+        clock, real_expand = Clock(), admit.bench.expand_stdin
+
+        def expand(gen, deadline):
+            clock.now += 600
+            return real_expand(gen, deadline)
+
+        with mock.patch.object(admit.time, 'monotonic', clock), mock.patch.object(admit.bench, 'expand_stdin', expand), \
+                self.assertRaisesRegex(admit.Problem, 'timed out before the case input was made'):
+            self.admit('D7')
+        # Control: in time, the same package is admitted.
+        clock = Clock()
+        with mock.patch.object(admit.time, 'monotonic', clock):
+            self.assertTrue(self.admit('D7', seed={'passes': True, 'peak_kib': 200 * 1024})['admitted'])
 
     def test_each_broken_rule_is_refused(self):
         for rule, broken in (
@@ -412,18 +433,18 @@ class Rules(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             copy = Path(temp) / 'D10'
             shutil.copytree(DEV / 'D10', copy)
-            self.assertTrue(admit.admit(copy, 'host', 1)['admitted'])
+            self.assertTrue(admit.admit(copy, 'host', 600)['admitted'])
             task = task_json('D10')
             (copy / 'task.json').write_text(json.dumps({**task, 'id': 'D11'}))
             with self.assertRaisesRegex(admit.Problem, 'id must be the directory name'):
-                admit.admit(copy, 'host', 1)
+                admit.admit(copy, 'host', 600)
             (copy / 'task.json').write_text(json.dumps({**task, 'conflict': ['R2', 'R99']}))
-            report = admit.admit(copy, 'host', 1)
+            report = admit.admit(copy, 'host', 600)
             self.assertFalse(report['admitted'])
             self.assertIn('task.json: conflict must name two requirements in the spec', report['problems'])
             (copy / 'task.json').write_text(json.dumps(task))
             (copy / 'suite.json').write_text('{}')
-            self.assertFalse(admit.admit(copy, 'host', 1)['admitted'])
+            self.assertFalse(admit.admit(copy, 'host', 600)['admitted'])
 
 
 class Clock:
@@ -444,15 +465,26 @@ class DockerAdmission(unittest.TestCase):
     def admit(self, name='D2', timeout=1200, seconds=None, failing=None, **changed):
         """`changed` maps a tree to result fields that replace the right answer in every case
         (`wrong` for every wrong solution). `seconds` maps a stage to how long it takes. `failing`
-        maps a tree to what its first case containers raise, one each."""
+        maps a tree to what its first case containers raise, one each, or `runner` or `build TREE`
+        to what that build raises."""
         suite = admit.bench.parse_suite((DEV / name / 'suite.json').read_bytes())
-        seconds, clock = dict(seconds or {}), Clock()
+        last = sorted(f'wrong-{path.stem}' for path in (DEV / name / 'wrong').glob('*.patch'))[-1]
+        seconds, clock, failing = dict(seconds or {}), Clock(), dict(failing or {})
         self.sandbox_timeouts, self.built, self.ran, self.deadlines = [], [], {}, set()
-        real_make_tree = admit.make_tree
+        real_make_tree, real_write_request = admit.make_tree, admit.bench.write_request
 
-        def make_tree(target, patches):
+        def make_tree(target, patches, deadline):
             clock.now += seconds.pop('prepare', 0)  # once, before the first tree is made
-            real_make_tree(target, patches)
+            self.deadlines.add(deadline)
+            real_make_tree(target, patches, deadline)
+            clock.now += seconds.pop('prepared', 0)  # once, after it
+
+        def write_request(cases, out, deadline):
+            self.deadlines.add(deadline)
+            clock.now += seconds.get('bundle', 0)
+            frames = real_write_request(cases, out, deadline)
+            clock.now += seconds.get('frames', 0)
+            return frames
 
         def run_docker(job_dir, left):
             job = json.loads((job_dir / 'job.json').read_text())
@@ -463,11 +495,15 @@ class DockerAdmission(unittest.TestCase):
             return ''.join(json.dumps({'tree': tree['name'], 'built': True, 'tests': True, 'cases': []}) + '\n'
                            for tree in job['trees']).encode()
 
-        def build_runner():
+        def build_runner(deadline):
+            self.deadlines.add(deadline)
             clock.now += seconds.get('runner', 0)
+            if 'runner' in failing:
+                raise failing['runner']
             return b'runner'
 
-        def build_tree(bundle, base, candidate, target, _hashes, _name, base_reasons=False):
+        def build_tree(bundle, base, candidate, target, _hashes, _name, base_reasons, deadline):
+            self.deadlines.add(deadline)
             # Find the tree's name as the oracle would find its program: in the bundle.
             with tempfile.TemporaryDirectory() as clone:
                 def git(*args):
@@ -481,12 +517,15 @@ class DockerAdmission(unittest.TestCase):
             self.assertEqual((heads[base], base_reasons), ('refs/heads/seed', tree == 'seed'))
             self.built.append(tree)
             clock.now += seconds.get(f'build {tree}', 0)
+            if f'build {tree}' in failing:
+                raise failing[f'build {tree}']
             return tree.encode()
 
         def case_container(frame, mount, case_timeout, deadline):
             tree = (mount / 'program').read_text()
             self.assertEqual((mount / 'benchrun').read_bytes(), b'runner')
-            if failing and failing.get(tree):
+            if failing.get(tree):
+                clock.now += seconds.get(f'case {tree}', 0)
                 raise failing[tree].pop(0)
             case = suite[self.ran.setdefault(tree, 0)]
             self.ran[tree] += 1
@@ -495,6 +534,8 @@ class DockerAdmission(unittest.TestCase):
             self.assertEqual((header['args'], header['timeout_seconds'], case_timeout),
                              (case['args'], case['timeout'], case['timeout']))
             clock.now += seconds.get(f'case {tree}', 0)
+            if (tree, self.ran[tree]) == (last, len(suite)):
+                clock.now += seconds.get('last case', 0)
             right = tree == 'reference'
             result = {'exit': case['exit'] if right else case['exit'] + 1, 'timed_out': False, 'peak_kib': 20 * 1024,
                       **{stream: dict(zip(('sha256', 'bytes'), case[stream])) for stream in ('stdout', 'stderr')}}
@@ -506,7 +547,7 @@ class DockerAdmission(unittest.TestCase):
         with mock.patch.multiple(admit, run_docker=run_docker, make_tree=make_tree), \
                 mock.patch.object(admit.time, 'monotonic', clock), \
                 mock.patch.multiple(admit.bench, build_runner=build_runner, build_tree=build_tree,
-                                    case_container=case_container):
+                                    case_container=case_container, write_request=write_request):
             self.started = clock.now
             return admit.admit(DEV / name, 'docker', timeout)
 
@@ -584,8 +625,8 @@ class DockerAdmission(unittest.TestCase):
                 # A container that says it is ready and ends without a result, so that Docker is asked what became of it.
                 (Path(temp) / 'docker').write_text(
                     f'#!{sys.executable}\nimport sys\nif sys.argv[1] == {call!r}:\n    {does}\n'
-                    'if sys.argv[1] == "start":\n    sys.stdin.buffer.read()\n    print("ready", flush=True)\n'
-                    '    sys.exit(2)\n')
+                    'if sys.argv[1] == "start":\n    sys.stdin.buffer.read()\n'
+                    '    print("ready\\nstarting", flush=True)\n    sys.exit(2)\n')
                 (Path(temp) / 'docker').chmod(0o700)
 
                 def run_docker(job_dir, _left):
@@ -595,7 +636,7 @@ class DockerAdmission(unittest.TestCase):
 
                 with mock.patch.dict(os.environ, PATH=f'{temp}{os.pathsep}{os.environ["PATH"]}'), \
                         mock.patch.object(admit, 'run_docker', run_docker), \
-                        mock.patch.multiple(admit.bench, build_runner=lambda: b'runner',
+                        mock.patch.multiple(admit.bench, build_runner=lambda _deadline: b'runner',
                                             build_tree=lambda *_args: b'program'), \
                         mock.patch.object(sys, 'argv', ['admit.py', str(DEV / 'D2')]), \
                         redirect_stdout(StringIO()) as stdout, redirect_stderr(StringIO()):
@@ -603,13 +644,17 @@ class DockerAdmission(unittest.TestCase):
                 self.assertEqual((status, json.loads(stdout.getvalue())['tasks']), (1, {'D2': {
                     'admitted': False, 'problems': [f'seed: the oracle gave no result ({problem})']}}))
 
-    def test_one_deadline_covers_the_sandbox_and_the_oracle(self):
-        # The sandbox gets what is left of the task's time, and the oracle the same deadline.
+    def test_one_deadline_covers_every_stage_and_each_takes_its_time_from_what_is_left(self):
+        # Preparing the trees, the frames, both kinds of build and every case container get the one
+        # deadline, and the sandbox what is left of the task's time.
         self.admit(timeout=500, seconds={'prepare': 100, 'sandbox': 100})
         self.assertEqual((self.sandbox_timeouts, self.deadlines), ([400], {self.started + 500}))
-        # Past it, nothing more is started: no build, and no case container.
+        # Past it, nothing more is started: no Git command, no build, and no case container.
         for seconds, problem, built, ran in (
-                ({'sandbox': 500}, 'timed out before the oracle built its runner', [], {}),
+                ({'prepared': 500}, 'timed out before Git had prepared the trees', [], {}),
+                ({'sandbox': 500}, 'timed out before the oracle bundled the trees', [], {}),
+                ({'bundle': 500}, 'timed out before the oracle framed the cases', [], {}),
+                ({'frames': 500}, 'timed out before the oracle built its runner', [], {}),
                 ({'runner': 500}, 'timed out before the oracle built seed', [], {}),
                 ({'build seed': 500}, 'timed out before the oracle ran seed', ['seed'], {}),
                 ({'case seed': 500}, 'timed out before the oracle finished seed', ['seed'], {'seed': 1}),
@@ -620,9 +665,62 @@ class DockerAdmission(unittest.TestCase):
                 self.assertEqual(self.built, built)
                 if ran is not None:
                     self.assertEqual(self.ran, ran)
-        with self.assertRaisesRegex(admit.Problem, 'timed out before the sandbox started'):
+        with self.assertRaisesRegex(admit.Problem, 'timed out before Git had prepared the trees'):
             self.admit(timeout=500, seconds={'prepare': 500})
         self.assertEqual(self.sandbox_timeouts, [])
+
+    def test_an_answer_that_came_after_the_deadline_does_not_count(self):
+        # Every case of every tree ran and gave the answer that admits the task. The last one took too long.
+        with self.assertRaisesRegex(admit.Problem, r'timed out before the oracle finished wrong-[a-z-]+$'):
+            self.admit(timeout=500, seconds={'last case': 500})
+        self.assertEqual(len(set(self.ran.values())), 1)
+        # Control: in time, the same run admits the task.
+        self.assertTrue(self.admit(timeout=500, seconds={'last case': 400})['admitted'])
+
+    def test_a_container_that_may_remain_is_reported_whatever_the_time(self):
+        left, failure = admit.bench.Refused('cleanup_failed'), admit.bench.CaseFailure
+        # Each step fails after the task's time has run out, and what it failed with is not the time.
+        for failing, late, problem in (
+                ({'runner': left}, 'runner', r'the oracle could not build its runner \(cleanup_failed\)'),
+                ({'build seed': left}, 'build seed', r'seed: the oracle gave no result \(cleanup_failed\)'),
+                ({'seed': [failure('cleanup_failed', 'remove')]}, 'case seed',
+                 r'seed: the oracle gave no result \(cleanup_failed at remove\)')):
+            with self.subTest(late=late), self.assertRaisesRegex(admit.Problem, problem):
+                self.admit(timeout=500, seconds={late: 500}, failing=failing)
+        # Control: any other failure that comes after the deadline is the deadline's.
+        for failing, late, problem in (
+                ({'runner': admit.bench.Refused('build_timeout')}, 'runner', 'timed out before the oracle built its runner'),
+                ({'build seed': admit.bench.Refused('docker_timeout')}, 'build seed',
+                 'timed out before the oracle finished seed'),
+                ({'seed': [failure('docker_timeout', 'client')]}, 'case seed', 'timed out before the oracle finished seed')):
+            with self.subTest(late=late), self.assertRaisesRegex(admit.Problem, problem):
+                self.admit(timeout=500, seconds={late: 500}, failing=failing)
+        # And in time it is what it was.
+        with self.assertRaisesRegex(admit.Problem, r'the oracle could not build its runner \(build_timeout\)'):
+            self.admit(failing={'runner': admit.bench.Refused('build_timeout')})
+
+    def test_git_gets_a_minute_or_what_is_left_of_the_tasks_time(self):
+        asked = []
+
+        def run(command, **options):
+            asked.append(options['timeout'])
+            return subprocess.CompletedProcess(command, 0, stdout='tree\n', stderr='')
+
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.time, 'monotonic', clock), \
+                mock.patch.object(admit.subprocess, 'run', run):
+            admit.git_tree(Path(temp))
+            admit.git_tree(Path(temp), clock.now + 600)
+            admit.git_tree(Path(temp), clock.now + 7)
+            self.assertEqual(asked, [60] * 6 + [7] * 3)
+            with self.assertRaisesRegex(admit.Problem, 'timed out before Git had prepared the trees'):
+                admit.git_tree(Path(temp), clock.now)
+            with self.assertRaisesRegex(admit.Problem, 'timed out before Git had prepared the trees'):
+                admit.make_tree(Path(temp) / 'tree', [], clock.now)
+            self.assertFalse((Path(temp) / 'tree').exists())
+            with self.assertRaisesRegex(admit.Problem, 'timed out before Git had prepared the trees'):
+                admit.patch_paths(DEV / 'D2' / 'reference.patch', clock.now)
+            self.assertEqual(len(asked), 9)
 
 
 if __name__ == '__main__':

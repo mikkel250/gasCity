@@ -257,8 +257,17 @@ def case_output(framed):
     return status, streams[:stdout], streams[stdout:]
 
 
-def sandbox(stdin, entrypoint, args, *, binary=None):
+def sandbox(stdin, entrypoint, args, *, binary=None, deadline=None):
     name = f'gascity-oracle-{uuid.uuid4().hex}'
+
+    def left(seconds):
+        # A caller with a deadline of its own, on time.monotonic(), gets what is left of it if that is less.
+        if deadline is None:
+            return seconds
+        if (remaining := deadline - time.monotonic()) <= 0:
+            raise Refused('docker_timeout')
+        return min(seconds, remaining)
+
     command = [
         'docker', 'create', '-i', '--name', name, '--pull', 'never',
         '--label', f'org.gascity.oracle.pid={os.getpid()}',
@@ -278,19 +287,20 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
         )
         command.extend(['--mount', mount.getvalue()])
     command.extend([IMAGE, *args])
+    create_seconds = left(15)  # before anything is asked of Docker, so that nothing needs removing
     try:
         # Finish the create request before handling a stop signal, so cleanup
         # can see the resulting container even if the operator interrupted us.
         with defer_interrupts():
             subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=True, timeout=15, start_new_session=True)
-        output = bounded_output(['docker', 'start', '-ai', name], stdin, 90 if binary is None else 20,
+                           check=True, timeout=create_seconds, start_new_session=True)
+        output = bounded_output(['docker', 'start', '-ai', name], stdin, left(90 if binary is None else 20),
                                 16 * 1024 * 1024 + 64 if binary is None else 2 * STREAM_LIMIT + 1024,
                                 ('build_timeout', 3) if binary is None else ('docker_timeout', 3),
                                 ('build_output_limit', 3) if binary is None else ('infra_error', 3))
         # Do not count a Docker client failure as a candidate exit code.
         state = subprocess.check_output(
-            ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15,
+            ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=left(15),
         )
         state = json.loads(state)
         if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != output[0]:
@@ -313,10 +323,10 @@ def sandbox(stdin, entrypoint, args, *, binary=None):
                 raise Refused('cleanup_failed')
 
 
-def build(bundle, base, candidate, target):
+def build(bundle, base, candidate, target, *, deadline=None):
     os.lseek(bundle.fileno(), 0, os.SEEK_SET)
     status, program, metadata = sandbox(
-        bundle, '/bin/bash', ['-c', BUILD, 'build', base, candidate, target])
+        bundle, '/bin/bash', ['-c', BUILD, 'build', base, candidate, target], deadline=deadline)
     if status == 0:
         # As for case output: a damaged transfer is not the program's fault.
         digest, program = program[:64], program[64:]

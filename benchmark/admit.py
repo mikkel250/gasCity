@@ -33,6 +33,7 @@ PROTECTED = ('suite.json', 'reference.patch', 'seed.patch', 'wrong')
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 SPEC_CONFLICT = 'spec-conflict'
+GIT_SECONDS = 60
 GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': os.environ.get('PATH', '')}
 COMMIT_ENV = {**GIT_ENV, **{f'GIT_{who}_{what}': value for who in ('AUTHOR', 'COMMITTER') for what, value in (
     ('NAME', 'admit'), ('EMAIL', 'admit@example.invalid'), ('DATE', '2026-01-01T00:00:00Z'))}}
@@ -42,14 +43,32 @@ class Problem(Exception):
     """A package that cannot be checked as written."""
 
 
-def git_tree(directory):
+def seconds_left(deadline, what, most=None):
+    """Seconds a step may take: what is left before `deadline`, or `most` if that is less.
+
+    `deadline` is the task's, on time.monotonic(); None is no deadline. With no time left the task
+    has timed out before `what`, and the step does not start.
+    """
+    if deadline is None:
+        return most
+    if (left := deadline - time.monotonic()) <= 0:
+        raise Problem(f'timed out before {what}')
+    return left if most is None else min(left, most)
+
+
+def git_seconds(deadline):
+    """What one Git command may take: a minute, or what is left of the task's time if that is less."""
+    return seconds_left(deadline, 'Git had prepared the trees', GIT_SECONDS)
+
+
+def git_tree(directory, deadline=None):
     """Return the Git tree SHA-1 of a directory, as Git itself records it."""
     if links := sorted(path.name for path in directory.rglob('*') if path.is_symlink()):
         raise Problem(f'symlink in tree: {links[0]}')
     with tempfile.TemporaryDirectory(prefix='gascity-bench-git-') as repository:
         def git(*args):
-            return subprocess.run(['git', f'--git-dir={repository}', f'--work-tree={directory}', *args],
-                                  env=GIT_ENV, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+            return subprocess.run(['git', f'--git-dir={repository}', f'--work-tree={directory}', *args], env=GIT_ENV,
+                                  check=True, capture_output=True, text=True, timeout=git_seconds(deadline)).stdout.strip()
 
         git('init', '--quiet', '--object-format=sha1')
         git('-c', 'core.autocrlf=false', '-c', 'core.filemode=false', 'add', '--all', '--force')
@@ -127,14 +146,14 @@ def load_suite(path, requirements):
         raise Problem('suite.json: the benchmark oracle does not accept this suite') from None
 
 
-def patch_paths(patch):
+def patch_paths(patch, deadline=None):
     patch = patch.absolute()
     paths = set()
     # Git's numstat reports one name per section. The reverse pass includes old names.
     for direction in ([], ['--reverse']):
         result = subprocess.run(['git', 'apply', '--numstat', '-z', *direction, '--', str(patch)],
                                 cwd=patch.parent, env={**GIT_ENV, 'GIT_CEILING_DIRECTORIES': str(patch.parent.parent)},
-                                capture_output=True, timeout=60)
+                                capture_output=True, timeout=git_seconds(deadline))
         if result.returncode:
             raise Problem(f'{patch.name}: cannot read patch paths')
         paths.update(os.fsdecode(record.split(b'\t', 2)[2]) for record in result.stdout.split(b'\0') if record)
@@ -143,12 +162,13 @@ def patch_paths(patch):
     return paths
 
 
-def make_tree(target, patches):
+def make_tree(target, patches, deadline=None):
+    git_seconds(deadline)  # the copy is not started with no time left either
     shutil.copytree(SEED, target, symlinks=True)
     for patch in patches:
         result = subprocess.run(['git', 'apply', '--whitespace=nowarn', str(patch.resolve())], cwd=target,
                                 env={**GIT_ENV, 'GIT_CEILING_DIRECTORIES': str(target.parent)},
-                                capture_output=True, timeout=60)
+                                capture_output=True, timeout=git_seconds(deadline))
         if result.returncode:
             raise Problem(f'{patch.name} does not apply')
 
@@ -241,18 +261,29 @@ def run_sandbox(job_dir, sandbox, timeout):
 def run_oracle(trees_dir, names, trees, cases, deadline):
     """Run every case against every built tree through the benchmark oracle, and add what it found to `trees`.
 
-    `deadline` is the task's, on time.monotonic(). No build or case container starts after it.
+    `deadline` is the task's, on time.monotonic(). Every step here takes its time from what is left
+    before it: Git, the frames, each build and each case container. None starts after it, and an
+    answer that comes after it does not count.
     """
     def in_time(what):
-        if time.monotonic() >= deadline:
-            raise Problem(f'timed out before the oracle {what}')
+        seconds_left(deadline, f'the oracle {what}')
+
+    def no_result(exc, what, done):
+        """The problem for an oracle step that was refused, which is the deadline's if that has passed.
+
+        A container that may remain is reported whatever the time: it is still there to be removed.
+        """
+        if exc.reason != 'cleanup_failed':
+            in_time(done)
+        return Problem(what)
 
     with tempfile.TemporaryDirectory(prefix='gascity-bench-git-') as temp:
         repository, commits = Path(temp) / 'repository', {}
 
         def git(*args, env=COMMIT_ENV):
-            return subprocess.run(['git', f'--git-dir={repository}', *args], env=env, check=True,
-                                  capture_output=True, text=True, timeout=60).stdout.strip()
+            return subprocess.run(['git', f'--git-dir={repository}', *args], env=env, check=True, capture_output=True,
+                                  text=True, timeout=seconds_left(deadline, 'the oracle bundled the trees', GIT_SECONDS),
+                                  ).stdout.strip()
 
         git('init', '--quiet', '--object-format=sha1')
         # The oracle takes a base commit and a descendant with another tree. Every other tree is a child of the seed.
@@ -265,19 +296,23 @@ def run_oracle(trees_dir, names, trees, cases, deadline):
             git('update-ref', f'refs/heads/{name}', commits[name])
         git('bundle', 'create', str(Path(temp) / 'trees.bundle'), '--all')
         with bench.open_regular(Path(temp) / 'trees.bundle') as bundle, tempfile.TemporaryFile() as request:
-            frames = bench.write_request(cases, request)
+            in_time('framed the cases')
+            try:
+                frames = bench.write_request(cases, request, deadline)
+            except bench.Refused as exc:
+                raise no_result(exc, f'the oracle could not frame the cases ({exc.reason})', 'framed the cases') from None
             in_time('built its runner')
             try:
-                runner = bench.build_runner()
+                runner = bench.build_runner(deadline)
             except bench.Refused as exc:
-                raise Problem(f'the oracle could not build its runner ({exc.reason})') from None
+                raise no_result(exc, f'the oracle could not build its runner ({exc.reason})', 'built its runner') from None
             for name in names:
                 if not trees[name]['built']:
                     continue
                 in_time(f'built {name}')
                 try:
                     program = bench.build_tree(bundle, commits['seed'], commits['reference' if name == 'seed' else name],
-                                               commits[name], {}, 'tree', name == 'seed')
+                                               commits[name], {}, 'tree', name == 'seed', deadline)
                     if program is None:
                         raise bench.Refused('build_failed')
                     in_time(f'ran {name}')
@@ -285,12 +320,11 @@ def run_oracle(trees_dir, names, trees, cases, deadline):
                     trees[name]['outcomes'], trees[name]['cases'] = bench.run_cases(
                         program, runner, request, frames, cases, deadline, retried)
                 except bench.Refused as exc:
-                    in_time(f'finished {name}')
                     # Which Docker call it was, and what was retried before it, is for whoever runs this.
                     what = exc.reason + (f' at {exc.stage}' if isinstance(exc, bench.CaseFailure) else '')
                     if earlier := trees[name].get('retried'):
                         what += f'; retried before that: {", ".join(earlier)}'
-                    raise Problem(f'{name}: the oracle gave no result ({what})') from None
+                    raise no_result(exc, f'{name}: the oracle gave no result ({what})', f'finished {name}') from None
 
 
 def failed_cases(tree, cases):
@@ -323,7 +357,11 @@ def check_fields(task, task_dir):
 
 
 def admit(task_dir, sandbox, timeout):
-    """Return the report for one task package. `timeout` is for all of it: the sandbox and then the oracle."""
+    """Return the report for one task package.
+
+    `timeout` is for all of it: preparing the trees, the sandbox and then the oracle. Each step
+    takes its time from what is left. Removing a container is not counted in it.
+    """
     problems, rules = [], {}
     deadline = time.monotonic() + timeout
     task = json.loads((task_dir / 'task.json').read_bytes())
@@ -337,8 +375,8 @@ def admit(task_dir, sandbox, timeout):
     with tempfile.TemporaryDirectory(prefix='gascity-bench-') as tmp:
         job = Path(tmp) / 'job'
         (job / 'trees').mkdir(parents=True)
-        make_tree(job / 'trees' / 'seed', seed_patches)
-        if (tree := git_tree(job / 'trees' / 'seed')) != task['base_tree']:
+        make_tree(job / 'trees' / 'seed', seed_patches, deadline)
+        if (tree := git_tree(job / 'trees' / 'seed', deadline)) != task['base_tree']:
             problems.append(f'task.json: base_tree is {task["base_tree"]}, the seeded tree is {tree}')
         if conflict:
             ids = task.get('conflict')
@@ -355,30 +393,31 @@ def admit(task_dir, sandbox, timeout):
         rules['5_requirements_and_cases_match'] = True
         reference = task_dir / 'reference.patch'
         for patch in (*seed_patches, reference, *wrong):
-            if tests := sorted(path for path in patch_paths(patch) if path.endswith('_test.go')):
+            if tests := sorted(path for path in patch_paths(patch, deadline) if path.endswith('_test.go')):
                 problems.append(f'{patch.name} changes test files: {", ".join(tests)}')
-        if len(changed := patch_paths(reference)) > task['file_budget']:
+        if len(changed := patch_paths(reference, deadline)) > task['file_budget']:
             problems.append(f'reference.patch changes {len(changed)} files, over the budget of {task["file_budget"]}')
-        make_tree(job / 'trees' / 'reference', [*seed_patches, reference])
+        make_tree(job / 'trees' / 'reference', [*seed_patches, reference], deadline)
         for patch in wrong:
             if not ID.fullmatch(patch.stem):
                 raise Problem(f'wrong/{patch.name}: name must be letters, digits, - and _')
-            make_tree(job / 'trees' / f'wrong-{patch.stem}', [*seed_patches, patch])
+            make_tree(job / 'trees' / f'wrong-{patch.stem}', [*seed_patches, patch], deadline)
         shutil.copy(RUNNER, job / 'caserun.go')
         (job / 'cases').mkdir()
         job_cases = []
         # In a container the sandbox builds and tests each tree, and the oracle runs the cases.
         for number, case in enumerate(cases if sandbox == 'host' else ()):
-            data = case['stdin'] if case['stdin'] is not None else bench.expand_stdin(case['stdin_gen'])
+            try:
+                data = case['stdin'] if case['stdin'] is not None else bench.expand_stdin(case['stdin_gen'], deadline)
+            except bench.Refused:
+                raise Problem('timed out before the case input was made') from None
             (job / 'cases' / str(number)).write_bytes(data)
             job_cases.append({'id': case['id'], 'args': case['args'], 'stdin': f'cases/{number}',
                               'timeout_seconds': case['timeout']})
         names = ['seed', 'reference', *(f'wrong-{patch.stem}' for patch in wrong)]
         (job / 'job.json').write_text(json.dumps(
             {'trees': [{'name': name, 'tests': True} for name in names], 'cases': job_cases}))
-        if (left := deadline - time.monotonic()) <= 0:
-            raise Problem('timed out before the sandbox started')
-        trees = run_sandbox(job, sandbox, left)
+        trees = run_sandbox(job, sandbox, seconds_left(deadline, 'the sandbox started'))
         if set(trees) != set(names):
             raise Problem('sandbox did not report every tree')
         for name in names:

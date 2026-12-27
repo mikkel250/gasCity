@@ -287,7 +287,7 @@ or the first of these that applies:
 | Outcome | Meaning | Reason for the run |
 |---|---|---|
 | `not_started` | the program could not be started | `case_not_started` |
-| `timeout` | it ran past the case's `timeout_seconds`, or its container stopped responding | `case_timeout` |
+| `timeout` | it ran past the case's `timeout_seconds`, or its container was still running when the case's time was up | `case_timeout` |
 | `output_limit` | it wrote more than 256 MiB | `case_output_limit` |
 | `killed`, `memory` | a signal ended it, or it ended its launcher. `memory` only if the case has `memory_mib` and its own container held more than that | `case_killed`, `case_memory_limit` |
 | `open_pipes` | it exited, with any status, and left a process holding its output open | `case_open_pipes` |
@@ -326,8 +326,38 @@ Two users run in the container, and neither is root:
 The program cannot signal, trace, limit or write to `benchrun`, because it is another user's process and the
 container has no capabilities. It can end or stop its own launcher, which cannot be made to say anything it did not
 see: the case is then `killed` or `timeout`, never a different answer. The result is read from the attached Docker
-client. Nothing is ever run in a case container to ask how it went, because a container at its memory limit may not
-answer. A container that outlives its case is removed from outside, and the case is a `timeout`.
+client and from `docker inspect`. Nothing is ever run in a case container to ask how it went, because a container at
+its memory limit may not answer.
+
+`benchrun` writes four lines to the attached client, and the host reads them in this order:
+
+| Line | When | What the host does with it |
+|---|---|---|
+| `ready` | it has read the frame's header and waits for the launcher | asks Docker to start `benchrun launch` |
+| `starting` | the launcher has taken the pipes and the arguments and said that all it has left to do is start the program | counts the case's time from here |
+| one JSON result | the case ended | checks it against the next line, and compares it with what the case expects |
+| the SHA-256 of that result | | |
+
+`ready` and `starting` are the same two fixed lines for every case, and carry nothing of the case. Until `starting`
+no program exists. The launcher has 30 seconds of its own to get there, which are not the case's: `benchrun` gives no
+result if it does not, and the host waits no longer than that for the line.
+
+### What counts against the program
+
+A case gets an outcome, and so counts for or against the tree, only on one of three kinds of evidence:
+
+1. **A result.** `benchrun`'s own result, whole, with the hash it gave, from a client that then exited with status 0.
+2. **Memory.** `benchrun` said `starting` and nothing after it, and Docker says that the container exited, that its
+   first process ended with status 137, that the kernel ended it for memory (`OOMKilled` is `true`), and reports no
+   error of its own. The case then held all 512 MiB.
+3. **Stuck.** `benchrun` said `starting`, the case's time ran out (`timeout_seconds` and 30 more), and Docker says the
+   container is still running. That is a `timeout`, and the container is ended from outside. A program gains nothing
+   by hanging its container.
+
+Everything else is `infra`: a result that is cut short or fails its hash, a client that exits with another status, a
+container that Docker says memory ended while its first process exited some other way, a launcher that never said
+`starting`, a client that is still there after its container has exited, and a state Docker would not give. That no
+answer came in time is not evidence by itself.
 
 The case container has no network, no writable directory, no shared memory mount and no message queues, has every
 capability dropped and `no-new-privileges` set, and has 512 MiB of memory, one CPU and 128 processes. Docker logging
@@ -335,16 +365,29 @@ is off, and neither case content nor limits appear in the container's configurat
 the container goes with its case, nothing a case leaves reaches the next one: no process, no System V object and no
 memory.
 
-If Docker fails to create or start a case container, or `benchrun` in it never says it is ready, the case is run
-once more in a new container. No program existed in the first one, so nothing about the candidate was seen. Once
-Docker has been asked to start `benchrun launch`, a program may have run and nothing is run again, whatever Docker
-reports about that request: a second run could replace a wrong answer with a right one. A second failure, or any
-failure after that request, ends the run as `infra`.
+If Docker refuses to create a case container or fails to start it, or `benchrun` in it never says it is ready, the
+case is run once more in a new container. No program existed in the first one, so nothing about the candidate was
+seen. Once Docker has been asked to start `benchrun launch`, a program may have run and nothing is run again, whatever
+Docker reports about that request: a second run could replace a wrong answer with a right one. A second failure, or
+any failure after that request, ends the run as `infra`.
 
-Such a failure carries the Docker call it came from: `create`, `start` (no `ready` within 30 seconds), `launch` (the
-`docker exec`), `inspect`, `remove`, or `deadline` when the caller's own time ran out. That is for the operator.
-Admission prints it, and lists what it ran again. No verdict holds it: `score` and `repro` print what they printed
-before, and for a suite outside `benchmark/dev` that is no reason at all.
+A `docker create` that does not answer in 15 seconds is not run again either, because Docker may still make that
+container. `docker rm -f` succeeds for a name that does not exist yet just as for a container it removed, so success
+does not show that the container is gone. The host keeps asking, for 30 seconds at most, until the create has
+answered or the removal names the container as one it removed. If neither happens the run ends as `cleanup_failed`.
+
+A container that could not be removed, or that may still appear, is always what the run reports: `cleanup_failed`
+replaces a deadline, a timeout and any other failure of the same case, and admission prints it whatever time is left.
+
+Such a failure carries the stage it came from: `create`, `start` (no `ready` within 30 seconds), `launch` (the
+`docker exec`), `launcher` (no `starting` within 30 seconds), `client` (the container exited and its attached client
+did not), `inspect`, `remove`, or `deadline` when the caller's own time ran out. That is for the operator. Admission
+prints it, and lists what it ran again. No verdict holds it: `score` and `repro` print what they printed before, and
+for a suite outside `benchmark/dev` that is no reason at all.
+
+A caller with a deadline of its own, which is admission, gives it to every step: making the frames, both kinds of
+build, and each create, start, launch and case. Each takes its limit from what is left, none starts after it, and an
+answer that arrives after it does not count. Removing a container is outside that time: it always has 30 seconds.
 
 One container per case costs about 0.3 seconds a case on the development machine: 59 seconds for a suite of 200
 trivial cases, against under a second when one container ran them all.
@@ -363,7 +406,9 @@ less than 32. A limit should leave that much room. D7's limit is 64 MiB: its ref
 
 A case is over its limit when the peak is above `memory_mib`, whatever else happened in it. If the kernel ends the
 program, or `benchrun` itself, because the container reached 512 MiB, that is the same failure, since no limit is above
-256 MiB. A kill in a case that stayed within its limit, or that has none, is `killed`.
+256 MiB. For `benchrun` itself that takes all of what [counts as memory](#what-counts-against-the-program): Docker's
+`OOMKilled` alone is not enough, because it is also set when the kernel ended some other process in the container. A
+kill in a case that stayed within its limit, or that has none, is `killed`.
 
 ### Reviewer reproductions
 
@@ -379,10 +424,12 @@ python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate
 ### Admission
 
 `benchmark/admit.py` builds and tests each tree of a task package in its own sandbox and runs every case through
-`bench.py`'s runner and comparison, as a library. Its `--timeout` covers both: the oracle starts no build and no case
-container after the task's deadline, and ends the one that is running. When the oracle gives no result, the problem
-names the Docker call that failed, as in `the oracle gave no result (docker_timeout at start)`, and `retried` in a
-task's report lists, for each tree, the failures after which a case was run again. It is an authoring tool: it reads the suite and
+`bench.py`'s runner and comparison, as a library. Its `--timeout` covers all of it, Git included: each step takes its
+limit from what is left of the task's time, the oracle starts no build and no case container after the deadline, ends
+the one that is running, and does not count an answer that came after it. When the oracle gives no result, the problem
+names the stage that failed, as in `the oracle gave no result (docker_timeout at start)`, and `retried` in a task's
+report lists, for each tree, the failures after which a case was run again. A container that may remain is reported
+as `cleanup_failed` even when the task's time has run out. It is an authoring tool: it reads the suite and
 prints which cases each tree failed, for whichever package it is given. Run it on a held-out package only in the
 private session that owns that package.
 

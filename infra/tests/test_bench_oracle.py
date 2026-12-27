@@ -240,8 +240,14 @@ func main() {
 			os.Exit(3)
 		}
 		conn.Read(make([]byte, 1))
-		if len(os.Args) > 2 {
+		switch append(os.Args, "")[2] {
+		case "starting": // says it is starting the program, and is gone
 			conn.Write([]byte("{\"starting\":true}\n"))
+		case "stall": // never says it
+			time.Sleep(time.Hour)
+		case "late": // says it late, and then that a program ran to a normal end
+			time.Sleep(4 * time.Second)
+			conn.Write([]byte("{\"starting\":true}\n{\"started\":true,\"exit\":0,\"signal\":0}\n"))
 		}
 	case "selfkill":
 		syscall.Kill(os.Getpid(), syscall.SIGKILL)
@@ -317,7 +323,12 @@ def docker_shim(directory, action):
 
 # A stand-in for the Docker client that follows `plan.json` beside it: for each subcommand, what its
 # first call does, its second, and so on, the last one repeating. It writes each call to `calls`.
-# A `start` that is `ok` answers as a program that copies its input would, if its frame came whole.
+# `ok` succeeds, `fail` fails, `hang` does not answer, and `slow` before another step answers after
+# two seconds. A `start` step is otherwise what the attached client does, word by word: print
+# `ready`, print `starting`, print the `result` of a program that copies its input and that
+# result's hash (or `half`: the result alone), `hang`, or `exitN`. `ok` is `ready starting result`.
+# An `inspect` step is the state to print. An `rm` that is `ok` names the container, as Docker
+# does for one it removed, and one that is `absent` succeeds and names nothing, as for one that is not there.
 FAKE_DOCKER = r"""
 import hashlib, json, pathlib, sys, time
 here = pathlib.Path(__file__).parent
@@ -326,24 +337,36 @@ with (here / 'calls').open('a') as log:
     log.write(call + '\n')
 steps = json.loads((here / 'plan.json').read_text()).get(call, ['ok'])
 step = steps[min((here / 'calls').read_text().split().count(call), len(steps)) - 1]
+if step.startswith('slow'):
+    time.sleep(2)
+    step = step[5:] or 'ok'
 if step == 'hang':
     time.sleep(600)
 if step == 'fail':
     sys.exit('Error response from daemon')
 if call == 'start':
     frame = sys.stdin.buffer.read()
-    if step == 'silent':
-        sys.exit(1)
-    print('ready', flush=True)
-    if step != 'ok' or hashlib.sha256(frame[:-65]).hexdigest().encode() != frame[-65:-1]:
-        sys.exit(2)
     data = frame[:-65].partition(b'\n')[2]
     line = json.dumps({'exit': 0, 'timed_out': False, 'peak_kib': 1, 'stderr': {'sha256': hashlib.sha256(b'').hexdigest(),
                        'bytes': 0}, 'stdout': {'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}})
-    print(line + '\n' + hashlib.sha256(line.encode() + b'\n').hexdigest())
+    for word in ('ready starting result' if step == 'ok' else step).split():
+        if word == 'hang':
+            time.sleep(600)
+        if word.startswith('exit'):
+            sys.exit(int(word[4:]))
+        if word == 'result' and hashlib.sha256(frame[:-65]).hexdigest().encode() != frame[-65:-1]:
+            sys.exit(2)
+        print({'result': line + '\n' + hashlib.sha256(line.encode() + b'\n').hexdigest(), 'half': line}.get(word, word),
+              flush=True)
 if call == 'inspect':
-    print(json.dumps({'Status': 'exited', 'Error': '', 'OOMKilled': False}) if step == 'ok' else step)
+    print(json.dumps({'Status': 'exited', 'Running': False, 'Error': '', 'OOMKilled': False, 'ExitCode': 2})
+          if step == 'ok' else step)
+if call == 'rm' and step == 'ok':
+    print(sys.argv[-1])
 """
+# What Docker says of a container whose first process the kernel ended for memory, and of one that runs.
+OUT_OF_MEMORY = {'Status': 'exited', 'Running': False, 'Error': '', 'OOMKilled': True, 'ExitCode': 137}
+RUNNING = {'Status': 'running', 'Running': True, 'Error': '', 'OOMKilled': False, 'ExitCode': 0}
 
 
 def run_bench(*args, runner=ORACLE / 'bench.py', env=None, stdin=None, expect_json=True):
@@ -573,21 +596,23 @@ class Outcomes(unittest.TestCase):
 
 
 class CaseContainers(unittest.TestCase):
-    """What the oracle does when a Docker call for a case container fails, with Docker replaced by FAKE_DOCKER."""
+    """What the oracle makes of a case container, with Docker replaced by FAKE_DOCKER."""
 
-    def run_cases(self, deadline=None, **plan):
+    def run_cases(self, deadline=None, cases=None, seconds=None, **plan):
         """Run two cases under `plan`. Leaves the calls made in self.calls and what was retried in self.retried."""
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (directory / 'plan.json').write_text(json.dumps(plan))
         (directory / 'docker').write_text(f'#!{sys.executable}\n{FAKE_DOCKER}')
         (directory / 'docker').chmod(0o700)
         (directory / 'calls').touch()
-        cases = bench.parse_suite(suite_bytes(case('one'), case('two', stdin='other\n', stdout='other\n')))
+        cases = bench.parse_suite(suite_bytes(*cases or (case('one'), case('two', stdin='other\n', stdout='other\n'))))
         self.retried = []
+        limits = {'START_SECONDS': 1, 'DOCKER_SECONDS': 1, 'REMOVE_SECONDS': 1, 'CASE_MARGIN': 1, 'RECONCILE_SECONDS': 3,
+                  **(seconds or {})}
         try:
             with tempfile.TemporaryFile() as request, \
                     mock.patch.dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}'), \
-                    mock.patch.multiple(bench, START_SECONDS=1, DOCKER_SECONDS=1, REMOVE_SECONDS=1, CASE_MARGIN=1):
+                    mock.patch.multiple(bench, **limits):
                 frames = bench.write_request(cases, request)
                 return bench.run_cases(b'program', b'runner', request, frames, cases, deadline, self.retried)[0]
         finally:
@@ -601,15 +626,15 @@ class CaseContainers(unittest.TestCase):
     def test_a_container_that_failed_before_its_program_existed_is_run_once_more(self):
         self.assertEqual((self.run_cases(), self.retried), (['pass', 'pass'], []))
         self.assertEqual(self.calls, ['create', 'start', 'exec', 'rm'] * 2)
-        for call, step, what in (('create', 'fail', 'infra_error at create'), ('create', 'hang', 'docker_timeout at create'),
-                                 ('start', 'silent', 'infra_error at start'), ('start', 'hang', 'docker_timeout at start')):
+        for call, step, what in (('create', 'fail', 'infra_error at create'), ('start', 'exit1', 'infra_error at start'),
+                                 ('start', 'hang', 'docker_timeout at start')):
             with self.subTest(what=what):
                 # The first container fails. The case gets a second, which is sent the whole frame: the first
                 # had read it to the end. The next case is a container of its own, as ever.
                 self.assertEqual((self.run_cases(**{call: [step, 'ok']}), self.retried), (['pass', 'pass'], [what]))
                 self.assertEqual([self.calls.count(name) for name in ('create', 'exec', 'rm')], [3, 2, 3])
         # Each case has one more try of its own.
-        self.assertEqual(self.run_cases(start=['silent', 'ok', 'silent', 'ok']), ['pass', 'pass'])
+        self.assertEqual(self.run_cases(start=['exit1', 'ok', 'exit1', 'ok']), ['pass', 'pass'])
         self.assertEqual(self.retried, ['infra_error at start'] * 2)
 
     def test_a_case_is_not_run_a_third_time(self):
@@ -622,24 +647,106 @@ class CaseContainers(unittest.TestCase):
     def test_nothing_is_run_again_once_the_launcher_was_asked_for(self):
         # In each of these the stand-in had a passing result ready, or would have had one the next time.
         # The program may have run, so the case is neither answered nor tried again.
+        ended = 'ready starting exit2'
         for plan, reason, stage in (
                 ({'exec': ['fail', 'ok']}, 'infra_error', 'launch'),
                 ({'exec': ['hang', 'ok']}, 'docker_timeout', 'launch'),
-                ({'start': ['no result', 'ok']}, 'infra_error', None),
-                ({'start': ['no result', 'ok'], 'inspect': ['fail']}, 'infra_error', 'inspect'),
-                ({'start': ['no result', 'ok'], 'inspect': ['hang']}, 'docker_timeout', 'inspect'),
-                ({'start': ['no result', 'ok'], 'inspect': ['{}']}, 'infra_error', 'inspect'),
-                ({'start': ['no result', 'ok'], 'inspect': ['[]']}, 'infra_error', 'inspect'),
-                ({'start': ['no result', 'ok'], 'inspect': ['not JSON']}, 'infra_error', 'inspect'),
+                ({'start': [ended, 'ok']}, 'infra_error', None),
+                ({'start': [ended, 'ok'], 'inspect': ['fail']}, 'infra_error', 'inspect'),
+                ({'start': [ended, 'ok'], 'inspect': ['hang']}, 'docker_timeout', 'inspect'),
+                ({'start': [ended, 'ok'], 'inspect': ['{}']}, 'infra_error', 'inspect'),
+                ({'start': [ended, 'ok'], 'inspect': ['[]']}, 'infra_error', 'inspect'),
+                ({'start': [ended, 'ok'], 'inspect': ['not JSON']}, 'infra_error', 'inspect'),
                 ({'rm': ['fail', 'ok']}, 'cleanup_failed', 'remove'),
                 ({'rm': ['hang', 'ok']}, 'cleanup_failed', 'remove')):
             with self.subTest(plan=plan):
                 failure = self.failure(**plan)
                 self.assertEqual((failure.reason, failure.status, getattr(failure, 'stage', None)), (reason, 3, stage))
                 self.assertEqual((self.calls.count('create'), self.calls.count('rm'), self.retried), (1, 1, []))
-        # Control: the same stand-in, when the kernel ended the runner for memory, gives the case its answer.
-        memory = json.dumps({'Status': 'exited', 'Error': '', 'OOMKilled': True})
-        self.assertEqual(self.run_cases(start=['no result'], inspect=[memory]), ['killed', 'killed'])
+
+    def test_only_a_runner_the_kernel_ended_for_memory_with_nothing_said_is_a_memory_failure(self):
+        cases = [case('limited', memory_mib=64), case('unlimited')]
+        # benchrun said the program was starting and no more, and Docker says the kernel ended it for memory.
+        self.assertEqual(self.run_cases(cases=cases, start=['ready starting exit137'], inspect=[json.dumps(OUT_OF_MEMORY)]),
+                         ['memory', 'killed'])
+        # Any one thing less, and it is not known that memory ended the case.
+        for said, change in (
+                ('ready starting exit137', {'ExitCode': 2}), ('ready starting exit137', {'ExitCode': 0}),
+                ('ready starting exit137', {'OOMKilled': False}), ('ready starting exit137', {'OOMKilled': 'true'}),
+                ('ready starting exit137', {'OOMKilled': 1}), ('ready starting exit137', {'Error': 'OCI runtime error'}),
+                ('ready starting exit137', {'Status': 'dead'}), ('ready starting exit137', {'Status': 'running'}),
+                # A result that is cut short or that came from a client that failed is damaged, not absent.
+                ('ready starting half exit137', {}), ('ready starting result exit137', {}),
+                ('ready starting result ready exit0', {})):
+            with self.subTest(said=said, change=change):
+                failure = self.failure(cases=cases, start=[said, 'ok'], inspect=[json.dumps({**OUT_OF_MEMORY, **change})])
+                self.assertEqual((failure.reason, failure.status), ('infra_error', 3))
+                self.assertNotIsInstance(failure, bench.CaseFailure)
+                self.assertEqual((self.calls.count('create'), self.retried), (1, []))
+        # A state that does not say how the first process ended is no state.
+        failure = self.failure(cases=cases, start=['ready starting exit137'], inspect=[json.dumps(
+            {name: value for name, value in OUT_OF_MEMORY.items() if name != 'ExitCode'})])
+        self.assertEqual((failure.reason, failure.stage), ('infra_error', 'inspect'))
+
+    def test_a_launcher_that_does_not_say_it_is_starting_the_program_is_not_the_programs_timeout(self):
+        one = [case('one', timeout_seconds=1)]
+        # The launcher was asked for and benchrun never said `starting`: it stalls, it ends, or it gives
+        # what would be a passing result without it. There was no program, and the case is not run again.
+        for said, reason in (('ready hang', 'docker_timeout'), ('ready exit2', 'infra_error'), ('ready exit0', 'infra_error'),
+                             ('ready result', 'infra_error'), ('ready result hang', 'docker_timeout')):
+            with self.subTest(said=said):
+                failure = self.failure(cases=one, start=[said, 'ok'], inspect=[json.dumps(RUNNING)])
+                self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, 'launcher'))
+                self.assertEqual((self.calls.count('create'), self.calls.count('inspect'), self.retried), (1, 0, []))
+        # Control: with that line, the same result is the case's answer.
+        self.assertEqual(self.run_cases(cases=one, start=['ready starting result']), ['pass'])
+
+    def test_a_case_out_of_time_is_a_timeout_only_if_its_container_is_still_running(self):
+        one = [case('one', timeout_seconds=1)]
+        # The program was started, the case's time ran out, and Docker says the container runs on.
+        for state in (RUNNING, {**RUNNING, 'Status': 'paused'}):
+            with self.subTest(state=state):
+                self.assertEqual(self.run_cases(cases=one, start=['ready starting hang'], inspect=[json.dumps(state)]),
+                                 ['timeout'])
+                self.assertEqual(self.calls.count('rm'), 1)
+        # The container has ended and its client has not, even with a whole passing result: not a timeout.
+        exited = {**RUNNING, 'Status': 'exited', 'Running': False}
+        for said, state in (('ready starting result hang', exited), ('ready starting hang', exited),
+                            ('ready starting half hang', {**exited, **OUT_OF_MEMORY}),
+                            ('ready starting hang', {**RUNNING, 'Running': 'true'}),
+                            ('ready starting hang', {**RUNNING, 'Running': 1})):
+            with self.subTest(said=said, state=state):
+                failure = self.failure(cases=one, start=[said, 'ok'], inspect=[json.dumps(state)])
+                self.assertEqual((failure.reason, failure.status, failure.stage), ('docker_timeout', 3, 'client'))
+                self.assertEqual((self.calls.count('create'), self.retried), (1, []))
+        # Docker does not say: no answer either.
+        failure = self.failure(cases=one, start=['ready starting hang'], inspect=['fail'])
+        self.assertEqual((failure.reason, failure.stage), ('infra_error', 'inspect'))
+
+    def test_a_create_that_did_not_answer_is_not_run_again_and_its_container_is_accounted_for(self):
+        for plan, reason, stage, removals in (
+                # The removal names the container: Docker had made it, and it is gone.
+                ({'create': ['hang', 'ok']}, 'docker_timeout', 'create', 1),
+                # The client answers after all, one way or the other: Docker has done what it was going to.
+                ({'create': ['slow', 'ok'], 'rm': ['absent']}, 'docker_timeout', 'create', None),
+                ({'create': ['slow fail', 'ok'], 'rm': ['absent']}, 'docker_timeout', 'create', None),
+                # No answer, and nothing there to remove: the container may still appear, and is reported.
+                ({'create': ['hang', 'ok'], 'rm': ['absent']}, 'cleanup_failed', 'remove', None),
+                ({'create': ['hang', 'ok'], 'rm': ['fail']}, 'cleanup_failed', 'remove', 1)):
+            with self.subTest(plan=plan):
+                started = time.monotonic()
+                failure = self.failure(**plan)
+                self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, stage))
+                # Either way there is no second container for the case, and nothing was started.
+                self.assertEqual((self.calls.count('create'), self.calls.count('start'), self.retried), (1, 0, []))
+                if removals:
+                    self.assertEqual(self.calls.count('rm'), removals)
+                else:  # asked again until the client answered, or until the time for that was up
+                    self.assertGreater(self.calls.count('rm'), 1)
+                self.assertLess(time.monotonic() - started, 10)
+        # Control: a create that Docker refused is known to have made nothing, and the case is run again.
+        self.assertEqual(self.run_cases(create=['fail', 'ok'], rm=['absent']), ['pass', 'pass'])
+        self.assertEqual(self.retried, ['infra_error at create'])
 
     def test_the_callers_deadline_is_not_a_reason_to_run_a_case_again(self):
         failure = self.failure(time.monotonic() + 0.3, start=['hang', 'ok'])
@@ -647,6 +754,95 @@ class CaseContainers(unittest.TestCase):
                          ('docker_timeout', 'deadline', 1, []))
         failure = self.failure(time.monotonic(), start=['ok'])
         self.assertEqual((failure.reason, failure.stage, self.calls), ('docker_timeout', 'deadline', []))
+
+    def test_no_step_starts_after_the_callers_deadline(self):
+        # Docker creates the container, but only after the deadline: it is not started.
+        failure = self.failure(time.monotonic() + 1, seconds={'DOCKER_SECONDS': 5}, create=['slow'])
+        self.assertEqual((failure.reason, failure.stage, self.retried), ('docker_timeout', 'deadline', []))
+        self.assertEqual((self.calls.count('create'), self.calls.count('start')), (1, 0))
+        # benchrun is ready, and the deadline comes before the launcher is asked for: it is not asked for.
+        real_read, deadline = bench.Attached.read, time.monotonic() + 2
+
+        def read(attached, limit, until=None):
+            answer = real_read(attached, limit, until)
+            time.sleep(max(0, deadline - time.monotonic()) + 0.01)
+            return answer
+
+        with mock.patch.object(bench.Attached, 'read', read):
+            failure = self.failure(deadline)
+        self.assertEqual((failure.reason, failure.stage, self.retried), ('docker_timeout', 'deadline', []))
+        self.assertEqual(self.calls, ['create', 'start', 'rm'])
+
+    def test_an_answer_that_came_after_the_callers_deadline_does_not_count(self):
+        real_container, deadline, ran = bench.case_container, time.monotonic() + 3, []
+
+        def container(*args):
+            answer = real_container(*args)
+            ran.append(answer)
+            if late and len(ran) == 2:  # the last case has its answer, and the deadline comes
+                time.sleep(max(0, deadline - time.monotonic()) + 0.01)
+            return answer
+
+        with mock.patch.object(bench, 'case_container', container):
+            late = False
+            self.assertEqual(self.run_cases(deadline), ['pass', 'pass'])
+            ran.clear()
+            late = True
+            failure = self.failure(deadline)
+        self.assertEqual((failure.reason, failure.stage, len(ran)), ('docker_timeout', 'deadline', 2))
+        self.assertEqual(self.calls, ['create', 'start', 'exec', 'rm'] * 2)
+
+
+class Budget(unittest.TestCase):
+    """The stages before the case containers take their time from the caller's deadline as well."""
+
+    def test_frames_are_not_made_after_the_callers_deadline(self):
+        generated = case('generated', stdin_gen={'repeat': 5000, 'block': ['{i}']})
+        del generated['stdin']
+        cases = bench.parse_suite(suite_bytes(case('one'), generated))
+        with io.BytesIO() as out, self.assertRaises(bench.CaseFailure) as refused:
+            bench.write_request(cases, out, time.monotonic())
+        self.assertEqual((refused.exception.reason, refused.exception.stage), ('docker_timeout', 'deadline'))
+        # The generator stops part of the way through. The clock here says 0, 0 and then 1.
+        with mock.patch.object(bench.time, 'monotonic', side_effect=[0, 0, 1]) as clock, \
+                self.assertRaises(bench.CaseFailure) as refused:
+            bench.expand_stdin(cases[1]['stdin_gen'], 1)
+        self.assertEqual((refused.exception.stage, clock.call_count), ('deadline', 3))
+        # Control: in time, and with no deadline, the frames are the same.
+        with io.BytesIO() as timed, io.BytesIO() as plain:
+            self.assertEqual(bench.write_request(cases, timed, time.monotonic() + 600), bench.write_request(cases, plain))
+            self.assertEqual(timed.getvalue(), plain.getvalue())
+
+    def test_a_build_gets_what_is_left_before_the_callers_deadline(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (directory / 'docker').write_text(f'#!{sys.executable}\n{FAKE_DOCKER}')
+        (directory / 'docker').chmod(0o700)
+        bundle = self.enterContext(tempfile.TemporaryFile())
+
+        def builds(seconds, **plan):
+            """What each kind of build is refused with `seconds` before its deadline, how long the two took,
+            and the calls they made."""
+            (directory / 'plan.json').write_text(json.dumps(plan))
+            (directory / 'calls').write_text('')
+            started, reasons = time.monotonic(), []
+            with mock.patch.dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}'):
+                for build in (lambda deadline: bench.build_runner(deadline),
+                              lambda deadline: bench.build_tree(bundle, 'a' * 40, 'b' * 40, 'b' * 40, {}, 'tree', False,
+                                                                deadline)):
+                    with self.assertRaises(bench.Refused) as refused:
+                        build(time.monotonic() + seconds)
+                    reasons.append(refused.exception.reason)
+            return reasons, time.monotonic() - started, (directory / 'calls').read_text().split()
+
+        # A build that does not end is cut off at the deadline, not after the 90 seconds a build may take.
+        reasons, took, calls = builds(2, start=['hang'])
+        self.assertEqual((reasons, calls), (['build_timeout'] * 2, ['create', 'start', 'rm'] * 2))
+        self.assertLess(took, 30)
+        # Past the deadline nothing is asked of Docker at all.
+        self.assertEqual(builds(0, start=['hang'])[::2], (['docker_timeout'] * 2, []))
+        # Control: with time in hand the stand-in's build ends by itself, and is refused for what it printed.
+        reasons, _, calls = builds(600, start=['ready'])
+        self.assertEqual((reasons, calls), (['infra_error'] * 2, ['create', 'start', 'inspect', 'rm'] * 2))
 
 
 class Verdicts(unittest.TestCase):
@@ -770,7 +966,7 @@ class Verdicts(unittest.TestCase):
 
     def test_the_docker_call_that_failed_is_in_no_verdict(self):
         def stalls(_args, _report):
-            raise bench.CaseFailure('docker_timeout', 'start', True)
+            raise bench.CaseFailure('docker_timeout', 'launcher')
 
         def stalls_in_public(args, report):
             report.reveal = True
@@ -849,7 +1045,7 @@ class Verdicts(unittest.TestCase):
                 (['timeout', 'killed'], 0, {'schema': 1, 'results': {'F1': 'differ', 'F2': 'differ'}}),
                 (['pass', 'not_started'], 3, {'schema': 1, 'result': 'infra', 'reason': 'case_not_started'})):
             with self.subTest(outcomes=outcomes), \
-                    mock.patch.multiple(bench, build_runner=lambda: b'', build_tree=lambda *_args, **_more: b'',
+                    mock.patch.multiple(bench, build_runner=lambda *_args: b'', build_tree=lambda *_args, **_more: b'',
                                         run_cases=lambda *_args, outcomes=outcomes: (outcomes, [])), \
                     mock.patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(request.encode()))), \
                     contextlib.redirect_stdout(io.StringIO()) as stdout:
@@ -978,14 +1174,24 @@ class Runner(unittest.TestCase):
                 self.one_frame(damage)
             self.assertEqual((refused.exception.reason, refused.exception.status), ('infra_error', 3))
 
-    def stand_in(self, body):
-        """A runner that says it is ready and then does `body`. Its launcher only waits."""
-        return f'#!/bin/sh\n[ "$1" = launch ] && exec sleep 60\necho ready\n{body}\n'.encode()
+    def stand_in(self, body, said='ready starting'):
+        """A runner that says it is ready and that the program is starting, and then does `body`.
+
+        Its launcher only waits. `said` is what it says first, a line for each word.
+        """
+        lines = ''.join(f'echo {word}\n' for word in said.split())
+        return f'#!/bin/sh\n[ "$1" = launch ] && exec sleep 60\n{lines}{body}\n'.encode()
+
+    def refusal(self, runner, *cases, script='cat\n'):
+        with self.assertRaises(bench.Refused) as refused:
+            self.run_cases(script, *cases or (case('limited', memory_mib=64),), runner=runner)
+        return refused.exception
 
     def test_a_runner_the_kernel_ended_for_memory_is_this_cases_memory_and_no_other_end_is(self):
         # The kernel ends the container's first process when the container, which holds one case, is at its limit.
-        grows = self.stand_in('x=xxxxxxxxxxxxxxxx\nwhile :; do x=$x$x; done')
-        outcomes, results = self.run_cases('cat\n', case('limited', memory_mib=64), case('unlimited'), runner=grows)
+        grow = 'x=xxxxxxxxxxxxxxxx\nwhile :; do x=$x$x; done'
+        outcomes, results = self.run_cases('cat\n', case('limited', memory_mib=64), case('unlimited'),
+                                           runner=self.stand_in(grow))
         self.assertEqual(outcomes, ['memory', 'killed'])
         self.assertEqual(results[0], bench.absent(failed='killed', peak_kib=bench.CONTAINER_MEMORY_MIB * 1024))
         self.assertFalse(bench.REJECTING.intersection(outcomes[1:]))
@@ -998,38 +1204,90 @@ class Runner(unittest.TestCase):
                      f'echo "{forged}"; echo {digest}; echo more'):
             # Each waits until Docker has started the launcher. A stand-in that ended sooner would be
             # refused because that request failed, whatever it had said.
-            with self.subTest(body=body[-40:]), self.assertRaises(bench.Refused) as refused:
-                self.run_cases('cat\n', case('limited', memory_mib=64), runner=self.stand_in('sleep 2; ' + body))
-            self.assertEqual((refused.exception.reason, refused.exception.status), ('infra_error', 3))
-            self.assertNotIsInstance(refused.exception, bench.CaseFailure)
+            with self.subTest(body=body[-40:]):
+                failure = self.refusal(self.stand_in('sleep 2; ' + body))
+                self.assertEqual((failure.reason, failure.status), ('infra_error', 3))
+                self.assertNotIsInstance(failure, bench.CaseFailure)
         # Control: the stand-in can give a result that is accepted.
         sound = self.stand_in(f'sleep 2; echo "{forged}"; echo {digest}')
         self.assertEqual(self.outcomes('cat\n', case('one'), runner=sound), ['pass'])
 
-    def test_a_container_that_stops_responding_is_ended_from_outside_and_is_a_timeout(self):
-        # The first case's container is frozen as soon as its program has started: nothing in it
-        # runs, and nothing can be run in it. This stands for one that is stuck at its memory limit.
+    def test_memory_that_ended_something_else_in_the_container_is_not_the_cases_memory_failure(self):
+        # A process other than the first takes the memory and is the one the kernel ends. The first
+        # then ends by itself, with no result. Docker says that memory ended something in the container.
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = docker_shim(scratch / 'shim', (
-            f'frozen = pathlib.Path({str(scratch / "frozen")!r})\n'
-            'if sys.argv[1] == "exec" and not frozen.exists():\n'
-            '    status = subprocess.call([real, *sys.argv[1:]])\n'
-            '    name = sys.argv[sys.argv.index("--user") + 2]\n'
-            '    subprocess.check_call([real, "pause", name], stdout=subprocess.DEVNULL)\n'
-            '    refused = subprocess.run([real, "exec", name, "true"], capture_output=True)\n'
-            '    frozen.write_text(f"{name} {refused.returncode}")\n'
-            '    sys.exit(status)\n'))
+            'if sys.argv[1] == "inspect":\n'
+            '    described = subprocess.run([real, *sys.argv[1:]], stdout=subprocess.PIPE)\n'
+            f'    pathlib.Path({str(scratch / "state")!r}).write_bytes(described.stdout)\n'
+            '    sys.stdout.buffer.write(described.stdout)\n'
+            '    sys.exit(described.returncode)\n'))
+        other = self.stand_in('sleep 2\n(echo 1000 > /proc/self/oom_score_adj\nx=xxxxxxxxxxxxxxxx\n'
+                              'while :; do x=$x$x; done)\nexit 2')
+        with mock.patch.dict(os.environ, env):
+            failure = self.refusal(other)
+        self.assertEqual((failure.reason, failure.status), ('infra_error', 3))
+        self.assertNotIsInstance(failure, bench.CaseFailure)
+        # Control: that is what Docker said, and all that kept this from being a memory failure is the status.
+        state = json.loads((scratch / 'state').read_text())
+        self.assertEqual({field: state[field] for field in bench.STATE_FIELDS},
+                         {'Status': 'exited', 'Running': False, 'Error': '', 'OOMKilled': True, 'ExitCode': 2})
+
+    def test_a_runner_that_never_said_the_program_was_starting_gives_no_answer_about_it(self):
+        # However the stand-in ends without that line, there was no program: not its memory, not its time.
+        grow = 'x=xxxxxxxxxxxxxxxx\nwhile :; do x=$x$x; done'
+        with mock.patch.multiple(bench, START_SECONDS=8):
+            for body, reason in ((grow, 'infra_error'), ('sleep 2; exit 137', 'infra_error'), ('sleep 60', 'docker_timeout')):
+                with self.subTest(body=body[-20:]):
+                    failure = self.refusal(self.stand_in(body, said='ready'), case('one', timeout_seconds=1, memory_mib=64))
+                    self.assertEqual((failure.reason, failure.status, failure.stage), (reason, 3, 'launcher'))
+            # Nor is anything it says in that line's place.
+            failure = self.refusal(self.stand_in('sleep 2', said='ready started'))
+            self.assertEqual((failure.reason, failure.stage), ('infra_error', 'launcher'))
+
+    def test_a_container_that_stops_responding_is_ended_from_outside_and_is_a_timeout(self):
+        # The first case's container is frozen once benchrun has said that its program is starting:
+        # nothing in it runs, and nothing can be run in it. This stands for one that is stuck at its
+        # memory limit.
+        real_read, frozen = bench.Attached.read, []
+
+        def read(attached, limit, until=None):
+            answer = real_read(attached, limit, until)
+            if until == bench.MARKER and answer and not frozen:
+                name = attached.child.args[-1]
+                subprocess.check_call(['docker', 'pause', name], stdout=subprocess.DEVNULL, timeout=30)
+                refused = subprocess.run(['docker', 'exec', name, 'true'], capture_output=True, timeout=30)
+                frozen.append((name, refused.returncode))
+            return answer
+
         started = time.monotonic()
-        with mock.patch.dict(os.environ, env), mock.patch.multiple(bench, START_SECONDS=5, CASE_MARGIN=2):
+        with mock.patch.object(bench.Attached, 'read', read), mock.patch.multiple(bench, CASE_MARGIN=2):
             outcomes, results = self.run_cases(
                 'sleep "$1"\n', case('frozen', '60', timeout_seconds=2, memory_mib=64, stdout=''),
                 case('after', '0', stdout=''))
         self.assertEqual((outcomes, results[0]), (['timeout', 'pass'], bench.absent(timed_out=True)))
         self.assertLess(time.monotonic() - started, 60)
-        name, refused = (scratch / 'frozen').read_text().split()
-        self.assertNotEqual(refused, '0')  # the container could not be asked anything
+        name, refused = frozen[0]
+        self.assertNotEqual(refused, 0)  # the container could not be asked anything
         gone = subprocess.run(['docker', 'inspect', name], capture_output=True, timeout=30)
         self.assertIn(b'no such object', gone.stderr.lower())
+
+    def test_a_client_that_outlasts_its_container_is_not_the_programs_timeout(self):
+        # The program ran to its end and benchrun gave its result. The attached client passes all of
+        # that on, and then neither ends nor closes its output.
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = docker_shim(scratch / 'shim', (
+            'if sys.argv[1] == "start":\n'
+            '    status = subprocess.call([real, *sys.argv[1:]])\n'
+            f'    pathlib.Path({str(scratch / "ended")!r}).write_text(str(status))\n'
+            '    time.sleep(600)\n'))
+        started = time.monotonic()
+        with mock.patch.dict(os.environ, env), mock.patch.multiple(bench, CASE_MARGIN=2), \
+                self.assertRaises(bench.CaseFailure) as refused:
+            self.run_cases('cat\n', case('one', timeout_seconds=1), case('two'))
+        self.assertEqual((refused.exception.reason, refused.exception.stage), ('docker_timeout', 'client'))
+        self.assertEqual((scratch / 'ended').read_text(), '0')  # the real client had ended, with a result
+        self.assertLess(time.monotonic() - started, 60)
 
     def test_a_case_is_run_again_only_if_its_program_cannot_have_started(self):
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1367,16 +1625,20 @@ class DockerCanaries(unittest.TestCase):
 
     def test_a_launcher_lost_before_it_starts_the_program_is_not_the_programs_doing(self):
         program = self.candidate()
-        for said, expected in (('', ('infra', 'infra_error')), ('"starting"', ('fail', 'case_killed'))):
+        # The candidate's own binary is run in the launcher's place, in a mode that does what a launcher
+        # does up to the point named. The case has two seconds, and the stand-in for the launcher
+        # takes none of them: one that never says it is starting the program is no answer, however
+        # long it takes, and one that says so late is as good as one that says so at once.
+        for said, results, cases in (('', {'infra'}, None), ('"starting"', {'fail'}, {'one': 'killed'}),
+                                     ('"stall"', {'infra'}, None), ('"late"', {'pass'}, {'one': 'pass'})):
             with self.subTest(said=said):
-                # The candidate's own binary is run in the launcher's place, in a mode that does what a
-                # launcher does up to the point named and then exits.
                 env = self.docker_shim(
                     'if sys.argv[1] == "exec":\n'
                     f'    sys.argv[-2:] = ["/oracle/program", "launcher", {said}]\n')
-                verdict = self.score([case('one')], program, env=env)
-                self.assertEqual((verdict['result'], verdict['reason']), expected)
-                self.assertEqual(verdict.get('cases'), {'one': 'killed'} if said else None)
+                verdict = self.score([case('one', timeout_seconds=2, stdout='')], program, env=env)
+                self.assertEqual(({verdict['result']}, verdict.get('cases')), (results, cases))
+                self.assertIn(verdict['reason'], {'infra': ('infra_error', 'docker_timeout'), 'fail': ('case_killed',),
+                                                  'pass': ('pass',)}[verdict['result']])
 
     def test_a_program_cannot_act_on_the_runner(self):
         # Every attempt is refused, so the program's own answer stands: right in one case, wrong in the next.

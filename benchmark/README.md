@@ -58,8 +58,11 @@ place of the oracle's containers; use it only while authoring, and never as proo
 judged by the peak resident size of the program's process alone, which is less than the oracle counts. The script
 prints one JSON report and exits 0 only if every named task is admitted.
 
-`--timeout` (default 1200 seconds) is for all of a task: building and testing its trees, and then the oracle's builds
-and cases. Past it the task is refused as timed out, and no further build or case container is started.
+`--timeout` (default 1200 seconds) is for all of a task: preparing its trees with Git, building and testing them, and
+then the oracle's frames, builds and cases. Each step takes its limit from what is left. Past the deadline the task is
+refused as timed out, no further Git command, build or case container is started, and an answer that came after it
+does not count. Removing a container is not counted in that time, and a container that could not be removed is
+reported as `cleanup_failed` whether or not the time has run out.
 
 ## Admission rules
 

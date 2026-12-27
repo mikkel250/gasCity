@@ -19,16 +19,21 @@
 //	M bytes of input for the program
 //	SHA-256 of the two parts above, as 64 hex digits, then \n
 //
-// Standard output gets "ready" once `benchrun launch` may be started, then
-// one JSON line for the case, then the SHA-256 of that line. The first process
-// then exits, which ends every process the case left in the container.
+// Standard output gets four lines: "ready" once `benchrun launch` may be
+// started, "starting" once the launcher has said that all it has left to do is
+// start the program, one JSON line for the case, and the SHA-256 of that line.
+// The first two are the same for every case. The first process then exits,
+// which ends every process the case left in the container.
+//
+// The case's time is counted from "starting". Until then no program exists, so
+// the launcher has a time of its own to get there, and if it does not, the
+// first process ends with no result at all: there is no program to blame.
 //
 // The program runs as the launcher's user, so it can end the launcher or stop
 // it. It cannot make it say anything: the launcher gives up being traceable
 // before the program exists. A launcher that goes silent once it has said it
 // is starting the program is a case that was killed, and one that is stopped
-// is a case that ran out of time. One that goes silent sooner failed with no
-// program there to blame, and the first process then gives no result at all.
+// is a case that ran out of time.
 package main
 
 import (
@@ -64,7 +69,8 @@ const (
 	socketName = "@gascity-benchrun"
 	// reportLimit is more than the launcher's report can come to.
 	reportLimit = 4096
-	// launchWait bounds the wait for `docker exec` to start the launcher.
+	// launchWait bounds the wait for `docker exec` to start the launcher and for
+	// the launcher to say it is starting the program. None of it is the case's time.
 	launchWait = 30 * time.Second
 	// pipeWait bounds the wait for output pipes a descendant still holds after the program exits.
 	pipeWait = time.Second
@@ -216,13 +222,18 @@ func serve(in *bufio.Reader, out io.Writer) error {
 	}
 	// Only the launcher can connect: nothing else runs in the container yet,
 	// and nothing is accepted after it.
-	if err := listener.SetDeadline(time.Now().Add(launchWait)); err != nil {
+	launchBy := time.Now().Add(launchWait)
+	if err := listener.SetDeadline(launchBy); err != nil {
 		return err
 	}
 	conn, err := listener.AcceptUnix()
 	listener.Close()
 	if err != nil {
 		return fmt.Errorf("no launcher")
+	}
+	// The launcher takes what it is sent and answers within the same time.
+	if err := conn.SetDeadline(launchBy); err != nil {
+		return err
 	}
 	rights := syscall.UnixRights(int(stdinR.Fd()), int(stdoutW.Fd()), int(stderrW.Fd()))
 	if _, _, err := conn.WriteMsgUnix([]byte{'F'}, rights, nil); err != nil {
@@ -235,7 +246,22 @@ func serve(in *bufio.Reader, out io.Writer) error {
 	stdinR.Close()
 	stdoutW.Close()
 	stderrW.Close()
-	started := time.Now()
+	// Nothing below is the program's doing until the launcher says that it is
+	// starting it. A launcher that is gone, late or says anything else leaves
+	// no program to blame, and so no result.
+	reports := json.NewDecoder(io.LimitReader(conn, reportLimit))
+	var first starting
+	if err := reports.Decode(&first); err != nil || !first.Starting {
+		return fmt.Errorf("the launcher did not start the program")
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	// The host counts the case's time from this line, as this process does.
+	if _, err := io.WriteString(out, "starting\n"); err != nil {
+		return err
+	}
+	timer := time.NewTimer(time.Duration(req.Timeout) * time.Second)
 
 	digest := sha256.New()
 	digest.Write(header)
@@ -261,14 +287,10 @@ func serve(in *bufio.Reader, out io.Writer) error {
 			read <- struct{}{}
 		}()
 	}
-	begun, ended := make(chan bool, 1), make(chan *ending, 1)
+	ended := make(chan *ending, 1)
 	go func() {
-		reports := json.NewDecoder(io.LimitReader(conn, reportLimit))
-		var first starting
-		err := reports.Decode(&first)
-		begun <- err == nil && first.Starting
 		var end ending
-		if err != nil || reports.Decode(&end) != nil {
+		if reports.Decode(&end) != nil {
 			ended <- nil // the launcher is gone, or what it sent is not a report
 			return
 		}
@@ -278,7 +300,6 @@ func serve(in *bufio.Reader, out io.Writer) error {
 	var res result
 	var end *ending
 	closed, reported := 0, false
-	timer := time.NewTimer(time.Until(started.Add(time.Duration(req.Timeout) * time.Second)))
 	for !reported && !res.TimedOut {
 		select {
 		case end = <-ended:
@@ -299,9 +320,6 @@ func serve(in *bufio.Reader, out io.Writer) error {
 		case <-grace:
 			waiting = false
 		}
-	}
-	if reported && !<-begun {
-		return fmt.Errorf("the launcher failed before it started the program")
 	}
 	complete := closed == 2
 	stdoutR.Close()

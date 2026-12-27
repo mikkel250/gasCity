@@ -50,13 +50,22 @@ HEADER_LIMIT = 1024 * 1024  # benchrun.go's headerLimit
 # user, which may not signal, trace or write to it.
 RUNNER_USER = '65533:65533'
 PROGRAM_USER = '65534:65534'
-START_SECONDS = 30  # for Docker to start a case container, and then the program in it
+# For Docker to start a case container, then to start the launcher in it, then
+# for the launcher to say it is starting the program: this long for each.
+START_SECONDS = 30
 DOCKER_SECONDS = 15  # for Docker to create a case container, or to describe one
-REMOVE_SECONDS = 30  # for Docker to remove one, running or not
+# Removing a container is not part of any deadline: it has this long, whatever time the run has left.
+REMOVE_SECONDS = 30
+# For a `docker create` that did not answer in its time to answer after all, before its container is given up as lost.
+RECONCILE_SECONDS = 30
 # What a case container gets beyond its case's own timeout: the rest of its
 # input, benchrun's wait for open pipes, and Docker's own delay.
 CASE_MARGIN = 30
-OUTPUT_LIMIT = 4096  # benchrun prints "ready", one result and its hash
+OUTPUT_LIMIT = 4096  # benchrun prints "ready", "starting", one result and its hash
+# benchrun's first two lines, the same for every case. The second says that the
+# launcher is starting the program: the case's time is counted from it.
+MARKER = b'ready\nstarting\n'
+STATE_FIELDS = ('Status', 'Running', 'Error', 'OOMKilled', 'ExitCode')  # of `docker inspect`, as read here
 DEFAULT_TIMEOUT = 10
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
@@ -96,35 +105,46 @@ REJECTING = {*WRONG_ANSWER, 'memory'}
 
 
 class CaseFailure(Refused):
-    """A case container that Docker did not create, start, describe or remove, or not in time.
+    """A case that got no answer because of Docker, the oracle's own processes or the caller's deadline.
 
-    `stage` names the call: `create`, `start` (benchrun did not say it was ready), `launch` (the
-    `docker exec` that starts the launcher), `inspect`, `remove`, or `deadline` when it was the
-    caller's own time that ran out. It is for the operator. Admission prints it. A verdict never does:
-    `score` and `repro` print the reason they always printed, and for a private suite not that.
+    `stage` names what failed: `create`, `start` (benchrun did not say it was ready), `launch` (the
+    `docker exec` that starts the launcher), `launcher` (it did not say it was starting the program),
+    `client` (the container ended and its attached client did not), `inspect`, `remove`, or
+    `deadline` when it was the caller's own time that ran out. It is for the operator. Admission
+    prints it. A verdict never does: `score` and `repro` print the reason they always printed, and
+    for a private suite not that.
 
-    `before_program` is True only if the failure came before Docker was asked to start the launcher.
-    No program existed then, so nothing about the candidate was seen and the case may be run again.
+    `run_again` is True only if the case may be run again: Docker was not yet asked to start the
+    launcher, so no program existed and nothing about the candidate was seen, and Docker answered
+    what it was asked, so it is known what became of the container.
     """
 
-    def __init__(self, reason, stage, before_program=False):
+    def __init__(self, reason, stage, run_again=False):
         super().__init__(reason, 3)
         self.stage = stage
-        self.before_program = before_program
+        self.run_again = run_again
 
 
-def docker_call(stage, command, seconds, before_program=False, **options):
+def out_of_time(deadline):
+    """Whether the caller's deadline, on time.monotonic(), has come. None is no deadline."""
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def docker_call(stage, command, seconds, run_again=False, **options):
     """Run one Docker command for a case container. Failing, or taking more than `seconds`, is a CaseFailure."""
     try:
         return subprocess.run(command, check=True, timeout=seconds, **options)
     except subprocess.TimeoutExpired:
-        raise CaseFailure('docker_timeout', stage, before_program) from None
+        raise CaseFailure('docker_timeout', stage, run_again) from None
     except subprocess.CalledProcessError:
-        raise CaseFailure('infra_error', stage, before_program) from None
+        raise CaseFailure('infra_error', stage, run_again) from None
 
 
-def expand_stdin(gen):
-    """Expand a stdin_gen object into bytes. The same object always gives the same bytes."""
+def expand_stdin(gen, deadline=None):
+    """Expand a stdin_gen object into bytes. The same object always gives the same bytes.
+
+    Past `deadline`, on time.monotonic(), it stops with a CaseFailure.
+    """
     if not isinstance(gen, dict) or set(gen) - {'header', 'repeat', 'start', 'step_seconds', 'seed', 'block', 'footer'}:
         raise ValueError('stdin_gen: unknown or missing fields')
     repeat, block = gen.get('repeat'), gen.get('block')
@@ -165,6 +185,8 @@ def expand_stdin(gen):
 
     append(header)
     for i in range(repeat):
+        if not i % 1024 and out_of_time(deadline):
+            raise CaseFailure('docker_timeout', 'deadline')
         try:
             stamp = (start + timedelta(seconds=i * step)).strftime(STAMP)
         except OverflowError:
@@ -310,14 +332,16 @@ def frame_header(args, timeout, stdin_bytes):
     return json.dumps({'args': args, 'timeout_seconds': timeout, 'stdin_bytes': stdin_bytes}).encode() + b'\n'
 
 
-def write_request(cases, out):
+def write_request(cases, out, deadline=None):
     """Write each case's arguments and input as a frame for benchrun, and return where each frame is in `out`.
 
-    Nothing else about a case goes in.
+    Nothing else about a case goes in. Past `deadline`, on time.monotonic(), it stops with a CaseFailure.
     """
     frames = []
     for case in cases:
-        data = case['stdin'] if case['stdin'] is not None else expand_stdin(case['stdin_gen'])
+        if out_of_time(deadline):
+            raise CaseFailure('docker_timeout', 'deadline')
+        data = case['stdin'] if case['stdin'] is not None else expand_stdin(case['stdin_gen'], deadline)
         header = frame_header(case['args'], case['timeout'], len(data))
         digest = hashlib.sha256(header)
         digest.update(data)
@@ -328,10 +352,13 @@ def write_request(cases, out):
     return frames
 
 
-def build_runner():
-    """Compile benchrun.go in the oracle's build sandbox and return the executable."""
+def build_runner(deadline=None):
+    """Compile benchrun.go in the oracle's build sandbox and return the executable.
+
+    The build gets no more time than is left before `deadline`, on time.monotonic().
+    """
     with open_regular(RUNNER_SOURCE) as source:
-        status, runner, _ = sandbox(source, '/bin/bash', ['-c', RUNNER_BUILD, 'runner'])
+        status, runner, _ = sandbox(source, '/bin/bash', ['-c', RUNNER_BUILD, 'runner'], deadline=deadline)
     digest, runner = runner[:64], runner[64:]
     # As for a candidate: a damaged transfer is an infrastructure failure.
     if status or not runner or hashlib.sha256(runner).hexdigest().encode() != digest:
@@ -387,6 +414,38 @@ def absent(**fields):
     return {'exit': -1, 'timed_out': False, 'stdout': EMPTY_STREAM, 'stderr': EMPTY_STREAM, 'peak_kib': 0, **fields}
 
 
+def remove_container(name, creating=None):
+    """End and remove a case container, running or not. Returns whether it is known to be gone.
+
+    `creating` is the `docker create` client if it did not answer in its time, else None. Until it
+    answers, Docker may still make the container, and `docker rm -f` succeeds for a name that is
+    not there yet just as for one it removed. So the removal is repeated, for RECONCILE_SECONDS at
+    most, until the client has answered or the removal names the container as one it removed.
+    """
+    settled_by = time.monotonic() + RECONCILE_SECONDS
+    try:
+        while True:
+            answered = creating is None or creating.poll() is not None
+            try:
+                removal = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
+                                         timeout=REMOVE_SECONDS, start_new_session=True)
+            except subprocess.TimeoutExpired:
+                return False
+            if removal.returncode and b'No such container' not in removal.stderr:
+                return False
+            if answered or name.encode() in removal.stdout.split():
+                return True
+            if time.monotonic() >= settled_by:
+                return False
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                creating.wait(timeout=0.5)
+    finally:
+        if creating is not None:
+            if creating.poll() is None:
+                creating.kill()
+            creating.wait()
+
+
 def case_container(frame, mount, timeout, deadline):
     """Run one case, whose frame is the file `frame`, in a container of its own. Returns a result as benchrun gives it.
 
@@ -403,7 +462,22 @@ def case_container(frame, mount, timeout, deadline):
     Limits, timeouts and case content travel on stdin, never in Docker's stored
     configuration. The result is read from the attached client and from
     `docker inspect`, never by running something in a container that may no
-    longer respond. `deadline` is the caller's own, on time.monotonic().
+    longer respond.
+
+    A result is returned, and so charged to the program, only on one of three
+    kinds of evidence. Anything else is a failure of the oracle's own, raised:
+      - benchrun's own result, whole and with the hash it gave, from a client
+        that then exited with status 0;
+      - memory: benchrun said the program was starting and nothing after, and
+        Docker says the container exited, its first process with status 137,
+        ended by the kernel for memory, with no error of Docker's own;
+      - stuck: benchrun said the program was starting, the case's time then ran
+        out, and Docker says the container is still running.
+    That no answer came in time is not evidence by itself.
+
+    `deadline` is the caller's own, on time.monotonic(). Every step takes its
+    time from what is left of it, and none starts after it. Removing the
+    container is not counted: that has REMOVE_SECONDS whatever is left.
     """
     name = f'gascity-bench-{uuid.uuid4().hex}'
     bind = io.StringIO()
@@ -426,55 +500,91 @@ def case_container(frame, mount, timeout, deadline):
     command.append(IMAGE)
 
     def within(seconds):
-        """A deadline `seconds` from now, and whether the caller's own comes sooner."""
-        mine = time.monotonic() + seconds
-        return (deadline, True) if deadline is not None and deadline < mine else (mine, False)
+        """When a step that may take `seconds` must end, and whether that is the caller's deadline.
 
-    attached = None
+        A step that would start at or after that deadline does not start.
+        """
+        now = time.monotonic()
+        if deadline is None or deadline >= now + seconds:
+            return now + seconds, False
+        if deadline <= now:
+            raise CaseFailure('docker_timeout', 'deadline')
+        return deadline, True
+
+    def call(stage, arguments, **options):
+        limit, callers = within(START_SECONDS if stage == 'launch' else DOCKER_SECONDS)
+        try:
+            return docker_call(stage, ['docker', *arguments], limit - time.monotonic(), **options)
+        except CaseFailure as exc:
+            if callers and exc.reason == 'docker_timeout':
+                exc.stage = 'deadline'
+            raise
+
+    def state():
+        """What Docker says of the container now."""
+        described = call('inspect', ['inspect', '--format', '{{json .State}}', name],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            fields = json.loads(described.stdout)
+            return {field: fields[field] for field in STATE_FIELDS}
+        except (ValueError, KeyError, TypeError):
+            raise CaseFailure('infra_error', 'inspect') from None
+
+    attached = creating = None
     try:
         # Finish the create request before handling a stop signal, so cleanup
         # can see the resulting container even if the operator interrupted us.
         with defer_interrupts():
-            docker_call('create', command, DOCKER_SECONDS, True, stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL, start_new_session=True)
-        attached = Attached(name, frame)
+            limit, callers = within(DOCKER_SECONDS)
+            creating = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+            try:
+                refused = creating.wait(timeout=limit - time.monotonic())
+            except subprocess.TimeoutExpired:
+                # Docker may yet make the container, so the case is not run again under another
+                # name. The client is left to answer: the removal below waits for it.
+                raise CaseFailure('docker_timeout', 'deadline' if callers else 'create') from None
+            creating = None
+        if refused:
+            raise CaseFailure('infra_error', 'create', True)
         # No program exists yet, so whatever goes wrong up to here is not its doing.
         limit, callers = within(START_SECONDS)
+        attached = Attached(name, frame)
         if not attached.read(limit, b'ready\n'):
             raise CaseFailure('docker_timeout', 'deadline' if callers else 'start', True)
         if not attached.stdout.startswith(b'ready\n'):
             raise CaseFailure('infra_error', 'start', True)
         # From this call on a program may exist, whatever Docker says of the call itself.
+        call('launch', ['exec', '-d', '--user', PROGRAM_USER, name, '/oracle/benchrun', 'launch'],
+             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # The launcher has a time of its own to say that it is starting the program. Until benchrun
+        # passes that on there is no program, and a launcher that is late is not one.
         limit, callers = within(START_SECONDS)
-        try:
-            docker_call('launch', ['docker', 'exec', '-d', '--user', PROGRAM_USER, name, '/oracle/benchrun', 'launch'],
-                        max(1, limit - time.monotonic()), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except CaseFailure as exc:
-            if callers and exc.reason == 'docker_timeout':
-                exc.stage = 'deadline'
-            raise
-        limit, callers = within(START_SECONDS + timeout + CASE_MARGIN)
+        if not attached.read(limit, MARKER):
+            raise CaseFailure('docker_timeout', 'deadline' if callers else 'launcher')
+        if not attached.stdout.startswith(MARKER):
+            raise CaseFailure('infra_error', 'launcher')
+        # The case's time starts here.
+        limit, callers = within(timeout + CASE_MARGIN)
         status = attached.status(limit) if attached.read(limit) else None
         if status is None:
             if callers:
                 raise CaseFailure('docker_timeout', 'deadline')
-            # The container outlasted its case. Whether the program brought that
-            # about or not, the case did not end in its time, and that is all
-            # this says. The container is ended from outside, below.
-            return absent(timed_out=True)
-        lines = bytes(attached.stdout).split(b'\n')
-        if not status and len(lines) == 4 and not lines[3] \
-                and hashlib.sha256(lines[1] + b'\n').hexdigest().encode() == lines[2]:
-            return parse_result(lines[1])
+            if state()['Running'] is True:
+                # The program was started and its container outlasted the case: it ran out of
+                # time, whatever keeps the container from saying so. It is ended from outside, below.
+                return absent(timed_out=True)
+            # The container ended and its client did not. What the case came to was not seen.
+            raise CaseFailure('docker_timeout', 'client')
+        said = bytes(attached.stdout)
+        lines = said.split(b'\n')
+        if status == 0 and len(lines) == 5 and not lines[4] \
+                and hashlib.sha256(lines[2] + b'\n').hexdigest().encode() == lines[3]:
+            return parse_result(lines[2])
         # benchrun gave no result of its own.
-        described = docker_call('inspect', ['docker', 'inspect', '--format', '{{json .State}}', name],
-                                DOCKER_SECONDS, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        try:
-            state = json.loads(described.stdout)
-            ended_for_memory = state['Status'] == 'exited' and not state['Error'] and state['OOMKilled']
-        except (ValueError, KeyError, TypeError):
-            raise CaseFailure('infra_error', 'inspect') from None
-        if ended_for_memory:
+        ended = state()
+        if said == MARKER and ended['Status'] == 'exited' and ended['Error'] == '' \
+                and ended['OOMKilled'] is True and ended['ExitCode'] == 137:
             # The kernel ended benchrun because this container, which holds this
             # one case, reached its memory limit.
             return absent(failed='killed', peak_kib=CONTAINER_MEMORY_MIB * 1024)
@@ -485,12 +595,7 @@ def case_container(frame, mount, timeout, deadline):
             if attached is not None:
                 attached.close()
             # This also ends a container that no longer responds.
-            try:
-                cleanup = subprocess.run(['docker', 'rm', '-f', name], capture_output=True,
-                                         timeout=REMOVE_SECONDS, start_new_session=True)
-            except subprocess.TimeoutExpired:
-                cleanup = None
-            if cleanup is None or cleanup.returncode and b'No such container' not in cleanup.stderr:
+            if not remove_container(name, creating):
                 # The container may still be there, so this is the answer whatever the case came to.
                 raise CaseFailure('cleanup_failed', 'remove')
 
@@ -565,7 +670,8 @@ def run_cases(program, runner, framed, frames, cases, deadline=None, retried=Non
 
     A case whose container failed before Docker was asked to start the launcher is run once more, in
     a new container: no program existed, so there was nothing to see and nothing is hidden. After
-    that request a program may have run, and what it did must stand, so nothing is run again.
+    that request a program may have run, and what it did must stand, so nothing is run again. Nor
+    is a case whose `docker create` did not answer: its first container may yet appear.
     `retried`, if given, is a list that gets what failed each time, as "reason at stage".
     """
     outcomes, results = [], []
@@ -583,19 +689,22 @@ def run_cases(program, runner, framed, frames, cases, deadline=None, retried=Non
                     frame.write(chunk)
                     size -= len(chunk)
                 for again in (False, True):
-                    if deadline is not None and time.monotonic() >= deadline:
+                    if out_of_time(deadline):
                         raise CaseFailure('docker_timeout', 'deadline')
                     frame.seek(0)  # a container that failed may have read some of it
                     try:
                         result = case_container(frame, mount, case['timeout'], deadline)
                         break
                     except CaseFailure as exc:
-                        if again or not exc.before_program or exc.stage == 'deadline':
+                        if again or not exc.run_again or exc.stage == 'deadline':
                             raise
                         if retried is not None:
                             retried.append(f'{exc.reason} at {exc.stage}')
             results.append(result)
             outcomes.append(outcome(case, result))
+        # The last case had the same deadline as the others: an answer that came after it does not count.
+        if out_of_time(deadline):
+            raise CaseFailure('docker_timeout', 'deadline')
     return outcomes, results
 
 
@@ -604,12 +713,13 @@ def reason_for(outcomes):
     return next(reason for group, reason in CASE_REASONS if kinds.intersection(group))
 
 
-def build_tree(bundle, base, candidate, target, hashes, name, base_reasons=False):
+def build_tree(bundle, base, candidate, target, hashes, name, base_reasons=False, deadline=None):
     """Build one tree of the bundle and record its SHA as hashes[name], also when the build then fails.
 
-    Returns the program, or None for a base tree without one.
+    Returns the program, or None for a base tree without one. The build gets no more time than is
+    left before `deadline`, on time.monotonic().
     """
-    status, program, tree = build(bundle, base, candidate, target)
+    status, program, tree = build(bundle, base, candidate, target, deadline=deadline)
     if tree:
         hashes[name] = tree
     if base_reasons and status == NO_PROGRAM and tree:
