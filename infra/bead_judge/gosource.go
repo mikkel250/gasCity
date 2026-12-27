@@ -13,6 +13,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"sort"
 	"strconv"
@@ -95,6 +96,8 @@ func inspect() (any, error) {
 
 // unconditionalFailure finds a test that fails whatever the code under test
 // returns, because it reaches a failure call without branching on a value.
+// It reads the statements of one file and proves nothing: a test it does not
+// report may still be unable to pass.
 func unconditionalFailure(file *ast.File) token.Pos {
 	failing := map[string]token.Pos{} // functions in this file that always fail
 	packages := map[string]bool{}     // names the file gives its imports
@@ -176,6 +179,8 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 	switch stmt := stmt.(type) {
 	case *ast.ExprStmt:
 		return p.call(stmt.X)
+	case *ast.DeferStmt: // Nothing the test does later cancels it.
+		return p.call(stmt.Call)
 	case *ast.BlockStmt:
 		return p.block(stmt.List)
 	case *ast.LabeledStmt:
@@ -226,9 +231,11 @@ func (p *path) stmt(stmt ast.Stmt) token.Pos {
 	return token.NoPos
 }
 
-// branch follows a nested statement without ending the enclosing path.
+// branch follows a nested statement without ending the enclosing path. The
+// statement may not run, so what it assigns is not known to that path.
 func (p *path) branch(stmt ast.Stmt) token.Pos {
 	nested := *p
+	nested.literals = maps.Clone(p.literals)
 	return nested.stmt(stmt)
 }
 

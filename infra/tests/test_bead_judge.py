@@ -254,6 +254,7 @@ func TestCatalogC6(t *testing.T) {
 
 
 HELPER = '\nfunc fail(t *testing.T, status int) {\n\tt.Fatal(status)\n}\n'
+PROBLEMS = '\nvar problems []string\n'  # A package table that only a test function fills.
 WANT_HELP = 'want := "usage: catalog-check CODE\\n       catalog-check --batch\\n"\n\t'
 
 
@@ -276,6 +277,12 @@ class RedRules(JudgeCase):
             ('unconditional-over-assigned-table', 'cases := []int{1}\n\tfor range cases {\n\t\tt.Fatal(status)\n\t}',
              'red:test-unconditional-failure'),
             ('unconditional-in-helper', 'fail(t, status)', 'red:test-unconditional-failure'),
+            ('unconditional-over-package-table', 'problems = []string{"always"}\n\tfor _, problem := range problems {\n'
+             '\t\tt.Error(problem, status)\n\t}', 'red:test-unconditional-failure'),
+            # Nothing the test does later cancels a deferred call.
+            ('unconditional-deferred', 'defer t.Error("no", status)', 'red:test-unconditional-failure'),
+            ('unconditional-in-deferred-function', 'defer func() {\n\t\tt.Error("no", status)\n\t}()',
+             'red:test-unconditional-failure'),
             # A break leaves only its switch, and a break or continue only its own loop.
             ('unconditional-after-switch-break', 'switch {\n\tcase status == 0:\n\t\tbreak\n\t}\n\tt.Fatal(status)',
              'red:test-unconditional-failure'),
@@ -293,7 +300,7 @@ class RedRules(JudgeCase):
             ('asserts-nothing', '_ = status', 'red:test-passes-early'),
         ):
             with self.subTest(name):
-                self.refused(self.red('C6', HELP_TEST % body + HELPER), check, *reason)
+                self.refused(self.red('C6', HELP_TEST % body + HELPER + PROBLEMS), check, *reason)
 
     def test_bead_that_changes_two_argument_lists_is_refused(self):
         def fold(plan):  # One bead adds both flags.
@@ -547,12 +554,21 @@ class RedRules(JudgeCase):
             ('table-set-in-a-branch', WANT_HELP + 'var problems []string\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tproblems = []string{"wrong help"}\n\t}\n'
              '\tfor _, problem := range problems {\n\t\tt.Error(problem, status, &out, &errOut)\n\t}'),
+            # So may a package table, which the function sets only once.
+            ('package-table-set-in-a-branch', WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n'
+             '\t\tproblems = []string{"wrong help"}\n\t}\n'
+             '\tfor _, problem := range problems {\n\t\tt.Error(problem, status, &out, &errOut)\n\t}'),
+            # A deferred check depends on the result, and so does one deferred after an early return.
+            ('deferred-check', WANT_HELP + 'defer func() {\n\t\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n'
+             '\t\t\tt.Error(status, &out, &errOut)\n\t\t}\n\t}()'),
+            ('deferred-after-early-return', WANT_HELP + 'if status == 0 && out.String() == want && errOut.Len() == 0 {\n'
+             '\t\treturn\n\t}\n\tdefer t.Error(status, &out, &errOut)'),
             # A table declared empty runs no iteration.
             ('empty-table', WANT_HELP + 'var none []int\n\tfor range none {\n\t\tt.Fatal("unreachable")\n\t}\n'
              '\tif status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'),
         ):
             with self.subTest(name):
-                verdict = self.red('C6', HELP_TEST % body)
+                verdict = self.red('C6', HELP_TEST % body + PROBLEMS)
                 self.assertEqual(verdict['result'], 'pass', verdict)
         # A function of an imported package fails no test, whatever its name. The same call on t does.
         body = WANT_HELP + 'if status != 0 || out.String() != want || errOut.Len() != 0 {\n\t\tt.Fatal(status, &out, &errOut)\n\t}'
