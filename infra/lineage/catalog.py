@@ -293,8 +293,12 @@ def judge_files(result):
     """Return the files the judge needs, as the container will see them."""
     files = {}
     for name in JUDGE_FILES:
+        path = INFRA / name
         try:
-            with open_regular(INFRA / name) as handle:
+            # open_regular refuses a link as the file itself, not as one of its directories.
+            if path.parent.resolve() != (INFRA.resolve() / name).parent:
+                raise ValueError('linked directory')
+            with open_regular(path) as handle:
                 files[f'infra/{name}'] = handle.read()
         except (OSError, ValueError):
             refuse(result, 'judge_file_missing', 3, path=f'infra/{name}')
@@ -381,7 +385,7 @@ def judge(files, plan_sha256, start, test, item, result):
         # Anything but a clear pass or quality failure is no verdict at all.
         outcome = {0: 'pass', 10: 'quality'}[status]
         if (type(verdict['schema']) is not int or any(verdict[key] != value for key, value in expected.items())
-                or verdict['result'] != outcome
+                or verdict['result'] != outcome or not verdict['check'].startswith(f'{stage}:')
                 or (stage == 'red' and 'test_commit' in verdict) or type(verdict['seed']) is not int
                 or (verdict['check'] == f'{stage}:pass') is not (outcome == 'pass')):
             raise ValueError('not a verdict on this request')

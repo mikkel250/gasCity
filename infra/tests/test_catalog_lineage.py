@@ -1068,6 +1068,10 @@ class Judgements(Offline):
         self.requests.clear()
         self.answer_at('C3', 'red', 0, lambda v: dict(v, test_commit=v['commit']))
         self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
+        for check in ('green:test:Test' + 'X' * 200, 'green:scope'):  # Only the stage asked for can fail.
+            with self.subTest(red_check=check):
+                self.answer_at('C3', 'red', 10, lambda v: dict(v, result='quality', check=check))
+                self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
 
     def test_infrastructure_verdict_keeps_the_judges_check(self):
         self.answer_at('C1', 'red', 3, lambda v: dict(v, result='infrastructure', check='input:plan'))
@@ -1151,6 +1155,15 @@ class Judgements(Offline):
                     else:
                         path.unlink(missing_ok=True)
                     path.write_bytes(content)
+        for name in sorted({str(Path(name).parent) for name in JUDGE_NEEDS}):
+            path, moved = self.root / name, self.root / 'moved'
+            with self.subTest(linked_directory=name):
+                path.rename(moved)
+                path.symlink_to(moved, target_is_directory=True)
+                status, verdict = self.verify(self.tip)[:2]
+                self.assertEqual((status, verdict['reason'], verdict['judged']), (3, 'judge_file_missing', 0))
+                path.unlink()
+                moved.rename(path)
         self.assertEqual(self.requests, [])
 
     def test_real_judge_runs_from_the_files_sent_alone(self):
