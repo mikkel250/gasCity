@@ -145,6 +145,7 @@ Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the 
 ```sh
 CLAUDE_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)   # needs the network once
 bash infra/pilot-profile/v2/build-image.sh --haiku "$CLAUDE_IMAGE" gascity-factory-batch:haiku-pilot-v1   # prints the image ID
+infra/tests/pilot-profile-v2-haiku-image.sh "$CLAUDE_IMAGE"   # contents, refused sources, and the default build
 IMAGE=sha256:IMAGE_ID
 infra/tests/pilot-run-v2-wait.sh "$IMAGE"
 infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
