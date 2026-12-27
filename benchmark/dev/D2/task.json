@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "id": "D2",
+  "version": 1,
+  "class": "cross-package-feature",
+  "scored": true,
+  "beads": 3,
+  "base_tree": "395768656a967608af7ac745a488f6f5782be7f7",
+  "file_budget": 5,
+  "suite_sha256": "2a155b7f2a9a33129659723d8d07622a7bc727d237564e815792304c9132676c"
+}

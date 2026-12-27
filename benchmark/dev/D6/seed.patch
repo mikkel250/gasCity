@@ -1,0 +1,55 @@
+diff --git a/internal/render/csv.go b/internal/render/csv.go
+index dd4e570..7d6289e 100644
+--- a/internal/render/csv.go
++++ b/internal/render/csv.go
+@@ -1,6 +1,7 @@
+ package render
+ 
+ import (
++	"fmt"
+ 	"io"
+ 	"strings"
+ 
+@@ -13,34 +14,23 @@ var ReportHeader = []string{"period", "sku", "ref", "received", "shipped", "adju
+ // ReportCSV writes the header and one record per report row. A row without
+ // a ref or without notes has an empty field there.
+ func ReportCSV(w io.Writer, rows []query.ReportRow) {
+-	writeRecord(w, ReportHeader)
++	io.WriteString(w, strings.Join(ReportHeader, ",")+"\n")
+ 	for _, row := range rows {
+ 		adjusted := row.Adjusted.String()
+ 		if row.Adjusted.Sign() > 0 {
+ 			adjusted = "+" + adjusted
+ 		}
+-		writeRecord(w, []string{
+-			row.Period, row.SKU, row.Ref,
+-			row.Received.String(), row.Shipped.String(), adjusted, row.Moved.String(),
+-			strings.Join(row.Notes, NotesSeparator),
+-		})
++		// Only notes are free text, so only they can need quoting.
++		fmt.Fprintf(w, "%s,%s,%s,%s,%s,%s,%s,%s\n",
++			row.Period, row.SKU, row.Ref, row.Received, row.Shipped, adjusted, row.Moved,
++			csvField(strings.Join(row.Notes, NotesSeparator)))
+ 	}
+ }
+ 
+-// writeRecord writes one CSV record that ends in LF.
+-func writeRecord(w io.Writer, fields []string) {
+-	quoted := make([]string, len(fields))
+-	for i, field := range fields {
+-		quoted[i] = csvField(field)
+-	}
+-	io.WriteString(w, strings.Join(quoted, ",")+"\n")
+-}
+-
+-// csvField quotes a field when it contains a comma, a double quote, CR or
+-// LF. Inside quotes, a double quote is written twice.
++// csvField quotes a field that contains a comma.
+ func csvField(field string) string {
+-	if !strings.ContainsAny(field, ",\"\r\n") {
++	if !strings.Contains(field, ",") {
+ 		return field
+ 	}
+-	return `"` + strings.ReplaceAll(field, `"`, `""`) + `"`
++	return `"` + field + `"`
+ }
