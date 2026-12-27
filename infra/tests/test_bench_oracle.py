@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import subprocess
@@ -389,6 +390,32 @@ def run_bench(*args, runner=ORACLE / 'bench.py', env=None, stdin=None, expect_js
             raise
     assert_no_containers(process.pid)
     return process.returncode, json.loads(stdout) if expect_json else stdout, stderr
+
+
+def setUpModule():
+    """Without the Docker cases, no test here may ask the real Docker for anything.
+
+    A test that needs Docker's answers brings a stand-in of its own. The oracle removes other runs'
+    leftovers when it starts, so a test that reached the real one would act on a Docker that other
+    work shares. This stand-in goes before the real one, does nothing, and notes what it was asked.
+    """
+    if DOCKER:
+        return
+    guard = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(guard.cleanup)
+    asked = Path(guard.name) / 'asked'
+    asked.touch()
+    (Path(guard.name) / 'docker').write_text(f'#!/bin/sh\necho "$*" >> {shlex.quote(str(asked))}\nexit 1\n')
+    (Path(guard.name) / 'docker').chmod(0o700)
+    patched = mock.patch.dict(os.environ, PATH=f'{guard.name}{os.pathsep}{os.environ["PATH"]}')
+    patched.start()
+    unittest.addModuleCleanup(patched.stop)
+
+    def nothing_was_asked():
+        if calls := asked.read_text().splitlines():
+            raise AssertionError(f'a test without Docker asked the real Docker for: {calls}')
+
+    unittest.addModuleCleanup(nothing_was_asked)
 
 
 def assert_no_containers(pid):
@@ -1278,7 +1305,8 @@ class Verdicts(unittest.TestCase):
                 (['pass', 'not_started'], 3, {'schema': 1, 'result': 'infra', 'reason': 'case_not_started'})):
             with self.subTest(outcomes=outcomes), \
                     mock.patch.multiple(bench, build_runner=lambda *_args: b'', build_tree=lambda *_args, **_more: b'',
-                                        run_cases=lambda *_args, outcomes=outcomes: (outcomes, [])), \
+                                        run_cases=lambda *_args, outcomes=outcomes: (outcomes, []),
+                                        remove_leftovers=lambda: None), \
                     mock.patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(request.encode()))), \
                     contextlib.redirect_stdout(io.StringIO()) as stdout:
                 self.assertEqual(bench.main(['repro', str(bundle), *self.shas]), status)
