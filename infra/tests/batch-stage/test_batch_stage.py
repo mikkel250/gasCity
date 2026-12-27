@@ -845,6 +845,7 @@ def replay_validation(base):
         'a failure with the passing check': [started, judged, dict(quality, check='red:pass')],
         'a blocked worker with a commit': [started, dict(unjudged, check='worker:blocked', commit=head)],
         'a blocked worker that passes': [started, dict(unjudged, check='worker:blocked', **{'class': 'pass'})],
+        'a blocked worker on a bead it was not launched for': [started, dict(unjudged, check='worker:blocked', bead='C2')],
         'two verdicts': [started, judged, quality, quality],
     }.items():
         write_ledger(*rows)
@@ -861,7 +862,8 @@ def replay_validation(base):
     assert gate_.judge_once() == 0
     # Prepare builds the next stage on accepted verdicts through the same check.
     beads(['v2'], v2=('open', attempt('C1', 'green', 1)))
-    for rows in ([started, passed], [started, judged, dict(passed, commit=base)],
+    for rows in ([started, passed], [started, judged, dict(passed, commit=base)], [judged, passed],
+                 [dict(started, parent=head), judged, passed],
                  consistent() + consistent(attempt='v0')):  # The last: two accepted red commits.
         write_ledger(*rows)
         prepare('pilot-implementer', expected=1)
