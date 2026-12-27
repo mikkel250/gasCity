@@ -993,12 +993,15 @@ class Runner(unittest.TestCase):
         line = json.dumps(result()).encode()
         digest, zeros = hashlib.sha256(line + b'\n').hexdigest(), '0' * 64
         forged = line.decode().replace('"', '\\"')
-        for body in ('sleep 2; exit 137', 'sleep 2; exit 0', 'exit 1', f'echo "{forged}"; echo {zeros}',
+        for body in ('exit 137', 'exit 0', 'exit 1', f'echo "{forged}"; echo {zeros}',
                      f'echo "{forged}"', f'echo "{forged}"; echo {digest}; exit 1',
                      f'echo "{forged}"; echo {digest}; echo more'):
+            # Each waits until Docker has started the launcher. A stand-in that ended sooner would be
+            # refused because that request failed, whatever it had said.
             with self.subTest(body=body[-40:]), self.assertRaises(bench.Refused) as refused:
-                self.run_cases('cat\n', case('limited', memory_mib=64), runner=self.stand_in(body))
+                self.run_cases('cat\n', case('limited', memory_mib=64), runner=self.stand_in('sleep 2; ' + body))
             self.assertEqual((refused.exception.reason, refused.exception.status), ('infra_error', 3))
+            self.assertNotIsInstance(refused.exception, bench.CaseFailure)
         # Control: the stand-in can give a result that is accepted.
         sound = self.stand_in(f'sleep 2; echo "{forged}"; echo {digest}')
         self.assertEqual(self.outcomes('cat\n', case('one'), runner=sound), ['pass'])
