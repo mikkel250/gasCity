@@ -1298,6 +1298,113 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual((self.held(), self.suspended()), (held, True))
                 self.assertEqual(self.state()['resume_counts'], {'C1': 1})
 
+    # The reload after a resume
+
+    def test_successful_resume_is_followed_by_one_gc_reload(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        result = self.run_pass(NOW + HOUR + 60)
+        self.assertEqual(self.commands()[-2:], ['resume', 'reload'])
+        self.assertEqual(self.reloads(), ['resumed'])  # Gas City looked for work with the city already resumed.
+        self.assert_resume_stands(incident, 'done')
+        self.assertIn(f'incident {incident}: gc reload ran', result.stderr)
+        self.assertNotIn('5 to 6 minutes', result.stderr)
+        for later in (HOUR + 360, HOUR + 660):
+            self.assertEqual(self.run_pass(NOW + later).stderr, '')
+        self.assert_resume_stands(incident, 'done')  # Once: no later pass reloads again.
+
+    def test_failed_gc_reload_is_reported_and_leaves_the_resume_standing(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        self.faults(reload_fails=True)
+        result = self.run_pass(NOW + HOUR + 60)  # Exit 0: the resume succeeded.
+        self.assertIn(f'incident {incident}: gc reload exited 1. The city is resumed and the resume stands; '
+                      'nothing is repeated. Ready work may take about 5 to 6 minutes to be claimed.', result.stderr)
+        self.assertIn('hold cleared and city resumed', result.stderr)
+        self.assertNotIn('OWNER', result.stderr)
+        self.assertEqual(self.reloads(), [])
+        self.assert_resume_stands(incident, 'failed')
+        self.faults()
+        for later in (HOUR + 360, HOUR + 660):
+            self.assertEqual(self.run_pass(NOW + later).stderr, '')
+        self.assert_resume_stands(incident, 'failed')  # Not retried, not handed over, count unchanged.
+        # The failed reload cost the task nothing: its second automatic resume is still available.
+        self.assertEqual(self.stage(self.resume_once('C1', NOW + 3 * HOUR)), 'resumed')
+        self.assertEqual(self.state()['resume_counts'], {'C1': 2})
+
+    def test_gc_reload_that_times_out_is_reported_and_leaves_the_resume_standing(self):
+        incident = self.confirmed_stop()
+        self.cursor(3, NOW + 30 * 24 * HOUR)
+        module = load_script()
+        self.assertEqual(module.RELOAD_TIMEOUT_SECONDS, 60)
+        self.faults(block='reload')  # The fake holds the command open for 30 seconds.
+        stderr = StringIO()
+        started = time.monotonic()
+        with patch.object(module, 'RELOAD_TIMEOUT_SECONDS', 1):
+            self.assertEqual(self.run_in_process(module, NOW + HOUR + 60, stderr=stderr), 0)
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertTrue((self.root / 'blocked').exists())  # The reload had started when it was cut off.
+        self.assertIn(f'incident {incident}: gc reload could not run or did not finish within 1 seconds. The city '
+                      'is resumed and the resume stands; nothing is repeated. Ready work may take about 5 to 6 '
+                      'minutes to be claimed.', stderr.getvalue())
+        self.assertEqual(self.reloads(), [])
+        self.assert_resume_stands(incident, 'failed')
+        self.faults()
+        self.assertEqual(self.run_pass(NOW + HOUR + 360).stderr, '')
+        self.assert_resume_stands(incident, 'failed')
+
+    def test_crash_between_gc_resume_and_the_end_of_gc_reload_repeats_nothing(self):
+        cases = (('before', False, []),          # Killed as the reload started,
+                 ('after', False, ['resumed']),  # after it ran but before that was saved,
+                 ('before', True, []))           # and with the guard giving no answer on the passes that follow.
+        for point, guard_silent, reloads in cases:
+            with self.subTest(point=point, guard_silent=guard_silent):
+                self.setUp()
+                incident = self.confirmed_stop()
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                self.faults(**{'kill_' + point: 'reload'})
+                crashed = self.run_pass(NOW + HOUR + 60, check=False)
+                self.assertEqual(crashed.returncode, -signal.SIGKILL)
+                # Saved as resumed before the reload began: the crash cost the reload, not the resume.
+                self.assert_resume_stands(incident, 'pending')
+                self.faults(**(dict(docker_exit=1) if guard_silent else {}))
+                before = len(self.calls())
+                later = [self.run_pass(NOW + HOUR + seconds, check=False) for seconds in (360, 660, 960)]
+                self.assertEqual([result.returncode for result in later], [1 if guard_silent else 0] * 3)
+                # No later pass runs clear, resume or reload again.
+                self.assertEqual(self.commands(before), ['status'] * 3)
+                self.assertEqual(self.reloads(), reloads)
+                self.assertIn(f'incident {incident}: the pass that resumed the city ended before gc reload '
+                              'finished. The city is resumed and the resume stands; nothing is repeated. Ready '
+                              'work may take about 5 to 6 minutes to be claimed.', later[0].stderr)
+                for result in later[1:]:  # Said once.
+                    self.assertNotIn('gc reload', result.stderr)
+                self.assert_resume_stands(incident, 'interrupted')
+
+    def test_gc_reload_never_runs_unless_this_pass_saw_gc_resume_succeed(self):
+        cases = ((dict(resume_fails=True), 'gc resume did not succeed', True),
+                 (dict(suspend_fails=True), 'cursor-guard clear did not succeed', True),
+                 (dict(marker_after_clear=True), 'the guard does not report clear', True),
+                 (dict(kill_before='resume'), 'an automatic resume was interrupted', True),
+                 # The city did resume, but the pass died before it knew: a later pass does not reload for it.
+                 (dict(kill_after='resume'), 'an automatic resume was interrupted', False))
+        for fault, text, suspended in cases:
+            with self.subTest(fault=fault):
+                self.setUp()
+                incident = self.confirmed_stop()
+                self.cursor(3, NOW + 30 * 24 * HOUR)
+                self.faults(**fault)
+                self.run_pass(NOW + HOUR + 60, check=False)
+                self.faults()
+                for later in (HOUR + 360, HOUR + 660):
+                    self.run_pass(NOW + later)
+                self.assertNotIn('reload', self.commands())
+                self.assertEqual(self.reloads(), [])
+                self.assertEqual(self.stage(incident), 'owner')
+                self.assertNotIn('reload', self.state()['incidents'][incident])
+                self.assertIn(text, next(notice for notice in self.notices() if incident in notice))
+                self.assertEqual(self.suspended(), suspended)
+
     def test_owner_is_notified_through_one_function_once_per_incident(self):
         incident = self.marker()
         self.cursor(40, NOW + HOUR)
