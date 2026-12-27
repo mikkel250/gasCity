@@ -516,10 +516,10 @@ def mounted(program, runner):
         yield mount
 
 
-def run_cases(program, runner, request, frames, cases, deadline=None):
+def run_cases(program, runner, framed, frames, cases, deadline=None):
     """Run every case against a built program, each in its own container. Returns (outcomes, benchrun's results).
 
-    `frames` is what write_request returned for `request`. Past `deadline`, on
+    `frames` is what write_request returned for the file `framed`. Past `deadline`, on
     time.monotonic(), the run ends as an infrastructure failure.
     """
     outcomes, results = [], []
@@ -531,9 +531,9 @@ def run_cases(program, runner, request, frames, cases, deadline=None):
                 raise Refused('docker_timeout', 3)
             with tempfile.TemporaryFile() as frame:
                 # A container's client reads its input to the end, so it is given this frame alone.
-                request.seek(offset)
+                framed.seek(offset)
                 while size:
-                    chunk = request.read(min(size, 1024 * 1024))
+                    chunk = framed.read(min(size, 1024 * 1024))
                     if not chunk:
                         raise Refused('infra_error')
                     frame.write(chunk)

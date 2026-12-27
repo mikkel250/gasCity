@@ -434,7 +434,15 @@ func withoutHugePages() error {
 	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetTHPDisable, 1, 0, 0, 0, 0); errno != 0 {
 		return errno
 	}
-	return syscall.Exec("/proc/self/exe", os.Args, os.Environ())
+	// The arguments are written out for each of the two ways this program is
+	// started, so that nothing it was given decides what is executed.
+	if len(os.Args) == 2 && os.Args[1] == "launch" {
+		return syscall.Exec("/proc/self/exe", []string{"benchrun", "launch"}, os.Environ())
+	}
+	if len(os.Args) == 1 {
+		return syscall.Exec("/proc/self/exe", []string{"benchrun"}, os.Environ())
+	}
+	return nil // main refuses any other arguments
 }
 
 func main() {
