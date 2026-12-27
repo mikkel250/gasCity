@@ -530,7 +530,8 @@ class Judge:
     def suite(self, source, private=None, only=None):
         home, temp = private or self.private_dirs()
         records = self.scratch('status')
-        recorder = f'{sys.executable} -I {Path(__file__).with_name("record-status.py")} {records} {BINARY_SECONDS}'
+        # Go splits this at spaces, outside quotes. A path may hold a space but not a double quote.
+        recorder = f'"{sys.executable}" -I "{Path(__file__).with_name("record-status.py")}" "{records}" {BINARY_SECONDS}'
         command = [self.go, 'test', '-json', '-count=1', f'-timeout={SUITE_TIMEOUT}', '-mod=readonly',
                    '-buildvcs=false', f'-exec={recorder}']
         if only:
@@ -1263,7 +1264,9 @@ def main(argv):
         keep = {name: os.environ[name] for name in ('PATH', 'TMPDIR') if name in os.environ}
         os.environ.clear()
         os.environ.update(keep, PATH='/usr/local/go/bin:' + keep.get('PATH', os.defpath))
-        adopt_orphans()
+        if not adopt_orphans() and sys.platform == 'linux':
+            # The group kill misses a process that left the group, and it would outlive the verdict.
+            raise Infrastructure('infra:orphans', 'this process may not adopt the processes that a command leaves')
         with tempfile.TemporaryDirectory(prefix='bead-judge-', ignore_cleanup_errors=True) as scratch:
             work, cache = Path(scratch) / 'work', Path(scratch) / 'go-build'
             work.mkdir()

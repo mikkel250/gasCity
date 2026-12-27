@@ -1584,11 +1584,23 @@ class Command(JudgeCase):
 
     def test_stray_module_file_above_the_scratch_directory_is_ignored(self):
         # Workers and gates share a temporary directory, and Go would read this file for the helper build.
-        with tempfile.TemporaryDirectory() as temp:
+        # Its name may hold a space, where Go would split the command that runs each test binary.
+        with tempfile.TemporaryDirectory(prefix='with space ') as temp:
             Path(temp, 'go.mod').write_text('module stray\n\ngo 1.99\n')
             done = subprocess.run(self.command(stage='red', bead='C1'), env={**os.environ, 'TMPDIR': temp},
                                   capture_output=True, text=True, check=False)
             self.assertEqual((done.returncode, json.loads(done.stdout)['check']), (0, 'red:pass'), done.stdout)
+
+    def test_linux_judge_that_cannot_adopt_orphans_judges_nothing(self):
+        # A detached process of the commit's would outlive the verdict. Elsewhere the judge has never adopted any.
+        refused = mock.Mock(prctl=mock.Mock(return_value=-1))
+        for platform, check in (('linux', 'infra:orphans'), ('darwin', 'input:git')):
+            with (self.subTest(platform), mock.patch.object(bead_judge.sys, 'platform', platform),
+                  mock.patch.object(bead_judge.ctypes, 'CDLL', return_value=refused), mock.patch.dict(os.environ),
+                  mock.patch.object(bead_judge.signal, 'signal'), mock.patch('builtins.print') as printed,
+                  mock.patch.object(bead_judge, 'judge', side_effect=bead_judge.Infrastructure('input:git', 'reached'))):
+                self.assertEqual(bead_judge.main(self.command()[3:]), 3)
+                self.assertEqual(json.loads(printed.call_args.args[0])['check'], check)
 
     def test_stop_signal_leaves_no_verdict_of_quality(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1723,7 +1735,9 @@ class PinnedImage(JudgeCase):
                 '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
                 '--user', '65534:65534', '--pids-limit', '512', '--memory', '2g', '--memory-swap', '2g', '--cpus', '2',
                 '--tmpfs', '/scratch:rw,nosuid,nodev,exec,size=1g,mode=1777', '--env', 'TMPDIR=/scratch',
-                '--mount', f'type=bind,src={ROOT}/infra,dst=/judge,readonly',
+                # Only the judge and the planner it reads: the reference solutions in infra/tests stay out of reach.
+                '--mount', f'type=bind,src={ROOT}/infra/bead_judge,dst=/judge/bead_judge,readonly',
+                '--mount', f'type=bind,src={ROOT}/infra/planner,dst=/judge/planner,readonly',
                 '--mount', f'type=bind,src={self.repo.path},dst=/repo.git,readonly',
                 '--entrypoint', *entry, '-I', '/judge/bead_judge/judge.py', '--git-dir', '/repo.git',
                 '--plan', '/judge/planner/catalog-batch-v2.json', '--bead', bead, '--stage', stage,
@@ -1765,9 +1779,10 @@ class PinnedImage(JudgeCase):
         commit = self.repo.commit([CHAIN.beads['C2'][0]], {'catalog_c2_test.go': source.encode()})
         # The wrapper's own process shows that the listing finds one. The judge has no claim on it.
         wrapper = ('sleep 31338 & "$@"; status=$?; for process in /proc/[0-9]*/cmdline; do tr "\\0" " " <"$process"; echo; done'
-                   ' 2>/dev/null | grep -c "^sleep 3133[78]"; exit $status')
+                   ' 2>/dev/null | grep -c "^sleep 3133[78]"; ls /judge | xargs; exit $status')
         status, verdict = self.judge_in_container('C2', 'red', commit, wrapper)
-        self.assertEqual((status, verdict['check'], verdict['after']), (0, 'red:pass', ['1']), verdict)
+        # The last line lists what the commit's code could read of this repository.
+        self.assertEqual((status, verdict['check'], verdict['after']), (0, 'red:pass', ['1', 'bead_judge planner']), verdict)
 
 
 if __name__ == '__main__':

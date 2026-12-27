@@ -86,7 +86,7 @@ An exit status the code chose, such as 255 or 137, is an ordinary exit. So is a 
 
 Two costs remain. A machine fault that fails the commit's step, clears before the parent's and looks like an ordinary failure is charged to the worker. A fault that makes a planned test fail and clears before the last parent run can pass red.
 
-**Processes.** Every command, the parser included, starts in one function (`run`) that bounds its time and output and stops it with its process group. A file that a test leaves in the checkout is never read whole: a new path is refused unread, and an expected one is read one byte past its expected length. On Linux the judge also adopts and stops processes that left the group, so none outlives the verdict. Elsewhere a detached process can survive.
+**Processes.** Every command, the parser included, starts in one function (`run`) that bounds its time and output and stops it with its process group. A file that a test leaves in the checkout is never read whole: a new path is refused unread, and an expected one is read one byte past its expected length. On Linux the judge also adopts and stops processes that left the group, so none outlives the verdict. If Linux does not let it adopt them, it judges nothing (`infra:orphans`). Elsewhere a detached process can survive.
 
 ## What it can't prove
 
@@ -102,13 +102,14 @@ The current publisher also refuses trees over 512 bytes and file names with digi
 
 ## Running it on the host
 
-Run it in the pinned Go image, not with host Git. The scratch directory must allow execution.
+Run it in the pinned Go image, not with host Git. The scratch directory must allow execution. Mount only the judge and the planner: the commit's code can read whatever is mounted, and `infra/tests` holds the reference solutions.
 
 ```sh
 docker run --rm --pull never --network none --read-only --cap-drop ALL \
   --security-opt no-new-privileges --user 65534:65534 --pids-limit 512 --memory 2g --memory-swap 2g --cpus 2 \
   --tmpfs /scratch:rw,nosuid,nodev,exec,size=1g,mode=1777 --env TMPDIR=/scratch \
-  --mount type=bind,src="$PWD/infra",dst=/judge,readonly \
+  --mount type=bind,src="$PWD/infra/bead_judge",dst=/judge/bead_judge,readonly \
+  --mount type=bind,src="$PWD/infra/planner",dst=/judge/planner,readonly \
   --mount type=bind,src=/path/to/repo.git,dst=/repo.git,readonly \
   --entrypoint /usr/bin/python3 \
   golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 \
