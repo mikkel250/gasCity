@@ -2,11 +2,12 @@
 
 The test installs this file under each of those names, after a line that sets
 GUARD_SOURCE to the checkout's infra/experimental/cursor-guard. `docker` accepts
-exactly the three factory commands the restart script may run. `status` and
+exactly the four factory commands the restart script may run. `status` and
 `clear` are the real guard's own functions, loaded from GUARD_SOURCE; only the
 facts they take from the container are replaced (see load_guard). `gc resume
---json` prints Gas City 1.5.1's reply. The two quota commands print whatever
-fixture the test saved.
+--json` prints Gas City 1.5.1's reply. `gc reload --json` prints nothing: the
+script reads only its exit code. The two quota commands print whatever fixture
+the test saved.
 """
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
@@ -80,6 +81,8 @@ def docker():
         command = 'clear'
     elif rest == ['-w', '/factory/city', 'city', 'gc', 'resume', '--json']:
         command = 'resume'
+    elif rest == ['-w', '/factory/city', 'city', 'gc', 'reload', '--json']:
+        command = 'reload'
     else:
         record('unexpected')
         return 97
@@ -99,6 +102,14 @@ def docker():
         code = guard.clear(rest[2:])  # A refusal leaves through the guard's own exit, with status 75.
         if faults.get('marker_after_clear'):
             guard.INFLIGHT.mkdir()
+    elif command == 'reload':
+        if faults.get('reload_fails'):
+            return 1
+        # Whether the city was suspended when the controller rebuilt its list of ready work.
+        suspended = json.loads((ROOT / 'city.json').read_text())['suspended']
+        with (ROOT / 'reloaded').open('a') as out:
+            out.write(('suspended' if suspended else 'resumed') + '\n')
+        code = 0
     else:
         if faults.get('resume_fails'):
             return 1

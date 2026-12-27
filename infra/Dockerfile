@@ -48,5 +48,14 @@ RUN set -eu; cd /tmp/worker-guard; \
 USER factory
 CMD ["sh", "/opt/factory/start-worker-guard-city.sh"]
 
+# H2 installs the CLI only. H4 owns profile activation and guarded dispatch.
+FROM factory-base AS factory-claude
+USER root
+ARG TARGETARCH
+COPY infra/install-tools.sh /tmp/install-tools.sh
+RUN sh /tmp/install-tools.sh "$TARGETARCH" claude && rm /tmp/install-tools.sh
+ENV DISABLE_AUTOUPDATER=1
+USER factory
+
 # Keep the non-guarded bootstrap as the implicit build/Compose target.
 FROM factory-base AS factory
