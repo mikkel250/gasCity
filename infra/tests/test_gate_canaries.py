@@ -5,6 +5,7 @@ Set GATE_CANARIES_IMAGE to a factory image ID to include the Docker cases.
 from contextlib import redirect_stdout
 from importlib.machinery import SourceFileLoader
 import importlib.util
+import hashlib
 import io
 import json
 import os
@@ -20,12 +21,14 @@ TESTS = Path(__file__).resolve().parent
 loader = SourceFileLoader('gate_canaries', str(TESTS / 'gate-canaries'))
 canaries = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(canaries)
-import gate_canary_host_cases as host_cases  # noqa: E402  (gate-canaries sets the path)
+import gate_canary_batch_cases as batch_cases  # noqa: E402  (gate-canaries sets the path)
+import gate_canary_host_cases as host_cases  # noqa: E402
 import gate_canary_image_cases as image_cases  # noqa: E402
 
 ACCEPTED, Case = canaries.ACCEPTED, canaries.Case
 IMAGE = os.getenv('GATE_CANARIES_IMAGE')
-ALL_CASES = canaries.image_cases(False) + canaries.completion_cases(False) + canaries.HOST_CASES
+ALL_CASES = (canaries.image_cases(False) + canaries.completion_cases(False) + canaries.batch_cases()
+             + canaries.HOST_CASES)
 
 
 def failed(cases, outcomes):
@@ -81,8 +84,39 @@ class JudgeTests(unittest.TestCase):
                     case = Case('gate', name, 'reason', test='gate_canaries.Sample.' + name)
                     self.assertTrue(canaries.host_outcome(case).startswith(outcome))
 
+    def test_receipt_records_every_case_and_marks_the_old_gate_smoke_test_only(self):
+        cases = [Case('check-red', 'gap', 'reason', 'F3', ACCEPTED), Case('batch-red', 'gap', 'reason', 'F3', ACCEPTED),
+                 Case('batch-red', 'bad', 'reason'), Case('batch-red', 'lost', 'reason')]
+        outcomes = {('check-red', 'gap'): ACCEPTED, ('batch-red', 'gap'): ACCEPTED, ('batch-red', 'bad'): ACCEPTED}
+        failures = [('batch-red', 'bad', 'wrong'), ('batch-red', 'lost', canaries.NOT_RUN)]
+        record = canaries.receipt('sha256:' + 'a' * 64, 'option-c', {'check': 'b' * 64}, None, cases, outcomes,
+                                  failures)
+        self.assertEqual([(row['gate'], row['case'], row['outcome'], row['ok'], row['smoke_test_only'])
+                          for row in record['cases']],
+                         [('check-red', 'gap', ACCEPTED, True, True), ('batch-red', 'gap', ACCEPTED, True, False),
+                          ('batch-red', 'bad', ACCEPTED, False, False),
+                          ('batch-red', 'lost', canaries.NOT_RUN, False, False)])
+        self.assertEqual((record['total'], record['open'], record['failed'], record['passed']), (4, 2, 2, False))
+        self.assertEqual(record['gate_hashes'], {'check': 'b' * 64})
+
+    def test_receipt_that_cannot_be_written_is_refused_before_any_case_runs(self):
+        with tempfile.NamedTemporaryFile() as existing, mock.patch('sys.stderr', io.StringIO()), \
+                mock.patch.object(canaries, 'run_in_image') as ran, \
+                mock.patch.object(canaries.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            self.assertEqual(canaries.main(['sha256:' + 'a' * 64, existing.name]), 2)
+        ran.assert_not_called()
+
+    def test_batch_image_that_differs_from_the_checkout_is_named(self):
+        files = {name: hashlib.sha256((canaries.ROOT / path).read_bytes()).hexdigest()
+                 for name, path in canaries.BATCH_PROGRAMS.items()}
+        outcome = canaries.compare_batch_with_checkout({**files, 'bead_judge/old.sh': 'f' * 64})
+        self.assertTrue(outcome.startswith('differs: '), outcome)
+        for name in ('bead_judge/judge.py', 'bead_judge/old.sh', 'planner/preflight.py'):
+            self.assertIn(name, outcome)
+        self.assertNotIn('batch-stage', outcome)
+
     def test_bad_image_argument_is_refused(self):
-        for argv in ([], ['latest'], ['sha256:abc'], ['sha256:' + 'a' * 64, 'extra']):
+        for argv in ([], ['latest'], ['sha256:abc'], ['sha256:' + 'a' * 64, 'receipt', 'extra']):
             with self.subTest(argv=argv), mock.patch('sys.stderr', io.StringIO()):
                 self.assertEqual(canaries.main(argv), 2)
 
@@ -91,6 +125,7 @@ class TableTests(unittest.TestCase):
     def test_every_written_case_is_listed_once(self):
         listed = [(case.gate, case.name) for case in ALL_CASES if not case.test and case.gate != 'installed-check']
         written = [(gate, name) for gate, cases in image_cases.CASES.items() for name in cases]
+        written += [(gate, name) for gate, cases in batch_cases.CASES.items() for name in cases]
         written += [(gate, name) for gate, (_, cases) in host_cases.CASES.items() for name in cases]
         self.assertEqual(sorted(listed), sorted(written))
         keys = [(case.gate, case.name) for case in ALL_CASES]
@@ -356,6 +391,31 @@ class DockerStubTests(StubChecks):
                 with self.subTest(gate=gate, mode=mode):
                     _, outcomes = canaries.run_in_image(IMAGE, mine, {gate: mode})
                     self.assert_image_stub_cases(mine, mode, outcomes, stub_answer)
+
+    def test_batch_gates(self):
+        details, _ = canaries.run_in_image(IMAGE, [])
+        if not details['hashes']['check-batch']:
+            self.skipTest('this image has no batch gate')
+        # A stub answers prepare and verify without the state that an acceptance has, so their
+        # false passes show up as these inconsistencies.
+        false_pass = (ACCEPTED, "inconsistent prepare: exit 0, 'run'", 'inconsistent verify: exit 0')
+        for gate in batch_cases.CASES:
+            cases = [case for case in canaries.batch_cases() if case.gate == gate]
+            for mode in ('accept', 'refuse', 'nonsense'):
+                with self.subTest(gate=gate, mode=mode):
+                    _, outcomes = canaries.run_in_image(IMAGE, cases, {gate: mode}, batch=True)
+                    self.assertEqual(outcomes.keys(), {(case.gate, case.name) for case in cases})
+                    caught = failed(cases, outcomes)
+                    expected = [case for case in cases
+                                if mode == 'nonsense' or (case.want == ACCEPTED) == (mode == 'refuse')]
+                    self.assertTrue(expected)
+                    for case in expected:
+                        outcome = outcomes[case.gate, case.name]
+                        self.assertIn(case.name, caught, f'{mode} stub not caught')
+                        if mode == 'accept':
+                            self.assertTrue(outcome.startswith(false_pass), f'{case.name}: {outcome}')
+                        else:
+                            self.assertIn(batch_cases.STUB_REASONS[mode][1], outcome, case.name)
 
     def test_review_without_only_the_green_recheck_is_caught(self):
         details, _ = canaries.run_in_image(IMAGE, [])
