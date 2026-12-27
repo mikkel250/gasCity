@@ -49,7 +49,7 @@ done
 # The one active profile. The guard, the validator and pilot-run all read this path.
 install -d -m 0755 "$context/factory/profiles"
 install -m 0644 profiles/composer-pilot-v2.json "$context/factory/profiles/active.json"
-[[ $(find infra/bead_judge infra/planner -type f | wc -l) == \
+[[ $(find infra/bead_judge infra/planner -type f | wc -l) -eq \
    $(find "$context/factory/bead_judge" "$context/factory/planner" -type f | wc -l) ]] ||
     fail "a file of the judging module was not staged"
 
@@ -59,7 +59,7 @@ cd "$context"
 docker build --quiet --network none --pull=false --build-arg "BASE=$base" \
     --label "io.gascity.source-commit=$commit" -t "$tag" . >/dev/null
 layers() { docker image inspect --format '{{join .RootFS.Layers " "}}' "$1"; }
-[[ $(layers "$tag") == "$(layers "$base_id") "* && $(layers "$tag" | wc -w) == $(($(layers "$base_id" | wc -w) + 1)) ]] ||
+[[ $(layers "$tag") == "$(layers "$base_id") "* && $(layers "$tag" | wc -w) -eq $(($(layers "$base_id" | wc -w) + 1)) ]] ||
     fail "the image is not the pinned image plus one layer"
 # The image must hold the staged bytes, root-owned and closed to group and others for writing.
 (cd factory && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > installed.sha256
