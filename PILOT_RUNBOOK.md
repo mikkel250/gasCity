@@ -123,6 +123,7 @@ IMAGE=sha256:IMAGE_ID
 python3 -B infra/tests/test_pilot_profile_v2.py
 infra/tests/pilot-run-v2-wait.sh "$IMAGE"
 infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
+infra/tests/pilot-run-v2-green-recheck.sh "$IMAGE"
 python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps installed-full
@@ -130,7 +131,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps installed-single
 ```
 
-The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. For a single-bead run, `review` and `wait` rerun the green gate and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
 
 **Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/composer-pilot-v2.json`. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
 

@@ -727,6 +727,21 @@ class Rehearsal:
         status, out, err = self.pilot_run('review', run)
         green = json.loads(self.x('cat', f'{directory}/artifacts/green.json'))
         require(status == 0 and f"Verified commit: {green['commit']}" in out and not self.held(), f'review: {err}')
+        # Workers can write green.json. One that names a commit the green gate refuses is not accepted.
+        self.x('sh', '-ec', '''cd "$1/implementation"; cp ../artifacts/green.json ../green.kept
+            git commit -q --allow-empty -m Unapproved
+            jq --arg commit "$(git rev-parse HEAD)" '.commit = $commit' ../green.kept > ../artifacts/green.json''',
+               '_', directory)
+        forged = self.sha256(f'{directory}/artifacts/green.json')
+        for action in (('review', run), ('wait', run, '--timeout', '5s')):
+            status, out, err = self.pilot_run(*action)
+            require(status == 3 and 'green gate rejected implementation worktree' in err and out == ''
+                    and self.sha256(f'{directory}/artifacts/green.json') == forged,
+                    f'{action[0]} did not refuse a forged green record: {status} {out} {err}')
+        self.x('sh', '-ec', 'cd "$1/implementation"; git reset -q --hard "$2"; mv ../green.kept ../artifacts/green.json',
+               '_', directory, green['commit'])
+        status, out, err = self.pilot_run('review', run)
+        require(status == 0 and f"Verified commit: {green['commit']}" in out, f'the restored run was refused: {err}')
         # The same F10 comparison protects the single-bead run.
         self.x('sh', '-ec', '''cp "$1" "$1.kept"; jq '.task = "quiet"' "$1.kept" > "$1"''', '_', f'{directory}/manifest.json')
         status, out, err = self.pilot_run('review', run)
