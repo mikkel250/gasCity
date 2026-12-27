@@ -394,7 +394,7 @@ class DockerStubTests(StubChecks):
         cases = canaries.image_cases(details['hashes']['check'] == canaries.OLD_CHECK)
         gates = ['check-red', 'check-green', 'batch-rehearsal']
         if details['layout'] == 'option-c':
-            cases += canaries.completion_cases(details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION,
+            cases += canaries.completion_cases(details['hashes']['verification.sh'] in canaries.NO_GREEN_RECHECK,
                                                bool(details['hashes'].get('check-batch')))
             gates.append('completion')
         for gate in gates:
@@ -432,7 +432,7 @@ class DockerStubTests(StubChecks):
 
     def test_review_without_only_the_green_recheck_is_caught(self):
         details, _ = canaries.run_in_image(IMAGE, [])
-        if details['layout'] != 'option-c' or details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION:
+        if details['layout'] != 'option-c' or details['hashes']['verification.sh'] in canaries.NO_GREEN_RECHECK:
             self.skipTest('this image has no green recheck to remove')
         cases = canaries.completion_cases(False, bool(details['hashes'].get('check-batch')))
         _, outcomes = canaries.run_in_image(IMAGE, cases, {'completion': 'no-green-recheck'})
