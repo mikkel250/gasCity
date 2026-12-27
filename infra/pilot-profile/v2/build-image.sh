@@ -5,7 +5,8 @@
 # the image holds exactly those bytes, root-owned and not writable by workers. Prints the image ID.
 set -euo pipefail
 
-base=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
+base=gascity-factory-option-c:composer-pilot-v1
+base_id=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
 fail() { printf 'build-image: %s\n' "$*" >&2; exit 1; }
 
 [[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh TAG [COMMIT]"
@@ -13,8 +14,9 @@ tag=$1
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 commit=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
 v2=infra/pilot-profile/v2
-[[ $(docker image inspect --format '{{.Id}}' "$base" 2>/dev/null) == "$base" ]] ||
-    fail "the pinned base image $base is not present locally"
+# Docker builds from a local image only by tag, so the tag must name the pinned image.
+[[ $(docker image inspect --format '{{.Id}}' "$base" 2>/dev/null) == "$base_id" ]] ||
+    fail "local tag $base is not the pinned image $base_id"
 
 context=$(mktemp -d)
 trap 'rm -rf -- "$context"' EXIT
@@ -56,6 +58,9 @@ rm -rf "$context/source"
 cd "$context"
 docker build --quiet --network none --pull=false --build-arg "BASE=$base" \
     --label "io.gascity.source-commit=$commit" -t "$tag" . >/dev/null
+layers() { docker image inspect --format '{{join .RootFS.Layers " "}}' "$1"; }
+[[ $(layers "$tag") == "$(layers "$base_id") "* && $(layers "$tag" | wc -w) == $(($(layers "$base_id" | wc -w) + 1)) ]] ||
+    fail "the image is not the pinned image plus one layer"
 # The image must hold the staged bytes, root-owned and closed to group and others for writing.
 (cd factory && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > installed.sha256
 docker run --rm -i --network none --entrypoint sh "$tag" -ec '
