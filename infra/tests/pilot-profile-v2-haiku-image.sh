@@ -42,8 +42,10 @@ inside "$haiku" '
     grep -qx "provider = \"claude\"" city-template/agents/pilot-test-author/agent.toml
     grep -qx "provider = \"claude\"" city-template/agents/pilot-implementer/agent.toml
     # The pinned CLI runs as the factory user, through the guard name the profile gives it and no other.
-    test "$(pilot-workflow/claude-guard --version)" = "$1 (Claude Code)"
-    if pilot-workflow/cursor-guard --version >/dev/null 2>&1; then exit 1; fi
+    # The guard compares the path it was started by, so it must be the full one here.
+    test "$(/opt/factory/pilot-workflow/claude-guard --version)" = "$1 (Claude Code)"
+    if refusal=$(/opt/factory/pilot-workflow/cursor-guard --version 2>&1); then exit 1; fi
+    test "$refusal" = "cursor-guard: profile launches claude through another command"
 ' "$version" || fail "the Haiku image is not what haiku-pilot-v1 needs"
 # shellcheck disable=SC2016
 inside "$composer" '
@@ -54,7 +56,7 @@ inside "$composer" '
     test ! -e pilot-workflow/claude-guard
     test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
     if grep -rq claude city-template/city.toml city-template/agents; then exit 1; fi
-    pilot-workflow/cursor-guard --version >/dev/null
+    /opt/factory/pilot-workflow/cursor-guard --version >/dev/null
 ' || fail "the default image is not the Composer image"
 
 # refused REASON SOURCE_IMAGE: the build fails for that reason and tags nothing.
