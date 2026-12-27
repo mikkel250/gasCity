@@ -348,6 +348,16 @@ class Rehearsal:
     def case_two_same_failures(self, image):
         self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
 
+    def working(self, key):
+        """Wait for the worker of `key` to start. With `hold-submit` in place it then stops short of submitting.
+
+        A gate starts within a second or two of the submission and reads the manifest and the ledger at once,
+        before the barrier. So a file that the gate must find missing is moved away while the worker is held
+        here: one moved after the submission was seen can be read first.
+        """
+        return wait(f'{key} to start work', lambda: [row for row in self.worker('work') if row['key'] == key],
+                    seconds=600)
+
     def submitted(self, key, seconds=600):
         return wait(f'{key} to be submitted',
                     lambda: [row for row in self.worker('submitted') if row['key'] == key], seconds=seconds)
@@ -359,24 +369,29 @@ class Rehearsal:
     # Tests 11 and 12, and the canaries for a missing manifest and a missing ledger.
     def case_gate_faults(self, image):
         self.start(image)
-        # The worker keeps the seat until told, so each fault is in place before the gate can judge.
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        # The worker submits only when told, so each fault is in place before a gate starts.
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         self.cook()
         # Transient: the manifest is missing for the gate's first try only.
-        self.submitted('C1/red/1')
+        self.working('C1/red/1')
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
         self.x('rm', '/tmp/lane-b/hold-seat')
         fault = wait('the first gate fault', lambda: self.stage_log('infrastructure'), seconds=180)[0]
         require(fault['check'] == 'infra:manifest' and fault['number'] == 1, f'unexpected fault: {fault}')
-        self.x('sh', '-ec', f'touch /tmp/lane-b/hold-seat; mv {RUN}/manifest.away {RUN}/manifest.json')
+        self.x('sh', '-ec', 'touch /tmp/lane-b/hold-seat /tmp/lane-b/hold-submit; '
+               f'mv {RUN}/manifest.away {RUN}/manifest.json')
         wait('the red verdict', lambda: self.ledger('verdict'), seconds=180)
         require(self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass')] and not self.held()
                 and len(self.worker('launch')) == 1 and len(self.attempts()['C1/red']) == 1,
                 f'a transient fault cost an attempt, a launch or a hold: {self.verdicts()}')
         # Persistent: the ledger is missing until the operator restores it.
+        self.working('C1/green/1')
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
         self.submitted('C1/green/1')
         head = self.tree('C1/green', 'rev-parse', 'HEAD')
-        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
         require((hold['class'], hold['check'], hold['bead'], hold['stage']) ==
@@ -490,7 +505,7 @@ class Rehearsal:
     # Tests 18 and 22: all six beads, one quality failure and one transient gate fault.
     def case_full(self, image):
         self.start(image, beads=6, script={'C3/green/1': 'undeclared'})
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         self.cook()
         first = wait('the first launch', lambda: self.ledger('launch'), seconds=300)[0]
         attempts = self.attempts()
@@ -498,8 +513,10 @@ class Rehearsal:
                 and sum(bead['status'] == 'open' for rows in attempts.values() for bead in rows) >= 11
                 and (first['bead'], first['stage']) == ('C1', 'red'),
                 'prepare did not pick the one unblocked bead among the twelve first attempts')
-        self.submitted('C1/red/1')
+        self.working('C1/red/1')
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
         self.x('rm', '/tmp/lane-b/hold-seat')
         wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)
         self.x('mv', f'{RUN}/manifest.away', f'{RUN}/manifest.json')
@@ -555,6 +572,7 @@ class Rehearsal:
         self.gc('resume')
         # Under a gate hold: the hold and the suspension persist, and nothing is judged or launched.
         green = self.submitted('C1/green/1')[0]['head']
+        # A gate that started first waits at the barrier and fails when it writes: it never creates a ledger.
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
@@ -705,6 +723,7 @@ class Rehearsal:
                 and len({(row['commit'], row['seed']) for row in judged}) == 1,
                 'the rerun did not judge the same commit with the same seed')
         self.submitted('C1/green/1')
+        # As in `restarts`: a gate already at the barrier fails when it writes to the missing ledger.
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
