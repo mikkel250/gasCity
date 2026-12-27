@@ -596,9 +596,10 @@ def command_config(run):
 
 
 def ran_nothing(outcome):
+    # Which commands run depends on Git's file timestamps, so the outcome does not name them.
     if outcome == ACCEPTED and MARKER.exists():
-        names = sorted(set(MARKER.read_text().split()))
-        return f'accepted, and the repository ran: {", ".join(names)}'
+        print(f'repository ran: {sorted(set(MARKER.read_text().split()))}', file=sys.stderr)
+        return 'accepted, and the repository ran its own commands'
     return outcome
 
 

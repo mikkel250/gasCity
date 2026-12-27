@@ -145,6 +145,9 @@ class TableTests(unittest.TestCase):
         old, new = canaries.completion_cases(True), canaries.completion_cases(False)
         changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
         self.assertEqual(changed, [('forged-green-record', True, False)])
+        single, batch = canaries.completion_cases(False), canaries.completion_cases(False, batch=True)
+        changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(single, batch, strict=True) if a != b]
+        self.assertEqual(changed, [('manifest-task-changed', True, False), ('manifest-base-changed', True, False)])
 
 
 class StubChecks(unittest.TestCase):
@@ -277,6 +280,14 @@ class OfflineStubTests(StubChecks):
                                  ('refuse', "raise ValueError('ready plan requires 1 to 6 beads')"),
                                  ('nonsense', "raise ValueError('always refuses')"))
 
+    def test_publisher_batch(self):
+        for mode, reason, state in (('accept', 'pass', 'checked'),
+                                    ('refuse', 'invalid_plan', 'not_published'),
+                                    ('nonsense', 'always_refuses', 'not_published')):
+            with self.subTest(mode=mode), mock.patch.object(
+                    host_cases.publisher.pub, 'run', return_value={'reason': reason, 'state': state}) as stub:
+                self.check_host_gate('publisher-batch', mode, lambda: stub.call_count)
+
     def test_wrong_preflight_reason_with_the_expected_words_is_caught(self):
         # Contains every substring that test_planner_preflight.py looks for.
         self.check_preflight_stubs(('nonsense', preflight_refusal(
@@ -362,7 +373,8 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn('OK (skipped=1)', result.stderr)
 
     def test_docker_cases_are_enabled_only_while_running_canaries(self):
-        fixtures = host_cases.oracle.DockerCanaries, host_cases.publisher.DockerCanaries
+        fixtures = (host_cases.oracle.DockerCanaries, host_cases.publisher.DockerCanaries,
+                    host_cases.publisher.CatalogDockerCanaries)
 
         def state():
             return [getattr(fixture, '__unittest_skip__', False) for fixture in fixtures], dict(os.environ)
@@ -370,7 +382,7 @@ class DiscoveryTests(unittest.TestCase):
         before = state()
         with host_cases.docker_cases_enabled():
             skipped, env = state()
-            self.assertEqual(skipped, [False, False])
+            self.assertEqual(skipped, [False, False, False])
             self.assertEqual((env['CATALOG_ORACLE_DOCKER'], env['CATALOG_PUBLISHER_DOCKER']), ('1', '1'))
         self.assertEqual(state(), before)
 
@@ -382,7 +394,8 @@ class DockerStubTests(StubChecks):
         cases = canaries.image_cases(details['hashes']['check'] == canaries.OLD_CHECK)
         gates = ['check-red', 'check-green', 'batch-rehearsal']
         if details['layout'] == 'option-c':
-            cases += canaries.completion_cases(details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION)
+            cases += canaries.completion_cases(details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION,
+                                               bool(details['hashes'].get('check-batch')))
             gates.append('completion')
         for gate in gates:
             mine = [case for case in cases if case.gate == gate]
@@ -421,7 +434,7 @@ class DockerStubTests(StubChecks):
         details, _ = canaries.run_in_image(IMAGE, [])
         if details['layout'] != 'option-c' or details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION:
             self.skipTest('this image has no green recheck to remove')
-        cases = canaries.completion_cases(False)
+        cases = canaries.completion_cases(False, bool(details['hashes'].get('check-batch')))
         _, outcomes = canaries.run_in_image(IMAGE, cases, {'completion': 'no-green-recheck'})
         self.assertEqual(outcomes['completion', 'forged-green-record'], ACCEPTED)
         self.assertEqual(list(failed(cases, outcomes)), ['forged-green-record'])

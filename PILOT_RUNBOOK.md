@@ -178,11 +178,15 @@ A commit submitted before the restart is still judged. An interrupted gate is re
 
 ### Gate canaries
 
-Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes, and take about five minutes:
+Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes. An image without batch gates takes about five minutes; a batch image (one with `check-batch`) takes __BATCH_TIME__:
 
 ```sh
 infra/tests/gate-canaries sha256:IMAGE_ID
 ```
+
+Each run writes a JSON receipt with the image ID, the gate hashes and every case's result, and prints its path (under `~/.local/state/gascity/gate-canaries/`; a second argument picks another file). Keep it with the install or batch record. Cases marked `[smoke test only]` are open cases of the old single-bead gate, so a `whitespace`, `help` or `quiet` run shows that the installation works and nothing about quality.
+
+On a batch image, `batch-matches-checkout` fails unless the image holds this checkout's bead judge, planner, batch programs and formulas. Run the canaries from the commit that built the image, or rebuild it.
 
 This needs the pinned Go and Gitleaks images locally, and a Python environment with [`infra/planner/requirements.txt`](infra/planner/requirements.txt) installed. Don't dispatch unless it exits 0. Exit 0 means every case behaved as recorded, including the `open` ones, which are known false passes that no gate catches yet. See the [open cases and gaps](docs/evidence/2026-12-23-gate-canaries.md). If a gate fix makes an open case fail, move that case to closed in the fix's PR.
 

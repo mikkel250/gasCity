@@ -144,8 +144,19 @@ def image_cases(old_check):
     ]
 
 
-def completion_cases(old_verification):
-    """Only Option C images verify a finished run against its launch snapshot."""
+def completion_cases(old_verification, batch=False):
+    """Only Option C images verify a finished run against its launch snapshot.
+
+    A batch image's launch snapshot also binds the manifest, so it refuses what F10 let through.
+    """
+    changed = ('exit 3: manifest changed since launch for {run} (base, task, plan hash, bead order or '
+               'another field)')
+
+    def bound(name, field):
+        if batch:
+            return Case('completion', name, changed, 'F10')
+        return Case('completion', name, f'exit 3: {field} changed since launch for {{run}}', 'F10', ACCEPTED)
+
     return [
         Case('completion', 'good-run', ACCEPTED),
         Case('completion', 'missing-snapshot', 'exit 3: missing or invalid pre-launch snapshot for {run}; '
@@ -153,8 +164,8 @@ def completion_cases(old_verification):
         Case('completion', 'main-changed', 'exit 3: main changed since launch for {run} (found {main})'),
         Case('completion', 'config-changed', 'exit 3: configuration changed since launch for {run} '
              '(expected {sha256}, found {sha256})'),
-        Case('completion', 'manifest-task-changed', 'exit 3: task changed since launch for {run}', 'F10', ACCEPTED),
-        Case('completion', 'manifest-base-changed', 'exit 3: base changed since launch for {run}', 'F10', ACCEPTED),
+        bound('manifest-task-changed', 'task'),
+        bound('manifest-base-changed', 'base'),
         Case('completion', 'forged-green-record',
              'exit 3: green gate rejected implementation worktree for {run}',
              *(('F1', ACCEPTED) if old_verification else ())),
@@ -224,7 +235,8 @@ def batch_cases():
         Case('batch-gate', 'config-command-not-run', ACCEPTED, 'F7'),
         Case('batch-gate', 'missing-manifest', f'hold infra:manifest: {no_record}'),
         Case('batch-gate', 'missing-plan', f'hold infra:manifest: {no_record}'),
-        Case('batch-gate', 'empty-plan', f'hold infra:manifest: {other_plan}'),
+        Case('batch-gate', 'empty-plan', 'hold infra:manifest: cannot read the run manifest or plan: '
+             "JSONDecodeError('Expecting value: line 1 column 1 (char 0)')"),
         Case('batch-gate', 'changed-plan', f'hold infra:manifest: {other_plan}'),
         Case('batch-gate', 'missing-ledger', f'hold infra:ledger: {no_ledger}'),
         Case('batch-gate', 'no-launch-record', 'hold infra:ledger: the ledger has no matching launch for this attempt'),
@@ -236,7 +248,9 @@ def batch_cases():
 
         Case('batch-prepare', 'good', ACCEPTED),
         Case('batch-prepare', 'hook-not-run', ACCEPTED, 'F7'),
-        Case('batch-prepare', 'config-command-not-run', ACCEPTED, 'F7'),
+        # Prepare's Git still obeys the repository's own config and attributes, which workers can write.
+        Case('batch-prepare', 'config-command-not-run', ACCEPTED, 'F7',
+             'accepted, and the repository ran its own commands'),
         Case('batch-prepare', 'nothing-ready', 'decline'),
         Case('batch-prepare', 'missing-manifest', f'refused infra:manifest: {no_record}'),
         Case('batch-prepare', 'missing-ledger', f'refused infra:ledger: {no_ledger}'),
@@ -323,6 +337,8 @@ PLANNER = 'test_planner_preflight.PlannerPreflightTests.'
 ORACLE = 'test_catalog_oracle.DockerCanaries.'
 PUBLISHER = 'test_catalog_publisher.PublisherTests.'
 PUBLISHER_DOCKER = 'test_catalog_publisher.DockerCanaries.'
+BATCH_PUBLISHER = 'test_catalog_publisher.CatalogTests.'
+BATCH_PUBLISHER_DOCKER = 'test_catalog_publisher.CatalogDockerCanaries.'
 
 HOST_CASES = [
     Case('preflight', 'good-plan', ACCEPTED, test=PLANNER + 'test_catalog_context_packs_and_stable_order'),
@@ -392,6 +408,27 @@ HOST_CASES = [
     Case('publisher', 'failing-test', 'integration_failed', test=PUBLISHER_DOCKER + 'test_integration_failure'),
     Case('publisher', 'forged-test2json', 'integration_failed', 'F9'),
     Case('publisher', 'forged-test2json-skip', 'integration_failed', 'F9'),
+
+    # A factory batch: the operator's plan and approved chain, and a lineage verdict. The verdicts
+    # are fixtures, because the host lineage verifier (gate audit A2) is not built.
+    Case('publisher-batch', 'good-chain', ACCEPTED,
+         test=BATCH_PUBLISHER + 'test_checked_batch_reports_the_operators_chain_and_plan'),
+    Case('publisher-batch', 'good-batch-sandboxed', ACCEPTED,
+         test=BATCH_PUBLISHER_DOCKER + 'test_clean_batch_offline'),
+    Case('publisher-batch', 'missing-operator-input', 'invalid_arguments; lineage_required',
+         test=BATCH_PUBLISHER + 'test_catalog_needs_every_operator_input_and_no_approved_list'),
+    Case('publisher-batch', 'wrong-or-unenforceable-plan', 'plan_mismatch; invalid_plan',
+         test=BATCH_PUBLISHER + 'test_plan_must_match_its_digest_and_be_one_the_publisher_can_enforce'),
+    Case('publisher-batch', 'forged-chain', 'invalid_approval; unapproved_history', 'F6',
+         test=BATCH_PUBLISHER + 'test_approved_chain_is_checked_and_never_inferred'),
+    Case('publisher-batch', 'failed-or-foreign-lineage', 'lineage_failed; lineage_mismatch', 'F6',
+         test=BATCH_PUBLISHER + 'test_lineage_verdict_must_pass_for_this_bundle_plan_and_commits'),
+    Case('publisher-batch', 'unplanned-or-rewritten-seed-file', 'unsupported_tree', 'F5',
+         test=BATCH_PUBLISHER + 'test_trees_hold_only_planned_files_and_leave_unowned_seed_files_alone'),
+    Case('publisher-batch', 'missing-test-file', 'incomplete_fixture', 'F2',
+         test=BATCH_PUBLISHER + 'test_tip_needs_every_beads_test_file'),
+    Case('publisher-batch', 'forged-test2json', 'integration_failed', 'F9',
+         test=BATCH_PUBLISHER_DOCKER + 'test_forged_pass_events_are_refused'),
 ]
 
 
@@ -565,11 +602,11 @@ def main(argv):
     try:
         details, _ = run_in_image(image, [])
         old_check = details['hashes']['check'] == OLD_CHECK
+        batch, batch_files = bool(details['hashes'].get('check-batch')), None
         cases = image_cases(old_check)
         if details['layout'] == 'option-c':
-            cases += completion_cases(details['hashes']['verification.sh'] == OLD_VERIFICATION)
+            cases += completion_cases(details['hashes']['verification.sh'] == OLD_VERIFICATION, batch)
         _, outcomes = run_in_image(image, [case for case in cases if case.gate != 'installed-check'])
-        batch, batch_files = bool(details['hashes'].get('check-batch')), None
         if batch:
             mine = batch_cases()
             batch_details, batch_outcomes = run_in_image(

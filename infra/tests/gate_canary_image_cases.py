@@ -530,8 +530,12 @@ exec {real} "$@"
         manifest = json.loads((self.dir / 'manifest.json').read_text())
         launch = ('profile', 'profile_schema_version', 'profile_sha256', 'provider', 'requested_model',
                   'superpowers_revision', 'run', 'config_sha256')
-        self.dispatch = {'workflow_id': 'canary-root',
-                         'pre_launch': {'main': self.base, **{key: manifest[key] for key in launch}}}
+        snapshot = {'main': self.base, **{key: manifest[key] for key in launch}}
+        # Batch images also bind the prepared manifest at launch.
+        if 'manifest_sha256' in (TOOLS / 'verification.sh').read_text():
+            snapshot.update(base=manifest['base'], task=manifest.get('task', 'whitespace'),
+                            manifest_sha256=hashlib.sha256((self.dir / 'manifest.json').read_bytes()).hexdigest())
+        self.dispatch = {'workflow_id': 'canary-root', 'pre_launch': snapshot}
         (self.dir / 'dispatch.json').write_text(json.dumps(self.dispatch))
         self.close_workflow('pass')
 
