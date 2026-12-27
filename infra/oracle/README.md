@@ -342,6 +342,12 @@ its memory limit may not answer.
 no program exists. The launcher has 30 seconds of its own to get there, which are not the case's: `benchrun` gives no
 result if it does not, and the host waits no longer than that for the line.
 
+The launcher does not start the program when it says so. It waits for `benchrun` to answer, and `benchrun` answers
+only after it has written `starting` and begun to count the case's time. So no program runs before its time is
+counted. The answer has half a second to arrive, which is less than any case's timeout. If it is late or does not
+come, the launcher starts nothing and says that, and the case has no result: it is `infra`, never a `timeout` or a
+`killed`.
+
 ### What counts against the program
 
 A case gets an outcome, and so counts for or against the tree, only on one of three kinds of evidence:
@@ -365,16 +371,26 @@ is off, and neither case content nor limits appear in the container's configurat
 the container goes with its case, nothing a case leaves reaches the next one: no process, no System V object and no
 memory.
 
-If Docker refuses to create a case container or fails to start it, or `benchrun` in it never says it is ready, the
-case is run once more in a new container. No program existed in the first one, so nothing about the candidate was
-seen. Once Docker has been asked to start `benchrun launch`, a program may have run and nothing is run again, whatever
-Docker reports about that request: a second run could replace a wrong answer with a right one. A second failure, or
-any failure after that request, ends the run as `infra`.
+If Docker made a case container and fails to start it, or `benchrun` in it never says it is ready, the case is run
+once more in a new container. No program existed in the first one, so nothing about the candidate was seen, and the
+first container is known and removed. Once Docker has been asked to start `benchrun launch`, a program may have run
+and nothing is run again, whatever Docker reports about that request: a second run could replace a wrong answer with
+a right one. A second failure, or any failure after that request, ends the run as `infra`.
 
-A `docker create` that does not answer in 15 seconds is not run again either, because Docker may still make that
-container. `docker rm -f` succeeds for a name that does not exist yet just as for a container it removed, so success
-does not show that the container is gone. The host keeps asking, for 30 seconds at most, until the create has
-answered or the removal names the container as one it removed. If neither happens the run ends as `cleanup_failed`.
+A `docker create` that fails, or that does not answer in 15 seconds, is not run again either, because Docker may still
+make that container: the client can fail after Docker has taken its request. `docker rm -f` succeeds for a name that
+does not exist yet just as for a container it removed, so success does not show that the container is gone. A create
+that did not answer gets 30 more seconds to do so, and then the container is removed once, with 30 seconds for that.
+If the create never answered and the removal did not name the container as one it removed, the run ends as
+`cleanup_failed`. A container that appears after all that is a [known limit](#a-container-that-appears-late).
+
+Before it first asks Docker for anything, every `score`, `repro` and Docker admission run removes the case and build
+containers that earlier runs left. Each such container is labelled with the process that made it
+(`org.gascity.oracle.pid`), and one is removed only if no process has that number any more. A container whose process
+exists is never touched: it belongs to a run that is going on, here or in another checkout. This takes 30 seconds at
+most and changes no verdict. What it could not list or remove, it names on stderr. It relies on every oracle run
+that uses this Docker being a process of this host: do not run the oracle against one Docker from two machines, or
+from inside a container with process numbers of its own.
 
 A container that could not be removed, or that may still appear, is always what the run reports: `cleanup_failed`
 replaces a deadline, a timeout and any other failure of the same case, and admission prints it whatever time is left.
@@ -432,6 +448,97 @@ report lists, for each tree, the failures after which a case was run again. A co
 as `cleanup_failed` even when the task's time has run out. It is an authoring tool: it reads the suite and
 prints which cases each tree failed, for whichever package it is given. Run it on a held-out package only in the
 private session that owns that package.
+
+### Troubleshooting live runs
+
+These are the rare cases the oracle does not resolve by itself, and one that was fixed and should stay fixed. Each
+has a symptom, a command that confirms it, what to do and what to keep. None of the commands prints a suite: case
+content travels on stdin and is in no container's configuration, command line or Docker event. Do not add commands
+that print a suite, a frame or a task's trees to find a fault. A failure that needs the content to explain it is
+reproduced with a synthetic suite.
+
+Two commands serve most of them. The first lists every case and build container on this Docker with the process
+that made it. The second shows what Docker did for one run's containers, by that run's process number:
+
+```sh
+docker ps -a --filter label=org.gascity.oracle.pid \
+  --format '{{.Names}}\t{{.Label "org.gascity.oracle.pid"}}\t{{.CreatedAt}}\t{{.Status}}'
+docker events --since 30m --until 0s --filter type=container --filter "label=org.gascity.oracle.pid=$pid" \
+  --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}'
+```
+
+Docker keeps only its most recent events, so the second command is run at once, or left running beside a rerun
+without `--since` and `--until`. A case container shows `create`, `attach`, `start`, `exec_create` and `exec_start`
+(the launcher), `die` with the first process's exit status, and `destroy`.
+
+#### A container that appears late
+
+- **Symptom.** A run ended as `cleanup_failed`, or admission printed `infra_error at create`, `docker_timeout at
+  create` or `cleanup_failed at remove`. Some time later the first command lists a `gascity-bench-…` or
+  `gascity-oracle-…` container, usually `Created`, that no run is using. Docker made it after the run had stopped
+  waiting for it.
+- **Confirm.** Take the process number from the listing and run `ps -o pid=,lstart=,command= -p "$pid"`. No output:
+  the run has ended and the container is left over. A process that is not an oracle run, or that started after the
+  container was created, has that number by chance, and the container is left over all the same.
+- **Do.** Nothing, if another oracle run on this Docker is coming: it removes the container before it starts, unless
+  a process has taken the number. Then, or to be rid of it now, `docker rm -f "$name"`. Never remove a container
+  whose process is an oracle run. A run that says on stderr that it `left container … alone` found one older than an
+  hour beside a process with its number: check it this way.
+- **Keep.** The listing line, `docker inspect "$name"`, and the report or verdict of the run that ended.
+
+#### An `infra` result that names no stage, or one that explains nothing
+
+- **Symptom.** `score` or `repro` printed `infra`: they never print the stage, and for a suite outside
+  `benchmark/dev` no reason either. Or admission printed `the oracle gave no result (infra_error)` with no `at …`,
+  which is a container whose `benchrun` ended without a result after its program was to start.
+- **Confirm.** Run the events command with the run's process number. The last container shows how far it got: no
+  `start` is a create or start failure, `start` with no `exec_start` is the launch, and a `die` gives `benchrun`'s
+  exit status (`2` is `benchrun` giving up, `137` a kill). A `die` with status `2` about half a second after
+  `exec_start` is the launcher that was [not answered in time](#a-program-that-runs-before-its-time-is-counted).
+- **Do.** Run it again, alone, with the events command running beside it. A failure that does not come back was the
+  host or Docker under load. One that comes back with the same events is a fault in the oracle: report it.
+- **Keep.** The verdict or report, the events for that run, `uptime`, and `docker version`.
+
+#### Docker stalls
+
+- **Symptom.** `docker_timeout` from `score`, or from admission with a stage: `create` and `inspect` have 15 seconds,
+  `start`, `launch` and `launcher` have 30. In a task's report, `retried` lists the stalls at `start` that a second
+  container got past. A build that stalls is `build_timeout`.
+- **Confirm.** The events show a gap of that length where the other containers of the run take a fraction of a
+  second. `time docker version` shows whether Docker answers now, and `uptime` what the host is doing. Other lanes
+  share this Docker.
+- **Do.** Wait for the load to end and run it again alone. One stall in a run is the host. Stalls in a run that has
+  the machine to itself are worth reporting, with the stage.
+- **Keep.** The report with its `retried`, the events, `uptime` before and after, and the time of the stall.
+
+#### `admit.py` was killed and left a container
+
+- **Symptom.** `admit.py` was ended from outside, by `timeout`, a closed terminal or `kill`: it has no handler for
+  those signals, and nothing in it runs afterwards. A case or build container of its last step is still there, and
+  so are its directories `gascity-bench-…` and `gascity-bench-git-…` in the temporary directory. `bench.py` does
+  handle those signals and removes its container. No run of either can do anything about `kill -9`.
+- **Confirm.** The first command lists the container with that `admit.py`'s process number, and `ps -p "$pid"` finds
+  no such process.
+- **Do.** The next oracle run removes the container, or `docker rm -f "$name"` does. Nothing removes the
+  directories. Find them with `ls -ld "${TMPDIR:-/tmp}"/gascity-bench-*`, and remove those older than every oracle
+  run that is going on, with `rm -rf`. Do not read or copy them: they hold a task's trees.
+- **Keep.** The listing line, the signal and what sent it, and the report if one was printed.
+
+#### A program that runs before its time is counted
+
+This was a fault and is fixed. The launcher used to start the program as soon as it had said `starting`. If
+`benchrun`'s first process was kept off the CPU just then, the program could run for longer than its timeout, end,
+and pass. The launcher now waits for that process to [answer](#how-cases-run).
+
+- **Sign that it is back.** A case passes, or gets any outcome but `timeout`, and its container ran for longer than
+  the case's `timeout_seconds`: in the events, more than that between `exec_start` and `die`, with two seconds to
+  spare. It would show under heavy load and not otherwise.
+- **Confirm.** `BENCH_ORACLE_DOCKER=1 python3 -B -m unittest
+  infra.tests.test_bench_oracle.Runner.test_no_program_runs_before_its_time_is_counted` holds the first process up
+  at both points and fails if a program gets an answer.
+- **What the fix costs.** Under load the answer can be late. The case is then `infra` with no stage, as above, and
+  the events show the `die` half a second after `exec_start`. Run it again alone.
+- **Keep.** The events for the run, the case's `timeout_seconds`, the outcome, and `uptime`.
 
 ## Synthetic canaries
 
