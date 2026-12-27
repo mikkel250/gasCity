@@ -1588,6 +1588,10 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                       section)
         self.assertIn('restart-after-rate-limit/same-account-cursor', section)
         self.assertIn('Without a valid record for its `--provider` the script reads no quota', section)
+        # Every command the script sends the factory is named, with what a failed reload means.
+        self.assertIn('`cursor-guard status`, `cursor-guard clear`, `gc resume --json` and `gc reload --json`', section)
+        self.assertIn('After a successful resume it runs `gc reload` once', section)
+        self.assertIn('the resume stands', section)
         # The rules Part 4 does not ask for are named as this script's own choices.
         self.assertIn('**Rules beyond Part 4:**', section)
         self.assertIn('Each can only leave a hold with the owner', section)
