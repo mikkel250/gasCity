@@ -244,6 +244,94 @@ fixture test that hung is listed under `tests.not_run`.
 Both refuse the same bundle problems as the evaluator (`invalid_bundle`,
 `sha_mismatch`, `not_descendant`, `no_change`, `unsupported_tree`).
 
+## Benchmark oracle
+
+`bench.py` scores a candidate against a benchmark task's suite (Phase 2 design, section 2.6). `catalog.py` above is
+unchanged and still scores the Catalog batch; `bench.py` reuses its bundle import, tree checks, build sandbox and
+pinned image. The same rules apply to the base SHA, the suite digest and the Docker daemon.
+
+```sh
+python3 -I infra/oracle/bench.py score --suite-sha256 "$approved_suite_sha256" \
+  "$bundle" "$suite" "$trusted_base_sha" "$candidate_sha"
+python3 -I infra/oracle/bench.py score --reveal dev --suite-sha256 "$suite_sha256" \
+  "$bundle" benchmark/dev/D2/suite.json "$trusted_base_sha" "$candidate_sha"
+```
+
+The suite format is in [`benchmark/README.md`](../../benchmark/README.md#suite-format): up to 200 cases and 16 MiB,
+with large input from a generator and large output given as a hash. Each case names its requirements and may set
+`memory_mib` (at most 256) and `timeout_seconds` (at most 120, default 10).
+
+### What a verdict holds
+
+`score` prints one JSON object on stdout and nothing on stderr. It exits 0 for `pass`, 1 for `fail` and 3 for `infra`.
+
+| Suite | Verdict |
+|---|---|
+| anywhere outside this checkout | `schema`, `result`, `image`, and the hashes known so far: `base`, `candidate`, `suite_sha256`, `tree`, `base_tree` |
+| inside `benchmark/dev`, with `--reveal dev` | the same, plus `reason`, `total`, `passed`, `requirements` (passed and total for each), `cases` (the outcome of each) and, after a pass, `base_built` and `base_passed` |
+
+Where the suite file is decides this, not the flag. `--reveal dev` with a suite outside `benchmark/dev` is refused,
+and a suite elsewhere in the checkout is refused either way. A suite outside the checkout must be owned by the
+operator with mode `0600`. For such a suite no path prints a case, a count, a requirement or a reason: not a bad
+argument, a malformed suite, a failed build, a Docker failure, a Python error or a stop signal. A stopped run prints
+an `infra` verdict and removes its container. `fail` means the candidate did not build or did not pass every case;
+`infra` means there is no answer, and the run can be repeated.
+
+Do not time a held-out run to learn about its suite: every case runs whatever the earlier ones did, but a run still
+takes as long as its cases take. Keep the verdict and discard everything else.
+
+A task passes only if every case passes. The counts for each requirement are diagnostic. A case's outcome is `pass`
+or the first of these that applies:
+
+| Outcome | Meaning | Reason for the run |
+|---|---|---|
+| `not_started` | the program could not be started | `case_not_started` |
+| `timeout` | it ran past the case's `timeout_seconds` | `case_timeout` |
+| `output_limit` | it wrote more than 256 MiB | `case_output_limit` |
+| `killed`, `memory` | a signal ended it. `memory` if the case has `memory_mib` and the kernel ended a process in the container for lack of memory | `case_killed`, `case_memory_limit` |
+| `open_pipes` | it exited and left a process holding its output open | `case_open_pipes` |
+| `exit`, `stdout`, `stderr` | it finished, and this is the first of the three that differs | `case_mismatch` |
+| `memory` | it finished with the right answer and a peak resident size above `memory_mib` | `case_memory_limit` |
+
+When cases fail in different ways, `reason` is the first of `case_mismatch`, `case_memory_limit`,
+`case_output_limit`, `case_timeout`, `case_killed`, `case_open_pipes`, `case_not_started` that applies, so it does not
+depend on case order. Bundle and build problems keep the reasons `catalog.py` gives them.
+
+After a candidate passes, the base is built and run against the same suite, as in `catalog.py`. A wrong answer or a
+broken memory limit from the base shows that the suite tells the two apart. Otherwise the verdict is `infra`
+(`suite_not_discriminating` or `base_inconclusive`). There is no `--expect-base-pass`: a refactor task's suite
+separates the base by `memory_mib`.
+
+### How cases run
+
+The host expands generated input and keeps every expected output, case name, requirement and memory limit. One
+container per tree receives the compiled program and `benchrun` (built from `benchrun.go` in the build sandbox) on a
+read-only mount, and the arguments, timeout and input of each case as a framed stream on stdin. `benchrun` runs each
+case as a separate process, kills whatever the case left behind, and reports the exit status, the SHA-256 and length
+of each output stream, and the peak resident size. The host compares. Both directions carry a SHA-256, so a stream
+that Docker cut short is `infra`, not an answer.
+
+The case container has no network, no writable directory, no shared memory and no message queues, runs as an
+unprivileged user with every capability dropped, and has 512 MiB of memory, one CPU and 128 processes. A program
+cannot keep its input in a file, so `memory_mib` measures what it holds. Docker logging is off, and neither case
+content nor limits appear in the container's configuration.
+
+### Reviewer reproductions
+
+`repro` serves the sandbox interface of the reviewer runner (`infra/reviewer/repro.py`): it reads a request with the
+cases a reviewer claims and prints `match` or `differ` for each. Those cases come from the reviewer, not from a suite.
+
+```sh
+python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate_sha" < request.json
+```
+
+### Admission
+
+`benchmark/admit.py` builds and tests each tree of a task package in its own sandbox and runs every case through
+`bench.py`'s runner and comparison, as a library. It is an authoring tool: it reads the suite and prints which cases
+each tree failed, for whichever package it is given. Run it on a held-out package only in the private session that
+owns that package.
+
 ## Synthetic canaries
 
 ```sh
@@ -251,7 +339,11 @@ CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_c
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_export.py -v
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_suite.py -v
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_diagnostics.py -v
+BENCH_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_bench_oracle.py -v
 ```
+
+The benchmark oracle's canaries take about ten minutes with Docker. Without it they still test the suite reader, the
+generator, the verdicts for refused input and, if Go is installed, `benchrun` on the host.
 
 The suite tests generate a suite for each test in a temporary directory and never
 use the real one. With Docker they take about ten minutes; without it they still
