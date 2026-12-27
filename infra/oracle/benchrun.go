@@ -3,7 +3,8 @@
 // Expected output, case names and requirements stay with bench.py on the host,
 // which compares what this reports.
 //
-// Usage: benchrun PROGRAM. Standard input is a sequence of frames:
+// Usage: benchrun, started in the directory that holds the program as
+// ./program. Standard input is a sequence of frames:
 //
 //	{"args":[...],"timeout_seconds":N,"stdin_bytes":M}\n
 //	M bytes of input for the program
@@ -35,6 +36,9 @@ const (
 	// outputLimit ends a case whose output is absurdly large.
 	outputLimit = 256 * 1024 * 1024
 	headerLimit = 1024 * 1024
+	// programName is the program under test, in benchrun's working directory.
+	// It is fixed so that nothing benchrun is given can choose what it runs.
+	programName = "program"
 )
 
 type request struct {
@@ -99,7 +103,7 @@ func readRequest(in *bufio.Reader) ([]byte, request, error) {
 }
 
 // runCase runs the program once. It always consumes the whole frame, so the next one starts in the right place.
-func runCase(program string, header []byte, req request, in *bufio.Reader) (result, error) {
+func runCase(header []byte, req request, in *bufio.Reader) (result, error) {
 	var res result
 	digest := sha256.New()
 	digest.Write(header)
@@ -107,7 +111,7 @@ func runCase(program string, header []byte, req request, in *bufio.Reader) (resu
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(req.Timeout)*time.Second)
 	defer cancel()
 	stdout, stderr := newCapture(), newCapture()
-	cmd := exec.CommandContext(ctx, program, req.Args...)
+	cmd := exec.CommandContext(ctx, "./"+programName, req.Args...)
 	// A process group of its own, so that a timeout also reaches descendants.
 	// WaitDelay bounds the wait for pipes a descendant still holds after the program exits.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -120,7 +124,6 @@ func runCase(program string, header []byte, req request, in *bufio.Reader) (resu
 		return err
 	}
 	cmd.Env = []string{} // the program must not depend on its environment
-	cmd.Dir = "/"
 	// The input is not an *os.File, so the program reads it from a pipe it cannot rewind.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, stdout, stderr
 	err := cmd.Run()
@@ -178,7 +181,7 @@ func endStragglers() {
 	}
 }
 
-func run(program string, in *bufio.Reader, out io.Writer) error {
+func run(in *bufio.Reader, out io.Writer) error {
 	sent := sha256.New()
 	out = io.MultiWriter(out, sent)
 	for {
@@ -189,7 +192,7 @@ func run(program string, in *bufio.Reader, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		res, err := runCase(program, header, req, in)
+		res, err := runCase(header, req, in)
 		if err != nil {
 			return err
 		}
@@ -206,11 +209,11 @@ func run(program string, in *bufio.Reader, out io.Writer) error {
 }
 
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: benchrun PROGRAM")
+	if len(os.Args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: benchrun, in the directory that holds ./program")
 		os.Exit(2)
 	}
-	if err := run(os.Args[1], bufio.NewReaderSize(os.Stdin, headerLimit), os.Stdout); err != nil {
+	if err := run(bufio.NewReaderSize(os.Stdin, headerLimit), os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, "benchrun:", err)
 		os.Exit(2)
 	}

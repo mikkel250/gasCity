@@ -299,12 +299,13 @@ def case_container(request, mount, seconds):
         '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
         # Docker mounts /dev/mqueue writable even with --ipc none.
         '--ulimit', 'msgqueue=0',
-        '--log-driver', 'none', '--mount', bind.getvalue(), '--entrypoint', '/oracle/benchrun',
+        # benchrun runs ./program, from the directory both are mounted in.
+        '--log-driver', 'none', '--mount', bind.getvalue(), '--workdir', '/oracle', '--entrypoint', '/oracle/benchrun',
     ]
     # Docker otherwise injects proxies from the operator's client config.
     for key in PROXIES:
         command.extend(['--env', f'{key}=', '--env', f'{key.lower()}='])
-    command.extend([IMAGE, '/oracle/program'])
+    command.append(IMAGE)
     try:
         # Finish the create request before handling a stop signal, so cleanup
         # can see the resulting container even if the operator interrupted us.

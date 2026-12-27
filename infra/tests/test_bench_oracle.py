@@ -477,14 +477,16 @@ class Runner(unittest.TestCase):
                        env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'}, cwd=cls.temp.name)
 
     def run_cases(self, script, *cases, damage=None):
-        program = Path(self.temp.name) / f'program-{uuid.uuid4().hex}'
-        program.write_text('#!/bin/sh\n' + script)
-        program.chmod(0o700)
+        # benchrun runs ./program and nothing else.
+        directory = Path(self.temp.name) / uuid.uuid4().hex
+        directory.mkdir()
+        (directory / 'program').write_text('#!/bin/sh\n' + script)
+        (directory / 'program').chmod(0o700)
         cases = bench.parse_suite(suite_bytes(*cases))
         request = io.BytesIO()
         bench.write_request(cases, request)
         frames = damage(request.getvalue()) if damage else request.getvalue()
-        done = subprocess.run([str(self.runner), str(program)], input=frames, capture_output=True, timeout=120)
+        done = subprocess.run([str(self.runner)], cwd=directory, input=frames, capture_output=True, timeout=120)
         return cases, done
 
     def outcomes(self, script, *cases):
@@ -528,9 +530,14 @@ class Runner(unittest.TestCase):
         cases = bench.parse_suite(suite_bytes(case('one')))
         request = io.BytesIO()
         bench.write_request(cases, request)
-        done = subprocess.run([str(self.runner), str(Path(self.temp.name) / 'absent')], input=request.getvalue(),
-                              capture_output=True, timeout=60)
-        self.assertEqual(bench.outcome(cases[0], bench.parse_results(done.stdout, 1)[0], False), 'not_started')
+        with tempfile.TemporaryDirectory() as empty:
+            done = subprocess.run([str(self.runner)], cwd=empty, input=request.getvalue(),
+                                  capture_output=True, timeout=60)
+            self.assertEqual(bench.outcome(cases[0], bench.parse_results(done.stdout, 1)[0], False), 'not_started')
+            # The program is not something an argument can choose.
+            chosen = subprocess.run([str(self.runner), '/bin/cat'], cwd=empty, input=request.getvalue(),
+                                    capture_output=True, timeout=60)
+            self.assertEqual((chosen.returncode, chosen.stdout), (2, b''))
 
     def test_damaged_input_is_never_an_answer(self):
         def flip(frames):
@@ -777,7 +784,7 @@ class DockerCanaries(unittest.TestCase):
             '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--user', '65534:65534',
             '--pids-limit', '128', '--memory', '512m', '--memory-swap', '512m', '--cpus', '1',
             '--ulimit', 'msgqueue=0', '--log-driver', 'none',
-            '--mount', '*', '--entrypoint', '/oracle/benchrun', *proxies, bench.IMAGE, '/oracle/program'])
+            '--mount', '*', '--workdir', '/oracle', '--entrypoint', '/oracle/benchrun', *proxies, bench.IMAGE])
 
     def test_a_program_cannot_keep_its_input_in_a_file(self):
         gen = {'repeat': 3000, 'seed': 5, 'block': ['{t} RECV AB-{r%900+100} {i}']}
