@@ -81,7 +81,7 @@ def build_inputs(work, dependencies):
     """Everything a case mounts read-only: the programs under test, reference changes, packs and the formula."""
     # A copy, so an edit in the checkout cannot change or unmount a program under a running case.
     for name in ('experimental/cursor-guard', 'pilot-workflow/batch-stage', 'tests/catalog-batch/lane-b-worker',
-                 'tests/catalog-batch/lane-b-judge'):
+                 'tests/catalog-batch/lane-b-judge', 'tests/catalog-batch/lane-b-git'):
         shutil.copy2(ROOT / 'infra' / name, work / Path(name).name)
     for name in ('bead_judge', 'planner'):
         shutil.copytree(ROOT / 'infra' / name, work / name, ignore=shutil.ignore_patterns('__pycache__'))
@@ -105,7 +105,7 @@ def build_inputs(work, dependencies):
         packs = json.loads(command(sys.executable, str(planner / 'preflight.py'), '--checkout', checkout,
                                    str(planner / 'catalog-batch.json')))
     render = runpy.run_path(str(HERE / 'formula.py'))['render']
-    for count, selection in ((1, {'bead': 'C1'}), (3, {'through': 'C3'}), (6, {})):
+    for count, selection in ((1, {'bead': 'C1'}), (6, {})):
         # The rehearsal topology, with batch-stage paths, its gate, and a two-attempt budget.
         text = render(packs, **selection)
         for old, new in (('/factory/catalog-rehearsals/{{run}}/', '/factory/pilot-runs/{{run}}/'),
@@ -150,9 +150,10 @@ class Rehearsal:
             (self.work / f'formula-{beads}.toml', '/rehearsal/formula.toml'),
         ]
         if slow_judge:
-            # The real judging module still gives every verdict; lane-b-judge only delays its start.
+            # The real judging module still gives every verdict; the fixtures only hold it and its git back.
             binds[2:3] = [(self.work / 'bead_judge', '/opt/factory/judge-under-test/bead_judge'),
                           (self.work / 'planner', '/opt/factory/judge-under-test/planner'),
+                          (self.work / 'lane-b-git', '/opt/factory/judge-under-test/bin/git'),
                           (self.work / 'lane-b-judge', '/opt/factory/bead_judge/judge.py')]
         mounts = [arg for path, target in binds
                   for arg in ('--mount', f'type=bind,source={path},target={target},readonly')]
@@ -236,6 +237,11 @@ class Rehearsal:
     def running(self, pid):
         return self.x('sh', '-c', 'test -d "/proc/$1" && echo yes || echo no', '_', str(pid)) == 'yes'
 
+    def alive(self, process):
+        """Whether the process with this PID and start time exists. A reused PID is another process."""
+        stat = self.x('sh', '-c', 'cat "/proc/$1/stat" 2>/dev/null || true', '_', str(process['pid']))
+        return bool(stat) and stat.rpartition(')')[2].split()[19] == process['start']
+
     def beads(self):
         rows = self.gc('bd', 'list', '--all', '--limit', '0')
         return [b for b in rows if b['id'] == self.root or meta(b, 'root_bead_id') == self.root]
@@ -266,8 +272,10 @@ class Rehearsal:
         return self.x('git', '-C', f'{RUN}/{path}', *args)
 
     def save_evidence(self):
-        for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/stage.log', 'stage.log'),
-                             ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'), (f'{GUARD_STATE}/.', 'guard')):
+        # Some cases move the ledger away for a while, and a case can fail then: whichever name exists is kept.
+        for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/ledger.away', 'ledger.away'),
+                             (f'{RUN}/stage.log', 'stage.log'), ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'),
+                             ('/tmp/lane-b/judge.jsonl', 'judge.jsonl'), (f'{GUARD_STATE}/.', 'guard')):
             subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
                            capture_output=True, timeout=60)
         try:
@@ -348,6 +356,16 @@ class Rehearsal:
     def case_two_same_failures(self, image):
         self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
 
+    def working(self, key):
+        """Wait for the worker of `key` to start. With `hold-submit` in place it then stops short of submitting.
+
+        A gate starts within a second or two of the submission and reads the manifest and the ledger at once,
+        before the barrier. So a file that the gate must find missing is moved away while the worker is held
+        here: one moved after the submission was seen can be read first.
+        """
+        return wait(f'{key} to start work', lambda: [row for row in self.worker('work') if row['key'] == key],
+                    seconds=600)
+
     def submitted(self, key, seconds=600):
         return wait(f'{key} to be submitted',
                     lambda: [row for row in self.worker('submitted') if row['key'] == key], seconds=seconds)
@@ -359,24 +377,29 @@ class Rehearsal:
     # Tests 11 and 12, and the canaries for a missing manifest and a missing ledger.
     def case_gate_faults(self, image):
         self.start(image)
-        # The worker keeps the seat until told, so each fault is in place before the gate can judge.
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        # The worker submits only when told, so each fault is in place before a gate starts.
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         self.cook()
         # Transient: the manifest is missing for the gate's first try only.
-        self.submitted('C1/red/1')
+        self.working('C1/red/1')
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
         self.x('rm', '/tmp/lane-b/hold-seat')
         fault = wait('the first gate fault', lambda: self.stage_log('infrastructure'), seconds=180)[0]
         require(fault['check'] == 'infra:manifest' and fault['number'] == 1, f'unexpected fault: {fault}')
-        self.x('sh', '-ec', f'touch /tmp/lane-b/hold-seat; mv {RUN}/manifest.away {RUN}/manifest.json')
+        self.x('sh', '-ec', 'touch /tmp/lane-b/hold-seat /tmp/lane-b/hold-submit; '
+               f'mv {RUN}/manifest.away {RUN}/manifest.json')
         wait('the red verdict', lambda: self.ledger('verdict'), seconds=180)
         require(self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass')] and not self.held()
                 and len(self.worker('launch')) == 1 and len(self.attempts()['C1/red']) == 1,
                 f'a transient fault cost an attempt, a launch or a hold: {self.verdicts()}')
         # Persistent: the ledger is missing until the operator restores it.
+        self.working('C1/green/1')
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
         self.submitted('C1/green/1')
         head = self.tree('C1/green', 'rev-parse', 'HEAD')
-        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
         require((hold['class'], hold['check'], hold['bead'], hold['stage']) ==
@@ -490,7 +513,7 @@ class Rehearsal:
     # Tests 18 and 22: all six beads, one quality failure and one transient gate fault.
     def case_full(self, image):
         self.start(image, beads=6, script={'C3/green/1': 'undeclared'})
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         self.cook()
         first = wait('the first launch', lambda: self.ledger('launch'), seconds=300)[0]
         attempts = self.attempts()
@@ -498,8 +521,10 @@ class Rehearsal:
                 and sum(bead['status'] == 'open' for rows in attempts.values() for bead in rows) >= 11
                 and (first['bead'], first['stage']) == ('C1', 'red'),
                 'prepare did not pick the one unblocked bead among the twelve first attempts')
-        self.submitted('C1/red/1')
+        self.working('C1/red/1')
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
         self.x('rm', '/tmp/lane-b/hold-seat')
         wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)
         self.x('mv', f'{RUN}/manifest.away', f'{RUN}/manifest.json')
@@ -555,6 +580,7 @@ class Rehearsal:
         self.gc('resume')
         # Under a gate hold: the hold and the suspension persist, and nothing is judged or launched.
         green = self.submitted('C1/green/1')[0]['head']
+        # A gate that started first waits at the barrier and fails when it writes: it never creates a ledger.
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
@@ -653,15 +679,19 @@ class Rehearsal:
         require(len(found) == 1, f'expected one active dispatcher session, found {found}')
         return found[0]['id']
 
-    def stop_dispatcher(self, stops, suspended=False):
+    def stop_dispatcher(self, stops, suspended=False, judging=None):
         """Stop the dispatcher session natively under a running gate. The gate must outlive it, then leave.
 
         A gate that holds has just suspended the city, and Gas City then stops the dispatcher itself within
         seconds. With suspended=True that stop may come first; it is a native stop too.
+        `judging` is lane-b-git's record of the real judge and of the command it is waiting for.
         """
         gate = self.stage_log('gate-start')[-1]
+        judges = [judging['judge'], judging['descendant']] if judging else []
         try:
             require(self.running(gate['pid']) and self.running(gate['parent']), 'no gate is running under a dispatcher')
+            require(all(self.alive(process) for process in judges),
+                    f'the judge or its command ended before the stop: {judging}')
             self.gc('session', 'kill', self.dispatcher())
             stopper = 'the driver'
         except (Failure, subprocess.CalledProcessError):
@@ -672,11 +702,23 @@ class Rehearsal:
             print(f'{self.case}: the dispatcher was stopped under the hold by {stopper}', flush=True)
         wait('the gate to leave after its dispatcher', lambda: len(self.stage_log('gate-orphan-exit')) >= stops,
              seconds=60)
-        require(self.x('sh', '-c', 'pgrep -f "[b]ead_judge/judge.py" || true') == ''
-                and not self.running(gate['pid']) and not self.running(gate['parent'])
-                and self.stage_log('gate-orphan-exit')[-1]['pid'] == gate['pid'],
-                'the gate, its dispatcher or its judge survived the stop')
+        require(self.stage_log('gate-orphan-exit')[-1]['pid'] == gate['pid'], 'another gate left, not this one')
+        # The gate writes that row and then exits, so it may still be seen for a moment.
+        try:
+            wait('the processes to go', lambda: not (self.stray_judges(gate) or self.running(gate['pid'])
+                                                     or self.running(gate['parent'])
+                                                     or any(self.alive(process) for process in judges)),
+                 seconds=15, interval=.5)
+        except Failure:
+            raise Failure(f'the gate, its dispatcher, its judge or the judge\'s command survived the stop: {gate} '
+                          f'{judging} {self.stray_judges(gate)}') from None
         return gate
+
+    def stray_judges(self, gate):
+        """Judge processes that are not the child of another gate, so this gate's own or an orphan."""
+        others = {str(row['pid']) for row in self.stage_log('gate-start')} - {str(gate['pid'])}
+        rows = self.x('ps', '-e', '-o', 'pid=,ppid=,args=').splitlines()
+        return [row for row in rows if 'bead_judge/judge.py' in row and row.split()[1] not in others]
 
     # Test 19: native stops of the dispatcher session at the barrier, during judging and during a hold poll.
     def case_dispatcher_stops(self, image):
@@ -693,11 +735,26 @@ class Rehearsal:
                          and row['event'] in ('barrier-pass', 'judging', 'verdict')],
                 'the rerun was not the same attempt, or the stopped gate went past the barrier')
         self.x('rm', '/tmp/lane-b/hold-seat')
-        wait('judging to begin', lambda: self.stage_log('judging'), seconds=420)
-        self.stop_dispatcher(2)
-        require(not self.ledger('verdict'), 'a verdict was written by a stopped gate')
+        # The `judging` row precedes the judge. This record is written under the real judge, by a command that
+        # it started in another session and is now waiting for (lane-b-git; the judge allows it 30 s).
+        judging = wait('the real judge to start a command', lambda: self.lines('/tmp/lane-b/judge.jsonl'),
+                       seconds=420, interval=.5)[0]
+        self.x('touch', '/tmp/lane-b/judge-hold')  # The rerun's judge starts only once this one is seen gone.
+        stopped = self.stop_dispatcher(2, judging=judging)
+        print(f'{self.case}: stopped while judging: judge {judging["judge"]}, its command {judging["descendant"]}',
+              flush=True)
+        require(judging['judge']['parent'] == stopped['pid']
+                and judging['descendant']['parent'] == judging['judge']['pid']
+                and judging['command'][:3] == ['/usr/bin/python3', '-I',
+                                               '/opt/factory/judge-under-test/bead_judge/judge.py']
+                and judging['sessions'][0] != judging['sessions'][1],
+                f'not the real judge under the stopped gate, with a command in another session: {judging}')
+        require(not self.ledger('verdict') and len(self.lines('/tmp/lane-b/judge.jsonl')) == 1
+                and not [row for row in self.stage_log() if row['pid'] == stopped['pid']
+                         and (row['event'] == 'verdict' or row.get('check') == 'infra:timeout')],
+                'a verdict was written by a stopped gate, the command timed out first, or the rerun judged already')
         self.x('touch', '/tmp/lane-b/hold-seat')
-        self.x('rm', '/tmp/lane-b/judge-wait')
+        self.x('rm', '/tmp/lane-b/judge-wait', '/tmp/lane-b/judge-hold')
         self.await_verdicts(1)
         self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass')])
         judged = self.stage_log('judging')
@@ -705,6 +762,7 @@ class Rehearsal:
                 and len({(row['commit'], row['seed']) for row in judged}) == 1,
                 'the rerun did not judge the same commit with the same seed')
         self.submitted('C1/green/1')
+        # As in `restarts`: a gate already at the barrier fails when it writes to the missing ledger.
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
@@ -716,7 +774,8 @@ class Rehearsal:
         self.clear_and_resume(hold, 'rehearsal: ledger restored')
         self.finished('pass', seconds=900)
         self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
-        require(self.x('sh', '-c', 'pgrep -f "[b]atch-stage gate" || true') == '', 'a gate outlived the workflow')
+        wait('the last gate to go', lambda: self.x('sh', '-c', 'pgrep -f "[b]atch-stage gate" || true') == '',
+             seconds=15, interval=.5)
 
     # Test 20: the guard is SIGKILLed after writing its hold, before it empties the tree; a descendant survives.
     def case_guard_killed(self, image):
@@ -732,6 +791,8 @@ class Rehearsal:
         with beside as (reservation, head):
             killed = wait('the survivor to kill the guard', lambda: self.worker('guard-killed'), seconds=60)[0]
             hold = wait('the guard hold', self.held, seconds=30)
+            # The survivor records the kill as it sends it, so the guard may still be seen for a moment.
+            wait('the killed guard to go', lambda: not self.running(killed['guard']), seconds=15, interval=.5)
             require(hold['reaped_all'] is False and hold['class'] in ('reservation', 'worker_wall_time_exceeded')
                     and hold['id'] == reservation['id'] and not self.marker('inflight')
                     and not self.running(killed['guard']) and self.running(killed['pid']),
