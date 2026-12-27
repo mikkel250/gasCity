@@ -1,0 +1,38 @@
+#!/bin/bash
+# The single-bead pilot fixture as Claude Code. Offline: never invokes a model.
+# Mount it as /opt/claude/claude, so Gas City sees the process name `claude`, and the pilot
+# fixture as /opt/guard-fixtures/cursor-agent-pilot-fixture.
+set -euo pipefail
+if [[ $# == 1 ]]; then
+    case "$1" in
+        --version) echo offline-claude-pilot-fixture; exit 0 ;;
+        --help) exit 0 ;;
+    esac
+fi
+settings=
+for ((i = 1; i < $#; i++)); do
+    if [[ ${!i} == --settings ]]; then j=$((i + 1)); settings=${!j}; fi
+done
+# How it was started: flags and the pinned model and effort only, never the prompt or a session ID.
+# Credential variables by name, never by value.
+jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm")" \
+    --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)$' | paste -sd ' ' - || true)" \
+    --arg effort "${CLAUDE_CODE_EFFORT_LEVEL-unset}" --args \
+    '{role: $role, comm: $comm, credentials: ($credentials | split(" ")), effort_variable: $effort,
+      argv: ($ARGS.positional | map(if test("^(--model|--effort|--dangerously-skip-permissions|--permission-mode|claude-[a-z0-9-]+|low|medium|high|xhigh|max)$") then . else "[omitted]" end))}' \
+    -- "$@" >> /tmp/lane-b/claude-launches.jsonl
+# The pilot fixture reports a Cursor session-start hook through `gc prime`.
+# Claude Code runs the SessionStart hooks from --settings instead.
+gc() {
+    if [[ ${3:-} == prime ]]; then
+        cat >/dev/null
+        [[ -n $settings ]] || return 0
+        jq -r '.hooks.SessionStart[]?.hooks[]?.command' "$settings" | while IFS= read -r hook; do
+            printf '{"hook_event_name":"SessionStart","source":"startup"}\n' | sh -c "$hook"
+        done
+    else
+        command gc "$@"
+    fi
+}
+# shellcheck source=/dev/null
+source /opt/guard-fixtures/cursor-agent-pilot-fixture

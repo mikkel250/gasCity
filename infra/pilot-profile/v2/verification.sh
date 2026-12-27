@@ -31,6 +31,9 @@ config_hash() (
     for file in "${formulas[@]}"; do
         files+=("$gate_pack/formulas/$file.formula.toml")
     done
+    # The guard under the name the active profile launches it by, when that is not cursor-guard.
+    file=$(jq -er '.provider.command | select(type == "string" and startswith("/"))' "$profile_path") || return 1
+    [[ $file == "$tools/cursor-guard" ]] || files+=("$file")
     # The judging module is hashed whole, so a file added to it later cannot go unnoticed.
     stray=$(find "${judging[@]}" ! -type f ! -type d -print -quit) || return 1
     [[ -z $stray ]] || { printf 'invalid config input: %s\n' "$stray" >&2; return 1; }
