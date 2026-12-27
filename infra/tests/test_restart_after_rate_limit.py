@@ -47,7 +47,7 @@ PLIST = REPO / 'infra/operator/restart-after-rate-limit.plist.example'
 NOW = 1_800_000_000  # An arbitrary fixed clock; every pass is told the time.
 HOUR = 3600
 YEAR_2099 = 4_070_908_800  # A reset time for batch.py's readers, which compare it with the real clock.
-TODAYS_GUARD = object()  # marker(): record the provider the way today's guard does.
+FROM_CLI = object()  # marker(): record the provider the way the guard does, from the CLI it ran.
 
 DRIVER = '''
 import importlib.util, sys
@@ -141,17 +141,19 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         text = utc(checked) if isinstance(checked, int) else checked
         (self.state_dir / f'same-account-{provider}').write_text(text + '\n')
 
-    def marker(self, name='hold', kind='cli_exit_failure', provider=TODAYS_GUARD, task='C1', reaped_all=True,
-               incarnation=None, deadline=100, at=NOW - 60):
+    def marker(self, name='hold', kind='cli_exit_failure', cli='cursor', provider=FROM_CLI, task='C1',
+               reaped_all=True, incarnation=None, deadline=100, at=NOW - 60):
         """Publish a guard marker with the fields the real guard records, and return its incident ID.
 
-        Unless a test names one, the provider is what today's guard writes: 'cursor' on
-        every CLI exit and null otherwise. 'claude' is what a two-CLI guard (H3) would write.
+        `cli` is the CLI the profile names, which the guard records on every reservation.
+        Unless a test names one, the provider is what the guard writes: that CLI on a CLI
+        exit and null otherwise.
         """
         incident = str(uuid4())
-        if provider is TODAYS_GUARD:
-            provider = 'cursor' if kind == 'cli_exit_failure' else None
-        data = {'id': incident, 'role': 'pilot-implementer', 'incarnation': incarnation or self.incarnation,
+        if provider is FROM_CLI:
+            provider = cli if kind == 'cli_exit_failure' else None
+        data = {'id': incident, 'role': 'pilot-implementer', 'cli': cli,
+                'incarnation': incarnation or self.incarnation,
                 'start': 10.0, 'budget_seconds': 1800, 'at': utc(at) if isinstance(at, int) else at,
                 'phase': 'worker', 'deadline': deadline, 'class': kind, 'provider': provider,
                 'reaped_all': reaped_all, 'recovery': 'explicit_acknowledgement_and_native_resume'}
@@ -290,7 +292,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                                 (1, 'the Claude call failed without showing an exhausted window')):
             with self.subTest(exit_code=exit_code):
                 self.setUp()
-                incident = self.marker(provider='claude')
+                incident = self.marker(cli='claude')
                 self.claude(five=(0.999, NOW + HOUR), week=(0.999, NOW + 2 * HOUR), exit_code=exit_code)
                 self.run_pass(NOW, 'claude')
                 self.assert_owner(incident, text)
@@ -418,7 +420,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         for changes, text in cases:
             with self.subTest(changes=changes):
                 self.setUp()
-                incident = self.marker(provider='claude')
+                incident = self.marker(cli='claude')
                 self.claude(**changes)
                 result = self.run_pass(NOW, 'claude')
                 self.assert_owner(incident, 'not a confirmed rate limit: claude quota data is unreadable')
@@ -426,7 +428,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertNotIn('private', result.stderr + self.notices()[0])
 
     def test_claude_call_that_fails_on_an_exhausted_window_is_a_confirmation(self):
-        incident = self.marker(provider='claude')
+        incident = self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1, status='rejected')
         self.run_pass(NOW, 'claude')
         saved = self.state()['incidents'][incident]
@@ -444,15 +446,14 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         for windows, reset in cases:
             with self.subTest(windows=windows):
                 self.setUp()
-                incident = self.marker(provider='claude')
+                incident = self.marker(cli='claude')
                 self.claude(**windows)
                 self.run_pass(NOW, 'claude')
                 self.assertEqual(self.state()['incidents'][incident]['reset_at'], utc(reset))
 
     def test_claude_resumes_after_the_five_hour_reset(self):
-        # A CLI exit the guard recorded for Claude (after H3), and a time overrun, which today's
-        # guard already records with no provider.
-        for marker in (dict(provider='claude'), dict(kind='worker_wall_time_exceeded')):
+        # A Claude CLI exit, and a time overrun, which the guard records with no provider.
+        for marker in (dict(cli='claude'), dict(cli='claude', kind='worker_wall_time_exceeded')):
             with self.subTest(marker=marker):
                 self.setUp()
                 incident = self.marker(**marker)
@@ -465,7 +466,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertIn('confirmed claude rate limit', self.calls()[-3]['argv'][-1])
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
-        incident = self.marker(provider='claude')
+        incident = self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR))
         self.run_pass(NOW, 'claude')
         self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.75, NOW + 100 * HOUR))
@@ -481,7 +482,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.run_pass(NOW - 300, 'claude')
         self.assertEqual(model_calls(), [])  # Healthy: no model call.
         (self.guard / 'inflight').rename(self.guard / 'released')
-        self.marker(provider='claude')
+        self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1)
         self.run_pass(NOW, 'claude')
         self.assertEqual(len(model_calls()), 1)  # The stop is first seen.
@@ -584,7 +585,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assert_owner(incident, text)
 
     def test_hold_recorded_for_another_provider_goes_to_the_owner(self):
-        incident = self.marker()  # Today's guard records 'cursor' on every CLI exit, whatever the profile.
+        incident = self.marker()  # A Cursor CLI exit, seen by a job that reads Claude's quota.
         self.claude(five=(1.0, NOW + HOUR))
         self.run_pass(NOW, 'claude')
         self.assert_owner(incident, 'the guard recorded provider cursor, not claude')
@@ -764,7 +765,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                     (self.state_dir / f'same-account-{provider}').unlink()  # The other provider's stays.
                     if record is not None:
                         self.same_account(provider, record)
-                    incident = self.marker(provider=provider)
+                    incident = self.marker(cli=provider)
                     self.cursor(100, NOW + HOUR)
                     self.claude(five=(1.0, NOW + HOUR))
                     self.run_pass(NOW, provider)
@@ -981,27 +982,29 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         guard.incarnation = lambda: self.incarnation
         guard.suspend = lambda marker=None, recovery=False: True
         module = load_script()
-        for kind, code in (('cli_exit_failure', 1), ('worker_wall_time_exceeded', 124)):
-            with self.subTest(kind=kind):
-                data = guard.reserve('pilot-implementer', 1800)
-                data.update(phase='worker')  # launch() records this when the CLI starts,
-                if kind == 'cli_exit_failure':
-                    data['cli_exit_code'] = code  # and this when it exits.
-                with redirect_stderr(StringIO()):
-                    guard.latch(data, kind, code, SimpleNamespace(empty=True))  # The whole tree was reaped.
-                latched = json.loads((guard.HOLD / 'incident.json').read_text())
-                self.marker(kind=kind, task=None)
-                fixture = json.loads((self.guard / 'hold' / 'incident.json').read_text())
-                self.assertEqual(sorted(fixture), sorted(latched))
-                for field in ('class', 'provider', 'reaped_all', 'exit_code', 'recovery', 'phase', 'role',
-                              'budget_seconds'):
-                    self.assertEqual(fixture[field], latched[field], field)
-                # The script accepts the guard's own record as a stop the quota data may confirm.
-                latched['guard'] = 'hold'
-                self.assertIsNone(module.unconfirmable(latched, True, 'cursor'))
-                self.assertIsNone(module.stale_stop(latched, time.time()))
-                shutil.rmtree(guard.HOLD)
-                shutil.rmtree(self.guard / 'hold')
+        self.assertEqual(set(guard.CLIS), set(module.QUOTA_READERS))  # One quota reader per CLI the guard runs.
+        for cli in guard.CLIS:
+            for kind, code in (('cli_exit_failure', 1), ('worker_wall_time_exceeded', 124)):
+                with self.subTest(cli=cli, kind=kind):
+                    data = guard.reserve('pilot-implementer', 1800, cli)  # As launch() does, from the profile.
+                    data.update(phase='worker')  # launch() records this when the CLI starts,
+                    if kind == 'cli_exit_failure':
+                        data['cli_exit_code'] = code  # and this when it exits.
+                    with redirect_stderr(StringIO()):
+                        guard.latch(data, kind, code, SimpleNamespace(empty=True))  # The whole tree was reaped.
+                    latched = json.loads((guard.HOLD / 'incident.json').read_text())
+                    self.marker(kind=kind, cli=cli, task=None)
+                    fixture = json.loads((self.guard / 'hold' / 'incident.json').read_text())
+                    shutil.rmtree(guard.HOLD)
+                    shutil.rmtree(self.guard / 'hold')
+                    self.assertEqual(sorted(fixture), sorted(latched))
+                    for field in ('class', 'cli', 'provider', 'reaped_all', 'exit_code', 'recovery', 'phase',
+                                  'role', 'budget_seconds'):
+                        self.assertEqual(fixture[field], latched[field], field)
+                    # The script accepts the guard's own record as a stop the quota data may confirm.
+                    latched['guard'] = 'hold'
+                    self.assertIsNone(module.unconfirmable(latched, True, cli))
+                    self.assertIsNone(module.stale_stop(latched, time.time()))
 
     def test_claude_call_and_windows_match_the_batch_telemetry_reader(self):
         module, batch = load_script(), load_source(BATCH)
