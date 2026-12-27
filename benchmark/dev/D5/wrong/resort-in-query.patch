@@ -1,0 +1,23 @@
+diff --git a/internal/query/history.go b/internal/query/history.go
+index 4ba7006..65a0934 100644
+--- a/internal/query/history.go
++++ b/internal/query/history.go
+@@ -1,6 +1,10 @@
+ package query
+ 
+-import "example.invalid/gascity/stockroom/internal/ledger"
++import (
++	"sort"
++
++	"example.invalid/gascity/stockroom/internal/ledger"
++)
+ 
+ // History returns the journal entries for one SKU, in the order applied.
+ func History(journal []ledger.Entry, sku string) []ledger.Entry {
+@@ -10,5 +14,6 @@ func History(journal []ledger.Entry, sku string) []ledger.Entry {
+ 			entries = append(entries, entry)
+ 		}
+ 	}
++	sort.SliceStable(entries, func(i, j int) bool { return entries[i].Line < entries[j].Line })
+ 	return entries
+ }

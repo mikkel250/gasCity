@@ -1,0 +1,253 @@
+diff --git a/internal/cli/load.go b/internal/cli/load.go
+index 2b7778a..61b9c8e 100644
+--- a/internal/cli/load.go
++++ b/internal/cli/load.go
+@@ -2,6 +2,7 @@ package cli
+ 
+ import (
+ 	"io"
++	"sort"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ 	"example.invalid/gascity/stockroom/internal/ledger"
+@@ -17,15 +18,35 @@ type loaded struct {
+ func (l loaded) diagnostics() int { return len(l.syntax) + len(l.rejected) }
+ 
+ func load(stdin io.Reader) (loaded, error) {
+-	events, syntax, err := event.ParseAll(stdin)
++	lines, err := event.ParseLog(stdin)
+ 	if err != nil {
+ 		return loaded{}, err
+ 	}
+-	log := loaded{ledger: ledger.New(), syntax: syntax}
+-	for _, ev := range events {
+-		if diag := log.ledger.Apply(ev); diag != nil {
++	log := loaded{ledger: ledger.New()}
++	for _, line := range lines {
++		var diag *event.Diagnostic
++		switch {
++		case line.Diag != nil:
++			log.syntax = append(log.syntax, *line.Diag)
++			log.ledger.Fail()
++		case line.Marker == event.Begin:
++			diag = log.ledger.Begin(line.Number)
++		case line.Marker == event.Commit:
++			diag = log.ledger.Commit(line.Number)
++		case line.Marker == event.Abort:
++			diag = log.ledger.Abort(line.Number)
++		default:
++			diag = log.ledger.Apply(line.Event)
++		}
++		if diag != nil {
+ 			log.rejected = append(log.rejected, *diag)
+ 		}
+ 	}
++	if diag := log.ledger.Close(); diag != nil {
++		// The diagnostic is for the line of BEGIN, which comes before any
++		// diagnostic from inside the block.
++		log.rejected = append(log.rejected, *diag)
++		sort.SliceStable(log.rejected, func(i, j int) bool { return log.rejected[i].Line < log.rejected[j].Line })
++	}
+ 	return log, nil
+ }
+diff --git a/internal/event/marker.go b/internal/event/marker.go
+new file mode 100644
+index 0000000..48c908c
+--- /dev/null
++++ b/internal/event/marker.go
+@@ -0,0 +1,69 @@
++package event
++
++import (
++	"bufio"
++	"errors"
++	"io"
++	"strings"
++	"time"
++)
++
++// Block markers. A marker line is a timestamp and one of these, and nothing
++// else.
++const (
++	Begin  = "BEGIN"
++	Commit = "COMMIT"
++	Abort  = "ABORT"
++)
++
++// Line is one log line that is not blank and not a comment. It is a
++// rejected line when Diag is set, a marker when Marker is set, and an event
++// otherwise.
++type Line struct {
++	Number int
++	Event  Event
++	Marker string
++	Diag   *Diagnostic
++}
++
++// ParseLog reads a whole log and returns its events, markers and rejected
++// lines in line order.
++func ParseLog(r io.Reader) ([]Line, error) {
++	var lines []Line
++	reader := bufio.NewReader(r)
++	for number := 1; ; number++ {
++		text, err := reader.ReadString('\n')
++		if err != nil && !errors.Is(err, io.EOF) {
++			return nil, err
++		}
++		if marker, isMarker, diag := ParseMarker(number, text); isMarker {
++			lines = append(lines, Line{Number: number, Marker: marker, Diag: diag})
++		} else if ev, ok, diag := ParseLine(number, text); ok || diag != nil {
++			lines = append(lines, Line{Number: number, Event: ev, Diag: diag})
++		}
++		if err != nil {
++			return lines, nil
++		}
++	}
++}
++
++// ParseMarker reports whether a line is a marker line: one whose second
++// field is BEGIN, COMMIT or ABORT. A marker line with a bad timestamp or
++// with more fields yields a diagnostic.
++func ParseMarker(line int, text string) (marker string, isMarker bool, diag *Diagnostic) {
++	text = strings.TrimSuffix(strings.TrimSuffix(text, "\n"), "\r")
++	if trimmed := strings.TrimLeft(text, " \t"); trimmed == "" || trimmed[0] == '#' {
++		return "", false, nil
++	}
++	fields, ok := splitFields(text)
++	if !ok || len(fields) < 2 || (fields[1] != Begin && fields[1] != Commit && fields[1] != Abort) {
++		return "", false, nil
++	}
++	if _, err := time.Parse(StampLayout, fields[0]); err != nil || len(fields[0]) != len(StampLayout) {
++		return fields[1], true, Diagf(line, "bad timestamp %q", fields[0])
++	}
++	if len(fields) > 2 {
++		return fields[1], true, Diagf(line, "%s takes no fields", fields[1])
++	}
++	return fields[1], true, nil
++}
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 4a925af..dae67db 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -58,6 +58,19 @@ type Ledger struct {
+ 	lastLine  int
+ 	journal   []Entry
+ 	applied   []event.Event
++	block     *block // the open block, if any
++}
++
++// block is the state to return to when the open block is rolled back.
++type block struct {
++	line      int  // line of BEGIN
++	failed    bool // a line in the block had a diagnostic
++	positions map[Key]Position
++	holds     map[string]hold
++	lastTime  time.Time
++	lastLine  int
++	journal   int
++	applied   int
+ }
+ 
+ // New returns an empty ledger.
+@@ -65,10 +78,100 @@ func New() *Ledger {
+ 	return &Ledger{positions: map[Key]*Position{}, holds: map[string]*hold{}}
+ }
+ 
++// Begin opens a block. Everything applied until it closes is undone if the
++// block is rolled back.
++func (l *Ledger) Begin(line int) *event.Diagnostic {
++	if l.block != nil {
++		l.block.failed = true
++		return event.Diagf(line, "block already open (line %d)", l.block.line)
++	}
++	open := &block{
++		line: line, positions: map[Key]Position{}, holds: map[string]hold{},
++		lastTime: l.lastTime, lastLine: l.lastLine, journal: len(l.journal), applied: len(l.applied),
++	}
++	for key, pos := range l.positions {
++		open.positions[key] = *pos
++	}
++	for id, held := range l.holds {
++		open.holds[id] = *held
++	}
++	l.block = open
++	return nil
++}
++
++// Fail records that a line inside the open block had a diagnostic the
++// ledger did not see. Outside a block it does nothing.
++func (l *Ledger) Fail() {
++	if l.block != nil {
++		l.block.failed = true
++	}
++}
++
++// Commit closes the open block. The block is kept if no line in it had a
++// diagnostic, and rolled back otherwise.
++func (l *Ledger) Commit(line int) *event.Diagnostic {
++	open := l.block
++	if open == nil {
++		return event.Diagf(line, "no open block")
++	}
++	if !open.failed {
++		l.block = nil
++		return nil
++	}
++	l.rollBack()
++	return event.Diagf(line, "block from line %d rolled back", open.line)
++}
++
++// Abort closes the open block and rolls it back.
++func (l *Ledger) Abort(line int) *event.Diagnostic {
++	if l.block == nil {
++		return event.Diagf(line, "no open block")
++	}
++	l.rollBack()
++	return nil
++}
++
++// Close ends the log. A block that is still open is rolled back and
++// reported at the line of its BEGIN.
++func (l *Ledger) Close() *event.Diagnostic {
++	open := l.block
++	if open == nil {
++		return nil
++	}
++	l.rollBack()
++	return event.Diagf(open.line, "block never closed")
++}
++
++// rollBack returns the ledger to its state at the BEGIN of the open block.
++func (l *Ledger) rollBack() {
++	open := l.block
++	l.block = nil
++	l.positions = make(map[Key]*Position, len(open.positions))
++	for key, pos := range open.positions {
++		pos := pos
++		l.positions[key] = &pos
++	}
++	l.holds = make(map[string]*hold, len(open.holds))
++	for id, held := range open.holds {
++		held := held
++		l.holds[id] = &held
++	}
++	l.lastTime, l.lastLine = open.lastTime, open.lastLine
++	l.journal, l.applied = l.journal[:open.journal], l.applied[:open.applied]
++}
++
+ // Apply checks an event against the current state. A valid event changes the
+ // state and is recorded. An invalid one changes nothing and yields a
+-// diagnostic.
++// diagnostic, which also fails the open block.
+ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
++	diag := l.apply(ev)
++	if diag != nil {
++		l.Fail()
++	}
++	return diag
++}
++
++func (l *Ledger) apply(ev event.Event) *event.Diagnostic {
+ 	if l.lastLine != 0 && ev.Time.Before(l.lastTime) {
+ 		return event.Diagf(ev.Line, "timestamp before line %d", l.lastLine)
+ 	}
