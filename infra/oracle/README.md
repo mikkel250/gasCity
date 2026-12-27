@@ -259,7 +259,8 @@ python3 -I infra/oracle/bench.py score --reveal dev --suite-sha256 "$suite_sha25
 
 The suite format is in [`benchmark/README.md`](../../benchmark/README.md#suite-format): up to 200 cases and 16 MiB,
 with large input from a generator and large output given as a hash. Each case names its requirements and may set
-`memory_mib` (at most 256) and `timeout_seconds` (at most 120, default 10).
+`memory_mib` (32 to 256) and `timeout_seconds` (at most 120, default 10). `benchmark/admit.py` reads a suite with the
+same parser, so the two agree on which suites are valid.
 
 ### What a verdict holds
 
@@ -286,12 +287,12 @@ or the first of these that applies:
 | Outcome | Meaning | Reason for the run |
 |---|---|---|
 | `not_started` | the program could not be started | `case_not_started` |
-| `timeout` | it ran past the case's `timeout_seconds` | `case_timeout` |
+| `timeout` | it ran past the case's `timeout_seconds`, or its container stopped responding | `case_timeout` |
 | `output_limit` | it wrote more than 256 MiB | `case_output_limit` |
-| `killed`, `memory` | a signal ended it. `memory` if the case has `memory_mib` and the kernel ended a process in the container for lack of memory | `case_killed`, `case_memory_limit` |
-| `open_pipes` | it exited and left a process holding its output open | `case_open_pipes` |
+| `killed`, `memory` | a signal ended it, or it ended its launcher. `memory` only if the case has `memory_mib` and its own container held more than that | `case_killed`, `case_memory_limit` |
+| `open_pipes` | it exited, with any status, and left a process holding its output open | `case_open_pipes` |
 | `exit`, `stdout`, `stderr` | it finished, and this is the first of the three that differs | `case_mismatch` |
-| `memory` | it finished with the right answer and a peak resident size above `memory_mib` | `case_memory_limit` |
+| `memory` | it finished with the right answer, and its container held more than `memory_mib` | `case_memory_limit` |
 
 When cases fail in different ways, `reason` is the first of `case_mismatch`, `case_memory_limit`,
 `case_output_limit`, `case_timeout`, `case_killed`, `case_open_pipes`, `case_not_started` that applies, so it does not
@@ -302,25 +303,63 @@ broken memory limit from the base shows that the suite tells the two apart. Othe
 (`suite_not_discriminating` or `base_inconclusive`). There is no `--expect-base-pass`: a refactor task's suite
 separates the base by `memory_mib`.
 
+Only `exit`, `stdout`, `stderr` and `memory` show that a tree fails a suite, here and in admission. A kill says
+nothing about why it happened, and a timeout can depend on the host, so `killed`, `timeout`, `output_limit` and
+`open_pipes` fail a candidate but never count as a suite rejecting a base, a seed or a wrong solution.
+
 ### How cases run
 
-The host expands generated input and keeps every expected output, case name, requirement and memory limit. One
-container per tree receives the compiled program and `benchrun` (built from `benchrun.go` in the build sandbox) on a
-read-only mount, and the arguments, timeout and input of each case as a framed stream on stdin. `benchrun` takes no
-arguments and runs only the program beside it. It runs each
-case as a separate process, kills whatever the case left behind, and reports the exit status, the SHA-256 and length
-of each output stream, and the peak resident size. The host compares. Both directions carry a SHA-256, so a stream
-that Docker cut short is `infra`, not an answer.
+The host expands generated input and keeps every expected output, case name, requirement and memory limit. Each case
+runs in a container of its own, which is removed when the case ends. The container gets the compiled program and
+`benchrun` (built from `benchrun.go` in the build sandbox) on a read-only mount, and the case's arguments, timeout and
+input as one frame on stdin. Both directions carry a SHA-256, so a stream that Docker cut short is `infra`, not an
+answer.
 
-The case container has no network, no writable directory, no shared memory and no message queues, runs as an
-unprivileged user with every capability dropped, and has 512 MiB of memory, one CPU and 128 processes. A program
-cannot keep its input in a file, so `memory_mib` measures what it holds. Docker logging is off, and neither case
-content nor limits appear in the container's configuration.
+Two users run in the container, and neither is root:
+
+| Process | User | What it does |
+|---|---|---|
+| `benchrun`, the container's first process | 65533 | reads the frame, owns the program's pipes, hashes the output, reads the container's peak memory and writes the result |
+| `benchrun launch`, started by `docker exec --user` | 65534 | takes the pipes from the first process over a socket, runs the program beside it and reports how it ended |
+| the program and anything it starts | 65534 | runs with no environment and the case's arguments |
+
+The program cannot signal, trace, limit or write to `benchrun`, because it is another user's process and the
+container has no capabilities. It can end or stop its own launcher, which cannot be made to say anything it did not
+see: the case is then `killed` or `timeout`, never a different answer. The result is read from the attached Docker
+client. Nothing is ever run in a case container to ask how it went, because a container at its memory limit may not
+answer. A container that outlives its case is removed from outside, and the case is a `timeout`.
+
+The case container has no network, no writable directory, no shared memory mount and no message queues, has every
+capability dropped and `no-new-privileges` set, and has 512 MiB of memory, one CPU and 128 processes. Docker logging
+is off, and neither case content nor limits appear in the container's configuration or in a command line. Because
+the container goes with its case, nothing a case leaves reaches the next one: no process, no System V object and no
+memory.
+
+One container per case costs about 0.3 seconds a case on the development machine: 59 seconds for a suite of 200
+trivial cases, against under a second when one container ran them all.
+
+### What `memory_mib` measures
+
+The peak of the case container's control group (`memory.peak`): every process in it and the kernel memory charged to
+them, whether a process has it mapped or not. That includes an anonymous file, pipe buffers, a System V segment and
+what a descendant holds, so a program cannot keep its input anywhere that is not counted. A program cannot keep it in
+a file either, because the container has nowhere to write one.
+
+The figure includes what the container holds before the program has allocated anything: `benchrun`, the launcher and
+Docker's own start-up. That came to between 12 and 19 MiB over 200 trivial cases, which is why `memory_mib` may not be
+less than 32. A limit should leave that much room. D7's limit is 64 MiB: its reference peaks at 41 MiB and its seed at
+237 MiB.
+
+A case is over its limit when the peak is above `memory_mib`, whatever else happened in it. If the kernel ends the
+program, or `benchrun` itself, because the container reached 512 MiB, that is the same failure, since no limit is above
+256 MiB. A kill in a case that stayed within its limit, or that has none, is `killed`.
 
 ### Reviewer reproductions
 
 `repro` serves the sandbox interface of the reviewer runner (`infra/reviewer/repro.py`): it reads a request with the
 cases a reviewer claims and prints `match` or `differ` for each. Those cases come from the reviewer, not from a suite.
+A case whose program could not be started is not an answer about the candidate: the whole request then ends as
+`infra` (`case_not_started`), which the reviewer's adapter reports as a sandbox failure.
 
 ```sh
 python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate_sha" < request.json
@@ -329,9 +368,10 @@ python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate
 ### Admission
 
 `benchmark/admit.py` builds and tests each tree of a task package in its own sandbox and runs every case through
-`bench.py`'s runner and comparison, as a library. It is an authoring tool: it reads the suite and prints which cases
-each tree failed, for whichever package it is given. Run it on a held-out package only in the private session that
-owns that package.
+`bench.py`'s runner and comparison, as a library. Its `--timeout` covers both: the oracle starts no build and no case
+container after the task's deadline, and ends the one that is running. It is an authoring tool: it reads the suite and
+prints which cases each tree failed, for whichever package it is given. Run it on a held-out package only in the
+private session that owns that package.
 
 ## Synthetic canaries
 
@@ -343,8 +383,9 @@ CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_c
 BENCH_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_bench_oracle.py -v
 ```
 
-The benchmark oracle's canaries take about ten minutes with Docker. Without it they still test the suite reader, the
-generator, the verdicts for refused input and, if Go is installed, `benchrun` on the host.
+The benchmark oracle's canaries take about fifteen minutes with Docker. Without it they still test the suite reader,
+the generator, the comparison and the verdicts for refused input. `benchrun` is tested only in its container, since
+what it reports depends on the two users and the control group it runs in.
 
 The suite tests generate a suite for each test in a temporary directory and never
 use the real one. With Docker they take about ten minutes; without it they still

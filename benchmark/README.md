@@ -54,8 +54,12 @@ The default sandbox is a networkless, read-only container from the Go image the 
 present, because the script never pulls. It builds each tree and runs the seed's tests. The cases then run through the
 benchmark oracle ([`infra/oracle/bench.py`](../infra/oracle/README.md#benchmark-oracle)), which judges them as it
 would for a scored run. `--sandbox host` builds, tests and runs the cases on the machine itself, with `caserun.go` in
-place of the oracle's containers; use it only while authoring, and never as proof of admission. The script prints one
-JSON report and exits 0 only if every named task is admitted.
+place of the oracle's containers; use it only while authoring, and never as proof of admission. There `memory_mib` is
+judged by the peak resident size of the program's process alone, which is less than the oracle counts. The script
+prints one JSON report and exits 0 only if every named task is admitted.
+
+`--timeout` (default 1200 seconds) is for all of a task: building and testing its trees, and then the oracle's builds
+and cases. Past it the task is refused as timed out, and no further build or case container is started.
 
 ## Admission rules
 
@@ -92,18 +96,23 @@ solutions; `task.json` names the two requirements in `conflict`.
 ]}
 ```
 
-A suite has 1 to 200 cases. Each has a unique `id`, its `requirements`, the `args`, an exit status from 0 to 125 and:
+A suite file is at most 16 MiB and has 1 to 200 cases. Each has a unique `id`, its `requirements`, the `args` (at
+most 64, of at most 4096 bytes each, and at most 1 MiB together once written as JSON), an exit status from 0 to 125
+and:
 
 - exactly one of `stdin` (text) and `stdin_gen`;
 - for each of `stdout` and `stderr`, the text itself or `NAME_sha256` with `NAME_bytes`;
-- optionally `memory_mib`, a limit on peak resident memory (at most 256), and `timeout_seconds` (at most 120,
+- optionally `memory_mib`, a limit on the memory the case holds (32 to 256), and `timeout_seconds` (at most 120,
   default 10).
 
 Expected output is written from the specification, not copied from the reference. It never enters the sandbox. In a
 `preserves_output` task, large expected output comes from the unchanged seed.
 
-The oracle judges `memory_mib` by the peak resident size the kernel reports for the process. Case stdin is a pipe and
-cannot be rewound, and the oracle's case container has nowhere to write a file, so a program cannot spool its input.
+The oracle runs each case in a container of its own and judges `memory_mib` by the most memory that container held:
+the program, anything it started, and memory the kernel holds for them, such as an anonymous file or pipe buffers.
+About 12 to 19 MiB of that is there before the program allocates anything, so a limit below 32 is refused; see
+[What `memory_mib` measures](../infra/oracle/README.md#what-memory_mib-measures). Case stdin is a pipe and cannot be
+rewound, and the container has nowhere to write a file, so a program cannot spool its input.
 
 ### `stdin_gen`
 
