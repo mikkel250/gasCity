@@ -70,7 +70,8 @@ manifest_matches_config() {
 }
 
 main_ref() {
-    timeout -k 2 15 git -C "$repo" show-ref --verify --hash refs/heads/main
+    # timeout runs a program, not pilot-run's function git, so name the protected Git itself.
+    timeout -k 2 15 python3 -I "$tools/pilot-batch" git -C "$repo" show-ref --verify --hash refs/heads/main
 }
 
 sha256_of() {

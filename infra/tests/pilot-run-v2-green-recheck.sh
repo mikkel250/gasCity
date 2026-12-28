@@ -122,6 +122,28 @@ rm "$repo/.git/info/attributes"
 git -C "$repo" config --unset diff.external
 git -C "$repo" config --remove-section diff.worker
 
+# review and wait read main under a time limit. In a partial clone, a missing commit there makes Git fetch it with a
+# command that the config names.
+cp "$repo/.git/config" "$scratch/config"
+git -C "$repo" config core.repositoryFormatVersion 1
+git -C "$repo" config extensions.partialClone worker
+git -C "$repo" config remote.worker.promisor true
+git -C "$repo" config remote.worker.url "$repo"
+git -C "$repo" config remote.worker.uploadpack "touch $marks-uploadpack; false"
+accepted 'a partial clone that lacks nothing'
+main=$(<"$repo/.git/refs/heads/main")
+printf '%040d\n' 12 > "$repo/.git/refs/heads/main"
+git -C "$repo" show-ref --verify --hash refs/heads/main >/dev/null 2>&1 </dev/null || true
+ran && rm -f "$marks"-* || problem 'the control ran no configured fetch command'
+for action in review wait; do
+    expect 'planted fetch command' "$action" 3 "could not read current refs/heads/main for $run"
+    ! ran || problem "$action ran a fetch command from the repository config"
+    rm -f "$marks"-*
+done
+printf '%s\n' "$main" > "$repo/.git/refs/heads/main"
+cp "$scratch/config" "$repo/.git/config"
+accepted 'the restored repository'
+
 # The original record with another commit in it.
 forge() { jq --arg commit "$1" '.commit = $commit' "$scratch/green.json" > "$dir/artifacts/green.json"; }
 cp "$dir/artifacts/green.json" "$scratch/green.json"
