@@ -410,9 +410,9 @@ containers that earlier runs left. Each such container is labelled with the proc
 exists is never touched: it belongs to a run that is going on, here or in another checkout. Any container can carry
 that label with any text in it, so Docker lists it as JSON, a label that isn't a plain process number is passed over,
 and a container is removed by its full ID. This takes 30 seconds at most and changes no verdict: when they are used up
-no removal is started. What it could not list or remove, it names on stderr. It relies on every oracle run
-that uses this Docker being a process of this host: do not run the oracle against one Docker from two machines, or
-from inside a container with process numbers of its own.
+no removal is started. What it could not list or remove, it names on stderr, if stderr can be written. It relies on
+every oracle run that uses this Docker being a process of this host: do not run the oracle against one Docker from
+two machines, or from inside a container with process numbers of its own.
 
 When a cleanup does end as `cleanup_failed`, that is what the run reports: it replaces a deadline, a timeout and any
 other failure of the same step, and admission prints it whatever time is left.
@@ -468,10 +468,12 @@ python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate
 limit from what is left of the task's time, the oracle starts no build and no case container after the deadline, ends
 the one that is running, and does not count an answer that came after it. When the oracle gives no result, the problem
 names the stage that failed, as in `the oracle gave no result (docker_timeout at start)`, and `retried` in a task's
-report lists, for each tree, the failures after which a case was run again. A container that may remain is reported
-as `cleanup_failed` even when the task's time has run out. It is an authoring tool: it reads the suite and
-prints which cases each tree failed, for whichever package it is given. Run it on a held-out package only in the
-private session that owns that package.
+report lists, for each tree, the failures after which a case was run again. A cleanup that ended as
+`cleanup_failed` is reported as that even when the task's time has run out. A create that failed, followed by a
+removal that found nothing, is reported as the failed create, and its container
+[can still appear](#a-container-that-appears-late). It is an authoring tool: it reads the suite and prints which
+cases each tree failed, for whichever package it is given. Run it on a held-out package only in the private session
+that owns that package.
 
 ### Troubleshooting live runs
 

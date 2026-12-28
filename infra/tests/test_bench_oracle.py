@@ -1138,6 +1138,37 @@ class Leftovers(unittest.TestCase):
         # Control: the same listing with a Docker that answers.
         self.assertEqual(self.sweep(left)[:2], (ids, []))
 
+    def test_a_message_that_cannot_be_written_changes_neither_the_answer_nor_the_exit_status(self):
+        # A process of its own, since the interpreter tries its stderr once more as it ends. Docker cannot
+        # list anything, so the sweep has something to say. The builds and the case are stood in for.
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (temp / 'docker').write_text('#!/bin/sh\nexit 1\n')
+        (temp / 'docker').chmod(0o700)
+        (temp / 'bundle').touch()
+        script = (f'import sys\nfrom unittest import mock\nsys.path.insert(0, {str(ORACLE)!r})\nimport bench\n'
+                  'with mock.patch.multiple(bench, build_runner=lambda: b"", build_tree=lambda *_: b"",\n'
+                  '                         run_cases=lambda *_: (["pass"], [])):\n'
+                  f'    raise SystemExit(bench.main(["repro", {str(temp / "bundle")!r}, "a" * 40, "b" * 40]))\n')
+        entry = {'id': 'F1', 'args': [], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
+        request = json.dumps({'schema': 1, 'cases': [entry]}).encode()
+        env = dict(os.environ, PATH=f'{temp}{os.pathsep}{os.environ["PATH"]}')
+        message = b'bench: could not look for containers that earlier runs left\n'
+        for stderr, redirect, said in (('open', '', message), ('a broken pipe', '', b''), ('closed', ' 2>&-', b'')):
+            with self.subTest(stderr=stderr):
+                read, write = os.pipe()
+                with open(read, 'rb') as reader:
+                    if stderr == 'a broken pipe':
+                        reader.close()
+                    try:
+                        done = subprocess.run(['/bin/sh', '-c', f'exec "$@"{redirect}', 'sh', sys.executable, '-I', '-B',
+                                               '-c', script], input=request, stdout=subprocess.PIPE, stderr=write,
+                                              env=env, timeout=60)
+                    finally:
+                        os.close(write)
+                    self.assertEqual(b'' if reader.closed else reader.read(), said)
+                self.assertEqual((done.returncode, done.stdout),
+                                 (0, b'{"results": {"F1": "match"}, "schema": 1}\n'))
+
     def test_a_run_looks_for_leftovers_once_before_it_first_asks_docker_for_anything(self):
         temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         suite, bundle = temp / 'suite.json', temp / 'bundle'

@@ -487,7 +487,16 @@ def remove_leftovers():
     ends = time.monotonic() + REMOVE_SECONDS
 
     def report(what):
-        print(f'bench: {what}', file=sys.stderr, flush=True)
+        if sys.stderr is None:  # it was closed before Python started, and print would write to stdout
+            return
+        try:
+            print(f'bench: {what}', file=sys.stderr, flush=True)
+        except OSError:
+            # What was not written is still buffered. Python tries it again at exit and would then
+            # end with a status of its own, so stderr is pointed at a file that takes it.
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, sys.stderr.fileno())
+            os.close(null)
 
     try:
         listed = subprocess.run(
