@@ -862,6 +862,8 @@ class Rehearsal:
         # Neither a lost manifest nor a trial that is no reason gets past that.
         with self.changed(f'{RUN}/manifest.json', None):
             self.launch_refused('a plan whose launched run lost its manifest', f'{run} may have been launched', late)
+            self.refused('a trial beside a run that lost its manifest', f'{run} may have been launched',
+                         (*prepare, '--trial', 'A/A rerun'), status=1, stdin=plan)
         for value in ('true', '" "'):
             with self.changed(f'/factory/pilot-runs/{late}/manifest.json',
                               f'''jq '.trial = {value}' /tmp/lane-b/changed > "$1"'''):
@@ -904,6 +906,12 @@ class Rehearsal:
                 == sorted([run, failing, late, trial, 'launch.lock']), 'a refused prepare left something behind')
         self.script({})
         self.seat_free()
+        # The workflow of the first run is closed, but it is not the one that the failed run launched.
+        first = json.loads(self.x('cat', f'{RUN}/dispatch.json'))['workflow_id']
+        with self.changed(f'/factory/pilot-runs/{failing}/dispatch.json',
+                          f'''jq '.workflow_id = "{first}"' /tmp/lane-b/changed > "$1"'''):
+            self.launch_refused('a launch record that names the workflow of another run',
+                                f'or is not the workflow of {failing}', trial)
         status, out, err = self.pilot_run('launch', trial)
         require(status == 0 and json.loads(out.splitlines()[-1])['plan_sha256'] == plan_sha256,
                 f'a trial of a failed plan did not launch: {err}')

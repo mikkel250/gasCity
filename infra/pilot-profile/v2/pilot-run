@@ -200,7 +200,7 @@ record_launch() {
 }
 
 launch() {
-    local roots root hash main identity task binding bead trial snapshot record
+    local launches earlier root state hash main identity task binding bead trial snapshot record
     local -a task_vars=()
     use_run "$@"
     exec 9>"$runs/launch.lock"
@@ -232,11 +232,13 @@ launch() {
             ;;
         *) fail "unexpected formula/task in manifest: $formula/$task" ;;
     esac
-    roots=$(batch workflows "$runs") || fail "unconfirmed earlier launch or damaged run directory; reconcile it before launching again"
-    for root in $roots; do
-        gc_read bd show "$root" --json | jq -e '.[0].status == "closed"' >/dev/null ||
-            fail "earlier workflow $root is still open or unreadable"
-    done
+    launches=$(batch workflows "$runs") || fail "unconfirmed earlier launch or damaged run directory; reconcile it before launching again"
+    while read -r -u 3 earlier root; do
+        [[ -n $earlier ]] || continue
+        # Its own workflow: a record that names another, closed one must not hide that this one is open.
+        state=$(workflow_resolution "$root" "$earlier") && [[ $state != open ]] ||
+            fail "earlier workflow $root is still open or unreadable, or is not the workflow of $earlier"
+    done 3<<<"$launches"
     # Capture an exclusive lower-bound event cursor before cook so wait can
     # replay a completion that lands between launch and subscription.
     events_after=$(gc_read events --seq) || fail "could not read events cursor before launch"
@@ -354,11 +356,12 @@ review() {
     git -C "$repo" --no-pager diff "$base" "$commit" --
 }
 
-# Authoritative workflow resolution for wait. Prints: open | pass | <non-pass outcome>
+# workflow_resolution ROOT [RUN]: what Gas City says of the workflow of RUN, by default the current run.
+# Prints: open | pass | <non-pass outcome>
 workflow_resolution() {
     local json
     json=$(gc_read bd show "$1" --json) || return 3
-    jq -er --arg root "$1" --arg run "$id" '
+    jq -er --arg root "$1" --arg run "${2:-$id}" '
         if type != "array" or length != 1 then
             error("unreadable bead")
         else

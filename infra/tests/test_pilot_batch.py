@@ -499,7 +499,7 @@ class Ledger(unittest.TestCase):
                     for name in steps[:number]:
                         (directory / name).touch() if '.' in name else (directory / name).mkdir()
                     self.assertEqual(self.launched()[:2], (0, 'run-good'))
-                    self.assertEqual(self.call('workflows', self.root / 'runs')[:2], (0, 'root-1\n'))
+                    self.assertEqual(self.call('workflows', self.root / 'runs')[:2], (0, 'run-good root-1\n'))
                     # The same with anything that only a launch leaves.
                     for name in ('ledger.lock', 'stage.log', 'cook.json', 'C1'):
                         with self.damaged(directory, name, b''):
@@ -547,9 +547,9 @@ class Ledger(unittest.TestCase):
     def test_workflows_lists_every_launch(self):
         runs = self.root / 'runs'
         launched = self.new_run('run-launched')
-        self.assertEqual(self.call('workflows', runs), (0, 'root-1\n', ''))
+        self.assertEqual(self.call('workflows', runs), (0, 'run-good root-1\n', ''))
         self.dispatch(launched)
-        self.assertEqual(self.call('workflows', runs), (0, 'root-1\nroot-1\n', ''))
+        self.assertEqual(self.call('workflows', runs), (0, 'run-good root-1\nrun-launched root-1\n', ''))
         record = json.loads((launched.directory / 'dispatch.json').read_text())
         for root in (None, '', 'a b', 7):  # None: a cook that was never confirmed.
             (launched.directory / 'dispatch.json').write_text(json.dumps(dict(record, workflow_id=root)))

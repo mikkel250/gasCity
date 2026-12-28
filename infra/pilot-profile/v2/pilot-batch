@@ -4,7 +4,8 @@
   pilot-batch read FILE
       Print {"sha256": ..., "value": ...} for a JSON file in a run directory.
   pilot-batch workflows RUNS
-      Print the workflow ID of every launched run. Refuse if a launch has none on record, or a run is damaged.
+      Print the name and the workflow ID of every launched run. Refuse if a launch has none on record, or a run is
+      damaged.
   pilot-batch launched RUNS PLAN_SHA256
       Print every run that launched this plan, whatever became of it. Refuse if a run is damaged.
   pilot-batch chain RUN_DIR
@@ -349,7 +350,7 @@ def main(args):
         elif len(args) == 2 and args[0] == 'workflows':
             for directory, names in list_runs(Path(args[1])):
                 if record := launch_record(directory, names):
-                    print(workflow_id(directory.name, record))
+                    print(directory.name, workflow_id(directory.name, record))
         elif len(args) == 3 and args[0] == 'launched' and SHA256.fullmatch(args[2]):
             print('\n'.join(launched(Path(args[1]), args[2])), end='')
         elif len(args) == 2 and args[0] == 'chain':
