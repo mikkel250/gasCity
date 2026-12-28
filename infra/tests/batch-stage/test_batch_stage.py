@@ -1770,7 +1770,7 @@ def fail_closed_rules(base):
         person = Operator(worker_gone)
         assert gate_.decide() == 0
     assert person.held()['check'] == 'infra:barrier' and during == [0] and len(judge_calls()) == calls + 1
-    marker_rules(module)
+    marker_rules(module, gate_)
     # Lineage: red starts from the previous bead's accepted green, green from the bead's own accepted red.
     run = module.Run(RUN)
     run.load()
@@ -1832,7 +1832,7 @@ def fail_closed_rules(base):
     assert 'no single failed verdict' in events('prepare-failed')[-1]['reason']
 
 
-def marker_rules(module):
+def marker_rules(module, gate_):
     """What the gate makes of a guard's or a gate's marker, readable or not."""
     here, incident = incarnation(), HOLD / 'incident.json'
     gate_hold = module.Gate.gate_hold
@@ -1857,6 +1857,10 @@ def marker_rules(module):
     HOLD.touch()  # Not even a directory.
     assert module.marker(HOLD) == {}
     HOLD.unlink()
+    for path in (INFLIGHT, HOLD):  # Nor does the barrier pass either marker without its incident.
+        path.mkdir()
+        refused(module, 'infra:barrier', gate_.barrier)
+        path.rmdir()
 
     def usable(deadline):
         put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{here}", "deadline": {deadline}}}')
