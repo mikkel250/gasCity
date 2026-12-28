@@ -3,7 +3,7 @@
 #   infra/tests/pilot-run-v2-green-recheck.sh IMAGE
 # Workers can write a single-bead run's artifacts/green.json. `pilot-run review` and `pilot-run wait`
 # must rerun the root-owned green gate on the worktree before they accept it, and must leave the
-# original gate evidence as it was. Everything here is the image's own: real prepare, real gates and
+# original gate evidence as it was. No process of the rerun may survive it. Everything here is the image's own: real prepare, real gates and
 # real Git. Only the lookup of the finished workflow is a stand-in.
 set -euo pipefail
 
@@ -160,6 +160,99 @@ expect 'failed workflow' wait 1 "Run $run: fail"
 workflow pass
 accepted 'restored run'
 
+# The gate opens the red record itself. It must be a regular file by then, or a FIFO uses up the whole limit.
+red=$dir/artifacts/red.json
+mv "$red" "$scratch/red.json"
+for kind in missing link FIFO; do
+    [[ $kind != link ]] || ln -s "$scratch/red.json" "$red"
+    [[ $kind != FIFO ]] || mkfifo "$red"
+    for action in review wait; do
+        SECONDS=0
+        expect "$kind red record" "$action" 3 "no readable red record for $run"
+        ((SECONDS < 20)) || problem "$kind red record: $action took ${SECONDS}s"
+    done
+    rm -f "$red"
+done
+mv "$scratch/red.json" "$red"
+accepted 'restored red record'
+
+# program END: commit an implementation that ignores TERM and starts two children which do too, one of them in a
+# session of its own, and then END. The original record names it.
+program() {
+    git -C "$dir/implementation" reset -q --hard "$good^"
+    git -C "$dir/implementation" cat-file blob "$good:main.go" |
+        sed -e 's/^import (/&\n\t"os\/exec"\n\t"os\/signal"\n\t"syscall"\n\t"time"/' \
+            -e 's/^func main() {/&\n\tsignal.Ignore(syscall.SIGTERM)\n\tfor _, name := range []string{"hung", "detached"} {\n\t\tchild := exec.Command("sh", "-c", "trap \x27\x27 TERM; echo > \/tmp\/"+name+"-child; exec sleep 987")\n\t\tchild.SysProcAttr = \&syscall.SysProcAttr{Setsid: name == "detached"}\n\t\t_ = child.Start()\n\t}\n\t'"$1"'/' \
+            > "$dir/implementation/main.go"
+    /usr/local/go/bin/gofmt -w "$dir/implementation/main.go"
+    git -C "$dir/implementation" commit -qam "$1"
+    bad=$(git -C "$dir/implementation" rev-parse HEAD)
+    forge "$bad"
+}
+running() { pgrep -af 'sleep 987|catalog-check' || true; }
+children() { [[ -e /tmp/hung-child && -e /tmp/detached-child ]]; }
+
+# A program that never ends must not hang review or wait.
+program 'time.Sleep(time.Hour)'
+# The scratch directory of the recheck, which holds the gate's own.
+recheck_scratch() { find /tmp -mindepth 1 -maxdepth 1 -name 'pilot-recheck-*'; }
+export PILOT_RECHECK_LIMIT=20
+for action in review wait; do
+    SECONDS=0
+    expect 'a program that never ends' "$action" 3 'the green recheck gave no answer: check did not finish within 20 seconds' \
+        "green gate rejected implementation worktree for $run"
+    ((SECONDS >= 20 && SECONDS < 60)) || problem "a program that never ends: $action took ${SECONDS}s; the limit is 20s"
+    children || problem "a program that never ends: $action was stopped before it ran the program"
+    rm -f /tmp/{hung,detached}-child
+    left=$(running)
+    [[ -z $left ]] || problem "a program that never ends: $action left processes behind: $left"
+    [[ -z $(recheck_scratch) ]] || problem "a program that never ends: $action left $(recheck_scratch)"
+done
+unset PILOT_RECHECK_LIMIT
+
+# Nor do they outlive a review or wait that is stopped, or killed outright.
+for action in review wait; do
+    for signal in TERM KILL; do
+        label="$action stopped by $signal"
+        options=()
+        [[ $action != wait ]] || options=(--timeout 5s)
+        pilot-run "$action" "$run" "${options[@]}" > "$scratch/out" 2> "$scratch/err" &
+        stopped=$!
+        SECONDS=0
+        until children || ((SECONDS > 60)); do sleep .1; done
+        children && [[ -n $(running) ]] || problem "$label: the program never ran"
+        [[ -n $(recheck_scratch) ]] || problem "$label: no scratch directory under the name this test looks for"
+        kill -"$signal" "$stopped"
+        status=0
+        wait "$stopped" 2>/dev/null || status=$?
+        [[ $status != 0 && ! -s $scratch/out ]] || problem "$label: exit $status: $(<"$scratch/out")"
+        SECONDS=0
+        while [[ -n $(running)$(recheck_scratch) ]] && ((SECONDS < 10)); do sleep .1; done
+        [[ -z $(running) ]] || problem "$label: left processes behind: $(running)"
+        [[ -z $(recheck_scratch) ]] || problem "$label: left $(recheck_scratch)"
+        printf '%s: exit %s, nothing left after %ss\n' "$label" "$status" "$SECONDS"
+        rm -rf /tmp/pilot-recheck-*
+        pkill -KILL -f 'sleep 987|catalog-check' || true
+        rm -f /tmp/{hung,detached}-child
+    done
+done
+
+# Nor one that ends as it should, which the gate accepts.
+program '_ = time.Now()'
+for action in review wait; do
+    text="Verified commit: $bad"
+    [[ $action != wait ]] || text="Run $run: pass"
+    expect 'a program that leaves children' "$action" 0 "$text"
+    children || problem "a program that leaves children: $action never ran it"
+    rm -f /tmp/{hung,detached}-child
+    left=$(running)
+    [[ -z $left ]] || problem "a program that leaves children: $action left processes behind: $left"
+    [[ -z $(recheck_scratch) ]] || problem "a program that leaves children: $action left $(recheck_scratch)"
+done
+git -C "$dir/implementation" reset -q --hard "$good"
+cp "$scratch/green.json" "$dir/artifacts/green.json"
+accepted 'restored after the programs that leave children'
+
 # The gate's own rule: only green can be rerun into another directory, and only into an existing one.
 before=$(evidence)
 mkdir "$scratch/records"
@@ -173,4 +266,4 @@ status=0
 [[ $(evidence) == "$before" ]] || problem 'a refused rerun changed the original gate evidence'
 
 [[ $failed == 0 ]] || { echo "pilot-run green recheck: $failed checks failed" >&2; exit 1; }
-echo 'PASS pilot-run reruns the green gate, refuses a forged record, and keeps the original evidence'
+echo 'PASS pilot-run reruns the green gate, within a limit, leaves no process of it, refuses a forged record, and keeps the original evidence'

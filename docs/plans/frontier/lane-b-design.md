@@ -132,7 +132,7 @@ If the source of a failure is ambiguous, it is infrastructure. The gate never gu
 
 ### 4. Attempt budget and lineage
 
-`max_attempts = 2` per step, from the profile. The ledger is evidence, not a second counter, so it cannot disagree with GC about when to stop. `pilot-run prepare` refuses a plan digest that already has an exhausted bead unless given `--trial REASON`, recorded in the manifest. A changed plan is the planner redesign that §9 asks for; an A/A rerun is an explicit new trial. Workers cannot call either path to earn attempts.
+`max_attempts = 2` per step, from the profile. The ledger is evidence, not a second counter, so it cannot disagree with GC about when to stop. `pilot-run prepare` refuses a plan digest that any earlier run launched, whatever became of that run, unless given `--trial REASON`, recorded in the manifest. `launch` checks again under its lock. The answer comes from the launch records alone: counting spent attempts from the ledger let a shortened or damaged ledger give a free repeat. `report` shows how attempts were spent. A changed plan is the planner redesign that §9 asks for; an A/A rerun is an explicit new trial. Workers cannot call either path to earn attempts.
 
 The gate decides *when* to judge and *what to do* with the result. The rules for a good red or green commit live in one separate module (W2 in [README.md](README.md)), which the gate calls. When `prepare` starts attempt 2, it adds the failed check identifier and at most 4 KiB of gate output to the worker's pack, never the earlier diff.
 
@@ -395,7 +395,7 @@ Acceptance:
   (ordered commits with bead and stage, plan hash, base, profile and config hash).
 - The single-bead pilots still work.
 - pilot-run can prepare, launch, wait on, and report a batch; it refuses an
-  exhausted plan without --trial REASON; wait reports an overdue reservation.
+  launched plan without --trial REASON; wait reports an overdue reservation.
 - Prompts use factory.blocked and never gc.outcome=fail. Worker instructions take
   their task from the pack and suit any Catalog bead.
 - The full C1–C6 rehearsal (test 22) passes from the built image, and the runbook
