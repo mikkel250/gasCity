@@ -283,7 +283,7 @@ class BatchRun:
 
     def verify(self):
         """Rejudge the accepted commits and print the approved chain, as `pilot-run verify` does."""
-        done = subprocess.run([self.gates['verify'], 'verify', str(RUN)], cwd=CITY,
+        done = subprocess.run([self.gates['verify'], 'verify', str(RUN), str(os.getpid())], cwd=CITY,
                               env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
                               timeout=GATE_TIMEOUT)
         if done.returncode == 0:
