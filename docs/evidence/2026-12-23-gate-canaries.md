@@ -71,7 +71,7 @@ A gate fix makes its open cases fail with "no longer reproduces". In the same PR
 
 December 28, 2026. The same command now covers the gates that a batch image adds. It recognizes such an image by its `check-batch` and runs the installed bead judge, prepare stage, batch gate and `pilot-batch verify` on real commits, with stand-ins only for Gas City and the guard's seat. The publisher's batch rules run from the checkout through their own tests. No gate was changed, and no model, factory volume or held-out suite was used.
 
-The batch image was `sha256:8f92d80af3f6d26bc5f15b0d086b6124969d388d9bfdc0b45f5cafd2c87f47c4`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `93f2bd1`, whose gates are those of slice 3 at `383aae1`.
+The batch image was `sha256:66c519f6ee9bcb074e7c90939295589dbf27b62cc81e28674f5478e555a1170b`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `152618f`, whose gates are those of slice 3 at `2eb9aa0`.
 
 | Command | Result |
 |---|---|
