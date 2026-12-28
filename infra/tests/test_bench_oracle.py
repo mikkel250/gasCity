@@ -1044,7 +1044,7 @@ class Leftovers(unittest.TestCase):
         return {'.ID': uuid.uuid4().hex * 2, '.Names': name or f'gascity-{kind}-{uuid.uuid4().hex}',
                 '.Label "org.gascity.oracle.pid"': str(pid), '.CreatedAt': created or made}
 
-    def sweep(self, containers, ps='', rm='print(sys.argv[-1])'):
+    def sweep(self, containers, ps='', rm='print(sys.argv[-1])', seconds=2):
         """Return what the sweep asked Docker to remove, what it said on stderr, and how long it took.
 
         The stand-in fills in the format it is given as Docker does: a value as it is, or as JSON where
@@ -1065,7 +1065,7 @@ class Leftovers(unittest.TestCase):
         (directory / 'docker').chmod(0o700)
         started = time.monotonic()
         with mock.patch.dict(os.environ, PATH=f'{directory}{os.pathsep}{os.environ["PATH"]}'), \
-                mock.patch.multiple(bench, DOCKER_SECONDS=2, REMOVE_SECONDS=2), \
+                mock.patch.multiple(bench, DOCKER_SECONDS=2, REMOVE_SECONDS=seconds), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
             bench.remove_leftovers()
         return (directory / 'removed').read_text().split(), stderr.getvalue().splitlines(), time.monotonic() - started
@@ -1130,6 +1130,11 @@ class Leftovers(unittest.TestCase):
         self.assertEqual(removed, [many[0]['.ID']])
         self.assertEqual(said, named('could not remove', many[:1]) + named('no time left to remove', many[1:]))
         self.assertLess(took, 2 + 6)
+        # A removal gets what the ones before it left, not the whole allowance: each of these would take four
+        # seconds of the six, so the first ends, the second is cut off and the third is not asked for.
+        removed, said, _ = self.sweep(many[:3], rm='time.sleep(4)', seconds=6)
+        self.assertEqual(removed, [container['.ID'] for container in many[:2]])
+        self.assertEqual(said, named('could not remove', many[1:2]) + named('no time left to remove', many[2:3]))
         # Control: the same listing with a Docker that answers.
         self.assertEqual(self.sweep(left)[:2], (ids, []))
 
