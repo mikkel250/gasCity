@@ -1804,6 +1804,32 @@ def fail_closed_rules(base):
         'gate:missing-verdict', 'quality', 'm1', 1, None), gap
     pack = json.loads((RUN / 'packs/C1.test-author.json').read_text())
     assert pack['previous_attempt']['check'] == 'gate:missing-verdict', pack
+    # The same happens when the ledger loses a quality verdict after Gas City made attempt 2: nothing is judged
+    # again or accepted, but the name of the failure and its feedback are gone.
+    new_run('r-lost', base)
+    launch('C1', 'red', 'l1')
+    commit('C1', 'red', 'catalog_c1_test.go', 'package main // l1\n')
+    judge('quality', 'red:scope', reason='outside the test')
+    gate('C1', 'red', 'l1', 1, 1)
+    path, calls = RUN / 'ledger.jsonl', len(judge_calls())
+    path.write_bytes(b''.join(path.read_bytes().splitlines(keepends=True)[:-1]))
+    beads(['l2'], l1=('closed', attempt('C1', 'red', 1)), l2=('open', attempt('C1', 'red', 2)))
+    assert prepare('pilot-test-author')[0] == 'run\n'
+    gap, = ledger('verdict')
+    assert (gap['check'], gap['class'], gap['attempt'], gap['commit']) == (
+        'gate:missing-verdict', 'quality', 'l1', None) and len(judge_calls()) == calls, gap
+    text = (RUN / 'packs/C1.test-author.json').read_text()
+    assert json.loads(text)['previous_attempt']['check'] == 'gate:missing-verdict'
+    assert 'red:scope' not in text and 'outside the test' not in text
+    # Each launch record that is lost gives one relaunch back.
+    kept = [row for row in ledger() if row['attempt'] == 'l1']
+    assert [prepare('pilot-test-author')[0] for _ in range(2)] == ['run\n', 'limit\n']
+    write_ledger(*kept)
+    assert [prepare('pilot-test-author')[0] for _ in range(3)] == ['run\n', 'run\n', 'limit\n']
+    # With the launch of attempt 1 gone as well there is nothing to record the gap for, and prepare fails.
+    write_ledger()
+    prepare('pilot-test-author', expected=1)
+    assert 'no single failed verdict' in events('prepare-failed')[-1]['reason']
 
 
 def marker_rules(module):
