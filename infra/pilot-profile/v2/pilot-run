@@ -266,8 +266,9 @@ status() {
     gc_city bd list --all --limit 0 --metadata-field "gc.root_bead_id=$root" --json |
         jq -r '.[] | ([.id, .status, (.metadata["gc.outcome"] // "-"), .title] | @tsv),
             # A worker wrote this text: one line, no control or formatting characters, and not all of it.
-            (.metadata["factory.blocked"] // empty | tostring | gsub("[\\p{C}\\p{Z}]+"; " ") |
-                "  worker reported blocked: \(.[:400])")'
+            # Gas City copies it to the beads above the attempt, which have no iteration.
+            (select(.metadata["gc.iteration"] != null) | .metadata["factory.blocked"] // empty | tostring |
+                gsub("[\\p{C}\\p{Z}]+"; " ") | "  worker reported blocked: \(.[:400])")'
     for stage in red green; do
         if [[ -f $dir/artifacts/$stage.json ]]; then
             jq -r '"\(.stage): \(.result) — \(.reason // .commit)"' "$dir/artifacts/$stage.json"
