@@ -180,13 +180,21 @@ Workers share a user with the controller and can write the whole run directory. 
 
 ### Guard recovery
 
-A batch holds when a worker overruns its 30-minute wall time, the worker CLI exits with an error, a gate cannot reach a verdict after its retries, or the same attempt is relaunched a third time. No attempt is spent. `pilot-run wait` names the incident. A worker that sets `gc.outcome=fail` against its instructions can also end this way: its idle session keeps the seat, and the next attempt waits, until the wall time.
+A batch holds when a worker overruns its 30-minute wall time, the worker CLI exits with an error, a gate cannot reach a verdict after its retries, or the same attempt is relaunched a third time. No attempt is spent. `pilot-run wait` names the incident.
 
 1. In `/factory/city`, run `/opt/factory/pilot-workflow/cursor-guard status` and read each marker. Preserve the evidence listed under [Worker-only guard](#worker-only-guard-stop-recover-or-roll-back), plus the run's `ledger.jsonl` and `stage.log`. Find and fix the cause first; on a provider or quota error, do not switch models.
 2. If any marker is an `inflight` reservation, or a guard incident without `reaped_all: true`, do [Restart recovery](#restart-recovery) first. A gate hold (`class: gate_infrastructure`) or an incident with `reaped_all: true` needs no restart.
 3. Run `cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` for each marker, and check that `status` reports `clear`.
 4. Run `gc resume --json`, then `gc reload --json`. Do not skip the reload: `gc resume` does not wake the controller, which can go on using the empty work list it cached while suspended for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)).
 5. Run `pilot-run wait` on the **original** run again. The same attempt relaunches on a clean tree; after a gate hold, the commit already submitted is judged with no new worker. If nothing is claimed, wait at least six minutes before treating it as a fault.
+
+### Stalled second attempt
+
+A worker that sets `gc.outcome=fail` on its first attempt, against its instructions, can leave its idle session in the only seat, so attempt 2 cannot start.
+
+- **Recognise it:** `pilot-run status "$RUN"` shows a step's first attempt closed with `fail` and another bead of that title still open. `pilot-run report "$RUN"` shows attempt 1 with `no verdict` and no attempt 2. `cursor-guard status` still shows an `inflight` marker whose `at` is when attempt 1 launched.
+- **What happens by itself:** when that worker reaches its wall time, at most 30 minutes after it started, the guard stops it and holds with `worker_wall_time_exceeded`. Attempt 2 is not spent.
+- **What to do:** wait for the hold, then follow [Guard recovery](#guard-recovery). Its `clear`, then the resume, let attempt 2 launch from a clean tree.
 
 ### Restart recovery
 
