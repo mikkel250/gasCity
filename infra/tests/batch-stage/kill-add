@@ -1,0 +1,7 @@
+#!/bin/sh
+# A smudge filter that SIGKILLs Git partway through `git worktree add`: first the add itself, so it cannot
+# tidy up, then the checkout it started, which is this filter's parent.
+add=$(cut -d' ' -f4 "/proc/$PPID/stat")
+tr '\0' ' ' < "/proc/$add/cmdline" > /tmp/killed-git
+kill -9 "$add" "$PPID"
+cat

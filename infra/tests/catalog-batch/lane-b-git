@@ -1,0 +1,33 @@
+#!/usr/bin/python3 -I
+"""Fault fixture for the Lane B batch rehearsal: the `git` that the real judging module runs, held back.
+
+lane-b-judge puts this first on the judge's PATH. While /tmp/lane-b/judge-wait exists it records itself and
+the judge that started it, and waits: the real judge is then running with a live child in another session,
+so the harness can stop the dispatcher in the middle of judging. After that it becomes the real git.
+The judge allows a git command 30 seconds.
+"""
+import json
+import os
+from pathlib import Path
+import sys
+from time import sleep
+
+WAIT = Path('/tmp/lane-b/judge-wait')
+
+
+def identity(pid):
+    """A PID and its start time, which together name one process even after the PID is reused."""
+    fields = Path(f'/proc/{pid}/stat').read_text().rpartition(')')[2].split()
+    return {'pid': pid, 'start': fields[19], 'parent': int(fields[1])}
+
+
+if WAIT.exists():
+    judge = os.getppid()
+    row = {'judge': identity(judge), 'descendant': identity(os.getpid()),
+           'command': Path(f'/proc/{judge}/cmdline').read_text().split('\0')[:-1],
+           'sessions': [os.getsid(judge), os.getsid(0)]}
+    with open('/tmp/lane-b/judge.jsonl', 'a') as out:
+        out.write(json.dumps(row, sort_keys=True) + '\n')
+    while WAIT.exists():
+        sleep(.05)
+os.execv('/usr/bin/git', ['git', *sys.argv[1:]])

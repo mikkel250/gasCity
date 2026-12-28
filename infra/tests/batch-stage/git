@@ -1,0 +1,11 @@
+#!/bin/sh
+# Real Git, plus one fault for the tests: SIGKILL batch-stage right after the step named in /tmp/kill-after.
+# batch-stage calls: git -c NAME=VALUE ... SUBCOMMAND FIRST-ARGUMENT ...
+/usr/bin/git "$@"
+status=$?
+while [ "$1" = -c ]; do shift 2; done
+if [ -f /tmp/kill-after ] && [ "$(cat /tmp/kill-after)" = "$1 $2" ]; then
+    rm -f /tmp/kill-after
+    kill -9 "$PPID"
+fi
+exit "$status"
