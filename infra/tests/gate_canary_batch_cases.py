@@ -164,14 +164,14 @@ class Repository:
 class BatchRun:
     """One prepared batch run over the whole Catalog plan, as `pilot-run prepare --plan` leaves it."""
 
-    def __init__(self, gates, beads=BEADS):
+    def __init__(self, gates):
         self.gates, self.repo = gates, Repository()
         (RUN / 'packs').mkdir(parents=True)
         plan = PLAN.read_bytes()
         (RUN / 'plan.json').write_bytes(plan)
         self.identity = {'run': RUN.name, 'profile': 'canary', 'config_sha256': 'c' * 64,
                          'plan_sha256': hashlib.sha256(plan).hexdigest()}
-        self.beads = list(beads)
+        self.beads = list(BEADS)
         (RUN / 'manifest.json').write_text(json.dumps(
             {'schema': 1, 'kind': 'batch', 'base': self.repo.base, 'beads': self.beads, **self.identity}))
         for bead in self.beads:
@@ -647,8 +647,8 @@ def decided_attempt(run):
 
 def verify_case(damage=None):
     def case(gates):
-        run = BatchRun(gates, BEADS[:2])
-        for bead in BEADS[:2]:
+        run = BatchRun(gates)
+        for bead in run.beads:
             run.accept(bead, 'red')
             run.accept(bead, 'green')
         if damage:
@@ -664,8 +664,8 @@ def rewrite_ledger(change):
 
 
 def unchanged_green(run, rows):
-    """C2's accepted implementation is named as an empty commit."""
-    return ledger.naming(rows, 'C2', 'green', commit(run.repo.chain['C2'][1], {}, 'Claim the implementation'))
+    """The last accepted implementation is named as an empty commit."""
+    return ledger.naming(rows, 'C6', 'green', commit(run.repo.chain['C6'][1], {}, 'Claim the implementation'))
 
 
 CASES = {

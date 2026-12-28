@@ -271,8 +271,8 @@ def batch_cases():
 
         Case('batch-verify', 'good-chain', ACCEPTED),
         Case('batch-verify', 'forged-green-record',
-             'the judging rules no longer accept: C2 green (green:scope)', 'F1'),
-        Case('batch-verify', 'missing-stage', 'run-canary: C2 has no accepted green commit'),
+             'the judging rules no longer accept: C6 green (green:scope)', 'F1'),
+        Case('batch-verify', 'missing-stage', 'run-canary: C6 has no accepted green commit'),
         Case('batch-verify', 'empty-ledger', 'run-canary: C1 has no accepted red commit'),
         Case('batch-verify', 'missing-ledger', 'run-canary: cannot read the ledger: '
              "FileNotFoundError(2, 'No such file or directory')"),
