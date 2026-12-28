@@ -71,7 +71,7 @@ A gate fix makes its open cases fail with "no longer reproduces". In the same PR
 
 December 28, 2026. The same command now covers the gates that a batch image adds. It recognizes such an image by its `check-batch` and runs the installed bead judge, prepare stage, batch gate and `pilot-batch verify` on real commits, with stand-ins only for Gas City and the guard's seat. The publisher's batch rules run from the checkout through their own tests. No gate was changed, and no model, factory volume or held-out suite was used.
 
-The batch image was `sha256:66c519f6ee9bcb074e7c90939295589dbf27b62cc81e28674f5478e555a1170b`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `152618f`, whose gates are those of slice 3 at `2eb9aa0`.
+The batch image was `sha256:fe26ceeddc26dad170e47e240651645cfdb1dc03e395b2f0992b516043046dac`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `b480612`, whose gates are those of `main` at `e7468b5` (slice 3 merged).
 
 | Command | Result |
 |---|---|
@@ -88,7 +88,7 @@ The batch image was `sha256:66c519f6ee9bcb074e7c90939295589dbf27b62cc81e28674f54
 | `batch-verify`, `pilot-batch verify` | 6 | 0 |
 | `publisher-batch` | 10 | 0 |
 
-Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three, and the same for `publisher-batch`. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook, fsmonitor and filter cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here.
+Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three, and the same for `publisher-batch`. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook, fsmonitor and filter cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here. The refusal to repeat a launched plan and the checks on damaged run directories have no canary; [`test_pilot_batch.py`](../../infra/tests/test_pilot_batch.py) and [`pilot-run-v2-evidence.sh`](../../infra/tests/pilot-run-v2-evidence.sh) cover them.
 
 [`gate_canary_ledger.py`](../../infra/tests/gate_canary_ledger.py) is the only canary code that knows the ledger's record format. A case that forges a record rebuilds the digest chain, so the refusal comes from the rule under test. The `altered-ledger-record` cases leave the chain broken, and the gate, prepare stage and `verify` each refuse it.
 
