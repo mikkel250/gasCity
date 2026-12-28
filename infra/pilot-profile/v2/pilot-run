@@ -174,7 +174,8 @@ launch() {
     [[ ! -e $dir/dispatch.json ]] || fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
     # Do not enqueue a fresh pilot while the model route is active or held.
     guard_state="$city/.gc/runtime/cursor-guard"
-    [[ ! -e $guard_state/hold && ! -e $guard_state/inflight ]] ||
+    # A link to nothing counts too: batch-stage takes any marker it cannot read for a hold.
+    [[ ! -e $guard_state/hold && ! -L $guard_state/hold && ! -e $guard_state/inflight && ! -L $guard_state/inflight ]] ||
         fail "guard active or held; no pilot dispatched"
     formula=$(jq -er .formula "$dir/manifest.json")
     task=$(jq -er 'if .kind == "batch" then "batch" else .task // "whitespace" end' "$dir/manifest.json")
@@ -257,17 +258,26 @@ status() {
         fi
     done
     if is_batch; then
-        batch report "$dir" || die "could not read the batch records of $id"
+        report_batch
     else
         printf 'Artifacts: %s/artifacts\n' "$dir"
     fi
+}
+
+# pilot-batch exits 3 for records that batch-stage would refuse. Say so on standard output too, where
+# the workflow's own "closed (pass)" may stand above it.
+report_batch() {
+    local status=0
+    batch report "$dir" || status=$?
+    [[ $status != 3 ]] || printf 'Batch records of %s: DAMAGED or unreadable. None of their verdicts count.\n' "$id"
+    [[ $status == 0 ]] || die "could not read the batch records of $id"
 }
 
 # report RUN: every attempt of a batch and its verdict, from the ledger.
 report() {
     use_run "$@"
     is_batch || fail "report is for a batch run; use status"
-    batch report "$dir" || die "could not read the batch records of $id"
+    report_batch
 }
 
 # verify RUN: rerun the judging rules on every accepted commit and print the approved chain.
@@ -343,7 +353,7 @@ settle_wait() {
         pass)
             if is_batch; then
                 batch chain "$dir" >/dev/null ||
-                    die "workflow $root reports pass but the ledger lacks an accepted commit for every stage"
+                    die "workflow $root reports pass but the ledger is damaged or lacks an accepted commit for every stage"
                 printf 'Run %s: pass (workflow %s)\n' "$id" "$root"
                 exit 0
             fi

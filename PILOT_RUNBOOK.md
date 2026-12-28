@@ -121,6 +121,7 @@ The runner retries once, and only when the answer is not valid JSON or fails pre
 bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
 IMAGE=sha256:IMAGE_ID
 python3 -B infra/tests/test_pilot_profile_v2.py
+python3 -B infra/tests/test_pilot_batch.py
 infra/tests/pilot-run-v2-wait.sh "$IMAGE"
 infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
 infra/tests/pilot-run-v2-green-recheck.sh "$IMAGE"
@@ -156,6 +157,9 @@ docker compose exec -T city pilot-run verify "$RUN" > "approved-chain-$RUN.json"
 - `launch` prints the launch snapshot: base, plan hash, bead order, the manifest's own hash, `main`, `config_sha256` and the profile identity. Workers can write the run directory, so the copy you keep outside the container is the record to compare against.
 - `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, `main`, profile, `config_sha256` or formula layout). Rerun it after a timeout; it is safe to repeat. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).
 - `report` lists every attempt with its verdict, launches and times, from the ledger. `status` adds the workflow's beads.
+- `wait`, `verify`, `report`, `status` and `prepare` read the ledger under the same rules as the gate. If the gate would refuse it, none of its verdicts count: `wait` and `verify` exit 3, and `report` and `status` print `DAMAGED` and exit 3. Preserve the run directory and find the cause; do not edit the ledger. An unfinished last line only means that its writer was killed: it does not count, `report` and `status` say so, and the gate removes it on its next read.
+- A ledger that passes these rules can still be forged. The digest chain has no key, so a worker that rewrites the whole ledger can make one that holds, and `wait` then reports a pass. Only `verify`, which judges every commit again, is grounds to publish.
+- `prepare` also reads every earlier run of the same plan and refuses if one is damaged, even with `--trial`, because it cannot tell whether that run used up its attempts. Once the evidence is preserved, move that run directory out of `/factory/pilot-runs` and prepare again.
 - `verify` makes the same snapshot checks, runs the judging rules again on every accepted commit, writes the results to a new `verify-*.json` in the run directory without touching the ledger, and prints the [approved chain](infra/publisher/README.md) only if all pass. Exit 3 means no chain: do not publish.
 
 `config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the six formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.

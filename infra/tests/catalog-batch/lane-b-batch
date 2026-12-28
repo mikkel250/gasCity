@@ -67,6 +67,20 @@ def meta(row, field):
     return (row.get('metadata') or {}).get('gc.' + field)
 
 
+def sealed(rows):
+    """The rows with a digest chain that holds, computed here from its description, as a forger would."""
+    def digest(previous, body):
+        return hashlib.sha256((previous + json.dumps(body, sort_keys=True)).encode()).hexdigest()
+
+    previous = digest('', {key: rows[0][key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')})
+    done = []
+    for row in rows:
+        body = {key: value for key, value in row.items() if key != 'digest'}
+        previous = digest(previous, body)
+        done.append(dict(body, digest=previous))
+    return done
+
+
 def profile_archive(wall_time):
     """A root-owned active profile for docker cp: the guard trusts no other owner."""
     data = json.dumps({'worker_wall_time': wall_time, 'provider': {
@@ -261,6 +275,10 @@ class Rehearsal:
 
     def ledger(self, kind=None):
         return [row for row in self.lines(f'{RUN}/ledger.jsonl') if kind in (None, row['type'])]
+
+    def write_ledger(self, directory, rows):
+        self.x('sh', '-ec', 'cat > "$1/ledger.jsonl"', '_', directory,
+               input=''.join(json.dumps(row, sort_keys=True) + '\n' for row in rows))
 
     def stage_log(self, event=None):
         return [row for row in self.lines(f'{RUN}/stage.log') if event in (None, row['event'])]
@@ -604,6 +622,14 @@ class Rehearsal:
                 and self.x('stat', '-c', '%a', f'{RUN}/plan.json') == '444'
                 and self.x('cat', f'{RUN}/ledger.jsonl') == '', f'unexpected prepared run: {manifest}')
 
+        # A link to nothing in place of the hold is unreadable, so it blocks a launch as it blocks a gate.
+        self.x('sh', '-ec', 'mkdir -p "$1"; ln -s /nowhere "$1/hold"', '_', GUARD_STATE)
+        try:
+            status, _, err = self.pilot_run('launch', run)
+        finally:
+            self.x('rm', f'{GUARD_STATE}/hold')
+        require(status == 1 and 'guard active or held; no pilot dispatched' in err, f'launched past a hold: {err}')
+
         self.script({'C3/green/1': 'undeclared'})
         self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         status, out, err = self.pilot_run('launch', run)
@@ -679,19 +705,55 @@ class Rehearsal:
                 'verify did not rejudge the twelve commits apart from the ledger')
         (self.evidence / 'approved-chain.json').write_text(out + '\n')
 
-        # Workers can write the ledger. One that names a commit the rules reject yields no chain.
+        # A ledger that batch-stage would refuse is damaged for every reader, and nothing in it is judged.
+        good = self.lines(f'{RUN}/ledger.jsonl')
+        self.x('cp', f'{RUN}/ledger.jsonl', '/tmp/lane-b/ledger.kept')
+        first_try = next(row for row in good if row['type'] == 'verdict' and row['class'] == 'quality')
+        for label, rows, reason in (
+            ('changed record', [*good[:-1], dict(good[-1], reason='other words')],
+             f'ledger record {len(good)} does not continue the digest chain'),
+            ('moved record', sealed([good[1], good[0], *good[2:]]), 'ledger record 1 cannot follow the start'),
+            ('failure turned into a pass',
+             sealed([dict(row, **{'class': 'pass'}) if row == first_try else row for row in good]),
+             'is a pass verdict that cannot have check green:scope'),
+        ):
+            self.write_ledger(RUN, rows)
+            try:
+                answers = {command: self.pilot_run(command, run, *extra) for command, *extra in (
+                    ('wait', '--timeout', '5s'), ('verify',), ('report',), ('status',))}
+            finally:
+                self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
+            require(all(status == 3 and 'the ledger is DAMAGED' in err and reason in err
+                        for status, _, err in answers.values())
+                    and answers['wait'][1] == answers['verify'][1] == ''
+                    and all('DAMAGED' in answers[command][1] and 'Accepted' not in answers[command][1]
+                            for command in ('report', 'status')), f'a {label} was not refused: {answers}')
+        # A killed writer's unfinished last line does not count, and does not spoil the records before it.
+        self.x('sh', '-ec', 'head -c 40 /tmp/lane-b/ledger.kept >> "$1"', '_', f'{RUN}/ledger.jsonl')
+        try:
+            answers = {command: self.pilot_run(command, run, *extra) for command, *extra in (
+                ('wait', '--timeout', '5s'), ('report',))}
+        finally:
+            self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
+        require(all(status == 0 for status, _, _ in answers.values())
+                and 'The last ledger record is unfinished' in answers['report'][1]
+                and 'Accepted 12 of 12 stages' in answers['report'][1], f'an unfinished last record: {answers}')
+
+        # Workers can write the ledger, and the chain cannot show one that is rewritten as a whole. wait
+        # believes it. verify judges again, so one that names a commit the rules reject yields no chain.
         unchanged = self.x('sh', '-ec', '''export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@example.invalid
             export GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@example.invalid
             git -C /factory/pilot commit-tree "$1^{tree}" -p "$1" -m "No change"''', '_', commits[-2]['commit'])
-        self.x('sh', '-ec', '''cp "$1" /tmp/lane-b/ledger.kept
-            jq -c --arg old "$2" --arg new "$3" 'if .type == "verdict" and .commit == $old then .commit = $new else . end' \
-                /tmp/lane-b/ledger.kept > "$1"''', '_', f'{RUN}/ledger.jsonl', commits[-1]['commit'], unchanged)
+        self.write_ledger(RUN, sealed([dict(row, commit=unchanged) if row.get('commit') == commits[-1]['commit']
+                                       else row for row in good]))
         try:
+            believed, _, _ = self.pilot_run('wait', run, '--timeout', '5s')
             status, out, err = self.pilot_run('verify', run, timeout=3000)
         finally:
             self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
         reruns = sorted(set(self.x('sh', '-c', f'ls {RUN}/verify-*.json').split()) - {rerun})
-        require(status == 3 and out == '' and 'no longer accept: C6 green' in err and 'no approved chain' in err
+        require(believed == 0 and status == 3 and out == ''
+                and 'no longer accept: C6 green' in err and 'no approved chain' in err
                 and len(reruns) == 1 and self.sha256(f'{RUN}/ledger.jsonl') == ledger,
                 f'a ledger naming a rejected commit was verified: {status} {out} {err}')
         refused = json.loads(self.x('cat', reruns[0]))
@@ -726,9 +788,11 @@ class Rehearsal:
         # A plan with a step that failed every attempt is refused without --trial. This run had none.
         status, again, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
         require(status == 0, f'a plan with no exhausted bead was refused: {err}')
-        self.x('sh', '-ec', '''mkdir "$1"; cp "$2/manifest.json" "$2/plan.json" "$1/"
-               jq -c 'select(.type == "verdict" and .bead == "C3" and .class == "quality") | ., (.iteration = 2)' \
-                   "$2/ledger.jsonl" > "$1/ledger.jsonl"''', '_', '/factory/pilot-runs/run-exhausted', RUN)
+        spent = '/factory/pilot-runs/run-exhausted'
+        self.x('sh', '-ec', '''mkdir "$1"; cp "$2/plan.json" "$1/"
+               jq '.run = "run-exhausted"' "$2/manifest.json" > "$1/manifest.json"''', '_', spent, RUN)
+        failed = [dict(row, run='run-exhausted') for row in good if row['attempt'] == first_try['attempt']]
+        self.write_ledger(spent, sealed([*failed, *(dict(row, attempt='second', iteration=2) for row in failed)]))
         status, out, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
         require(status == 1 and 'run-exhausted' in err and '--trial REASON' in err and out == '',
                 f'an exhausted plan was prepared without --trial: {out} {err}')
