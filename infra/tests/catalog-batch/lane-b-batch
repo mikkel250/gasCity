@@ -673,8 +673,11 @@ class Rehearsal:
 
         # What prepare fixed must still hold at launch. Each change is refused before anything is dispatched.
         for label, path, edit, reason in (
-            ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since prepare'),
+            ('a missing plan', f'{RUN}/plan.json', None, 'lacks something that prepare writes'),
             ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
+             'stored plan is missing or changed since prepare'),
+            # Nobody will ever write to this one, and a launch that waits for it blocks every other launch.
+            ('a FIFO as the plan', f'{RUN}/plan.json', 'rm -f "$1"; mkfifo "$1"',
              'stored plan is missing or changed since prepare'),
             ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since prepare'),
         ):
@@ -688,6 +691,11 @@ class Rehearsal:
         finally:
             self.x('rm', f'{GUARD_STATE}/hold')
         require(status == 1 and 'guard active or held; no pilot dispatched' in err, f'launched past a hold: {err}')
+
+        # Nothing has launched this plan yet, so a second run of it can be prepared.
+        prepare = 'prepare', '--plan', '/dev/stdin'
+        status, late, err = self.pilot_run(*prepare, stdin=plan)
+        require(status == 0, f'a plan that was never launched was refused: {err}')
 
         self.script({'C3/green/1': 'undeclared'})
         self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
@@ -836,6 +844,8 @@ class Rehearsal:
             ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since launch'),
             ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
              'stored plan is missing or changed since launch'),
+            ('a FIFO as the plan', f'{RUN}/plan.json', 'rm -f "$1"; mkfifo "$1"',
+             'stored plan is missing or changed since launch'),
             ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since launch'),
         ):
             with self.changed(path, edit):
@@ -851,27 +861,33 @@ class Rehearsal:
             status, out, err = self.pilot_run(*action, timeout=3000)
             require(status == 0, f'the restored run no longer completes {action[0]}: {err}')
 
-        # A plan with a step that used every attempt is refused without --trial. This run had none, so two more
-        # runs can be prepared from it.
-        prepared = []
-        for _ in range(2):
-            status, out, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
-            require(status == 0, f'a plan with no exhausted bead was refused: {err}')
-            prepared.append(out)
-        spent, late = prepared
-        # Gas City skips the gate of a worker that fails itself, so nothing records a verdict for the last attempt.
-        # The first attempt fails at its gate instead, so that the plan has one verdict to report.
-        self.use_run(spent)
-        self.script({'C1/red/1': 'empty-commit', 'C1/red/2': 'self-fail'})
+        # Now only a trial repeats the plan, although its run passed. That holds for the run prepared before, too.
         self.seat_free()
-        status, out, err = self.pilot_run('launch', spent)
+        self.launch_refused('a run of a plan launched since prepare', f'was already launched by {run}.', late)
+        # Neither a lost manifest nor a trial that is no reason gets past that.
+        with self.changed(f'{RUN}/manifest.json', None):
+            self.launch_refused('a plan whose launched run lost its manifest', f'{run} may have been launched', late)
+            self.refused('a trial beside a run that lost its manifest', f'{run} may have been launched',
+                         (*prepare, '--trial', 'A/A rerun'), status=1, stdin=plan)
+        for value in ('true', '" "'):
+            with self.changed(f'/factory/pilot-runs/{late}/manifest.json',
+                              f'''jq '.trial = {value}' /tmp/lane-b/changed > "$1"'''):
+                self.launch_refused(f'the trial {value}', 'a trial that is not a reason', late)
+        status, failing, err = self.pilot_run(*prepare, '--trial', 'A/A rerun', stdin=plan)
+        require(status == 0 and json.loads(self.x('cat', f'/factory/pilot-runs/{failing}/manifest.json'))['trial']
+                == 'A/A rerun', f'--trial did not prepare a recorded trial: {err}')
+        # Gas City skips the gate of a worker that fails itself, so nothing records a verdict for the last attempt.
+        # The first attempt fails at its gate instead, so that the run has one verdict to report.
+        self.use_run(failing)
+        self.script({'C1/red/1': 'empty-commit', 'C1/red/2': 'self-fail'})
+        status, out, err = self.pilot_run('launch', failing)
         require(status == 0, f'launch failed: {err}')
-        settled = ('wait', spent, '--timeout', '5s')
-        self.wait_failed(spent, out)
+        self.wait_failed(failing, out)
+        settled = ('wait', failing, '--timeout', '5s')
         require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope')]
                 and len(self.ledger('launch')) == 2, f'unexpected verdicts: {self.verdicts()}')
         for command in ('report', 'status'):
-            status, out, err = self.pilot_run(command, spent)
+            status, out, err = self.pilot_run(command, failing)
             require(status == 0 and 'C1 red attempt 2: no verdict, 1 launch' in out.splitlines()
                     and out.endswith('Accepted 0 of 12 stages; 1 failed attempts; 1 without a verdict; 2 launches; '
                                      '0 refused launches'), f'{command} hides the last attempt: {out} {err}')
@@ -881,23 +897,29 @@ class Rehearsal:
         status, out, err = self.pilot_run(*settled)
         require(status == 1, f'the restored failed run: {status} {out} {err}')
 
-        # Now the plan is exhausted, also for the run that was prepared before.
-        self.seat_free()
-        self.launch_refused('a run of a plan exhausted since prepare', f'already used every attempt of a step in {spent}',
-                            late)
-        self.refused('an exhausted plan', '--trial REASON', ('prepare', '--plan', '/dev/stdin'), status=1, stdin=plan)
-        status, trial, err = self.pilot_run('prepare', '--plan', '/dev/stdin', '--trial', 'A/A rerun', stdin=plan)
-        require(status == 0 and json.loads(self.x('cat', f'/factory/pilot-runs/{trial}/manifest.json'))['trial']
-                == 'A/A rerun', f'--trial did not prepare a recorded trial: {err}')
-        require(sorted(self.x('ls', '/factory/pilot-runs').split()) == sorted([run, spent, late, trial, 'launch.lock']),
-                'a refused prepare left something behind')
+        self.use_run(run)  # For the evidence. The failed run's report is in pilot-run.log.
+
+        # A failed run needs a trial to be repeated, like one that passed.
+        self.refused('a launched plan', f"was already launched by {', '.join(sorted([run, failing]))}. Change the plan, "
+                     'or repeat it on purpose with prepare --plan FILE --trial REASON', prepare, status=1, stdin=plan)
+        status, trial, err = self.pilot_run(*prepare, '--trial', 'after a failure', stdin=plan)
+        require(status == 0, f'--trial did not prepare a run of a failed plan: {err}')
+        require(sorted(self.x('ls', '/factory/pilot-runs').split())
+                == sorted([run, failing, late, trial, 'launch.lock']), 'a refused prepare left something behind')
         # A worker that fails its own first attempt must leave the seat to attempt 2 long before its wall time of
         # 30 minutes, also after many sessions in one container.
-        self.use_run(trial)
         self.script({'C1/red/1': 'self-fail', 'C1/red/2': 'empty-commit'})
+        self.seat_free()
+        # The workflow of the first run is closed, but it is not the one that the failed run launched.
+        first = json.loads(self.x('cat', f'{RUN}/dispatch.json'))['workflow_id']
+        with self.changed(f'/factory/pilot-runs/{failing}/dispatch.json',
+                          f'''jq '.workflow_id = "{first}"' /tmp/lane-b/changed > "$1"'''):
+            self.launch_refused('a launch record that names the workflow of another run',
+                                f'or is not the workflow of {failing}', trial)
         status, out, err = self.pilot_run('launch', trial)
         require(status == 0 and json.loads(out.splitlines()[-1])['plan_sha256'] == plan_sha256,
-                f'a trial of the exhausted plan did not launch: {err}')
+                f'a trial of a failed plan did not launch: {err}')
+        self.use_run(trial)
         self.wait_failed(trial, out)
         left = [row['at'] for row in self.worker('submitted') if row['action'] == 'self-fail'][-1]
         relaunched = self.worker('launch')[-1]['at'] - left
@@ -914,7 +936,7 @@ class Rehearsal:
         status, run, err = self.pilot_run('prepare', '--task', 'help')
         require(status == 0, f'prepare failed: {err}')
         directory = f'/factory/pilot-runs/{run}'
-        self.x('sh', '-ec', 'printf "good\n" > "$1/rehearsal-case"', '_', directory)
+        self.x('sh', '-ec', 'echo good > /tmp/lane-b/rehearsal-case')
         manifest = json.loads(self.x('cat', f'{directory}/manifest.json'))
         with self.changed(CONFIG_FILE, 'echo >> "$1"'):
             self.launch_refused('a changed configuration', 'configuration changed since prepare', run)
@@ -957,14 +979,15 @@ class Rehearsal:
         # The gate reports a blocked worker only as a missing commit. status shows what the worker wrote, on one line.
         status, blocked, err = self.pilot_run('prepare', '--task', 'help')
         require(status == 0, f'prepare failed: {err}')
-        self.x('sh', '-ec', 'printf "blocked\n" > "$1/rehearsal-case"', '_', f'/factory/pilot-runs/{blocked}')
+        self.x('sh', '-ec', 'echo blocked > /tmp/lane-b/rehearsal-case')
         self.seat_free()
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
         self.wait_failed(blocked, out)
         status, out, err = self.pilot_run('status', blocked)
-        require(status == 0 and out.splitlines().count('  worker reported blocked: the brief contradicts [31mthe example')
-                == 1 and '\x1b' not in out, f'status does not show the blocked worker: {out!r} {err}')
+        # Exactly the first 400 characters of the cleaned text.
+        shown = ('the brief contradicts [31mthe example' + ' again' * 80)[:400]
+        require(status == 0 and out.splitlines().count(f'  worker reported blocked: {shown}') == 1 and '\x1b' not in out, f'status does not show the blocked worker: {out!r} {err}')
         status, out, err = self.pilot_run('status', run)
         require(status == 0 and 'reported blocked' not in out, f'status shows a block that no worker reported: {out!r}')
 

@@ -23,6 +23,7 @@ mkdir -p "$scratch"/{bin,city,tools,tmp} "$scratch/runs/$run/artifacts"
 export PILOT_CITY=$scratch/city PILOT_RUNS=$scratch/runs PILOT_TOOLS=$scratch/tools
 export TMPDIR=$scratch/tmp PATH=$scratch/bin:$PATH FIXTURE=$scratch ROOT=$root RUN=$run PILOT_WAIT_POLL=5
 
+cp /opt/factory/pilot-workflow/{pilot-batch,batch-stage} "$scratch/tools/"  # They read the run directory.
 # Only the wait loop is under test: the completion checks have their own cases in lane-b-batch.
 cat > "$scratch/tools/verification.sh" <<'EOF'
 profile_path=$PILOT_TOOLS/profile.json
@@ -56,8 +57,11 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$scratch/bin/guard" "$scratch/bin/gc"
-printf '{"run": "%s"}\n' "$run" > "$scratch/runs/$run/manifest.json"
-printf '{"workflow_id": "%s", "events_after": 90}\n' "$root" > "$scratch/runs/$run/dispatch.json"
+printf '{"run": "%s", "task": "help"}\n' "$run" > "$scratch/runs/$run/manifest.json"
+jq -n --arg root "$root" --arg run "$run" \
+    --arg hash "$(sha256sum "$scratch/runs/$run/manifest.json" | cut -d ' ' -f 1)" \
+    '{workflow_id: $root, events_after: 90, pre_launch: {run: $run, task: "help", manifest_sha256: $hash}}' \
+    > "$scratch/runs/$run/dispatch.json"
 printf '{"stage": "green", "result": "pass"}\n' > "$scratch/runs/$run/artifacts/green.json"
 
 open_workflow() {
