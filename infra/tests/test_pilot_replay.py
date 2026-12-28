@@ -86,10 +86,6 @@ class Case(unittest.TestCase):
             self.gate.LIBC = SimpleNamespace(prctl=lambda *_: 0)
         for sig in self.gate.STOP_SIGNALS:  # Judging again replaces these.
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
-        # Stands in for gc: it prints the bead that a test wrote, or fails without one.
-        self.gate.CITY, self.gate.GC = self.root, self.root / 'gc'
-        self.gate.GC.write_text(f'#!/bin/sh\nexec cat "{self.root}/bead.json"\n')
-        self.gate.GC.chmod(0o755)
         self.batch.JUDGE = self.root / 'judge.py'
         self.batch.JUDGE.write_text(JUDGE)
         self.batch.GIT_DIR = self.root / 'git'
@@ -97,6 +93,7 @@ class Case(unittest.TestCase):
         # The source run accepted C1 and the tests of C2, then failed C2 green twice.
         self.c1_red, self.c1_green, self.c2_red = sha('c1 red'), sha('c1 green'), sha('c2 red')
         self.write_run(SOURCE, config=OLD_CONFIG)
+        self.dispatch(SOURCE)
         self.attempt(SOURCE, 'C1', 'red', self.c1_red, BASE, attempt='ff-1')
         self.attempt(SOURCE, 'C1', 'green', self.c1_green, self.c1_red, attempt='ff-2')
         self.attempt(SOURCE, 'C2', 'red', sha('c2 red, no tests'), self.c1_green, attempt='ff-3', result='quality')
@@ -119,13 +116,21 @@ class Case(unittest.TestCase):
 
     def write_run(self, name, *, config=CONFIG, beads=BEADS, **manifest):
         directory = self.runs / name
-        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'packs').mkdir(parents=True, exist_ok=True)
         (directory / 'plan.json').write_bytes(PLAN)
         (directory / 'manifest.json').write_text(json.dumps({
             'schema': 1, 'kind': 'batch', 'run': name, 'base': BASE, 'beads': beads, 'plan_sha256': PLAN_SHA256,
             'profile': PROFILE, 'config_sha256': config, 'trial': None, **manifest}))
         (directory / 'ledger.jsonl').write_bytes(b'')
         return directory
+
+    def dispatch(self, name):
+        """The record that pilot-run launch leaves of this run."""
+        data = (self.runs / name / 'manifest.json').read_bytes()
+        manifest = json.loads(data)
+        subject = {key: manifest[key] for key in ('run', 'plan_sha256', 'task') if key in manifest}
+        (self.runs / name / 'dispatch.json').write_text(json.dumps({
+            'workflow_id': f'ff-{name}', 'pre_launch': {**subject, 'manifest_sha256': hashlib.sha256(data).hexdigest()}}))
 
     def run_of(self, name):
         run = self.gate.Run(self.runs / name)
@@ -161,6 +166,8 @@ class Case(unittest.TestCase):
         (self.runs / name / 'ledger.jsonl').write_text(''.join(lines))
 
     def main(self, *args, stdin=''):
+        if args[0] in ('replay', 'verify'):  # pilot-run gives its own process ID.
+            args = (*args, os.getppid())
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
                 mock.patch.object(sys, 'stdin', io.StringIO(stdin)):
@@ -226,6 +233,7 @@ class ReplaySource(Case):
 
     def test_a_relaunched_attempt_gives_one_launch(self):
         self.write_run('run-relaunched')
+        self.dispatch('run-relaunched')
         self.launch('run-relaunched', 'C1', 'red', BASE, attempt='ff-40')
         self.attempt('run-relaunched', 'C1', 'red', sha('relaunched'), BASE, attempt='ff-40')
         rows = self.answer('replay', self.runs, sha('relaunched'), self.copy())['ledger']
@@ -314,6 +322,7 @@ class ReplaySource(Case):
 
     def test_refuses_a_commit_two_runs_accepted(self):
         self.write_run('run-other')
+        self.dispatch('run-other')
         self.attempt('run-other', 'C1', 'red', self.c1_red, BASE, attempt='ff-7')
         self.refused(f'more than one passing red verdict names {self.c1_red}: run-other, {SOURCE}',
                      'replay', self.runs, self.c1_red, self.copy())
@@ -329,18 +338,32 @@ class ReplaySource(Case):
 
     def test_single_bead_runs_are_not_searched(self):
         directory = self.runs / 'run-single'
-        directory.mkdir()
+        for name in ('artifacts', 'tests', 'implementation'):
+            (directory / name).mkdir(parents=True)
         (directory / 'manifest.json').write_text(json.dumps({'run': 'run-single', 'task': 'help'}))
+        self.assertEqual(self.answer('replay', self.runs, self.c2_red, self.copy())['replay']['source_run'], SOURCE)
+        self.dispatch('run-single')
         self.assertEqual(self.answer('replay', self.runs, self.c2_red, self.copy())['replay']['source_run'], SOURCE)
 
     def test_refuses_when_a_run_cannot_be_read(self):
         """It may hold the same commit, so the source would not be known to be the only one."""
-        directory = self.runs / 'run-damaged'
-        directory.mkdir()
+        directory = self.write_run('run-damaged')
+        good = (directory / 'manifest.json').read_bytes()
         (directory / 'manifest.json').write_text('{')
-        self.refused('cannot read', 'replay', self.runs, self.c2_red, self.copy())
-        (directory / 'manifest.json').write_text(json.dumps({'kind': 'batch'}))
-        self.refused('run-damaged: unusable', 'replay', self.runs, self.c2_red, self.copy())
+        self.refused('run-damaged may have been launched', 'replay', self.runs, self.c2_red, self.copy())
+        (directory / 'manifest.json').write_bytes(good)
+        self.dispatch('run-damaged')
+        (directory / 'ledger.jsonl').write_text('{}\n')
+        self.refused('run-damaged: the ledger is DAMAGED', 'replay', self.runs, self.c2_red, self.copy())
+        (directory / 'ledger.jsonl').write_text('')
+        self.assertEqual(self.judged(), [])
+        self.answer('replay', self.runs, self.c2_red, self.copy())
+
+    def test_judges_nothing_once_its_parent_is_gone(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            status = self.batch.main(['replay', str(self.runs), self.c2_red, str(self.copy()), str(os.getpid())])
+        self.assertEqual((status, self.judged()), (3, []))
+        self.assertIn('stopped before every commit', err.getvalue())
 
 
 class Seed(Case):
@@ -441,6 +464,7 @@ class ReplayRun(Case):
         """A replay of the last step has a pass for every stage, five of them under another run's gate."""
         c2_green, c3_red = sha('c2 green'), sha('c3 red')
         self.write_run('run-long', config=OLD_CONFIG)
+        self.dispatch('run-long')
         parent = BASE
         for number, (bead, stage, commit) in enumerate((
                 ('C1', 'red', sha('1')), ('C1', 'green', sha('2')), ('C2', 'red', sha('3')),
@@ -495,6 +519,8 @@ class ReplayRun(Case):
                                                           and row['bead'] == 'C2' else row,
             'tests of its own': lambda row: {key: value for key, value in row.items() if key != 'source'}
                                             if (row['bead'], row['stage']) == ('C2', 'red') else row,
+            'tests under a bead ID, which the gate could take for a new attempt': lambda row: dict(
+                row, attempt=row['attempt'].split('/')[-1]) if (row['bead'], row['stage']) == ('C2', 'red') else row,
             'tests of a third run': lambda row: dict(row, source=dict(source, run='run-third'))
                                                 if (row['bead'], row['stage']) == ('C2', 'red') else row,
         }.items():
@@ -590,43 +616,97 @@ class ReplayRun(Case):
         self.assertFalse(compared({}, {}))
 
 
-class Exhausted(Case):
-    """A replay is a run of the same plan: it neither resets what the plan used up nor escapes the count."""
+class RunDirectory(Case):
+    """How the commands that look at every run take a replay's directory, whose ledger is not empty before its launch."""
 
-    def exhausted(self):
-        status, out, err = self.main('exhausted', self.runs, PLAN_SHA256, 2)
+    def setUp(self):
+        super().setUp()
+        self.directory, _ = self.replay_run(self.c2_red)
+
+    def launched(self, plan_sha256=PLAN_SHA256):
+        status, out, err = self.main('launched', self.runs, plan_sha256)
         self.assertEqual(status, 0, err)
         return out.split()
 
-    def test_the_source_run_still_exhausts_the_plan(self):
-        """So every replay of the failed step needs --trial, also after one that passed."""
-        self.assertEqual(self.exhausted(), [SOURCE])
-        self.replay_run(self.c2_red)
-        self.assertEqual(self.exhausted(), [SOURCE])
+    def blocks(self, reason):
+        """Whatever plan or commit is asked about: the directory could be a launch that lost its record."""
+        for args in (('launched', self.runs, PLAN_SHA256), ('launched', self.runs, 'e' * 64), ('workflows', self.runs),
+                     ('replay', self.runs, self.c1_red, self.copy())):
+            status, out, err = self.main(*args)
+            self.assertEqual((status, out), (3, ''), args)
+            self.assertIn(f'{REPLAY} may have been launched, and its records do not tell: ', err)
+            self.assertIn(reason, err)
+
+    def test_a_prepared_replay_blocks_no_run(self):
+        self.assertEqual({path.name for path in self.directory.iterdir()}, self.batch.BATCH_ENTRIES)
+        self.assertEqual(self.launched(), [SOURCE])
+        self.assertEqual(self.main('workflows', self.runs)[:2], (0, f'{SOURCE} ff-{SOURCE}\n'))
+        self.answer('replay', self.runs, self.c1_red, self.copy())
+        # Nor does looking at it change it.
+        self.assertEqual({path.name for path in self.directory.iterdir()}, self.batch.BATCH_ENTRIES)
+
+    def test_a_launched_replay_is_a_launch_of_its_plan(self):
+        """Whatever becomes of it, and whatever its ledger says then."""
+        self.dispatch(REPLAY)
+        self.assertEqual(self.launched(), [REPLAY, SOURCE])
+        self.assertEqual(self.launched('e' * 64), [])
         self.attempt(REPLAY, 'C2', 'green', sha('good'), self.c2_red, attempt='ff-20')
-        self.assertEqual(self.exhausted(), [SOURCE])
+        self.assertEqual(self.launched(), [REPLAY, SOURCE])
+        (self.directory / 'ledger.jsonl').write_text('damaged')
+        self.assertEqual(self.launched(), [REPLAY, SOURCE])
 
-    def test_a_replay_that_uses_every_attempt_exhausts_the_plan(self):
-        # The source gave up after one failed attempt of C2 green, so the plan still has attempts.
-        self.edit_ledger(SOURCE, lambda rows: [row for row in rows if row['attempt'] != 'ff-6'])
-        self.assertEqual(self.exhausted(), [])
-        # Its seeds include tests accepted at the last attempt. An accepted step is never used up.
-        self.replay_run(self.c2_red)
-        self.assertEqual(self.exhausted(), [])
-        self.attempt(REPLAY, 'C2', 'green', sha('bad 1'), self.c2_red, attempt='ff-20', result='quality')
-        self.assertEqual(self.exhausted(), [])
-        self.attempt(REPLAY, 'C2', 'green', sha('bad 2'), self.c2_red, attempt='ff-21', result='quality', iteration=2)
-        self.assertEqual(self.exhausted(), [REPLAY])
+    def test_refuses_a_replay_whose_ledger_is_not_exactly_its_seeds(self):
+        rows, more = self.ledger(REPLAY), 'the ledger holds more than the accepted stages that the replay starts from'
+        own = dict(rows[6], stage='green', attempt='ff-20', parent=self.c2_red)
+        del own['source']
+        relaunched = dict(rows[6])
+        failed = [dict(row, attempt=f'{SOURCE}/ff-3', commit=sha('c2 red, no tests')) for row in rows[6:9]]
+        del failed[0]['commit']
+        failed[2].update({'class': 'quality', 'check': 'red:scope'})
+        for name, changed, reason in (
+            ('one launch of its own', [*rows, own], more),
+            ('a failed attempt before its tests', [*rows[:6], *failed, *rows[6:]], more),
+            ('a second launch of its tests', [*rows[:6], relaunched, *rows[6:]], more),
+            ('no verdict for its tests', rows[:-1], 'C2 has no accepted red commit'),
+            ('no tests', rows[:-3], 'C2 has no accepted red commit'),
+            ('no records', [], 'C1 has no accepted red commit'),
+            ('other tests', [{key: sha('other') if key == 'commit' and value == self.c2_red else value
+                              for key, value in row.items()} for row in rows], 'does not start from the test commit'),
+        ):
+            with self.subTest(name):
+                self.edit_ledger(REPLAY, lambda _: changed)
+                self.blocks(reason)
+        self.edit_ledger(REPLAY, lambda _: rows)
+        self.assertEqual(self.launched(), [SOURCE])
 
-    def test_a_replays_last_attempt_without_a_verdict_counts_once_it_is_closed(self):
-        self.edit_ledger(SOURCE, lambda rows: [row for row in rows if row['attempt'] != 'ff-6'])
-        directory, _ = self.replay_run(self.c2_red)
-        self.launch(REPLAY, 'C2', 'green', self.c2_red, attempt='ff-21', iteration=2)
-        (directory / 'dispatch.json').write_text(json.dumps({'workflow_id': 'root-1'}))
-        for status, found in (('open', []), ('closed', [REPLAY])):
-            (self.root / 'bead.json').write_text(json.dumps([{
-                'id': 'root-1', 'status': status, 'metadata': {'gc.kind': 'workflow', 'gc.var.run': REPLAY}}]))
-            self.assertEqual(self.exhausted(), found)
+    def test_refuses_a_replay_that_the_gate_would_refuse(self):
+        ledger, plan = self.directory / 'ledger.jsonl', self.directory / 'plan.json'
+        good = ledger.read_bytes()
+        ledger.write_bytes(good.replace(b'stand-in', b'other', 1))
+        self.blocks('the ledger is DAMAGED')
+        # Its writer finished every record before the run got its place.
+        ledger.write_bytes(good + b'{"type": "launch"')
+        self.blocks('the ledger holds more than')
+        ledger.unlink()
+        self.blocks('cannot read the ledger')
+        os.mkfifo(ledger)
+        self.blocks('cannot read the ledger')
+        ledger.unlink()
+        ledger.write_bytes(good)
+        plan.write_bytes(PLAN + b'\n')
+        self.blocks('plan.json does not match the manifest plan_sha256')
+        plan.write_bytes(PLAN)
+        self.assertEqual(self.launched(), [SOURCE])
+
+    def test_only_a_manifest_with_a_replay_excuses_a_ledger_with_records(self):
+        path = self.directory / 'manifest.json'
+        good = path.read_text()
+        for replay, reason in ((None, 'holds the results of one'), ([], 'no valid replay record in the manifest'),
+                               ({}, 'no valid replay record in the manifest')):
+            path.write_text(json.dumps({**json.loads(good), 'replay': replay}))
+            self.blocks(reason)
+        path.write_text(good)
+        self.assertEqual(self.launched(), [SOURCE])
 
 
 class Batch(Case):

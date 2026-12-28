@@ -1,24 +1,32 @@
 #!/usr/bin/python3 -I
-"""What pilot-run reads from a batch run's ledger, under batch-stage's own rules.
+"""What pilot-run reads from its run directories, under batch-stage's own rules.
 
 It writes a ledger only in `seed`, before the run exists for anyone else, and through batch-stage's own append.
 
-  pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS
-      Print each earlier run of this plan in which a step used every attempt without a pass.
-      Asks Gas City whether the workflow is closed when only that tells.
+  pilot-batch read FILE
+      Print {"sha256": ..., "value": ...} for a JSON file in a run directory.
+  pilot-batch workflows RUNS
+      Print the name and the workflow ID of every launched run. Refuse if a launch has none on record, or a run is
+      damaged.
+  pilot-batch launched RUNS PLAN_SHA256
+      Print every run that launched this plan, whatever became of it. Refuse if a run is damaged.
   pilot-batch chain RUN_DIR
       Print the approved chain from the accepted verdicts. Judges nothing.
-  pilot-batch verify RUN_DIR
+  pilot-batch verify RUN_DIR PARENT_PID
       Rerun the judging rules on every accepted commit, write the results to a new
       verify-*.json beside the ledger, and print the approved chain only if all pass.
+      Stop, and record nothing, once the process that started this is gone.
   pilot-batch report RUN_DIR
       Print every attempt and its verdict.
-  pilot-batch replay RUNS TEST_COMMIT PLAN_COPY
-      Find the one run that accepted TEST_COMMIT as a bead's tests, write the plan it was accepted for to
-      the new file PLAN_COPY, and rerun the judging rules with that copy on the commit and on every accepted
-      commit before it. Print what a replay of that bead's green step starts from.
+  pilot-batch replay RUNS TEST_COMMIT PLAN_COPY PARENT_PID
+      Find the one launched run that accepted TEST_COMMIT as a bead's tests, write the plan it was accepted for
+      to the new file PLAN_COPY, and rerun the judging rules with that copy on the commit and on every accepted
+      commit before it. Print what a replay of that bead's green step starts from. Stops like verify.
   pilot-batch seed RUN_DIR < REPLAY
       Start the empty ledger of a new replay run with what `replay` printed.
+  pilot-batch recheck RECORDS SECONDS PARENT_PID
+      Run the single-bead green gate again in the current worktree, with its records in RECORDS, and exit as it
+      does. No process it started is left after its end, after SECONDS, or once the parent is gone.
 
 A replay run's ledger starts with a launch, judging and verdict record for each stage its source run accepted
 up to the tests. They have the replay's identity, as batch-stage requires, and name the source run under
@@ -27,7 +35,9 @@ accepted. That is not an approved chain, and no record with a `source` ever beco
 
 Exit 3 means the run's records are missing, damaged or do not hold up.
 """
+from contextlib import nullcontext
 from datetime import datetime, timezone
+import errno
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -37,41 +47,142 @@ from pathlib import Path
 import re
 import signal
 import sys
+import tempfile
 
 GIT_DIR = Path('/factory/pilot/.git')
 JUDGE = Path('/opt/factory/bead_judge/judge.py')
 STAGES = ('red', 'green')
 SHA256 = re.compile(r'[0-9a-f]{64}')
+SEED_KINDS = ('launch', 'judging', 'verdict')  # The records of one accepted attempt, in order.
 REPLAY_KEYS = {'source_run', 'bead', 'test_commit', 'start', 'source_profile', 'source_config_sha256'}
+# All that prepare writes in the directory of a batch, and of a single-bead run. The manifest comes last.
+BATCH_ENTRIES = {'plan.json', 'packs', 'ledger.jsonl', 'manifest.json'}
+SINGLE_ENTRIES = {'artifacts', 'tests', 'implementation', 'manifest.json'}
+PACK = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*\.(test-author|implementer)\.json')  # As the planner names them.
 
 
 class Invalid(Exception):
     """The run's records cannot support the answer."""
 
 
-def load_batch_stage():
-    """The gate program beside this one, as a module: one copy of the rules decides what a good ledger is."""
-    loader = importlib.machinery.SourceFileLoader('batch_stage', str(Path(__file__).with_name('batch-stage')))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
+def load_program(name, path):
+    """Another program of this image, as a module: one copy of its rules."""
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    sys.modules[name] = module  # The judge's data classes look themselves up here.
     loader.exec_module(module)
     return module
 
 
 sys.dont_write_bytecode = True
-batch_stage = load_batch_stage()
+batch_stage = load_program('batch_stage', Path(__file__).with_name('batch-stage'))
 
 
-def read_run(directory):
+def read_json(path):
+    """(SHA-256, value) of a JSON file in a run directory.
+
+    Workers can write there, so this is the one way in for the files that are not the ledger: a complete regular
+    file with one JSON value. A link, a FIFO or a directory is refused, and nothing here waits for a writer.
+    """
+    try:
+        data = batch_stage.read_file(path)
+        return hashlib.sha256(data).hexdigest(), json.loads(data)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Invalid(f'cannot read {path}: {exc!r}') from None
+
+
+def read_object(path):
+    digest, value = read_json(path)
+    if not isinstance(value, dict):
+        raise Invalid(f'cannot read {path}: not a JSON object')
+    return digest, value
+
+
+def list_runs(runs):
+    """[(run directory, the names in it)]. One that cannot be listed could hide a launch, so it is refused."""
+    found = []
+    try:
+        for name in sorted(os.listdir(runs)):
+            if name.startswith('run-'):
+                if (runs / name).is_symlink():
+                    raise OSError(errno.ELOOP, 'a link, not a run directory', str(runs / name))
+                found.append((runs / name, set(os.listdir(runs / name))))
+    except OSError as exc:
+        raise Invalid(f'cannot list the runs: {exc!r}') from None
+    return found
+
+
+def subject(record, name):
+    """(plan hash, task) that a manifest or a launch record names for this run. Exactly one of them is set."""
+    plan, task = record.get('plan_sha256'), record.get('task')
+    if record.get('run') != name or not (SHA256.fullmatch(plan) if task is None else
+                                         plan is None and isinstance(task, str) and task):
+        raise ValueError('a record does not name this run and either its plan or its task')
+    return plan, task
+
+
+def launch_record(directory, names):
+    """What dispatch.json says of a launched run, or None for one that was never launched.
+
+    A directory that is not exactly one of these is refused, whatever plan is asked about: it could be a launch of
+    that plan which lost its record.
+    """
+    try:
+        if 'dispatch.json' in names:
+            digest, manifest = read_object(directory / 'manifest.json')
+            record = read_object(directory / 'dispatch.json')[1]
+            launch = record['pre_launch']
+            if launch['manifest_sha256'] != digest or subject(launch, directory.name) != subject(manifest, directory.name):
+                raise ValueError('the manifest changed since the launch')
+            return record
+        if not any(names - {'.manifest.tmp'} <= entries for entries in (BATCH_ENTRIES, SINGLE_ENTRIES)):
+            raise ValueError('it has no launch record, but holds more than prepare writes')
+        manifest = read_object(directory / 'manifest.json')[1] if 'manifest.json' in names else {}
+        is_replay = manifest.get('replay') is not None
+        if ('ledger.jsonl' in names and not is_replay and batch_stage.read_file(directory / 'ledger.jsonl')
+                or 'artifacts' in names and os.listdir(directory / 'artifacts')
+                or 'packs' in names and not all(PACK.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+                                                for entry in os.scandir(directory / 'packs'))):
+            raise ValueError('it has no launch record, but holds the results of one')
+        if is_replay:
+            check_seeds(directory)  # The one ledger that is not empty before the launch.
+        if 'manifest.json' in names:  # Without one, prepare was interrupted.
+            plan, _ = subject(manifest, directory.name)
+            if names != (BATCH_ENTRIES if plan else SINGLE_ENTRIES):
+                raise ValueError('it has no launch record, and lacks something that prepare writes')
+        return None
+    except (Invalid, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Invalid(f'{directory.name} may have been launched, and its records do not tell: {exc}') from None
+
+
+def launched(runs, plan_sha256):
+    """The runs that launched this plan. What became of their attempts does not matter, so no ledger is read."""
+    return [directory.name for directory, names in list_runs(runs) if (record := launch_record(directory, names))
+            and record['pre_launch'].get('plan_sha256') == plan_sha256]
+
+
+def workflow_id(name, record):
+    """The workflow that this launch record confirms."""
+    root = record.get('workflow_id')
+    if not isinstance(root, str) or not batch_stage.BEAD_ID.fullmatch(root):
+        raise Invalid(f'{name}/dispatch.json has no confirmed workflow ID')
+    return root
+
+
+def read_run(directory, tick=lambda: None, launched=True):
     """Return (run, records, torn) for a batch run whose manifest, plan and ledger batch-stage accepts.
 
     Nobody writes while we hold the ledger lock, so an unfinished last line (torn) is a killed writer's. It was
     never returned to anyone: leave it out, as batch-stage does. But do not cut it off or sync the ledger here.
     Linux reports a failed sync once, and it is the gate that must see it.
+
+    A run that was never launched has no writer, and taking the lock would leave a file that prepare does not write.
     """
     run = batch_stage.Run(directory)
     try:
         run.load()
-        with batch_stage.wait_lock(directory / 'ledger.lock', lambda: None, batch_stage.TOOL_LIMIT):
+        with (batch_stage.wait_lock(directory / 'ledger.lock', tick, batch_stage.TOOL_LIMIT) if launched
+              else nullcontext()):
             data = batch_stage.read_file(run.ledger)
         return run, batch_stage.read_records(data, run.identity), not data.endswith(b'\n') and data != b''
     except batch_stage.Infrastructure as exc:
@@ -86,7 +197,7 @@ def replay_of(run, records):
 
     Refuses a ledger in which a record of another run stands where only this run's own may, or the reverse.
     """
-    replay = json.loads(batch_stage.read_file(run.directory / 'manifest.json')).get('replay')
+    replay = read_object(run.directory / 'manifest.json')[1].get('replay')
     if replay is None:
         if any('source' in record for record in records):
             raise Invalid(f'{run.name}: the ledger has records of another run, but the manifest names no replay')
@@ -104,7 +215,10 @@ def replay_of(run, records):
     seeded = steps[:steps.index(own)]
     for number, record in enumerate(records, 1):
         step = (record['bead'], record['stage'])
-        if not (record.get('source') == source and step in seeded or 'source' not in record and step == own):
+        # A bead ID cannot hold a slash, so the gate never takes a seed for the verdict of a new attempt.
+        if not (record.get('source') == source and step in seeded
+                and record['attempt'].startswith(f"{replay['source_run']}/")
+                or 'source' not in record and step == own):
             raise Invalid(f'{run.name}: ledger record {number} is neither of the replayed step nor of a stage '
                           'before it in the source run')
     return replay
@@ -113,56 +227,6 @@ def replay_of(run, records):
 def verdicts(records, bead=None, stage=None):
     return [record for record in records if record['type'] == 'verdict'
             and (bead is None or (record['bead'], record['stage']) == (bead, stage))]
-
-
-def workflow_closed(run):
-    """Whether Gas City closed this run's workflow. A state that cannot be read is not an answer."""
-    try:
-        root = json.loads(batch_stage.read_file(run.directory / 'dispatch.json'))['workflow_id']
-        if not isinstance(root, str) or not batch_stage.BEAD_ID.fullmatch(root):
-            raise ValueError('no confirmed workflow ID')
-        bead = batch_stage.read_bead(root)
-        metadata, status = bead['metadata'], bead['status']
-        if metadata['gc.kind'] != 'workflow' or metadata['gc.var.run'] != run.name or not isinstance(status, str):
-            raise ValueError(f'{root} is not the workflow of this run')
-    except (OSError, ValueError, KeyError, TypeError, RecursionError, batch_stage.Infrastructure) as exc:
-        raise Invalid(f'{run.name}: a last attempt has no verdict, and the state of its workflow is unreadable: '
-                      f'{exc!r}') from None
-    return status == 'closed'
-
-
-def exhausted(runs, plan_sha256, max_attempts):
-    """Earlier runs of this plan with a step that used every attempt it had and was never accepted.
-
-    A last attempt can end without a verdict: Gas City skips the gate when the worker sets gc.outcome=fail, and
-    no later attempt records the gap. It counts as spent once the workflow is closed. Until then the attempt may
-    still be running, held or judged.
-
-    A replay is a run of the plan like any other. Its seeds are accepted steps, so only its own attempts can
-    exhaust it, and its pass does not take back what its source run used up.
-    """
-    found = []
-    for manifest_path in sorted(runs.glob('run-*/manifest.json')):
-        try:
-            manifest = json.loads(batch_stage.read_file(manifest_path))
-            if manifest.get('kind') != 'batch' or manifest.get('plan_sha256') != plan_sha256:
-                continue
-        except (OSError, ValueError, AttributeError, RecursionError) as exc:
-            raise Invalid(f'cannot read {manifest_path}: {exc!r}') from None
-        run, records, _ = read_run(manifest_path.parent)
-        spent = unjudged = False
-        for step in {(record['bead'], record['stage']) for record in records}:
-            if batch_stage.accepted(records, *step):
-                continue
-            # By attempt, so relaunches of one attempt count once.
-            launched = {record['attempt'] for record in records if record['type'] == 'launch'
-                        and (record['bead'], record['stage']) == step and record['iteration'] >= max_attempts}
-            judged = {record['attempt'] for record in verdicts(records, *step)}
-            spent = spent or len(judged) >= max_attempts or bool(launched & judged)
-            unjudged = unjudged or bool(launched - judged)
-        if spent or unjudged and workflow_closed(run):
-            found.append(run.name)
-    return found
 
 
 def accepted_chain(run, records, last=None):
@@ -195,6 +259,22 @@ def seeded_chain(run, records, replay):
     if (chain[-1]['commit'], chain[-1]['start']) != (replay['test_commit'], replay['start']):
         raise Invalid(f'{run.name}: the ledger does not start from the test commit its manifest names')
     return chain
+
+
+def check_seeds(directory):
+    """Refuse a replay run that was never launched unless its ledger is exactly what `seed` writes.
+
+    The ledger is read under the gate's rules. Anything beyond the launch, judging and verdict record of each stage
+    that the replay starts from would be the trace of a launch that lost its record.
+    """
+    run, records, torn = read_run(directory, launched=False)
+    replay = replay_of(run, records)
+    if replay is None:
+        raise Invalid(f'{run.name}: the manifest names no replay')
+    chain = seeded_chain(run, records, replay)
+    if torn or [(record['bead'], record['stage'], record['type']) for record in records] != [
+            (entry['bead'], entry['stage'], kind) for entry in chain for kind in SEED_KINDS]:
+        raise Invalid(f'{run.name}: the ledger holds more than the accepted stages that the replay starts from')
 
 
 def approved(run, chain):
@@ -255,9 +335,8 @@ def rejudge(run, plan, entry, tick):
     return result
 
 
-def stop_check():
-    """A function that raises once this command is told to stop, or once pilot-run is gone."""
-    parent = os.getppid()
+def stop_check(parent):
+    """A function that raises once this command is told to stop, or once pilot-run, the given parent, is gone."""
     for sig in batch_stage.STOP_SIGNALS:
         signal.signal(sig, batch_stage.request_stop)
 
@@ -269,18 +348,24 @@ def stop_check():
     return tick
 
 
-def rejudge_all(run, plan, chain):
-    tick = stop_check()
+def rejudge_all(run, plan, chain, tick):
+    results = []
+    for entry in chain:
+        tick()
+        results.append(rejudge(run, plan, entry, tick))
+    return results
+
+
+def verify(directory, parent):
+    # Before anything that waits, and with the parent's own word for who it is: one that died earlier has already
+    # been replaced as our parent.
+    tick = stop_check(parent)
     try:
-        return [rejudge(run, plan, entry, tick) for entry in chain]
+        run, records, _ = read_run(directory, tick)
+        chain, answer, is_replay = accepted_result(run, records)
+        results = rejudge_all(run, directory / 'plan.json', chain, tick)
     except (batch_stage.Stopped, batch_stage.Orphaned):
-        raise Invalid(f'{run.name}: stopped before every commit was judged again; nothing was recorded') from None
-
-
-def verify(directory):
-    run, records, _ = read_run(directory)
-    chain, answer, is_replay = accepted_result(run, records)
-    results = rejudge_all(run, directory / 'plan.json', chain)
+        raise Invalid(f'{directory.name}: stopped before every commit was judged again; nothing was recorded') from None
     ok = all(result['ok'] for result in results)
     at = datetime.now(timezone.utc)
     record = {'schema': 1, **run.identity, 'base': run.base,
@@ -302,6 +387,14 @@ def verify(directory):
     return answer
 
 
+def trial_reason(directory):
+    """Why this run repeats a launched plan, or None. pilot-run applies the same rule when it launches."""
+    trial = read_object(directory / 'manifest.json')[1].get('trial')
+    if trial is not None and not (isinstance(trial, str) and trial.strip()):
+        raise Invalid(f'{directory.name}: the manifest has a trial that is not a reason: {trial!r}')
+    return trial
+
+
 def report(directory):
     run, records, torn = read_run(directory)
     replay = replay_of(run, records)
@@ -314,7 +407,7 @@ def report(directory):
         lines.append(f"Test commit {replay['test_commit']}, accepted by {replay['source_run']} under profile "
                      f"{replay['source_profile']}, config {replay['source_config_sha256']}")
         records = [record for record in records if 'source' not in record]  # Only its own attempts count.
-    if trial := json.loads(batch_stage.read_file(directory / 'manifest.json')).get('trial'):
+    if trial := trial_reason(directory):
         lines.append(f'Trial: {trial}')
     if torn:
         lines.append('The last ledger record is unfinished because its writer was killed. It does not count')
@@ -344,23 +437,14 @@ def report(directory):
     return lines
 
 
-def replay_source(runs, commit, plan_copy):
-    """Find the run that accepted this commit as a bead's tests, and check that it still holds.
-
-    Returns what the replay's manifest records and the records its ledger starts with. The source run's plan is
-    read once: the bytes that match its manifest go to plan_copy, the commits are judged against that copy, and
-    the replay run takes it as its plan.
-    """
-    if not batch_stage.SHA.fullmatch(commit):
-        raise Invalid('name the test commit by its full 40-character ID')
+def accepting_run(runs, commit, tick):
+    """The one launched run with a passing red verdict for this commit, as (run, records, bead, chain up to it)."""
     named = []
-    for manifest_path in sorted(runs.glob('run-*/manifest.json')):
-        try:
-            if json.loads(batch_stage.read_file(manifest_path)).get('kind') != 'batch':
-                continue
-        except (OSError, ValueError, AttributeError, RecursionError) as exc:
-            raise Invalid(f'cannot read {manifest_path}: {exc!r}') from None
-        run, records, _ = read_run(manifest_path.parent)
+    for directory, names in list_runs(runs):
+        record = launch_record(directory, names)
+        if record is None or record['pre_launch'].get('plan_sha256') is None:
+            continue  # Never launched, so it accepted nothing, or a single-bead run.
+        run, records, _ = read_run(directory, tick)
         # A replay run's ledger starts with its source's verdicts. They are still the source's.
         named += [(run, records, record) for record in verdicts(records)
                   if record['commit'] == commit and 'source' not in record]
@@ -377,18 +461,34 @@ def replay_source(runs, commit, plan_copy):
     if bead not in run.beads:
         raise Invalid(f'{run.name} accepted {commit} for {bead!r}, which is not a bead of its plan')
     replay_of(run, records)
-    chain = accepted_chain(run, records, (bead, 'red'))
+    return run, records, bead, accepted_chain(run, records, (bead, 'red'))
+
+
+def replay_source(runs, commit, plan_copy, parent):
+    """Find the run that accepted this commit as a bead's tests, and check that it still holds.
+
+    Returns what the replay's manifest records and the records its ledger starts with. The source run's plan is
+    read once: the bytes that match its manifest go to plan_copy, the commits are judged against that copy, and
+    the replay run takes it as its plan.
+    """
+    if not batch_stage.SHA.fullmatch(commit):
+        raise Invalid('name the test commit by its full 40-character ID')
+    tick = stop_check(parent)
     try:
-        plan = batch_stage.read_file(run.directory / 'plan.json')
-        if hashlib.sha256(plan).hexdigest() != run.plan_sha256:
-            raise Invalid(f'{run.name}: plan.json changed while it was read')
-        with plan_copy.open('xb') as out:
-            out.write(plan)
-    except OSError as exc:
-        raise Invalid(f'cannot write the plan copy {plan_copy}: {exc}') from None
-    # The rules of this image, not those of the source run, decide. A batch would have judged
-    # these commits with them before it reached this green step.
-    refused = [result for result in rejudge_all(run, plan_copy, chain) if not result['ok']]
+        run, records, bead, chain = accepting_run(runs, commit, tick)
+        try:
+            plan = batch_stage.read_file(run.directory / 'plan.json')
+            if hashlib.sha256(plan).hexdigest() != run.plan_sha256:
+                raise Invalid(f'{run.name}: plan.json changed while it was read')
+            with plan_copy.open('xb') as out:
+                out.write(plan)
+        except OSError as exc:
+            raise Invalid(f'cannot write the plan copy {plan_copy}: {exc}') from None
+        # The rules of this image, not those of the source run, decide. A batch would have judged
+        # these commits with them before it reached this green step.
+        refused = [result for result in rejudge_all(run, plan_copy, chain, tick) if not result['ok']]
+    except (batch_stage.Stopped, batch_stage.Orphaned):
+        raise Invalid(f'stopped before every commit up to {commit} was judged again') from None
     if refused:
         raise Invalid(f'the judging rules no longer accept, in {run.name}: '
                       + ', '.join(f"{r['bead']} {r['stage']} ({r['check']})" for r in refused))
@@ -396,10 +496,9 @@ def replay_source(runs, commit, plan_copy):
     seeds = []
     for entry in chain:
         attempt = batch_stage.accepted(records, entry['bead'], entry['stage'])['attempt']
-        for kind in ('launch', 'judging', 'verdict'):
+        for kind in SEED_KINDS:
             record = batch_stage.find(records, type=kind, attempt=attempt)
             seeds.append({**{key: value for key, value in record.items() if key not in (*run.identity, 'digest')},
-                          # A bead ID cannot hold a slash, so the gate never takes a seed for a new attempt.
                           'attempt': f'{run.name}/{attempt}', 'source': source})
     return {'replay': {'source_run': run.name, 'bead': bead, 'test_commit': commit, 'start': chain[-1]['start'],
                        'source_profile': source['profile'], 'source_config_sha256': source['config_sha256']},
@@ -414,35 +513,67 @@ def seed(directory, answer):
     try:
         for record in json.loads(answer)['ledger']:
             run.append(record.pop('type'), **record)
-        records = run.records()
+        # Only launched runs have this file. Nobody else knows of this run yet.
+        (directory / 'ledger.lock').unlink()
     except batch_stage.Infrastructure as exc:
         raise Invalid(f'{run.name}: cannot seed the ledger: {exc.reason}') from None
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Invalid(f'{run.name}: cannot seed the ledger: {exc!r}') from None
-    replay = replay_of(run, records)
-    if replay is None:
-        raise Invalid(f'{run.name}: the manifest names no replay')
     # Also fails if this run orders the beads otherwise than the source run did.
-    seeded_chain(run, records, replay)
+    check_seeds(directory)
+
+
+def recheck(records, seconds, parent):
+    """The green gate runs the worker's program, which can hang and detach children. The judge's own runner bounds
+    it and, as their subreaper, stops every one of them."""
+    judge = load_program('judge', JUDGE)
+    try:
+        for sig in judge.STOP_SIGNALS:
+            signal.signal(sig, judge.interrupted)
+        if not judge.adopt_orphans():
+            raise Invalid('the green recheck may not adopt the processes that the gate leaves')
+        batch_stage.die_with_parent()  # A TERM once pilot-run is gone, however it ended.
+        if os.getppid() != parent:
+            raise Invalid('pilot-run ended before the green recheck began')
+        with tempfile.TemporaryDirectory(prefix='pilot-recheck-', ignore_cleanup_errors=True) as scratch:
+            try:
+                status, out, err = judge.run([str(Path(__file__).with_name('check')), 'green', str(records)],
+                                             cwd=os.getcwd(), env={**os.environ, 'TMPDIR': scratch}, seconds=seconds)
+            finally:
+                judge.stop_orphans()  # A signal can cut short the sweep in run, but it raises only once.
+    except judge.Refusal as exc:
+        raise Invalid(f'the green recheck gave no answer: {exc.reason}') from None
+    sys.stderr.write(judge.text(out + err))
+    return status
 
 
 def main(args):
     try:
-        if len(args) == 4 and args[0] == 'exhausted' and SHA256.fullmatch(args[2]) and args[3].isdecimal():
-            print('\n'.join(exhausted(Path(args[1]), args[2], int(args[3]))), end='')
+        if len(args) == 2 and args[0] == 'read':
+            print(json.dumps(dict(zip(('sha256', 'value'), read_json(Path(args[1]))))))
+        elif len(args) == 2 and args[0] == 'workflows':
+            for directory, names in list_runs(Path(args[1])):
+                if record := launch_record(directory, names):
+                    print(directory.name, workflow_id(directory.name, record))
+        elif len(args) == 3 and args[0] == 'launched' and SHA256.fullmatch(args[2]):
+            print('\n'.join(launched(Path(args[1]), args[2])), end='')
         elif len(args) == 2 and args[0] == 'chain':
             print(json.dumps(accepted_result(*read_run(Path(args[1]))[:2])[1]))
-        elif len(args) == 4 and args[0] == 'replay':
-            print(json.dumps(replay_source(Path(args[1]), args[2], Path(args[3]))))
+        elif len(args) == 5 and args[0] == 'replay' and args[4].isdecimal():
+            print(json.dumps(replay_source(Path(args[1]), args[2], Path(args[3]), int(args[4]))))
         elif len(args) == 2 and args[0] == 'seed':
             seed(Path(args[1]), sys.stdin.read())
-        elif len(args) == 2 and args[0] == 'verify':
-            print(json.dumps(verify(Path(args[1]))))
+        elif len(args) == 3 and args[0] == 'verify' and args[2].isdecimal():
+            print(json.dumps(verify(Path(args[1]), int(args[2]))))
         elif len(args) == 2 and args[0] == 'report':
             print('\n'.join(report(Path(args[1]))))
+        elif len(args) == 4 and args[0] == 'recheck' and args[2].isdecimal() and args[3].isdecimal():
+            return recheck(Path(args[1]), int(args[2]), int(args[3]))
         else:
-            print('usage: pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS | chain RUN_DIR | verify RUN_DIR | '
-                  'report RUN_DIR | replay RUNS TEST_COMMIT PLAN_COPY | seed RUN_DIR', file=sys.stderr)
+            print('usage: pilot-batch read FILE | workflows RUNS | launched RUNS PLAN_SHA256 | '
+                  'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR | '
+                  'replay RUNS TEST_COMMIT PLAN_COPY PARENT_PID | seed RUN_DIR | '
+                  'recheck RECORDS SECONDS PARENT_PID', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)

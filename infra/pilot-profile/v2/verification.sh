@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Sourced only by pilot-run, which sets city, tools, repo, id and dir.
+# Sourced only by pilot-run, which sets city, tools, repo, id, dir and recheck_limit, and has the readers of a
+# run directory: evidence, read_manifest (which sets manifest and manifest_sha256) and batch read.
 # Everything here reads the image's one active profile.
 # shellcheck disable=SC2154
 gate_pack=/opt/factory/pilot-gates
@@ -65,11 +66,11 @@ require_layout() {
 
 manifest_matches_config() {
     jq -es --arg run "$id" --arg hash "$1" '
-        length == 1 and (.[0] | .run == $run and .config_sha256 == $hash)' "$dir/manifest.json" >/dev/null
+        length == 1 and (.[0] | .run == $run and .config_sha256 == $hash)' <<<"$manifest" >/dev/null
 }
 
 main_ref() {
-    git -C "$repo" show-ref --verify --hash refs/heads/main
+    timeout -k 2 15 git -C "$repo" show-ref --verify --hash refs/heads/main
 }
 
 sha256_of() {
@@ -81,34 +82,32 @@ sha256_of() {
 # What a launch binds, read from the prepared manifest: the base, the task or the plan hash and
 # bead order, what a replay replays, and the manifest's own hash (gate-audit.md F10).
 launch_binding() {
-    local manifest_hash
-    manifest_hash=$(sha256_of "$dir/manifest.json") || return 1
-    jq -ces --arg hash "$manifest_hash" 'select(length == 1) | .[0] |
+    jq -ces --arg hash "$manifest_sha256" 'select(length == 1) | .[0] |
         select((.base | strings | test("\\A[0-9a-f]{40}\\z"))) |
         {base, manifest_sha256: $hash} +
         if .kind == "batch" then
             select((.plan_sha256 | strings | test("\\A[0-9a-f]{64}\\z")) and (.beads | arrays | length > 0)) |
             {plan_sha256, beads} + (if has("replay") then {replay} else {} end)
-        else {task: (.task // "whitespace")} end' "$dir/manifest.json"
+        else {task: (.task // "whitespace")} end' <<<"$manifest"
 }
 
 # stored_plan_matches RECORD: plan.json still has the bytes whose hash this binding or snapshot names.
 stored_plan_matches() {
     local hash
-    hash=$(sha256_of "$dir/plan.json") || return 1
+    hash=$(batch read "$dir/plan.json" | jq -er .sha256) || return 1
     jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$1" >/dev/null
 }
 
 verify_completion() {
     local snapshot expected_hash main hash identity binding
-    snapshot=$(jq -ces --arg run "$id" '
+    snapshot=$(evidence dispatch.json | jq -ces --arg run "$id" '
         select(length == 1) | .[0].pre_launch | objects |
         select(.run == $run and (.main | strings | test("\\A[0-9a-f]{40}\\z")) and
             (.config_sha256 | strings | test("\\A[0-9a-f]{64}\\z")) and
-            (.manifest_sha256 | strings | test("\\A[0-9a-f]{64}\\z")))' "$dir/dispatch.json") ||
+            (.manifest_sha256 | strings | test("\\A[0-9a-f]{64}\\z")))') ||
         die "missing or invalid pre-launch snapshot for $id; status shows unverified workflow state"
     expected_hash=$(jq -er .config_sha256 <<<"$snapshot")
-    binding=$(launch_binding) || die "missing or invalid manifest for $id"
+    read_manifest && binding=$(launch_binding) || die "missing or invalid manifest for $id"
     jq -e --argjson binding "$binding" '. + $binding == .' <<<"$snapshot" >/dev/null ||
         die "manifest changed since launch for $id (base, task, plan hash, bead order or another field)"
     if jq -e 'has("plan_sha256")' <<<"$binding" >/dev/null; then
@@ -120,7 +119,7 @@ verify_completion() {
         die "main changed since launch for $id (found $main)"
     identity=$(profile_identity) || die "could not validate current pilot profile for $id"
     record_matches_profile "$identity" <<<"$snapshot" || die "profile changed since launch or snapshot is invalid for $id"
-    record_matches_profile "$identity" < "$dir/manifest.json" || die "prepared profile disagrees with launch snapshot for $id"
+    record_matches_profile "$identity" <<<"$manifest" || die "prepared profile disagrees with launch snapshot for $id"
     hash=$(config_hash) || die "could not compute current config_sha256 for $id"
     jq -e --arg hash "$hash" '.config_sha256 == $hash' <<<"$snapshot" >/dev/null ||
         die "configuration changed since launch for $id (expected $expected_hash, found $hash)"
@@ -132,16 +131,21 @@ verify_completion() {
 # log in its own directory: the original evidence must survive, and must name the same commit.
 # A batch has no green.json; verify reruns its judging rules instead.
 verify_green_gate() {
-    local worktree=$dir/implementation recheck head commit
+    local worktree=$dir/implementation recheck head commit status=0
     [[ -e $worktree/.git ]] || die "missing implementation worktree for $id"
+    # The gate opens this one itself, and would follow a link or wait for a FIFO.
+    evidence artifacts/red.json >/dev/null || die "no readable red record for $id"
     recheck=$(mktemp -d "$dir/green-recheck-XXXXXXXX") || die "could not create a green recheck directory for $id"
-    (cd "$worktree" && "$tools/check" green "$recheck") >&2 ||
-        die "green gate rejected implementation worktree for $id"
+    # In the background, because a trap runs during `wait` but not during a foreground command. The recheck ends
+    # with us, so it needs our own process ID as its parent.
+    (cd "$worktree" && exec python3 -I "$tools/pilot-batch" recheck "$recheck" "$recheck_limit" "$$") >&2 &
+    wait "$!" || status=$?
+    [[ $status == 0 ]] || die "green gate rejected implementation worktree for $id"
     head=$(git -C "$worktree" rev-parse HEAD) || die "could not read implementation worktree HEAD for $id"
-    commit=$(jq -er 'select(.result == "pass") | .commit' "$recheck/green.json") ||
+    commit=$(evidence "${recheck##*/}/green.json" | jq -er 'select(.result == "pass") | .commit') ||
         die "green gate did not record a passing commit for $id"
     [[ $commit == "$head" ]] || die "implementation worktree moved during the green recheck for $id"
-    commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
+    commit=$(evidence artifacts/green.json | jq -er 'select(.result == "pass") | .commit') ||
         die "no passing green record for $id"
     [[ $commit == "$head" ]] || die "green.json commit disagrees with implementation worktree for $id"
 }
