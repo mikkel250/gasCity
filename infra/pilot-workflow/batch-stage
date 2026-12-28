@@ -161,7 +161,7 @@ def incarnation():
 
 def regular(path, flags):
     """An opener for files that a worker could replace: it never waits, and refuses all but a regular file."""
-    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, 0o666)
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise OSError(errno.EINVAL, 'not a regular file', str(path))
