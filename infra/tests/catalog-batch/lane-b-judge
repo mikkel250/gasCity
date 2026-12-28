@@ -1,0 +1,19 @@
+#!/usr/bin/python3 -I
+"""Fault fixture for the Lane B batch rehearsal: run the real judging module so that it can be stopped midway.
+
+The real judge's `git` is lane-b-git, which waits while /tmp/lane-b/judge-wait exists: the judge has then
+started and has a live child, so the harness can stop the dispatcher in the middle of judging. While
+/tmp/lane-b/judge-hold exists the real judge is not started at all, which keeps a rerun from judging
+before the harness has looked. It decides nothing itself.
+"""
+import os
+from pathlib import Path
+import sys
+from time import sleep
+
+REAL = '/opt/factory/judge-under-test/bead_judge/judge.py'
+
+while Path('/tmp/lane-b/judge-hold').exists():
+    sleep(.05)
+os.environ['PATH'] = '/opt/factory/judge-under-test/bin:' + os.environ['PATH']
+os.execv('/usr/bin/python3', ['/usr/bin/python3', '-I', REAL, *sys.argv[1:]])

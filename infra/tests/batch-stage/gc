@@ -1,0 +1,50 @@
+#!/usr/bin/python3 -I
+"""Stand-in Gas City for the batch-stage tests. Answers from /tmp/gc-state.json.
+
+State: {"beads": {ID: {"status": ..., "metadata": {...}}}, "ready": [ID, ...], "fail": [COMMAND, ...],
+        "ignore": [COMMAND, ...]}
+A failed command exits 1. An ignored one exits 0 and changes nothing.
+"""
+import json
+from pathlib import Path
+import sys
+
+STATE = Path('/tmp/gc-state.json')
+assert sys.argv[1:3] == ['--city', '/factory/city'], sys.argv
+assert Path.cwd() == Path('/factory/city')
+args = sys.argv[3:]
+state = json.loads(STATE.read_text())
+
+
+def bead(name):
+    return dict(state['beads'][name], id=name)
+
+
+if args == ['suspend', '--json']:
+    with Path('/tmp/gc-suspends').open('a') as out:
+        out.write('suspend\n')
+    sys.exit(1 if 'suspend' in state.get('fail', []) else 0)
+assert args[0] == 'bd', args
+if args[1] in state.get('fail', []):
+    print(f'gc bd {args[1]}: store unavailable', file=sys.stderr)
+    sys.exit(1)
+if len(args) == 5 and args[1] == 'update' and args[3] == '--unset-metadata':
+    # As a worker's own `gc bd update` is called: no --json.
+    if 'update' not in state.get('ignore', []):
+        state['beads'][args[2]]['metadata'].pop(args[4], None)
+        staged = STATE.with_name(STATE.name + '.gc')
+        staged.write_text(json.dumps(state))
+        staged.replace(STATE)
+    sys.exit(0)
+assert args[-1] == '--json', args
+args = args[:-1]
+if args[1:] == ['ready', '--limit', '0']:
+    found = [bead(name) for name in state['ready']]
+elif args[1:] == ['list', '--status', 'in_progress', '--limit', '0']:
+    found = [bead(name) for name, data in state['beads'].items() if data['status'] == 'in_progress']
+elif len(args) == 3 and args[1] == 'show':
+    found = [bead(args[2])] if args[2] in state['beads'] else []
+else:
+    raise AssertionError(args)
+print('gc bd: answering from the city store', file=sys.stderr)
+print(json.dumps(found))
