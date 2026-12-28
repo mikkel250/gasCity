@@ -373,6 +373,15 @@ class Rehearsal:
             return root
         return wait('the workflow to close', closed, seconds=seconds, interval=3)
 
+    def failed(self, launched):
+        """Wait until the workflow that this launch output names has closed without a pass.
+
+        Gas City 1.5.1 wrote no bead.closed event for one that failed, so pilot-run wait would see it only at its
+        --timeout.
+        """
+        self.root = next(line for line in launched.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
+        self.finished('fail', seconds=900)
+
     def verdicts(self):
         return [(row['bead'], row['stage'], row['iteration'], row['class'], row['check'])
                 for row in self.ledger('verdict')]
@@ -873,7 +882,8 @@ class Rehearsal:
         status, out, err = self.pilot_run('launch', spent)
         require(status == 0, f'launch failed: {err}')
         settled = ('wait', spent, '--timeout', '5s')
-        status, out, err = self.pilot_run('wait', spent, '--timeout', '15m', timeout=1000)
+        self.failed(out)
+        status, out, err = self.pilot_run(*settled)
         require(status == 1 and out.startswith(f'Run {spent}: fail (workflow '), f'wait: {status} {out} {err}')
         require(self.verdicts() == [('C1', 'red', 1, 'quality', 'worker:self-failed')]
                 and len(self.ledger('launch')) == 2, f'unexpected verdicts: {self.verdicts()}')
@@ -966,7 +976,8 @@ class Rehearsal:
         self.x('sh', '-ec', 'printf "blocked\n" > "$1/rehearsal-case"', '_', f'/factory/pilot-runs/{blocked}')
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
-        status, out, err = self.pilot_run('wait', blocked, '--timeout', '20m', timeout=1300)
+        self.failed(out)
+        status, out, err = self.pilot_run('wait', blocked, '--timeout', '5s')
         require(status == 1 and f'Run {blocked}: fail' in out, f'wait: {status} {out} {err}')
         status, out, err = self.pilot_run('status', blocked)
         require(status == 0 and out.splitlines().count('  worker reported blocked: the brief contradicts [31mthe example')
