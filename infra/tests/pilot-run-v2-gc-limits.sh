@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The 15-second limits on the Gas City calls pilot-run makes before it accepts a layout or a profile.
+# The 15-second limits on the Gas City calls pilot-run makes before it accepts a layout or a profile, and before
+# wait believes a workflow. Then a launch that Gas City does not confirm.
 # Offline, no city and no model:
 #   infra/tests/pilot-run-v2-gc-limits.sh IMAGE
 # A gc that hangs must end in a refusal that prepares nothing. One that is only slow must still pass.
@@ -27,7 +28,8 @@ git -C "$repo" add .
 git -C "$repo" commit -qm base
 base=$(git -C "$repo" rev-parse HEAD)
 mkdir "$scratch/bin"
-# The hung call ignores TERM, so only a limit that ends in KILL stops it.
+# The hung call ignores TERM, so only a limit that ends in KILL stops it. The real gc answers whatever
+# needs no running city; the rest is a workflow that was cooked and has closed without a pass.
 cat > "$scratch/bin/gc" <<EOF
 #!/bin/bash
 if [[ "\$1 \$2" == "\${SLOW_CALL:-}" ]]; then
@@ -35,6 +37,15 @@ if [[ "\$1 \$2" == "\${SLOW_CALL:-}" ]]; then
     [[ \$SLOW_SECONDS != 60 ]] || exec sleep 60
     sleep "\$SLOW_SECONDS"
 fi
+case "\$1 \$2" in
+    'events --seq') echo 1; exit ;;
+    'formula cook')
+        [[ -z \${COOK_FAILS:-} ]] || { echo 'cook: interrupted' >&2; exit 1; }
+        exec jq -nc --arg f "\$3" '{ok: true, mode: "cook", formula: \$f, root_id: "ff-root", id_mapping: {(\$f): "ff-root"}}' ;;
+    'bd show')
+        exec jq -nc --arg run "\${RUN:-}" '[{id: "ff-root", status: "closed",
+            metadata: {"gc.kind": "workflow", "gc.var.run": \$run, "gc.outcome": "fail"}}]' ;;
+esac
 exec "$(command -v gc)" "\$@"
 EOF
 chmod +x "$scratch/bin/gc"
@@ -60,5 +71,39 @@ for call in 'formula list' 'config show' 'config explain'; do
         problem "slow gc $call: prepare refused a legitimate run: $(tail -n 1 "$scratch/err")"
 done
 
+# wait reads the workflow before its own --timeout can apply, so only the limit on that read bounds it.
+export RUN=$run
+runs=/factory/pilot-runs
+pilot-run launch "$run" > "$scratch/out" 2> "$scratch/err" || problem "launch failed: $(<"$scratch/err")"
+SECONDS=0 status=0
+SLOW_CALL='bd show' SLOW_SECONDS=60 timeout -k 2 40 \
+    pilot-run wait "$run" --timeout 2s > "$scratch/out" 2> "$scratch/err" || status=$?
+took=$SECONDS
+printf 'hung gc bd show: exit %s after %ss: %s\n' "$status" "$took" "$(tail -n 1 "$scratch/err")"
+[[ $status == 3 && ! -s $scratch/out ]] || problem "hung gc bd show: wait exited $status, not 3"
+((took >= 14 && took < 35)) || problem "hung gc bd show: wait took ${took}s; the limit is 15s"
+grep -Fq 'could not read workflow bead ff-root' "$scratch/err" || problem "hung gc bd show: wait did not say so"
+status=0
+SLOW_CALL='bd show' SLOW_SECONDS=3 pilot-run wait "$run" --timeout 2s > "$scratch/out" 2> "$scratch/err" || status=$?
+[[ $status == 1 && $(<"$scratch/out") == "Run $run: fail (workflow ff-root)" ]] ||
+    problem "slow gc bd show: wait exited $status: $(tail -n 1 "$scratch/err")"
+
+# A cook that does not confirm its workflow may still have made one. The launch record stays without a
+# workflow ID, and nothing can be launched until the operator settles it.
+unconfirmed=$(pilot-run prepare --task help "$base")
+next=$(pilot-run prepare --task help "$base")
+refused_launch() {
+    local status=0
+    pilot-run launch "$1" > "$scratch/out" 2> "$scratch/err" || status=$?
+    [[ $status == 1 && ! -s $scratch/out ]] && grep -Fq "$2" "$scratch/err" ||
+        problem "launch $1 exited $status without \"$2\": $(tail -n 1 "$scratch/err")"
+}
+COOK_FAILS=1 refused_launch "$unconfirmed" 'launch did not confirm success'
+jq -e --arg run "$unconfirmed" '.pre_launch.run == $run and (has("workflow_id") | not)' \
+    "$runs/$unconfirmed/dispatch.json" >/dev/null || problem 'an unconfirmed cook did not keep its launch snapshot'
+refused_launch "$unconfirmed" 'launch already attempted'
+refused_launch "$next" 'unconfirmed earlier launch'
+[[ ! -e $runs/$next/dispatch.json ]] || problem 'a refused launch left a dispatch record'
+
 [[ $failed == 0 ]] || { echo "pilot-run gc limits: $failed checks failed" >&2; exit 1; }
-echo 'PASS pilot-run gives up on a hung gc after 15 seconds and accepts a slow one'
+echo 'PASS pilot-run gives up on a hung gc after 15 seconds, accepts a slow one and keeps an unconfirmed launch'
