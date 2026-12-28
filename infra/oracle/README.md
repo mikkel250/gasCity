@@ -329,41 +329,53 @@ see: the case is then `killed` or `timeout`, never a different answer. The resul
 client and from `docker inspect`. Nothing is ever run in a case container to ask how it went, because a container at
 its memory limit may not answer.
 
-`benchrun` writes four lines to the attached client, and the host reads them in this order:
+The attached client gets five lines, and the host reads them in this order. `benchrun` writes all but `accepted`:
 
 | Line | When | What the host does with it |
 |---|---|---|
 | `ready` | it has read the frame's header and waits for the launcher | asks Docker to start `benchrun launch` |
-| `starting` | the launcher has taken the pipes and the arguments and said that all it has left to do is start the program | counts the case's time from here |
+| `starting` | the launcher has taken the pipes and the arguments and is ready to start the program | counts the case's time from here |
+| `accepted` | the launcher has `benchrun`'s answer, in time, and starts the program next. It writes this line itself | from here on puts what happens down to the program |
 | one JSON result | the case ended | checks it against the next line, and compares it with what the case expects |
 | the SHA-256 of that result | | |
 
-`ready` and `starting` are the same two fixed lines for every case, and carry nothing of the case. Until `starting`
-no program exists. The launcher has 30 seconds of its own to get there, which are not the case's: `benchrun` gives no
-result if it does not, and the host waits no longer than that for the line.
+`ready`, `starting` and `accepted` are the same fixed lines for every case, and carry nothing of the case. Until
+`accepted` no program exists. The launcher has 30 seconds of its own to get to `starting`, which are not the case's:
+`benchrun` gives no result if it does not, and the host waits no longer than that for the line.
 
 The launcher does not start the program when it says so. It waits for `benchrun` to answer, and `benchrun` answers
 only after it has written `starting` and begun to count the case's time. So no program runs before its time is
 counted. The answer has half a second to arrive, which is less than any case's timeout. If it is late or does not
-come, the launcher starts nothing and says that, and the case has no result: it is `infra`, never a `timeout` or a
+come, the launcher starts nothing and ends, and the case has no result: it is `infra`, never a `timeout` or a
 `killed`.
+
+If the answer came in time, the launcher says so just before it starts the program: `accepted` to the host, and the
+same to `benchrun`. Without it, neither puts a time that ran out, or a container that is gone, down to the program:
+the case is `infra`. The launcher says it before the program exists and gives up the host's line at once, so a program
+can't forge it, hold it back or delay it, and one that is out of time can't pass for one that never started.
+
+One limit remains. A launcher that is held up or ended after it has said `accepted` and before the program starts
+looks just like a program that runs too long or is killed, and the case is `timeout` or `killed`. Nothing goes
+between the two but the start itself. In the same way, once a program runs, time in which the host holds up its
+container or `benchrun` counts as the program's.
 
 ### What counts against the program
 
-A case gets an outcome, and so counts for or against the tree, only on one of three kinds of evidence:
+A case gets an outcome, and so counts for or against the tree, only if its launcher said `accepted`, and then only on
+one of three kinds of evidence:
 
 1. **A result.** `benchrun`'s own result, whole, with the hash it gave, from a client that then exited with status 0.
-2. **Memory.** `benchrun` said `starting` and nothing after it, and Docker says that the container exited, that its
-   first process ended with status 137, that the kernel ended it for memory (`OOMKilled` is `true`), and reports no
-   error of its own. The case then held all 512 MiB.
-3. **Stuck.** `benchrun` said `starting`, the case's time ran out (`timeout_seconds` and 30 more), and Docker says the
-   container is still running. That is a `timeout`, and the container is ended from outside. A program gains nothing
-   by hanging its container.
+2. **Memory.** Nothing was said after `accepted`, and Docker says that the container exited, that its first process
+   ended with status 137, that the kernel ended it for memory (`OOMKilled` is `true`), and reports no error of its
+   own. The case then held all 512 MiB.
+3. **Stuck.** The case's time ran out (`timeout_seconds` and 30 more), and Docker says the container is still
+   running. That is a `timeout`, and the container is ended from outside. A program gains nothing by hanging its
+   container.
 
 Everything else is `infra`: a result that is cut short or fails its hash, a client that exits with another status, a
 container that Docker says memory ended while its first process exited some other way, a launcher that never said
-`starting`, a client that is still there after its container has exited, and a state Docker would not give. That no
-answer came in time is not evidence by itself.
+`starting` or never said `accepted`, a client that is still there after its container has exited, and a state Docker
+would not give. That no answer came in time is not evidence by itself.
 
 The case container has no network, no writable directory, no shared memory mount and no message queues, has every
 capability dropped and `no-new-privileges` set, and has 512 MiB of memory, one CPU and 128 processes. Docker logging
@@ -379,31 +391,43 @@ a right one. A second failure, or any failure after that request, ends the run a
 
 A `docker create` that fails, or that does not answer in 15 seconds, is not run again either, because Docker may still
 make that container: the client can fail after Docker has taken its request. `docker rm -f` succeeds for a name that
-does not exist yet just as for a container it removed, so success does not show that the container is gone. A create
-that did not answer gets 30 more seconds to do so, and then the container is removed once, with 30 seconds for that.
-If the create never answered and the removal did not name the container as one it removed, the run ends as
-`cleanup_failed`. A container that appears after all that is a [known limit](#a-container-that-appears-late).
+does not exist yet just as for a container it removed, so success does not show that the container is gone. What
+follows depends on the container:
+
+| | A case's container | A build's container |
+|---|---|---|
+| The create did not answer in time | it gets 30 more seconds to answer, then one removal | one removal, at once |
+| Time for the removal | 30 seconds | 15 seconds |
+| `cleanup_failed` | the removal failed or did not end, or the create never answered and the removal did not name the container as one it removed | the removal failed, or, for a caller with a deadline, did not end |
+| Any other failed or late create | `infra_error` or `docker_timeout` at `create` | `infra_error`, or a failed `docker create` in admission's report |
+
+So a create that failed, followed by a removal that found nothing, is reported as the failed create and not as
+`cleanup_failed`, and its container can still appear. That is a [known limit](#a-container-that-appears-late).
 
 Before it first asks Docker for anything, every `score`, `repro` and Docker admission run removes the case and build
 containers that earlier runs left. Each such container is labelled with the process that made it
 (`org.gascity.oracle.pid`), and one is removed only if no process has that number any more. A container whose process
-exists is never touched: it belongs to a run that is going on, here or in another checkout. This takes 30 seconds at
-most and changes no verdict. What it could not list or remove, it names on stderr. It relies on every oracle run
+exists is never touched: it belongs to a run that is going on, here or in another checkout. Any container can carry
+that label with any text in it, so Docker lists it as JSON, a label that isn't a plain process number is passed over,
+and a container is removed by its full ID. This takes 30 seconds at most and changes no verdict: when they are used up
+no removal is started. What it could not list or remove, it names on stderr. It relies on every oracle run
 that uses this Docker being a process of this host: do not run the oracle against one Docker from two machines, or
 from inside a container with process numbers of its own.
 
-A container that could not be removed, or that may still appear, is always what the run reports: `cleanup_failed`
-replaces a deadline, a timeout and any other failure of the same case, and admission prints it whatever time is left.
+When a cleanup does end as `cleanup_failed`, that is what the run reports: it replaces a deadline, a timeout and any
+other failure of the same step, and admission prints it whatever time is left.
 
 Such a failure carries the stage it came from: `create`, `start` (no `ready` within 30 seconds), `launch` (the
-`docker exec`), `launcher` (no `starting` within 30 seconds), `client` (the container exited and its attached client
-did not), `inspect`, `remove`, or `deadline` when the caller's own time ran out. That is for the operator. Admission
-prints it, and lists what it ran again. No verdict holds it: `score` and `repro` print what they printed before, and
-for a suite outside `benchmark/dev` that is no reason at all.
+`docker exec`), `launcher` (no `starting` within 30 seconds, or no `accepted` by the end of the case's time),
+`client` (the container exited and its attached client did not), `inspect`, `remove`, or `deadline` when the
+caller's own time ran out. That is for the operator. Admission prints it, and lists what it ran again. No verdict
+holds it: `score` and `repro` print what they printed before, and for a suite outside `benchmark/dev` that is no
+reason at all.
 
 A caller with a deadline of its own, which is admission, gives it to every step: making the frames, both kinds of
 build, and each create, start, launch and case. Each takes its limit from what is left, none starts after it, and an
-answer that arrives after it does not count. Removing a container is outside that time: it always has 30 seconds.
+answer that arrives after it does not count. Removing a container is outside that time: whatever is left, a case's
+container has 30 seconds for it, and a build's has 15.
 
 One container per case costs about 0.3 seconds a case on the development machine: 59 seconds for a suite of 200
 trivial cases, against under a second when one container ran them all.
@@ -462,7 +486,7 @@ that made it. The second shows what Docker did for one run's containers, by that
 
 ```sh
 docker ps -a --filter label=org.gascity.oracle.pid \
-  --format '{{.Names}}\t{{.Label "org.gascity.oracle.pid"}}\t{{.CreatedAt}}\t{{.Status}}'
+  --format '{{.Names}}\t{{json (.Label "org.gascity.oracle.pid")}}\t{{.CreatedAt}}\t{{.Status}}'
 docker events --since 30m --until 0s --filter type=container --filter "label=org.gascity.oracle.pid=$pid" \
   --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.exitCode}}'
 ```
@@ -491,7 +515,7 @@ and `exec_die` (the launcher), `die` with the first process's exit status, and `
 
 - **Symptom.** `score` or `repro` printed `infra`: they never print the stage, and for a suite outside
   `benchmark/dev` no reason either. Or admission printed `the oracle gave no result (infra_error)` with no `at …`,
-  which is a container whose `benchrun` ended without a result after its program was to start.
+  which is a container whose `benchrun` ended without a result after its launcher was to start the program.
 - **Confirm.** Run the events command with the run's process number. The last container shows how far it got: no
   `start` is a create or start failure, `start` with no `exec_start` is the launch, and a `die` gives `benchrun`'s
   exit status (`2` is `benchrun` giving up, `137` a kill). An `exec_die` half a second after its `exec_start`,
@@ -504,7 +528,8 @@ and `exec_die` (the launcher), `die` with the first process's exit status, and `
 #### Docker stalls
 
 - **Symptom.** `docker_timeout` from `score`, or from admission with a stage: `create` and `inspect` have 15 seconds,
-  `start`, `launch` and `launcher` have 30. In a task's report, `retried` lists the stalls at `start` that a second
+  `start`, `launch` and `launcher` have 30. A case whose launcher never said `accepted` is `launcher` too, after the
+  case's own time and 30 seconds. In a task's report, `retried` lists the stalls at `start` that a second
   container got past. A build that stalls is `build_timeout`.
 - **Confirm.** The events show a gap of that length where the other containers of the run take a fraction of a
   second. `time docker version` shows whether Docker answers now, and `uptime` what the host is doing. Other lanes
@@ -539,8 +564,8 @@ and pass. The launcher now waits for that process to [answer](#how-cases-run).
   infra.tests.test_bench_oracle.Runner.test_no_program_runs_before_its_time_is_counted` holds the first process up
   at both points and fails if a program gets an answer.
 - **What the fix costs.** Under load the answer can be late. The case is then `infra` with no stage, as above, and
-  the events show the launcher's `exec_die` half a second after its `exec_start`, then a `die` with status `2`. Run
-  it again alone.
+  the events show the launcher's `exec_die` half a second after its `exec_start`, then a `die` with status `2`. If the
+  launcher itself was held up, the `die` comes when the case's time is up. Run it again alone.
 - **Keep.** The events for the run, the case's `timeout_seconds`, the outcome, and `uptime`.
 
 ## Synthetic canaries
