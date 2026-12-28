@@ -62,6 +62,9 @@ POLICY = {
 }
 
 
+GC_TIMEOUT_SECS = 15
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -78,7 +81,12 @@ def require_equal(label, declared, actual):
 
 
 def gc_output(*args):
-    return subprocess.check_output(['gc', *args], text=True, stderr=subprocess.DEVNULL)
+    try:
+        return subprocess.check_output(
+            ['gc', *args], text=True, stderr=subprocess.DEVNULL, timeout=GC_TIMEOUT_SECS,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError('profile/config mismatch: gc timed out') from error
 
 
 def gate(name, limits):
@@ -151,6 +159,10 @@ def validate():
     declared = profile['provider']
     if not isinstance(declared, dict):
         raise ValueError('invalid profile fields')
+    # Premium speed modes must never launch, however the name is written.
+    model = declared['option_defaults']['model']
+    if not isinstance(model, str) or not model.strip() or model.strip().casefold().endswith('-fast'):
+        raise ValueError('unsupported model slug')
     route, options = ROUTES[profile['name']]
     require_equal('provider and model pair', [declared.get('name'), declared.get('option_defaults')], [route, options])
     if 'effort' in options:
@@ -167,7 +179,6 @@ def validate():
         'name': provider['name'], 'builtin_ancestor': provider['builtin_ancestor'],
         **{key: resolved[key] for key in ('command', 'args', 'option_defaults')},
     })
-    model = options['model']
     # An agent on the other approved provider (the manual cursor-smoke probe in a Claude city) must
     # launch through that provider's guard, which refuses a provider the profile does not name.
     for other in sorted({agent['provider'] for agent in config['agent'] if 'provider' in agent} - {route}):
@@ -226,6 +237,6 @@ if __name__ == '__main__':
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         # JSON/TOML and GC errors can embed config; print only our own labels.
         message = str(error) if type(error) is ValueError and str(error).startswith((
-            'profile/config mismatch:', 'invalid profile', 'duplicate profile', 'profile must',
+            'profile/config mismatch:', 'invalid profile', 'duplicate profile', 'profile must', 'unsupported model',
         )) else 'missing, malformed or unreadable profile/config input'
         sys.exit(f'pilot profile: {message}')

@@ -34,7 +34,8 @@ trap 'rm -rf -- "$context"' EXIT
 umask 022
 mkdir "$context/source" "$context/factory"
 git -C "$root" archive "$commit" -- infra/experimental/cursor-guard infra/worker-guard.sha256 infra/pilot-workflow \
-    infra/bead_judge infra/planner "$v2" "profiles/$profile.json" infra/install-tools.sh | tar -xf - -C "$context/source"
+    infra/bead_judge infra/planner infra/start-city.sh pilot/.gitignore "$v2" "profiles/$profile.json" \
+    infra/install-tools.sh | tar -xf - -C "$context/source"
 cd "$context/source"
 (cd infra/experimental && grep ' cursor-guard$' ../worker-guard.sha256 | sha256sum -c --quiet -) ||
     fail "cursor-guard does not match infra/worker-guard.sha256"
@@ -47,6 +48,9 @@ put() {
     install -d -m 0755 "$target"
     install -m "$mode" "$@" "$target/"
 }
+# The image starts with this script, which copies the pilot's .gitignore; the pinned image predates both.
+put 0644 . infra/start-city.sh
+put 0644 pilot pilot/.gitignore
 put 0755 pilot-workflow infra/experimental/cursor-guard infra/pilot-workflow/{batch-stage,check} "$v2"/{pilot-run,pilot-batch}
 put 0644 pilot-workflow infra/pilot-workflow/flat-test.go "$v2"/{verification.sh,validate-profile.py}
 put 0644 bead_judge infra/bead_judge/*
@@ -73,6 +77,8 @@ if [[ -n $claude_image ]]; then
     for role in pilot-test-author pilot-implementer; do
         put 0644 "city-template/agents/$role" "$v2/haiku/agents/$role/agent.toml"
     done
+    # Gas City writes a Claude worker's skills into the rig, where Git would show them as untracked.
+    printf '\n\n# Skills Gas City writes for a Claude Code worker\n.claude/\n' >> "$context/factory/pilot/.gitignore"
     # The CLI, by the checksum install-tools.sh pins for the base image's architecture.
     arch=$(docker image inspect --format '{{.Architecture}}' "$base_id")
     pin=$(sed -n "/^    $arch)\$/,/^        ;;\$/s/^        claude_sha=\([0-9a-f]\{64\}\)\$/\1/p" infra/install-tools.sh)

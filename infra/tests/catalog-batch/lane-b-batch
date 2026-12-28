@@ -36,6 +36,8 @@ PLAN = ROOT / 'infra/planner/catalog-batch-v2.json'
 SPEC = ROOT / 'infra/planner/specs/catalog-batch-v1.md'
 BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
 BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
+# An input of config_sha256 that the city's user can change.
+CONFIG_FILE = f'{CITY}/city.toml'
 SINGLE_BEAD_WORKER = ROOT / 'infra/tests/cursor-agent-pilot-fixture'
 CLAUDE_SINGLE_BEAD_WORKER = ROOT / 'infra/tests/claude-pilot-fixture'
 # What a built image must do under each profile: the path its guard starts the worker CLI at, the
@@ -79,6 +81,20 @@ def meta(row, field):
     return (row.get('metadata') or {}).get('gc.' + field)
 
 
+def sealed(rows):
+    """The rows with a digest chain that holds, computed here from its description, as a forger would."""
+    def digest(previous, body):
+        return hashlib.sha256((previous + json.dumps(body, sort_keys=True)).encode()).hexdigest()
+
+    previous = digest('', {key: rows[0][key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')})
+    done = []
+    for row in rows:
+        body = {key: value for key, value in row.items() if key != 'digest'}
+        previous = digest(previous, body)
+        done.append(dict(body, digest=previous))
+    return done
+
+
 def profile_archive(wall_time):
     """A root-owned active profile for docker cp: the guard trusts no other owner."""
     data = json.dumps({'worker_wall_time': wall_time, 'provider': {
@@ -98,7 +114,7 @@ def build_inputs(work, dependencies):
     """Everything a case mounts read-only: the programs under test, reference changes, packs and the formula."""
     # A copy, so an edit in the checkout cannot change or unmount a program under a running case.
     for name in ('experimental/cursor-guard', 'pilot-workflow/batch-stage', 'tests/catalog-batch/lane-b-worker',
-                 'tests/catalog-batch/lane-b-judge'):
+                 'tests/catalog-batch/lane-b-judge', 'tests/catalog-batch/lane-b-git'):
         shutil.copy2(ROOT / 'infra' / name, work / Path(name).name)
     for name in ('bead_judge', 'planner'):
         shutil.copytree(ROOT / 'infra' / name, work / name, ignore=shutil.ignore_patterns('__pycache__'))
@@ -122,7 +138,7 @@ def build_inputs(work, dependencies):
         packs = json.loads(command(sys.executable, str(planner / 'preflight.py'), '--checkout', checkout,
                                    str(planner / 'catalog-batch.json')))
     render = runpy.run_path(str(HERE / 'formula.py'))['render']
-    for count, selection in ((1, {'bead': 'C1'}), (3, {'through': 'C3'}), (6, {})):
+    for count, selection in ((1, {'bead': 'C1'}), (6, {})):
         # The rehearsal topology, with batch-stage paths, its gate, and a two-attempt budget.
         text = render(packs, **selection)
         for old, new in (('/factory/catalog-rehearsals/{{run}}/', '/factory/pilot-runs/{{run}}/'),
@@ -167,9 +183,10 @@ class Rehearsal:
             (self.work / f'formula-{beads}.toml', '/rehearsal/formula.toml'),
         ]
         if slow_judge:
-            # The real judging module still gives every verdict; lane-b-judge only delays its start.
+            # The real judging module still gives every verdict; the fixtures only hold it and its git back.
             binds[2:3] = [(self.work / 'bead_judge', '/opt/factory/judge-under-test/bead_judge'),
                           (self.work / 'planner', '/opt/factory/judge-under-test/planner'),
+                          (self.work / 'lane-b-git', '/opt/factory/judge-under-test/bin/git'),
                           (self.work / 'lane-b-judge', '/opt/factory/bead_judge/judge.py')]
         self.create(image, binds)
         self.wall_time(wall_time)
@@ -220,6 +237,13 @@ class Rehearsal:
         """The built factory image as it is. Only a fake CLI, and what that fake needs, is mounted."""
         self.create(image, [(worker, PROFILES[self.profile]['cli']), *extra])
         self.boot()
+        # The start script seeded the pilot's .gitignore and committed the rig's config, still trackable.
+        self.x('sh', '-ec', '''cd /factory/pilot
+            git ls-files --error-unmatch -- .gitignore .beads/config.yaml
+            grep -qx catalog-check .gitignore  # only the seed has it; gc rig add rewrites other lines
+            rc=0; git check-ignore -q --no-index -- .beads/config.yaml || rc=$?
+            test "$rc" -eq 1
+            git check-ignore -q --no-index -- .beads/local-state-probe''')
         self.x('mkdir', '-p', '/tmp/lane-b')
         require(json.loads(self.x('cat', '/opt/factory/profiles/active.json'))['name'] == self.profile,
                 f'the image does not run {self.profile}')
@@ -251,6 +275,30 @@ class Rehearsal:
     def sha256(self, path):
         return self.x('sha256sum', path).split()[0]
 
+    @contextmanager
+    def changed(self, path, edit):
+        """Apply a shell edit of "$1", or move the file away if it is None. Afterwards put the same file back."""
+        self.x('sh', '-ec', f'cp -p "$1" /tmp/lane-b/changed; {edit}' if edit else 'mv "$1" /tmp/lane-b/changed',
+               '_', path)
+        try:
+            yield
+        finally:
+            self.x('mv', '-f', '/tmp/lane-b/changed', path)
+
+    def refused(self, label, reason, *actions, status=3, stdin=b''):
+        """Each of these operator commands must give this status and reason, and print no result."""
+        for action in actions:
+            answer = self.pilot_run(*action, stdin=stdin)
+            require(answer[0] == status and reason in answer[2] and answer[1] == '',
+                    f'{action[0]} did not refuse {label}: {answer}')
+
+    def launch_refused(self, label, reason, run):
+        """The refusal must come before the dispatch record, which would block every later launch."""
+        self.refused(label, reason, ('launch', run), status=1)
+        listing = self.x('ls', f'/factory/pilot-runs/{run}').split()
+        require('manifest.json' in listing and not any(name.startswith('dispatch.json') for name in listing),
+                f'launch left a dispatch record after it refused {label}: {listing}')
+
     def wall_time(self, value):
         """Install the root-owned active profile. The guard reads it at every launch."""
         subprocess.run(['docker', 'cp', '-', f'{self.container}:/opt/factory/'], input=profile_archive(value),
@@ -278,6 +326,10 @@ class Rehearsal:
     def ledger(self, kind=None):
         return [row for row in self.lines(f'{RUN}/ledger.jsonl') if kind in (None, row['type'])]
 
+    def write_ledger(self, directory, rows):
+        self.x('sh', '-ec', 'cat > "$1/ledger.jsonl"', '_', directory,
+               input=''.join(json.dumps(row, sort_keys=True) + '\n' for row in rows))
+
     def stage_log(self, event=None):
         return [row for row in self.lines(f'{RUN}/stage.log') if event in (None, row['event'])]
 
@@ -293,6 +345,11 @@ class Rehearsal:
 
     def running(self, pid):
         return self.x('sh', '-c', 'test -d "/proc/$1" && echo yes || echo no', '_', str(pid)) == 'yes'
+
+    def alive(self, process):
+        """Whether the process with this PID and start time exists. A reused PID is another process."""
+        stat = self.x('sh', '-c', 'cat "/proc/$1/stat" 2>/dev/null || true', '_', str(process['pid']))
+        return bool(stat) and stat.rpartition(')')[2].split()[19] == process['start']
 
     def beads(self):
         rows = self.gc('bd', 'list', '--all', '--limit', '0')
@@ -324,8 +381,10 @@ class Rehearsal:
         return self.x('git', '-C', f'{RUN}/{path}', *args)
 
     def save_evidence(self):
-        for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/stage.log', 'stage.log'),
-                             ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'), (f'{GUARD_STATE}/.', 'guard'),
+        # Some cases move the ledger away for a while, and a case can fail then: whichever name exists is kept.
+        for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/ledger.away', 'ledger.away'),
+                             (f'{RUN}/stage.log', 'stage.log'), ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'),
+                             ('/tmp/lane-b/judge.jsonl', 'judge.jsonl'), (f'{GUARD_STATE}/.', 'guard'),
                              ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl')):
             subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
                            capture_output=True, timeout=60)
@@ -407,6 +466,16 @@ class Rehearsal:
     def case_two_same_failures(self, image):
         self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
 
+    def working(self, key):
+        """Wait for the worker of `key` to start. With `hold-submit` in place it then stops short of submitting.
+
+        A gate starts within a second or two of the submission and reads the manifest and the ledger at once,
+        before the barrier. So a file that the gate must find missing is moved away while the worker is held
+        here: one moved after the submission was seen can be read first.
+        """
+        return wait(f'{key} to start work', lambda: [row for row in self.worker('work') if row['key'] == key],
+                    seconds=600)
+
     def submitted(self, key, seconds=600):
         return wait(f'{key} to be submitted',
                     lambda: [row for row in self.worker('submitted') if row['key'] == key], seconds=seconds)
@@ -418,24 +487,29 @@ class Rehearsal:
     # Tests 11 and 12, and the canaries for a missing manifest and a missing ledger.
     def case_gate_faults(self, image):
         self.start(image)
-        # The worker keeps the seat until told, so each fault is in place before the gate can judge.
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        # The worker submits only when told, so each fault is in place before a gate starts.
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         self.cook()
         # Transient: the manifest is missing for the gate's first try only.
-        self.submitted('C1/red/1')
+        self.working('C1/red/1')
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
         self.x('rm', '/tmp/lane-b/hold-seat')
         fault = wait('the first gate fault', lambda: self.stage_log('infrastructure'), seconds=180)[0]
         require(fault['check'] == 'infra:manifest' and fault['number'] == 1, f'unexpected fault: {fault}')
-        self.x('sh', '-ec', f'touch /tmp/lane-b/hold-seat; mv {RUN}/manifest.away {RUN}/manifest.json')
+        self.x('sh', '-ec', 'touch /tmp/lane-b/hold-seat /tmp/lane-b/hold-submit; '
+               f'mv {RUN}/manifest.away {RUN}/manifest.json')
         wait('the red verdict', lambda: self.ledger('verdict'), seconds=180)
         require(self.verdicts() == [('C1', 'red', 1, 'pass', 'red:pass')] and not self.held()
                 and len(self.worker('launch')) == 1 and len(self.attempts()['C1/red']) == 1,
                 f'a transient fault cost an attempt, a launch or a hold: {self.verdicts()}')
         # Persistent: the ledger is missing until the operator restores it.
+        self.working('C1/green/1')
+        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
         self.submitted('C1/green/1')
         head = self.tree('C1/green', 'rev-parse', 'HEAD')
-        self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
         require((hold['class'], hold['check'], hold['bead'], hold['stage']) ==
@@ -549,7 +623,7 @@ class Rehearsal:
     # Tests 18 and 22: all six beads, one quality failure and one transient gate fault.
     def case_full(self, image):
         self.start(image, beads=6, script={'C3/green/1': 'undeclared'})
-        self.x('touch', '/tmp/lane-b/hold-seat')
+        self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
         self.cook()
         first = wait('the first launch', lambda: self.ledger('launch'), seconds=300)[0]
         attempts = self.attempts()
@@ -557,8 +631,10 @@ class Rehearsal:
                 and sum(bead['status'] == 'open' for rows in attempts.values() for bead in rows) >= 11
                 and (first['bead'], first['stage']) == ('C1', 'red'),
                 'prepare did not pick the one unblocked bead among the twelve first attempts')
-        self.submitted('C1/red/1')
+        self.working('C1/red/1')
         self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
+        self.x('rm', '/tmp/lane-b/hold-submit')
+        self.submitted('C1/red/1')
         self.x('rm', '/tmp/lane-b/hold-seat')
         wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)
         self.x('mv', f'{RUN}/manifest.away', f'{RUN}/manifest.json')
@@ -574,7 +650,11 @@ class Rehearsal:
     # Test 22 from the built image: prepare, launch, wait, report and verify through pilot-run only.
     def case_installed_full(self, image):
         self.start_installed(image, self.work / 'lane-b-worker', (self.work / 'solutions', '/rehearsal/solutions'))
-        plan = PLAN.read_bytes()
+        # The plan lists its beads backwards. Preflight accepts that, and the run must still follow their needs.
+        plan = json.loads(PLAN.read_bytes())
+        plan['beads'].reverse()
+        require([bead['id'] for bead in plan['beads']] == list(BEADS[::-1]), 'the plan is not listed backwards')
+        plan = (json.dumps(plan, indent=2) + '\n').encode()
         plan_sha256 = hashlib.sha256(plan).hexdigest()
         # Prepare reruns preflight: a plan citing an unknown requirement leaves nothing behind.
         status, _, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan.replace(b'"R3"', b'"R99"', 1))
@@ -597,6 +677,24 @@ class Rehearsal:
                 and identity['profile_sha256'] == self.sha256('/opt/factory/profiles/active.json')
                 and self.x('stat', '-c', '%a', f'{RUN}/plan.json') == '444'
                 and self.x('cat', f'{RUN}/ledger.jsonl') == '', f'unexpected prepared run: {manifest}')
+
+        # What prepare fixed must still hold at launch. Each change is refused before anything is dispatched.
+        for label, path, edit, reason in (
+            ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since prepare'),
+            ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
+             'stored plan is missing or changed since prepare'),
+            ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since prepare'),
+        ):
+            with self.changed(path, edit):
+                self.launch_refused(label, reason, run)
+
+        # A link to nothing in place of the hold is unreadable, so it blocks a launch as it blocks a gate.
+        self.x('sh', '-ec', 'mkdir -p "$1"; ln -s /nowhere "$1/hold"', '_', GUARD_STATE)
+        try:
+            status, _, err = self.pilot_run('launch', run)
+        finally:
+            self.x('rm', f'{GUARD_STATE}/hold')
+        require(status == 1 and 'guard active or held; no pilot dispatched' in err, f'launched past a hold: {err}')
 
         self.script({'C3/green/1': 'undeclared'})
         self.x('touch', '/tmp/lane-b/hold-seat', '/tmp/lane-b/hold-submit')
@@ -635,12 +733,13 @@ class Rehearsal:
         require(status == 2 and f"reservation {reservation['id']} is overdue" in err
                 and err.count('pilot-run: ') == 2 and 'timed out waiting' in err,
                 f'wait did not report the overdue reservation, or said more: {err}')
+        # The manifest is gone before the worker submits, because a gate reads it as soon as it starts.
+        self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
         self.x('rm', '/tmp/lane-b/hold-submit')
         self.submitted('C1/red/1')
-
-        self.x('mv', f'{RUN}/manifest.json', f'{RUN}/manifest.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
-        wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)
+        fault = wait('the gate fault', lambda: self.stage_log('infrastructure'), seconds=180)[0]
+        require(fault['check'] == 'infra:manifest', f'unexpected fault: {fault}')
         self.x('mv', f'{RUN}/manifest.away', f'{RUN}/manifest.json')
         status, out, err = self.pilot_run('wait', run, '--timeout', '55m', timeout=3400)
         require(status == 0 and out.endswith(f'Run {run}: pass (workflow {self.root})'), f'wait: {status} {out} {err}')
@@ -653,8 +752,8 @@ class Rehearsal:
                 f'expected 12 accepted stages from 13 launches: {verdicts}')
         self.launched_by_profile(self.worker('launch'))
         status, out, err = self.pilot_run('report', run)
-        require(status == 0 and out.endswith('Accepted 12 of 12 stages; 1 failed attempts; 13 launches; '
-                                             '0 refused launches'), f'report: {out} {err}')
+        require(status == 0 and out.endswith('Accepted 12 of 12 stages; 1 failed attempts; 0 without a verdict; '
+                                             '13 launches; 0 refused launches'), f'report: {out} {err}')
 
         # verify judges every accepted commit again, leaves the ledger alone and prints the approved chain.
         ledger = self.sha256(f'{RUN}/ledger.jsonl')
@@ -674,19 +773,55 @@ class Rehearsal:
                 'verify did not rejudge the twelve commits apart from the ledger')
         (self.evidence / 'approved-chain.json').write_text(out + '\n')
 
-        # Workers can write the ledger. One that names a commit the rules reject yields no chain.
+        # A ledger that batch-stage would refuse is damaged for every reader, and nothing in it is judged.
+        good = self.lines(f'{RUN}/ledger.jsonl')
+        self.x('cp', f'{RUN}/ledger.jsonl', '/tmp/lane-b/ledger.kept')
+        first_try = next(row for row in good if row['type'] == 'verdict' and row['class'] == 'quality')
+        for label, rows, reason in (
+            ('changed record', [*good[:-1], dict(good[-1], reason='other words')],
+             f'ledger record {len(good)} does not continue the digest chain'),
+            ('moved record', sealed([good[1], good[0], *good[2:]]), 'ledger record 1 cannot follow the start'),
+            ('failure turned into a pass',
+             sealed([dict(row, **{'class': 'pass'}) if row == first_try else row for row in good]),
+             'is a pass verdict that cannot have check green:scope'),
+        ):
+            self.write_ledger(RUN, rows)
+            try:
+                answers = {command: self.pilot_run(command, run, *extra) for command, *extra in (
+                    ('wait', '--timeout', '5s'), ('verify',), ('report',), ('status',))}
+            finally:
+                self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
+            require(all(status == 3 and 'the ledger is DAMAGED' in err and reason in err
+                        for status, _, err in answers.values())
+                    and answers['wait'][1] == answers['verify'][1] == ''
+                    and all('DAMAGED' in answers[command][1] and 'Accepted' not in answers[command][1]
+                            for command in ('report', 'status')), f'a {label} was not refused: {answers}')
+        # A killed writer's unfinished last line does not count, and does not spoil the records before it.
+        self.x('sh', '-ec', 'head -c 40 /tmp/lane-b/ledger.kept >> "$1"', '_', f'{RUN}/ledger.jsonl')
+        try:
+            answers = {command: self.pilot_run(command, run, *extra) for command, *extra in (
+                ('wait', '--timeout', '5s'), ('report',))}
+        finally:
+            self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
+        require(all(status == 0 for status, _, _ in answers.values())
+                and 'The last ledger record is unfinished' in answers['report'][1]
+                and 'Accepted 12 of 12 stages' in answers['report'][1], f'an unfinished last record: {answers}')
+
+        # Workers can write the ledger, and the chain cannot show one that is rewritten as a whole. wait
+        # believes it. verify judges again, so one that names a commit the rules reject yields no chain.
         unchanged = self.x('sh', '-ec', '''export GIT_AUTHOR_NAME=x GIT_AUTHOR_EMAIL=x@example.invalid
             export GIT_COMMITTER_NAME=x GIT_COMMITTER_EMAIL=x@example.invalid
             git -C /factory/pilot commit-tree "$1^{tree}" -p "$1" -m "No change"''', '_', commits[-2]['commit'])
-        self.x('sh', '-ec', '''cp "$1" /tmp/lane-b/ledger.kept
-            jq -c --arg old "$2" --arg new "$3" 'if .type == "verdict" and .commit == $old then .commit = $new else . end' \
-                /tmp/lane-b/ledger.kept > "$1"''', '_', f'{RUN}/ledger.jsonl', commits[-1]['commit'], unchanged)
+        self.write_ledger(RUN, sealed([dict(row, commit=unchanged) if row.get('commit') == commits[-1]['commit']
+                                       else row for row in good]))
         try:
+            believed, _, _ = self.pilot_run('wait', run, '--timeout', '5s')
             status, out, err = self.pilot_run('verify', run, timeout=3000)
         finally:
             self.x('sh', '-ec', 'cat /tmp/lane-b/ledger.kept > "$1"', '_', f'{RUN}/ledger.jsonl')
         reruns = sorted(set(self.x('sh', '-c', f'ls {RUN}/verify-*.json').split()) - {rerun})
-        require(status == 3 and out == '' and 'no longer accept: C6 green' in err and 'no approved chain' in err
+        require(believed == 0 and status == 3 and out == ''
+                and 'no longer accept: C6 green' in err and 'no approved chain' in err
                 and len(reruns) == 1 and self.sha256(f'{RUN}/ledger.jsonl') == ledger,
                 f'a ledger naming a rejected commit was verified: {status} {out} {err}')
         refused = json.loads(self.x('cat', reruns[0]))
@@ -701,13 +836,18 @@ class Rehearsal:
             'plan hash': ('manifest changed since launch', f'''jq '.plan_sha256 = "{"0" * 64}"' "$1" > "$1.new"'''),
             'manifest bytes': ('manifest changed since launch', '''jq '.prepared_at = "later"' "$1" > "$1.new"'''),
         }
+        settled = ('wait', run, '--timeout', '5s')
         for label, (reason, edit) in changes.items():
-            self.x('sh', '-ec', f'cp "$1" "$1.kept"; {edit}; mv "$1.new" "$1"', '_', f'{RUN}/manifest.json')
-            try:
-                status, out, err = self.pilot_run('wait', run, '--timeout', '5s', poll=1)
-            finally:
-                self.x('mv', f'{RUN}/manifest.json.kept', f'{RUN}/manifest.json')
-            require(status == 3 and reason in err, f'a changed {label} was not refused: {status} {out} {err}')
+            with self.changed(f'{RUN}/manifest.json', f'{edit}; mv "$1.new" "$1"'):
+                self.refused(f'a changed {label}', reason, settled)
+        for label, path, edit, reason in (
+            ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since launch'),
+            ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
+             'stored plan is missing or changed since launch'),
+            ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since launch'),
+        ):
+            with self.changed(path, edit):
+                self.refused(label, reason, settled, ('verify', run))
         self.x('sh', '-ec', 'git -C /factory/pilot rev-parse main > /tmp/lane-b/main; '
                             f"git -C /factory/pilot update-ref refs/heads/main {commits[0]['commit']}")
         try:
@@ -715,24 +855,54 @@ class Rehearsal:
         finally:
             self.x('sh', '-ec', 'git -C /factory/pilot update-ref refs/heads/main "$(cat /tmp/lane-b/main)"')
         require(status == 3 and 'main changed since launch' in err and out == '', f'a moved main was not refused: {err}')
-        status, out, err = self.pilot_run('wait', run, '--timeout', '5s', poll=1)
-        require(status == 0, f'the restored run no longer completes: {err}')
+        for action in (settled, ('verify', run)):
+            status, out, err = self.pilot_run(*action, timeout=3000)
+            require(status == 0, f'the restored run no longer completes {action[0]}: {err}')
 
-        # A plan with a step that failed every attempt is refused without --trial. This run had none.
-        status, again, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
-        require(status == 0, f'a plan with no exhausted bead was refused: {err}')
-        self.x('sh', '-ec', '''mkdir "$1"; cp "$2/manifest.json" "$2/plan.json" "$1/"
-               jq -c 'select(.type == "verdict" and .bead == "C3" and .class == "quality") | ., (.iteration = 2)' \
-                   "$2/ledger.jsonl" > "$1/ledger.jsonl"''', '_', '/factory/pilot-runs/run-exhausted', RUN)
-        status, out, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
-        require(status == 1 and 'run-exhausted' in err and '--trial REASON' in err and out == '',
-                f'an exhausted plan was prepared without --trial: {out} {err}')
+        # A plan with a step that used every attempt is refused without --trial. This run had none, so two more
+        # runs can be prepared from it.
+        prepared = []
+        for _ in range(2):
+            status, out, err = self.pilot_run('prepare', '--plan', '/dev/stdin', stdin=plan)
+            require(status == 0, f'a plan with no exhausted bead was refused: {err}')
+            prepared.append(out)
+        spent, late = prepared
+        # Gas City skips the gate of a worker that fails itself, so nothing records a verdict for the last attempt.
+        self.use_run(spent)
+        self.script({'C1/red/1': 'self-fail', 'C1/red/2': 'self-fail'})
+        status, out, err = self.pilot_run('launch', spent)
+        require(status == 0, f'launch failed: {err}')
+        settled = ('wait', spent, '--timeout', '5s')
+        status, out, err = self.pilot_run('wait', spent, '--timeout', '15m', timeout=1000)
+        require(status == 1 and out.startswith(f'Run {spent}: fail (workflow '), f'wait: {status} {out} {err}')
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'worker:self-failed')]
+                and len(self.ledger('launch')) == 2, f'unexpected verdicts: {self.verdicts()}')
+        for command in ('report', 'status'):
+            status, out, err = self.pilot_run(command, spent)
+            require(status == 0 and 'C1 red attempt 2: no verdict, 1 launch' in out.splitlines()
+                    and out.endswith('Accepted 0 of 12 stages; 1 failed attempts; 1 without a verdict; 2 launches; '
+                                     '0 refused launches'), f'{command} hides the last attempt: {out} {err}')
+        # A failed batch is read under the gate's rules too, so a damaged ledger is not an ordinary failure.
+        with self.changed(f'{RUN}/ledger.jsonl', 'sed -i "s/worker:self-failed/red:scope/" "$1"'):
+            self.refused('a failed run with a damaged ledger', 'the ledger is DAMAGED', settled)
+        status, out, err = self.pilot_run(*settled)
+        require(status == 1, f'the restored failed run: {status} {out} {err}')
+
+        self.use_run(run)  # For the evidence. The spent run's report is in pilot-run.log.
+
+        # Now the plan is exhausted, also for the run that was prepared before.
+        self.launch_refused('a run of a plan exhausted since prepare', f'already used every attempt of a step in {spent}',
+                            late)
+        self.refused('an exhausted plan', '--trial REASON', ('prepare', '--plan', '/dev/stdin'), status=1, stdin=plan)
         status, trial, err = self.pilot_run('prepare', '--plan', '/dev/stdin', '--trial', 'A/A rerun', stdin=plan)
         require(status == 0 and json.loads(self.x('cat', f'/factory/pilot-runs/{trial}/manifest.json'))['trial']
-                == 'A/A rerun' and len({run, again, trial}) == 3, f'--trial did not prepare a recorded trial: {err}')
-        require(sorted(self.x('ls', '/factory/pilot-runs').split()) == sorted([run, again, trial, 'run-exhausted',
-                                                                                'launch.lock']),
+                == 'A/A rerun', f'--trial did not prepare a recorded trial: {err}')
+        require(sorted(self.x('ls', '/factory/pilot-runs').split()) == sorted([run, spent, late, trial, 'launch.lock']),
                 'a refused prepare left something behind')
+        self.script({})
+        status, out, err = self.pilot_run('launch', trial)
+        require(status == 0 and json.loads(out.splitlines()[-1])['plan_sha256'] == plan_sha256,
+                f'a trial of the exhausted plan did not launch: {err}')
 
     # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
     def case_installed_single(self, image):
@@ -746,6 +916,8 @@ class Rehearsal:
         directory = f'/factory/pilot-runs/{run}'
         self.x('sh', '-ec', 'printf "good\n" > "$1/rehearsal-case"', '_', directory)
         manifest = json.loads(self.x('cat', f'{directory}/manifest.json'))
+        with self.changed(CONFIG_FILE, 'echo >> "$1"'):
+            self.launch_refused('a changed configuration', 'configuration changed since prepare', run)
         status, out, err = self.pilot_run('launch', run)
         require(status == 0, f'launch failed: {err}')
         snapshot = json.loads(out.splitlines()[-1])
@@ -764,11 +936,43 @@ class Rehearsal:
             require([row['role'] for row in launches] == ['pilot-test-author', 'pilot-implementer'],
                     f'expected one Claude launch per role: {launches}')
             self.launched_by_profile(launches)
-        # The same F10 comparison protects the single-bead run.
-        self.x('sh', '-ec', '''cp "$1" "$1.kept"; jq '.task = "quiet"' "$1.kept" > "$1"''', '_', f'{directory}/manifest.json')
+        # Workers can write green.json. One that names a commit the green gate refuses is not accepted.
+        self.x('sh', '-ec', '''cd "$1/implementation"; cp ../artifacts/green.json ../green.kept
+            git commit -q --allow-empty -m Unapproved
+            jq --arg commit "$(git rev-parse HEAD)" '.commit = $commit' ../green.kept > ../artifacts/green.json''',
+               '_', directory)
+        forged = self.sha256(f'{directory}/artifacts/green.json')
+        for action in (('review', run), ('wait', run, '--timeout', '5s')):
+            status, out, err = self.pilot_run(*action)
+            require(status == 3 and 'green gate rejected implementation worktree' in err and out == ''
+                    and self.sha256(f'{directory}/artifacts/green.json') == forged,
+                    f'{action[0]} did not refuse a forged green record: {status} {out} {err}')
+        self.x('sh', '-ec', 'cd "$1/implementation"; git reset -q --hard "$2"; mv ../green.kept ../artifacts/green.json',
+               '_', directory, green['commit'])
         status, out, err = self.pilot_run('review', run)
-        self.x('mv', f'{directory}/manifest.json.kept', f'{directory}/manifest.json')
-        require(status == 3 and 'manifest changed since launch' in err, f'a changed task was not refused: {err}')
+        require(status == 0 and f"Verified commit: {green['commit']}" in out, f'the restored run was refused: {err}')
+        # The same F10 comparison protects the single-bead run.
+        with self.changed(f'{directory}/manifest.json', '''jq '.task = "quiet"' /tmp/lane-b/changed > "$1"'''):
+            self.refused('a changed task', 'manifest changed since launch', ('review', run))
+        with self.changed(CONFIG_FILE, 'echo >> "$1"'):
+            self.refused('a changed configuration', 'configuration changed since launch',
+                         ('review', run), ('wait', run, '--timeout', '5s'))
+        status, out, err = self.pilot_run('review', run)
+        require(status == 0 and f"Verified commit: {green['commit']}" in out, f'the restored run was refused: {err}')
+
+        # The gate reports a blocked worker only as a missing commit. status shows what the worker wrote, on one line.
+        status, blocked, err = self.pilot_run('prepare', '--task', 'help')
+        require(status == 0, f'prepare failed: {err}')
+        self.x('sh', '-ec', 'printf "blocked\n" > "$1/rehearsal-case"', '_', f'/factory/pilot-runs/{blocked}')
+        status, out, err = self.pilot_run('launch', blocked)
+        require(status == 0, f'launch failed: {err}')
+        status, out, err = self.pilot_run('wait', blocked, '--timeout', '20m', timeout=1300)
+        require(status == 1 and f'Run {blocked}: fail' in out, f'wait: {status} {out} {err}')
+        status, out, err = self.pilot_run('status', blocked)
+        require(status == 0 and out.splitlines().count('  worker reported blocked: the brief contradicts [31mthe example')
+                == 1 and '\x1b' not in out, f'status does not show the blocked worker: {out!r} {err}')
+        status, out, err = self.pilot_run('status', run)
+        require(status == 0 and 'reported blocked' not in out, f'status shows a block that no worker reported: {out!r}')
 
     def await_verdicts(self, count):
         wait(f'verdict {count}', lambda: len(self.ledger('verdict')) >= count, seconds=420)
@@ -813,6 +1017,7 @@ class Rehearsal:
         self.gc('resume')
         # Under a gate hold: the hold and the suspension persist, and nothing is judged or launched.
         green = self.submitted('C1/green/1')[0]['head']
+        # A gate that started first waits at the barrier and fails when it writes: it never creates a ledger.
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
@@ -911,15 +1116,19 @@ class Rehearsal:
         require(len(found) == 1, f'expected one active dispatcher session, found {found}')
         return found[0]['id']
 
-    def stop_dispatcher(self, stops, suspended=False):
+    def stop_dispatcher(self, stops, suspended=False, judging=None):
         """Stop the dispatcher session natively under a running gate. The gate must outlive it, then leave.
 
         A gate that holds has just suspended the city, and Gas City then stops the dispatcher itself within
         seconds. With suspended=True that stop may come first; it is a native stop too.
+        `judging` is lane-b-git's record of the real judge and of the command it is waiting for.
         """
         gate = self.stage_log('gate-start')[-1]
+        judges = [judging['judge'], judging['descendant']] if judging else []
         try:
             require(self.running(gate['pid']) and self.running(gate['parent']), 'no gate is running under a dispatcher')
+            require(all(self.alive(process) for process in judges),
+                    f'the judge or its command ended before the stop: {judging}')
             self.gc('session', 'kill', self.dispatcher())
             stopper = 'the driver'
         except (Failure, subprocess.CalledProcessError):
@@ -930,11 +1139,23 @@ class Rehearsal:
             print(f'{self.case}: the dispatcher was stopped under the hold by {stopper}', flush=True)
         wait('the gate to leave after its dispatcher', lambda: len(self.stage_log('gate-orphan-exit')) >= stops,
              seconds=60)
-        require(self.x('sh', '-c', 'pgrep -f "[b]ead_judge/judge.py" || true') == ''
-                and not self.running(gate['pid']) and not self.running(gate['parent'])
-                and self.stage_log('gate-orphan-exit')[-1]['pid'] == gate['pid'],
-                'the gate, its dispatcher or its judge survived the stop')
+        require(self.stage_log('gate-orphan-exit')[-1]['pid'] == gate['pid'], 'another gate left, not this one')
+        # The gate writes that row and then exits, so it may still be seen for a moment.
+        try:
+            wait('the processes to go', lambda: not (self.stray_judges(gate) or self.running(gate['pid'])
+                                                     or self.running(gate['parent'])
+                                                     or any(self.alive(process) for process in judges)),
+                 seconds=15, interval=.5)
+        except Failure:
+            raise Failure(f'the gate, its dispatcher, its judge or the judge\'s command survived the stop: {gate} '
+                          f'{judging} {self.stray_judges(gate)}') from None
         return gate
+
+    def stray_judges(self, gate):
+        """Judge processes that are not the child of another gate, so this gate's own or an orphan."""
+        others = {str(row['pid']) for row in self.stage_log('gate-start')} - {str(gate['pid'])}
+        rows = self.x('ps', '-e', '-o', 'pid=,ppid=,args=').splitlines()
+        return [row for row in rows if 'bead_judge/judge.py' in row and row.split()[1] not in others]
 
     # Test 19: native stops of the dispatcher session at the barrier, during judging and during a hold poll.
     def case_dispatcher_stops(self, image):
@@ -951,11 +1172,26 @@ class Rehearsal:
                          and row['event'] in ('barrier-pass', 'judging', 'verdict')],
                 'the rerun was not the same attempt, or the stopped gate went past the barrier')
         self.x('rm', '/tmp/lane-b/hold-seat')
-        wait('judging to begin', lambda: self.stage_log('judging'), seconds=420)
-        self.stop_dispatcher(2)
-        require(not self.ledger('verdict'), 'a verdict was written by a stopped gate')
+        # The `judging` row precedes the judge. This record is written under the real judge, by a command that
+        # it started in another session and is now waiting for (lane-b-git; the judge allows it 30 s).
+        judging = wait('the real judge to start a command', lambda: self.lines('/tmp/lane-b/judge.jsonl'),
+                       seconds=420, interval=.5)[0]
+        self.x('touch', '/tmp/lane-b/judge-hold')  # The rerun's judge starts only once this one is seen gone.
+        stopped = self.stop_dispatcher(2, judging=judging)
+        print(f'{self.case}: stopped while judging: judge {judging["judge"]}, its command {judging["descendant"]}',
+              flush=True)
+        require(judging['judge']['parent'] == stopped['pid']
+                and judging['descendant']['parent'] == judging['judge']['pid']
+                and judging['command'][:3] == ['/usr/bin/python3', '-I',
+                                               '/opt/factory/judge-under-test/bead_judge/judge.py']
+                and judging['sessions'][0] != judging['sessions'][1],
+                f'not the real judge under the stopped gate, with a command in another session: {judging}')
+        require(not self.ledger('verdict') and len(self.lines('/tmp/lane-b/judge.jsonl')) == 1
+                and not [row for row in self.stage_log() if row['pid'] == stopped['pid']
+                         and (row['event'] == 'verdict' or row.get('check') == 'infra:timeout')],
+                'a verdict was written by a stopped gate, the command timed out first, or the rerun judged already')
         self.x('touch', '/tmp/lane-b/hold-seat')
-        self.x('rm', '/tmp/lane-b/judge-wait')
+        self.x('rm', '/tmp/lane-b/judge-wait', '/tmp/lane-b/judge-hold')
         self.await_verdicts(1)
         self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass')])
         judged = self.stage_log('judging')
@@ -963,6 +1199,7 @@ class Rehearsal:
                 and len({(row['commit'], row['seed']) for row in judged}) == 1,
                 'the rerun did not judge the same commit with the same seed')
         self.submitted('C1/green/1')
+        # As in `restarts`: a gate already at the barrier fails when it writes to the missing ledger.
         self.x('mv', f'{RUN}/ledger.jsonl', f'{RUN}/ledger.away')
         self.x('rm', '/tmp/lane-b/hold-seat')
         hold = wait('the gate hold', self.held, seconds=240)
@@ -974,7 +1211,8 @@ class Rehearsal:
         self.clear_and_resume(hold, 'rehearsal: ledger restored')
         self.finished('pass', seconds=900)
         self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
-        require(self.x('sh', '-c', 'pgrep -f "[b]atch-stage gate" || true') == '', 'a gate outlived the workflow')
+        wait('the last gate to go', lambda: self.x('sh', '-c', 'pgrep -f "[b]atch-stage gate" || true') == '',
+             seconds=15, interval=.5)
 
     # Test 20: the guard is SIGKILLed after writing its hold, before it empties the tree; a descendant survives.
     def case_guard_killed(self, image):
@@ -990,6 +1228,8 @@ class Rehearsal:
         with beside as (reservation, head):
             killed = wait('the survivor to kill the guard', lambda: self.worker('guard-killed'), seconds=60)[0]
             hold = wait('the guard hold', self.held, seconds=30)
+            # The survivor records the kill as it sends it, so the guard may still be seen for a moment.
+            wait('the killed guard to go', lambda: not self.running(killed['guard']), seconds=15, interval=.5)
             require(hold['reaped_all'] is False and hold['class'] in ('reservation', 'worker_wall_time_exceeded')
                     and hold['id'] == reservation['id'] and not self.marker('inflight')
                     and not self.running(killed['guard']) and self.running(killed['pid']),

@@ -25,6 +25,7 @@ export TMPDIR=$scratch/tmp PATH=$scratch/bin:$PATH FIXTURE=$scratch ROOT=$root R
 cat > "$scratch/tools/verification.sh" <<'EOF'
 profile_path=$PILOT_TOOLS/profile.json
 verify_completion() { :; }
+verify_green_gate() { :; }
 EOF
 jq -n --arg guard "$scratch/bin/guard" '{provider: {command: $guard}}' > "$scratch/tools/profile.json"
 # A look at the guard takes long enough for the watcher to finish during it.

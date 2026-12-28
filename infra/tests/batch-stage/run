@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Offline batch-stage tests: real Git, stand-in Gas City and judge, no city, no network.
 # The native rehearsal with the real guard and judge is infra/tests/catalog-batch/lane-b-batch.
+# ./run GROUP... runs only the named groups of test_batch_stage.py, each on its own run.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 tests=$PWD/infra/tests/batch-stage
@@ -9,6 +10,8 @@ cid=$(docker create --pull never --network none --init --cap-drop ALL --security
     --mount "type=bind,source=$PWD/infra/pilot-workflow/batch-stage,target=/opt/factory/pilot-workflow/batch-stage,readonly" \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
     --mount "type=bind,source=$tests,target=/fixtures,readonly" \
+    --mount "type=bind,source=$PWD/city/formulas,target=/formulas,readonly" \
+    --mount "type=bind,source=$PWD/infra/bead_judge/judge.py,target=/judge.py,readonly" \
     --mount "type=bind,source=$tests/gc,target=/usr/local/bin/gc,readonly" \
     --mount "type=bind,source=$tests/git,target=/usr/local/bin/git,readonly" \
     --mount "type=bind,source=$tests/judge.py,target=/opt/factory/bead_judge/judge.py,readonly" \
@@ -17,4 +20,5 @@ trap 'docker rm -f "$cid" >/dev/null' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 docker start "$cid" >/dev/null
+docker exec -u 0 "$cid" python3 -I /fixtures/test_batch_stage.py --write-profiles
 docker exec "$cid" timeout 900 python3 -I /fixtures/test_batch_stage.py "$@"

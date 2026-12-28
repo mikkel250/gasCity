@@ -16,6 +16,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[2]
 V2 = ROOT / 'infra/pilot-profile/v2'
@@ -92,6 +93,7 @@ class ValidatorCase(unittest.TestCase):
         self.validator.REVISION.write_text(self.profile['superpowers_revision'] + '\n')
         self.validator.ENVIRONMENT = dict(self.ENVIRONMENT)
         self.daemon = self.agents = ''
+        self.config = CONFIG
         self.explained = json.loads(json.dumps(EXPLAINED))
         self.route = self.profile['provider']['name']
         self.model = self.profile['provider']['option_defaults']['model']
@@ -104,7 +106,7 @@ class ValidatorCase(unittest.TestCase):
     def gc_output(self, *args):
         self.asked.append(args)
         if args == ('config', 'show'):
-            return CONFIG.format(city=self.root / 'city', daemon=self.daemon, agents=self.agents,
+            return self.config.format(city=self.root / 'city', daemon=self.daemon, agents=self.agents,
                                  provider=self.route, model=self.model)
         self.assertEqual((args[:3], args[4:]), (('config', 'explain', '--provider'), ('--json',)))
         return json.dumps(self.explained[args[3]])
@@ -243,6 +245,34 @@ class Validator(ValidatorCase):
         self.validator.ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'max'}
         self.validate()
 
+    def use_model(self, model):
+        """Name one model everywhere, so only the rule about model names can refuse it."""
+        self.profile = json.loads(PROFILE.read_text().replace('"model": "composer-2.5"', f'"model": {json.dumps(model)}'))
+        self.profile['planner']['model'] = 'composer-2.5'
+        self.explained['cursor']['resolved']['option_defaults']['model'] = model
+        self.config = CONFIG.replace('model = "{model}"', f'model = {json.dumps(model)}')
+
+    def test_rejects_a_fast_or_empty_model(self):
+        self.use_model('composer-fast-2.6')  # control: not a speed mode, so only the approved pair refuses it
+        self.refused('profile/config mismatch: provider and model pair')
+        for model in ('composer-2.5-fast', 'composer-2.5-Fast', 'COMPOSER-2.5-FAST', 'composer-2.5-fast ',
+                      'composer-2.5-FAST\t', '', ' '):
+            with self.subTest(model=model):
+                self.use_model(model)
+                self.refused('unsupported model slug')
+
+    def test_limits_each_gas_city_call_to_15_seconds(self):
+        gas_city = load(V2 / 'validate-profile.py', 'validate_profile_v2_gc')
+        run = unittest.mock.Mock(return_value='answer')
+        with unittest.mock.patch.object(gas_city.subprocess, 'check_output', run):
+            self.assertEqual(gas_city.gc_output('config', 'show'), 'answer')
+            self.assertEqual(run.call_args.args, (['gc', 'config', 'show'],))
+            self.assertEqual(run.call_args.kwargs.get('timeout'), 15)
+            run.side_effect = subprocess.TimeoutExpired('gc', 15)
+            with self.assertRaises(ValueError) as caught:
+                gas_city.gc_output('config', 'show')
+        self.assertEqual(str(caught.exception), 'profile/config mismatch: gc timed out')
+
     def test_rejects_the_v1_profile(self):
         with self.assertRaises(ValueError) as caught:
             self.validate((ROOT / 'profiles/composer-pilot-v1.json').read_bytes())
@@ -318,7 +348,9 @@ class Routes(ValidatorCase):
                     self.reset()
                     self.profile['provider']['option_defaults']['model'] = model
                     self.city_agrees()
-                    self.refused(self.PAIR)
+                    # A speed mode or no name at all is refused before the pair is looked at.
+                    speed_or_unnamed = not model or model.endswith('-fast')
+                    self.refused('unsupported model slug' if speed_or_unnamed else self.PAIR)
 
     def test_rejects_altered_options(self):
         cases = {'composer-pilot-v2': ({'mcp_approval': 'allow'}, {'effort': 'low'}, {'mcp_approval': None}),

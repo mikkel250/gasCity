@@ -38,6 +38,7 @@ inside "$haiku" '
     test "$CLAUDE_CODE_EFFORT_LEVEL" = low
     test "$DISABLE_AUTOUPDATER" = 1
     test "$(id -u)" = 10001
+    grep -qx "\.claude/" /opt/factory/pilot/.gitignore
     grep -qx "\[providers.claude\]" city-template/city.toml
     grep -qx "provider = \"claude\"" city-template/agents/pilot-test-author/agent.toml
     grep -qx "provider = \"claude\"" city-template/agents/pilot-implementer/agent.toml
@@ -55,7 +56,7 @@ inside "$composer" '
     test ! -e /opt/claude
     test ! -e pilot-workflow/claude-guard
     test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
-    if grep -rq claude city-template/city.toml city-template/agents; then exit 1; fi
+    if grep -rq claude city-template/city.toml city-template/agents pilot/.gitignore; then exit 1; fi
     /opt/factory/pilot-workflow/cursor-guard --version >/dev/null
 ' || fail "the default image is not the Composer image"
 
