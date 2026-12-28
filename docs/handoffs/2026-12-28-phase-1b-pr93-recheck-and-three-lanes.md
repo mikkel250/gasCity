@@ -17,6 +17,14 @@ worktree_path: "/Users/mikkel250/coding/gasCity-handoff-dec28"
 
 Follows `2026-12-28-phase-1b-pr93-findings-and-oracle-followup.md` in this folder. `N` is the machine-local notes folder `~/.local/state/gascity/host-notes`; `N/host-progress.md` is the running log, including every ruling. Worktrees are under `~/coding/`.
 
+## Update, 17:30 UTC (overrides what follows)
+
+- **#93 is now `96f9f31`:** `b9dd088` plus `main` (#94). Pushed. GitHub checks and a CodeRabbit re-review were still running.
+- **Astra's recheck has not happened.** The host started one and the owner had it stopped before it reported. The `reviewer` agent can't run Git, so the diff is saved at `N/slice3-fix1/fix.diff`. `openai-codex-account-2` had 0% of its five-hour limit used; the first account had 94%.
+- **Two CodeRabbit threads on #93 are open.** The host confirmed both fixes in the source: dispatch follows preflight's order, and the manifest moves before `hold-submit` is released. They still need a reply and resolving.
+- **Owner instruction:** sessions continue indefinitely. Don't stop or hand off because of context size. The rule is in the global `AGENTS.md`; #95 changes the project file and waits for the owner's merge.
+- **`~/.pi/agent/extensions/cache-guard.ts`** now tells only the user, never the agent, that context is large. It passes a syntax check but has not been run in a session. The original is `N/cache-guard.before-notify-only.ts`. The owner said the extension may be overkill now that sessions run on Opus, but hasn't asked for it to be turned off.
+
 ## Objective
 
 The owner's goal is Phase 1b acceptance, working unattended, then Phase 2. On December 28 the owner said to work as much as we want because quotas are essentially reset, and later that more parallel work is welcome. The session ended because its context was too large, not because anything is blocked. No subagents, containers or background jobs are running.
