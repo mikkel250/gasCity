@@ -19,7 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from threading import Event, Thread, Timer
+from threading import Thread, Timer
 from time import monotonic, sleep
 import tomllib
 from uuid import uuid4
@@ -150,6 +150,53 @@ def setup():
     git('add', 'main.go')
     git('commit', '-qm', 'Seed')
     return git('rev-parse', 'HEAD')
+
+
+class Blocked(BaseException):
+    """The code under test never came back. Not an Exception, so that a gate does not take it for a fault."""
+
+
+@contextmanager
+def limited(seconds):
+    """Fail, instead of hanging the group, if the body is still waiting after this long."""
+    def expire(_sig, _frame):
+        raise Blocked(f'still waiting after {seconds} seconds')
+
+    before = signal.signal(signal.SIGALRM, expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+@contextmanager
+def fifo_at(path):
+    """A FIFO that nobody reads or writes in place of this file, until the body or restore() ends it."""
+    kept = path.with_name(path.name + '.kept')
+    if path.exists():
+        path.rename(kept)
+    os.mkfifo(path)
+
+    def restore():
+        path.unlink()
+        if kept.exists():
+            kept.rename(path)
+
+    try:
+        yield restore
+    finally:
+        if path.is_fifo():
+            restore()
+
+
+def put_marker(path, incident):
+    """Publish a marker whose incident is this text, in one step like the guard and the gate."""
+    pending = STATE / 'pending-marker'
+    pending.mkdir()
+    (pending / 'incident.json').write_text(incident)
+    pending.rename(path)
 
 
 def fresh_fixtures():
@@ -345,6 +392,7 @@ def held_claim(parent):
     reopen = lambda: beads(['c2-red'], **{'c2-red': ('open', attempt('C2', 'red', 1))})
     # The wait is a named constant, and leaves the rest of prepare half of the guard's limit.
     limit, = re.findall(r'^PREPARE_LIMIT = (\d+)$', Path(GUARD).read_text(), re.M)
+    assert int(limit) == stage_module().PREPARE_LIMIT
     reopen_wait, = re.findall(r'^REOPEN_WAIT = (\d+)$', Path(STAGE).read_text(), re.M)
     assert 2 * int(reopen_wait) <= int(limit), (reopen_wait, limit)
 
@@ -394,7 +442,7 @@ def held_claim(parent):
     assert len(events('claim-held')) == 7
 
 
-def start_gate(bead, stage, name, iteration, dispatcher=False):
+def start_gate(bead, stage, name, iteration, dispatcher=False, program=(STAGE, 'gate')):
     """Start a gate. With dispatcher=True its parent is a separate process the test can kill."""
     env = {'GC_BEAD_ID': name, 'GC_ITERATION': str(iteration), 'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}
     if not dispatcher:
@@ -403,7 +451,7 @@ def start_gate(bead, stage, name, iteration, dispatcher=False):
             'gate = subprocess.Popen(sys.argv[1:])\n'
             'print(gate.pid, flush=True)\n'
             'sys.exit(gate.wait())\n')
-    parent = subprocess.Popen([sys.executable, '-I', '-c', code, STAGE, 'gate'], cwd=RUN / bead / stage, env=env,
+    parent = subprocess.Popen([sys.executable, '-I', '-c', code, *program], cwd=RUN / bead / stage, env=env,
                               stdout=subprocess.PIPE, text=True)
     return parent, int(parent.stdout.readline())
 
@@ -1171,56 +1219,49 @@ def native_stop(base):
     assert judged and not ledger('verdict'), 'a verdict was written after the stop'
     assert gate_.judge_once() == 0 and ledger('verdict')[-1]['commit'] == head
     # After the verdict is written: the gate must still outlive its dispatcher, and the rerun replays.
-    # A FIFO in place of the log stops the gate exactly there: its next log line is the verdict's.
+    # This gate waits exactly there, at the log line that follows the write.
     launch('C1', 'green', 's2')
     commit('C1', 'green', 'code.go', 'package main // s2\n')
-    judge('quality', 'green:scope', reason='undeclared file', sleep=1)  # Time for the reader to let go.
-    calls, log, kept = len(judge_calls()), RUN / 'stage.log', RUN / 'stage.log.kept'
-    reading, finished = Event(), Event()
-    reading.set()
-
-    def drain():
-        while reading.wait() and not finished.is_set():
-            with log.open('rb') as source:
-                for line in source:
-                    with kept.open('ab') as out:
-                        out.write(line)
-                    if json.loads(line)['event'] == 'judging':
-                        reading.clear()
-
-    def logged(name):
-        return [row for row in map(json.loads, kept.read_text().splitlines()) if row['event'] == name]
-
-    log.rename(kept)
-    os.mkfifo(log)
-    reader = Thread(target=drain, daemon=True)
-    reader.start()
-    dispatcher, pid = start_gate('C1', 'green', 's2', 1, dispatcher=True)
+    judge('quality', 'green:scope', reason='undeclared file')
+    calls, go_on = len(judge_calls()), Path('/tmp/go-on')
+    waits_at_verdict = (
+        'import importlib.machinery, importlib.util, pathlib, sys, time\n'
+        'sys.dont_write_bytecode = True\n'
+        'loader = importlib.machinery.SourceFileLoader("batch_stage", sys.argv[1])\n'
+        'module = importlib.util.module_from_spec(importlib.util.spec_from_loader("batch_stage", loader))\n'
+        'loader.exec_module(module)\n'
+        'real = module.Run.log\n'
+        'def log(run, event, **fields):\n'
+        '    real(run, event, **fields)\n'
+        '    while event == "verdict" and not pathlib.Path(sys.argv[2]).exists():\n'
+        '        time.sleep(.02)\n'
+        'module.Run.log = log\n'
+        'sys.exit(module.main(["gate"]))\n')
+    go_on.unlink(missing_ok=True)
+    dispatcher, pid = start_gate('C1', 'green', 's2', 1, dispatcher=True, program=(
+        sys.executable, '-I', '-c', waits_at_verdict, STAGE, str(go_on)))
     try:
-        wait(lambda: [row for row in ledger('verdict') if row['attempt'] == 's2'], seconds=30)
+        wait(lambda: [row for row in events('verdict') if row['attempt'] == 's2'], seconds=30)
+        assert [row for row in ledger('verdict') if row['attempt'] == 's2'] and not events('gate-signal')
         os.kill(pid, signal.SIGTERM)
         sleep(.3)
-        reading.set()
-        wait(lambda: logged('verdict') and logged('gate-signal'))
+        go_on.touch()
+        wait(lambda: events('gate-signal'))
         sleep(1)
         assert dispatcher.poll() is None and not gone(pid), 'the gate returned its verdict before its dispatcher went'
-        assert logged('gate-signal')[-1]['signal'] == signal.SIGTERM
+        assert events('gate-signal')[-1]['signal'] == signal.SIGTERM
     finally:
-        reading.set()
+        go_on.touch()
         dispatcher.kill()
         dispatcher.wait()
         try:
             wait(lambda: gone(pid), seconds=5)
         finally:
-            finished.set()
             try:
                 os.kill(pid, signal.SIGKILL)
-                os.close(os.open(log, os.O_WRONLY | os.O_NONBLOCK))  # Wake a reader that waits for a writer.
             except OSError:
                 pass
-            reader.join(5)
-            log.unlink()
-            kept.rename(log)
+            go_on.unlink()
     gate('C1', 'green', 's2', 1, 1)
     verdict, = [row for row in ledger('verdict') if row['attempt'] == 's2']
     assert verdict['check'] == 'green:scope' and len(judge_calls()) == calls + 1 and events('replay')
@@ -1318,6 +1359,31 @@ def gate_setup(base):
         assert [(row['check'], row['number']) for row in events('infrastructure')] == [
             ('infra:lock', number) for number in (1, 2, 3)]
         assert len(ledger('verdict')) == 1
+        # A FIFO in place of a file that the gate opens is refused, never waited on: the hold, then one verdict.
+        launch('C1', 'green', 'g2')
+        commit('C1', 'green', 'code.go', 'package main // g2\n')
+        fresh, gate_ = (RUN / 'ledger.jsonl').read_bytes(), in_stage('C1', 'green', 'g2')
+        for path, check in ((lock, 'infra:lock'), (RUN / 'ledger.lock', 'infra:lock'), (STATE / 'lock', 'infra:error'),
+                            (RUN / 'ledger.jsonl', 'infra:ledger'), (RUN / 'manifest.json', 'infra:manifest'),
+                            (RUN / 'plan.json', 'infra:manifest')):
+            tries = len(events('infrastructure'))
+            with limited(45), fifo_at(path) as restore:
+                person = repaired(restore)
+                assert gate_.decide() == 0, path
+            assert person.held()['check'] == check, (path, person.incident)
+            assert [row['check'] for row in events('infrastructure')[tries:]] == [check] * 3, path
+            assert len(ledger('verdict')) == 2, path
+            (RUN / 'ledger.jsonl').write_bytes(fresh)
+        # The log decides nothing, so a FIFO there only loses its lines.
+        with limited(45), fifo_at(RUN / 'stage.log'):
+            assert gate_.decide() == 0
+        (RUN / 'ledger.jsonl').write_bytes(fresh)
+        # Prepare opens the seat lock the same way.
+        put_marker(INFLIGHT, json.dumps({'id': 'g3'}))
+        with fifo_at(STATE / 'lock'):
+            argv = [STAGE, 'prepare', ROLE['red'], 'g3']
+            assert subprocess.run(argv, capture_output=True, timeout=20).returncode == 1
+        shutil.rmtree(INFLIGHT)
         # The suspend call cannot even start: the hold stands and the gate waits on it.
         suspends = len(events('suspend'))
 
@@ -1330,9 +1396,6 @@ def gate_setup(base):
         assert person.held()['check'] == 'infra:test'
         assert len(events('suspend')) == suspends + 1 and events('suspend')[-1]['ok'] is False
         # An unexpected error in a try is never the worker's fault.
-        launch('C1', 'green', 'g2')
-        commit('C1', 'green', 'code.go', 'package main // g2\n')
-        gate_ = in_stage('C1', 'green', 'g2')
         def broken():
             raise KeyError('injected')
 
@@ -1484,6 +1547,56 @@ def competing_gates(base):
             release.join()
         assert len(events('infrastructure')) == tries, 'a try gave up on a gate that was waiting for its worker'
         shutil.rmtree(INFLIGHT)
+        # Nor does a damaged deadline in the reservation keep it waiting.
+        for deadline in ('1e309', str(monotonic() + 10 ** 6)):
+            put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{incarnation()}", "deadline": {deadline}}}')
+            calls, tries = len(judge_calls()), len(events('infrastructure'))
+            with limited(60), lock.open('a') as stalled, patched(module, GATE_LOCK_LIMIT=.5):
+                fcntl.flock(stalled, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                person = Operator(lambda: (shutil.rmtree(INFLIGHT), fcntl.flock(stalled, fcntl.LOCK_UN),
+                                           shutil.rmtree(HOLD)))
+                assert gate_.decide() == 0
+            assert person.held()['check'] == 'infra:lock' and len(judge_calls()) == calls, deadline
+            assert [row['check'] for row in events('infrastructure')[tries:]] == ['infra:lock'] * 3, deadline
+        # Another gate publishes its hold while this one waits for the lock, and this one cannot read it, once or
+        # for as long as it stands. It judges and replays nothing and uses up no try until the operator clears it.
+        real_read, unread = module.read_file, {'left': 0}
+
+        def read_file(path):
+            if path == HOLD / 'incident.json' and HOLD.exists() and unread['left']:
+                unread['left'] -= 1
+                raise OSError(errno.EIO, 'injected read failure')
+            return real_read(path)
+
+        for bead, stage, name, times in (('C1', 'green', 'c2', 1), ('C2', 'red', 'c3', 10 ** 6)):
+            launch(bead, stage, name)
+            commit(bead, stage, f'{name}.go', f'package main // {name}\n')
+            gate_ = in_stage(bead, stage, name)
+            for done in ((1, 0), (0, 1)):  # Judged, then replayed.
+                def counts():
+                    return len(judge_calls()), len(events('replay')), len(events('infrastructure'))
+
+                before, starts, during = counts(), len(events('gate-start')), []
+                polls = len(events('hold-poll'))
+
+                def other_gate(busy):
+                    wait(lambda: len(events('gate-start')) > starts)
+                    sleep(.3)  # This gate now waits for the lock.
+                    unread['left'] = times
+                    put_marker(HOLD, json.dumps({'id': 'other', 'class': 'gate_infrastructure'}))
+                    fcntl.flock(busy, fcntl.LOCK_UN)
+                    sleep(1.5)
+                    during.extend((counts(), free(), unread['left'] < times, len(events('hold-poll')) - polls))
+                    shutil.rmtree(HOLD)
+
+                with limited(30), lock.open('a') as busy, patched(module, read_file=read_file):
+                    fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    other = Thread(target=other_gate, args=(busy,), daemon=True)
+                    other.start()
+                    assert gate_.decide() == 0
+                    other.join()
+                assert during == [before, True, True, 1], (name, done, before, during)
+                assert counts() == (before[0] + done[0], before[1] + done[1], before[2]), (name, done)
     # Under the lock one try waits for three ledger locks, one gc and two git commands, each for TOOL_LIMIT,
     # for a seat with no reservation, for the judge, and up to 10 seconds to stop the command that overran.
     assert module.GATE_LOCK_LIMIT > module.UNRESERVED_LIMIT + module.JUDGE_LIMIT + 6 * module.TOOL_LIMIT + 10
@@ -1624,21 +1737,40 @@ def fail_closed_rules(base):
     assert not INFLIGHT.exists() and not HOLD.exists()
     with patched(module, UNRESERVED_LIMIT=1, KILL_MARGIN=1), (STATE / 'lock').open('a') as seat_lock:
         fcntl.flock(seat_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for reservation, least, most in ((None, 1, 3), ({'id': 'w', 'incarnation': incarnation()}, 3, 6)):
-            if reservation:
+        for deadline, least, most in ((None, 1, 3), (2, 3, 6), ('1e309', 1, 3), (10 ** 6, 1, 3)):
+            if deadline:
                 # A reservation is waited on until its own deadline plus the kill margin, not the shorter limit.
-                INFLIGHT.mkdir()
-                (INFLIGHT / 'incident.json').write_text(json.dumps(dict(reservation, deadline=monotonic() + 2)))
+                # A deadline that no guard sets does not count.
+                deadline = deadline if isinstance(deadline, str) else monotonic() + deadline
+                put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{incarnation()}", "deadline": {deadline}}}')
             # Were the rule missing, the barrier would wait until this frees the seat, and then pass.
             release = Timer(most + 2, fcntl.flock, (seat_lock, fcntl.LOCK_UN))
             release.start()
             gate_.waited, begun = False, monotonic()
             refused(module, 'infra:barrier', gate_.barrier)
-            assert least <= monotonic() - begun < most, (reservation, monotonic() - begun)
+            assert least <= monotonic() - begun < most, (deadline, monotonic() - begun)
             release.cancel()
             release.join()
-        shutil.rmtree(INFLIGHT)
+            shutil.rmtree(INFLIGHT, ignore_errors=True)
     assert gate_.barrier() is None
+    # Beside a live worker with a damaged deadline the gate ends in the hold: not judged, and no attempt spent.
+    launch('C2', 'red', 'f3')
+    commit('C2', 'red', 'catalog_c2_test.go', 'package main // f3\n')
+    gate_, calls, during = in_stage('C2', 'red', 'f3'), len(judge_calls()), []
+    put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{incarnation()}", "deadline": 1e309}}')
+    with limited(60), patched(module, UNRESERVED_LIMIT=1, RETRY_PAUSES=(0, 0, 0)), (STATE / 'lock').open('a') as worker:
+        fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def worker_gone():
+            during.append(len(judge_calls()) - calls)
+            shutil.rmtree(INFLIGHT)
+            fcntl.flock(worker, fcntl.LOCK_UN)
+            shutil.rmtree(HOLD)
+
+        person = Operator(worker_gone)
+        assert gate_.decide() == 0
+    assert person.held()['check'] == 'infra:barrier' and during == [0] and len(judge_calls()) == calls + 1
+    marker_rules(module)
     # Lineage: red starts from the previous bead's accepted green, green from the bead's own accepted red.
     run = module.Run(RUN)
     run.load()
@@ -1672,6 +1804,55 @@ def fail_closed_rules(base):
         'gate:missing-verdict', 'quality', 'm1', 1, None), gap
     pack = json.loads((RUN / 'packs/C1.test-author.json').read_text())
     assert pack['previous_attempt']['check'] == 'gate:missing-verdict', pack
+
+
+def marker_rules(module):
+    """What the gate makes of a guard's or a gate's marker, readable or not."""
+    here, incident = incarnation(), HOLD / 'incident.json'
+    gate_hold = module.Gate.gate_hold
+    assert module.marker(HOLD) is None and not gate_hold(module.marker(HOLD))
+    for text, gates in (
+        ('{"id": "a", "class": "gate_infrastructure"}', True),
+        ('{"id": "a", "class": "worker_wall_time_exceeded", "reaped_all": true}', False),
+        ('{"id": "a", "class": "reservation", "reaped_all": false}', False),  # A guard killed as it latched.
+        ('{"id": "a"}', True), ('{}', True), ('[]', True), ('', True), ('{"id"', True),
+        ('[' * 100000, True),
+    ):
+        put_marker(HOLD, text)
+        assert gate_hold(module.marker(HOLD)) == gates, text[:40]
+        shutil.rmtree(HOLD)
+    put_marker(HOLD, '{"id": "a", "class": "worker_wall_time_exceeded", "reaped_all": true}')
+    for damage in (lambda: incident.chmod(0), incident.unlink, incident.mkdir,
+                   lambda: (incident.rmdir(), os.mkfifo(incident))):
+        damage()
+        with limited(10):
+            assert module.marker(HOLD) == {} and gate_hold(module.marker(HOLD))
+    shutil.rmtree(HOLD)
+    HOLD.touch()  # Not even a directory.
+    assert module.marker(HOLD) == {}
+    HOLD.unlink()
+
+    def usable(deadline):
+        put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{here}", "deadline": {deadline}}}')
+        try:
+            return module.seat_deadline() is not None
+        finally:
+            shutil.rmtree(INFLIGHT)
+
+    # A deadline counts up to the longest reservation: the guard's limit on prepare, or the profile's wall time.
+    profile = Path('/tmp/active.json')
+    with patched(module, PROFILE=profile):
+        for text, seconds in ((None, 30), ('{"worker_wall_time": "30m"}', 1800), ('{"worker_wall_time": "2h"}', 7200),
+                              ('{"worker_wall_time": "90s"}', 90), ('{"worker_wall_time": "5s"}', 30),
+                              ('{"worker_wall_time": null}', 30), ('{"worker_wall_time": "0m"}', 30),
+                              ('{}', 30), ('[]', 30), ('{', 30)):
+            if text is not None:
+                profile.write_text(text)
+            assert usable(monotonic() + seconds - 5) and not usable(monotonic() + seconds + 5), text
+        profile.write_text('{"worker_wall_time": "30m"}')
+        for deadline in ('NaN', 'Infinity', '1e309', '"inf"', '1' + '0' * 400, 'null', '[]'):
+            assert not usable(deadline), deadline[:20]
+    profile.unlink()
 
 
 def gate_killed_after_pass(base):

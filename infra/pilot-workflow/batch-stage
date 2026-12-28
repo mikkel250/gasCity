@@ -15,6 +15,7 @@ unsynced, damaged or out of order (see check_ledger).
 from contextlib import contextmanager, ExitStack
 import ctypes
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -23,6 +24,7 @@ from pathlib import Path
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +36,7 @@ STATE = CITY / '.gc/runtime/cursor-guard'
 HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 REPO = Path('/factory/pilot')
 GIT_DIR = REPO / '.git'
+PROFILE = Path('/opt/factory/profiles/active.json')
 JUDGE = '/opt/factory/bead_judge/judge.py'
 GC = '/usr/local/bin/gc'
 ENV = {'HOME': '/home/factory', 'PATH': '/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin'}
@@ -65,7 +68,7 @@ UNJUDGED = ('worker:blocked', 'worker:self-failed', 'gate:missing-verdict')
 NO_VERDICT = ('parent-suite', 'build-unstable', 'suite-unstable', 'cli-parent', 'cli-unstable')
 RELAUNCH_LIMIT = 2
 # How long prepare waits for Gas City to reopen a dead session's claim. At most half of the guard's
-# PREPARE_LIMIT (30 s): the Gas City and Git calls around the wait slow down under the same load that delays the reopen.
+# PREPARE_LIMIT: the Gas City and Git calls around the wait slow down under the same load that delays the reopen.
 REOPEN_WAIT = 15
 # Launches in a row that may decline because the claim is still held. The next one fails, and the guard holds.
 HELD_CLAIM_LIMIT = 3
@@ -75,7 +78,9 @@ JUDGE_LIMIT = 240  # A rerun after a native stop must finish inside GC's 5-minut
 TOOL_LIMIT = 20
 # The guard's own stop (1.5 s) and bounded suspend (10 s) follow its deadline.
 KILL_MARGIN = 20
-# A busy seat with no reservation: warm-up, a refusal or a clear in progress.
+# The guard's own limit on this program's prepare, and so on a reservation in that phase.
+PREPARE_LIMIT = 30
+# A busy seat with no usable reservation: warm-up, a refusal or a clear in progress, or a damaged marker.
 UNRESERVED_LIMIT = 60
 # How long a gate waits for gate.lock, besides a worker's own deadline. Longer than one try can keep it:
 # the seat, the judge, and six waits of at most TOOL_LIMIT (three for the ledger lock, one gc, two git).
@@ -148,22 +153,53 @@ def incarnation():
     return f'{boot}:{start}'
 
 
+def regular(path, flags):
+    """An opener for files that a worker could replace: it never waits, and refuses all but a regular file."""
+    fd = os.open(path, flags | os.O_NONBLOCK, 0o666)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, 'not a regular file', str(path))
+    return fd
+
+
+def read_file(path):
+    with open(path, 'rb', opener=regular) as source:
+        return source.read()
+
+
 def marker(path):
-    """A guard marker's incident, or None when it cannot be read."""
+    """A marker's incident: None without a marker, and {} for a marker whose incident cannot be read."""
     try:
-        data = json.loads((path / 'incident.json').read_text())
-    except (OSError, ValueError):
-        return None
-    return data if isinstance(data, dict) else None
+        data = json.loads(read_file(path / 'incident.json'))
+    except FileNotFoundError:
+        return {} if path.exists() else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def longest_reservation():
+    """The most seconds that a reservation can have left: the guard's limit on prepare or on the worker.
+
+    The guard takes the worker's from worker_wall_time (its budget function) in the root-owned profile,
+    and does not launch without one.
+    """
+    try:
+        count, unit = re.fullmatch(r'([1-9][0-9]*)([smh])', json.loads(read_file(PROFILE))['worker_wall_time']).groups()
+        return max(PREPARE_LIMIT, int(count) * {'s': 1, 'm': 60, 'h': 3600}[unit])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return PREPARE_LIMIT
 
 
 def seat_deadline():
-    """When the guard that reserved the seat must have freed it, or None without a live reservation."""
+    """When the guard that reserved the seat must have freed it, or None without a live, credible reservation."""
     reservation = marker(INFLIGHT)
     try:
         if reservation and reservation.get('incarnation') == incarnation():
-            return float(reservation['deadline']) + KILL_MARGIN
-    except (KeyError, TypeError, ValueError):
+            deadline = float(reservation['deadline'])
+            if deadline - monotonic() <= longest_reservation():  # Never true of NaN.
+                return deadline + KILL_MARGIN
+    except (KeyError, TypeError, ValueError, OverflowError):
         pass
     return None
 
@@ -246,7 +282,7 @@ def git(*args, cwd=REPO, tick=lambda: None):
 def wait_lock(path, tick, seconds):
     """Take an exclusive lock, polling so a waiting gate still notices a stop."""
     try:
-        lock = path.open('a')
+        lock = open(path, 'a', opener=regular)
     except OSError as exc:
         raise Infrastructure('infra:lock', f'cannot open {path.name}: {exc}') from None
     deadline = monotonic() + seconds
@@ -349,8 +385,8 @@ class Run:
     def load(self):
         """Read the manifest again on every use, so a damaged one never yields a verdict."""
         try:
-            manifest = json.loads((self.directory / 'manifest.json').read_bytes())
-            plan_bytes = (self.directory / 'plan.json').read_bytes()
+            manifest = json.loads(read_file(self.directory / 'manifest.json'))
+            plan_bytes = read_file(self.directory / 'plan.json')
             plan = json.loads(plan_bytes)
             beads = manifest['beads']
             valid = (manifest['kind'] == 'batch' and manifest['run'] == self.name
@@ -376,7 +412,7 @@ class Run:
         """Diagnosis only. Nothing reads this to decide anything."""
         line = json.dumps(dict(at=now(), pid=os.getpid(), event=event, **fields)) + '\n'
         try:
-            with (self.directory / 'stage.log').open('ab', buffering=0) as out:
+            with open(self.directory / 'stage.log', 'ab', buffering=0, opener=regular) as out:
                 out.write(line.encode())
         except OSError:
             pass
@@ -393,7 +429,7 @@ class Run:
             raise Infrastructure('infra:ledger', self.suspect)
         with wait_lock(self.directory / 'ledger.lock', tick, TOOL_LIMIT):
             try:
-                with self.ledger.open('r+b', buffering=0) as ledger:
+                with open(self.ledger, 'r+b', buffering=0, opener=regular) as ledger:
                     data = ledger.read()
                     if data and not data.endswith(b'\n'):
                         data = data[:data.rfind(b'\n') + 1]
@@ -477,7 +513,7 @@ def seat_is_ours(launch):
     reservation = marker(INFLIGHT)
     if not reservation or reservation.get('id') != launch:
         return False
-    with (STATE / 'lock').open('a') as lock:
+    with open(STATE / 'lock', 'a', opener=regular) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -773,11 +809,12 @@ class Gate:
 
     @staticmethod
     def gate_hold(held):
-        return bool(held) and held.get('class') == 'gate_infrastructure'
+        """Whether a hold is a gate's. One that cannot be read, or names no class, may be: it counts as one."""
+        return held is not None and held.get('class') in (None, 'gate_infrastructure')
 
     def wait_for_hold(self, blocking):
         logged = False
-        while HOLD.exists() and blocking(marker(HOLD)):
+        while blocking(marker(HOLD)):
             if not logged:
                 self.log('hold-poll')
                 logged = True
@@ -817,7 +854,7 @@ class Gate:
             self.log('suspend', ok=False, reason=str(exc))
         if not HOLD.exists():
             self.pause(RETRY_PAUSES[-1])  # Nothing could be published: keep trying, never guess.
-        self.wait_for_hold(lambda held: True)
+        self.wait_for_hold(lambda held: held is not None)
 
     def barrier(self):
         """Prove that the worker and all its descendants are gone.
@@ -829,7 +866,7 @@ class Gate:
         unreserved = monotonic() + (UNRESERVED_LIMIT if may_wait else 2)
         while True:
             self.tick()
-            with (STATE / 'lock').open('a') as lock:
+            with open(STATE / 'lock', 'a', opener=regular) as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -854,10 +891,10 @@ class Gate:
     def marker_problem(self):
         current = incarnation()
         for path in (INFLIGHT, HOLD):
-            if not path.exists():
-                continue
             data = marker(path)
             if data is None:
+                continue
+            if not data:
                 return f'{path.name} has no readable incident'
             if path == HOLD and data.get('class') == 'gate_infrastructure':
                 continue  # A gate has no worker tree.
