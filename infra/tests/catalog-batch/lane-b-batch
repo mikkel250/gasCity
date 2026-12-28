@@ -354,14 +354,19 @@ class Rehearsal:
         gone pilot-run refuses to launch."""
         wait('the last worker to leave', lambda: not self.marker('inflight'), seconds=420)
 
-    def failed(self, launched):
-        """Wait until the workflow that this launch output names has closed without a pass.
+    def wait_failed(self, run, launched):
+        """pilot-run wait must report this run's failure soon after its workflow closed.
 
-        Gas City 1.5.1 wrote no bead.closed event for one that failed, so pilot-run wait would see it only at its
-        --timeout.
+        Gas City 1.5.1 sends no bead.closed event for a workflow that failed, so an operator's wait has to look.
         """
         self.root = next(line for line in launched.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
-        self.finished('fail', seconds=900)
+        status, out, err = self.pilot_run('wait', run, '--timeout', '25m', timeout=1600)
+        now = int(self.x('date', '+%s'))
+        require(status == 1 and out == f'Run {run}: fail (workflow {self.root})', f'wait: {status} {out} {err}')
+        root, = json.loads(self.x('gc', '--city', CITY, 'bd', 'show', self.root, '--json'))
+        late = now - int(self.x('date', '-d', root['closed_at'], '+%s'))
+        print(f'{self.case}: wait reported the failed run {late} s after its workflow closed', flush=True)
+        require(late <= 45, f'wait reported the failure {late} s after the workflow closed')
 
     def verdicts(self):
         return [(row['bead'], row['stage'], row['iteration'], row['class'], row['check'])
@@ -863,9 +868,7 @@ class Rehearsal:
         status, out, err = self.pilot_run('launch', spent)
         require(status == 0, f'launch failed: {err}')
         settled = ('wait', spent, '--timeout', '5s')
-        self.failed(out)
-        status, out, err = self.pilot_run(*settled)
-        require(status == 1 and out.startswith(f'Run {spent}: fail (workflow '), f'wait: {status} {out} {err}')
+        self.wait_failed(spent, out)
         require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope')]
                 and len(self.ledger('launch')) == 2, f'unexpected verdicts: {self.verdicts()}')
         for command in ('report', 'status'):
@@ -949,9 +952,7 @@ class Rehearsal:
         self.seat_free()
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
-        self.failed(out)
-        status, out, err = self.pilot_run('wait', blocked, '--timeout', '5s')
-        require(status == 1 and f'Run {blocked}: fail' in out, f'wait: {status} {out} {err}')
+        self.wait_failed(blocked, out)
         status, out, err = self.pilot_run('status', blocked)
         require(status == 0 and out.splitlines().count('  worker reported blocked: the brief contradicts [31mthe example')
                 == 1 and '\x1b' not in out, f'status does not show the blocked worker: {out!r} {err}')
