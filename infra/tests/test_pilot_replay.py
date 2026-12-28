@@ -330,6 +330,7 @@ class ReplaySource(Case):
     def test_a_seed_in_another_run_is_not_a_source(self):
         """A replay run's ledger starts with its source's verdicts. They are still the source's."""
         self.replay_run(self.c2_red)
+        self.dispatch(REPLAY)
         # Control: the seed neither hides the source nor counts as a second one.
         self.assertEqual(self.answer('replay', self.runs, self.c2_red, self.copy())['replay']['source_run'], SOURCE)
         # Without the source's own record, the seed alone supports nothing.
