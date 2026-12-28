@@ -450,8 +450,8 @@ class DockerStubTests(StubChecks):
         details, _ = canaries.run_in_image(IMAGE, [])
         if not details['hashes']['check-batch']:
             self.skipTest('this image has no batch gate')
-        for gate, names in (('batch-gate', ('good', 'hook-not-run', 'config-command-not-run')),
-                            ('batch-prepare', ('good', 'hook-not-run'))):
+        for gate, names in (('batch-gate', ('good', 'hook-not-run', 'fsmonitor-not-run', 'filter-not-run')),
+                            ('batch-prepare', ('good', 'hook-not-run', 'fsmonitor-not-run'))):
             cases = [case for case in canaries.batch_cases() if case.gate == gate and case.name in names]
             with self.subTest(gate=gate):
                 _, outcomes = canaries.run_in_image(IMAGE, cases, {gate: 'unhardened'}, batch=True)

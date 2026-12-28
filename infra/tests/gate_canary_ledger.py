@@ -5,17 +5,23 @@ the self-test's stand-in gate, so a new record format is adopted in this file.
 The refusal reasons that batch-stage's integrity checks give are expected by the
 batch cases in gate-canaries.
 """
+import hashlib
 import json
+
+IDENTITY = ('run', 'profile', 'config_sha256', 'plan_sha256')
 
 
 def launch(identity, bead, stage, parent):
-    return _row('launch', identity, bead, stage, parent=parent, n=1, launch='canary-launch')
+    return _row('launch', identity, bead, stage, parent, n=1, launch='canary-launch')
 
 
 def passed(identity, bead, stage, parent, commit):
-    """An accepted verdict, as the gate records one. It has no reason, which verdicts() relies on."""
-    return _row('verdict', identity, bead, stage, parent=parent, commit=commit, seed=7, check=f'{stage}:pass',
-                **{'class': 'pass'})
+    """The records of an accepted attempt. Its verdict has no reason, which verdicts() relies on."""
+    judged_commit = dict(commit=commit, seed=7)
+    return [launch(identity, bead, stage, parent),
+            _row('judging', identity, bead, stage, parent, **judged_commit),
+            _row('verdict', identity, bead, stage, parent, **judged_commit, check=f'{stage}:pass',
+                 **{'class': 'pass'})]
 
 
 def judged(attempt, commit, result, check, reason):
@@ -24,9 +30,24 @@ def judged(attempt, commit, result, check, reason):
             'reason': reason}
 
 
-def _row(kind, identity, bead, stage, **fields):
+def _row(kind, identity, bead, stage, parent, **fields):
     return {'type': kind, 'bead': bead, 'stage': stage, 'attempt': f'{bead.lower()}-{stage}', 'iteration': 1,
-            **identity, **fields}
+            'parent': parent, **identity, **fields}
+
+
+def _digest(previous, body):
+    return hashlib.sha256((previous + json.dumps(body, sort_keys=True)).encode()).hexdigest()
+
+
+def sealed(records):
+    """The records with the digest chain that batch-stage would give them, computed here from its description."""
+    done = []
+    previous = _digest('', {key: records[0][key] for key in IDENTITY}) if records else ''
+    for row in records:
+        body = {key: value for key, value in row.items() if key != 'digest'}
+        previous = _digest(previous, body)
+        done.append({**body, 'digest': previous})
+    return done
 
 
 def create(path):
@@ -37,21 +58,35 @@ def rows(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def append(path, row):
+def append(path, *records):
+    """Add records in a valid chain."""
+    rewrite(path, [*rows(path), *records])
+
+
+def append_unsealed(path, record):
+    """Add one record as it is, for the self-test's stand-in gate."""
     with path.open('a') as out:
-        out.write(json.dumps(row, sort_keys=True) + '\n')
+        out.write(json.dumps(record, sort_keys=True) + '\n')
 
 
 def rewrite(path, records):
-    """Replace the ledger, as someone who can write the run directory could."""
+    """Replace the ledger and recompute its chain, as someone who can write the run directory could."""
     path.write_text('')
-    for row in records:
-        append(path, row)
+    for record in sealed(records):
+        append_unsealed(path, record)
 
 
-def launches(path):
-    """(attempt, parent) of every launch."""
-    return [(row['attempt'], row['parent']) for row in rows(path) if row['type'] == 'launch']
+def alter_first(path):
+    """Change one field of the first record and leave the chain as it was."""
+    first, *rest = rows(path)
+    path.write_text('')
+    for record in ({**first, 'n': 2}, *rest):
+        append_unsealed(path, record)
+
+
+def launches(path, attempt):
+    """The parent of every launch of one attempt."""
+    return [row['parent'] for row in rows(path) if row['type'] == 'launch' and row['attempt'] == attempt]
 
 
 def verdicts(path, attempt):
@@ -63,10 +98,11 @@ def verdicts(path, attempt):
     return [row for row in records if row['type'] == 'verdict' and row['attempt'] == attempt and 'reason' in row]
 
 
-def without(records, kind):
-    return [row for row in records if row['type'] != kind]
+def without_launch(records, attempt):
+    return [row for row in records if (row['type'], row['attempt']) != ('launch', attempt)]
 
 
 def naming(records, bead, stage, commit):
-    """The records, with every one for this stage naming another commit."""
-    return [{**row, 'commit': commit} if (row['bead'], row['stage']) == (bead, stage) else row for row in records]
+    """The records, with every one that names this stage's commit naming another."""
+    return [{**row, 'commit': commit} if (row['bead'], row['stage']) == (bead, stage) and 'commit' in row else row
+            for row in records]

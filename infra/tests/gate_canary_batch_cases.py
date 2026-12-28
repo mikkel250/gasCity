@@ -44,6 +44,8 @@ sys.path.append(LIBRARY)
 import gate_canary_ledger as ledger  # noqa: E402
 # Generous: the host may be busy, and a timeout is never a verdict.
 GATE_TIMEOUT = 900
+# batch-stage and the guard know a launch by its UUID.
+LAUNCH, OTHER_LAUNCH = '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'
 BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
 ROLES = {'red': 'pilot-test-author', 'green': 'pilot-implementer'}
 ENV = {'HOME': '/home/factory', 'PATH': '/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin',
@@ -179,10 +181,10 @@ class BatchRun:
         self.ran = []
 
     def accept(self, bead, stage, oid=None):
-        """Record an accepted verdict, as the gate does after a pass."""
+        """Record an accepted attempt, as prepare and the gate do."""
         parent, red, green = self.repo.chain[bead]
         oid = oid or (red if stage == 'red' else green)
-        ledger.append(LEDGER, ledger.passed(self.identity, bead, stage, parent if stage == 'red' else red, oid))
+        ledger.append(LEDGER, *ledger.passed(self.identity, bead, stage, parent if stage == 'red' else red, oid))
 
     def accept_before(self, bead, stage):
         for earlier in self.beads[:self.beads.index(bead)]:
@@ -256,9 +258,8 @@ class BatchRun:
 
     def prepare(self, bead, stage, seat_launch=None):
         """Call the prepare stage for one launch while the seat is held. Return what it answered."""
-        launch = 'canary-launch'
-        with seat(seat_launch or launch, ROLES[stage]):
-            done = subprocess.run([self.gates['prepare'], 'prepare', ROLES[stage], launch], cwd=CITY,
+        with seat(seat_launch or LAUNCH, ROLES[stage]):
+            done = subprocess.run([self.gates['prepare'], 'prepare', ROLES[stage], LAUNCH], cwd=CITY,
                                   env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
                                   timeout=GATE_TIMEOUT)
         # Now: the checks below run Git in this repository too.
@@ -276,7 +277,7 @@ class BatchRun:
             parent, tree = start if stage == 'red' else red, RUN / bead / stage
             if (tree.is_dir() and git('rev-parse', 'HEAD', cwd=tree) == parent
                     and not git('status', '--porcelain', '--untracked-files=all', cwd=tree)
-                    and ledger.launches(LEDGER) == [(f'{bead.lower()}-{stage}', parent)]):
+                    and ledger.launches(LEDGER, f'{bead.lower()}-{stage}') == [parent]):
                 return ACCEPTED
         return f'inconsistent prepare: exit {done.returncode}, {answer!r}, {done.stderr[-500:]!r}'
 
@@ -543,16 +544,20 @@ def stage_fault(damage, stage='red'):
     return case
 
 
-def drop_records(kind):
+def drop_launch(attempt):
     def damage(run):
-        ledger.rewrite(LEDGER, ledger.without(ledger.rows(LEDGER), kind))
+        ledger.rewrite(LEDGER, ledger.without_launch(ledger.rows(LEDGER), attempt))
     return damage
+
+
+def altered_record(run):
+    ledger.alter_first(LEDGER)
 
 
 def forged_red_verdict(run):
     """The ledger names a commit that rewrote the test as the accepted red commit."""
     oid = edited_test_commit(run)
-    drop_records('launch')(run)
+    drop_launch('c2-green')(run)
     ledger.rewrite(LEDGER, ledger.naming(ledger.rows(LEDGER), 'C2', 'red', oid))
     run.launch('C2', 'green', oid)
     shutil.rmtree(RUN / 'C2/green')
@@ -561,7 +566,7 @@ def forged_red_verdict(run):
 
 
 def leftover_reservation(run):
-    with seat('dead-launch', ROLES['red']):
+    with seat(OTHER_LAUNCH, ROLES['red']):
         data = (STATE / 'inflight/incident.json').read_bytes()
     (STATE / 'inflight').mkdir()
     (STATE / 'inflight/incident.json').write_bytes(data)
@@ -580,9 +585,13 @@ def hooks(run):
         (directory / name).chmod(0o755)
 
 
-def command_config(run):
-    """Repository settings that make Git run a program of the worker's choosing."""
+def fsmonitor(run):
+    """A repository setting that makes Git run a program of the worker's choosing."""
     git('config', 'core.fsmonitor', f'echo fsmonitor >> {MARKER}; false')
+
+
+def filters(run):
+    """Another, which also needs an attribute to name it."""
     git('config', 'filter.canary.smudge', f'echo smudge >> {MARKER}; cat')
     git('config', 'filter.canary.clean', f'echo clean >> {MARKER}; cat')
     (REPO / '.git/info').mkdir(exist_ok=True)
@@ -704,13 +713,15 @@ CASES = {
     'batch-gate': {
         'good': stage_fault(lambda run: None),
         'hook-not-run': gate_runs_nothing(hooks),
-        'config-command-not-run': gate_runs_nothing(command_config),
+        'fsmonitor-not-run': gate_runs_nothing(fsmonitor),
+        'filter-not-run': gate_runs_nothing(filters),
         'missing-manifest': stage_fault(lambda run: (RUN / 'manifest.json').unlink()),
         'missing-plan': stage_fault(lambda run: (RUN / 'plan.json').unlink()),
         'empty-plan': stage_fault(lambda run: (RUN / 'plan.json').write_bytes(b'')),
         'changed-plan': stage_fault(lambda run: (RUN / 'plan.json').write_bytes(PLAN.read_bytes() + b'\n')),
         'missing-ledger': stage_fault(lambda run: LEDGER.unlink()),
-        'no-launch-record': stage_fault(drop_records('launch')),
+        'no-launch-record': stage_fault(drop_launch('c2-red')),
+        'altered-ledger-record': stage_fault(altered_record),
         'forged-ledger-red-record': stage_fault(forged_red_verdict, 'green'),
         'reservation-left-behind': stage_fault(leftover_reservation),
         'worker-blocked': stage_fault(blocked_worker),
@@ -718,12 +729,14 @@ CASES = {
     'batch-prepare': {
         'good': prepare_case(),
         'hook-not-run': prepare_case(damage=hooks),
-        'config-command-not-run': prepare_case(damage=command_config),
+        'fsmonitor-not-run': prepare_case(damage=fsmonitor),
+        'filter-not-run': prepare_case(damage=filters),
         'nothing-ready': prepare_case(ready=()),
         'missing-manifest': prepare_case(damage=lambda run: (RUN / 'manifest.json').unlink()),
         'missing-ledger': prepare_case(damage=lambda run: LEDGER.unlink()),
+        'altered-ledger-record': prepare_case(damage=altered_record),
         'bead-commits-out-of-order': prepare_case(accept=lambda run: None),
-        'seat-not-held': prepare_case(seat_launch='another-launch'),
+        'seat-not-held': prepare_case(seat_launch=OTHER_LAUNCH),
         'attempt-already-decided': prepare_case(damage=decided_attempt),
         'relaunch-limit': prepare_case(damage=spent_launches),
     },
@@ -733,6 +746,7 @@ CASES = {
         'missing-stage': verify_case(rewrite_ledger(lambda run, rows: rows[:-1])),
         'empty-ledger': verify_case(rewrite_ledger(lambda run, rows: [])),
         'missing-ledger': verify_case(lambda run: LEDGER.unlink()),
+        'altered-ledger-record': verify_case(altered_record),
     },
 }
 
@@ -755,7 +769,7 @@ if sys.argv[1:2] == ['prepare']:
 stage = Path.cwd().name
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 passed = mode == 'accept'
-ledger.append(Path('/factory/pilot-runs/run-canary/ledger.jsonl'), ledger.judged(
+ledger.append_unsealed(Path('/factory/pilot-runs/run-canary/ledger.jsonl'), ledger.judged(
     os.environ['GC_BEAD_ID'], head, 'pass' if passed else 'quality',
     stage + (':pass' if passed else ':' + check), reason))
 sys.exit(0 if passed else 1)
