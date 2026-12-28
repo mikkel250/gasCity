@@ -417,6 +417,36 @@ class Ledger(unittest.TestCase):
         self.assertIn('Accepted 0 of 4 stages; 1 failed attempts; 1 without a verdict; 3 launches; '
                       '0 refused launches', lines)
 
+    def test_the_runbook_check_compares_the_chain_with_the_host_records(self):
+        """The commands an operator pastes, on sample files."""
+        text = (ROOT / 'PILOT_RUNBOOK.md').read_text()
+        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:] if part.startswith('jq -enr --arg run')]
+        plan = '{"beads": []}\n'
+        chain = {'schema': 1, 'base': BASE, 'plan_sha256': hashlib.sha256(plan.encode()).hexdigest(),
+                 'profile': 'composer-pilot-v2', 'config_sha256': 'c' * 64, 'commits': []}
+        launch = dict({key: chain[key] for key in ('base', 'plan_sha256', 'profile', 'config_sha256')}, run='run-1')
+
+        def compared(chain=json.dumps(chain), launch=launch, plan=plan):
+            (self.root / 'approved-chain-run-1.json').write_text(chain)
+            (self.root / 'launch-run-1.txt').write_text(f'Run: run-1\nLaunch snapshot:\n{json.dumps(launch)}\n')
+            (self.root / 'plan.json').write_text(plan)
+            done = subprocess.run(['/bin/bash', '-c', block], cwd=self.root, env={**os.environ, 'RUN': 'run-1'},
+                                  capture_output=True, text=True, timeout=30)
+            return done.returncode == 0 and done.stdout == 'The approved chain matches the launch and plan.json\n'
+
+        self.assertTrue(compared())
+        for key in ('base', 'plan_sha256', 'profile', 'config_sha256'):
+            self.assertFalse(compared(json.dumps({**chain, key: 'changed'})), key)
+            self.assertFalse(compared(launch={**launch, key: 'changed'}), key)
+            self.assertFalse(compared(json.dumps({**chain, key: None}), {**launch, key: None}), key)
+        # Everything in the container agrees on another plan.
+        wider = {'plan_sha256': '0' * 64}
+        self.assertFalse(compared(json.dumps({**chain, **wider}), {**launch, **wider}))
+        self.assertFalse(compared(plan=plan + '\n'))
+        self.assertFalse(compared(launch={**launch, 'run': 'run-2'}))
+        for damaged in ('', 'no JSON', json.dumps(chain) * 2):
+            self.assertFalse(compared(damaged), damaged)
+
     def slow_child(self):
         """The process that the stand-in judge is waiting for."""
         path, deadline = self.root / 'child', time.monotonic() + 10
