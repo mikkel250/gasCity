@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The 15-second limits on the Gas City calls pilot-run makes before it accepts a layout or a profile, and before
-# wait believes a workflow. Then a launch that Gas City does not confirm.
+# wait believes a workflow. The same limit holds for what launch reads under the launch lock. Then a launch that
+# Gas City does not confirm.
 # Offline, no city and no model:
 #   infra/tests/pilot-run-v2-gc-limits.sh IMAGE
 # A gc that hangs must end in a refusal that prepares nothing. One that is only slow must still pass.
@@ -29,7 +30,7 @@ git -C "$repo" commit -qm base
 base=$(git -C "$repo" rev-parse HEAD)
 mkdir "$scratch/bin"
 # The hung call ignores TERM, so only a limit that ends in KILL stops it. The real gc answers whatever
-# needs no running city; the rest is a workflow that was cooked and has closed without a pass.
+# needs no running city; the rest is workflows that were cooked, ff-RUN each, and have closed without a pass.
 cat > "$scratch/bin/gc" <<EOF
 #!/bin/bash
 if [[ "\$1 \$2" == "\${SLOW_CALL:-}" ]]; then
@@ -41,10 +42,12 @@ case "\$1 \$2" in
     'events --seq') echo 1; exit ;;
     'formula cook')
         [[ -z \${COOK_FAILS:-} ]] || { echo 'cook: interrupted' >&2; exit 1; }
-        exec jq -nc --arg f "\$3" '{ok: true, mode: "cook", formula: \$f, root_id: "ff-root", id_mapping: {(\$f): "ff-root"}}' ;;
+        root=ff-\$(printf '%s\n' "\$@" | sed -n 's/^run=//p')
+        exec jq -nc --arg f "\$3" --arg root "\$root" \
+            '{ok: true, mode: "cook", formula: \$f, root_id: \$root, id_mapping: {(\$f): \$root}}' ;;
     'bd show')
-        exec jq -nc --arg run "\${RUN:-}" '[{id: "ff-root", status: "closed",
-            metadata: {"gc.kind": "workflow", "gc.var.run": \$run, "gc.outcome": "fail"}}]' ;;
+        exec jq -nc --arg root "\$3" '[{id: \$root, status: "closed",
+            metadata: {"gc.kind": "workflow", "gc.var.run": (\$root | ltrimstr("ff-")), "gc.outcome": "fail"}}]' ;;
 esac
 exec "$(command -v gc)" "\$@"
 EOF
@@ -72,7 +75,6 @@ for call in 'formula list' 'config show' 'config explain'; do
 done
 
 # wait reads the workflow before its own --timeout can apply, so only the limit on that read bounds it.
-export RUN=$run
 runs=/factory/pilot-runs
 pilot-run launch "$run" > "$scratch/out" 2> "$scratch/err" || problem "launch failed: $(<"$scratch/err")"
 SECONDS=0 status=0
@@ -82,11 +84,32 @@ took=$SECONDS
 printf 'hung gc bd show: exit %s after %ss: %s\n' "$status" "$took" "$(tail -n 1 "$scratch/err")"
 [[ $status == 3 && ! -s $scratch/out ]] || problem "hung gc bd show: wait exited $status, not 3"
 ((took >= 14 && took < 35)) || problem "hung gc bd show: wait took ${took}s; the limit is 15s"
-grep -Fq 'could not read workflow bead ff-root' "$scratch/err" || problem "hung gc bd show: wait did not say so"
+grep -Fq "could not read workflow bead ff-$run" "$scratch/err" || problem "hung gc bd show: wait did not say so"
 status=0
 SLOW_CALL='bd show' SLOW_SECONDS=3 pilot-run wait "$run" --timeout 2s > "$scratch/out" 2> "$scratch/err" || status=$?
-[[ $status == 1 && $(<"$scratch/out") == "Run $run: fail (workflow ff-root)" ]] ||
+[[ $status == 1 && $(<"$scratch/out") == "Run $run: fail (workflow ff-$run)" ]] ||
     problem "slow gc bd show: wait exited $status: $(tail -n 1 "$scratch/err")"
+
+# launch asks about earlier workflows and the event cursor while it holds the launch lock.
+late=$(pilot-run prepare --task help "$base")
+for call in 'bd show' 'events --seq'; do
+    SECONDS=0 status=0
+    SLOW_CALL=$call SLOW_SECONDS=60 timeout -k 2 50 \
+        pilot-run launch "$late" > "$scratch/out" 2> "$scratch/err" || status=$?
+    took=$SECONDS
+    printf 'hung gc %s at launch: exit %s after %ss: %s\n' "$call" "$status" "$took" "$(tail -n 1 "$scratch/err")"
+    [[ $status == 1 && ! -s $scratch/out && ! -e $runs/$late/dispatch.json ]] ||
+        problem "hung gc $call: launch exited $status, not 1, or left a dispatch record"
+    ((took >= 14 && took < 45)) || problem "hung gc $call: launch took ${took}s; the limit is 15s"
+    text="earlier workflow ff-$run is still open or unreadable"
+    [[ $call != 'events --seq' ]] || text='could not read events cursor before launch'
+    grep -Fq "$text" "$scratch/err" || problem "hung gc $call: launch did not say: $text"
+done
+for call in 'bd show' 'events --seq'; do
+    late=$(pilot-run prepare --task help "$base")
+    SLOW_CALL=$call SLOW_SECONDS=3 pilot-run launch "$late" > "$scratch/out" 2> "$scratch/err" ||
+        problem "slow gc $call: launch refused a legitimate run: $(tail -n 1 "$scratch/err")"
+done
 
 # A cook that does not confirm its workflow may still have made one. The launch record stays without a
 # workflow ID, and nothing can be launched until the operator settles it.
