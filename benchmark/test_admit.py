@@ -16,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -340,6 +341,40 @@ class Sandbox(unittest.TestCase):
                     self.assertEqual(sorted(path.name for path in Path(temp).rglob('*')), ['go', 'pids', 'system', 'tools'])
                 finally:
                     stop_all()
+
+    def test_an_interrupt_ends_the_compilers_children_when_the_compiler_ended_first(self):
+        # A real interrupt: Popen.wait then gives the compiler a moment to end, and reaps it if it does.
+        with tempfile.TemporaryDirectory() as temp:
+            go, child, stop = (Path(temp) / name for name in ('go', 'child', 'stop'))
+            go.write_text('#!/bin/sh\nsleep 300 &\necho $! > "$DIR/new" && mv "$DIR/new" "$DIR/child"\n'
+                          'while [ ! -e "$DIR/stop" ]; do sleep 0.01; done\n')
+            go.chmod(0o700)
+
+            def interrupt():
+                ends = time.monotonic() + 60
+                while not child.exists() and time.monotonic() < ends:
+                    time.sleep(0.01)
+                os.kill(os.getpid(), signal.SIGINT)
+                time.sleep(0.05)
+                stop.touch()
+
+            # A test run started in the background ignores the signal unless told otherwise.
+            before = signal.signal(signal.SIGINT, signal.default_int_handler)
+            interrupter = threading.Thread(target=interrupt)
+            try:
+                interrupter.start()
+                with self.assertRaises(KeyboardInterrupt):
+                    admit.compile_caserun(Path(temp) / 'caserun', Path(temp) / 'caserun.go',
+                                          {'PATH': f'{temp}{os.pathsep}{os.environ["PATH"]}', 'DIR': temp},
+                                          time.monotonic() + 600)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(child.read_text()), 0)
+            finally:
+                interrupter.join()
+                signal.signal(signal.SIGINT, before)
+                if child.exists():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(int(child.read_text()), signal.SIGKILL)
 
     def test_caserun_builds_the_trees_with_the_tasks_own_scratch_directory(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit, 'compile_caserun') as compiling, \

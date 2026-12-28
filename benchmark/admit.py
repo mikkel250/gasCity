@@ -178,11 +178,11 @@ def make_tree(target, patches, deadline=None):
 
 def compiler_cleanup_problem(process):
     """End the compiler and all it started, and wait until they are gone. Returns what is wrong if they are not."""
-    # The compiler is the group's leader. Until it is reaped, no other group can have its number.
-    if process.returncode is None:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
-        process.wait()
+    # The compiler leads the group. After Ctrl-C, Popen.wait may have reaped it already, with its children still
+    # there. The group keeps its number while any of them is left, so it is ended either way.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
     for _ in range(500):  # five seconds
         try:
             os.killpg(process.pid, 0)
