@@ -1,9 +1,14 @@
 #!/bin/sh
-# Real Git, plus one fault for the tests: SIGKILL batch-stage right after the step named in /tmp/kill-after.
-# batch-stage calls: git -c NAME=VALUE ... SUBCOMMAND FIRST-ARGUMENT ...
+# Real Git, plus two faults for the tests. Batch-stage calls: git SUBCOMMAND FIRST-ARGUMENT ...
+# /tmp/kill-during-add: SIGKILL Git partway through `worktree add`, with a filter that only this wrapper can add.
+# /tmp/kill-after: SIGKILL batch-stage right after the step it names.
+if [ -f /tmp/kill-during-add ] && [ "$1 $2" = 'worktree add' ]; then
+    rm -f /tmp/kill-during-add
+    export "GIT_CONFIG_KEY_$GIT_CONFIG_COUNT=filter.kill.smudge" "GIT_CONFIG_VALUE_$GIT_CONFIG_COUNT=/fixtures/kill-add"
+    GIT_CONFIG_COUNT=$((GIT_CONFIG_COUNT + 1))
+fi
 /usr/bin/git "$@"
 status=$?
-while [ "$1" = -c ]; do shift 2; done
 if [ -f /tmp/kill-after ] && [ "$(cat /tmp/kill-after)" = "$1 $2" ]; then
     rm -f /tmp/kill-after
     kill -9 "$PPID"

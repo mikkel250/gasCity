@@ -37,9 +37,22 @@ exec "$real_gc" "\$@"
 EOF
 chmod +x "$scratch/bin/gc"
 export PATH=$scratch/bin:$PATH
+
+# Workers can write the shared repository's config and attributes. A command they name there must not run in
+# pilot-run's own Git (`check` and its rerun are the single-bead gate, which this does not cover).
+marks=$scratch/marks
+mark() { printf '#!/bin/sh\ntouch "%s-%s"\ncat\n' "$marks" "$1" > "$scratch/bin/$1"; chmod +x "$scratch/bin/$1"; }
+ran() { compgen -G "$marks-*" >/dev/null; }
+for command in smudge external command textconv; do mark "$command"; done
+git -C "$repo" config filter.worker.smudge "$scratch/bin/smudge"
+printf '*.go filter=worker diff=worker\n' > "$repo/.git/info/attributes"
+git -C "$repo" worktree add -q --detach "$scratch/control" && git -C "$repo" worktree remove --force "$scratch/control"
+ran && rm -f "$marks"-* || problem 'the control ran no configured filter'
 run=$(pilot-run prepare --task help "$(git -C "$repo" rev-parse HEAD)" 2> "$scratch/prepare.err") ||
     { cat "$scratch/prepare.err" >&2; exit 1; }
 dir=/factory/pilot-runs/$run
+! ran || problem 'prepare ran a filter from the repository config'
+git -C "$repo" config --remove-section filter.worker
 jq --arg root "$root" --arg hash "$(sha256sum "$dir/manifest.json" | cut -d ' ' -f 1)" \
     '{workflow_id: $root, events_after: 0, pre_launch: (. + {main: .base, manifest_sha256: $hash})}' \
     "$dir/manifest.json" > "$dir/dispatch.json"
@@ -96,6 +109,18 @@ rechecks=("$dir"/green-recheck-*/green.json)
 [[ ${#rechecks[@]} == 2 && -f ${rechecks[0]} ]] &&
     jq -es --arg commit "$good" 'all(.[]; .result == "pass" and .commit == $commit)' "${rechecks[@]}" >/dev/null ||
     problem 'good run: review and wait did not each record a passing rerun of their own'
+
+# The diff that review prints is Git's own, whatever diff command the repository names.
+git -C "$repo" config diff.external "$scratch/bin/external"
+git -C "$repo" config diff.worker.command "$scratch/bin/command"
+git -C "$repo" config diff.worker.textconv "$scratch/bin/textconv"
+git -C "$repo" diff "$good~2" "$good" -- >/dev/null
+ran && rm -f "$marks"-* || problem 'the control ran no configured diff command'
+expect 'planted diff commands' review 0 '+	if len(args) == 1 && args[0] == "--help"'
+! ran || problem 'review ran a diff command from the repository config'
+rm "$repo/.git/info/attributes"
+git -C "$repo" config --unset diff.external
+git -C "$repo" config --remove-section diff.worker
 
 # The original record with another commit in it.
 forge() { jq --arg commit "$1" '.commit = $commit' "$scratch/green.json" > "$dir/artifacts/green.json"; }

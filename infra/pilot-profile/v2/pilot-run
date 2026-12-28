@@ -24,6 +24,8 @@ planner() {
     python3 -I -c 'import sys; sys.path.insert(0, "/opt/factory"); from planner.'"$module"' import main; main()' "$@"
 }
 batch() { python3 -I "$tools/pilot-batch" "$@"; }
+# Every `git -C DIR` here and in verification.sh: workers can write these repositories' config.
+git() { batch git "$@"; }
 is_batch() { jq -e '.kind == "batch"' "$dir/manifest.json" >/dev/null; }
 
 # refuse_exhausted PLAN_SHA256 TRIAL: stop unless this plan still has attempts, or TRIAL repeats it on purpose.
@@ -327,7 +329,8 @@ review() {
     commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
         fail "no passing green result"
     printf 'Verified commit: %s\nLocal review only; nothing was published.\n' "$commit"
-    git -C "$repo" --no-pager diff "$base" "$commit" --
+    # Attributes could name another diff command, and the config what it runs.
+    git -C "$repo" diff --no-ext-diff --no-textconv "$base" "$commit" --
 }
 
 # Authoritative workflow resolution for wait. Prints: open | pass | <non-pass outcome>

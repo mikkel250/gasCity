@@ -11,6 +11,8 @@
       verify-*.json beside the ledger, and print the approved chain only if all pass.
   pilot-batch report RUN_DIR
       Print every attempt and its verdict.
+  pilot-batch git -C DIR ARGUMENT...
+      Become Git in this repository, with batch-stage's protection from the config that workers can write.
 
 Exit 3 means the run's records are missing, damaged or do not hold up.
 """
@@ -263,9 +265,14 @@ def main(args):
             print(json.dumps(verify(Path(args[1]))))
         elif len(args) == 2 and args[0] == 'report':
             print('\n'.join(report(Path(args[1]))))
+        elif len(args) > 3 and args[:2] == ['git', '-C']:
+            try:
+                os.execvpe('git', args, batch_stage.git_env(args[2]))
+            except (OSError, ValueError, batch_stage.Infrastructure) as exc:
+                raise Invalid(f'cannot run Git in {args[2]}: {exc}') from None
         else:
             print('usage: pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS | chain RUN_DIR | verify RUN_DIR | '
-                  'report RUN_DIR', file=sys.stderr)
+                  'report RUN_DIR | git -C DIR ARGUMENT...', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)
