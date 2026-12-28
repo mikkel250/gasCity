@@ -65,6 +65,7 @@ def outlive_start(session):
     """Go on only when Gas City has finished starting this session, as a real worker does: it is still busy then.
 
     When a start finishes, Gas City 1.5.1 deletes a drain acknowledged before it, and may never stop the session.
+    Not for a case that sets hold-seat: from then on Gas City stops a session seconds after its bead closes, held or not.
     """
     deadline = monotonic() + 90
     while not json.loads(gc('bd', 'show', session, '--json'))[0]['metadata'].get('creation_complete_at'):
@@ -128,7 +129,8 @@ def main():
     if action == 'die':  # The session ends after the claim, before any submission.
         (tree / 'half-written.go').write_text('package main\n')
         return 0
-    outlive_start(session)
+    if not (CONTROL / 'hold-seat').exists():
+        outlive_start(session)
     if action == 'blocked':
         (tree / 'notes.txt').write_text('unfinished\n')
         gc('bd', 'update', name, '--set-metadata', 'factory.blocked=the criteria contradict each other')
