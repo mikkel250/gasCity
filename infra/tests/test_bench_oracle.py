@@ -11,6 +11,7 @@ as the public one.
 import contextlib
 from datetime import datetime, timedelta
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -30,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ORACLE = ROOT / 'infra/oracle'
 sys.path[:0] = [str(ROOT), str(ORACLE)]
 import bench  # noqa: E402
+import catalog  # noqa: E402
 from infra.reviewer.repro import SandboxError, command_sandbox  # noqa: E402
 
 DOCKER = os.getenv('BENCH_ORACLE_DOCKER') == '1'
@@ -1026,6 +1028,185 @@ class Budget(unittest.TestCase):
         self.assertEqual([builds(None, rm, signal.SIGTERM) for rm in ('fail', 'hang', 'ok')], ['interrupted'] * 3)
 
 
+class Reproductions(unittest.TestCase):
+    """The time `repro` has. Its caller kills it at a limit of its own, and then no container is removed."""
+
+    CALLER_SECONDS = inspect.signature(command_sandbox).parameters['timeout'].default
+
+    def setUp(self):
+        self.bundle = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'bundle'
+        self.bundle.touch()
+        ended = subprocess.Popen([sys.executable, '-c', 'pass'])
+        ended.wait()
+        self.leftover = json.dumps({'id': 'a' * 64, 'name': f'gascity-bench-{"b" * 32}', 'pid': str(ended.pid),
+                                    'created': '2026-01-01 00:00:00 +0000 UTC'}).encode()
+        handlers = {sig: signal.getsignal(sig) for sig in bench.STOP_SIGNALS}
+        self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in handlers.items()])
+
+    def main(self, *argv, cases=1):
+        """Run the command in this process. Returns its exit status and what it printed."""
+        entry = {'args': [], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
+        request = json.dumps({'schema': 1, 'cases': [{'id': f'F{number}', **entry} for number in range(cases)]})
+        with mock.patch.object(sys, 'stdin', io.TextIOWrapper(io.BytesIO(request.encode()))), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()):
+            status = bench.main(argv or ['repro', str(self.bundle), 'a' * 40, 'b' * 40])
+        return status, json.loads(stdout.getvalue())
+
+    def simulated(self, hanging=(), stage=None, cases=1, start=0):
+        """Run `repro` on a clock that only Docker moves. Returns its status, its verdict and the seconds it took.
+
+        A build's `docker start` takes `start` seconds, and so does a case. From one second before the
+        deadline, when `stage` begins, each call in `hanging` takes all the time it is given and does
+        not answer. Everything else answers at once. The code between this and Docker is the real one.
+        """
+        now, hangs = [1000.0], set()
+        built = hashlib.sha256(b'program').hexdigest().encode() + b'program'
+        state = json.dumps({'Status': 'exited', 'Error': '', 'ExitCode': 0, 'OOMKilled': False}).encode()
+
+        def reached(name, real):
+            def step(*args, **options):
+                if name == stage:
+                    now[0] = 1000.0 + bench.REPRO_SECONDS - 1
+                    hangs.update(hanging)
+                return real(*args, **options)
+            return step
+
+        def run(command, timeout, **_options):
+            if command[1] in hangs:
+                now[0] += timeout
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, {'ps': self.leftover, 'inspect': state}.get(command[1], b''), b'')
+
+        def bounded_output(_command, _stdin, seconds, _limit, timeout_reason, _limit_reason):
+            took = seconds if 'start' in hangs else min(start, seconds)
+            now[0] += took
+            if took == seconds:
+                raise bench.Refused(*timeout_reason)
+            return 0, built, b'c' * 40
+
+        class Create:  # the client of a case's `docker create`
+            def __init__(self, *_args, **_options):
+                self.ended = None if 'create' in hangs else 0
+
+            def wait(self, timeout=None):
+                if self.ended is None:
+                    now[0] += timeout
+                    raise subprocess.TimeoutExpired('docker create', timeout)
+                return self.ended
+
+            def poll(self):
+                return self.ended
+
+            def kill(self):
+                self.ended = -9
+
+        class Attached:
+            stdout = bench.ACCEPTED + b''.join(
+                line + hashlib.sha256(line).hexdigest().encode() + b'\n' for line in [json.dumps(result(b'')).encode() + b'\n'])
+
+            def __init__(self, *_args):
+                pass
+
+            def read(self, limit, until=None):
+                if 'start' in hangs:
+                    now[0] = limit
+                    return False
+                if until is None:
+                    now[0] = min(limit, now[0] + start)
+                return now[0] < limit
+
+            def status(self, _limit):
+                return 0
+
+            def close(self):
+                pass
+
+        real = {name: getattr(bench, name) for name in ('remove_leftovers', 'build_runner', 'build_tree', 'run_cases')}
+        with mock.patch.object(bench.time, 'monotonic', lambda: now[0]), \
+                mock.patch.multiple(subprocess, run=run, Popen=Create), \
+                mock.patch.object(catalog, 'bounded_output', bounded_output), \
+                mock.patch.multiple(bench, Attached=Attached, **{name: reached(name, step) for name, step in real.items()}):
+            status, verdict = self.main(cases=cases)
+        return status, verdict, now[0] - 1000.0
+
+    def test_a_run_that_takes_too_long_ends_itself_and_is_no_answer(self):
+        # Control: a Docker that answers, in time.
+        answered = {'schema': 1, 'results': {'F0': 'match', 'F1': 'match'}}
+        self.assertEqual(self.simulated(cases=2, start=1), (0, answered, 4))
+        # Nothing here hangs or reaches a limit of its own. It all adds up to more time than there is.
+        status, verdict, took = self.simulated(cases=30, start=20)
+        self.assertLess(took, self.CALLER_SECONDS)
+        self.assertEqual((status, verdict), (3, {'schema': 1, 'result': 'infra', 'reason': 'docker_timeout'}))
+
+    def test_whatever_hangs_at_the_deadline_the_cleanup_ends_before_the_caller_kills_it(self):
+        longest = 0
+        for stage, hanging, reason in (
+                ('remove_leftovers', ('ps',), 'docker_timeout'), ('remove_leftovers', ('rm',), 'docker_timeout'),
+                *((build, hanging, reason) for build in ('build_runner', 'build_tree') for hanging, reason in (
+                    (('start',), 'build_timeout'), (('create', 'rm'), 'cleanup_failed'),
+                    (('start', 'rm'), 'cleanup_failed'), (('inspect', 'rm'), 'cleanup_failed'))),
+                ('run_cases', ('start',), 'docker_timeout'), ('run_cases', ('start', 'rm'), 'cleanup_failed'),
+                ('run_cases', ('create', 'rm'), 'cleanup_failed')):
+            with self.subTest(stage=stage, hanging=hanging):
+                status, verdict, took = self.simulated(hanging, stage, cases=3)
+                self.assertEqual((status, verdict), (3, {'schema': 1, 'result': 'infra', 'reason': reason}))
+                self.assertLess(took, self.CALLER_SECONDS)
+                longest = max(longest, took)
+        # The longest leaves the half minute that the clock here does not show: Python's own start and end.
+        self.assertEqual(longest, self.CALLER_SECONDS - 30)
+
+    def test_the_time_allowed_follows_the_callers_limit(self):
+        self.assertEqual(bench.REPRO_CALLER_SECONDS, self.CALLER_SECONDS)
+
+    def test_only_repro_has_a_deadline_and_every_stage_has_the_same_one(self):
+        suite = self.bundle.with_name('suite.json')
+        suite.write_bytes(suite_bytes(case('one')))
+        suite.chmod(0o600)
+        given, real_write_request = [], bench.write_request
+
+        def write_request(cases, out, deadline=None):
+            given.append(deadline)
+            return real_write_request(cases, out, deadline)
+
+        def build_runner(deadline=None):
+            given.append(deadline)
+
+        def build_tree(*_args, deadline=None):
+            given.append(deadline)
+
+        def run_cases(_program, _runner, _framed, _frames, _cases, deadline=None):
+            given.append(deadline)
+            return ['pass'], []
+
+        with mock.patch.multiple(bench, write_request=write_request, build_runner=build_runner, build_tree=build_tree,
+                                 run_cases=run_cases, remove_leftovers=lambda: None), \
+                mock.patch.object(bench.time, 'monotonic', return_value=1000.0):
+            self.assertEqual(self.main(), (0, {'schema': 1, 'results': {'F0': 'match'}}))
+            self.assertEqual(given, [1000.0 + bench.REPRO_SECONDS] * 4)
+            given.clear()
+            self.assertEqual(self.main('score', '--suite-sha256', hashlib.sha256(suite.read_bytes()).hexdigest(),
+                                       str(self.bundle), str(suite), 'a' * 40, 'b' * 40)[0], 0)
+            self.assertEqual(given, [None] * 5)  # the frames, the runner, the candidate, its cases and the base
+
+    def test_a_build_that_failed_is_no_answer_once_the_time_has_run_out(self):
+        now = [1000.0]
+
+        def build_tree(*_args, **_options):
+            now[0] += took  # the compiler refused the candidate, and removing its container took until now
+            raise bench.Refused(reason, status)
+
+        # `fail` says that the candidate does not build. A container that may remain is reported at any time.
+        for took, reason, status, ends in (
+                (1, 'build_failed', 1, (1, 'fail', 'build_failed')),
+                (self.CALLER_SECONDS, 'build_failed', 1, (3, 'infra', 'docker_timeout')),
+                (self.CALLER_SECONDS, 'cleanup_failed', 3, (3, 'infra', 'cleanup_failed'))):
+            with self.subTest(took=took, reason=reason), mock.patch.object(bench.time, 'monotonic', lambda: now[0]), \
+                    mock.patch.multiple(bench, build_runner=lambda *_args: b'', build_tree=build_tree,
+                                        remove_leftovers=lambda: None):
+                exit_status, verdict = self.main()
+                self.assertEqual((exit_status, verdict['result'], verdict['reason']), ends)
+
+
 class Leftovers(unittest.TestCase):
     """What a run removes of what earlier runs left, with a stand-in for Docker that lists containers and logs removals."""
 
@@ -1146,7 +1327,7 @@ class Leftovers(unittest.TestCase):
         (temp / 'docker').chmod(0o700)
         (temp / 'bundle').touch()
         script = (f'import sys\nfrom unittest import mock\nsys.path.insert(0, {str(ORACLE)!r})\nimport bench\n'
-                  'with mock.patch.multiple(bench, build_runner=lambda: b"", build_tree=lambda *_: b"",\n'
+                  'with mock.patch.multiple(bench, build_runner=lambda *_: b"", build_tree=lambda *_, **_more: b"",\n'
                   '                         run_cases=lambda *_: (["pass"], [])):\n'
                   f'    raise SystemExit(bench.main(["repro", {str(temp / "bundle")!r}, "a" * 40, "b" * 40]))\n')
         entry = {'id': 'F1', 'args': [], 'stdin': '', 'exit': 0, 'stdout': '', 'stderr': ''}
@@ -1184,7 +1365,7 @@ class Leftovers(unittest.TestCase):
         def done(argv):
             did = []
 
-            def build_runner():
+            def build_runner(_deadline=None):
                 did.append('build')
                 raise bench.Refused('infra_error')
 

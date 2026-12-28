@@ -54,11 +54,19 @@ PROGRAM_USER = '65534:65534'
 # for the launcher to say it is starting the program: this long for each.
 START_SECONDS = 30
 DOCKER_SECONDS = 15  # for Docker to create a case container, or to describe one
-# Removing a case container is not part of any deadline: it has this long, whatever time the run has left.
+# Removing a case container is not cut short by any deadline: it has this long, whatever time the run has left.
 REMOVE_SECONDS = 30
 # For a `docker create` that did not answer in its time to answer after all, before the one removal
 # that follows. The two together are all the time a case's cleanup can take.
 RECONCILE_SECONDS = 30
+# `repro`'s caller (infra/reviewer/repro.py) kills it after this long, and nothing is cleaned up then. A test
+# holds the two together.
+REPRO_CALLER_SECONDS = 300
+# So `repro` has less: it gives up in time for the longest cleanup that can start at its deadline, which is that
+# of a case whose `docker create` did not answer, and for 30 seconds more, in which Python starts and ends.
+# The other steps that can outlast the deadline, remove_leftovers and the removal of a build container, take less,
+# and nothing starts after any of them: only one is ever added.
+REPRO_SECONDS = REPRO_CALLER_SECONDS - (RECONCILE_SECONDS + REMOVE_SECONDS) - 30
 # No case or build container lasts this long. One that has, and whose run still seems to be there, is reported.
 LEFTOVER_SECONDS = 3600
 # Between two looks at the caller's deadline while input is generated: this many lines or placeholders.
@@ -566,7 +574,7 @@ def case_container(frame, mount, timeout, deadline):
 
     `deadline` is the caller's own, on time.monotonic(). Every step takes its
     time from what is left of it, and none starts after it. Removing the
-    container is not counted: that has REMOVE_SECONDS whatever is left.
+    container is not cut short by it: that has REMOVE_SECONDS whatever is left.
     """
     name = f'gascity-bench-{uuid.uuid4().hex}'
     bind = io.StringIO()
@@ -894,6 +902,8 @@ def score(args, report):
 
 
 def repro(args, report):
+    # Its caller kills it at a limit of its own, so it stops by itself before that and removes what it made.
+    deadline = time.monotonic() + REPRO_SECONDS
     if not all(SHA.fullmatch(sha) for sha in (args.base, args.candidate)):
         raise Refused('invalid_sha')
     raw = sys.stdin.buffer.read(SUITE_LIMIT + 1)
@@ -908,11 +918,17 @@ def repro(args, report):
     except (OSError, ValueError):
         raise Refused('invalid_bundle') from None
     with bundle, tempfile.TemporaryFile() as request:
-        frames = write_request(cases, request)
+        frames = write_request(cases, request, deadline)
         remove_leftovers()
-        runner = build_runner()
-        program = build_tree(bundle, args.base, args.candidate, args.candidate, {}, 'tree')
-        outcomes, _ = run_cases(program, runner, request, frames, cases)
+        runner = build_runner(deadline)
+        try:
+            program = build_tree(bundle, args.base, args.candidate, args.candidate, {}, 'tree', deadline=deadline)
+        except Refused as exc:
+            # That the candidate does not build is an answer about it, and one that came too late does not count.
+            if exc.status == 1 and out_of_time(deadline):
+                raise CaseFailure('docker_timeout', 'deadline') from None
+            raise
+        outcomes, _ = run_cases(program, runner, request, frames, cases, deadline)
     # A case that never started is not an answer about the candidate, so there is none for the batch.
     if 'not_started' in outcomes:
         raise Refused('case_not_started')

@@ -61,7 +61,10 @@ prints one JSON report and exits 0 only if every named task is admitted.
 `--timeout` (default 1200 seconds) is for all of a task: preparing its trees with Git, building and testing them, and
 then the oracle's frames, builds and cases. Each step takes its limit from what is left. Past the deadline the task is
 refused as timed out, no further Git command, build or case container is started, and an answer that came after it
-does not count. Removing a container is not counted in that time, and a container that could not be removed is
+does not count. With `--sandbox host` the same holds for compiling `caserun` and for running it.
+
+Removing a container has a time limit of its own, which the deadline does not cut short. The task's clock runs on
+meanwhile, so a slow removal can make the task run out of time. A container that the oracle could not remove is
 reported as `cleanup_failed` whether or not the time has run out.
 
 ## Admission rules

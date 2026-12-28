@@ -146,7 +146,7 @@ class Sandbox(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.subprocess, 'run') as run:
             run.side_effect = [subprocess.TimeoutExpired('docker', 1), mock.Mock(returncode=0)]
             with self.assertRaisesRegex(admit.Problem, 'sandbox timed out'):
-                admit.run_sandbox(Path(temp), 'docker', 1)
+                admit.run_sandbox(Path(temp), 'docker', time.monotonic() + 600)
             start, cleanup = (call.args[0] for call in run.call_args_list)
             self.assertEqual(start[start.index('--network') + 1], 'none')
             self.assertIn('--read-only', start)
@@ -163,7 +163,7 @@ class Sandbox(unittest.TestCase):
                 with self.subTest(primary=primary, diagnostic=diagnostic), tempfile.TemporaryDirectory() as temp:
                     with mock.patch.object(admit.subprocess, 'run', side_effect=[start, cleanup]) as run:
                         with self.assertRaises(admit.Problem) as exc:
-                            admit.run_sandbox(Path(temp), 'docker', 1)
+                            admit.run_sandbox(Path(temp), 'docker', time.monotonic() + 600)
                     name = run.call_args.args[0][-1]
                     self.assertRegex(str(exc.exception), f'could not remove sandbox container {name}: {diagnostic}')
                     if primary:
@@ -177,10 +177,60 @@ class Sandbox(unittest.TestCase):
                     process = popen.return_value.__enter__.return_value
                     process.communicate.side_effect = failure
                     with self.assertRaises(expected):
-                        admit.run_sandbox(Path(temp), 'host', 1)
+                        admit.run_sandbox(Path(temp), 'host', time.monotonic() + 600)
                     process.terminate.assert_called_once_with()
                     process.wait.assert_called_once_with(timeout=5)
                     process.kill.assert_not_called()
+
+    def host(self, seconds, compiling=0, running=0):
+        """Run a job on the host with `seconds` left of the task's time. Compiling caserun and running it take as
+        long as they are said to, or are cut off. Leaves the time each was allowed in self.allowed."""
+        clock, self.allowed = Clock(), []
+
+        def step(what, takes, allowed):
+            self.allowed.append((what, allowed))
+            clock.now += min(takes, allowed)
+            if takes > allowed:
+                raise subprocess.TimeoutExpired(what, allowed)
+
+        def communicate(timeout):
+            step('caserun', running, timeout)
+            clock.now += self.slow_exit
+            return b'{"tree": "seed"}\n', None
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.time, 'monotonic', clock), \
+                mock.patch.object(admit.subprocess, 'run', lambda *_args, timeout, **_more: step('go', compiling, timeout)), \
+                mock.patch.object(admit.subprocess, 'Popen') as popen:
+            process = popen.return_value.__enter__.return_value
+            process.communicate.side_effect, process.returncode = communicate, 0
+            return admit.run_sandbox(Path(temp), 'host', clock.now + seconds)
+
+    slow_exit = 0
+
+    def test_the_host_sandbox_takes_its_time_from_what_is_left_of_the_tasks(self):
+        self.assertEqual(self.host(100, compiling=40, running=59), {'seed': {'tree': 'seed'}})
+        self.assertEqual(self.allowed, [('go', 100), ('caserun', 60)])
+        # With more than that left, compiling still gets five minutes at most.
+        self.host(1000)
+        self.assertEqual(self.allowed, [('go', 300), ('caserun', 1000)])
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.host(1000, compiling=301)
+
+    def test_the_host_sandbox_starts_nothing_and_takes_no_result_after_the_tasks_time(self):
+        for seconds, compiling, running, problem, ran in (
+                (0, 0, 0, 'timed out before the sandbox started', []),
+                (100, 101, 0, 'timed out before the sandbox compiled caserun', ['go']),
+                (100, 100, 0, 'timed out before the sandbox ran caserun', ['go']),
+                (100, 40, 61, 'sandbox timed out', ['go', 'caserun'])):
+            with self.subTest(problem=problem):
+                with self.assertRaisesRegex(admit.Problem, f'^{problem}$'):
+                    self.host(seconds, compiling, running)
+                self.assertEqual([what for what, _ in self.allowed], ran)
+        # A whole result, and the task's time ran out as it came.
+        self.slow_exit = 1
+        with self.assertRaisesRegex(admit.Problem, '^timed out before the sandbox finished$'):
+            self.host(100, compiling=40, running=59)
+        self.assertEqual(self.host(101, compiling=40, running=59), {'seed': {'tree': 'seed'}})
 
 
 class Oracle(unittest.TestCase):
@@ -312,6 +362,23 @@ class Rules(unittest.TestCase):
         clock = Clock()
         with mock.patch.object(admit.time, 'monotonic', clock):
             self.assertTrue(self.admit('D7', seed={'passes': True, 'peak_kib': 200 * 1024})['admitted'])
+
+    def test_the_host_sandbox_gets_the_deadline_of_the_whole_task(self):
+        clock, given, real_make_tree = Clock(), [], admit.make_tree
+
+        def make_tree(*args):
+            clock.now += 10
+            real_make_tree(*args)
+
+        def run_host(_job_dir, deadline):
+            given.append(deadline)
+            raise admit.Problem('stopped here')
+
+        with mock.patch.multiple(admit, make_tree=make_tree, run_host=run_host), \
+                mock.patch.object(admit.time, 'monotonic', clock), self.assertRaisesRegex(admit.Problem, 'stopped here'):
+            started = clock.now
+            admit.admit(DEV / 'D1', 'host', 600)
+        self.assertEqual(given, [started + 600])
 
     def test_each_broken_rule_is_refused(self):
         for rule, broken in (

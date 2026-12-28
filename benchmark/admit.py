@@ -34,6 +34,7 @@ ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 SPEC_CONFLICT = 'spec-conflict'
 GIT_SECONDS = 60
+HOST_BUILD_SECONDS = 300  # for `--sandbox host` to compile caserun
 GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'PATH': os.environ.get('PATH', '')}
 COMMIT_ENV = {**GIT_ENV, **{f'GIT_{who}_{what}': value for who in ('AUTHOR', 'COMMITTER') for what, value in (
     ('NAME', 'admit'), ('EMAIL', 'admit@example.invalid'), ('DATE', '2026-01-01T00:00:00Z'))}}
@@ -173,10 +174,17 @@ def make_tree(target, patches, deadline=None):
             raise Problem(f'{patch.name} does not apply')
 
 
-def run_host(job_dir, timeout):
+def run_host(job_dir, deadline):
+    """Compile caserun and run the job with it. Both take their time from what is left before `deadline`."""
     runner = job_dir / 'caserun'
-    subprocess.run(['go', 'build', '-o', str(runner), str(job_dir / 'caserun.go')], check=True, timeout=300,
-                   env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'})
+    try:
+        subprocess.run(['go', 'build', '-o', str(runner), str(job_dir / 'caserun.go')], check=True,
+                       timeout=seconds_left(deadline, 'the sandbox started', HOST_BUILD_SECONDS),
+                       env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'})
+    except subprocess.TimeoutExpired:
+        seconds_left(deadline, 'the sandbox compiled caserun')
+        raise
+    timeout = seconds_left(deadline, 'the sandbox ran caserun')
     with subprocess.Popen([str(runner), str(job_dir)], stdout=subprocess.PIPE) as process:
         try:
             stdout, _ = process.communicate(timeout=timeout)
@@ -190,6 +198,7 @@ def run_host(job_dir, timeout):
             if isinstance(exc, KeyboardInterrupt):
                 raise
             raise Problem('sandbox timed out') from None
+        seconds_left(deadline, 'the sandbox finished')  # a result that came after the deadline does not count
         if process.returncode:
             raise Problem(f'sandbox failed with status {process.returncode}')
         return stdout
@@ -246,9 +255,12 @@ def run_docker(job_dir, timeout):
                 raise Problem(cleanup)
 
 
-def run_sandbox(job_dir, sandbox, timeout):
-    """Run the job and return the runner's result for each tree."""
-    stdout = run_host(job_dir, timeout) if sandbox == 'host' else run_docker(job_dir, timeout)
+def run_sandbox(job_dir, sandbox, deadline):
+    """Run the job before `deadline`, the task's, and return the runner's result for each tree."""
+    if sandbox == 'host':
+        stdout = run_host(job_dir, deadline)
+    else:
+        stdout = run_docker(job_dir, seconds_left(deadline, 'the sandbox started'))
     trees = {}
     for line in stdout.splitlines():
         tree = json.loads(line)
@@ -360,7 +372,9 @@ def admit(task_dir, sandbox, timeout):
     """Return the report for one task package.
 
     `timeout` is for all of it: preparing the trees, the sandbox and then the oracle. Each step
-    takes its time from what is left. Removing a container is not counted in it.
+    takes its time from what is left. Removing a container has a time limit of its own, which the
+    deadline does not cut short, but the task's clock runs on meanwhile: a slow removal can make
+    the task run out of time.
     """
     problems, rules = [], {}
     deadline = time.monotonic() + timeout
@@ -417,7 +431,7 @@ def admit(task_dir, sandbox, timeout):
         names = ['seed', 'reference', *(f'wrong-{patch.stem}' for patch in wrong)]
         (job / 'job.json').write_text(json.dumps(
             {'trees': [{'name': name, 'tests': True} for name in names], 'cases': job_cases}))
-        trees = run_sandbox(job, sandbox, seconds_left(deadline, 'the sandbox started'))
+        trees = run_sandbox(job, sandbox, deadline)
         if set(trees) != set(names):
             raise Problem('sandbox did not report every tree')
         for name in names:

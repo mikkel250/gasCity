@@ -424,10 +424,11 @@ caller's own time ran out. That is for the operator. Admission prints it, and li
 holds it: `score` and `repro` print what they printed before, and for a suite outside `benchmark/dev` that is no
 reason at all.
 
-A caller with a deadline of its own, which is admission, gives it to every step: making the frames, both kinds of
-build, and each create, start, launch and case. Each takes its limit from what is left, none starts after it, and an
-answer that arrives after it does not count. Removing a container is outside that time: whatever is left, a case's
-container has 30 seconds for it, and a build's has 15.
+Admission and [`repro`](#reviewer-reproductions) have a deadline, `score` has none. The deadline applies to every
+step: making the frames, both kinds of build, and each create, start, launch and case. Each takes its limit from what
+is left, none starts after it, and an answer that arrives after it does not count. Removing a container is not cut
+short by it: whatever is left, a case's container has 30 seconds for it, and a build's has 15. The clock runs on
+meanwhile, so a slow removal leaves less time for the steps that follow.
 
 One container per case costs about 0.3 seconds a case on the development machine: 59 seconds for a suite of 200
 trivial cases, against under a second when one container ran them all.
@@ -460,6 +461,19 @@ A case whose program could not be started is not an answer about the candidate: 
 ```sh
 python3 -I infra/oracle/bench.py repro "$bundle" "$trusted_base_sha" "$candidate_sha" < request.json
 ```
+
+The adapter kills the command after 300 seconds, and a killed command removes nothing. So `repro` has a deadline of
+210 seconds for the whole request, and ends by itself as `infra` when that has passed, usually with `docker_timeout`
+or `build_timeout`. The other 90 seconds are:
+
+| Seconds | For |
+|---|---|
+| 60 | the longest cleanup that can start at the deadline: 30 for a case's `docker create` to answer after all, and 30 for the removal |
+| 30 | Python's own start and end, on a busy host |
+
+Only one cleanup can run past the deadline, because nothing starts after it. The others are shorter: removing what
+earlier runs left takes 30 seconds at most, and removing a build's container 15. A test fails if the adapter's limit
+and `REPRO_CALLER_SECONDS` in `bench.py` differ. A request with many slow cases can run out of time: send fewer.
 
 ### Admission
 
