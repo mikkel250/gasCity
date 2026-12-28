@@ -405,11 +405,12 @@ So a create that failed, followed by a removal that found nothing, is reported a
 `cleanup_failed`, and its container can still appear. That is a [known limit](#a-container-that-appears-late).
 
 Before it first asks Docker for anything, every `score`, `repro` and Docker admission run removes the case and build
-containers that earlier runs left. Each such container is labelled with the process that made it
-(`org.gascity.oracle.pid`), and one is removed only if no process has that number any more. A container whose process
-exists is never touched: it belongs to a run that is going on, here or in another checkout. Any container can carry
-that label with any text in it, so Docker lists it as JSON, a label that isn't a plain process number is passed over,
-and a container is removed by its full ID. This takes 30 seconds at most and changes no verdict: when they are used up
+containers that earlier runs left, and the sandbox in which admission builds and tests a task's trees, which is named
+as a case container is. Each such container is labelled with the process that made it (`org.gascity.oracle.pid`), and
+one is removed only if no process has that number any more. A container whose process exists is never touched: it
+belongs to a run that is going on, here or in another checkout. Any container can carry that label with any text in
+it, so Docker lists it as JSON, a label that isn't a plain process number is passed over, and a container is removed
+by its full ID. This takes 30 seconds at most and changes no verdict: when they are used up
 no removal is started. What it could not list or remove, it names on stderr, if stderr can be written. It relies on
 every oracle run that uses this Docker being a process of this host: do not run the oracle against one Docker from
 two machines, or from inside a container with process numbers of its own.
@@ -497,8 +498,8 @@ content travels on stdin and is in no container's configuration, command line or
 that print a suite, a frame or a task's trees to find a fault. A failure that needs the content to explain it is
 reproduced with a synthetic suite.
 
-Two commands serve most of them. The first lists every case and build container on this Docker with the process
-that made it. The second shows what Docker did for one run's containers, by that run's process number:
+Two commands serve most of them. The first lists every case, build and admission sandbox container on this Docker with
+the process that made it. The second shows what Docker did for one run's containers, by that run's process number:
 
 ```sh
 docker ps -a --filter label=org.gascity.oracle.pid \
@@ -515,9 +516,9 @@ and `exec_die` (the launcher), `die` with the first process's exit status, and `
 #### A container that appears late
 
 - **Symptom.** A run ended as `cleanup_failed`, or admission printed `infra_error at create`, `docker_timeout at
-  create` or `cleanup_failed at remove`. Some time later the first command lists a `gascity-bench-…` or
-  `gascity-oracle-…` container, usually `Created`, that no run is using. Docker made it after the run had stopped
-  waiting for it.
+  create`, `cleanup_failed at remove` or `sandbox timed out`. Some time later the first command lists a
+  `gascity-bench-…` or `gascity-oracle-…` container, usually `Created`, that no run is using. Docker made it after
+  the run had stopped waiting for it.
 - **Confirm.** Take the process number from the listing and run `ps -o pid=,lstart=,command= -p "$pid"`. No output:
   the run has ended and the container is left over. A process that is not an oracle run, or that started after the
   container was created, has that number by chance, and the container is left over all the same.
@@ -557,9 +558,9 @@ and `exec_die` (the launcher), `die` with the first process's exit status, and `
 #### `admit.py` was killed and left a container
 
 - **Symptom.** `admit.py` was ended from outside, by `timeout`, a closed terminal or `kill`: it has no handler for
-  those signals, and nothing in it runs afterwards. A case or build container of its last step is still there, and
-  so are its directories `gascity-bench-…` and `gascity-bench-git-…` in the temporary directory. `bench.py` does
-  handle those signals and removes its container. No run of either can do anything about `kill -9`.
+  those signals, and nothing in it runs afterwards. The container of its last step is still there, and so are its
+  directories `gascity-bench-…` and `gascity-bench-git-…` in the temporary directory. `bench.py` does handle those
+  signals and removes its container. No run of either can do anything about `kill -9`.
 - **Confirm.** The first command lists the container with that `admit.py`'s process number, and `ps -p "$pid"` finds
   no such process.
 - **Do.** The next oracle run removes the container, or `docker rm -f "$name"` does. Nothing removes the

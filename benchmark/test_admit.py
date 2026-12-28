@@ -1,9 +1,10 @@
 """Checks on the admission script and on the committed task packages.
 
-Run with `python3 -m unittest benchmark/test_admit.py`. No Docker, no network and no Go build: the sandbox and the
-oracle's containers are replaced by fakes. The five admission rules against real builds are proved by `admit.py`
+Run with `python3 -m unittest benchmark/test_admit.py`. No Docker, no network and no Go build: the sandbox, the
+compiler and the oracle's containers are replaced by fakes. The five admission rules against real builds are proved by `admit.py`
 itself, and the oracle that judges the cases by infra/tests/test_bench_oracle.py.
 """
+import contextlib
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -157,6 +159,7 @@ class Sandbox(unittest.TestCase):
     def docker(self, seconds, packing=0, running=0):
         """Run a job in a fake container with `seconds` left of the task's time. Returns the timeout it was given."""
         clock, given = Clock(), []
+        self.packed = False
 
         def run(argv, *, timeout, **_more):
             if argv[1] == 'run':
@@ -165,6 +168,7 @@ class Sandbox(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=b'{"tree": "seed"}\n')
 
         def add(*_args, **_more):
+            self.packed = True
             clock.now += packing
 
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.time, 'monotonic', clock), \
@@ -182,7 +186,39 @@ class Sandbox(unittest.TestCase):
             with self.subTest(problem=problem):
                 with self.assertRaisesRegex(admit.Problem, f'^{problem}$'):
                     self.docker(100, packing, running)
-                self.assertEqual(self.given, given)
+                self.assertEqual((self.given, self.packed), (given, True))
+
+    def test_the_docker_sandbox_packs_nothing_after_the_tasks_time(self):
+        with self.assertRaisesRegex(admit.Problem, '^timed out before the sandbox started$'):
+            self.docker(0)
+        self.assertEqual((self.given, self.packed), ([], False))
+
+    def test_a_container_docker_makes_after_its_removal_is_found_by_a_later_sweep(self):
+        # Docker takes the request, the client is cut off, and the removal finds nothing. Then the container appears.
+        docker, removed = [], []
+
+        def run(argv, **_more):
+            if argv[1] == 'run':
+                docker.append({'id': 'a' * 64, 'name': argv[argv.index('--name') + 1], 'created': '',
+                               'pid': dict(label.split('=') for flag, label in zip(argv, argv[1:]) if flag == '--label')
+                               .get('org.gascity.oracle.pid')})
+                raise subprocess.TimeoutExpired('docker', 1)
+            if argv[1] == 'ps':  # Docker's filter is on the label
+                return mock.Mock(stdout=b''.join(json.dumps(one).encode() + b'\n' for one in docker if one['pid']))
+            removed.append(argv[-1])
+            return mock.Mock(returncode=0, stderr=b'')
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.subprocess, 'run', run), \
+                redirect_stderr(StringIO()):
+            with self.assertRaisesRegex(admit.Problem, '^sandbox timed out$'):
+                admit.run_sandbox(Path(temp), 'docker', time.monotonic() + 600)
+            self.assertEqual(removed, [docker[0]['name']])
+            admit.bench.remove_leftovers()  # its owner, this process, is there
+            self.assertEqual(len(removed), 1)
+            with mock.patch.object(admit.bench.os, 'kill', side_effect=ProcessLookupError) as asked:
+                admit.bench.remove_leftovers()
+        asked.assert_called_once_with(os.getpid(), 0)
+        self.assertEqual(removed[1:], ['a' * 64])
 
     def test_cleanup_failure_preserves_the_primary_docker_failure(self):
         for start, primary in ((subprocess.TimeoutExpired('docker', 1), 'sandbox timed out'),
@@ -203,7 +239,8 @@ class Sandbox(unittest.TestCase):
         for failure, expected in ((subprocess.TimeoutExpired('caserun', 1), admit.Problem),
                                   (KeyboardInterrupt(), KeyboardInterrupt)):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
-                with mock.patch.object(admit.subprocess, 'run'), mock.patch.object(admit.subprocess, 'Popen') as popen:
+                with mock.patch.object(admit, 'compile_caserun'), \
+                        mock.patch.object(admit.subprocess, 'Popen') as popen:
                     process = popen.return_value.__enter__.return_value
                     process.communicate.side_effect = failure
                     with self.assertRaises(expected):
@@ -212,9 +249,10 @@ class Sandbox(unittest.TestCase):
                     process.wait.assert_called_once_with(timeout=5)
                     process.kill.assert_not_called()
 
-    def host(self, seconds, compiling=0, running=0):
-        """Run a job on the host with `seconds` left of the task's time. Compiling caserun and running it take as
-        long as they are said to, or are cut off. Leaves the time each was allowed in self.allowed."""
+    def host(self, seconds, compiling=0, running=0, status=0):
+        """Run a job on the host with `seconds` left of the task's time. Compiling caserun, which ends with
+        `status`, and running it take as long as they are said to, or are cut off. Leaves the time each was
+        allowed in self.allowed."""
         clock, self.allowed = Clock(), []
 
         def step(what, takes, allowed):
@@ -228,14 +266,90 @@ class Sandbox(unittest.TestCase):
             clock.now += self.slow_exit
             return b'{"tree": "seed"}\n', None
 
+        def wait(timeout):
+            step('go', compiling, timeout)
+            return status
+
+        compiler, caserun = mock.Mock(), mock.MagicMock()
+        compiler.wait.side_effect = wait
+        process = caserun.__enter__.return_value
+        process.communicate.side_effect, process.returncode = communicate, 0
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.time, 'monotonic', clock), \
-                mock.patch.object(admit.subprocess, 'run', lambda *_args, timeout, **_more: step('go', compiling, timeout)), \
-                mock.patch.object(admit.subprocess, 'Popen') as popen:
-            process = popen.return_value.__enter__.return_value
-            process.communicate.side_effect, process.returncode = communicate, 0
+                mock.patch.object(admit, 'compiler_cleanup_problem', lambda _process: self.compiler_left), \
+                mock.patch.object(admit.subprocess, 'Popen', side_effect=[compiler, caserun]):
             return admit.run_sandbox(Path(temp), 'host', clock.now + seconds)
 
     slow_exit = 0
+    compiler_left = None
+
+    def test_a_compiler_error_after_the_tasks_time_is_the_timeout(self):
+        with self.assertRaisesRegex(admit.Problem, '^timed out before the sandbox compiled caserun$'):
+            self.host(100, compiling=100, status=1)
+        with self.assertRaisesRegex(subprocess.CalledProcessError, 'returned non-zero exit status 1'):
+            self.host(100, compiling=99, status=1)
+
+    def test_a_compiler_that_may_remain_is_reported_with_the_timeout(self):
+        self.compiler_left = 'could not end it'
+        with self.assertRaisesRegex(admit.Problem, '^timed out before the sandbox compiled caserun; could not end it$'):
+            self.host(100, compiling=101)
+
+    def test_a_compile_that_is_cut_off_leaves_no_process_and_no_scratch_files(self):
+        # A compiler as Go's is: a driver that waits for a child, which writes where Go puts its scratch files.
+        child = 'echo $$ >> "$PIDS"; while :; do echo work >> "$SCRATCH/object"; sleep 0.02; done'
+        driver = ('#!/bin/sh\necho $$ >> "$PIDS"\nexport SCRATCH="${GOTMPDIR:-$TMPDIR}/go-build1"\nmkdir "$SCRATCH"\n'
+                  f"/bin/sh -c '{child}' &\nwait\n")
+        real_wait = subprocess.Popen.wait
+        for failure, expected in ((None, admit.Problem), (KeyboardInterrupt(), KeyboardInterrupt)):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as temp:
+                system, pids, tools = (Path(temp) / name for name in ('system', 'pids', 'tools'))
+                system.mkdir()
+                tools.mkdir()
+                pids.touch()
+                (tools / 'go').write_text(driver)
+                (tools / 'go').chmod(0o700)
+
+                def wait(process, timeout=None):
+                    """Cut the compile off once its child is writing."""
+                    if timeout is None or timeout < admit.HOST_BUILD_SECONDS - 60:
+                        return real_wait(process, timeout)
+                    ends = time.monotonic() + 60
+                    while not list(Path(temp).glob('**/object')):
+                        self.assertLess(time.monotonic(), ends)
+                        time.sleep(0.01)
+                    if failure:
+                        raise failure
+                    return real_wait(process, 0.01)
+
+                def stop_all():
+                    for pid in pids.read_text().split():
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(int(pid), signal.SIGKILL)
+
+                try:
+                    with mock.patch.dict(os.environ, PATH=f'{tools}{os.pathsep}{os.environ["PATH"]}', PIDS=str(pids),
+                                         TMPDIR=str(system)), \
+                            mock.patch.object(admit.subprocess.Popen, 'wait', wait), self.assertRaises(expected):
+                        os.environ.pop('GOTMPDIR', None)
+                        with tempfile.TemporaryDirectory(dir=temp) as job:  # the task's own, as admit() makes it
+                            admit.run_sandbox(Path(job), 'host', time.monotonic() + 600)
+                    started = [int(pid) for pid in pids.read_text().split()]
+                    self.assertEqual(len(started), 2)
+                    for pid in started:
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(pid, 0)
+                    self.assertEqual(sorted(path.name for path in Path(temp).rglob('*')), ['go', 'pids', 'system', 'tools'])
+                finally:
+                    stop_all()
+
+    def test_caserun_builds_the_trees_with_the_tasks_own_scratch_directory(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit, 'compile_caserun') as compiling, \
+                mock.patch.object(admit.subprocess, 'Popen') as popen:
+            process = popen.return_value.__enter__.return_value
+            process.communicate.return_value, process.returncode = (b'', None), 0
+            admit.run_sandbox(Path(temp), 'host', time.monotonic() + 600)
+            scratch = popen.call_args.kwargs['env']['GOTMPDIR']
+            self.assertEqual(compiling.call_args.args[2]['GOTMPDIR'], scratch)
+            self.assertEqual((Path(scratch).parent, Path(scratch).is_dir()), (Path(temp), True))
 
     def test_the_host_sandbox_takes_its_time_from_what_is_left_of_the_tasks(self):
         self.assertEqual(self.host(100, compiling=40, running=59), {'seed': {'tree': 'seed'}})
@@ -340,7 +454,8 @@ class Rules(unittest.TestCase):
 
     def admit(self, name, root=DEV, **broken):
         """broken maps a tree name (or 'wrong' for every wrong solution) to fields that override its result."""
-        cases = json.loads((root / name / 'suite.json').read_text())['cases']
+        suite = root / name / 'suite.json'
+        cases = json.loads(suite.read_text())['cases'] if suite.exists() else []
 
         def result(case, passes, override):
             streams = {stream: dict(zip(('sha256', 'bytes'), admit.expected_stream(case, stream)))
@@ -352,8 +467,8 @@ class Rules(unittest.TestCase):
                     'exit': case['exit'] if passes else case['exit'] + 1,
                     'peak_kib': override.get('peak_kib', 1), **streams}
 
-        def sandbox(job_dir, _sandbox, _timeout):
-            trees = {}
+        def sandbox(job_dir, _deadline):
+            trees = []
             for tree in json.loads((job_dir / 'job.json').read_text())['trees']:
                 label = tree['name']
                 defaults = broken.get('wrong', {}) if label.startswith('wrong-') else {}
@@ -365,11 +480,11 @@ class Rules(unittest.TestCase):
                     fields = {**override, **override.get('cases', {}).get(case['id'], {})}
                     if not fields.get('omit'):
                         outcomes.append(result(case, fields.get('passes', label == 'reference'), fields))
-                trees[label] = {'tree': label, 'built': override.get('built', True), 'tests': override.get('tests', True),
-                                'cases': outcomes, 'failed': override.get('failed_command')}
-            return trees
+                trees.append({'tree': label, 'built': override.get('built', True), 'tests': override.get('tests', True),
+                              'cases': outcomes, 'failed': override.get('failed_command')})
+            return b''.join(json.dumps(tree).encode() + b'\n' for tree in trees)
 
-        with mock.patch.object(admit, 'run_sandbox', sandbox):
+        with mock.patch.object(admit, 'run_host', sandbox):
             return admit.admit(root / name, 'host', 600)
 
     def test_a_sound_package_is_admitted(self):
@@ -409,6 +524,32 @@ class Rules(unittest.TestCase):
             started = clock.now
             admit.admit(DEV / 'D1', 'host', 600)
         self.assertEqual(given, [started + 600])
+
+    def test_a_report_that_came_after_the_tasks_time_does_not_count(self):
+        clock = Clock()
+
+        def slow(step, seconds, counts=lambda _args: True):
+            def taking(*args, **options):
+                done = step(*args, **options)
+                if counts(args):
+                    clock.now += seconds
+                return done
+            return taking
+
+        def read_tree(data):
+            return isinstance(data[0], bytes) and data[0].startswith(b'{"tree"')
+
+        # The time runs out as the sandbox's answer is read, in the final rules, and as a conflict task is checked.
+        for name, module, step, *counts in (('D2', json, 'loads', read_tree), ('D2', admit, 'failed_cases'),
+                                            ('D10', admit, 'git_tree')):
+            for seconds in (1, 600):
+                with self.subTest(step=step, seconds=seconds), mock.patch.object(admit.time, 'monotonic', clock), \
+                        mock.patch.object(module, step, slow(getattr(module, step), seconds, *counts)):
+                    if seconds == 1:
+                        self.assertTrue(self.admit(name)['admitted'])
+                    else:
+                        with self.assertRaisesRegex(admit.Problem, '^timed out before the rules were checked$'):
+                            self.admit(name)
 
     def test_each_broken_rule_is_refused(self):
         for rule, broken in (

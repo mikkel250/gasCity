@@ -67,7 +67,8 @@ REPRO_CALLER_SECONDS = 300
 # The other steps that can outlast the deadline, remove_leftovers and the removal of a build container, take less,
 # and nothing starts after any of them: only one is ever added.
 REPRO_SECONDS = REPRO_CALLER_SECONDS - (RECONCILE_SECONDS + REMOVE_SECONDS) - 30
-# No case or build container lasts this long. One that has, and whose run still seems to be there, is reported.
+# No case or build container lasts this long, nor does admission's sandbox unless its --timeout is longer. One that
+# has, and whose run still seems to be there, is reported.
 LEFTOVER_SECONDS = 3600
 # Between two looks at the caller's deadline while input is generated: this many lines or placeholders.
 GENERATOR_STEPS = 4096
@@ -86,7 +87,8 @@ DEFAULT_TIMEOUT = 10
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 # A container as the search for leftovers lists it, one JSON object to a line. Any container can carry
 # the label, with any text in it, so Docker quotes each value and each must be exactly as described here:
-# a case container of this file's or a build container of catalog.py's, and the process that made it.
+# a case container of this file's, a build container of catalog.py's or the sandbox of benchmark/admit.py,
+# which is named as a case container is, and the process that made it.
 LISTING = ('{"id":{{json .ID}},"name":{{json .Names}},"pid":{{json (.Label "org.gascity.oracle.pid")}},'
            '"created":{{json .CreatedAt}}}')
 LEFTOVER = {'id': re.compile(r'[0-9a-f]{64}'), 'name': re.compile(r'gascity-(?:bench|oracle)-[0-9a-f]{32}'),
@@ -483,7 +485,7 @@ def remove_container(name, creating=None):
 
 
 def remove_leftovers():
-    """Remove the case and build containers that oracle runs which have ended left on this Docker.
+    """Remove the containers that oracle and admission runs which have ended left on this Docker.
 
     Every such container is labelled with the process that made it, and runs share one Docker. A
     container whose process is gone is removed. One whose process is there is a running oracle's
@@ -917,24 +919,29 @@ def repro(args, report):
         bundle = open_regular(args.bundle)
     except (OSError, ValueError):
         raise Refused('invalid_bundle') from None
-    with bundle, tempfile.TemporaryFile() as request:
-        frames = write_request(cases, request, deadline)
-        remove_leftovers()
-        runner = build_runner(deadline)
-        try:
+    try:
+        with bundle, tempfile.TemporaryFile() as request:
+            frames = write_request(cases, request, deadline)
+            if out_of_time(deadline):
+                raise CaseFailure('docker_timeout', 'deadline')
+            remove_leftovers()
+            runner = build_runner(deadline)
             program = build_tree(bundle, args.base, args.candidate, args.candidate, {}, 'tree', deadline=deadline)
-        except Refused as exc:
-            # That the candidate does not build is an answer about it, and one that came too late does not count.
-            if exc.status == 1 and out_of_time(deadline):
-                raise CaseFailure('docker_timeout', 'deadline') from None
-            raise
-        outcomes, _ = run_cases(program, runner, request, frames, cases, deadline)
+            outcomes, _ = run_cases(program, runner, request, frames, cases, deadline)
+    except Refused as exc:
+        # That the candidate does not build is an answer about it, and one that came too late does not count.
+        if exc.status == 1 and out_of_time(deadline):
+            raise CaseFailure('docker_timeout', 'deadline') from None
+        raise
     # A case that never started is not an answer about the candidate, so there is none for the batch.
     if 'not_started' in outcomes:
         raise Refused('case_not_started')
     # Only the exact stated exit status and output is a match. A timeout or a kill is not.
-    report.detail['results'] = {case['id']: 'match' if result == 'pass' else 'differ'
-                                for case, result in zip(cases, outcomes, strict=True)}
+    results = {case['id']: 'match' if result == 'pass' else 'differ'
+               for case, result in zip(cases, outcomes, strict=True)}
+    if out_of_time(deadline):  # closing the files took time too
+        raise CaseFailure('docker_timeout', 'deadline')
+    report.detail['results'] = results
 
 
 def ignore_signal(_signum, _frame):

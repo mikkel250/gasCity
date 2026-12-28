@@ -11,7 +11,6 @@ as the public one.
 import contextlib
 from datetime import datetime, timedelta
 import hashlib
-import inspect
 import io
 import json
 import os
@@ -1028,17 +1027,24 @@ class Budget(unittest.TestCase):
         self.assertEqual([builds(None, rm, signal.SIGTERM) for rm in ('fail', 'hang', 'ok')], ['interrupted'] * 3)
 
 
+def reviewer_seconds():
+    """The time the reviewer's adapter gives its command before it kills it."""
+    answer = subprocess.CompletedProcess([], 0, b'{"schema": 1, "results": {}}')
+    with mock.patch.object(subprocess, 'run', return_value=answer) as run:
+        command_sandbox(['repro'])([])
+    return run.call_args.kwargs['timeout']
+
+
 class Reproductions(unittest.TestCase):
     """The time `repro` has. Its caller kills it at a limit of its own, and then no container is removed."""
 
-    CALLER_SECONDS = inspect.signature(command_sandbox).parameters['timeout'].default
+    CALLER_SECONDS = reviewer_seconds()
 
     def setUp(self):
         self.bundle = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'bundle'
         self.bundle.touch()
-        ended = subprocess.Popen([sys.executable, '-c', 'pass'])
-        ended.wait()
-        self.leftover = json.dumps({'id': 'a' * 64, 'name': f'gascity-bench-{"b" * 32}', 'pid': str(ended.pid),
+        # Its number is that of a process that is there. `simulated` says that its owner has ended.
+        self.leftover = json.dumps({'id': 'a' * 64, 'name': f'gascity-bench-{"b" * 32}', 'pid': str(os.getpid()),
                                     'created': '2026-01-01 00:00:00 +0000 UTC'}).encode()
         handlers = {sig: signal.getsignal(sig) for sig in bench.STOP_SIGNALS}
         self.addCleanup(lambda: [signal.signal(sig, handler) for sig, handler in handlers.items()])
@@ -1124,6 +1130,7 @@ class Reproductions(unittest.TestCase):
         real = {name: getattr(bench, name) for name in ('remove_leftovers', 'build_runner', 'build_tree', 'run_cases')}
         with mock.patch.object(bench.time, 'monotonic', lambda: now[0]), \
                 mock.patch.multiple(subprocess, run=run, Popen=Create), \
+                mock.patch.object(bench.os, 'kill', side_effect=ProcessLookupError), \
                 mock.patch.object(catalog, 'bounded_output', bounded_output), \
                 mock.patch.multiple(bench, Attached=Attached, **{name: reached(name, step) for name, step in real.items()}):
             status, verdict = self.main(cases=cases)
@@ -1205,6 +1212,53 @@ class Reproductions(unittest.TestCase):
                                         remove_leftovers=lambda: None):
                 exit_status, verdict = self.main()
                 self.assertEqual((exit_status, verdict['result'], verdict['reason']), ends)
+
+
+    def late_file(self, step, seconds, **stages):
+        """Run `repro` with a request file that takes `seconds` to do `step`. Returns its status and its reason or
+        results, and what it asked Docker for. `stages` replaces stages of the run."""
+        now, asked = [1000.0], []
+
+        class Request(io.BytesIO):
+            def flush(self):
+                now[0] += seconds if step == 'flush' else 0
+
+            def close(self):
+                now[0] += seconds if step == 'close' and not self.closed else 0
+                super().close()
+
+        def run(command, **_options):
+            asked.append(command[1])
+            raise subprocess.CalledProcessError(1, command)
+
+        with mock.patch.object(bench.time, 'monotonic', lambda: now[0]), \
+                mock.patch.object(bench.tempfile, 'TemporaryFile', Request), \
+                mock.patch.multiple(subprocess, run=run, Popen=run), \
+                mock.patch.multiple(bench, **stages) if stages else contextlib.nullcontext():
+            status, verdict = self.main()
+        return status, verdict.get('reason') or verdict['results'], asked
+
+    def test_nothing_is_asked_of_docker_once_the_time_has_run_out_in_writing_the_request(self):
+        self.assertEqual(self.late_file('flush', bench.REPRO_SECONDS), (3, 'docker_timeout', []))
+        # Control: in time, the search for leftovers and the first build ask it.
+        self.assertEqual(self.late_file('flush', bench.REPRO_SECONDS - 1), (3, 'infra_error', ['ps', 'create', 'rm']))
+
+    def test_an_answer_is_none_once_the_time_has_run_out_in_closing_the_request(self):
+        def refuse(reason, status):
+            def stage(*_args, **_options):
+                raise bench.Refused(reason, status)
+            return stage
+
+        stages = {'remove_leftovers': lambda: None, 'build_runner': lambda *_args: b'',
+                  'build_tree': lambda *_args, **_options: b'', 'run_cases': lambda *_args: (['pass'], [])}
+        for changed, in_time, late in (
+                ({}, (0, {'F0': 'match'}), (3, 'docker_timeout')),
+                ({'build_tree': refuse('build_failed', 1)}, (1, 'build_failed'), (3, 'docker_timeout')),
+                # A container that may remain is reported at any time.
+                ({'run_cases': refuse('cleanup_failed', 3)}, (3, 'cleanup_failed'), (3, 'cleanup_failed'))):
+            for seconds, ends in ((bench.REPRO_SECONDS - 1, in_time), (bench.REPRO_SECONDS, late)):
+                with self.subTest(changed=list(changed), seconds=seconds):
+                    self.assertEqual(self.late_file('close', seconds, **{**stages, **changed}), (*ends, []))
 
 
 class Leftovers(unittest.TestCase):

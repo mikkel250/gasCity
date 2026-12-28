@@ -7,6 +7,7 @@ Prints one JSON report and exits 0 only if every task is admitted. See
 benchmark/README.md for the package layout, the suite format and the rules.
 """
 import argparse
+import contextlib
 import hashlib
 import io
 import json
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -174,18 +176,54 @@ def make_tree(target, patches, deadline=None):
             raise Problem(f'{patch.name} does not apply')
 
 
+def compiler_cleanup_problem(process):
+    """End the compiler and all it started, and wait until they are gone. Returns what is wrong if they are not."""
+    # The compiler is the group's leader. Until it is reaped, no other group can have its number.
+    if process.returncode is None:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    for _ in range(500):  # five seconds
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError:
+            pass  # macOS says this of processes that have ended and are not reaped yet
+        time.sleep(0.01)
+    return f'could not end the compiler processes of group {process.pid}'
+
+
+def compile_caserun(runner, source, env, deadline):
+    timeout = seconds_left(deadline, 'the sandbox started', HOST_BUILD_SECONDS)
+    command = ['go', 'build', '-o', str(runner), str(source)]
+    process = subprocess.Popen(command, env={**env, 'GOFLAGS': '', 'GOWORK': 'off'}, start_new_session=True)
+    try:
+        status = process.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+        cleanup = compiler_cleanup_problem(process)
+        if isinstance(exc, KeyboardInterrupt):
+            if cleanup:
+                print(cleanup, file=sys.stderr)
+            raise
+        problem = ('timed out before the sandbox compiled caserun' if bench.out_of_time(deadline)
+                   else f'sandbox could not compile caserun in {HOST_BUILD_SECONDS} seconds')
+        raise Problem(f'{problem}; {cleanup}' if cleanup else problem) from None
+    if status:
+        seconds_left(deadline, 'the sandbox compiled caserun')  # an error that came after the deadline is the deadline's
+        raise subprocess.CalledProcessError(status, command)
+
+
 def run_host(job_dir, deadline):
     """Compile caserun and run the job with it. Both take their time from what is left before `deadline`."""
     runner = job_dir / 'caserun'
-    try:
-        subprocess.run(['go', 'build', '-o', str(runner), str(job_dir / 'caserun.go')], check=True,
-                       timeout=seconds_left(deadline, 'the sandbox started', HOST_BUILD_SECONDS),
-                       env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'})
-    except subprocess.TimeoutExpired:
-        seconds_left(deadline, 'the sandbox compiled caserun')
-        raise Problem(f'sandbox could not compile caserun in {HOST_BUILD_SECONDS} seconds') from None
+    # A Go command that is cut off leaves its scratch files. Here they go with the task's directory.
+    scratch = job_dir / 'scratch'
+    scratch.mkdir()
+    env = {**os.environ, 'GOTMPDIR': str(scratch)}
+    compile_caserun(runner, job_dir / 'caserun.go', env, deadline)
     timeout = seconds_left(deadline, 'the sandbox ran caserun')
-    with subprocess.Popen([str(runner), str(job_dir)], stdout=subprocess.PIPE) as process:
+    with subprocess.Popen([str(runner), str(job_dir)], stdout=subprocess.PIPE, env=env) as process:
         try:
             stdout, _ = process.communicate(timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
@@ -221,17 +259,23 @@ def docker_cleanup_problem(name):
 
 
 def run_docker(job_dir, deadline):
-    """Run the job in a container, in what is left before `deadline` once the job is packed."""
+    """Run the job in a container, in what is left before `deadline` once the job is packed.
+
+    Docker may still make the container after the removal below found nothing. So it has the name and
+    the label that bench.remove_leftovers looks for, and a later run removes it once this process has ended.
+    """
+    seconds_left(deadline, 'the sandbox started')  # or the job is not packed
     payload = io.BytesIO()
     with tarfile.open(fileobj=payload, mode='w') as tar:
         tar.add(job_dir, arcname='.')
     timeout = seconds_left(deadline, 'the sandbox started')
-    name = f'gascity-bench-admit-{uuid.uuid4().hex}'
+    name = f'gascity-bench-{uuid.uuid4().hex}'
     failure = None
     try:
         try:
             result = subprocess.run([
                 'docker', 'run', '-i', '--rm', '--name', name, '--pull', 'never',
+                '--label', f'org.gascity.oracle.pid={os.getpid()}',
                 '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
                 '--user', '65534:65534', '--pids-limit', '512', '--memory', '4g', '--memory-swap', '4g', '--cpus', '2',
                 '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=2g,mode=1777', '--log-driver', 'none',
@@ -379,8 +423,14 @@ def admit(task_dir, sandbox, timeout):
     deadline does not cut short, but the task's clock runs on meanwhile: a slow removal can make
     the task run out of time.
     """
-    problems, rules = [], {}
     deadline = time.monotonic() + timeout
+    report = check_package(task_dir, sandbox, deadline)
+    seconds_left(deadline, 'the rules were checked')  # a report that came after the deadline does not count
+    return report
+
+
+def check_package(task_dir, sandbox, deadline):
+    problems, rules = [], {}
     task = json.loads((task_dir / 'task.json').read_bytes())
     check_fields(task, task_dir)
     requirements = spec_requirements((task_dir / 'spec.md').read_bytes())
