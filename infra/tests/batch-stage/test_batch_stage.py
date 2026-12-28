@@ -1945,8 +1945,8 @@ def marker_rules(module, gate_):
         refused(module, 'infra:barrier', gate_.barrier)
         path.rmdir()
 
-    def usable(deadline):
-        put_marker(INFLIGHT, incident(deadline=deadline))
+    def usable(deadline, **change):
+        put_marker(INFLIGHT, incident(deadline=deadline, **change))
         try:
             return module.seat_deadline() is not None
         finally:
@@ -1971,6 +1971,9 @@ def marker_rules(module, gate_):
             assert module.longest_reservation() == seconds, profile
             assert usable(monotonic() + seconds - 5) and not usable(monotonic() + seconds + 5), profile
     own.unlink()
+    # The clock of another container says nothing here.
+    assert usable(monotonic() + 5) and not usable(
+        monotonic() + 5, incarnation='01234567-89ab-cdef-0123-456789abcdef:42')
 
 
 def gate_killed_after_pass(base):
