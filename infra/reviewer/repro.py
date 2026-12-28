@@ -28,7 +28,7 @@ class SandboxError(Exception):
     pass
 
 
-def command_sandbox(argv, timeout=300):
+def command_sandbox(argv, timeout=300):  # infra/oracle/bench.py's REPRO_CALLER_SECONDS is this limit
     def run(cases):
         request = json.dumps({'schema': 1, 'cases': cases}).encode()
         try:
