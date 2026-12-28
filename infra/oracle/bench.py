@@ -54,7 +54,7 @@ PROGRAM_USER = '65534:65534'
 # for the launcher to say it is starting the program: this long for each.
 START_SECONDS = 30
 DOCKER_SECONDS = 15  # for Docker to create a case container, or to describe one
-# Removing a container is not part of any deadline: it has this long, whatever time the run has left.
+# Removing a case container is not part of any deadline: it has this long, whatever time the run has left.
 REMOVE_SECONDS = 30
 # For a `docker create` that did not answer in its time to answer after all, before the one removal
 # that follows. The two together are all the time a case's cleanup can take.
@@ -66,15 +66,23 @@ GENERATOR_STEPS = 4096
 # What a case container gets beyond its case's own timeout: the rest of its
 # input, benchrun's wait for open pipes, and Docker's own delay.
 CASE_MARGIN = 30
-OUTPUT_LIMIT = 4096  # benchrun prints "ready", "starting", one result and its hash
+OUTPUT_LIMIT = 4096  # benchrun prints "ready", "starting", "accepted", one result and its hash
 # benchrun's first two lines, the same for every case. The second says that the
-# launcher is starting the program: the case's time is counted from it.
+# launcher is ready to start the program: the case's time is counted from it.
 MARKER = b'ready\nstarting\n'
+# The third as well. The launcher writes it just before it starts the program,
+# so without it nothing that happens is put down to the program.
+ACCEPTED = MARKER + b'accepted\n'
 STATE_FIELDS = ('Status', 'Running', 'Error', 'OOMKilled', 'ExitCode')  # of `docker inspect`, as read here
 DEFAULT_TIMEOUT = 10
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
-# A case container of this file's, or a build container of catalog.py's, with the process that made it.
-LEFTOVER = re.compile(r'^(gascity-(?:bench|oracle)-[0-9a-f]{32})\t([1-9][0-9]{0,8})\t(.*)$', re.MULTILINE)
+# A container as the search for leftovers lists it, one JSON object to a line. Any container can carry
+# the label, with any text in it, so Docker quotes each value and each must be exactly as described here:
+# a case container of this file's or a build container of catalog.py's, and the process that made it.
+LISTING = ('{"id":{{json .ID}},"name":{{json .Names}},"pid":{{json (.Label "org.gascity.oracle.pid")}},'
+           '"created":{{json .CreatedAt}}}')
+LEFTOVER = {'id': re.compile(r'[0-9a-f]{64}'), 'name': re.compile(r'gascity-(?:bench|oracle)-[0-9a-f]{32}'),
+            'pid': re.compile(r'[1-9][0-9]{0,8}'), 'created': re.compile(r'.*')}
 SHA256 = re.compile(r'[0-9a-f]{64}')
 STAMP = '%Y-%m-%dT%H:%M:%SZ'
 PLACEHOLDER = re.compile(r'\{(t|[ir])(?:%([1-9][0-9]*))?(?:\+([0-9]+))?(?::0([1-9]))?\}')
@@ -115,7 +123,7 @@ class CaseFailure(Refused):
     """A case that got no answer because of Docker, the oracle's own processes or the caller's deadline.
 
     `stage` names what failed: `create`, `start` (benchrun did not say it was ready), `launch` (the
-    `docker exec` that starts the launcher), `launcher` (it did not say it was starting the program),
+    `docker exec` that starts the launcher), `launcher` (it did not say it was about to start the program),
     `client` (the container ended and its attached client did not), `inspect`, `remove`, or
     `deadline` when it was the caller's own time that ran out. It is for the operator. Admission
     prints it. A verdict never does: `score` and `repro` print the reason they always printed, and
@@ -473,8 +481,8 @@ def remove_leftovers():
     container whose process is gone is removed. One whose process is there is a running oracle's
     and is never touched. Process numbers are used again, so that process may be another: a
     container that has lasted LEFTOVER_SECONDS beside a process with its number is left and named
-    on stderr, as is one that could not be removed. Nothing here changes a verdict, and it all
-    takes REMOVE_SECONDS at most.
+    on stderr, as is one that could not be removed. Nothing here changes a verdict. It all takes
+    REMOVE_SECONDS at most: no removal starts after that, and what remains is named.
     """
     ends = time.monotonic() + REMOVE_SECONDS
 
@@ -483,18 +491,26 @@ def remove_leftovers():
 
     try:
         listed = subprocess.run(
-            ['docker', 'ps', '-a', '--filter', 'label=org.gascity.oracle.pid', '--format',
-             '{{.Names}}\t{{.Label "org.gascity.oracle.pid"}}\t{{.CreatedAt}}'],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=DOCKER_SECONDS).stdout
-    except (OSError, subprocess.SubprocessError):
+            ['docker', 'ps', '-a', '--no-trunc', '--filter', 'label=org.gascity.oracle.pid', '--format', LISTING],
+            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=DOCKER_SECONDS).stdout
+        listed = [json.loads(line) for line in listed.split(b'\n') if line]
+    except (OSError, ValueError, subprocess.SubprocessError):
         return report('could not look for containers that earlier runs left')
-    for name, pid, created in LEFTOVER.findall(listed):
+    for container in listed:
+        if not all(pattern.fullmatch(container[field]) for field, pattern in LEFTOVER.items()):
+            continue  # not one that an oracle run made
+        name, pid, created = container['name'], container['pid'], container['created']
         try:
             os.kill(int(pid), 0)
         except ProcessLookupError:
+            left = ends - time.monotonic()
+            if left <= 0:
+                report(f'no time left to remove container {name}, left by process {pid}, which has ended')
+                continue
             try:
-                subprocess.run(['docker', 'rm', '-f', name], check=True, capture_output=True,
-                               timeout=max(ends - time.monotonic(), 0.001), start_new_session=True)
+                # By its ID: the one that was listed with this label, and no other.
+                subprocess.run(['docker', 'rm', '-f', container['id']], check=True, capture_output=True,
+                               timeout=left, start_new_session=True)
             except (OSError, subprocess.SubprocessError):
                 report(f'could not remove container {name}, left by process {pid}, which has ended')
             continue
@@ -527,15 +543,16 @@ def case_container(frame, mount, timeout, deadline):
     `docker inspect`, never by running something in a container that may no
     longer respond.
 
-    A result is returned, and so charged to the program, only on one of three
+    A result is returned, and so charged to the program, only if the launcher
+    said that it was about to start the program, and then only on one of three
     kinds of evidence. Anything else is a failure of the oracle's own, raised:
       - benchrun's own result, whole and with the hash it gave, from a client
         that then exited with status 0;
-      - memory: benchrun said the program was starting and nothing after, and
-        Docker says the container exited, its first process with status 137,
-        ended by the kernel for memory, with no error of Docker's own;
-      - stuck: benchrun said the program was starting, the case's time then ran
-        out, and Docker says the container is still running.
+      - memory: nothing was said after that, and Docker says the container
+        exited, its first process with status 137, ended by the kernel for
+        memory, with no error of Docker's own;
+      - stuck: the case's time ran out, and Docker says the container is still
+        running.
     That no answer came in time is not evidence by itself.
 
     `deadline` is the caller's own, on time.monotonic(). Every step takes its
@@ -621,8 +638,8 @@ def case_container(frame, mount, timeout, deadline):
         # From this call on a program may exist, whatever Docker says of the call itself.
         call('launch', ['exec', '-d', '--user', PROGRAM_USER, name, '/oracle/benchrun', 'launch'],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # The launcher has a time of its own to say that it is starting the program. Until benchrun
-        # passes that on there is no program, and a launcher that is late is not one.
+        # The launcher has a time of its own to say that it is ready to start the program. Until
+        # benchrun passes that on there is no program, and a launcher that is late is not one.
         limit, callers = within(START_SECONDS)
         if not attached.read(limit, MARKER):
             raise CaseFailure('docker_timeout', 'deadline' if callers else 'launcher')
@@ -631,23 +648,26 @@ def case_container(frame, mount, timeout, deadline):
         # The case's time starts here.
         limit, callers = within(timeout + CASE_MARGIN)
         status = attached.status(limit) if attached.read(limit) else None
+        said = bytes(attached.stdout)
         if status is None:
             if callers:
                 raise CaseFailure('docker_timeout', 'deadline')
             if state()['Running'] is True:
+                if not said.startswith(ACCEPTED):
+                    # The time ran out on a launcher that never got as far as starting the program.
+                    raise CaseFailure('docker_timeout', 'launcher')
                 # The program was started and its container outlasted the case: it ran out of
                 # time, whatever keeps the container from saying so. It is ended from outside, below.
                 return absent(timed_out=True)
             # The container ended and its client did not. What the case came to was not seen.
             raise CaseFailure('docker_timeout', 'client')
-        said = bytes(attached.stdout)
         lines = said.split(b'\n')
-        if status == 0 and len(lines) == 5 and not lines[4] \
-                and hashlib.sha256(lines[2] + b'\n').hexdigest().encode() == lines[3]:
-            return parse_result(lines[2])
+        if status == 0 and said.startswith(ACCEPTED) and len(lines) == 6 and not lines[5] \
+                and hashlib.sha256(lines[3] + b'\n').hexdigest().encode() == lines[4]:
+            return parse_result(lines[3])
         # benchrun gave no result of its own.
         ended = state()
-        if said == MARKER and ended['Status'] == 'exited' and ended['Error'] == '' \
+        if said == ACCEPTED and ended['Status'] == 'exited' and ended['Error'] == '' \
                 and ended['OOMKilled'] is True and ended['ExitCode'] == 137:
             # The kernel ended benchrun because this container, which holds this
             # one case, reached its memory limit.

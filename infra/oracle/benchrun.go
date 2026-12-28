@@ -19,11 +19,11 @@
 //	M bytes of input for the program
 //	SHA-256 of the two parts above, as 64 hex digits, then \n
 //
-// Standard output gets four lines: "ready" once `benchrun launch` may be
-// started, "starting" once the launcher has said that all it has left to do is
-// start the program, one JSON line for the case, and the SHA-256 of that line.
-// The first two are the same for every case. The first process then exits,
-// which ends every process the case left in the container.
+// Standard output gets five lines: "ready" once `benchrun launch` may be
+// started, "starting" once the launcher is ready to start the program,
+// "accepted" once it is about to, one JSON line for the case, and the SHA-256
+// of that line. The first three are the same for every case. The first process
+// then exits, which ends every process the case left in the container.
 //
 // The case's time is counted from "starting". Until then no program exists, so
 // the launcher has a time of its own to get there, and if it does not, the
@@ -32,14 +32,23 @@
 // The launcher starts the program only when the first process has answered
 // that line: by then the host has been told and the case's timer is running,
 // so no program runs unmeasured. The answer has ackWait to arrive. If it is
-// late, or does not come, the launcher starts nothing and says so, and there is
+// late, or does not come, the launcher starts nothing and ends, and there is
 // no result either: the time that had been running was not the program's.
+//
+// The last thing the launcher does before it starts the program is to say that
+// it accepted the answer: to the host, by writing "accepted" to the container's
+// standard output itself, and then to the first process. Without that, no time
+// that ran out and no silence is put down to the program, here or on the host.
+// No program exists yet, so none can forge it, hold it back or keep it from
+// arriving, and a program that is out of time cannot make it look as if it had
+// never started. What cannot be seen is a launcher that stalls or is ended
+// between saying it and starting the program: that is taken for the program.
 //
 // The program runs as the launcher's user, so it can end the launcher or stop
 // it. It cannot make it say anything: the launcher gives up being traceable
-// before the program exists. A launcher that goes silent once it has said it
-// is starting the program is a case that was killed, and one that is stopped
-// is a case that ran out of time.
+// before the program exists. A launcher that is gone once it has accepted the
+// answer is a case that was killed, and one that is stopped is a case that ran
+// out of time.
 package main
 
 import (
@@ -115,17 +124,21 @@ type result struct {
 	PeakKiB  int64  `json:"peak_kib"`
 }
 
-// starting is what the launcher says first, when all that is left is to start the program.
+// starting is what the launcher says first, when it is ready to start the program.
 type starting struct {
 	Starting bool `json:"starting"`
+}
+
+// acceptance is what the launcher says when it was answered in time, just before it starts the program.
+type acceptance struct {
+	Accepted bool `json:"accepted"`
 }
 
 // ending is what the launcher reports about the program.
 type ending struct {
 	Started bool `json:"started"`
 	Exit    int  `json:"exit"`
-	Signal  int  `json:"signal"`  // nonzero if a signal ended it
-	Unasked bool `json:"unasked"` // the first process did not answer in time, so no program was started
+	Signal  int  `json:"signal"` // nonzero if a signal ended it
 }
 
 type capture struct {
@@ -208,7 +221,7 @@ func keepThreads() {
 }
 
 // serve is the container's first process: it runs the one case on `in` and writes its result to `out`.
-func serve(in *bufio.Reader, out io.Writer) error {
+func serve(in *bufio.Reader, out *os.File) error {
 	header, req, err := readRequest(in)
 	if err != nil {
 		return err
@@ -248,7 +261,8 @@ func serve(in *bufio.Reader, out io.Writer) error {
 	if err := conn.SetDeadline(launchBy); err != nil {
 		return err
 	}
-	rights := syscall.UnixRights(int(stdinR.Fd()), int(stdoutW.Fd()), int(stderrW.Fd()))
+	// The program's three pipes, and this process's own output for the launcher's one line to the host.
+	rights := syscall.UnixRights(int(stdinR.Fd()), int(stdoutW.Fd()), int(stderrW.Fd()), int(out.Fd()))
 	if _, _, err := conn.WriteMsgUnix([]byte{'F'}, rights, nil); err != nil {
 		return err
 	}
@@ -259,9 +273,9 @@ func serve(in *bufio.Reader, out io.Writer) error {
 	stdinR.Close()
 	stdoutW.Close()
 	stderrW.Close()
-	// Nothing below is the program's doing until the launcher says that it is
-	// starting it. A launcher that is gone, late or says anything else leaves
-	// no program to blame, and so no result.
+	// Nothing below is the program's doing until the launcher says that it has
+	// accepted the answer. A launcher that is gone, late or says anything else
+	// before that leaves no program to blame, and so no result.
 	reports := json.NewDecoder(io.LimitReader(conn, reportLimit))
 	var first starting
 	if err := reports.Decode(&first); err != nil || !first.Starting {
@@ -277,6 +291,28 @@ func serve(in *bufio.Reader, out io.Writer) error {
 	timer := time.NewTimer(time.Duration(req.Timeout) * time.Second)
 	// Only now may the program exist: the launcher starts it when it has read this.
 	if _, err := conn.Write([]byte{ack}); err != nil {
+		return fmt.Errorf("the launcher did not start the program")
+	}
+	var res result
+	accepted := make(chan bool, 1)
+	go func() {
+		var second acceptance
+		err := reports.Decode(&second)
+		accepted <- err == nil && second.Accepted
+	}()
+	var started bool
+	select {
+	case started = <-accepted:
+	case <-timer.C:
+		// This process may be the one that was late, so what the launcher had said by now still
+		// counts. It can say nothing after this, and then it does not start the program.
+		if err := conn.CloseRead(); err != nil {
+			return err
+		}
+		started = <-accepted
+		res.TimedOut = true
+	}
+	if !started {
 		return fmt.Errorf("the launcher did not start the program")
 	}
 
@@ -314,7 +350,6 @@ func serve(in *bufio.Reader, out io.Writer) error {
 		ended <- &end
 	}()
 
-	var res result
 	var end *ending
 	closed, reported := 0, false
 	for !reported && !res.TimedOut {
@@ -327,9 +362,6 @@ func serve(in *bufio.Reader, out io.Writer) error {
 		case <-read:
 			closed++
 		}
-	}
-	if end != nil && end.Unasked {
-		return fmt.Errorf("the launcher did not start the program")
 	}
 	// Output that a descendant still holds open after the program ended is not waited for long.
 	grace := time.After(pipeWait)
@@ -403,7 +435,7 @@ func launch() error {
 		return err
 	}
 	defer conn.Close()
-	marker, control := make([]byte, 1), make([]byte, syscall.CmsgSpace(3*4))
+	marker, control := make([]byte, 1), make([]byte, syscall.CmsgSpace(4*4))
 	n, controlN, _, _, err := conn.ReadMsgUnix(marker, control)
 	if err != nil || n != 1 {
 		return fmt.Errorf("no pipes")
@@ -413,7 +445,7 @@ func launch() error {
 		return fmt.Errorf("no pipes")
 	}
 	fds, err := syscall.ParseUnixRights(&messages[0])
-	if err != nil || len(fds) != 3 {
+	if err != nil || len(fds) != 4 {
 		return fmt.Errorf("no pipes")
 	}
 	in := bufio.NewReaderSize(conn, headerLimit)
@@ -435,23 +467,32 @@ func launch() error {
 	cmd.Env = []string{} // the program must not depend on its environment
 	files := []*os.File{os.NewFile(uintptr(fds[0]), "stdin"), os.NewFile(uintptr(fds[1]), "stdout"),
 		os.NewFile(uintptr(fds[2]), "stderr")}
+	host := os.NewFile(uintptr(fds[3]), "host")
 	// The input is a pipe, which the program cannot rewind.
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
 	reports := json.NewEncoder(conn)
 	// The first process answers when it has told the host and started the case's
 	// timer. That timer has run for no longer than this wait.
-	if err := conn.SetReadDeadline(time.Now().Add(ackWait)); err != nil {
+	answerBy := time.Now().Add(ackWait)
+	if err := conn.SetReadDeadline(answerBy); err != nil {
 		return err
 	}
 	if err := reports.Encode(starting{Starting: true}); err != nil {
 		return err
 	}
-	if answer, err := in.ReadByte(); err != nil || answer != ack {
-		if err := reports.Encode(ending{Unasked: true}); err != nil {
-			return err
-		}
+	// A process that was held up can find the answer there long after it was due, so the clock decides.
+	if answer, err := in.ReadByte(); err != nil || answer != ack || time.Now().After(answerBy) {
 		return fmt.Errorf("not told to start the program in time")
 	}
+	// The host first: if this process gets no further, the first process gives no result.
+	if _, err := host.WriteString("accepted\n"); err != nil {
+		return err
+	}
+	host.Close() // the program must not get it
+	if err := reports.Encode(acceptance{Accepted: true}); err != nil {
+		return err
+	}
+	// Nothing goes between that and this.
 	err = cmd.Start()
 	for _, file := range files {
 		file.Close() // so that the pipes end when the program and its descendants let go
