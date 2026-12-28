@@ -53,12 +53,12 @@ SHIM
 chmod +x "$scratch/bin/gc"
 export PATH=$scratch/bin:$PATH
 
-# expect LABEL STATUS LAST_LINE_OF_STDERR COMMAND...
+# expect LABEL STATUS LAST_LINE_OF_STDERR COMMAND... A command that succeeds may print gc's warnings there, so give ''.
 expect() {
     local label=$1 want=$2 message=$3 status=0
     shift 3
     pilot-run "$@" > "$scratch/out" 2> "$scratch/err" || status=$?
-    [[ $status == "$want" && $(tail -n 1 "$scratch/err") == "$message" ]] ||
+    [[ $status == "$want" && ($want == 0 || $(tail -n 1 "$scratch/err") == "$message") ]] ||
         problem "$label: exit $status, not $want with \"$message\": $(tail -n 2 "$scratch/err")"
 }
 
