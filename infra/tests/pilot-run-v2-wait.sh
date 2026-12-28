@@ -45,7 +45,10 @@ esac
 EOF
 chmod +x "$scratch/bin/guard" "$scratch/bin/gc"
 printf '{"run": "%s", "task": "help"}\n' "$run" > "$scratch/runs/$run/manifest.json"
-printf '{"workflow_id": "%s", "events_after": 90}\n' "$root" > "$scratch/runs/$run/dispatch.json"
+jq -n --arg root "$root" --arg run "$run" \
+    --arg hash "$(sha256sum "$scratch/runs/$run/manifest.json" | cut -d ' ' -f 1)" \
+    '{workflow_id: $root, events_after: 90, pre_launch: {run: $run, task: "help", manifest_sha256: $hash}}' \
+    > "$scratch/runs/$run/dispatch.json"
 printf '{"stage": "green", "result": "pass"}\n' > "$scratch/runs/$run/artifacts/green.json"
 
 failed=0

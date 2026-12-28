@@ -5,9 +5,8 @@
       Print {"sha256": ..., "value": ...} for a JSON file in a run directory.
   pilot-batch workflows RUNS
       Print the workflow ID of every launched run. Refuse if a launch has none on record, or a run is damaged.
-  pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS
-      Print each earlier run of this plan in which a step used every attempt without a pass.
-      Asks Gas City whether the workflow is closed when only that tells.
+  pilot-batch launched RUNS PLAN_SHA256
+      Print every run that launched this plan, whatever became of it. Refuse if a run is damaged.
   pilot-batch chain RUN_DIR
       Print the approved chain from the accepted verdicts. Judges nothing.
   pilot-batch verify RUN_DIR PARENT_PID
@@ -42,6 +41,7 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 # All that prepare writes in the directory of a batch, and of a single-bead run. The manifest comes last.
 BATCH_ENTRIES = {'plan.json', 'packs', 'ledger.jsonl', 'manifest.json'}
 SINGLE_ENTRIES = {'artifacts', 'tests', 'implementation', 'manifest.json'}
+PACK = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*\.(test-author|implementer)\.json')  # As the planner names them.
 
 
 class Invalid(Exception):
@@ -105,10 +105,10 @@ def subject(record, name):
 
 
 def launch_record(directory, names):
-    """What dispatch.json says of a launched run, or None for one that was never launched and so spent nothing.
+    """What dispatch.json says of a launched run, or None for one that was never launched.
 
-    A directory that is not exactly one of these is refused, whatever plan is asked about: attempts of that plan
-    could have vanished with whatever was lost or edited here.
+    A directory that is not exactly one of these is refused, whatever plan is asked about: it could be a launch of
+    that plan which lost its record.
     """
     try:
         if 'dispatch.json' in names:
@@ -121,7 +121,9 @@ def launch_record(directory, names):
         if not any(names - {'.manifest.tmp'} <= entries for entries in (BATCH_ENTRIES, SINGLE_ENTRIES)):
             raise ValueError('it has no launch record, but holds more than prepare writes')
         if ('ledger.jsonl' in names and batch_stage.read_file(directory / 'ledger.jsonl')
-                or 'artifacts' in names and os.listdir(directory / 'artifacts')):
+                or 'artifacts' in names and os.listdir(directory / 'artifacts')
+                or 'packs' in names and not all(PACK.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
+                                                for entry in os.scandir(directory / 'packs'))):
             raise ValueError('it has no launch record, but holds the results of one')
         if 'manifest.json' in names:  # Without one, prepare was interrupted.
             plan, _ = subject(read_object(directory / 'manifest.json')[1], directory.name)
@@ -129,7 +131,13 @@ def launch_record(directory, names):
                 raise ValueError('it has no launch record, and lacks something that prepare writes')
         return None
     except (Invalid, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
-        raise Invalid(f'{directory.name} may have used attempts, and its records do not tell: {exc}') from None
+        raise Invalid(f'{directory.name} may have been launched, and its records do not tell: {exc}') from None
+
+
+def launched(runs, plan_sha256):
+    """The runs that launched this plan. What became of their attempts does not matter, so no ledger is read."""
+    return [directory.name for directory, names in list_runs(runs) if (record := launch_record(directory, names))
+            and record['pre_launch'].get('plan_sha256') == plan_sha256]
 
 
 def workflow_id(name, record):
@@ -163,65 +171,6 @@ def read_run(directory, tick=lambda: None):
 def verdicts(records, bead=None, stage=None):
     return [record for record in records if record['type'] == 'verdict'
             and (bead is None or (record['bead'], record['stage']) == (bead, stage))]
-
-
-def workflow_closed(run, record):
-    """Whether Gas City closed this run's workflow. A state that cannot be read is not an answer."""
-    try:
-        root = workflow_id(run.name, record)
-        bead = batch_stage.read_bead(root)
-        metadata, status = bead['metadata'], bead['status']
-        if metadata['gc.kind'] != 'workflow' or metadata['gc.var.run'] != run.name:
-            raise ValueError(f'{root} is not the workflow of this run')
-        if not isinstance(status, str) or not status:
-            raise ValueError(f'{root} has no status')
-    except (Invalid, ValueError, KeyError, TypeError, RecursionError, batch_stage.Infrastructure) as exc:
-        raise Invalid(f'{run.name}: a last attempt has no verdict, and the state of its workflow is unreadable: '
-                      f'{exc!r}') from None
-    return status == 'closed'
-
-
-def worker_had_tree(run):
-    """Whether batch-stage ever made a stage tree in this run. It does so just before it records the launch."""
-    for bead in run.beads:
-        try:
-            if {*STAGES, 'attempts'} & set(os.listdir(run.directory / bead)):
-                return True
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise Invalid(f'{run.name}: cannot look for the trees of {bead}: {exc!r}') from None
-    return False
-
-
-def exhausted(runs, plan_sha256, max_attempts):
-    """Earlier runs of this plan with a step that used every attempt it had and was never accepted.
-
-    A last attempt can end without a verdict: Gas City skips the gate when the worker sets gc.outcome=fail, and
-    no later attempt records the gap. It counts as spent once the workflow is closed. Until then the attempt may
-    still be running, held or judged.
-    """
-    found = []
-    for directory, names in list_runs(runs):
-        launch = launch_record(directory, names)
-        if launch is None or launch['pre_launch'].get('plan_sha256') != plan_sha256:
-            continue
-        run, records, _ = read_run(directory)
-        if not records and worker_had_tree(run):
-            raise Invalid(f'{run.name}: a worker had a tree, but the ledger is empty, so its attempts are unknown')
-        spent = unjudged = False
-        for step in {(record['bead'], record['stage']) for record in records}:
-            if batch_stage.accepted(records, *step):
-                continue
-            # By attempt, so relaunches of one attempt count once.
-            launched = {record['attempt'] for record in records if record['type'] == 'launch'
-                        and (record['bead'], record['stage']) == step and record['iteration'] >= max_attempts}
-            judged = {record['attempt'] for record in verdicts(records, *step)}
-            spent = spent or len(judged) >= max_attempts or bool(launched & judged)
-            unjudged = unjudged or bool(launched - judged)
-        if spent or unjudged and workflow_closed(run, launch):
-            found.append(run.name)
-    return found
 
 
 def accepted_chain(run, records):
@@ -327,7 +276,7 @@ def verify(directory, parent):
 
 
 def trial_reason(directory):
-    """Why this run repeats an exhausted plan, or None. pilot-run applies the same rule when it launches."""
+    """Why this run repeats a launched plan, or None. pilot-run applies the same rule when it launches."""
     trial = read_object(directory / 'manifest.json')[1].get('trial')
     if trial is not None and not (isinstance(trial, str) and trial.strip()):
         raise Invalid(f'{directory.name}: the manifest has a trial that is not a reason: {trial!r}')
@@ -381,7 +330,7 @@ def recheck(records, seconds, parent):
         batch_stage.die_with_parent()  # A TERM once pilot-run is gone, however it ended.
         if os.getppid() != parent:
             raise Invalid('pilot-run ended before the green recheck began')
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+        with tempfile.TemporaryDirectory(prefix='pilot-recheck-', ignore_cleanup_errors=True) as scratch:
             try:
                 status, out, err = judge.run([str(Path(__file__).with_name('check')), 'green', str(records)],
                                              cwd=os.getcwd(), env={**os.environ, 'TMPDIR': scratch}, seconds=seconds)
@@ -399,10 +348,10 @@ def main(args):
             print(json.dumps(dict(zip(('sha256', 'value'), read_json(Path(args[1]))))))
         elif len(args) == 2 and args[0] == 'workflows':
             for directory, names in list_runs(Path(args[1])):
-                if launch := launch_record(directory, names):
-                    print(workflow_id(directory.name, launch))
-        elif len(args) == 4 and args[0] == 'exhausted' and SHA256.fullmatch(args[2]) and args[3].isdecimal():
-            print('\n'.join(exhausted(Path(args[1]), args[2], int(args[3]))), end='')
+                if record := launch_record(directory, names):
+                    print(workflow_id(directory.name, record))
+        elif len(args) == 3 and args[0] == 'launched' and SHA256.fullmatch(args[2]):
+            print('\n'.join(launched(Path(args[1]), args[2])), end='')
         elif len(args) == 2 and args[0] == 'chain':
             run, records, _ = read_run(Path(args[1]))
             print(json.dumps(approved(run, accepted_chain(run, records))))
@@ -413,7 +362,7 @@ def main(args):
         elif len(args) == 4 and args[0] == 'recheck' and args[2].isdecimal() and args[3].isdecimal():
             return recheck(Path(args[1]), int(args[2]), int(args[3]))
         else:
-            print('usage: pilot-batch read FILE | workflows RUNS | exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS | '
+            print('usage: pilot-batch read FILE | workflows RUNS | launched RUNS PLAN_SHA256 | '
                   'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR | '
                   'recheck RECORDS SECONDS PARENT_PID', file=sys.stderr)
             return 2

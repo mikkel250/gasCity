@@ -169,8 +169,8 @@ children() { [[ -e /tmp/hung-child && -e /tmp/detached-child ]]; }
 
 # A program that never ends must not hang review or wait.
 program 'time.Sleep(time.Hour)'
-temporary() { find /tmp -mindepth 1 -maxdepth 1 -name 'tmp.*' | LC_ALL=C sort; }
-found=$(temporary)
+# The scratch directory of the recheck, which holds the gate's own.
+recheck_scratch() { find /tmp -mindepth 1 -maxdepth 1 -name 'pilot-recheck-*'; }
 export PILOT_RECHECK_LIMIT=20
 for action in review wait; do
     SECONDS=0
@@ -181,7 +181,7 @@ for action in review wait; do
     rm -f /tmp/{hung,detached}-child
     left=$(running)
     [[ -z $left ]] || problem "a program that never ends: $action left processes behind: $left"
-    [[ $(temporary) == "$found" ]] || problem "a program that never ends: $action left files in /tmp"
+    [[ -z $(recheck_scratch) ]] || problem "a program that never ends: $action left $(recheck_scratch)"
 done
 unset PILOT_RECHECK_LIMIT
 
@@ -196,14 +196,17 @@ for action in review wait; do
         SECONDS=0
         until children || ((SECONDS > 60)); do sleep .1; done
         children && [[ -n $(running) ]] || problem "$label: the program never ran"
+        [[ -n $(recheck_scratch) ]] || problem "$label: no scratch directory under the name this test looks for"
         kill -"$signal" "$stopped"
         status=0
         wait "$stopped" 2>/dev/null || status=$?
         [[ $status != 0 && ! -s $scratch/out ]] || problem "$label: exit $status: $(<"$scratch/out")"
         SECONDS=0
-        while [[ -n $(running) ]] && ((SECONDS < 10)); do sleep .1; done
+        while [[ -n $(running)$(recheck_scratch) ]] && ((SECONDS < 10)); do sleep .1; done
         [[ -z $(running) ]] || problem "$label: left processes behind: $(running)"
-        printf '%s: exit %s, no process left after %ss\n' "$label" "$status" "$SECONDS"
+        [[ -z $(recheck_scratch) ]] || problem "$label: left $(recheck_scratch)"
+        printf '%s: exit %s, nothing left after %ss\n' "$label" "$status" "$SECONDS"
+        rm -rf /tmp/pilot-recheck-*
         pkill -KILL -f 'sleep 987|catalog-check' || true
         rm -f /tmp/{hung,detached}-child
     done
@@ -219,6 +222,7 @@ for action in review wait; do
     rm -f /tmp/{hung,detached}-child
     left=$(running)
     [[ -z $left ]] || problem "a program that leaves children: $action left processes behind: $left"
+    [[ -z $(recheck_scratch) ]] || problem "a program that leaves children: $action left $(recheck_scratch)"
 done
 git -C "$dir/implementation" reset -q --hard "$good"
 cp "$scratch/green.json" "$dir/artifacts/green.json"

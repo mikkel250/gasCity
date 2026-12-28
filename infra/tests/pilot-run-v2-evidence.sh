@@ -3,8 +3,8 @@
 #   infra/tests/pilot-run-v2-evidence.sh IMAGE
 # Workers can write the run directory. A record that is a link, a FIFO, a directory or half a file must be refused
 # at once: a launch that waits for one holds the launch lock. Neither may an earlier run vanish with one of its files,
-# nor a trial without a reason repeat a spent plan, nor a launch record what it did not check. Every case ends with
-# the good record accepted again.
+# nor a launched plan run again without a trial that gives a reason, nor a launch record what it did not check. Every
+# case ends with the good record accepted again.
 set -euo pipefail
 
 if [[ ${1:-} != --inside ]]; then
@@ -33,7 +33,7 @@ mkdir "$scratch/bin"
 cat > "$scratch/bin/gc" <<SHIM
 #!/bin/bash
 case "\$1 \$2" in
-    'events --seq') eval "\${DURING_LAUNCH:-}"; echo 1; exit ;;
+    'events --seq') echo 1; exit ;;
     'formula cook')
         exec jq -nc --arg f "\$3" '{ok: true, mode: "cook", formula: \$f, root_id: "ff-root", id_mapping: {(\$f): "ff-root"}}' ;;
     'bd show')
@@ -42,7 +42,13 @@ case "\$1 \$2" in
 esac
 exec "$(command -v gc)" "\$@"
 SHIM
-chmod +x "$scratch/bin/gc"
+# launch makes its snapshot with this call, after every check but the last look at the files on disk.
+cat > "$scratch/bin/jq" <<SHIM
+#!/bin/bash
+[[ "\$*" != '-cn --arg run '*' --arg main '* ]] || eval "\${DURING_LAUNCH:-}"
+exec "$(command -v jq)" "\$@"
+SHIM
+chmod +x "$scratch/bin/"{gc,jq}
 export PATH=$scratch/bin:$PATH
 
 # try STATUS TEXT COMMAND...: the command exits so, promptly, and says TEXT.
@@ -82,15 +88,15 @@ label='a good run'
 try 0 'Workflow bead: ff-root' launch "$earlier"
 run=$(pilot-run prepare --task help "$base" 2>/dev/null)
 not_missing=1 spoilt "$runs/$run/manifest.json" 1 "unreadable manifest for $run" launch "$run"
-spoilt "$runs/$earlier/dispatch.json" 1 "$earlier may have used attempts" launch "$run"
-spoilt "$runs/$earlier/manifest.json" 1 "$earlier may have used attempts" launch "$run"
+spoilt "$runs/$earlier/dispatch.json" 1 "$earlier may have been launched" launch "$run"
+spoilt "$runs/$earlier/manifest.json" 1 "$earlier may have been launched" launch "$run"
 label='a file that prepare did not write'
 touch "$runs/$run/other"
-try 1 "$run may have used attempts" launch "$run"
+try 1 "$run may have been launched" launch "$run"
 rm "$runs/$run/other"
 undispatched "$run"
-# during LABEL FILE EDIT TEXT RUN: while launch asks Gas City for the event cursor, its run changes. Nothing is
-# dispatched, and the restored run is as it was.
+# during LABEL FILE EDIT TEXT RUN: once launch has checked everything else, its run changes. Nothing is dispatched, and
+# the restored run is as it was.
 during() {
     label=$1
     cp -p -- "$2" "$scratch/before"
@@ -125,31 +131,35 @@ cp "$scratch/dispatch" "$runs/$run/dispatch.json"
 label='the restored run'
 try 1 "Run $run: fail (workflow ff-root)" wait "$run" --timeout 2s
 
-# Two runs of one plan. pilot-run prepares a batch only on the catalog's base, so these are made by hand.
+# Runs of one plan, by hand: pilot-run prepares a batch only on the catalog's base. batch RUN TRIAL, as JSON.
 batch() {
     mkdir -p "$runs/$1/packs"
     jq -nc --arg base "$base" '{base_commit: $base, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
     : > "$runs/$1/ledger.jsonl"
-    jq --arg run "$1" --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" 'del(.task) + {run: $run,
-        kind: "batch", formula: "catalog-batch-5", beads: [range(1; 6) | "C\(.)"], plan_sha256: $plan, trial: null}' \
+    jq --argjson trial "$2" --arg run "$1" --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" \
+        'del(.task) + {run: $run, kind: "batch", formula: "catalog-batch-5", beads: [range(1; 6) | "C\(.)"],
+            plan_sha256: $plan, trial: $trial}' \
         "$runs/$run/manifest.json" > "$runs/$1/manifest.json"
 }
-batch run-First1
-batch run-Second1
+batch run-First1 null
+batch run-Second1 '"again"'
+batch run-Third1 null
 label='the first run of a plan'
 try 0 'Workflow bead: ff-root' launch run-First1
+label='a run prepared before another one launched its plan'
+repeat='Change the plan, or repeat it on purpose with prepare --plan FILE --trial REASON'
+try 1 "was already launched by run-First1. $repeat" launch run-Third1
+undispatched run-Third1
 second=(launch run-Second1)
 plan=$runs/run-Second1/plan.json manifest=$runs/run-Second1/manifest.json
 not_missing=1 spoilt "$plan" 1 'stored plan is missing or changed since prepare' "${second[@]}"
-spoilt "$runs/run-Second1/ledger.jsonl" 1 'run-Second1 may have used attempts' "${second[@]}"
+spoilt "$runs/run-Second1/ledger.jsonl" 1 'run-Second1 may have been launched' "${second[@]}"
 during 'a batch manifest removed during the launch' "$manifest" "rm '$manifest'" \
     'the manifest changed during the launch' run-Second1
 during 'a plan edited during the launch' "$plan" "echo >> '$plan'" \
     'stored plan is missing or changed since prepare' run-Second1
-mkdir -p "$runs/run-First1/C1/red"  # A worker had this tree, so half a record is not a first one that nobody ever saw.
-spoilt "$runs/run-First1/ledger.jsonl" 1 'could not read the earlier runs of this plan' "${second[@]}"
-rm -r "$runs/run-First1/C1"
-spoilt "$runs/run-First1/manifest.json" 1 'run-First1 may have used attempts' "${second[@]}"
+# A trial repeats a launched plan, but does not pass over a damaged run.
+spoilt "$runs/run-First1/manifest.json" 1 'run-First1 may have been launched' "${second[@]}"
 cp "$runs/run-First1/manifest.json" "$scratch/manifest"
 jq '.plan_sha256 = ("b" * 64)' "$scratch/manifest" > "$runs/run-First1/manifest.json"
 label='an earlier run whose manifest names another plan'
@@ -162,12 +172,12 @@ for trial in true false 0 1 '""' '" \t"' '[]' '["again"]' '{}'; do
     try 1 'the manifest has a trial that is not a reason' "${second[@]}"
 done
 undispatched run-Second1
-jq '.trial = "again"' "$scratch/manifest" > "$runs/run-Second1/manifest.json"
+cp "$scratch/manifest" "$runs/run-Second1/manifest.json"
 label='a trial with a reason'
 try 0 'Workflow bead: ff-root' "${second[@]}"
-batch run-Third1
-label='a third run without a trial, none being exhausted'
-try 0 'Workflow bead: ff-root' launch run-Third1
+label='a run without a trial after two launches'
+try 1 'was already launched by run-First1, run-Second1.' launch run-Third1
+undispatched run-Third1
 for reason in '' ' ' $'\t\n'; do
     label='prepare with a blank reason'
     try 1 'expected --plan FILE [--trial REASON]' prepare --plan "$runs/run-First1/plan.json" --trial "$reason"

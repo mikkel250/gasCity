@@ -110,10 +110,6 @@ class Ledger(unittest.TestCase):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         if sys.platform != 'linux':  # Only Linux has prctl.
             self.program.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
-        # Stands in for gc: it prints the bead that a test wrote, or fails without one.
-        self.program.batch_stage.CITY, self.program.batch_stage.GC = self.root, self.root / 'gc'
-        self.program.batch_stage.GC.write_text(f'#!/bin/sh\nexec cat "{self.root}/bead.json"\n')
-        self.program.batch_stage.GC.chmod(0o755)
         self.batch = self.new_run('run-good')
         self.fill(self.batch)
         self.path = self.batch.ledger
@@ -209,9 +205,6 @@ class Ledger(unittest.TestCase):
                 status, out, err = self.call(command, self.batch.directory)
                 self.assertEqual((status, out), (3, ''))
                 self.assertIn(reason, err)
-        with self.subTest(command='exhausted'):
-            status, out, err = self.call('exhausted', self.root / 'runs', self.plan_sha256, 2)
-            self.assertEqual((status, out), (3, ''))
         self.assertEqual(len(self.calls()), judged, 'a commit from a refused ledger was judged')
         self.assertEqual(set(self.batch.directory.glob('verify-*')), reruns)
 
@@ -352,85 +345,33 @@ class Ledger(unittest.TestCase):
                     self.assertEqual((status, out), (3, ''))
         self.assertEqual(self.call('chain', self.batch.directory)[0], 0)
 
-    def test_exhausted_counts_only_checked_verdicts(self):
-        runs = self.root / 'runs'
-        self.assertEqual(self.call('exhausted', runs, self.plan_sha256, 2)[:2], (0, ''))
-        spent = self.new_run('run-spent')
-        self.dispatch(spent)
-        self.attempt(spent, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
-        self.assertEqual(self.call('exhausted', runs, self.plan_sha256, 2)[:2], (0, ''))
-        self.attempt(spent, 'C1', 'red', 2, BASE, 'e' * 40, 'quality', 'red:scope')
-        self.assertEqual(self.call('exhausted', runs, self.plan_sha256, 2)[:2], (0, 'run-spent'))
-        # A damaged run of another plan is not read.
-        self.path.write_bytes(self.good[1:])
-        self.assertEqual(self.call('exhausted', runs, 'b' * 64, 2)[:2], (0, ''))
-
-    def workflow(self, run, status='closed', **changed):
-        """Record this run's launch, and what Gas City answers about its workflow."""
-        self.dispatch(run)
-        metadata = {'gc.kind': 'workflow', 'gc.var.run': run.name, 'gc.outcome': 'fail', **changed}
-        (self.root / 'bead.json').write_text(json.dumps([{'id': 'root-1', 'status': status, 'metadata': metadata}]))
-
-    def launch(self, run, iteration, attempt=None, stage='red'):
-        run.append('launch', bead='C1', stage=stage, attempt=attempt or f'C1-{stage}-{iteration}',
-                   iteration=iteration, parent=BASE)
-
-    def exhausted(self):
-        return self.call('exhausted', self.root / 'runs', self.plan_sha256, 2)
-
-    def test_exhausted_counts_a_last_attempt_without_a_verdict(self):
-        """A worker that sets gc.outcome=fail skips the gate, and after the last attempt nothing records the gap."""
-        spent = self.new_run('run-spent')
-        self.attempt(spent, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
-        self.launch(spent, 2)
-        self.workflow(spent)
-        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
-        # The attempt may still be running or held.
-        for status in ('open', 'in_progress'):
-            self.workflow(spent, status)
-            self.assertEqual(self.exhausted()[:2], (0, ''))
-        # No answer is not the answer "not exhausted", and neither is an answer without a status.
-        self.workflow(spent, '')
-        status, out, err = self.exhausted()
-        self.assertEqual((status, out), (3, ''))
-        self.assertIn('root-1 has no status', err)
-        self.workflow(spent, **{'gc.var.run': 'run-other'})
-        self.assertEqual(self.exhausted()[:2], (3, ''))
-        (self.root / 'bead.json').unlink()
-        self.assertEqual(self.exhausted()[:2], (3, ''))
-        self.workflow(spent)
-        for record in ('{}', 'no JSON'):
-            (spent.directory / 'dispatch.json').write_text(record)
-            self.assertEqual(self.exhausted()[:2], (3, ''))
-        (spent.directory / 'dispatch.json').unlink()
-        status, out, err = self.exhausted()
-        self.assertEqual((status, out), (3, ''))
-        self.assertIn('its records do not tell', err)
-
-    def test_exhausted_counts_attempts_not_launches(self):
-        run = self.new_run('run-relaunched')
-        self.launch(run, 1)
-        self.launch(run, 1)
-        self.workflow(run)
-        self.assertEqual(self.exhausted()[:2], (0, ''))
-        # A last attempt that passed leaves the step accepted.
-        self.attempt(run, 'C1', 'red', 2, BASE, 'e' * 40, 'pass', 'red:pass')
-        self.assertEqual(self.exhausted()[:2], (0, ''))
-        self.launch(run, 2, stage='green')
-        self.launch(run, 2, stage='green')
-        self.assertEqual(self.exhausted()[:2], (0, 'run-relaunched'))
+    def launched(self, plan_sha256=None):
+        """Which runs launched the plan of these runs, or another one."""
+        return self.call('launched', self.root / 'runs', plan_sha256 or self.plan_sha256)
 
     def other_plan(self):
         """As `prepare` of an unrelated plan would ask."""
-        return self.call('exhausted', self.root / 'runs', 'b' * 64, 2)
+        return self.launched('b' * 64)
 
-    def spend(self, run):
-        self.dispatch(run)
-        for number, commit in ((1, 'f' * 40), (2, 'e' * 40)):
-            self.attempt(run, 'C1', 'red', number, BASE, commit, 'quality', 'red:scope')
-        # What a worker's launch and the cook also leave.
-        (run.directory / 'C1/red').mkdir(parents=True)
-        (run.directory / 'cook.json').write_text('{}')
+    def test_launched_names_every_launch_of_the_plan_whatever_became_of_it(self):
+        self.assertEqual(self.launched(), (0, 'run-good', ''))  # It passed.
+        repeat = self.new_run('run-repeat')
+        self.assertEqual(self.launched()[:2], (0, 'run-good'))
+        self.dispatch(repeat)
+        # No attempt yet, one that failed or has no verdict, a ledger that lost its last record or all of them.
+        self.assertEqual(self.launched()[:2], (0, 'run-good\nrun-repeat'))
+        self.attempt(repeat, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
+        repeat.append('launch', bead='C1', stage='red', attempt='C1-red-2', iteration=2, parent=BASE)
+        whole = repeat.ledger.read_bytes()
+        for data in (whole, whole[:-1], whole[:len(whole) // 2], b'', b'no ledger\n'):
+            repeat.ledger.write_bytes(data)
+            self.assertEqual(self.launched()[:2], (0, 'run-good\nrun-repeat'))
+        # A cook that Gas City never confirmed may have made a workflow.
+        record = json.loads((repeat.directory / 'dispatch.json').read_text())
+        del record['workflow_id']
+        (repeat.directory / 'dispatch.json').write_text(json.dumps(record))
+        self.assertEqual(self.launched()[:2], (0, 'run-good\nrun-repeat'))
+        self.assertEqual(self.other_plan(), (0, '', ''))
 
     def single_bead(self, name, launched):
         directory = self.root / 'runs' / name
@@ -485,68 +426,68 @@ class Ledger(unittest.TestCase):
 
     REFUSED = (3, '')
 
-    def assert_table(self, directory, table, spent):
-        """table: {entry: {damage: answers}}. The answers are those of `exhausted` for the plan of these runs and
-        for another plan, and of `workflows`: True for the usual answer, False for a refusal."""
-        usual = (0, spent), (0, ''), self.call('workflows', self.root / 'runs')[:2]
+    def assert_table(self, directory, table, launched='run-good'):
+        """table: {entry: {damage: whether it changes nothing}}. If not, the run is refused by `launched`, for the
+        plan of these runs and for another one, and by `workflows`."""
+        usual = (0, launched), (0, ''), self.call('workflows', self.root / 'runs')[:2]
         self.assertEqual(usual[2][0], 0)
         for name, rows in table.items():
-            for damage, expected in rows.items():
+            for damage, harmless in rows.items():
                 kinds = {'missing': ['missing'], 'unreadable': ['FIFO', 'link', b'{"a": '],
                          'altered': self.altered(directory)[name]}[damage]
                 for kind in kinds:
                     with self.subTest(entry=name, damage=damage, kind=kind), self.damaged(directory, name, kind):
-                        answers = self.exhausted(), self.other_plan(), self.call('workflows', self.root / 'runs')
-                        for answer, normal, wanted in zip(answers, usual, expected):
-                            if wanted:
+                        answers = self.launched(), self.other_plan(), self.call('workflows', self.root / 'runs')
+                        for answer, normal in zip(answers, usual):
+                            if harmless:
                                 self.assertEqual(answer[:2], normal, answer[2])
                             else:
                                 self.assertEqual((answer[0], answer[2].count(directory.name) > 0), (3, True), answer)
-        self.assertEqual((self.exhausted()[:2], self.other_plan()[:2],
+        self.assertEqual((self.launched()[:2], self.other_plan()[:2],
                           self.call('workflows', self.root / 'runs')[:2]), usual)
 
-    ALL, NONE, OTHER_PLANS = (True,) * 3, (False,) * 3, (False, True, True)
+    KINDS = 'missing', 'unreadable', 'altered'
 
-    def test_a_damaged_launched_run_never_loses_its_attempts(self):
-        """Its identity must hold for anyone to pass it over. Its plan and ledger matter only to the same plan."""
-        spent = self.new_run('run-spent')
-        self.spend(spent)
-        every, plan_only = (dict.fromkeys(('missing', 'unreadable', 'altered'), answers)
-                            for answers in (self.NONE, self.OTHER_PLANS))
-        self.assert_table(spent.directory, {
-            'manifest.json': every, 'dispatch.json': every, 'plan.json': plan_only, 'ledger.jsonl': plan_only,
-            # `launch` alone reads it, at once. Here it only shows that there was a launch.
-            'cook.json': dict.fromkeys(every, self.ALL)}, 'run-spent')
+    def test_a_launch_of_the_plan_cannot_vanish(self):
+        """The two records that tell whose launch it was must hold. Nothing else is read."""
+        run = self.new_run('run-launched')
+        self.dispatch(run)
+        (run.directory / 'C1/red').mkdir(parents=True)  # What a worker's launch and the cook also leave.
+        (run.directory / 'cook.json').write_text('{}')
+        self.assert_table(run.directory, {
+            **{name: dict.fromkeys(self.KINDS, False) for name in ('manifest.json', 'dispatch.json')},
+            **{name: dict.fromkeys(self.KINDS, True) for name in ('plan.json', 'ledger.jsonl', 'cook.json')},
+        }, 'run-good\nrun-launched')
 
-    def test_a_run_that_was_never_launched_spent_nothing(self):
+    def test_a_run_that_was_never_launched_does_not_count(self):
         """As long as it is exactly what prepare left. Launching it checks the rest."""
         prepared = self.new_run('run-prepared')
         self.assert_table(prepared.directory, {
-            'manifest.json': {'missing': self.ALL,  # An interrupted prepare. pilot-run launches none.
-                              'unreadable': self.NONE},
-            'dispatch.json': dict.fromkeys(('unreadable', 'altered'), self.NONE),
-            'plan.json': {'missing': self.NONE, 'unreadable': self.ALL, 'altered': self.ALL},
-            'ledger.jsonl': dict.fromkeys(('missing', 'unreadable', 'altered'), self.NONE),
-            'cook.json': dict.fromkeys(('unreadable', 'altered'), self.NONE)}, '')
+            'manifest.json': {'missing': True,  # An interrupted prepare. pilot-run launches none.
+                              'unreadable': False},
+            'dispatch.json': dict.fromkeys(('unreadable', 'altered'), False),
+            'plan.json': {'missing': False, 'unreadable': True, 'altered': True},
+            'ledger.jsonl': dict.fromkeys(self.KINDS, False),
+            'cook.json': dict.fromkeys(('unreadable', 'altered'), False)})
         manifest = json.loads((prepared.directory / 'manifest.json').read_text())
         for changed, answer in (({}, True), ({'plan_sha256': 'b' * 64}, True), ({'run': 'run-other'}, False),
                                 ({'plan_sha256': None}, False), ({'plan_sha256': ['x']}, False),
                                 ({'task': 'help'}, False), ({'plan_sha256': None, 'task': 'help'}, False)):
             with self.subTest(manifest=changed), \
                     self.damaged(prepared.directory, 'manifest.json', json.dumps({**manifest, **changed}).encode()):
-                self.assertEqual(self.exhausted()[0], 0 if answer else 3)
+                self.assertEqual(self.launched()[0], 0 if answer else 3)
 
     def test_a_single_bead_run_blocks_a_batch_only_if_it_is_damaged(self):
         launched, prepared = self.single_bead('run-single', True), self.single_bead('run-ready', False)
-        every = dict.fromkeys(('missing', 'unreadable', 'altered'), self.NONE)
-        self.assert_table(launched, {'manifest.json': every, 'dispatch.json': every}, '')
+        every = dict.fromkeys(self.KINDS, False)
+        self.assert_table(launched, {'manifest.json': every, 'dispatch.json': every})
         self.assert_table(prepared, {
-            'manifest.json': {'missing': self.ALL, 'unreadable': self.NONE},
-            'dispatch.json': dict.fromkeys(('unreadable', 'altered'), self.NONE),
-            'cook.json': dict.fromkeys(('unreadable', 'altered'), self.NONE)}, '')
+            'manifest.json': {'missing': True, 'unreadable': False},
+            'dispatch.json': dict.fromkeys(('unreadable', 'altered'), False),
+            'cook.json': dict.fromkeys(('unreadable', 'altered'), False)})
         for extra in ('artifacts/red.json', 'green-recheck-1', '.manifest.tmp', 'plan.json'):
             with self.subTest(extra), self.damaged(prepared, extra, b'{}'):
-                self.assertEqual(self.exhausted()[:2], self.REFUSED)
+                self.assertEqual(self.launched()[:2], self.REFUSED)
 
     def test_every_stage_of_prepare_can_be_interrupted(self):
         directory = self.root / 'runs/run-half'
@@ -557,50 +498,51 @@ class Ledger(unittest.TestCase):
                 with self.subTest(steps[:number]):
                     for name in steps[:number]:
                         (directory / name).touch() if '.' in name else (directory / name).mkdir()
-                    self.assertEqual(self.exhausted()[:2], (0, ''))
+                    self.assertEqual(self.launched()[:2], (0, 'run-good'))
                     self.assertEqual(self.call('workflows', self.root / 'runs')[:2], (0, 'root-1\n'))
                     # The same with anything that only a launch leaves.
                     for name in ('ledger.lock', 'stage.log', 'cook.json', 'C1'):
                         with self.damaged(directory, name, b''):
-                            self.assertEqual(self.exhausted()[:2], self.REFUSED, name)
+                            self.assertEqual(self.launched()[:2], self.REFUSED, name)
                     for name in steps[:number]:
                         (directory / name).unlink() if '.' in name else (directory / name).rmdir()
 
-    def test_an_empty_ledger_counts_nothing_only_if_no_worker_had_a_tree(self):
-        global BEADS
-        self.addCleanup(globals().__setitem__, 'BEADS', BEADS)
-        BEADS = ('packs', 'C2')  # prepare makes a directory of the first name in every run.
-        run = self.new_run('run-empty')
-        (run.directory / 'packs/packs.implementer.json').write_text('{}')
-        self.assertEqual(self.exhausted()[:2], (0, ''))
-        self.dispatch(run)
-        self.assertEqual(self.exhausted()[:2], (0, ''))
-        for tree in ('packs/red', 'packs/green', 'packs/attempts', 'C2/red'):
-            with self.subTest(tree):
-                (run.directory / tree).mkdir(parents=True)
-                status, out, err = self.exhausted()
-                self.assertEqual((status, out), self.REFUSED)
-                self.assertIn('a worker had a tree, but the ledger is empty', err)
-                self.assertEqual(self.other_plan()[:2], (0, ''))
-                (run.directory / tree).rmdir()
-        self.assertEqual(self.exhausted()[:2], (0, ''))
+    def test_packs_may_hide_no_launch(self):
+        """The trees of a bead named packs are in there too. They count with and without a manifest."""
+        prepared = self.new_run('run-prepared')
+        packs, manifest = prepared.directory / 'packs', prepared.directory / 'manifest.json'
+        kept, pack = manifest.read_bytes(), packs / 'C1.implementer.json'
+        for name in ('C1.test-author.json', 'C1.implementer.json', 'packs.implementer.json'):
+            (packs / name).write_text('{}')
+        for present in (True, False):
+            manifest.write_bytes(kept) if present else manifest.unlink()
+            self.assertEqual((self.launched()[:2], self.other_plan()[:2]), ((0, 'run-good'), (0, '')))
+            for name, make in (('red', Path.mkdir), ('green', Path.mkdir), ('attempts', Path.mkdir),
+                               ('C2.implementer.json', Path.mkdir), ('C2.implementer.json', os.mkfifo),
+                               ('C2.implementer.json', lambda path: path.symlink_to(pack)),
+                               ('notes.json', Path.touch)):
+                with self.subTest(name, manifest=present):
+                    make(packs / name)
+                    self.assertEqual((self.launched()[:2], self.other_plan()[:2]), (self.REFUSED,) * 2)
+                    (packs / name).rmdir() if (packs / name).is_dir() else (packs / name).unlink()
+        self.assertEqual(self.launched()[:2], (0, 'run-good'))
 
     def test_refuses_a_run_that_cannot_be_listed(self):
-        spent = self.new_run('run-spent')
-        self.spend(spent)
+        run = self.new_run('run-launched')
+        self.dispatch(run)
         kept = self.root / 'kept'
-        spent.directory.rename(kept)
+        run.directory.rename(kept)
         for make in (lambda path: path.symlink_to(kept), Path.touch):
-            make(spent.directory)
-            self.assertEqual((self.exhausted()[:2], self.other_plan()[:2]), (self.REFUSED,) * 2)
-            spent.directory.unlink()
-        kept.rename(spent.directory)
-        spent.directory.chmod(0)
+            make(run.directory)
+            self.assertEqual((self.launched()[:2], self.other_plan()[:2]), (self.REFUSED,) * 2)
+            run.directory.unlink()
+        kept.rename(run.directory)
+        run.directory.chmod(0)
         try:
-            self.assertEqual((self.exhausted()[:2], self.other_plan()[:2]), (self.REFUSED,) * 2)
+            self.assertEqual((self.launched()[:2], self.other_plan()[:2]), (self.REFUSED,) * 2)
         finally:
-            spent.directory.chmod(0o755)
-        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
+            run.directory.chmod(0o755)
+        self.assertEqual(self.launched()[:2], (0, 'run-good\nrun-launched'))
 
     def test_workflows_lists_every_launch(self):
         runs = self.root / 'runs'
@@ -657,8 +599,8 @@ class Ledger(unittest.TestCase):
     def test_report_shows_every_launched_attempt(self):
         run = self.new_run('run-open')
         self.attempt(run, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
-        self.launch(run, 2)
-        self.launch(run, 2)
+        for _ in range(2):
+            run.append('launch', bead='C1', stage='red', attempt='C1-red-2', iteration=2, parent=BASE)
         status, out, err = self.call('report', run.directory)
         self.assertEqual(status, 0, err)
         lines = out.splitlines()
