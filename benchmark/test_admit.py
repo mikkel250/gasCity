@@ -154,6 +154,36 @@ class Sandbox(unittest.TestCase):
             self.assertEqual(start[start.index('--security-opt') + 1], 'no-new-privileges')
             self.assertEqual(cleanup, ['docker', 'rm', '-f', start[start.index('--name') + 1]])
 
+    def docker(self, seconds, packing=0, running=0):
+        """Run a job in a fake container with `seconds` left of the task's time. Returns the timeout it was given."""
+        clock, given = Clock(), []
+
+        def run(argv, *, timeout, **_more):
+            if argv[1] == 'run':
+                given.append(timeout)
+                clock.now += running
+            return mock.Mock(returncode=0, stdout=b'{"tree": "seed"}\n')
+
+        def add(*_args, **_more):
+            clock.now += packing
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(admit.time, 'monotonic', clock), \
+                mock.patch.object(admit.subprocess, 'run', run), mock.patch.object(admit.tarfile.TarFile, 'add', add):
+            try:
+                self.assertEqual(admit.run_sandbox(Path(temp), 'docker', clock.now + seconds), {'seed': {'tree': 'seed'}})
+            finally:
+                self.given = given
+
+    def test_the_docker_sandbox_takes_its_time_from_what_is_left_once_the_job_is_packed(self):
+        self.docker(100, packing=40, running=59)
+        self.assertEqual(self.given, [60])
+        for packing, running, problem, given in ((100, 0, 'timed out before the sandbox started', []),
+                                                 (40, 60, 'timed out before the sandbox finished', [60])):
+            with self.subTest(problem=problem):
+                with self.assertRaisesRegex(admit.Problem, f'^{problem}$'):
+                    self.docker(100, packing, running)
+                self.assertEqual(self.given, given)
+
     def test_cleanup_failure_preserves_the_primary_docker_failure(self):
         for start, primary in ((subprocess.TimeoutExpired('docker', 1), 'sandbox timed out'),
                                (mock.Mock(returncode=125), 'sandbox failed with status 125'),
@@ -213,7 +243,7 @@ class Sandbox(unittest.TestCase):
         # With more than that left, compiling still gets five minutes at most.
         self.host(1000)
         self.assertEqual(self.allowed, [('go', 300), ('caserun', 1000)])
-        with self.assertRaises(subprocess.TimeoutExpired):
+        with self.assertRaisesRegex(admit.Problem, '^sandbox could not compile caserun in 300 seconds$'):
             self.host(1000, compiling=301)
 
     def test_the_host_sandbox_starts_nothing_and_takes_no_result_after_the_tasks_time(self):
@@ -569,7 +599,8 @@ class DockerAdmission(unittest.TestCase):
             clock.now += seconds.get('frames', 0)
             return frames
 
-        def run_docker(job_dir, left):
+        def run_docker(job_dir, deadline):
+            left = admit.seconds_left(deadline, 'the sandbox started')
             job = json.loads((job_dir / 'job.json').read_text())
             # The cases stay with the oracle: the build-and-test container gets none.
             self.assertEqual((job['cases'], list((job_dir / 'cases').iterdir())), ([], []))
@@ -711,7 +742,7 @@ class DockerAdmission(unittest.TestCase):
                     '    print("ready\\nstarting", flush=True)\n    sys.exit(2)\n')
                 (Path(temp) / 'docker').chmod(0o700)
 
-                def run_docker(job_dir, _left):
+                def run_docker(job_dir, _deadline):
                     trees = json.loads((job_dir / 'job.json').read_text())['trees']
                     return ''.join(json.dumps({'tree': tree['name'], 'built': True, 'tests': True, 'cases': []}) + '\n'
                                    for tree in trees).encode()

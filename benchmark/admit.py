@@ -183,7 +183,7 @@ def run_host(job_dir, deadline):
                        env={**os.environ, 'GOFLAGS': '', 'GOWORK': 'off'})
     except subprocess.TimeoutExpired:
         seconds_left(deadline, 'the sandbox compiled caserun')
-        raise
+        raise Problem(f'sandbox could not compile caserun in {HOST_BUILD_SECONDS} seconds') from None
     timeout = seconds_left(deadline, 'the sandbox ran caserun')
     with subprocess.Popen([str(runner), str(job_dir)], stdout=subprocess.PIPE) as process:
         try:
@@ -220,10 +220,12 @@ def docker_cleanup_problem(name):
     return f'could not remove sandbox container {name}: {detail}'
 
 
-def run_docker(job_dir, timeout):
+def run_docker(job_dir, deadline):
+    """Run the job in a container, in what is left before `deadline` once the job is packed."""
     payload = io.BytesIO()
     with tarfile.open(fileobj=payload, mode='w') as tar:
         tar.add(job_dir, arcname='.')
+    timeout = seconds_left(deadline, 'the sandbox started')
     name = f'gascity-bench-admit-{uuid.uuid4().hex}'
     failure = None
     try:
@@ -239,6 +241,7 @@ def run_docker(job_dir, timeout):
             ], input=payload.getvalue(), stdout=subprocess.PIPE, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise Problem('sandbox timed out') from None
+        seconds_left(deadline, 'the sandbox finished')  # as in run_host
         if result.returncode:
             raise Problem(f'sandbox failed with status {result.returncode}')
         return result.stdout
@@ -260,7 +263,7 @@ def run_sandbox(job_dir, sandbox, deadline):
     if sandbox == 'host':
         stdout = run_host(job_dir, deadline)
     else:
-        stdout = run_docker(job_dir, seconds_left(deadline, 'the sandbox started'))
+        stdout = run_docker(job_dir, deadline)
     trees = {}
     for line in stdout.splitlines():
         tree = json.loads(line)
