@@ -211,7 +211,7 @@ class Rehearsal:
         # The start script seeded the pilot's .gitignore and committed the rig's config, still trackable.
         self.x('sh', '-ec', '''cd /factory/pilot
             git ls-files --error-unmatch -- .gitignore .beads/config.yaml
-            head -c "$(stat -c %s /opt/factory/pilot/.gitignore)" .gitignore | cmp - /opt/factory/pilot/.gitignore
+            grep -qx catalog-check .gitignore  # only the seed has it; gc rig add rewrites other lines
             rc=0; git check-ignore -q --no-index -- .beads/config.yaml || rc=$?
             test "$rc" -eq 1
             git check-ignore -q --no-index -- .beads/local-state-probe''')
