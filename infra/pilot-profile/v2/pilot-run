@@ -39,6 +39,7 @@ read_manifest() {
     manifest=$(jq -ec '.value | objects' <<<"$record") && manifest_sha256=$(jq -er .sha256 <<<"$record")
 }
 is_batch() { jq -e '.kind == "batch"' <<<"$manifest" >/dev/null; }
+was_launched() { [[ -e $dir/dispatch.json || -L $dir/dispatch.json ]]; }
 # read_root: the confirmed workflow ID of the run in $dir.
 read_root() { root=$(evidence dispatch.json | jq -er '.workflow_id | select(type == "string" and length > 0)'); }
 
@@ -190,14 +191,22 @@ use_run() {
     read_manifest || fail "unreadable manifest for $id"
 }
 
+# Under the launch lock. The staged copy stays out of the run directory, where pilot-batch refuses a name that it
+# does not know. Whatever has its name is a leftover, and a FIFO would block the write.
+record_launch() {
+    local staged=$runs/.dispatch.json.tmp
+    rm -rf -- "$staged"
+    printf '%s\n' "$1" > "$staged"
+    mv -T -- "$staged" "$dir/dispatch.json"
+}
+
 launch() {
     local roots root hash main identity task binding bead trial snapshot record
     local -a task_vars=()
     use_run "$@"
     exec 9>"$runs/launch.lock"
     flock -n 9 || fail "launch already in progress"
-    [[ ! -e $dir/dispatch.json && ! -L $dir/dispatch.json ]] ||
-        fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
+    ! was_launched || fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
     # Do not enqueue a fresh pilot while the model route is active or held.
     guard_state="$city/.gc/runtime/cursor-guard"
     # A link to nothing counts too: batch-stage takes any marker it cannot read for a hold.
@@ -224,7 +233,7 @@ launch() {
             ;;
         *) fail "unexpected formula/task in manifest: $formula/$task" ;;
     esac
-    roots=$(batch workflows "$runs") || fail "unconfirmed earlier launch; reconcile it before launching again"
+    roots=$(batch workflows "$runs") || fail "unconfirmed earlier launch or damaged run directory; reconcile it before launching again"
     for root in $roots; do
         gc_read bd show "$root" --json | jq -e '.[0].status == "closed"' >/dev/null ||
             fail "earlier workflow $root is still open or unreadable"
@@ -244,7 +253,6 @@ launch() {
     main=$(main_ref) || fail "could not read refs/heads/main before launch"
     binding=$(launch_binding) || fail "invalid manifest; prepare a new run"
     if is_batch; then
-        stored_plan_matches "$binding" || fail "stored plan is missing or changed since prepare; prepare a new run"
         # Again, under the launch lock: another run of this plan may have used up a step since prepare.
         trial=$(jq -er '.trial | if . == null then "" else strings | select(test("\\S")) end' <<<"$manifest") ||
             fail "the manifest has a trial that is not a reason; prepare a new run"
@@ -255,10 +263,12 @@ launch() {
     snapshot=$(jq -cn --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after" \
         --argjson identity "$identity" --argjson binding "$binding" \
         '{events_after:$seq, pre_launch:($identity + $binding + {run:$run, main:$main, config_sha256:$hash})}')
-    # Whatever has these names is not ours, and a FIFO would block the write under the launch lock.
-    rm -f -- "$dir/dispatch.json.tmp" "$dir/.events-after.tmp"
-    printf '%s\n' "$snapshot" > "$dir/dispatch.json.tmp"
-    mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
+    # Last, because everything above took time: the run on disk is still the one that was checked.
+    [[ $(batch read "$dir/manifest.json" | jq -r .sha256) == "$manifest_sha256" ]] ||
+        fail "the manifest changed during the launch; prepare a new run"
+    ! is_batch || stored_plan_matches "$binding" ||
+        fail "stored plan is missing or changed since prepare; prepare a new run"
+    record_launch "$snapshot"
     if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
         ! record=$(evidence cook.json | jq -ce --arg formula "$formula" --argjson dispatch "$snapshot" '
             select(.ok == true and .mode == "cook" and .formula == $formula and
@@ -267,11 +277,7 @@ launch() {
         fail "launch did not confirm success; inspect the dispatch record before attempting another run"
     fi
     root=$(jq -er .workflow_id <<<"$record")
-    printf '%s\n' "$record" > "$dir/dispatch.json.tmp"
-    mv -- "$dir/dispatch.json.tmp" "$dir/dispatch.json"
-    # Retain the legacy cursor file for inspecting runs with an older helper.
-    printf '%s\n' "$events_after" > "$dir/.events-after.tmp"
-    mv -- "$dir/.events-after.tmp" "$dir/events-after"
+    record_launch "$record"
     printf 'Run: %s\nWorkflow bead: %s\nEvents after: %s\n' "$id" "$root" "$events_after"
     # The run directory is writable by workers. This copy lets completion be checked against the launch.
     printf 'Launch snapshot (keep a copy outside the container):\n%s\n' "$(jq -cS .pre_launch <<<"$snapshot")"
@@ -313,6 +319,7 @@ report_batch() {
 report() {
     use_run "$@"
     is_batch || fail "report is for a batch run; use status"
+    was_launched || fail "$id was never launched"
     report_batch
 }
 
@@ -495,8 +502,7 @@ wait_run() {
     [[ $id =~ ^run-[a-zA-Z0-9]+$ ]] || die "supply the printed run ID"
     dir=$runs/$id
     read_manifest || die "no prepared run at $dir"
-    [[ -e $dir/dispatch.json || -L $dir/dispatch.json ]] ||
-        die "no dispatch.json for $id; launch first or reconcile"
+    was_launched || die "no dispatch.json for $id; launch first or reconcile"
     read_root ||
         die "malformed or missing workflow_id in $dir/dispatch.json"
 
@@ -506,22 +512,8 @@ wait_run() {
     state=$(workflow_resolution "$root") || die "could not read workflow bead $root"
     settle_wait "$state" || true
 
-    if cursor=$(evidence dispatch.json |
-        jq -er '.events_after | select(type == "number" or (type == "string" and test("^[0-9]+$")))'); then
-        :
-    elif [[ -e $dir/events-after || -L $dir/events-after ]]; then
-        cursor=$(batch read "$dir/events-after" | jq -r .value) && [[ $cursor =~ ^[0-9]+$ ]] ||
-            die "malformed events-after cursor for $id"
-    else
-        # Legacy runs: bracket cursor capture with authoritative reads. A close
-        # at/before this exclusive cursor must settle before we subscribe.
-        cursor=$(gc_read events --seq) || die "could not read events cursor"
-        cursor=$(printf '%s' "$cursor" | tr -d '[:space:]')
-        [[ $cursor =~ ^[0-9]+$ ]] || die "events cursor was not a seq: $cursor"
-        state=$(workflow_resolution "$root") || die "could not read workflow bead $root after cursor"
-        settle_wait "$state" || true
-    fi
-    [[ $cursor =~ ^[0-9]+$ ]] || die "malformed events cursor for $id"
+    cursor=$(evidence dispatch.json | jq -er '.events_after | numbers') && [[ $cursor =~ ^[0-9]+$ ]] ||
+        die "malformed events cursor for $id"
 
     watch_dir=$(mktemp -d "${TMPDIR:-/tmp}/pilot-wait.XXXXXXXX") || die "could not create watch temp directory"
     watch_status=0

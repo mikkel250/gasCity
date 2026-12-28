@@ -668,7 +668,7 @@ class Rehearsal:
 
         # What prepare fixed must still hold at launch. Each change is refused before anything is dispatched.
         for label, path, edit, reason in (
-            ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since prepare'),
+            ('a missing plan', f'{RUN}/plan.json', None, 'lacks something that prepare writes'),
             ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
              'stored plan is missing or changed since prepare'),
             # Nobody will ever write to this one, and a launch that waits for it blocks every other launch.
@@ -914,7 +914,7 @@ class Rehearsal:
         status, run, err = self.pilot_run('prepare', '--task', 'help')
         require(status == 0, f'prepare failed: {err}')
         directory = f'/factory/pilot-runs/{run}'
-        self.x('sh', '-ec', 'printf "good\n" > "$1/rehearsal-case"', '_', directory)
+        self.x('sh', '-ec', 'echo good > /tmp/lane-b/rehearsal-case')
         manifest = json.loads(self.x('cat', f'{directory}/manifest.json'))
         with self.changed(CONFIG_FILE, 'echo >> "$1"'):
             self.launch_refused('a changed configuration', 'configuration changed since prepare', run)
@@ -957,7 +957,7 @@ class Rehearsal:
         # The gate reports a blocked worker only as a missing commit. status shows what the worker wrote, on one line.
         status, blocked, err = self.pilot_run('prepare', '--task', 'help')
         require(status == 0, f'prepare failed: {err}')
-        self.x('sh', '-ec', 'printf "blocked\n" > "$1/rehearsal-case"', '_', f'/factory/pilot-runs/{blocked}')
+        self.x('sh', '-ec', 'echo blocked > /tmp/lane-b/rehearsal-case')
         self.seat_free()
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')

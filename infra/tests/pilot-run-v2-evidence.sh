@@ -2,8 +2,9 @@
 # What pilot-run accepts as the records of a run. Offline, no city and no model:
 #   infra/tests/pilot-run-v2-evidence.sh IMAGE
 # Workers can write the run directory. A record that is a link, a FIFO, a directory or half a file must be refused
-# at once: a launch that waits for one holds the launch lock. Neither may a spent run of the same plan vanish with
-# one of its files, nor a trial without a reason repeat it. Every case ends with the good record accepted again.
+# at once: a launch that waits for one holds the launch lock. Neither may an earlier run vanish with one of its files,
+# nor a trial without a reason repeat a spent plan, nor a launch record what it did not check. Every case ends with
+# the good record accepted again.
 set -euo pipefail
 
 if [[ ${1:-} != --inside ]]; then
@@ -32,7 +33,7 @@ mkdir "$scratch/bin"
 cat > "$scratch/bin/gc" <<SHIM
 #!/bin/bash
 case "\$1 \$2" in
-    'events --seq') echo 1; exit ;;
+    'events --seq') eval "\${DURING_LAUNCH:-}"; echo 1; exit ;;
     'formula cook')
         exec jq -nc --arg f "\$3" '{ok: true, mode: "cook", formula: \$f, root_id: "ff-root", id_mapping: {(\$f): "ff-root"}}' ;;
     'bd show')
@@ -81,30 +82,44 @@ label='a good run'
 try 0 'Workflow bead: ff-root' launch "$earlier"
 run=$(pilot-run prepare --task help "$base" 2>/dev/null)
 not_missing=1 spoilt "$runs/$run/manifest.json" 1 "unreadable manifest for $run" launch "$run"
-not_missing=1 spoilt "$runs/$earlier/dispatch.json" 1 'unconfirmed earlier launch' launch "$run"
-# Without its dispatch record, cook.json still shows that the earlier run was launched.
-mv "$runs/$earlier/dispatch.json" "$scratch/kept"
-label='an earlier run without its dispatch record'
-try 1 'unconfirmed earlier launch' launch "$run"
-mv "$scratch/kept" "$runs/$earlier/dispatch.json"
+spoilt "$runs/$earlier/dispatch.json" 1 "$earlier may have used attempts" launch "$run"
+spoilt "$runs/$earlier/manifest.json" 1 "$earlier may have used attempts" launch "$run"
+label='a file that prepare did not write'
+touch "$runs/$run/other"
+try 1 "$run may have used attempts" launch "$run"
+rm "$runs/$run/other"
 undispatched "$run"
+# during LABEL FILE EDIT TEXT RUN: while launch asks Gas City for the event cursor, its run changes. Nothing is
+# dispatched, and the restored run is as it was.
+during() {
+    label=$1
+    cp -p -- "$2" "$scratch/before"
+    DURING_LAUNCH="$3" try 1 "$4" launch "$5"
+    undispatched "$5"
+    mv -f -- "$scratch/before" "$2"
+}
+manifest=$runs/$run/manifest.json
+during 'a manifest removed during the launch' "$manifest" "rm '$manifest'" 'the manifest changed during the launch' "$run"
+during 'a manifest edited during the launch' "$manifest" "echo >> '$manifest'" 'the manifest changed during the launch' "$run"
 ln -s /nowhere "$runs/$run/dispatch.json"
 label='a link to nothing as the dispatch record'
 try 1 'launch already attempted' launch "$run"
 rm "$runs/$run/dispatch.json"
-mkfifo "$runs/$run/dispatch.json.tmp" "$runs/$run/.events-after.tmp"
-label='FIFOs under the names launch writes first'
+mkfifo "$runs/.dispatch.json.tmp"
+label='a FIFO under the name launch writes first'
 try 0 'Workflow bead: ff-root' launch "$run"
 
 export RUN=$run
 spoilt "$runs/$run/manifest.json" 3 "no prepared run at $runs/$run" wait "$run" --timeout 2s
 not_missing=1 spoilt "$runs/$run/dispatch.json" 3 'malformed or missing workflow_id' wait "$run" --timeout 2s
 spoilt "$runs/$run/dispatch.json" 1 'no confirmed workflow ID' review "$run"
-jq 'del(.events_after)' "$runs/$run/dispatch.json" > "$scratch/legacy"
 cp "$runs/$run/dispatch.json" "$scratch/dispatch"
-cp "$scratch/legacy" "$runs/$run/dispatch.json"
 export STATE=open
-not_missing=1 spoilt "$runs/$run/events-after" 3 "malformed events-after cursor for $run" wait "$run" --timeout 2s
+for cursor in null '"1"' -1 1.5; do
+    jq --argjson cursor "$cursor" '.events_after = $cursor' "$scratch/dispatch" > "$runs/$run/dispatch.json"
+    label="the event cursor $cursor"
+    try 3 "malformed events cursor for $run" wait "$run" --timeout 2s
+done
 unset STATE
 cp "$scratch/dispatch" "$runs/$run/dispatch.json"
 label='the restored run'
@@ -112,7 +127,7 @@ try 1 "Run $run: fail (workflow ff-root)" wait "$run" --timeout 2s
 
 # Two runs of one plan. pilot-run prepares a batch only on the catalog's base, so these are made by hand.
 batch() {
-    mkdir "$runs/$1"
+    mkdir -p "$runs/$1/packs"
     jq -nc --arg base "$base" '{base_commit: $base, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
     : > "$runs/$1/ledger.jsonl"
     jq --arg run "$1" --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" 'del(.task) + {run: $run,
@@ -124,11 +139,17 @@ batch run-Second1
 label='the first run of a plan'
 try 0 'Workflow bead: ff-root' launch run-First1
 second=(launch run-Second1)
-spoilt "$runs/run-Second1/plan.json" 1 'stored plan is missing or changed since prepare' "${second[@]}"
-mkdir "$runs/run-First1/C1"  # A worker had this tree, so half a record is not a first one that nobody ever saw.
+plan=$runs/run-Second1/plan.json manifest=$runs/run-Second1/manifest.json
+not_missing=1 spoilt "$plan" 1 'stored plan is missing or changed since prepare' "${second[@]}"
+spoilt "$runs/run-Second1/ledger.jsonl" 1 'run-Second1 may have used attempts' "${second[@]}"
+during 'a batch manifest removed during the launch' "$manifest" "rm '$manifest'" \
+    'the manifest changed during the launch' run-Second1
+during 'a plan edited during the launch' "$plan" "echo >> '$plan'" \
+    'stored plan is missing or changed since prepare' run-Second1
+mkdir -p "$runs/run-First1/C1/red"  # A worker had this tree, so half a record is not a first one that nobody ever saw.
 spoilt "$runs/run-First1/ledger.jsonl" 1 'could not read the earlier runs of this plan' "${second[@]}"
-rmdir "$runs/run-First1/C1"
-spoilt "$runs/run-First1/manifest.json" 1 'run-First1 may have used attempts of this plan' "${second[@]}"
+rm -r "$runs/run-First1/C1"
+spoilt "$runs/run-First1/manifest.json" 1 'run-First1 may have used attempts' "${second[@]}"
 cp "$runs/run-First1/manifest.json" "$scratch/manifest"
 jq '.plan_sha256 = ("b" * 64)' "$scratch/manifest" > "$runs/run-First1/manifest.json"
 label='an earlier run whose manifest names another plan'

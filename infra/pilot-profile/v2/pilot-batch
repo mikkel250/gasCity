@@ -4,7 +4,7 @@
   pilot-batch read FILE
       Print {"sha256": ..., "value": ...} for a JSON file in a run directory.
   pilot-batch workflows RUNS
-      Print the workflow ID of every launched run. Refuse if one launch has none on record.
+      Print the workflow ID of every launched run. Refuse if a launch has none on record, or a run is damaged.
   pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS
       Print each earlier run of this plan in which a step used every attempt without a pass.
       Asks Gas City whether the workflow is closed when only that tells.
@@ -16,6 +16,9 @@
       Stop, and record nothing, once the process that started this is gone.
   pilot-batch report RUN_DIR
       Print every attempt and its verdict.
+  pilot-batch recheck RECORDS SECONDS PARENT_PID
+      Run the single-bead green gate again in the current worktree, with its records in RECORDS, and exit as it
+      does. No process it started is left after its end, after SECONDS, or once the parent is gone.
 
 Exit 3 means the run's records are missing, damaged or do not hold up.
 """
@@ -30,29 +33,32 @@ from pathlib import Path
 import re
 import signal
 import sys
+import tempfile
 
 GIT_DIR = Path('/factory/pilot/.git')
 JUDGE = Path('/opt/factory/bead_judge/judge.py')
 STAGES = ('red', 'green')
 SHA256 = re.compile(r'[0-9a-f]{64}')
-# pilot-run writes these in a run directory only when it launches the run, dispatch.json first.
-LAUNCH_FILES = {'dispatch.json', 'cook.json', 'events-after'}
+# All that prepare writes in the directory of a batch, and of a single-bead run. The manifest comes last.
+BATCH_ENTRIES = {'plan.json', 'packs', 'ledger.jsonl', 'manifest.json'}
+SINGLE_ENTRIES = {'artifacts', 'tests', 'implementation', 'manifest.json'}
 
 
 class Invalid(Exception):
     """The run's records cannot support the answer."""
 
 
-def load_batch_stage():
-    """The gate program beside this one, as a module: one copy of the rules decides what a good ledger is."""
-    loader = importlib.machinery.SourceFileLoader('batch_stage', str(Path(__file__).with_name('batch-stage')))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
+def load_program(name, path):
+    """Another program of this image, as a module: one copy of its rules."""
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    sys.modules[name] = module  # The judge's data classes look themselves up here.
     loader.exec_module(module)
     return module
 
 
 sys.dont_write_bytecode = True
-batch_stage = load_batch_stage()
+batch_stage = load_program('batch_stage', Path(__file__).with_name('batch-stage'))
 
 
 def read_json(path):
@@ -89,20 +95,48 @@ def list_runs(runs):
     return found
 
 
-def was_launched(directory, names):
-    """Whether anything here shows a launch. Only a launch puts a record in the ledger, so one counts too."""
+def subject(record, name):
+    """(plan hash, task) that a manifest or a launch record names for this run. Exactly one of them is set."""
+    plan, task = record.get('plan_sha256'), record.get('task')
+    if record.get('run') != name or not (SHA256.fullmatch(plan) if task is None else
+                                         plan is None and isinstance(task, str) and task):
+        raise ValueError('a record does not name this run and either its plan or its task')
+    return plan, task
+
+
+def launch_record(directory, names):
+    """What dispatch.json says of a launched run, or None for one that was never launched and so spent nothing.
+
+    A directory that is not exactly one of these is refused, whatever plan is asked about: attempts of that plan
+    could have vanished with whatever was lost or edited here.
+    """
     try:
-        return bool(names & LAUNCH_FILES
-                    or 'ledger.jsonl' in names and (directory / 'ledger.jsonl').lstat().st_size)
-    except OSError as exc:
-        raise Invalid(f"cannot read {directory / 'ledger.jsonl'}: {exc!r}") from None
+        if 'dispatch.json' in names:
+            digest, manifest = read_object(directory / 'manifest.json')
+            record = read_object(directory / 'dispatch.json')[1]
+            launch = record['pre_launch']
+            if launch['manifest_sha256'] != digest or subject(launch, directory.name) != subject(manifest, directory.name):
+                raise ValueError('the manifest changed since the launch')
+            return record
+        if not any(names - {'.manifest.tmp'} <= entries for entries in (BATCH_ENTRIES, SINGLE_ENTRIES)):
+            raise ValueError('it has no launch record, but holds more than prepare writes')
+        if ('ledger.jsonl' in names and batch_stage.read_file(directory / 'ledger.jsonl')
+                or 'artifacts' in names and os.listdir(directory / 'artifacts')):
+            raise ValueError('it has no launch record, but holds the results of one')
+        if 'manifest.json' in names:  # Without one, prepare was interrupted.
+            plan, _ = subject(read_object(directory / 'manifest.json')[1], directory.name)
+            if names != (BATCH_ENTRIES if plan else SINGLE_ENTRIES):
+                raise ValueError('it has no launch record, and lacks something that prepare writes')
+        return None
+    except (Invalid, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise Invalid(f'{directory.name} may have used attempts, and its records do not tell: {exc}') from None
 
 
-def workflow_id(directory):
-    """The workflow this run was launched as."""
-    root = read_object(directory / 'dispatch.json')[1].get('workflow_id')
+def workflow_id(name, record):
+    """The workflow that this launch record confirms."""
+    root = record.get('workflow_id')
     if not isinstance(root, str) or not batch_stage.BEAD_ID.fullmatch(root):
-        raise Invalid(f"{directory / 'dispatch.json'} has no confirmed workflow ID")
+        raise Invalid(f'{name}/dispatch.json has no confirmed workflow ID')
     return root
 
 
@@ -131,10 +165,10 @@ def verdicts(records, bead=None, stage=None):
             and (bead is None or (record['bead'], record['stage']) == (bead, stage))]
 
 
-def workflow_closed(run):
+def workflow_closed(run, record):
     """Whether Gas City closed this run's workflow. A state that cannot be read is not an answer."""
     try:
-        root = workflow_id(run.directory)
+        root = workflow_id(run.name, record)
         bead = batch_stage.read_bead(root)
         metadata, status = bead['metadata'], bead['status']
         if metadata['gc.kind'] != 'workflow' or metadata['gc.var.run'] != run.name:
@@ -147,46 +181,17 @@ def workflow_closed(run):
     return status == 'closed'
 
 
-def is_run_of(directory, names, plan_sha256):
-    """Whether this directory holds a run of the plan. Refuse if it may, but its records are not all there.
-
-    The manifest and the launch record each name the plan of a batch, or the task of a single-bead run. Either is
-    enough to pass over another plan's run. A run of this plan needs both, and they must agree: without that, the
-    attempts it spent could vanish with a lost or edited file.
-    """
-    launched = was_launched(directory, names)
-    problems, manifest, manifest_sha256, launch = [], {}, None, {}
-    if not launched and 'manifest.json' not in names:
-        return False  # An interrupted prepare: there was nothing to launch.
-    try:
-        manifest_sha256, manifest = read_object(directory / 'manifest.json')
-    except Invalid as exc:
-        problems.append(str(exc))
-    if launched:
+def worker_had_tree(run):
+    """Whether batch-stage ever made a stage tree in this run. It does so just before it records the launch."""
+    for bead in run.beads:
         try:
-            record = read_object(directory / 'dispatch.json')[1].get('pre_launch', {})
-            if not isinstance(record, dict):
-                raise Invalid(f"cannot read {directory / 'dispatch.json'}: pre_launch is not an object")
-            launch = record
-        except Invalid as exc:
-            problems.append(str(exc))
-    # Launch records from before manifest_sha256 name neither hash. There the manifest alone has to do.
-    if manifest_sha256 and launch.get('manifest_sha256', manifest_sha256) != manifest_sha256:
-        problems.append('the manifest changed since the launch')
-    prepared, bound = manifest.get('plan_sha256'), launch.get('plan_sha256')
-    if ('plan_sha256' in launch or 'task' in launch) and bound != prepared:
-        problems.append('the manifest and the launch record disagree on the plan')
-    if plan_sha256 not in (prepared, bound):
-        if isinstance(bound, str) and SHA256.fullmatch(bound) or bound is None and 'task' in launch:
-            return False  # The launch was another plan's, or a single bead's.
-        if manifest.get('kind') == 'batch' and not (isinstance(prepared, str) and SHA256.fullmatch(prepared)):
-            problems.append('the manifest names no plan')
-        if not problems:
-            return False
-    if problems:
-        raise Invalid(f"{directory.name} may have used attempts of this plan, and its records do not tell: "
-                      f"{'; '.join(problems)}")
-    return True
+            if {*STAGES, 'attempts'} & set(os.listdir(run.directory / bead)):
+                return True
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise Invalid(f'{run.name}: cannot look for the trees of {bead}: {exc!r}') from None
+    return False
 
 
 def exhausted(runs, plan_sha256, max_attempts):
@@ -198,11 +203,11 @@ def exhausted(runs, plan_sha256, max_attempts):
     """
     found = []
     for directory, names in list_runs(runs):
-        if not is_run_of(directory, names, plan_sha256):
+        launch = launch_record(directory, names)
+        if launch is None or launch['pre_launch'].get('plan_sha256') != plan_sha256:
             continue
         run, records, _ = read_run(directory)
-        # The guard makes a bead's tree just before it records the launch.
-        if not records and names & set(run.beads):
+        if not records and worker_had_tree(run):
             raise Invalid(f'{run.name}: a worker had a tree, but the ledger is empty, so its attempts are unknown')
         spent = unjudged = False
         for step in {(record['bead'], record['stage']) for record in records}:
@@ -214,7 +219,7 @@ def exhausted(runs, plan_sha256, max_attempts):
             judged = {record['attempt'] for record in verdicts(records, *step)}
             spent = spent or len(judged) >= max_attempts or bool(launched & judged)
             unjudged = unjudged or bool(launched - judged)
-        if spent or unjudged and workflow_closed(run):
+        if spent or unjudged and workflow_closed(run, launch):
             found.append(run.name)
     return found
 
@@ -364,14 +369,38 @@ def report(directory):
     return lines
 
 
+def recheck(records, seconds, parent):
+    """The green gate runs the worker's program, which can hang and detach children. The judge's own runner bounds
+    it and, as their subreaper, stops every one of them."""
+    judge = load_program('judge', JUDGE)
+    try:
+        for sig in judge.STOP_SIGNALS:
+            signal.signal(sig, judge.interrupted)
+        if not judge.adopt_orphans():
+            raise Invalid('the green recheck may not adopt the processes that the gate leaves')
+        batch_stage.die_with_parent()  # A TERM once pilot-run is gone, however it ended.
+        if os.getppid() != parent:
+            raise Invalid('pilot-run ended before the green recheck began')
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as scratch:
+            try:
+                status, out, err = judge.run([str(Path(__file__).with_name('check')), 'green', str(records)],
+                                             cwd=os.getcwd(), env={**os.environ, 'TMPDIR': scratch}, seconds=seconds)
+            finally:
+                judge.stop_orphans()  # A signal can cut short the sweep in run, but it raises only once.
+    except judge.Refusal as exc:
+        raise Invalid(f'the green recheck gave no answer: {exc.reason}') from None
+    sys.stderr.write(judge.text(out + err))
+    return status
+
+
 def main(args):
     try:
         if len(args) == 2 and args[0] == 'read':
             print(json.dumps(dict(zip(('sha256', 'value'), read_json(Path(args[1]))))))
         elif len(args) == 2 and args[0] == 'workflows':
             for directory, names in list_runs(Path(args[1])):
-                if was_launched(directory, names):
-                    print(workflow_id(directory))
+                if launch := launch_record(directory, names):
+                    print(workflow_id(directory.name, launch))
         elif len(args) == 4 and args[0] == 'exhausted' and SHA256.fullmatch(args[2]) and args[3].isdecimal():
             print('\n'.join(exhausted(Path(args[1]), args[2], int(args[3]))), end='')
         elif len(args) == 2 and args[0] == 'chain':
@@ -381,9 +410,12 @@ def main(args):
             print(json.dumps(verify(Path(args[1]), int(args[2]))))
         elif len(args) == 2 and args[0] == 'report':
             print('\n'.join(report(Path(args[1]))))
+        elif len(args) == 4 and args[0] == 'recheck' and args[2].isdecimal() and args[3].isdecimal():
+            return recheck(Path(args[1]), int(args[2]), int(args[3]))
         else:
             print('usage: pilot-batch read FILE | workflows RUNS | exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS | '
-                  'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR', file=sys.stderr)
+                  'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR | '
+                  'recheck RECORDS SECONDS PARENT_PID', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)

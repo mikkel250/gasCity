@@ -131,16 +131,15 @@ verify_completion() {
 # log in its own directory: the original evidence must survive, and must name the same commit.
 # A batch has no green.json; verify reruns its judging rules instead.
 verify_green_gate() {
-    local worktree=$dir/implementation recheck scratch head commit status=0
+    local worktree=$dir/implementation recheck head commit status=0
     [[ -e $worktree/.git ]] || die "missing implementation worktree for $id"
+    # The gate opens this one itself, and would follow a link or wait for a FIFO.
+    evidence artifacts/red.json >/dev/null || die "no readable red record for $id"
     recheck=$(mktemp -d "$dir/green-recheck-XXXXXXXX") || die "could not create a green recheck directory for $id"
-    scratch=$(mktemp -d) || die "could not create a scratch directory for $id"
-    # The check runs the worker's program, which may never end. KILL at once and to the whole group: after a TERM
-    # to the check, a child that ignores it would live on. The check cannot remove its own files then, so we do.
-    (cd "$worktree" && TMPDIR=$scratch exec timeout --signal=KILL "$recheck_limit" "$tools/check" green "$recheck") >&2 ||
-        status=$?
-    rm -rf -- "$scratch" || true
-    [[ $status != 137 ]] || printf 'pilot-run: the green recheck did not finish within %s seconds\n' "$recheck_limit" >&2
+    # In the background, because a trap runs during `wait` but not during a foreground command. The recheck ends
+    # with us, so it needs our own process ID as its parent.
+    (cd "$worktree" && exec python3 -I "$tools/pilot-batch" recheck "$recheck" "$recheck_limit" "$$") >&2 &
+    wait "$!" || status=$?
     [[ $status == 0 ]] || die "green gate rejected implementation worktree for $id"
     head=$(git -C "$worktree" rev-parse HEAD) || die "could not read implementation worktree HEAD for $id"
     commit=$(evidence "${recheck##*/}/green.json" | jq -er 'select(.result == "pass") | .commit') ||

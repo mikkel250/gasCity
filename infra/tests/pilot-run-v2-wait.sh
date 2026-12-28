@@ -44,7 +44,7 @@ case "$1 $2" in
 esac
 EOF
 chmod +x "$scratch/bin/guard" "$scratch/bin/gc"
-printf '{"run": "%s"}\n' "$run" > "$scratch/runs/$run/manifest.json"
+printf '{"run": "%s", "task": "help"}\n' "$run" > "$scratch/runs/$run/manifest.json"
 printf '{"workflow_id": "%s", "events_after": 90}\n' "$root" > "$scratch/runs/$run/dispatch.json"
 printf '{"stage": "green", "result": "pass"}\n' > "$scratch/runs/$run/artifacts/green.json"
 

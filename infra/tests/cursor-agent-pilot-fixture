@@ -24,7 +24,8 @@ id=$(jq -er '.bead_id' <<<"$claim")
 dir=$(gc_city bd show "$id" --json | jq -er '.[0].metadata["gc.work_dir"]')
 [[ $dir =~ ^/factory/pilot-runs/run-[a-zA-Z0-9]+/(tests|implementation)$ ]]
 cd "$dir"
-mode=$(<../rehearsal-case)
+# The batch image launches no run directory that holds a file prepare did not write, so its rehearsal names the case here.
+mode=$(cat /tmp/lane-b/rehearsal-case 2>/dev/null || cat ../rehearsal-case)
 task=$(jq -er '.task // "whitespace"' ../manifest.json)
 printf '%s %s\n' "$role" "$id" >> ../artifacts/fixture-claims
 
