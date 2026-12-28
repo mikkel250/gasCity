@@ -398,8 +398,9 @@ class DockerStubTests(StubChecks):
         refused = host_cases.publisher.pub.Refused
         for mode, effect in (('accept', None), ('refuse', refused('secret_found')),
                              ('nonsense', refused('always_refuses'))):
+            # scan returns how many inputs it scanned, which the publisher writes into its JSON result.
             with self.subTest(mode=mode), \
-                    mock.patch.object(host_cases.publisher.pub, 'scan', side_effect=effect) as stub:
+                    mock.patch.object(host_cases.publisher.pub, 'scan', side_effect=effect, return_value=1) as stub:
                 self.check_host_gate('secret-scan', mode, lambda: stub.call_count)
 
     def test_publisher(self):
