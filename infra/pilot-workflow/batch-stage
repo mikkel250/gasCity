@@ -386,6 +386,19 @@ def check_ledger(records, identity):
             passed.add(step)
 
 
+def read_records(data, identity):
+    """The checked records in the complete lines of a ledger. pilot-batch reads through this too."""
+    try:
+        lines = data.split(b'\n')[:-1]
+        records = [json.loads(line) for line in lines]
+        if [canonical(record) for record in records] != lines:
+            raise ValueError('not written by this program')
+    except ValueError as exc:
+        raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
+    check_ledger(records, identity)
+    return records
+
+
 def find(records, **fields):
     """The latest record with these values, or None."""
     return next((record for record in reversed(records)
@@ -460,15 +473,7 @@ class Run:
                     except OSError as exc:
                         self.suspect = f'a ledger sync failed, so its records may not be on disk: {exc}'
                         raise
-                    try:
-                        lines = data.split(b'\n')[:-1]
-                        records = [json.loads(line) for line in lines]
-                        if [canonical(record) for record in records] != lines:
-                            raise ValueError('not written by this program')
-                    except ValueError as exc:
-                        raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
-                    check_ledger(records, self.identity)
-                    yield ledger, records
+                    yield ledger, read_records(data, self.identity)
             except FileNotFoundError:
                 raise Infrastructure('infra:ledger', 'the run has no ledger') from None
             except OSError as exc:

@@ -110,9 +110,9 @@ In order:
 5. Append one fsynced record to `ledger.jsonl`: run, profile, `config_sha256`, stage, attempt bead, iteration, parent, commit, class, check identifier, reason, digest. The ledger with the new record must pass the same check first, so the gate never writes or returns a verdict that the next read would refuse. If the write or its sync fails, the gate truncates the record away and syncs again before it retries, so a retry never finds a record that may exist only in memory. Linux reports a failed sync once and a later sync can then succeed without the data, so a process that could not take a record back, or whose sync before a read failed, never reads that ledger again. It holds, and only a new gate process (a native stop and start of the city) reads the ledger afresh.
 6. Exit 0 for pass, 1 for a quality failure.
 
-**Ledger rules.** One function, `check_ledger`, applies both to every record on every read, and to the ledger plus the new record before every append.
+**Ledger rules.** One function, `check_ledger`, applies both to every record on every read, and to the ledger plus the new record before every append. `pilot-batch` reads for `pilot-run` through the same code: it loads the `batch-stage` installed beside it as a module, so there is no second copy of the rules, and `config_sha256` covers both files. It takes the ledger lock, so it never sees a record half written by a live writer, and leaves out an unfinished last line without cutting it off. It does not sync the ledger: Linux reports a failed sync once, and the gate must be the one to see it.
 
-- **Integrity.** Each record carries a SHA-256 digest over the digest before it and its own content; the first continues from a digest of the run, profile, configuration and plan. A changed, repeated, moved or missing record breaks the chain, unless only the last records are missing. This detects damage. It is no defense against someone who recomputes the chain.
+- **Integrity.** Each record carries a SHA-256 digest over the digest before it and its own content; the first continues from a digest of the run, profile, configuration and plan. A changed, repeated, moved or missing record breaks the chain, unless only the last records are missing. This detects damage. It is no defense against someone who recomputes the chain: the digests have no key, and workers share the gate's uid, so a worker can rewrite the whole ledger into one that follows both rules. `pilot-run wait` would believe it. `pilot-run verify` does not rely on it, because it runs `judge.py` again on every accepted commit.
 - **Order.** Every record has the run's identity, and all records of an attempt agree on bead, stage, iteration and parent. An attempt has its launches and refused launches first, with at least one launch, then at most one judging record, then at most one verdict, then nothing. A judging record names a full commit SHA and an integer seed. A judged verdict repeats the commit and seed of its judging record. A bead and stage have at most one pass.
 
 A pass has the check `<stage>:pass`. A quality failure has another check of its own stage that `judge.py` uses for quality failures, or it is `worker:blocked`, `worker:self-failed` or `gate:missing-verdict`, which have no commit. The same function applies this to the judge's answer (`infra:judge-output` if it does not fit) and to the ledger, and a test compares it with the names in `judge.py`.
@@ -132,7 +132,7 @@ If the source of a failure is ambiguous, it is infrastructure. The gate never gu
 
 ### 4. Attempt budget and lineage
 
-`max_attempts = 2` per step, from the profile. The ledger is evidence, not a second counter, so it cannot disagree with GC about when to stop. `pilot-run prepare` refuses a plan digest that already has an exhausted bead unless given `--trial REASON`, recorded in the manifest. A changed plan is the planner redesign that §9 asks for; an A/A rerun is an explicit new trial. Workers cannot call either path to earn attempts.
+`max_attempts = 2` per step, from the profile. The ledger is evidence, not a second counter, so it cannot disagree with GC about when to stop. `pilot-run prepare` refuses a plan digest that any earlier run launched, whatever became of that run, unless given `--trial REASON`, recorded in the manifest. `launch` checks again under its lock. The answer comes from the launch records alone: counting spent attempts from the ledger let a shortened or damaged ledger give a free repeat. `report` shows how attempts were spent. A changed plan is the planner redesign that §9 asks for; an A/A rerun is an explicit new trial. Workers cannot call either path to earn attempts.
 
 The gate decides *when* to judge and *what to do* with the result. The rules for a good red or green commit live in one separate module (W2 in [README.md](README.md)), which the gate calls. When `prepare` starts attempt 2, it adds the failed check identifier and at most 4 KiB of gate output to the worker's pack, never the earlier diff.
 
@@ -395,7 +395,7 @@ Acceptance:
   (ordered commits with bead and stage, plan hash, base, profile and config hash).
 - The single-bead pilots still work.
 - pilot-run can prepare, launch, wait on, and report a batch; it refuses an
-  exhausted plan without --trial REASON; wait reports an overdue reservation.
+  launched plan without --trial REASON; wait reports an overdue reservation.
 - Prompts use factory.blocked and never gc.outcome=fail. Worker instructions take
   their task from the pack and suit any Catalog bead.
 - The full C1–C6 rehearsal (test 22) passes from the built image, and the runbook

@@ -76,7 +76,7 @@ For an authorized launch, the launcher takes `CLAUDE_CODE_OAUTH_TOKEN` from its 
 
 ## Phase 1b batch dispatch
 
-The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above still operate single-bead pilots. Do not use the rehearsal launcher against the live factory.
+The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; on the current factory the commands above still operate single-bead pilots. The [batch image](#batch-image-build-install-and-roll-back) that runs a plan natively is built and rehearsed offline but not installed. Do not use the rehearsal launcher against the live factory.
 
 Before an unattended batch, verify the approved manifest and base, native red and green gates, per-bead attempt and worker wall-time limits, the one-seat and workflow limits, and the stop/recovery steps below. The fake-edit timeout and `pilot-run wait --timeout` do not enforce worker wall time. Run the [gate canaries](#gate-canaries) before live dispatch. Live acceptance also needs the external oracle and a host-side integration and publishing path that stops at an open PR.
 
@@ -85,6 +85,14 @@ Follow [charter §9](gas_city_software_factory_setup_brief.md#9-failure-handling
 - The test author can add public tests in the test stage. The implementer chooses how to implement within the bead's `Files`; neither role changes accepted tests, the spec, the plan, factory configuration, or the bead queue.
 - The planner can split, deduplicate, or propose fix and integration beads within the approved scope. Keep replacement lineage and the existing attempt budget. Stop the bead and its dependents when the qualified gate policy says to stop; do not create a new bead to repeat the same work with a fresh budget.
 - Escalate changes to an approved spec, accepted tests, gates or profiles to the owner, along with any operator hard stop. On a provider or quota error, stop dispatch and preserve the evidence; do not switch models or providers. Follow the separate acknowledgement and recovery steps below before any resume.
+
+Who decides what during a batch:
+
+> **Workers decide** how to do the work inside their bead's `Files` or test file. They never edit accepted tests, the spec, the plan, gates or factory config, and never create beads.
+> **The planner decides** how to split an approved spec into beads, their order and their `Files`. It can't add scope.
+> **The factory retries** a quality failure once per step, and infrastructure failures within the gate's own limit. It never changes a model or a limit to get a pass.
+> **The batch stops for the operator** on a provider or quota error, a wall-time overrun, a gate that can't reach a verdict, or a change to `main` or the config hash.
+> **The batch stops for the owner** when a bead fails a step twice, and for any change to the spec, accepted tests, gates or profile. The `AGENTS.md` hard stops always apply.
 
 ### Plan a batch
 
@@ -104,6 +112,115 @@ python3 infra/planner/runner.py \
 Use the login volume of the [current factory](FACTORY_SETUP.md#current-factory). Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
 
 The runner retries once, and only when the answer is not valid JSON or fails preflight. After a timeout, a nonzero CLI exit, a wrong reported model or a non-login key source, keep the output directory, treat it as a provider failure and don't rerun to get past it. If the live planner is refused twice, the [roadmap fallback](docs/plans/frontier/roadmap-phase-1b.md#what-can-wait) is the hand-written plan, and the planner build item stays open.
+
+### Batch image: build, install and roll back
+
+**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas, the worker prompts, the current [`start-city.sh`](infra/start-city.sh) with the pilot's `.gitignore`, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
+
+```sh
+bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
+IMAGE=sha256:IMAGE_ID
+python3 -B infra/tests/test_pilot_profile_v2.py
+python3 -B infra/tests/test_pilot_batch.py
+infra/tests/pilot-run-v2-wait.sh "$IMAGE"
+infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
+infra/tests/pilot-run-v2-green-recheck.sh "$IMAGE"
+infra/tests/pilot-run-v2-gc-limits.sh "$IMAGE"
+infra/tests/pilot-run-v2-evidence.sh "$IMAGE"
+infra/tests/start-city-v2.sh "$IMAGE"
+python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-full
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-single
+```
+
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. For a single-bead run, `review` and `wait` rerun the green gate, for at most 150 seconds and leaving none of its processes, and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+
+**Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID. This image's active profile is v2, so where that procedure compares `profile_sha256`, use `shasum -a 256 profiles/composer-pilot-v2.json`. Qualify it with a single-bead pilot, which `review` accepts. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
+
+**Roll back** in this order:
+
+1. In the batch factory, follow **Stop and verify** under [Worker-only guard](#worker-only-guard-stop-recover-or-roll-back): suspend the city, suspend each model session, and check that every worker CLI and its descendants have stopped. `gc suspend` alone only prevents new starts. If a CLI cannot be accounted for, do not switch.
+2. Record the open run with `pilot-run status "$RUN"`, and `docker compose stop` the batch project. Keep its volumes as evidence.
+3. Only then select the previous project name and image ID in `compose.yaml` again, as recorded in the [current factory](FACTORY_SETUP.md#current-factory) history.
+
+Never start the old image on volumes the batch image prepared, or the reverse: each refuses the other's layout.
+
+### Run a batch
+
+On a factory running the batch image, with an accepted plan from [Plan a batch](#plan-a-batch):
+
+```sh
+RUN=$(docker compose exec -T city pilot-run prepare --plan /dev/stdin < plan.json)
+docker compose exec -T city pilot-run launch "$RUN" | tee "launch-$RUN.txt"   # keep this file on the host
+docker compose exec -T city pilot-run wait "$RUN" --timeout 55m
+docker compose exec -T city pilot-run report "$RUN"
+docker compose exec -T city pilot-run verify "$RUN" > "approved-chain-$RUN.json"
+```
+
+Then compare the chain with the host's own records and with the pilot repository's current `main`, from the same directory. Do not publish unless this prints that they match:
+
+```sh
+jq -enr --arg run "$RUN" --arg plan "$(shasum -a 256 plan.json | cut -d ' ' -f 1)" \
+    --arg main "$(docker compose exec -T city git -C /factory/pilot rev-parse --verify refs/heads/main)" \
+    --slurpfile chain "approved-chain-$RUN.json" --argjson launch "$(tail -n 1 "launch-$RUN.txt")" '
+    def bound: [.base, .plan_sha256, .config_sha256, .profile];
+    if ($chain | length) == 1 and ($launch | bound | all(type == "string")) and $launch.run == $run
+        and ($chain[0] | bound) == ($launch | bound) and $launch.plan_sha256 == $plan and $launch.main == $main
+    then "The approved chain of \($run) matches the launch, plan.json and main"
+    else error("DO NOT PUBLISH: the approved chain, the launch snapshot, plan.json and main differ") end'
+```
+
+An approved chain does not name its run, and two runs of one plan can have chains that differ only in their commits. The run ID in the two file names is what ties a chain to its launch: use the names above, set `RUN` once, and never copy or rename these files.
+
+Workers share a user with the controller and can write the whole run directory. One that rewrites the plan, the manifest and `dispatch.json` together passes every check inside the container, `verify` included. So does one that moves `main` and changes `dispatch.json` to agree. Only this comparison, against files that never entered the container again, shows it.
+
+- `prepare`, `launch`, `wait`, `review` and `verify` allow 15 seconds for each Gas City call that checks the formula layout and the profile, and `launch` also for each earlier workflow and the event cursor. `gc timed out` or "do not resolve to the protected pack" on a busy host can mean only that: check that `gc formula list --json` and `gc config show` answer, then repeat the command.
+- `prepare` reruns the planner's preflight on base `2aff2b21b6a5fb9d9b192013db169ab83738b9b6`, stores the plan read-only with its SHA-256 and renders the workers' context packs. It prepares nothing for a plan that fails preflight or names another base. If any earlier run launched the same plan, it refuses, whether that run passed, failed, was cancelled or was cut short: change the plan, or repeat it on purpose with `--trial 'REASON'`, which the manifest records. The reason cannot be blank. The message names the earlier runs. `prepare` does not read their ledgers, because a damaged or shortened ledger can hide attempts; use `report` to see how they were spent. The formula is chosen by bead count (5 to 8); a plan never adds or edits one.
+- `launch` prints the launch snapshot: base, plan hash, bead order, the manifest's own hash, `main`, `config_sha256` and the profile identity. The copy you keep outside the container is the record for the comparison above. `launch` refuses if an earlier run's workflow is open or unreadable, or if its launch record names a workflow that Gas City does not say is that run's. It also refuses if the plan, the profile or the configuration no longer matches the manifest, or if another run has launched the plan since `prepare` and this one was prepared without `--trial`. It cannot tell whether the manifest itself was edited since `prepare`: the manifest's hash is first recorded at launch, and every later check compares with that. So read the printed snapshot, and compare its plan hash with your own copy of the plan.
+- `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, `main`, profile, `config_sha256` or formula layout), its ledger is damaged, or Gas City does not answer for the workflow within 15 seconds. It checks the snapshot and the ledger only once the workflow has closed, so exit 2 says nothing about whether an open run is intact. Rerun it after a timeout; it is safe to repeat. A workflow that has already failed when `wait` starts is reported at once. One that fails during the wait is reported only when `--timeout` ends, because Gas City 1.5.1 sends no close event for a workflow that failed; `status` shows the failure at once. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).
+- `report` lists every launched attempt from the ledger, with its launches, verdict and times, or `no verdict`. `status` adds the workflow's beads and, under a bead whose worker reported itself blocked, what it wrote.
+- `wait`, `verify`, `report` and `status` read the ledger under the same rules as the gate. If the gate would refuse it, none of its verdicts count: `verify`, and `wait` once the workflow has closed, exit 3, and `report` and `status` print `DAMAGED` and exit 3. Preserve the run directory and find the cause; do not edit the ledger. An unfinished last line only means that its writer was killed: it does not count, `report` and `status` say so, and the gate removes it on its next read.
+- A ledger that passes these rules can still be forged. The digest chain has no key, so a worker that rewrites the whole ledger can make one that holds, and `wait` then reports a pass. Only `verify`, which judges every commit again, is grounds to publish.
+- `prepare --plan` and every `launch` look at each directory under `/factory/pilot-runs` and refuse if one is damaged, whichever plan or task it ran and even with `--trial`, because it could be a launch of this plan that lost its record. The message names the run. This catches a record that was lost, cut short, or altered so that it no longer names its own run, its plan or task, and its manifest. Only `launch` also asks Gas City whether the recorded workflow is that run's own and closed. It does not catch a run whose launch records were all removed on purpose, or a removed directory. Only the launch snapshots you keep outside the container show those. **A damaged single-bead run therefore also blocks a batch** until you move it aside. A run directory is sound in one of two states:
+  - Never launched: it holds exactly what `prepare` writes, with nothing but context packs in `packs`, and a readable manifest. Without a manifest `prepare` was interrupted; that directory is ignored. Put no notes or other files in a run directory before its launch; if that is all that is wrong, remove them.
+  - Launched: `dispatch.json` names this run, its plan or task, and the hash of the `manifest.json` that is there. Both must be complete regular files; a link or a FIFO is refused. Damage to its plan or ledger does not matter here.
+- To get past a damaged run, move its directory out of `/factory/pilot-runs`, but only in this order:
+  1. Confirm in Gas City that its workflow is closed: `docker compose exec -T -w /factory/city city gc bd list --all --limit 0 --metadata-field 'gc.var.run=RUN_ID' --json` must show exactly one `gc.kind=workflow` record, with status `closed`. `launch` finds earlier workflows only through the files in these directories, so moving one that is still open lets a second workflow start beside it. If it is open, or none or several match, leave the directory where it is.
+  2. Preserve the evidence, then move the directory.
+  3. Nothing will refuse a plan that only this run launched any more. Treat the next run of that plan as a deliberate repeat: `prepare --plan FILE --trial 'REASON'`, naming the moved run in the reason. Do not launch a run of the plan that was prepared without `--trial`.
+- `verify` makes the same snapshot checks, runs the judging rules again on every accepted commit, writes the results to a new `verify-*.json` in the run directory without touching the ledger, and prints the [approved chain](infra/publisher/README.md) only if all pass. Exit 3 means no chain: do not publish.
+
+`config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the six formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.
+
+### Guard recovery
+
+A batch holds when a worker overruns its 30-minute wall time, the worker CLI exits with an error, a gate cannot reach a verdict after its retries, or the same attempt is relaunched a third time. No attempt is spent. `pilot-run wait` names the incident.
+
+1. In `/factory/city`, run `/opt/factory/pilot-workflow/cursor-guard status` and read each marker. Preserve the evidence listed under [Worker-only guard](#worker-only-guard-stop-recover-or-roll-back), plus the run's `ledger.jsonl` and `stage.log`. Find and fix the cause first; on a provider or quota error, do not switch models.
+2. If any marker is an `inflight` reservation, or a guard incident without `reaped_all: true`, do [Restart recovery](#restart-recovery) first. A gate hold (`class: gate_infrastructure`) or an incident with `reaped_all: true` needs no restart.
+3. Run `/opt/factory/pilot-workflow/cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` for each marker, and check that `status` reports `clear`.
+4. Run `gc resume --json`, then `gc reload --json`. Do not skip the reload: `gc resume` does not wake the controller, which can go on using the empty work list it cached while suspended for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)).
+5. Run `pilot-run wait` on the **original** run again. The same attempt relaunches on a clean tree; after a gate hold, the commit already submitted is judged with no new worker. If nothing is claimed, wait at least six minutes before treating it as a fault.
+
+### Stalled second attempt
+
+A worker that sets `gc.outcome=fail` on its first attempt, against its instructions, can leave its idle session in the only seat, so attempt 2 cannot start.
+
+- **Recognise it:** `pilot-run status "$RUN"` shows a step's first attempt closed with `fail` and another bead of that title still open. `pilot-run report "$RUN"` shows attempt 1 with `no verdict` and no attempt 2. `/opt/factory/pilot-workflow/cursor-guard status` still shows an `inflight` marker whose `at` is when attempt 1 launched.
+- **What happens by itself:** when that worker reaches its wall time, at most 30 minutes after it started, the guard stops it and holds with `worker_wall_time_exceeded`. Attempt 2 is not spent.
+- **What to do:** wait for the hold, then follow [Guard recovery](#guard-recovery). Its `clear`, then the resume, let attempt 2 launch from a clean tree.
+
+### Restart recovery
+
+Restart the container when `pilot-run wait` reports an overdue reservation (the guard is frozen or was killed, so nothing bounds its worker), when a hold has `reaped_all: false`, or when an `inflight` marker remains with no guard behind it. A restart is the only proof that no worker process survives.
+
+1. In `/factory/city`, run `gc suspend --json` and verify `.city.suspended == true` in `.gc/runtime/suspension-state.json`.
+2. Record `/opt/factory/pilot-workflow/cursor-guard status`, then run `docker compose restart city` and wait for the city to answer. Check that the suspension held and that the marker's `incarnation` is no longer the container's; for an `inflight` reservation, `status` then shows `overdue: true`.
+3. Continue with steps 3 to 5 of [Guard recovery](#guard-recovery). `clear` is refused before the restart and accepted after it.
+
+A commit submitted before the restart is still judged. An interrupted gate is rerun by Gas City and replays or judges from the ledger. The interrupted attempt is not spent and gets a clean tree. These paths are rehearsed offline by the `restarts`, `overrun`, `guard-killed` and `two-holds` cases of the [batch rehearsal](infra/tests/catalog-batch/README.md#lane-b-batch-rehearsal-prepare-and-gate).
 
 ### Gate canaries
 
@@ -136,9 +253,9 @@ The formula supplies the selected task’s instructions. The [checks](infra/pilo
 
 Each run’s worktrees, `manifest.json`, `dispatch.json`, and `artifacts/` live under `/factory/pilot-runs/RUN_ID` inside Docker. The manifest records the base commit, profile, config checksum, requested model, tool versions, and skill revision. Gas City records workflow and attempt status. Actual model served and billed usage are not inferred from the configured slug. Check the Cursor dashboard separately for allowance.
 
-To inspect an **existing** run safely, use its recorded ID with `status`, `wait RUN_ID --timeout 10s` and, after pass, `review` as above. An already-completed run settles from authoritative state and green evidence without watching. These observation commands do not prepare, dispatch or cancel work; do not run `prepare` or `launch` just to inspect it.
+To inspect an **existing** run safely, use its recorded ID with `status`, `wait RUN_ID --timeout 10s` and, after pass, `review` as above. For a batch run use `verify` and the comparison under [Run a batch](#run-a-batch) instead; `review` refuses it. An already-completed run settles from authoritative state and its green evidence or ledger without watching. These observation commands do not prepare, dispatch or cancel work; do not run `prepare` or `launch` just to inspect it.
 
-If a gate fails, `status` shows the outcome and the worktrees are retained for diagnosis. A new run starts from `main`, not from a failed branch. For a comparison, pass the recorded base SHA to `pilot-run prepare` and compare the manifest’s config checksum too. A fresh volume creates its own rig-registration commit; its `main` is not necessarily the recorded base, even with the same Go source.
+If a gate fails, `status` shows the outcome, with the reason of a worker that set `factory.blocked`, and the worktrees are retained for diagnosis. A new run starts from `main`, not from a failed branch. For a comparison, pass the recorded base SHA to `pilot-run prepare` and compare the manifest’s config checksum too. A fresh volume creates its own rig-registration commit; its `main` is not necessarily the recorded base, even with the same Go source.
 
 ### Cursor effort before a profile change
 
@@ -215,9 +332,9 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 **Choose recovery by state**, under `/factory/city/.gc/runtime/cursor-guard/`:
 
-- **Python guard:** `cursor-guard status` lists each marker and its ID. For an abandoned `inflight` reservation or a guard incident without `reaped_all: true`, restart the suspended container first and verify that the container incarnation changed and the city is still suspended. An overdue reservation or free seat lock alone is not proof. For a gate hold or a completed guard incident with `reaped_all: true`, no restart is needed. After reconciling the work as below, use `clear` separately for each ID (including an incident retained in `inflight` beside a gate hold). Verify that no markers remain before resuming.
+- **Python guard:** `/opt/factory/pilot-workflow/cursor-guard status` lists each marker and its ID. For an abandoned `inflight` reservation or a guard incident without `reaped_all: true`, restart the suspended container first and verify that the container incarnation changed and the city is still suspended. An overdue reservation or free seat lock alone is not proof. For a gate hold or a completed guard incident with `reaped_all: true`, no restart is needed. After reconciling the work as below, use `clear` separately for each ID (including an incident retained in `inflight` beside a gate hold). Verify that no markers remain before resuming.
 
-- **Complete incident:** preserve the incident, `last-cli`, native-suspend log, run manifest/dispatch, gate results and worktree state. Verify the original workflow ID, claimed leaf and whether it already committed; check the provider condition and allowance without a paid probe. With work reconciled and authority to recover, `cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` (use the absolute guard path above) archives the incident under `history/`. Verify history and native suspension. Clearing the incident does not release session holds. Before resuming, use `gc session list --state all --json` and the recorded workflow/leaf to identify any held sessions needed for recovery; verify unrelated smoke sessions remain suspended. If a required held session cannot be identified unambiguously, stay paused rather than waking by role or alias. Once the incident is reconciled, run `gc resume --json`, then `gc reload --json`. Do not skip the reload: `gc resume` does not wake the controller, which can go on using the empty work list it cached while suspended for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)). City resume does not clear individual holds: recheck session state, then run `gc session wake EXACT_SESSION_ID --json` only for required sessions that are still held. Leave unrelated sessions suspended. Observe the **original** run with a bounded wait. Never re-sling to get around a hold. An isolated child HUP or literal exit 129 holds. The Python guard treats a child killed by HUP within 250 ms of its own HUP as a pane stop, not proof of child success.
+- **Complete incident:** preserve the incident, `last-cli`, native-suspend log, run manifest/dispatch, gate results and worktree state. Verify the original workflow ID, claimed leaf and whether it already committed; check the provider condition and allowance without a paid probe. With work reconciled and authority to recover, `/opt/factory/pilot-workflow/cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` (use the absolute guard path above) archives the incident under `history/`. Verify history and native suspension. Clearing the incident does not release session holds. Before resuming, use `gc session list --state all --json` and the recorded workflow/leaf to identify any held sessions needed for recovery; verify unrelated smoke sessions remain suspended. If a required held session cannot be identified unambiguously, stay paused rather than waking by role or alias. Once the incident is reconciled, run `gc resume --json`, then `gc reload --json`. Do not skip the reload: `gc resume` does not wake the controller, which can go on using the empty work list it cached while suspended for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)). City resume does not clear individual holds: recheck session state, then run `gc session wake EXACT_SESSION_ID --json` only for required sessions that are still held. Leave unrelated sessions suspended. Observe the **original** run with a bounded wait. Never re-sling to get around a hold. An isolated child HUP or literal exit 129 holds. The Python guard treats a child killed by HUP within 250 ms of its own HUP as a pane stop, not proof of child success.
 - **Manual repair — legacy `inflight/` or incomplete evidence:** could be an active CLI or a crash before its result was recorded. Stop as above. An empty marker, an available lock, and the absence of `incident.json` are not proof of failure or success. Do not use `clear`, manufacture an incident, or delete the marker. Preserve the entire guard state and work evidence with restricted permissions. If there is unaccounted-for work, ambiguous spend, or a live descendant, leave the latch in place. Manual repair requires an explicit operator decision. In an exclusive maintenance window, hold the launcher's `launch.lock` and the guard's existing `lock` with nonblocking `flock` (never unlink a lock); recheck native suspension, stopped runtimes and unchanged state **under the locks**. Archive the original marker by same-filesystem rename to a unique, never-overwritten history directory together with `last-cli` and a record of the evidence, operator, reason, and unresolved outcome. If verification or archival fails, retain the deny state and stop. Verify the archive and that native suspension remains set before releasing the locks. Do not resume as part of repair. This exceptional manual repair has not been rehearsed on production.
 
 **Historical paired recreation or rollback (retired factory only):** Follow the [exact image-pair procedure](docs/evidence/2026-12-08-worker-guard-package/exact-rollout.md). Do not swap in the source-built opt-in target: it changes the gate and baked template. Do not roll back to the prior live image alone: its baked launcher differs from the actual installed preimage. Use the two pinned images and the paired Compose override; stop, verify suspension, save the stock config preimage (reuse the saved stock backup if already guarded), pair and verify the config while stopped, then use **create → inspect → start**. Preserve both volumes and incident history. Verify the full provider route, health, existing completed run and absence of new worker starts while suspended. Never bypass pending work or an unresolved guard incident by restoring the unguarded launcher.
@@ -253,7 +370,7 @@ GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
   -f compose.yaml -f infra/compose-qualified.yaml up --no-build --pull never -d --wait city
 ```
 
-Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to `shasum -a 256 profiles/composer-pilot-v1.json` in the checkout. The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
+Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to the `shasum -a 256` of the profile this image runs, in the checkout: `profiles/composer-pilot-v1.json` for the Option C image, `profiles/composer-pilot-v2.json` for the [batch image](#batch-image-build-install-and-roll-back). The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
 
 After qualification, set the top-level `name:` in [`compose.yaml`](compose.yaml) to the value of `NEW_PROJECT` and update the [current factory designation](FACTORY_SETUP.md#current-factory). If the image changed, update the default `city.image` pin in `compose.yaml` to `QUALIFIED_IMAGE` too. Clear any rehearsal overrides from the shell and `.env`, then verify that `docker compose config` shows the new project name and qualified image ID before using plain Compose commands.
 

@@ -23,8 +23,10 @@ id=${run##*/}
 [[ $worktree == "/factory/pilot-runs/$id/$expected" && $id =~ ^run-[a-zA-Z0-9]+$ ]] ||
     fail "unexpected checker worktree: $worktree"
 manifest="$run/manifest.json"
-artifacts="$run/artifacts"
+# A rerun of green names its own directory, so the record and test log of the gate itself survive.
+artifacts=${2-$run/artifacts}
 [[ -f $manifest && -d $artifacts ]] || fail "missing run manifest or artifact directory"
+[[ $# == 1 || $stage == green ]] || fail "only the green check can be rerun into another directory"
 
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
 export PATH="/usr/local/go/bin:$PATH"
@@ -109,7 +111,7 @@ if [[ $stage == red ]]; then
     exit 0
 fi
 
-red=$(jq -er 'select(.result == "pass") | .commit | select(test("^[a-f0-9]{40}$"))' "$artifacts/red.json") ||
+red=$(jq -er 'select(.result == "pass") | .commit | select(test("^[a-f0-9]{40}$"))' "$run/artifacts/red.json") ||
     fail "missing passing red gate"
 validate_change "$red" "$commit" main.go
 snapshot "$commit"
