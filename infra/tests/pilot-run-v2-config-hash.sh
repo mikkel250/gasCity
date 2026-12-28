@@ -20,6 +20,19 @@ fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 before=$(config_hash)
 [[ $before =~ ^[0-9a-f]{64}$ && $(config_hash) == "$before" ]] || fail "config_hash is not a stable SHA-256"
 
+# What config_hash itself passes to sha256sum, so that no file it lists goes untested.
+listed=()
+sha256sum() {
+    [[ ${1:-} != -- ]] || printf '%s\0' "${@:2}" > /tmp/listed
+    command sha256sum "$@"
+}
+config_hash >/dev/null
+unset -f sha256sum
+while IFS= read -r -d '' file; do
+    [[ $file == /* ]] || file=$city/$file
+    listed+=("$file")
+done < /tmp/listed
+# What it must cover, whatever it lists.
 covered=("$tools"/{batch-stage,pilot-run,pilot-batch,verification.sh,cursor-guard,check,flat-test.go,validate-profile.py}
     /opt/factory/profiles/active.json /opt/factory/pilot-gates/assets/pilot/check-batch
     /opt/factory/pilot-gates/formulas/*.formula.toml "$city"/agents/pilot-{test-author,implementer}/prompt.md)
@@ -28,6 +41,10 @@ while IFS= read -r -d '' file; do
     covered+=("$file")
 done < <(find /opt/factory/bead_judge /opt/factory/planner -type f -print0)
 [[ ${#covered[@]} -ge 30 ]] || fail "expected the launcher, gates, six formulas and the judging module, found ${#covered[@]} files"
+for file in "${covered[@]}"; do
+    [[ $'\n'$(printf '%s\n' "${listed[@]}")$'\n' == *$'\n'"$file"$'\n'* ]] || fail "config_hash does not list $file"
+done
+covered=("${listed[@]}")
 for file in "${covered[@]}"; do
     cp -p -- "$file" /tmp/kept
     printf '\n' >> "$file"

@@ -500,18 +500,24 @@ def green_unformatted(gates):
 # --- completion: pilot-run review, Option C images only ------------------------
 
 class LaunchedRun(PilotRun):
-    """A run made by the real pilot-run prepare, with a launch snapshot."""
+    """A run that the image's own pilot-run prepared and launched, so its snapshot is what that image records."""
 
     def create(self):
         shutil.copytree(FACTORY / 'city-template', CITY)
-        # A real gc answers everything except the lookup of the finished workflow.
+        # A real gc answers everything except what needs a running city: the event cursor, the cook and the
+        # lookup of the finished workflow.
         shim = SCRATCH / 'bin/gc'
         shim.parent.mkdir()
         real = shutil.which('gc')
         if not real:
             raise SetupFailed('gc is missing from the image')
         shim.write_text(f'''#!/bin/bash
-if [[ "$1 $2 $3" == "bd show canary-root" ]]; then exec cat {SCRATCH}/workflow.json; fi
+case "$1 $2 $3" in
+    "bd show canary-root") exec cat {SCRATCH}/workflow.json ;;
+    "events --seq ") echo 1; exit ;;
+    "formula cook "*) exec jq -nc --arg f "$3" \
+        '{{ok: true, mode: "cook", formula: $f, root_id: "canary-root", id_mapping: {{($f): "canary-root"}}}}' ;;
+esac
 exec {real} "$@"
 ''')
         shim.chmod(0o755)
@@ -527,16 +533,12 @@ exec {real} "$@"
             raise SetupFailed(f'pilot-run prepare: {prepared.stderr.strip()}')
         self.dir = RUNS / prepared.stdout.strip()
         self.tests, self.implementation = self.dir / 'tests', self.dir / 'implementation'
-        manifest = json.loads((self.dir / 'manifest.json').read_text())
-        launch = ('profile', 'profile_schema_version', 'profile_sha256', 'provider', 'requested_model',
-                  'superpowers_revision', 'run', 'config_sha256')
-        snapshot = {'main': self.base, **{key: manifest[key] for key in launch}}
-        # Batch images also bind the prepared manifest at launch.
-        if 'manifest_sha256' in (TOOLS / 'verification.sh').read_text():
-            snapshot.update(base=manifest['base'], task=manifest.get('task', 'whitespace'),
-                            manifest_sha256=hashlib.sha256((self.dir / 'manifest.json').read_bytes()).hexdigest())
-        self.dispatch = {'workflow_id': 'canary-root', 'pre_launch': snapshot}
-        (self.dir / 'dispatch.json').write_text(json.dumps(self.dispatch))
+        launched = self.pilot_run('launch', self.dir.name)
+        if launched.returncode:
+            raise SetupFailed(f'pilot-run launch: {launched.stderr.strip()}')
+        self.dispatch = json.loads((self.dir / 'dispatch.json').read_text())
+        if self.dispatch.get('workflow_id') != 'canary-root' or 'pre_launch' not in self.dispatch:
+            raise SetupFailed(f'pilot-run launch recorded {self.dispatch}')
         self.close_workflow('pass')
 
     def close_workflow(self, outcome):

@@ -187,7 +187,7 @@ The scanner wrapper is solid: it checks byte counts, scans commit messages and f
 - `check` does not clear `GOFLAGS`; the oracle and publisher do. A supervisor environment with `-run` or `-skip` would silently narrow the suite.
 - Charter §8 lists lint. Green doesn't run `gofmt`, so formatting failures first appear at the publisher.
 - Green runs the suite once. Use `-count=3 -shuffle=on` to catch flaky tests before they pollute the variance figures.
-- `verify_green_gate` overwrites the original `green.json` and test log. Write reruns to a separate file.
+- `verify_green_gate` overwrites the original `green.json` and test log. Write reruns to a separate file. (The batch image does: each rerun gets its own `green-recheck-*` directory.)
 
 ## What held up
 

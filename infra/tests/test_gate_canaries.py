@@ -3,9 +3,9 @@
 Set GATE_CANARIES_IMAGE to a factory image ID to include the Docker cases.
 """
 from contextlib import redirect_stdout
+from hashlib import sha256
 from importlib.machinery import SourceFileLoader
 import importlib.util
-import hashlib
 import io
 import json
 import os
@@ -27,7 +27,7 @@ import gate_canary_image_cases as image_cases  # noqa: E402
 
 ACCEPTED, Case = canaries.ACCEPTED, canaries.Case
 IMAGE = os.getenv('GATE_CANARIES_IMAGE')
-ALL_CASES = (canaries.image_cases(False) + canaries.completion_cases(False) + canaries.batch_cases()
+ALL_CASES = (canaries.image_cases(False) + canaries.completion_cases() + canaries.batch_cases()
              + canaries.HOST_CASES)
 
 
@@ -107,7 +107,7 @@ class JudgeTests(unittest.TestCase):
         ran.assert_not_called()
 
     def test_batch_image_that_differs_from_the_checkout_is_named(self):
-        files = {name: hashlib.sha256((canaries.ROOT / path).read_bytes()).hexdigest()
+        files = {name: sha256((canaries.ROOT / path).read_bytes()).hexdigest()
                  for name, path in canaries.BATCH_PROGRAMS.items()}
         outcome = canaries.compare_batch_with_checkout({**files, 'bead_judge/old.sh': 'f' * 64})
         self.assertTrue(outcome.startswith('differs: '), outcome)
@@ -142,12 +142,20 @@ class TableTests(unittest.TestCase):
         changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
         self.assertEqual(changed, [('matches-checkout', True, False), ('no-test-added', False, False),
                                    ('baseline-skip-inserted', True, False), ('testmain-inserted', True, False)])
-        old, new = canaries.completion_cases(True), canaries.completion_cases(False)
-        changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
-        self.assertEqual(changed, [('forged-green-record', True, False)])
-        single, batch = canaries.completion_cases(False), canaries.completion_cases(False, batch=True)
-        changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(single, batch, strict=True) if a != b]
-        self.assertEqual(changed, [('manifest-task-changed', True, False), ('manifest-base-changed', True, False)])
+
+    def test_only_known_images_are_excused_at_completion(self):
+        def still_open(verification):
+            return [case.name for case in canaries.completion_cases(verification) if case.today]
+
+        old, unbound = canaries.UNBOUND_VERIFICATIONS
+        f10 = ['manifest-task-changed', 'manifest-base-changed']
+        self.assertEqual(old, canaries.OLD_VERIFICATION)
+        self.assertEqual(unbound, sha256((canaries.ROOT / 'infra/option-c/verification.sh').read_bytes()).hexdigest())
+        self.assertEqual(still_open(old), [*f10, 'forged-green-record'])
+        self.assertEqual(still_open(unbound), f10)
+        # The batch image, or one that nobody has seen.
+        batch = sha256((canaries.ROOT / 'infra/pilot-profile/v2/verification.sh').read_bytes()).hexdigest()
+        self.assertEqual([still_open(batch), still_open('')], [[], []])
 
 
 class StubChecks(unittest.TestCase):
@@ -394,8 +402,7 @@ class DockerStubTests(StubChecks):
         cases = canaries.image_cases(details['hashes']['check'] == canaries.OLD_CHECK)
         gates = ['check-red', 'check-green', 'batch-rehearsal']
         if details['layout'] == 'option-c':
-            cases += canaries.completion_cases(details['hashes']['verification.sh'] in canaries.NO_GREEN_RECHECK,
-                                               bool(details['hashes'].get('check-batch')))
+            cases += canaries.completion_cases(details['hashes']['verification.sh'])
             gates.append('completion')
         for gate in gates:
             mine = [case for case in cases if case.gate == gate]
@@ -432,9 +439,9 @@ class DockerStubTests(StubChecks):
 
     def test_review_without_only_the_green_recheck_is_caught(self):
         details, _ = canaries.run_in_image(IMAGE, [])
-        if details['layout'] != 'option-c' or details['hashes']['verification.sh'] in canaries.NO_GREEN_RECHECK:
+        if details['layout'] != 'option-c' or details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION:
             self.skipTest('this image has no green recheck to remove')
-        cases = canaries.completion_cases(False, bool(details['hashes'].get('check-batch')))
+        cases = canaries.completion_cases(details['hashes']['verification.sh'])
         _, outcomes = canaries.run_in_image(IMAGE, cases, {'completion': 'no-green-recheck'})
         self.assertEqual(outcomes['completion', 'forged-green-record'], ACCEPTED)
         self.assertEqual(list(failed(cases, outcomes)), ['forged-green-record'])
