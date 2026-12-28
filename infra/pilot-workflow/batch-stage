@@ -187,8 +187,12 @@ def marker(path):
                 and type(data['deadline']) is float and 0 < data['deadline'] < math.inf):
             return data
     except FileNotFoundError:
-        if not os.path.lexists(path):
+        try:
+            path.lstat()
+        except FileNotFoundError:
             return None
+        except OSError:
+            pass
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         pass
     return {}

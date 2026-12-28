@@ -1943,6 +1943,12 @@ def marker_rules(module, gate_):
     for path in (INFLIGHT, HOLD):  # Nor does the barrier pass either marker without its incident.
         path.mkdir()
         refused(module, 'infra:barrier', gate_.barrier)
+
+        def lstat(_path):
+            raise OSError(errno.EIO, 'injected lookup failure')
+
+        with patched(Path, lstat=lstat), patched(os, lstat=lstat):  # Only a marker that is known to be missing is absent.
+            assert module.marker(path) == {}
         path.rmdir()
 
     def usable(deadline, **change):
