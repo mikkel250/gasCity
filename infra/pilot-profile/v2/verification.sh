@@ -54,7 +54,7 @@ layout_matches() {
     done
     expected=$(printf '%s\n' "${formulas[@]}" | jq -Rn --arg pack "$gate_pack" \
         '[inputs | [., $pack + "/formulas/" + . + ".formula.toml"]] | sort') || return 1
-    gc_city formula list --json | jq -e --argjson expected "$expected" '
+    (cd "$city" && timeout -k 2 15 gc formula list --json) | jq -e --argjson expected "$expected" '
         .ok and ([.formulas[] | select(.name | test("\\Acatalog-")) | [.name, .source]] | sort) == $expected' >/dev/null ||
         { printf 'pilot formulas do not resolve to the protected pack\n' >&2; return 1; }
 }
@@ -92,6 +92,13 @@ launch_binding() {
         else {task: (.task // "whitespace")} end' "$dir/manifest.json"
 }
 
+# stored_plan_matches RECORD: plan.json still has the bytes whose hash this binding or snapshot names.
+stored_plan_matches() {
+    local hash
+    hash=$(sha256_of "$dir/plan.json") || return 1
+    jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$1" >/dev/null
+}
+
 verify_completion() {
     local snapshot expected_hash main hash identity binding
     snapshot=$(jq -ces --arg run "$id" '
@@ -105,9 +112,7 @@ verify_completion() {
     jq -e --argjson binding "$binding" '. + $binding == .' <<<"$snapshot" >/dev/null ||
         die "manifest changed since launch for $id (base, task, plan hash, bead order or another field)"
     if jq -e 'has("plan_sha256")' <<<"$binding" >/dev/null; then
-        hash=$(sha256_of "$dir/plan.json") || die "could not read the stored plan for $id"
-        jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$snapshot" >/dev/null ||
-            die "stored plan changed since launch for $id"
+        stored_plan_matches "$snapshot" || die "stored plan is missing or changed since launch for $id"
     fi
     manifest_matches_config "$expected_hash" || die "prepared config_sha256 disagrees with launch snapshot for $id"
     main=$(main_ref) || die "could not read current refs/heads/main for $id"
@@ -120,4 +125,23 @@ verify_completion() {
     jq -e --arg hash "$hash" '.config_sha256 == $hash' <<<"$snapshot" >/dev/null ||
         die "configuration changed since launch for $id (expected $expected_hash, found $hash)"
     layout_matches || die "protected pilot layout no longer in use for $id"
+}
+
+# Workers can write a single-bead run's green.json, so review and wait rerun the root-owned green
+# check on the implementation worktree before they accept it. The rerun keeps its record and test
+# log in its own directory: the original evidence must survive, and must name the same commit.
+# A batch has no green.json; verify reruns its judging rules instead.
+verify_green_gate() {
+    local worktree=$dir/implementation recheck head commit
+    [[ -e $worktree/.git ]] || die "missing implementation worktree for $id"
+    recheck=$(mktemp -d "$dir/green-recheck-XXXXXXXX") || die "could not create a green recheck directory for $id"
+    (cd "$worktree" && "$tools/check" green "$recheck") >&2 ||
+        die "green gate rejected implementation worktree for $id"
+    head=$(git -C "$worktree" rev-parse HEAD) || die "could not read implementation worktree HEAD for $id"
+    commit=$(jq -er 'select(.result == "pass") | .commit' "$recheck/green.json") ||
+        die "green gate did not record a passing commit for $id"
+    [[ $commit == "$head" ]] || die "implementation worktree moved during the green recheck for $id"
+    commit=$(jq -er 'select(.result == "pass") | .commit' "$dir/artifacts/green.json") ||
+        die "no passing green record for $id"
+    [[ $commit == "$head" ]] || die "green.json commit disagrees with implementation worktree for $id"
 }

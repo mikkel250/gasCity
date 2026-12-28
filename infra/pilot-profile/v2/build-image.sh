@@ -23,7 +23,8 @@ trap 'rm -rf -- "$context"' EXIT
 umask 022
 mkdir "$context/source" "$context/factory"
 git -C "$root" archive "$commit" -- infra/experimental/cursor-guard infra/worker-guard.sha256 infra/pilot-workflow \
-    infra/bead_judge infra/planner "$v2" profiles/composer-pilot-v2.json | tar -xf - -C "$context/source"
+    infra/bead_judge infra/planner infra/start-city.sh pilot/.gitignore "$v2" profiles/composer-pilot-v2.json |
+    tar -xf - -C "$context/source"
 cd "$context/source"
 (cd infra/experimental && grep ' cursor-guard$' ../worker-guard.sha256 | sha256sum -c --quiet -) ||
     fail "cursor-guard does not match infra/worker-guard.sha256"
@@ -36,6 +37,9 @@ put() {
     install -d -m 0755 "$target"
     install -m "$mode" "$@" "$target/"
 }
+# The image starts with this script, which copies the pilot's .gitignore; the pinned image predates both.
+put 0644 . infra/start-city.sh
+put 0644 pilot pilot/.gitignore
 put 0755 pilot-workflow infra/experimental/cursor-guard infra/pilot-workflow/{batch-stage,check} "$v2"/{pilot-run,pilot-batch}
 put 0644 pilot-workflow infra/pilot-workflow/flat-test.go "$v2"/{verification.sh,validate-profile.py}
 put 0644 bead_judge infra/bead_judge/*

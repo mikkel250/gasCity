@@ -14,6 +14,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[2]
 V2 = ROOT / 'infra/pilot-profile/v2'
@@ -76,6 +77,7 @@ class Validator(unittest.TestCase):
         self.profile = json.loads(PROFILE.read_text())
         self.validator.REVISION.write_text(self.profile['superpowers_revision'] + '\n')
         self.daemon = ''
+        self.config = CONFIG
         self.provider = json.loads(json.dumps(PROVIDER))
         self.validator.gc_output = self.gc_output
         (self.root / 'city').mkdir()
@@ -84,7 +86,7 @@ class Validator(unittest.TestCase):
 
     def gc_output(self, *args):
         if args == ('config', 'show'):
-            return CONFIG.format(city=self.root / 'city', daemon=self.daemon)
+            return self.config.format(city=self.root / 'city', daemon=self.daemon)
         self.assertEqual(args, ('config', 'explain', '--provider', self.profile['provider']['name'], '--json'))
         return json.dumps(self.provider)
 
@@ -243,6 +245,34 @@ class Validator(unittest.TestCase):
         self.provider['resolved']['command'] = '/opt/factory/pilot-workflow/claude-guard'
         # The checked-in roles still name Cursor, so validation gets past the provider and stops there.
         self.refused('profile/config mismatch: pilot-test-author routing')
+
+    def use_model(self, model):
+        """Name one model everywhere, so only the rule about model names can refuse it."""
+        self.profile = json.loads(PROFILE.read_text().replace('"model": "composer-2.5"', f'"model": {json.dumps(model)}'))
+        self.profile['planner']['model'] = 'composer-2.5'
+        self.provider['resolved']['option_defaults']['model'] = model
+        self.config = CONFIG.replace('model = "composer-2.5"', f'model = {json.dumps(model)}')
+
+    def test_rejects_a_fast_or_empty_model(self):
+        self.use_model('composer-fast-2.6')  # control: another name, set the same way, is accepted
+        self.assertEqual(self.validate()['requested_model'], 'composer-fast-2.6')
+        for model in ('composer-2.5-fast', 'composer-2.5-Fast', 'COMPOSER-2.5-FAST', 'composer-2.5-fast ',
+                      'composer-2.5-FAST\t', '', ' '):
+            with self.subTest(model=model):
+                self.use_model(model)
+                self.refused('unsupported model slug')
+
+    def test_limits_each_gas_city_call_to_15_seconds(self):
+        gas_city = load(V2 / 'validate-profile.py', 'validate_profile_v2_gc')
+        run = unittest.mock.Mock(return_value='answer')
+        with unittest.mock.patch.object(gas_city.subprocess, 'check_output', run):
+            self.assertEqual(gas_city.gc_output('config', 'show'), 'answer')
+            self.assertEqual(run.call_args.args, (['gc', 'config', 'show'],))
+            self.assertEqual(run.call_args.kwargs.get('timeout'), 15)
+            run.side_effect = subprocess.TimeoutExpired('gc', 15)
+            with self.assertRaises(ValueError) as caught:
+                gas_city.gc_output('config', 'show')
+        self.assertEqual(str(caught.exception), 'profile/config mismatch: gc timed out')
 
     def test_rejects_the_v1_profile(self):
         with self.assertRaises(ValueError) as caught:

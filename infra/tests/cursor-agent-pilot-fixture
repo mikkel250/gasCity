@@ -33,6 +33,16 @@ if [[ $mode == restart-claimed && $role == pilot-implementer* && ! -d ../artifac
     exec sleep infinity
 fi
 
+if [[ $mode == blocked ]]; then
+    # Submits without a commit and says why, over two lines and with a terminal escape.
+    gc_city bd update "$id" --set-metadata $'factory.blocked=the brief contradicts\n\e[31mthe example'
+    gc_city bd update "$id" --set-metadata gc.outcome=pass
+    gc_city bd close "$id" --reason "Offline fixture: blocked"
+    gc_city hook --claim --drain-ack --json
+    while IFS= read -r line; do :; done
+    exit 0
+fi
+
 case "$role" in
     pilot-test-author*)
         [[ ${dir##*/} == tests ]]

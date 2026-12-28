@@ -52,7 +52,7 @@ type caseResult struct {
 	Failed   string `json:"failed,omitempty"` // the case could not be run
 	Stdout   stream `json:"stdout"`
 	Stderr   stream `json:"stderr"`
-	PeakKiB  int64  `json:"peak_rss_kib"`
+	PeakKiB  int64  `json:"peak_kib"`
 }
 
 type treeResult struct {
