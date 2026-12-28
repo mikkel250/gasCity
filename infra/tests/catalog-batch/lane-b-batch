@@ -671,6 +671,9 @@ class Rehearsal:
             ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since prepare'),
             ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
              'stored plan is missing or changed since prepare'),
+            # Nobody will ever write to this one, and a launch that waits for it blocks every other launch.
+            ('a FIFO as the plan', f'{RUN}/plan.json', 'rm -f "$1"; mkfifo "$1"',
+             'stored plan is missing or changed since prepare'),
             ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since prepare'),
         ):
             with self.changed(path, edit):
@@ -831,6 +834,8 @@ class Rehearsal:
             ('a missing plan', f'{RUN}/plan.json', None, 'stored plan is missing or changed since launch'),
             ('a changed plan', f'{RUN}/plan.json', 'chmod u+w "$1"; echo >> "$1"',
              'stored plan is missing or changed since launch'),
+            ('a FIFO as the plan', f'{RUN}/plan.json', 'rm -f "$1"; mkfifo "$1"',
+             'stored plan is missing or changed since launch'),
             ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since launch'),
         ):
             with self.changed(path, edit):
@@ -885,6 +890,13 @@ class Rehearsal:
         self.seat_free()
         self.launch_refused('a run of a plan exhausted since prepare', f'already used every attempt of a step in {spent}',
                             late)
+        # Neither a lost manifest nor a trial that is no reason gets past that.
+        with self.changed(f'/factory/pilot-runs/{spent}/manifest.json', None):
+            self.launch_refused('a plan whose exhausted run lost its manifest', f'{spent} may have used attempts', late)
+        for value in ('true', '" "'):
+            with self.changed(f'/factory/pilot-runs/{late}/manifest.json',
+                              f'''jq '.trial = {value}' /tmp/lane-b/changed > "$1"'''):
+                self.launch_refused(f'the trial {value}', 'a trial that is not a reason', late)
         self.refused('an exhausted plan', '--trial REASON', ('prepare', '--plan', '/dev/stdin'), status=1, stdin=plan)
         status, trial, err = self.pilot_run('prepare', '--plan', '/dev/stdin', '--trial', 'A/A rerun', stdin=plan)
         require(status == 0 and json.loads(self.x('cat', f'/factory/pilot-runs/{trial}/manifest.json'))['trial']
@@ -953,8 +965,9 @@ class Rehearsal:
         status, out, err = self.pilot_run('wait', blocked, '--timeout', '5s')
         require(status == 1 and f'Run {blocked}: fail' in out, f'wait: {status} {out} {err}')
         status, out, err = self.pilot_run('status', blocked)
-        require(status == 0 and out.splitlines().count('  worker reported blocked: the brief contradicts [31mthe example')
-                == 1 and '\x1b' not in out, f'status does not show the blocked worker: {out!r} {err}')
+        # Exactly the first 400 characters of the cleaned text.
+        shown = ('the brief contradicts [31mthe example' + ' again' * 80)[:400]
+        require(status == 0 and out.splitlines().count(f'  worker reported blocked: {shown}') == 1 and '\x1b' not in out, f'status does not show the blocked worker: {out!r} {err}')
         status, out, err = self.pilot_run('status', run)
         require(status == 0 and 'reported blocked' not in out, f'status shows a block that no worker reported: {out!r}')
 

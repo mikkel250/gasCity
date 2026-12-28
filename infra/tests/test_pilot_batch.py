@@ -22,6 +22,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE, CONFIG = 'a' * 40, 'c' * 64
@@ -731,9 +732,10 @@ class Ledger(unittest.TestCase):
 
     def test_a_verify_whose_parent_died_before_it_started_judges_nothing(self):
         """By then this process has another parent, so only the number that pilot-run passed can tell."""
-        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(self.program, 'rejudge') as judge:
             status = self.program.main(['verify', str(self.batch.directory), str(os.getpid())])
-        self.assertEqual((status, out.getvalue(), self.calls()), (3, '', []))
+        self.assertEqual((status, out.getvalue(), judge.call_count), (3, '', 0))
         self.assertIn('stopped before every commit was judged again', err.getvalue())
         self.assertEqual(self.call('verify', self.batch.directory)[0], 0)
 
