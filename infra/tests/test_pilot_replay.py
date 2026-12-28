@@ -381,7 +381,9 @@ class Seed(Case):
 
     def test_refuses_a_manifest_that_names_no_replay_or_another_one(self):
         directory, answer = self.seed(replay=None)
-        self.refused('the manifest names no replay', 'seed', directory, stdin=answer)
+        self.refused('has records of another run, but the manifest names no replay', 'seed', directory, stdin=answer)
+        directory, answer = self.seed({'ledger': []}, replay=None)
+        self.refused(f'{REPLAY}: the manifest names no replay', 'seed', directory, stdin=answer)
         directory, answer = self.seed(replay={**self.source['replay'], 'test_commit': sha('other')})
         self.refused('does not start from the test commit its manifest names', 'seed', directory, stdin=answer)
 
