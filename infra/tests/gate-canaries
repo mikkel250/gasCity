@@ -40,6 +40,9 @@ OLD_CHECK = '20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d'
 # Its verification.sh, which has no green recheck at completion (also F1). Only this
 # known file is excused: any other image without the recheck fails.
 OLD_VERIFICATION = '42d110829b8e689775d436c0ae86edc4251a3325e0222d7bd42bf876f650dcd3'
+# infra/option-c/verification.sh, which has the recheck. Like the older one, it does not compare the base and the
+# task with the launch (F10). Any other image must.
+UNBOUND_VERIFICATIONS = (OLD_VERIFICATION, '0ea9ebd379980417ad9140d1c744d79fb19e88199cf79f8d05808acd7b371d22')
 
 
 @dataclass(frozen=True)
@@ -121,8 +124,17 @@ def image_cases(old_check):
     ]
 
 
-def completion_cases(old_verification):
-    """Only Option C images verify a finished run against its launch snapshot."""
+def completion_cases(verification=''):
+    """Only Option C images verify a finished run against its launch snapshot. `verification` is the SHA-256 of theirs."""
+    unbound = verification in UNBOUND_VERIFICATIONS
+
+    def binding(field):
+        """The image that binds the launch compares the whole manifest, so it does not say which field changed."""
+        if unbound:
+            return f'exit 3: {field} changed since launch for {{run}}', 'F10', ACCEPTED
+        return ('exit 3: manifest changed since launch for {run} '
+                '(base, task, plan hash, bead order or another field)', 'F10')
+
     return [
         Case('completion', 'good-run', ACCEPTED),
         Case('completion', 'missing-snapshot', 'exit 3: missing or invalid pre-launch snapshot for {run}; '
@@ -130,11 +142,11 @@ def completion_cases(old_verification):
         Case('completion', 'main-changed', 'exit 3: main changed since launch for {run} (found {main})'),
         Case('completion', 'config-changed', 'exit 3: configuration changed since launch for {run} '
              '(expected {sha256}, found {sha256})'),
-        Case('completion', 'manifest-task-changed', 'exit 3: task changed since launch for {run}', 'F10', ACCEPTED),
-        Case('completion', 'manifest-base-changed', 'exit 3: base changed since launch for {run}', 'F10', ACCEPTED),
+        Case('completion', 'manifest-task-changed', *binding('task')),
+        Case('completion', 'manifest-base-changed', *binding('base')),
         Case('completion', 'forged-green-record',
              'exit 3: green gate rejected implementation worktree for {run}',
-             *(('F1', ACCEPTED) if old_verification else ())),
+             *(('F1', ACCEPTED) if verification == OLD_VERIFICATION else ())),
         Case('completion', 'failed-workflow', 'exit 1: workflow has not passed'),
     ]
 
@@ -388,7 +400,7 @@ def main(argv):
         old_check = details['hashes']['check'] == OLD_CHECK
         cases = image_cases(old_check)
         if details['layout'] == 'option-c':
-            cases += completion_cases(details['hashes']['verification.sh'] == OLD_VERIFICATION)
+            cases += completion_cases(details['hashes']['verification.sh'])
         _, outcomes = run_in_image(image, [case for case in cases if case.gate != 'installed-check'])
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'FAIL image gates: {error}')
