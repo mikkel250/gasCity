@@ -272,8 +272,9 @@ func main() {
 			answered()
 			accepted()
 			conn.Write([]byte("{\"started\":true,\"exit\":0,\"signal\":0}\n"))
-		case "unaccepted": // says that a program ran, and never that it took the answer
+		case "unaccepted": // tells the host that it took the answer, and the runner only that a program ran
 			answered()
+			syscall.Write(files[3], []byte("accepted\n"))
 			conn.Write([]byte("{\"started\":true,\"exit\":0,\"signal\":0}\n"))
 		}
 	case "selfkill":
@@ -733,7 +734,7 @@ class CaseContainers(unittest.TestCase):
                 # The launcher never said that it was about to start the program: there was none to run
                 # out of memory, and what would be a passing result is not one.
                 ('ready starting exit137', {}), ('ready starting result exit0', {}),
-                ('ready starting result accepted exit0', {})):
+                ('ready starting result accepted exit0', {}), ('ready starting started result exit0', {})):
             with self.subTest(said=said, change=change):
                 failure = self.failure(cases=cases, start=[said, 'ok'], inspect=[json.dumps({**OUT_OF_MEMORY, **change})])
                 self.assertEqual((failure.reason, failure.status), ('infra_error', 3))
@@ -2065,8 +2066,8 @@ class DockerCanaries(unittest.TestCase):
         # does up to the point named. The case has two seconds, and the stand-in for the launcher
         # takes none of them: one that never says it is starting the program is no answer, however
         # long it takes, and one that says so late is as good as one that says so at once.
-        # One that was answered and never said that it took the answer is no answer about a program
-        # either, whether it is then gone or says that one ran. One that took it and is gone is the
+        # One that was answered and never told the runner that it took the answer is no answer about a
+        # program either, whether it is then gone or says that one ran. One that took it and is gone is the
         # case that was killed.
         for said, results, cases in (('', {'infra'}, None), ('"answered"', {'infra'}, None),
                                      ('"accepted"', {'fail'}, {'one': 'killed'}),
