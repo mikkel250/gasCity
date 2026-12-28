@@ -20,4 +20,5 @@ trap 'docker rm -f "$cid" >/dev/null' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 docker start "$cid" >/dev/null
+docker exec -u 0 "$cid" python3 -I /fixtures/test_batch_stage.py --write-profiles
 docker exec "$cid" timeout 900 python3 -I /fixtures/test_batch_stage.py "$@"

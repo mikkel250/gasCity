@@ -19,9 +19,10 @@ import shutil
 import signal
 import subprocess
 import sys
-from threading import Thread, Timer
+from threading import Event, Thread, Timer
 from time import monotonic, sleep
 import tomllib
+from types import SimpleNamespace
 from uuid import uuid4
 
 STAGE = '/opt/factory/pilot-workflow/batch-stage'
@@ -35,7 +36,18 @@ GC_STATE, JUDGE_MODE, JUDGE_CALLS = Path('/tmp/gc-state.json'), Path('/tmp/judge
 GIT = ['/usr/bin/git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
 DIFF_MARKER = 'EARLIER_DIFF_MARKER'
 ROLE = {'red': 'pilot-test-author', 'green': 'pilot-implementer'}
-assert Path('/.dockerenv').exists() and os.getuid() == 10001
+PROFILES = Path('/profiles')
+# Profiles as ./run has root write them: name, text, mode, and the longest reservation in seconds.
+ROOT_PROFILES = (
+    ('minutes', '{"worker_wall_time": "30m"}', 0o644, 1800), ('hours', '{"worker_wall_time": "2h"}', 0o444, 7200),
+    ('seconds', '{"worker_wall_time": "90s"}', 0o644, 90), ('short', '{"worker_wall_time": "5s"}', 0o644, 30),
+    ('longest', '{"worker_wall_time": "9223372036s"}', 0o644, 9223372036),
+    ('over-range', '{"worker_wall_time": "9223372037s"}', 0o644, 30),
+    ('null', '{"worker_wall_time": null}', 0o644, 30), ('zero', '{"worker_wall_time": "0m"}', 0o644, 30),
+    ('empty', '{}', 0o644, 30), ('list', '[]', 0o644, 30), ('cut', '{', 0o644, 30), ('deep', '[' * 100000, 0o644, 30),
+    ('group-writable', '{"worker_wall_time": "30m"}', 0o664, 30),
+    ('world-writable', '{"worker_wall_time": "30m"}', 0o646, 30))
+assert Path('/.dockerenv').exists()
 
 
 def git(*args, cwd=REPO):
@@ -95,10 +107,7 @@ def seat(launch, role='pilot-test-author'):
     """Hold the seat as the guard does while it calls prepare or runs a worker."""
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        INFLIGHT.mkdir()
-        (INFLIGHT / 'incident.json').write_text(json.dumps({
-            'id': launch, 'role': role, 'class': 'reservation', 'reaped_all': False,
-            'incarnation': incarnation(), 'phase': 'prepare', 'deadline': monotonic() + 30}))
+        put_marker(INFLIGHT, incident(id=launch, role=role))
         try:
             yield
         finally:
@@ -171,13 +180,18 @@ def limited(seconds):
         signal.signal(signal.SIGALRM, before)
 
 
+def fifo(path, _kept):
+    """A FIFO that nobody reads or writes."""
+    os.mkfifo(path)
+
+
 @contextmanager
-def fifo_at(path):
-    """A FIFO that nobody reads or writes in place of this file, until the body or restore() ends it."""
+def replaced(path, put):
+    """A FIFO, or a symlink to the file itself, in place of this file until the body or restore() ends it."""
     kept = path.with_name(path.name + '.kept')
     if path.exists():
         path.rename(kept)
-    os.mkfifo(path)
+    put(path, kept)
 
     def restore():
         path.unlink()
@@ -187,15 +201,24 @@ def fifo_at(path):
     try:
         yield restore
     finally:
-        if path.is_fifo():
+        if path.is_fifo() or path.is_symlink():
             restore()
 
 
-def put_marker(path, incident):
+def incident(kind='reservation', **change):
+    """The text of an incident of this class as the guard or the gate writes it, except for the changes."""
+    data = {'id': str(uuid4()), 'class': kind, 'provider': None}
+    if kind != 'gate_infrastructure':
+        data.update(role='pilot-implementer', incarnation=incarnation(), phase='worker', deadline=monotonic() + 30,
+                    reaped_all=False)
+    return json.dumps(dict(data, **change))
+
+
+def put_marker(path, text):
     """Publish a marker whose incident is this text, in one step like the guard and the gate."""
     pending = STATE / 'pending-marker'
     pending.mkdir()
-    (pending / 'incident.json').write_text(incident)
+    (pending / 'incident.json').write_text(text)
     pending.rename(path)
 
 
@@ -251,8 +274,8 @@ def prepare_answers(base):
     # Only the guard that holds the seat for this launch may prepare.
     beads(['a1'], a1=('open', attempt('C1', 'red', 1)))
     prepare('pilot-test-author', expected=1, held=False)
-    with seat('another-launch'):
-        assert subprocess.run([STAGE, 'prepare', 'pilot-test-author', 'this-launch'],
+    with seat(str(uuid4())):
+        assert subprocess.run([STAGE, 'prepare', 'pilot-test-author', str(uuid4())],
                               capture_output=True).returncode == 1
     prepare('pilot-janitor', expected=1)
     # More than one launchable bead for the role is a failure.
@@ -508,8 +531,7 @@ def signals_and_kills(red):
     verdicts = len(ledger('verdict'))
     judge('pass', sleep=60)
     # A gate that starts under a gate hold goes straight to polling.
-    HOLD.mkdir()
-    (HOLD / 'incident.json').write_text(json.dumps({'id': 'earlier', 'class': 'gate_infrastructure'}))
+    put_marker(HOLD, incident('gate_infrastructure'))
     calls = len(judge_calls())
     dispatcher, pid = start_gate('C2', 'green', 'c2-green-2', 2, dispatcher=True)
     wait(lambda: events('hold-poll'))
@@ -532,7 +554,7 @@ def signals_and_kills(red):
         dispatcher.wait()
         dispatcher = None
     # An orphan at the barrier leaves, and frees the gate lock.
-    with seat('worker-launch', 'pilot-implementer'):
+    with seat(str(uuid4()), 'pilot-implementer'):
         waits = len(events('barrier-wait'))
         dispatcher, pid = start_gate('C2', 'green', 'c2-green-2', 2, dispatcher=True)
         wait(lambda: len(events('barrier-wait')) > waits)
@@ -613,13 +635,17 @@ def refused(module, check, action):
 
 def stage_module():
     """batch-stage as a module, for rules that would each cost a 25-second hold through the command."""
-    if 'batch_stage' not in sys.modules:
-        loader = importlib.machinery.SourceFileLoader('batch_stage', STAGE)
-        module = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
+    return load('batch_stage', STAGE)
+
+
+def load(name, path):
+    if name not in sys.modules:
+        loader = importlib.machinery.SourceFileLoader(name, path)
+        module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
         sys.dont_write_bytecode = True
         loader.exec_module(module)
-        sys.modules['batch_stage'] = module
-    return sys.modules['batch_stage']
+        sys.modules[name] = module
+    return sys.modules[name]
 
 
 @contextmanager
@@ -679,27 +705,23 @@ def never_a_guess(parent):
     run = module.Run(RUN)
     run.load()
 
-    def put(path, **data):
-        shutil.rmtree(path, ignore_errors=True)
-        path.mkdir()
-        (path / 'incident.json').write_text(json.dumps(data))
-
     # The barrier: a free seat lock alone proves nothing.
-    here, elsewhere = incarnation(), '01234567-89ab-cdef-0123-456789abcdef:42'
+    elsewhere = '01234567-89ab-cdef-0123-456789abcdef:42'
     assert gate_.marker_problem() is None
-    for path, data, problem in (
-        (INFLIGHT, {'id': 'a', 'incarnation': here, 'reaped_all': False}, True),
-        (INFLIGHT, {'id': 'a', 'incarnation': here, 'reaped_all': True}, True),
-        (INFLIGHT, {'id': 'a', 'incarnation': elsewhere, 'reaped_all': False}, False),
-        (INFLIGHT, {'id': 'a', 'incarnation': 'not an incarnation'}, True),
-        (HOLD, {'id': 'b', 'class': 'worker_wall_time_exceeded', 'incarnation': here, 'reaped_all': True}, False),
-        (HOLD, {'id': 'b', 'class': 'worker_wall_time_exceeded', 'incarnation': here, 'reaped_all': False}, True),
-        (HOLD, {'id': 'b', 'class': 'worker_stop_incomplete', 'incarnation': here}, True),
-        (HOLD, {'id': 'b', 'class': 'worker_stop_incomplete', 'incarnation': elsewhere, 'reaped_all': False}, False),
-        (HOLD, {'id': 'b', 'class': 'gate_infrastructure'}, False),
+    for path, kind, change, problem in (
+        (INFLIGHT, 'reservation', {}, True),
+        (INFLIGHT, 'cli_exit_failure', {'reaped_all': True}, True),
+        (INFLIGHT, 'reservation', {'incarnation': elsewhere}, False),
+        (INFLIGHT, 'reservation', {'incarnation': 'not an incarnation'}, True),
+        (INFLIGHT, 'gate_infrastructure', {}, True),
+        (HOLD, 'worker_wall_time_exceeded', {'reaped_all': True}, False),
+        (HOLD, 'worker_wall_time_exceeded', {}, True),
+        (HOLD, 'worker_stop_incomplete', {'reaped_all': None}, True),
+        (HOLD, 'worker_stop_incomplete', {'incarnation': elsewhere}, False),
+        (HOLD, 'gate_infrastructure', {}, False),
     ):
-        put(path, **data)
-        assert bool(gate_.marker_problem()) == problem, (path.name, data, gate_.marker_problem())
+        put_marker(path, incident(kind, **change))
+        assert bool(gate_.marker_problem()) == problem, (path.name, kind, change, gate_.marker_problem())
         if problem:
             refused(module, 'infra:barrier', gate_.barrier)
         shutil.rmtree(path)
@@ -1359,15 +1381,17 @@ def gate_setup(base):
         assert [(row['check'], row['number']) for row in events('infrastructure')] == [
             ('infra:lock', number) for number in (1, 2, 3)]
         assert len(ledger('verdict')) == 1
-        # A FIFO in place of a file that the gate opens is refused, never waited on: the hold, then one verdict.
+        # A FIFO in place of a file that the gate opens is refused, never waited on, and so is a symlink, even to
+        # the file itself: the hold, then one verdict.
         launch('C1', 'green', 'g2')
         commit('C1', 'green', 'code.go', 'package main // g2\n')
         fresh, gate_ = (RUN / 'ledger.jsonl').read_bytes(), in_stage('C1', 'green', 'g2')
-        for path, check in ((lock, 'infra:lock'), (RUN / 'ledger.lock', 'infra:lock'), (STATE / 'lock', 'infra:error'),
-                            (RUN / 'ledger.jsonl', 'infra:ledger'), (RUN / 'manifest.json', 'infra:manifest'),
-                            (RUN / 'plan.json', 'infra:manifest')):
+        files = ((lock, 'infra:lock'), (RUN / 'ledger.lock', 'infra:lock'), (STATE / 'lock', 'infra:error'),
+                 (RUN / 'ledger.jsonl', 'infra:ledger'), (RUN / 'manifest.json', 'infra:manifest'),
+                 (RUN / 'plan.json', 'infra:manifest'))
+        for put, (path, check) in ((put, file) for put in (fifo, Path.symlink_to) for file in files):
             tries = len(events('infrastructure'))
-            with limited(45), fifo_at(path) as restore:
+            with limited(45), replaced(path, put) as restore:
                 person = repaired(restore)
                 assert gate_.decide() == 0, path
             assert person.held()['check'] == check, (path, person.incident)
@@ -1375,13 +1399,14 @@ def gate_setup(base):
             assert len(ledger('verdict')) == 2, path
             (RUN / 'ledger.jsonl').write_bytes(fresh)
         # The log decides nothing, so a FIFO there only loses its lines.
-        with limited(45), fifo_at(RUN / 'stage.log'):
+        with limited(45), replaced(RUN / 'stage.log', fifo):
             assert gate_.decide() == 0
         (RUN / 'ledger.jsonl').write_bytes(fresh)
         # Prepare opens the seat lock the same way.
-        put_marker(INFLIGHT, json.dumps({'id': 'g3'}))
-        with fifo_at(STATE / 'lock'):
-            argv = [STAGE, 'prepare', ROLE['red'], 'g3']
+        launch_id = str(uuid4())
+        put_marker(INFLIGHT, incident(id=launch_id))
+        with replaced(STATE / 'lock', fifo):
+            argv = [STAGE, 'prepare', ROLE['red'], launch_id]
             assert subprocess.run(argv, capture_output=True, timeout=20).returncode == 1
         shutil.rmtree(INFLIGHT)
         # The suspend call cannot even start: the hold stands and the gate waits on it.
@@ -1450,7 +1475,8 @@ def competing_gates(base):
     launch('C1', 'red', 'c1')
     head = commit('C1', 'red', 'catalog_c1_test.go', 'package main // c1\n')
     gate_ = in_stage('C1', 'red', 'c1')
-    lock, real_judge, real_write, seen = RUN / 'gate.lock', gate_.judge_once, module.write_file, []
+    lock, real_judge, seen = RUN / 'gate.lock', gate_.judge_once, []
+    theirs = str(uuid4())
 
     def free():
         """Whether another gate could start a try now."""
@@ -1465,8 +1491,7 @@ def competing_gates(base):
         """This gate's first try fails. While it sleeps, another gate uses up its tries and publishes a hold."""
         seen.append(HOLD.exists())
         gate_.judge_once = real_judge
-        HOLD.mkdir()
-        (HOLD / 'incident.json').write_text(json.dumps({'id': 'other', 'class': 'gate_infrastructure'}))
+        put_marker(HOLD, incident('gate_infrastructure', id=theirs))
         raise module.Infrastructure('infra:test', 'injected')
 
     def acknowledge(calls, tries):
@@ -1481,7 +1506,7 @@ def competing_gates(base):
         # Before judging: the retry finds the hold, uses up no try, frees the lock and waits for the operator.
         gate_.judge_once = other_gate_holds
         person = Operator(acknowledge(len(judge_calls()), 0))
-        assert gate_.decide() == 0 and person.held()['id'] == 'other'
+        assert gate_.decide() == 0 and person.held()['id'] == theirs
         assert seen == [False, (0, 1, True)], seen
         verdict, = ledger('verdict')
         assert verdict['commit'] == head and [row['number'] for row in events('infrastructure')] == [1]
@@ -1492,11 +1517,12 @@ def competing_gates(base):
         assert gate_.decide() == 0 and person.held() and seen[2:] == [False, (0, 1, True)], seen
         assert len(events('replay')) == replays + 1
         # A gate publishes its own hold before it frees the lock, so no other try starts in between.
-        published = []
+        published, real_rename = [], Path.rename
 
-        def write_file(path, data):
-            published.append((path.name, free()))
-            real_write(path, data)
+        def rename(path, target):
+            if target == HOLD:
+                published.append(free())
+            return real_rename(path, target)
 
         broken = [module.Infrastructure('infra:test', f'injected {number}') for number in (1, 2, 3)]
 
@@ -1513,9 +1539,9 @@ def competing_gates(base):
 
         polls = len(events('hold-poll'))
         person = Operator(repair)
-        with patched(module, write_file=write_file):
+        with patched(Path, rename=rename):
             assert gate_.decide() == 0
-        assert person.held()['reason'] == 'injected 3' and published == [('incident.json', False)], published
+        assert person.held()['reason'] == 'injected 3' and published == [False], published
         assert seen[-1] is True and not broken, 'the gate polls with gate.lock still taken'
         # A stalled process keeps the lock: each try gives up, and the gate holds with infra:lock.
         tries = len(events('infrastructure'))
@@ -1531,9 +1557,7 @@ def competing_gates(base):
         assert [(row['check'], row['number']) for row in events('infrastructure')[tries:]] == [
             ('infra:lock', number) for number in (1, 2, 3)]
         # A holder may still wait at the barrier for a worker, so the wait includes that worker's deadline.
-        INFLIGHT.mkdir()
-        (INFLIGHT / 'incident.json').write_text(json.dumps({
-            'id': 'w', 'incarnation': incarnation(), 'deadline': monotonic() + 2}))
+        put_marker(INFLIGHT, incident(deadline=monotonic() + 2))
         tries = len(events('infrastructure'))
 
         def no_hold(failure, _release):
@@ -1548,8 +1572,8 @@ def competing_gates(base):
         assert len(events('infrastructure')) == tries, 'a try gave up on a gate that was waiting for its worker'
         shutil.rmtree(INFLIGHT)
         # Nor does a damaged deadline in the reservation keep it waiting.
-        for deadline in ('1e309', str(monotonic() + 10 ** 6)):
-            put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{incarnation()}", "deadline": {deadline}}}')
+        for deadline in (float('inf'), monotonic() + 10 ** 6):
+            put_marker(INFLIGHT, incident(deadline=deadline))
             calls, tries = len(judge_calls()), len(events('infrastructure'))
             with limited(60), lock.open('a') as stalled, patched(module, GATE_LOCK_LIMIT=.5):
                 fcntl.flock(stalled, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1558,8 +1582,8 @@ def competing_gates(base):
                 assert gate_.decide() == 0
             assert person.held()['check'] == 'infra:lock' and len(judge_calls()) == calls, deadline
             assert [row['check'] for row in events('infrastructure')[tries:]] == ['infra:lock'] * 3, deadline
-        # Another gate publishes its hold while this one waits for the lock, and this one cannot read it, once or
-        # for as long as it stands. It judges and replays nothing and uses up no try until the operator clears it.
+        # A gate's hold, or one that cannot be read, stands when this gate starts, or appears while it waits for the
+        # lock. It judges and replays nothing and uses up no try until the operator clears it.
         real_read, unread = module.read_file, {'left': 0}
 
         def read_file(path):
@@ -1568,35 +1592,63 @@ def competing_gates(base):
                 raise OSError(errno.EIO, 'injected read failure')
             return real_read(path)
 
+        def counts():
+            return len(judge_calls()), len(events('replay')), len(events('infrastructure'))
+
+        def held_off(hold, waiting, times=0):
+            """The status of this gate under this hold, and what it did after the operator cleared it."""
+            before, polls, during, contended = counts(), len(events('hold-poll')), [], Event()
+            real_lock = fcntl.flock
+
+            def flock(file, operation):
+                try:
+                    real_lock(file, operation)
+                except BlockingIOError:
+                    if Path(file.name) == lock:
+                        contended.set()
+                    raise
+
+            def publish_hold():
+                unread['left'] = times
+                put_marker(HOLD, hold)
+
+            def other_gate(busy):
+                if waiting:
+                    assert contended.wait(10), 'this gate never waited for the lock'
+                    publish_hold()
+                real_lock(busy, fcntl.LOCK_UN)
+                wait(lambda: len(events('hold-poll')) > polls or counts() != before)
+                sleep(.5)  # Long enough to judge or replay, had the gate gone on.
+                during.extend((counts(), free(), unread['left'] < max(times, 1), len(events('hold-poll')) - polls))
+                shutil.rmtree(HOLD)
+
+            if not waiting:
+                publish_hold()
+            watched = SimpleNamespace(flock=flock, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB)
+            with limited(30), lock.open('a') as busy, patched(module, read_file=read_file, fcntl=watched):
+                real_lock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                other = Thread(target=other_gate, args=(busy,), daemon=True)
+                other.start()
+                status = gate_.decide()
+                other.join()
+            assert during == [before, True, True, 1], (hold, waiting, times, before, during)
+            return status, tuple(now - then for now, then in zip(counts(), before))
+
         for bead, stage, name, times in (('C1', 'green', 'c2', 1), ('C2', 'red', 'c3', 10 ** 6)):
             launch(bead, stage, name)
             commit(bead, stage, f'{name}.go', f'package main // {name}\n')
             gate_ = in_stage(bead, stage, name)
-            for done in ((1, 0), (0, 1)):  # Judged, then replayed.
-                def counts():
-                    return len(judge_calls()), len(events('replay')), len(events('infrastructure'))
-
-                before, starts, during = counts(), len(events('gate-start')), []
-                polls = len(events('hold-poll'))
-
-                def other_gate(busy):
-                    wait(lambda: len(events('gate-start')) > starts)
-                    sleep(.3)  # This gate now waits for the lock.
-                    unread['left'] = times
-                    put_marker(HOLD, json.dumps({'id': 'other', 'class': 'gate_infrastructure'}))
-                    fcntl.flock(busy, fcntl.LOCK_UN)
-                    sleep(1.5)
-                    during.extend((counts(), free(), unread['left'] < times, len(events('hold-poll')) - polls))
-                    shutil.rmtree(HOLD)
-
-                with limited(30), lock.open('a') as busy, patched(module, read_file=read_file):
-                    fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    other = Thread(target=other_gate, args=(busy,), daemon=True)
-                    other.start()
-                    assert gate_.decide() == 0
-                    other.join()
-                assert during == [before, True, True, 1], (name, done, before, during)
-                assert counts() == (before[0] + done[0], before[1] + done[1], before[2]), (name, done)
+            for done in ((1, 0, 0), (0, 1, 0)):  # Judged, then replayed.
+                assert held_off(incident('gate_infrastructure'), True, times) == (0, done), name
+        for kind in ('', [], {}, 7, None, 'unknown'):
+            for waiting in (False, True):
+                assert held_off(incident('worker_wall_time_exceeded', **{'class': kind}), waiting) == (0, (0, 1, 0))
+        # A guard's own hold that proves its worker gone stops neither check.
+        put_marker(HOLD, incident('worker_wall_time_exceeded', reaped_all=True))
+        before = counts()
+        with limited(30):
+            assert gate_.decide() == 0 and counts() == (before[0], before[1] + 1, before[2])
+        shutil.rmtree(HOLD)
     # Under the lock one try waits for three ledger locks, one gc and two git commands, each for TOOL_LIMIT,
     # for a seat with no reservation, for the judge, and up to 10 seconds to stop the command that overran.
     assert module.GATE_LOCK_LIMIT > module.UNRESERVED_LIMIT + module.JUDGE_LIMIT + 6 * module.TOOL_LIMIT + 10
@@ -1737,12 +1789,12 @@ def fail_closed_rules(base):
     assert not INFLIGHT.exists() and not HOLD.exists()
     with patched(module, UNRESERVED_LIMIT=1, KILL_MARGIN=1), (STATE / 'lock').open('a') as seat_lock:
         fcntl.flock(seat_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for deadline, least, most in ((None, 1, 3), (2, 3, 6), ('1e309', 1, 3), (10 ** 6, 1, 3)):
+        for deadline, least, most in ((None, 1, 3), (2, 3, 6), (float('inf'), 1, 3), (float('-inf'), 1, 3),
+                                      (float('nan'), 1, 3), (10 ** 6, 1, 3)):
             if deadline:
                 # A reservation is waited on until its own deadline plus the kill margin, not the shorter limit.
                 # A deadline that no guard sets does not count.
-                deadline = deadline if isinstance(deadline, str) else monotonic() + deadline
-                put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{incarnation()}", "deadline": {deadline}}}')
+                put_marker(INFLIGHT, incident(deadline=monotonic() + deadline))
             # Were the rule missing, the barrier would wait until this frees the seat, and then pass.
             release = Timer(most + 2, fcntl.flock, (seat_lock, fcntl.LOCK_UN))
             release.start()
@@ -1757,7 +1809,7 @@ def fail_closed_rules(base):
     launch('C2', 'red', 'f3')
     commit('C2', 'red', 'catalog_c2_test.go', 'package main // f3\n')
     gate_, calls, during = in_stage('C2', 'red', 'f3'), len(judge_calls()), []
-    put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{incarnation()}", "deadline": 1e309}}')
+    put_marker(INFLIGHT, incident(deadline=float('inf')))
     with limited(60), patched(module, UNRESERVED_LIMIT=1, RETRY_PAUSES=(0, 0, 0)), (STATE / 'lock').open('a') as worker:
         fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
@@ -1833,56 +1885,92 @@ def fail_closed_rules(base):
 
 
 def marker_rules(module, gate_):
-    """What the gate makes of a guard's or a gate's marker, readable or not."""
-    here, incident = incarnation(), HOLD / 'incident.json'
-    gate_hold = module.Gate.gate_hold
-    assert module.marker(HOLD) is None and not gate_hold(module.marker(HOLD))
-    for text, gates in (
-        ('{"id": "a", "class": "gate_infrastructure"}', True),
-        ('{"id": "a", "class": "worker_wall_time_exceeded", "reaped_all": true}', False),
-        ('{"id": "a", "class": "reservation", "reaped_all": false}', False),  # A guard killed as it latched.
-        ('{"id": "a"}', True), ('{}', True), ('[]', True), ('', True), ('{"id"', True),
-        ('[' * 100000, True),
-    ):
-        put_marker(HOLD, text)
-        assert gate_hold(module.marker(HOLD)) == gates, text[:40]
+    """A marker is what the guard or the gate writes, or it is unreadable. The rest of the gate asks no more."""
+    guard, gate_hold = load('cursor_guard', GUARD), module.Gate.gate_hold
+    # Every class the guard writes is on the list, and what the guard and the gate really write is readable.
+    kinds = {node.args[1].value for node in ast.walk(ast.parse(Path(GUARD).read_text()))
+             if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'latch'}
+    assert len(kinds) > 4 and kinds | {'reservation'} == set(module.GUARD_CLASSES), kinds
+    assert module.marker(INFLIGHT) is None and module.marker(HOLD) is None and not gate_hold(None)
+    for kind in module.GUARD_CLASSES:
+        data = guard.reserve('pilot-implementer', 60, 'cursor')
+        assert module.marker(INFLIGHT) == data and module.seat_deadline() == data['deadline'] + module.KILL_MARGIN
+        if kind == 'reservation':
+            INFLIGHT.rename(HOLD)  # A guard killed as it latched.
+        else:
+            with patched(guard, suspend=lambda _marker: True):
+                guard.latch(data, kind, 75)
+        assert module.marker(HOLD) == data and data['class'] == kind and not gate_hold(data)
         shutil.rmtree(HOLD)
-    put_marker(HOLD, '{"id": "a", "class": "worker_wall_time_exceeded", "reaped_all": true}')
-    for damage in (lambda: incident.chmod(0), incident.unlink, incident.mkdir,
-                   lambda: (incident.rmdir(), os.mkfifo(incident))):
+    with patched(gate_, wait_for_hold=lambda _blocking: None):
+        gate_.hold(module.Infrastructure('infra:test', 'injected'))
+    assert module.marker(HOLD)['check'] == 'infra:test' and gate_hold(module.marker(HOLD))
+    shutil.rmtree(HOLD)
+    # Anything else is unreadable in either place, and counts as a gate's hold.
+    inf, nan = float('inf'), float('nan')
+    for text in (
+        '', '{"id"', '{}', '[]', 'null', '7', '"id"', '[' * 100000,
+        *(incident('gate_infrastructure', id=value) for value in ('', 'a', None, 7, [])),
+        *(incident(**{'class': value}) for value in ('', 'unknown', 'gate', None, 7, True, [], ['reservation'], {})),
+        *(incident(id=value) for value in ('', 'a', None, 7)),
+        *(incident(incarnation=value) for value in ('', 'here', None, 7)),
+        *(incident(reaped_all=value) for value in ('true', None, 0, 1)),
+        *(incident(deadline=value) for value in (inf, -inf, nan, True, False, 0.0, -5.0, 10 ** 400, '9', None, [])),
+        incident().replace('"deadline"', '"other"'), incident().replace('"class"', '"other"'),
+    ):
+        for path in (INFLIGHT, HOLD):
+            put_marker(path, text)
+            assert module.marker(path) == {} and gate_hold(module.marker(path)), (path.name, text[:200])
+            assert module.seat_deadline() is None
+            shutil.rmtree(path)
+    put_marker(INFLIGHT, incident('gate_infrastructure'))  # No gate reserves the seat.
+    assert module.marker(INFLIGHT) == {}
+    shutil.rmtree(INFLIGHT)
+    put_marker(HOLD, incident('worker_wall_time_exceeded', reaped_all=True))
+    file, kept = HOLD / 'incident.json', STATE / 'incident.kept'
+    kept.write_text(file.read_text())
+    for damage in (lambda: file.chmod(0), file.unlink, file.mkdir, lambda: (file.rmdir(), os.mkfifo(file)),
+                   lambda: (file.unlink(), file.symlink_to(kept))):
         damage()
         with limited(10):
             assert module.marker(HOLD) == {} and gate_hold(module.marker(HOLD))
     shutil.rmtree(HOLD)
-    HOLD.touch()  # Not even a directory.
-    assert module.marker(HOLD) == {}
-    HOLD.unlink()
+    kept.unlink()
+    for put in (HOLD.touch, lambda: HOLD.symlink_to('nowhere')):  # Not even a directory.
+        put()
+        assert module.marker(HOLD) == {}
+        HOLD.unlink()
     for path in (INFLIGHT, HOLD):  # Nor does the barrier pass either marker without its incident.
         path.mkdir()
         refused(module, 'infra:barrier', gate_.barrier)
         path.rmdir()
 
     def usable(deadline):
-        put_marker(INFLIGHT, f'{{"id": "w", "incarnation": "{here}", "deadline": {deadline}}}')
+        put_marker(INFLIGHT, incident(deadline=deadline))
         try:
             return module.seat_deadline() is not None
         finally:
             shutil.rmtree(INFLIGHT)
 
-    # A deadline counts up to the longest reservation: the guard's limit on prepare, or the profile's wall time.
-    profile = Path('/tmp/active.json')
-    with patched(module, PROFILE=profile):
-        for text, seconds in ((None, 30), ('{"worker_wall_time": "30m"}', 1800), ('{"worker_wall_time": "2h"}', 7200),
-                              ('{"worker_wall_time": "90s"}', 90), ('{"worker_wall_time": "5s"}', 30),
-                              ('{"worker_wall_time": null}', 30), ('{"worker_wall_time": "0m"}', 30),
-                              ('{}', 30), ('[]', 30), ('{', 30)):
-            if text is not None:
-                profile.write_text(text)
-            assert usable(monotonic() + seconds - 5) and not usable(monotonic() + seconds + 5), text
-        profile.write_text('{"worker_wall_time": "30m"}')
-        for deadline in ('NaN', 'Infinity', '1e309', '"inf"', '1' + '0' * 400, 'null', '[]'):
-            assert not usable(deadline), deadline[:20]
-    profile.unlink()
+    def by_guard(profile):
+        """The wall time that the guard itself takes from this profile, or None if it refuses."""
+        with patched(guard, PROFILE=profile):
+            try:
+                return guard.budget(guard.profile())
+            except (SystemExit, RecursionError):
+                return None
+
+    # A deadline counts up to the longest reservation: the guard's limit on prepare, or the wall time in a profile
+    # that the guard would take. A symlink, or a profile that a worker owns, is not one.
+    own = Path('/tmp/active.json')
+    own.write_text(ROOT_PROFILES[0][1])
+    for profile, seconds in (*((PROFILES / name, seconds) for name, _, _, seconds in ROOT_PROFILES),
+                             (PROFILES / 'symlink', 30), (own, 30), (PROFILES / 'missing', 30)):
+        assert max(30, by_guard(profile) or 0) == seconds, profile
+        with patched(module, PROFILE=profile):
+            assert module.longest_reservation() == seconds, profile
+            assert usable(monotonic() + seconds - 5) and not usable(monotonic() + seconds + 5), profile
+    own.unlink()
 
 
 def gate_killed_after_pass(base):
@@ -1910,7 +1998,19 @@ GROUPS = {group.__name__: group for group in (
     gate_killed_after_pass)}
 
 
+def write_profiles():
+    """As root, before the tests run: the profiles that marker_rules reads."""
+    PROFILES.mkdir()
+    for name, text, mode, _ in ROOT_PROFILES:
+        (PROFILES / name).write_text(text)
+        (PROFILES / name).chmod(mode)
+    (PROFILES / 'symlink').symlink_to(ROOT_PROFILES[0][0])
+
+
 def main(names):
+    if names == ['--write-profiles']:
+        return write_profiles()
+    assert os.getuid() == 10001
     unknown = [name for name in names if name not in GROUPS]
     if unknown:
         print(f'unknown group {unknown}; choose from: {" ".join(GROUPS)}', file=sys.stderr)
