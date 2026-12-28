@@ -208,6 +208,13 @@ class Rehearsal:
         """The built factory image as it is. Only a fake CLI, and what that fake needs, is mounted."""
         self.create(image, [(worker, '/opt/cursor-agent/cursor-agent'), *extra])
         self.boot()
+        # The start script seeded the pilot's .gitignore and committed the rig's config, still trackable.
+        self.x('sh', '-ec', '''cd /factory/pilot
+            git ls-files --error-unmatch -- .gitignore .beads/config.yaml
+            head -c "$(stat -c %s /opt/factory/pilot/.gitignore)" .gitignore | cmp - /opt/factory/pilot/.gitignore
+            rc=0; git check-ignore -q --no-index -- .beads/config.yaml || rc=$?
+            test "$rc" -eq 1
+            git check-ignore -q --no-index -- .beads/local-state-probe''')
         self.x('mkdir', '-p', '/tmp/lane-b')
 
     def pilot_run(self, *args, stdin=b'', poll=None, timeout=180):

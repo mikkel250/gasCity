@@ -115,7 +115,7 @@ The runner retries once, and only when the answer is not valid JSON or fails pre
 
 ### Batch image: build, install and roll back
 
-**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas, the worker prompts, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
+**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas, the worker prompts, the current [`start-city.sh`](infra/start-city.sh) with the pilot's `.gitignore`, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
 
 ```sh
 bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
@@ -124,6 +124,8 @@ python3 -B infra/tests/test_pilot_profile_v2.py
 infra/tests/pilot-run-v2-wait.sh "$IMAGE"
 infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
 infra/tests/pilot-run-v2-green-recheck.sh "$IMAGE"
+infra/tests/pilot-run-v2-gc-limits.sh "$IMAGE"
+infra/tests/start-city-v2.sh "$IMAGE"
 python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps installed-full
@@ -149,6 +151,7 @@ docker compose exec -T city pilot-run report "$RUN"
 docker compose exec -T city pilot-run verify "$RUN" > "approved-chain-$RUN.json"
 ```
 
+- `prepare`, `launch`, `wait`, `review` and `verify` allow 15 seconds for each Gas City call that checks the formula layout and the profile. `gc timed out` or "do not resolve to the protected pack" on a busy host can mean only that: check that `gc formula list --json` and `gc config show` answer, then repeat the command.
 - `prepare` reruns the planner's preflight on base `2aff2b21b6a5fb9d9b192013db169ab83738b9b6`, stores the plan read-only with its SHA-256 and renders the workers' context packs. It prepares nothing for a plan that fails preflight or names another base. If an earlier run of the same plan used both attempts of a step without a pass, it refuses; change the plan, or repeat it on purpose with `--trial 'REASON'`, which the manifest records. The formula is chosen by bead count (5 to 8); a plan never adds or edits one.
 - `launch` prints the launch snapshot: base, plan hash, bead order, the manifest's own hash, `main`, `config_sha256` and the profile identity. Workers can write the run directory, so the copy you keep outside the container is the record to compare against.
 - `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, `main`, profile, `config_sha256` or formula layout). Rerun it after a timeout; it is safe to repeat. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).

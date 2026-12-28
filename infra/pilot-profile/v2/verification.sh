@@ -54,7 +54,7 @@ layout_matches() {
     done
     expected=$(printf '%s\n' "${formulas[@]}" | jq -Rn --arg pack "$gate_pack" \
         '[inputs | [., $pack + "/formulas/" + . + ".formula.toml"]] | sort') || return 1
-    gc_city formula list --json | jq -e --argjson expected "$expected" '
+    (cd "$city" && timeout -k 2 15 gc formula list --json) | jq -e --argjson expected "$expected" '
         .ok and ([.formulas[] | select(.name | test("\\Acatalog-")) | [.name, .source]] | sort) == $expected' >/dev/null ||
         { printf 'pilot formulas do not resolve to the protected pack\n' >&2; return 1; }
 }
