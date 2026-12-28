@@ -20,7 +20,7 @@ benchmark/
     suite.json       public oracle cases
     reference.patch  a known-correct solution
     wrong/*.patch    at least three plausible wrong solutions
-  sandbox/caserun.go builds a tree and runs cases inside the admission sandbox
+  sandbox/caserun.go builds and tests a tree inside the admission sandbox
   admit.py           the admission script
   test_admit.py      tests of the script and static checks of the packages
 ```
@@ -51,8 +51,18 @@ python3 -B -m unittest benchmark/test_admit.py infra/tests/test_benchmark_isolat
 ```
 
 The default sandbox is a networkless, read-only container from the Go image the oracle pins. The image must already be
-present, because the script never pulls. `--sandbox host` runs the same steps on the machine itself; use it only while
-authoring. The script prints one JSON report and exits 0 only if every named task is admitted.
+present, because the script never pulls. It builds each tree and runs the seed's tests. The cases then run through the
+benchmark oracle ([`infra/oracle/bench.py`](../infra/oracle/README.md#benchmark-oracle)), which judges them as it
+would for a scored run. `--sandbox host` builds, tests and runs the cases on the machine itself, with `caserun.go` in
+place of the oracle's containers; use it only while authoring, and never as proof of admission. There `memory_mib` is
+judged by the peak resident size of the program's process alone, which is less than the oracle counts. The script
+prints one JSON report and exits 0 only if every named task is admitted.
+
+`--timeout` (default 1200 seconds) is for all of a task: preparing its trees with Git, building and testing them, and
+then the oracle's frames, builds and cases. Each step takes its limit from what is left. Past the deadline the task is
+refused as timed out, no further Git command, build or case container is started, and an answer that came after it
+does not count. Removing a container is not counted in that time, and a container that could not be removed is
+reported as `cleanup_failed` whether or not the time has run out.
 
 ## Admission rules
 
@@ -81,7 +91,7 @@ solutions; `task.json` names the two requirements in `conflict`.
 
 ## Suite format
 
-`bench.py` (not built yet) is meant to read the same files.
+`infra/oracle/bench.py` reads the same files and decides whether a suite is valid.
 
 ```json
 {"schema": 1, "cases": [
@@ -89,17 +99,23 @@ solutions; `task.json` names the two requirements in `conflict`.
 ]}
 ```
 
-A suite has 1 to 200 cases. Each has a unique `id`, its `requirements`, the `args`, an exit status from 0 to 125 and:
+A suite file is at most 16 MiB and has 1 to 200 cases. Each has a unique `id`, its `requirements`, the `args` (at
+most 64, of at most 4096 bytes each, and at most 1 MiB together once written as JSON), an exit status from 0 to 125
+and:
 
 - exactly one of `stdin` (text) and `stdin_gen`;
 - for each of `stdout` and `stderr`, the text itself or `NAME_sha256` with `NAME_bytes`;
-- optionally `memory_mib`, a limit on peak resident memory, and `timeout_seconds` (default 10).
+- optionally `memory_mib`, a limit on the memory the case holds (32 to 256), and `timeout_seconds` (at most 120,
+  default 10).
 
 Expected output is written from the specification, not copied from the reference. It never enters the sandbox. In a
 `preserves_output` task, large expected output comes from the unchanged seed.
 
-`admit.py` judges `memory_mib` by the peak resident size the kernel reports for the process. Case stdin is a pipe and
-cannot be rewound. Admission runs reviewed patches: it does not check whether a program spools input to a file.
+The oracle runs each case in a container of its own and judges `memory_mib` by the most memory that container held:
+the program, anything it started, and memory the kernel holds for them, such as an anonymous file or pipe buffers.
+About 12 to 19 MiB of that is there before the program allocates anything, so a limit below 32 is refused; see
+[What `memory_mib` measures](../infra/oracle/README.md#what-memory_mib-measures). Case stdin is a pipe and cannot be
+rewound, and the container has nowhere to write a file, so a program cannot spool its input.
 
 ### `stdin_gen`
 
