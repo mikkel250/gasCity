@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -61,14 +62,14 @@ sys.exit(0 if ok else 10)
 RUNNER = '''import importlib.machinery, importlib.util, sys
 from pathlib import Path
 from types import SimpleNamespace
-program, judge, directory = sys.argv[1:]
+program, judge, directory, parent = sys.argv[1:]
 loader = importlib.machinery.SourceFileLoader('pilot_batch', program)
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader('pilot_batch', loader))
 loader.exec_module(module)
 module.JUDGE = Path(judge)
 if sys.platform != 'linux':
     module.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
-sys.exit(module.main(['verify', directory]))
+sys.exit(module.main(['verify', directory, parent]))
 '''
 
 
@@ -134,8 +135,17 @@ class Ledger(unittest.TestCase):
         run.load()
         return run
 
+    def dispatch(self, run, **changed):
+        """Record this run's launch, as pilot-run launch does. A None leaves the field out."""
+        manifest = (run.directory / 'manifest.json').read_bytes()
+        launch = {'run': run.name, 'base': BASE, 'plan_sha256': self.plan_sha256, 'beads': list(BEADS),
+                  'manifest_sha256': hashlib.sha256(manifest).hexdigest(), **changed}
+        (run.directory / 'dispatch.json').write_text(json.dumps({
+            'workflow_id': 'root-1', 'pre_launch': {key: value for key, value in launch.items() if value is not None}}))
+
     def fill(self, run):
         """C1 red fails once; then every stage passes, each commit on the one before."""
+        self.dispatch(run)
         parent = BASE
         for number, (bead, stage) in enumerate(STEPS, 1):
             if number == 1:
@@ -165,6 +175,8 @@ class Ledger(unittest.TestCase):
 
     def call(self, *args):
         """(exit status, stdout, stderr) of one pilot-batch command."""
+        if args[0] == 'verify':
+            args = (*args, os.getppid())
         # A reader that opens a FIFO as a file would block for ever. The limit is per call, because an alarm
         # rings once and a subTest goes on after a failure.
         signal.alarm(10)
@@ -344,6 +356,7 @@ class Ledger(unittest.TestCase):
         runs = self.root / 'runs'
         self.assertEqual(self.call('exhausted', runs, self.plan_sha256, 2)[:2], (0, ''))
         spent = self.new_run('run-spent')
+        self.dispatch(spent)
         self.attempt(spent, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
         self.assertEqual(self.call('exhausted', runs, self.plan_sha256, 2)[:2], (0, ''))
         self.attempt(spent, 'C1', 'red', 2, BASE, 'e' * 40, 'quality', 'red:scope')
@@ -354,7 +367,7 @@ class Ledger(unittest.TestCase):
 
     def workflow(self, run, status='closed', **changed):
         """Record this run's launch, and what Gas City answers about its workflow."""
-        (run.directory / 'dispatch.json').write_text(json.dumps({'workflow_id': 'root-1'}))
+        self.dispatch(run)
         metadata = {'gc.kind': 'workflow', 'gc.var.run': run.name, 'gc.outcome': 'fail', **changed}
         (self.root / 'bead.json').write_text(json.dumps([{'id': 'root-1', 'status': status, 'metadata': metadata}]))
 
@@ -376,7 +389,11 @@ class Ledger(unittest.TestCase):
         for status in ('open', 'in_progress'):
             self.workflow(spent, status)
             self.assertEqual(self.exhausted()[:2], (0, ''))
-        # No answer is not the answer "not exhausted".
+        # No answer is not the answer "not exhausted", and neither is an answer without a status.
+        self.workflow(spent, '')
+        status, out, err = self.exhausted()
+        self.assertEqual((status, out), (3, ''))
+        self.assertIn('root-1 has no status', err)
         self.workflow(spent, **{'gc.var.run': 'run-other'})
         self.assertEqual(self.exhausted()[:2], (3, ''))
         (self.root / 'bead.json').unlink()
@@ -388,7 +405,7 @@ class Ledger(unittest.TestCase):
         (spent.directory / 'dispatch.json').unlink()
         status, out, err = self.exhausted()
         self.assertEqual((status, out), (3, ''))
-        self.assertIn('the state of its workflow is unreadable', err)
+        self.assertIn('its records do not tell', err)
 
     def test_exhausted_counts_attempts_not_launches(self):
         run = self.new_run('run-relaunched')
@@ -402,6 +419,173 @@ class Ledger(unittest.TestCase):
         self.launch(run, 2, stage='green')
         self.launch(run, 2, stage='green')
         self.assertEqual(self.exhausted()[:2], (0, 'run-relaunched'))
+
+    def test_exhausted_refuses_a_launched_run_that_lost_a_record(self):
+        """The attempts of a run must not vanish with one of its files."""
+        spent = self.new_run('run-spent')
+        self.dispatch(spent)
+        for number, commit in ((1, 'f' * 40), (2, 'e' * 40)):
+            self.attempt(spent, 'C1', 'red', number, BASE, commit, 'quality', 'red:scope')
+        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
+        good = {name: (spent.directory / name).read_bytes() for name in
+                ('manifest.json', 'dispatch.json', 'plan.json', 'ledger.jsonl')}
+        manifest, dispatch = (json.loads(good[name]) for name in ('manifest.json', 'dispatch.json'))
+        other = 'b' * 64
+
+        def record(**launch):
+            return json.dumps(dict(dispatch, pre_launch=launch)).encode()
+
+        for name, files in {
+            'no manifest': {'manifest.json': None},
+            'an unreadable manifest': {'manifest.json': b'{'},
+            'a manifest that is not an object': {'manifest.json': b'[]'},
+            'an empty manifest': {'manifest.json': b'{}'},
+            'a manifest that names another plan': {'manifest.json': json.dumps({**manifest, 'plan_sha256': other}).encode()},
+            'a manifest that names a task': {'manifest.json': b'{"task": "help"}'},
+            'a manifest with other bytes': {'manifest.json': good['manifest.json'] + b'\n'},
+            'no manifest, and a record that names no plan': {'manifest.json': None, 'dispatch.json': record()},
+            'another manifest, and a record that names no plan': {
+                'manifest.json': json.dumps({**manifest, 'plan_sha256': other}).encode(),
+                'dispatch.json': record(manifest_sha256=dispatch['pre_launch']['manifest_sha256'])},
+            'a launch record that names a task': {'dispatch.json': record(task='help')},
+            'a launch record that names another plan': {'dispatch.json': record(plan_sha256=other)},
+            'an unreadable launch record': {'dispatch.json': b'{'},
+            'a launch record without an object': {'dispatch.json': b'{"pre_launch": 1}'},
+            'no launch record': {'dispatch.json': None},
+            'no launch record or ledger, but the output of the cook': {
+                'dispatch.json': None, 'ledger.jsonl': b'', 'cook.json': b'{}'},
+            'no plan': {'plan.json': None},
+            'no ledger': {'ledger.jsonl': None},
+        }.items():
+            with self.subTest(name):
+                for file, data in files.items():
+                    (spent.directory / file).unlink(missing_ok=True)
+                    if data is not None:
+                        (spent.directory / file).write_bytes(data)
+                status, out, err = self.exhausted()
+                self.assertEqual((status, out), (3, ''), err)
+                self.assertIn('run-spent', err)
+                (spent.directory / 'cook.json').unlink(missing_ok=True)
+                for file, data in good.items():
+                    (spent.directory / file).write_bytes(data)
+        # An empty ledger beside a worker's tree lost its records. Without a tree, no worker ever started.
+        (spent.directory / 'ledger.jsonl').write_bytes(b'')
+        self.assertEqual(self.exhausted()[:2], (0, ''))
+        (spent.directory / 'C1').mkdir()
+        self.assertEqual(self.exhausted()[:2], (3, ''))
+        (spent.directory / 'ledger.jsonl').write_bytes(good['ledger.jsonl'])
+        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
+        # The same directory where nobody can look.
+        kept = self.root / 'kept'
+        spent.directory.rename(kept)
+        for make in (lambda path: path.symlink_to(kept), Path.touch):
+            make(spent.directory)
+            self.assertEqual(self.exhausted()[:2], (3, ''))
+            spent.directory.unlink()
+        kept.rename(spent.directory)
+        spent.directory.chmod(0)
+        try:
+            self.assertEqual(self.exhausted()[:2], (3, ''))
+        finally:
+            spent.directory.chmod(0o755)
+        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
+
+    def test_exhausted_passes_over_what_cannot_concern_the_plan(self):
+        manifest, other = json.dumps({'run': 'run-x', 'task': 'help'}), 'b' * 64
+        digest = hashlib.sha256(manifest.encode()).hexdigest()
+        batch = json.dumps({'kind': 'batch', 'plan_sha256': other})
+        for name, files in {
+            'an interrupted prepare': {'plan.json': '{}', 'ledger.jsonl': ''},
+            'a single-bead run': {
+                'manifest.json': manifest,
+                'dispatch.json': json.dumps({'workflow_id': 'x', 'pre_launch': {'task': 'help', 'manifest_sha256': digest}})},
+            'one from before manifest_sha256': {
+                'manifest.json': manifest, 'events-after': '1',
+                'dispatch.json': json.dumps({'workflow_id': 'x', 'pre_launch': {'config_sha256': CONFIG}})},
+            'one from before pre_launch': {'manifest.json': manifest, 'dispatch.json': '{"workflow_id": "x"}'},
+            'a single-bead run that lost its manifest': {'dispatch.json': '{"pre_launch": {"task": "help"}}'},
+            'a run of another plan': {'manifest.json': batch, 'ledger.jsonl': 'damaged',
+                                      'dispatch.json': json.dumps({'pre_launch': {'plan_sha256': other}})},
+            'one of another plan that lost its manifest': {
+                'dispatch.json': json.dumps({'pre_launch': {'plan_sha256': other}})},
+            'one of another plan, never launched': {'manifest.json': batch, 'ledger.jsonl': ''},
+        }.items():
+            with self.subTest(name):
+                directory = self.root / 'runs/run-other'
+                directory.mkdir()
+                for file, data in files.items():
+                    (directory / file).write_text(data)
+                status, out, err = self.exhausted()
+                shutil.rmtree(directory)
+                self.assertEqual((status, out), (0, ''), err)
+        # A batch of this plan from before manifest_sha256 still counts.
+        spent = self.new_run('run-spent')
+        self.dispatch(spent, manifest_sha256=None, plan_sha256=None, beads=None)
+        for number, commit in ((1, 'f' * 40), (2, 'e' * 40)):
+            self.attempt(spent, 'C1', 'red', number, BASE, commit, 'quality', 'red:scope')
+        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
+
+    def test_exhausted_still_reads_a_run_that_was_never_launched(self):
+        prepared = self.new_run('run-prepared')
+        self.assertEqual(self.exhausted()[:2], (0, ''))
+        for data in ('{', '[]', '{"kind": "batch"}', '{"kind": "batch", "plan_sha256": ["x"]}'):
+            (prepared.directory / 'manifest.json').write_text(data)
+            self.assertEqual(self.exhausted()[:2], (3, ''), data)
+
+    def test_workflows_lists_every_launch(self):
+        runs = self.root / 'runs'
+        self.new_run('run-prepared')
+        self.assertEqual(self.call('workflows', runs), (0, 'root-1\n', ''))
+        launched = self.new_run('run-launched')
+        for name, data in (('dispatch.json', '{"pre_launch": {}}'), ('dispatch.json', '{"workflow_id": "a b"}'),
+                           ('cook.json', '{}'), ('events-after', '1'), ('ledger.jsonl', '{}\n')):
+            with self.subTest(name=name, data=data):
+                kept = (launched.directory / 'ledger.jsonl').read_text()
+                (launched.directory / name).write_text(data)
+                status, _, err = self.call('workflows', runs)
+                self.assertEqual(status, 3)
+                self.assertIn('run-launched/dispatch.json', err)
+                (launched.directory / name).unlink()
+                (launched.directory / 'ledger.jsonl').write_text(kept)
+
+    def test_read_takes_only_a_regular_json_file(self):
+        path, kept = self.root / 'file.json', self.root / 'kept.json'
+        kept.write_text('{"a": 1}\n')
+        path.write_text('{"a": 1}\n')
+        status, out, err = self.call('read', path)
+        self.assertEqual((status, json.loads(out)), (0, {
+            'sha256': hashlib.sha256(b'{"a": 1}\n').hexdigest(), 'value': {'a': 1}}), err)
+        path.unlink()
+        for name, make in (('a missing file', lambda: None), ('a link', lambda: path.symlink_to(kept)),
+                           ('a FIFO', lambda: os.mkfifo(path)), ('a directory', path.mkdir),
+                           ('half a file', lambda: path.write_text('{"a": ')), ('no value', path.touch),
+                           ('two values', lambda: path.write_text('{} {}')),
+                           ('no text', lambda: path.write_bytes(b'\xff{}')),
+                           ('deep nesting', lambda: path.write_text('[' * 200000))):
+            with self.subTest(name):
+                make()
+                status, out, err = self.call('read', path)
+                self.assertEqual((status, out), (3, ''))
+                self.assertIn('cannot read', err)
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink(missing_ok=True)
+
+    def test_report_takes_no_trial_that_is_not_a_reason(self):
+        path = self.batch.directory / 'manifest.json'
+        manifest = json.loads(path.read_text())
+        for trial in (True, False, 0, 1, '', ' \t\n', [], ['x'], {}, {'a': 1}):
+            with self.subTest(trial=trial):
+                path.write_text(json.dumps(dict(manifest, trial=trial)))
+                status, out, err = self.call('report', self.batch.directory)
+                self.assertEqual((status, out), (3, ''))
+                self.assertIn('a trial that is not a reason', err)
+        for present in ({'trial': None}, {}):
+            path.write_text(json.dumps({key: value for key, value in manifest.items() if key != 'trial'} | present))
+            status, out, err = self.call('report', self.batch.directory)
+            self.assertEqual(status, 0, err)
+            self.assertNotIn('Trial', out)
 
     def test_report_shows_every_launched_attempt(self):
         run = self.new_run('run-open')
@@ -424,15 +608,26 @@ class Ledger(unittest.TestCase):
         plan = '{"beads": []}\n'
         chain = {'schema': 1, 'base': BASE, 'plan_sha256': hashlib.sha256(plan.encode()).hexdigest(),
                  'profile': 'composer-pilot-v2', 'config_sha256': 'c' * 64, 'commits': []}
-        launch = dict({key: chain[key] for key in ('base', 'plan_sha256', 'profile', 'config_sha256')}, run='run-1')
+        launch = dict({key: chain[key] for key in ('base', 'plan_sha256', 'profile', 'config_sha256')}, run='run-1',
+                      main='d' * 40)
+        # The city's answer for the current main, to exactly the question in the runbook.
+        docker = self.root / 'bin/docker'
+        docker.parent.mkdir()
+        docker.write_text('#!/bin/sh\n[ "$*" = "compose exec -T city git -C /factory/pilot rev-parse --verify '
+                          'refs/heads/main" ] && cat main\n')
+        docker.chmod(0o755)
 
-        def compared(chain=json.dumps(chain), launch=launch, plan=plan):
-            (self.root / 'approved-chain-run-1.json').write_text(chain)
+        def compared(chain=json.dumps(chain), launch=launch, plan=plan, main=launch['main'], run='run-1'):
+            for old in self.root.glob('approved-chain-*'):
+                old.unlink()
+            (self.root / f'approved-chain-{run}.json').write_text(chain)
+            (self.root / 'main').write_text(main)
             (self.root / 'launch-run-1.txt').write_text(f'Run: run-1\nLaunch snapshot:\n{json.dumps(launch)}\n')
             (self.root / 'plan.json').write_text(plan)
-            done = subprocess.run(['/bin/bash', '-c', block], cwd=self.root, env={**os.environ, 'RUN': 'run-1'},
-                                  capture_output=True, text=True, timeout=30)
-            return done.returncode == 0 and done.stdout == 'The approved chain matches the launch and plan.json\n'
+            done = subprocess.run(['/bin/bash', '-c', block], cwd=self.root, capture_output=True, text=True, timeout=30,
+                                  env={**os.environ, 'RUN': 'run-1', 'PATH': f"{docker.parent}:{os.environ['PATH']}"})
+            return done.returncode == 0 and \
+                done.stdout == 'The approved chain of run-1 matches the launch, plan.json and main\n'
 
         self.assertTrue(compared())
         for key in ('base', 'plan_sha256', 'profile', 'config_sha256'):
@@ -444,6 +639,12 @@ class Ledger(unittest.TestCase):
         self.assertFalse(compared(json.dumps({**chain, **wider}), {**launch, **wider}))
         self.assertFalse(compared(plan=plan + '\n'))
         self.assertFalse(compared(launch={**launch, 'run': 'run-2'}))
+        # main moved, or cannot be read, or the launch did not record it. And only another run's chain is here.
+        self.assertFalse(compared(main='e' * 40))
+        self.assertFalse(compared(main=''))
+        self.assertFalse(compared(launch={**launch, 'main': None}, main=''))
+        self.assertFalse(compared(run='run-2'))
+        self.assertTrue(compared())
         for damaged in ('', 'no JSON', json.dumps(chain) * 2):
             self.assertFalse(compared(damaged), damaged)
 
@@ -482,13 +683,14 @@ class Ledger(unittest.TestCase):
         script.write_text(RUNNER)
         argv = [sys.executable, '-I', '-B', str(script), str(self.root / 'tools/pilot-batch'),
                 str(self.program.JUDGE), str(self.batch.directory)]
+        # verify is told who its parent is, as pilot-run tells it.
+        shell = ['/bin/sh', '-c', '"$@" "$$"; exit $?', '_', *argv]
         for name in ('TERM', 'INT', 'HUP', 'its parent was killed'):
             with self.subTest(name):
                 (self.root / 'child').unlink(missing_ok=True)
                 orphan = name.startswith('its')
                 # The shell stays the parent, because a command follows.
-                process = subprocess.Popen(['/bin/sh', '-c', '"$@"; exit $?', '_', *argv] if orphan else argv,
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                process = subprocess.Popen(shell if orphan else [*argv, str(os.getpid())], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 child = self.slow_child()
                 os.kill(process.pid, signal.SIGKILL if orphan else getattr(signal, 'SIG' + name))
                 # An orphan keeps the pipes open, so this also waits for it.
@@ -498,6 +700,42 @@ class Ledger(unittest.TestCase):
                 self.assertEqual(process.returncode, -signal.SIGKILL if orphan else 3)
                 self.assert_gone(child)
         self.assertEqual(list(self.batch.directory.glob('verify-*')), [])
+
+    def test_a_verify_that_waits_for_the_ledger_notices_a_stop(self):
+        """Stopped while another process holds the ledger lock, it judges nothing, also if it gets the lock after."""
+        script = self.root / 'runner.py'
+        script.write_text(RUNNER)
+        argv = [sys.executable, '-I', '-B', str(script), str(self.root / 'tools/pilot-batch'),
+                str(self.program.JUDGE), str(self.batch.directory)]
+        for name in ('its parent was killed', 'TERM', 'nothing happened'):
+            with self.subTest(name):
+                lock = self.gate.wait_lock(self.batch.directory / 'ledger.lock', lambda: None, 1)
+                self.addCleanup(lock.close)
+                orphan = name.startswith('its')
+                process = subprocess.Popen(['/bin/sh', '-c', '"$@" "$$"; exit $?', '_', *argv] if orphan
+                                           else [*argv, str(os.getpid())],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                time.sleep(1.5)  # It is waiting for the lock by now.
+                if name != 'nothing happened':
+                    os.kill(process.pid, signal.SIGKILL if orphan else signal.SIGTERM)
+                    process.wait(timeout=5)
+                lock.close()
+                out, err = process.communicate(timeout=15)
+                if name == 'nothing happened':  # The control: the same wait, then every commit judged.
+                    self.assertEqual((process.returncode, len(self.calls())), (0, 4), err)
+                    self.assertEqual(json.loads(out)['schema'], 1)
+                    continue
+                self.assertEqual((out, self.calls()), ('', []))
+                self.assertIn('stopped before every commit was judged again', err)
+                self.assertEqual(list(self.batch.directory.glob('verify-*')), [])
+
+    def test_a_verify_whose_parent_died_before_it_started_judges_nothing(self):
+        """By then this process has another parent, so only the number that pilot-run passed can tell."""
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+            status = self.program.main(['verify', str(self.batch.directory), str(os.getpid())])
+        self.assertEqual((status, out.getvalue(), self.calls()), (3, '', []))
+        self.assertIn('stopped before every commit was judged again', err.getvalue())
+        self.assertEqual(self.call('verify', self.batch.directory)[0], 0)
 
 
 if __name__ == '__main__':

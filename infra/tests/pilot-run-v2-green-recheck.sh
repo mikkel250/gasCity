@@ -135,6 +135,34 @@ expect 'failed workflow' wait 1 "Run $run: fail"
 workflow pass
 accepted 'restored run'
 
+# A program that never ends must not hang review or wait. It ignores TERM and starts a child that does too.
+git -C "$dir/implementation" reset -q --hard "$good^"
+git -C "$dir/implementation" cat-file blob "$good:main.go" |
+    sed -e 's/^import (/&\n\t"os\/exec"\n\t"os\/signal"\n\t"syscall"\n\t"time"/' \
+        -e 's/^func main() {/&\n\tsignal.Ignore(syscall.SIGTERM)\n\t_ = exec.Command("sh", "-c", "trap \x27\x27 TERM; echo > \/tmp\/hung-child; exec sleep 987").Start()\n\ttime.Sleep(time.Hour)/' \
+        > "$dir/implementation/main.go"
+/usr/local/go/bin/gofmt -w "$dir/implementation/main.go"
+git -C "$dir/implementation" commit -qam 'never ends'
+forge "$(git -C "$dir/implementation" rev-parse HEAD)"
+temporary() { find /tmp -mindepth 1 -maxdepth 1 -name 'tmp.*' | LC_ALL=C sort; }
+found=$(temporary)
+export PILOT_RECHECK_LIMIT=20
+for action in review wait; do
+    SECONDS=0
+    expect 'a program that never ends' "$action" 3 'the green recheck did not finish within 20 seconds' \
+        "green gate rejected implementation worktree for $run"
+    ((SECONDS >= 20 && SECONDS < 60)) || problem "a program that never ends: $action took ${SECONDS}s; the limit is 20s"
+    [[ -e /tmp/hung-child ]] || problem "a program that never ends: $action was stopped before it ran the program"
+    rm -f /tmp/hung-child
+    left=$(pgrep -af 'sleep 987|catalog-check' || true)
+    [[ -z $left ]] || problem "a program that never ends: $action left processes behind: $left"
+    [[ $(temporary) == "$found" ]] || problem "a program that never ends: $action left files in /tmp"
+done
+unset PILOT_RECHECK_LIMIT
+git -C "$dir/implementation" reset -q --hard "$good"
+cp "$scratch/green.json" "$dir/artifacts/green.json"
+accepted 'restored after a program that never ends'
+
 # The gate's own rule: only green can be rerun into another directory, and only into an existing one.
 before=$(evidence)
 mkdir "$scratch/records"
@@ -148,4 +176,4 @@ status=0
 [[ $(evidence) == "$before" ]] || problem 'a refused rerun changed the original gate evidence'
 
 [[ $failed == 0 ]] || { echo "pilot-run green recheck: $failed checks failed" >&2; exit 1; }
-echo 'PASS pilot-run reruns the green gate, refuses a forged record, and keeps the original evidence'
+echo 'PASS pilot-run reruns the green gate, within a limit, refuses a forged record, and keeps the original evidence'

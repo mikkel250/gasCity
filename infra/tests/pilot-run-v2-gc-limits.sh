@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The 15-second limits on the Gas City calls pilot-run makes before it accepts a layout or a profile, and before
-# wait believes a workflow. Then a launch that Gas City does not confirm.
+# wait believes a workflow. The same limit holds for what launch reads under the launch lock. Then a launch that
+# Gas City does not confirm.
 # Offline, no city and no model:
 #   infra/tests/pilot-run-v2-gc-limits.sh IMAGE
 # A gc that hangs must end in a refusal that prepares nothing. One that is only slow must still pass.
@@ -87,6 +88,27 @@ status=0
 SLOW_CALL='bd show' SLOW_SECONDS=3 pilot-run wait "$run" --timeout 2s > "$scratch/out" 2> "$scratch/err" || status=$?
 [[ $status == 1 && $(<"$scratch/out") == "Run $run: fail (workflow ff-root)" ]] ||
     problem "slow gc bd show: wait exited $status: $(tail -n 1 "$scratch/err")"
+
+# launch asks about earlier workflows and the event cursor while it holds the launch lock.
+late=$(pilot-run prepare --task help "$base")
+for call in 'bd show' 'events --seq'; do
+    SECONDS=0 status=0
+    SLOW_CALL=$call SLOW_SECONDS=60 timeout -k 2 50 \
+        pilot-run launch "$late" > "$scratch/out" 2> "$scratch/err" || status=$?
+    took=$SECONDS
+    printf 'hung gc %s at launch: exit %s after %ss: %s\n' "$call" "$status" "$took" "$(tail -n 1 "$scratch/err")"
+    [[ $status == 1 && ! -s $scratch/out && ! -e $runs/$late/dispatch.json ]] ||
+        problem "hung gc $call: launch exited $status, not 1, or left a dispatch record"
+    ((took >= 14 && took < 45)) || problem "hung gc $call: launch took ${took}s; the limit is 15s"
+    text='earlier workflow ff-root is still open or unreadable'
+    [[ $call != 'events --seq' ]] || text='could not read events cursor before launch'
+    grep -Fq "$text" "$scratch/err" || problem "hung gc $call: launch did not say: $text"
+done
+for call in 'bd show' 'events --seq'; do
+    late=$(pilot-run prepare --task help "$base")
+    SLOW_CALL=$call SLOW_SECONDS=3 pilot-run launch "$late" > "$scratch/out" 2> "$scratch/err" ||
+        problem "slow gc $call: launch refused a legitimate run: $(tail -n 1 "$scratch/err")"
+done
 
 # A cook that does not confirm its workflow may still have made one. The launch record stays without a
 # workflow ID, and nothing can be launched until the operator settles it.

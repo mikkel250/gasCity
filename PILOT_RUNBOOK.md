@@ -126,6 +126,7 @@ infra/tests/pilot-run-v2-wait.sh "$IMAGE"
 infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
 infra/tests/pilot-run-v2-green-recheck.sh "$IMAGE"
 infra/tests/pilot-run-v2-gc-limits.sh "$IMAGE"
+infra/tests/pilot-run-v2-evidence.sh "$IMAGE"
 infra/tests/start-city-v2.sh "$IMAGE"
 python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
@@ -134,11 +135,17 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps installed-single
 ```
 
-The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. For a single-bead run, `review` and `wait` rerun the green gate and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. For a single-bead run, `review` and `wait` rerun the green gate and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
 
 **Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID. This image's active profile is v2, so where that procedure compares `profile_sha256`, use `shasum -a 256 profiles/composer-pilot-v2.json`. Qualify it with a single-bead pilot, which `review` accepts. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
 
-**Roll back** by selecting the previous project name and image ID in `compose.yaml` again, as recorded in the [current factory](FACTORY_SETUP.md#current-factory) history. First `gc suspend --json` in the batch factory, let `pilot-run wait` settle or record the open run, and keep that project's volumes as evidence. Never start the old image on volumes the batch image prepared, or the reverse: each refuses the other's layout.
+**Roll back** in this order:
+
+1. In the batch factory, follow **Stop and verify** under [Worker-only guard](#worker-only-guard-stop-recover-or-roll-back): suspend the city, suspend each model session, and check that every worker CLI and its descendants have stopped. `gc suspend` alone only prevents new starts. If a CLI cannot be accounted for, do not switch.
+2. Record the open run with `pilot-run status "$RUN"`, and `docker compose stop` the batch project. Keep its volumes as evidence.
+3. Only then select the previous project name and image ID in `compose.yaml` again, as recorded in the [current factory](FACTORY_SETUP.md#current-factory) history.
+
+Never start the old image on volumes the batch image prepared, or the reverse: each refuses the other's layout.
 
 ### Run a batch
 
@@ -152,28 +159,35 @@ docker compose exec -T city pilot-run report "$RUN"
 docker compose exec -T city pilot-run verify "$RUN" > "approved-chain-$RUN.json"
 ```
 
-Then compare the chain with the host's own records, from the same directory. Do not publish unless this prints that they match:
+Then compare the chain with the host's own records and with the pilot repository's current `main`, from the same directory. Do not publish unless this prints that they match:
 
 ```sh
 jq -enr --arg run "$RUN" --arg plan "$(shasum -a 256 plan.json | cut -d ' ' -f 1)" \
+    --arg main "$(docker compose exec -T city git -C /factory/pilot rev-parse --verify refs/heads/main)" \
     --slurpfile chain "approved-chain-$RUN.json" --argjson launch "$(tail -n 1 "launch-$RUN.txt")" '
     def bound: [.base, .plan_sha256, .config_sha256, .profile];
     if ($chain | length) == 1 and ($launch | bound | all(type == "string")) and $launch.run == $run
-        and ($chain[0] | bound) == ($launch | bound) and $launch.plan_sha256 == $plan
-    then "The approved chain matches the launch and plan.json"
-    else error("DO NOT PUBLISH: the approved chain, the launch snapshot and plan.json differ") end'
+        and ($chain[0] | bound) == ($launch | bound) and $launch.plan_sha256 == $plan and $launch.main == $main
+    then "The approved chain of \($run) matches the launch, plan.json and main"
+    else error("DO NOT PUBLISH: the approved chain, the launch snapshot, plan.json and main differ") end'
 ```
 
-Workers share a user with the controller and can write the whole run directory. One that rewrites the plan, the manifest and `dispatch.json` together passes every check inside the container, `verify` included. Only this comparison, against files that never entered the container again, shows it.
+An approved chain does not name its run, and two runs of one plan can have chains that differ only in their commits. The run ID in the two file names is what ties a chain to its launch: use the names above, set `RUN` once, and never copy or rename these files.
 
-- `prepare`, `launch`, `wait`, `review` and `verify` allow 15 seconds for each Gas City call that checks the formula layout and the profile. `gc timed out` or "do not resolve to the protected pack" on a busy host can mean only that: check that `gc formula list --json` and `gc config show` answer, then repeat the command.
-- `prepare` reruns the planner's preflight on base `2aff2b21b6a5fb9d9b192013db169ab83738b9b6`, stores the plan read-only with its SHA-256 and renders the workers' context packs. It prepares nothing for a plan that fails preflight or names another base. If an earlier run of the same plan used both attempts of a step without a pass, it refuses. A last attempt without a verdict counts once that run's workflow is closed; change the plan, or repeat it on purpose with `--trial 'REASON'`, which the manifest records. The formula is chosen by bead count (5 to 8); a plan never adds or edits one.
-- `launch` prints the launch snapshot: base, plan hash, bead order, the manifest's own hash, `main`, `config_sha256` and the profile identity. The copy you keep outside the container is the record for the comparison above. `launch` refuses if the plan, the manifest or the configuration changed since `prepare`, or if another run has used up the plan since then.
-- `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, `main`, profile, `config_sha256` or formula layout), its ledger is damaged, or Gas City does not answer for the workflow within 15 seconds. Rerun it after a timeout; it is safe to repeat. It reports a failed run only when `--timeout` ends, because Gas City 1.5.1 sends no close event for a workflow that failed; `status` shows the failure at once. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).
+Workers share a user with the controller and can write the whole run directory. One that rewrites the plan, the manifest and `dispatch.json` together passes every check inside the container, `verify` included. So does one that moves `main` and changes `dispatch.json` to agree. Only this comparison, against files that never entered the container again, shows it.
+
+- `prepare`, `launch`, `wait`, `review` and `verify` allow 15 seconds for each Gas City call that checks the formula layout and the profile, and `launch` also for each earlier workflow and the event cursor. `gc timed out` or "do not resolve to the protected pack" on a busy host can mean only that: check that `gc formula list --json` and `gc config show` answer, then repeat the command.
+- `prepare` reruns the planner's preflight on base `2aff2b21b6a5fb9d9b192013db169ab83738b9b6`, stores the plan read-only with its SHA-256 and renders the workers' context packs. It prepares nothing for a plan that fails preflight or names another base. If an earlier run of the same plan used both attempts of a step without a pass, it refuses. A last attempt without a verdict counts once that run's workflow is closed; change the plan, or repeat it on purpose with `--trial 'REASON'`, which the manifest records. The reason cannot be blank. The formula is chosen by bead count (5 to 8); a plan never adds or edits one.
+- `launch` prints the launch snapshot: base, plan hash, bead order, the manifest's own hash, `main`, `config_sha256` and the profile identity. The copy you keep outside the container is the record for the comparison above. `launch` refuses if the plan, the profile or the configuration no longer matches the manifest, or if another run has used up the plan since `prepare`. It cannot tell whether the manifest itself was edited since `prepare`: the manifest's hash is first recorded at launch, and every later check compares with that. So read the printed snapshot, and compare its plan hash with your own copy of the plan.
+- `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, `main`, profile, `config_sha256` or formula layout), its ledger is damaged, or Gas City does not answer for the workflow within 15 seconds. Rerun it after a timeout; it is safe to repeat. A workflow that has already failed when `wait` starts is reported at once. One that fails during the wait is reported only when `--timeout` ends, because Gas City 1.5.1 sends no close event for a workflow that failed; `status` shows the failure at once. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).
 - `report` lists every launched attempt from the ledger, with its launches, verdict and times, or `no verdict`. `status` adds the workflow's beads and, under a bead whose worker reported itself blocked, what it wrote.
 - `wait`, `verify`, `report`, `status` and `prepare` read the ledger under the same rules as the gate. If the gate would refuse it, none of its verdicts count: `wait` and `verify` exit 3, and `report` and `status` print `DAMAGED` and exit 3. Preserve the run directory and find the cause; do not edit the ledger. An unfinished last line only means that its writer was killed: it does not count, `report` and `status` say so, and the gate removes it on its next read.
 - A ledger that passes these rules can still be forged. The digest chain has no key, so a worker that rewrites the whole ledger can make one that holds, and `wait` then reports a pass. Only `verify`, which judges every commit again, is grounds to publish.
-- `prepare` also reads every earlier run of the same plan and refuses if one is damaged, even with `--trial`, because it cannot tell whether that run used up its attempts. Once the evidence is preserved, move that run directory out of `/factory/pilot-runs` and prepare again.
+- `prepare` and `launch` also read every earlier run of the same plan and refuse if one is damaged, even with `--trial`, because they cannot tell whether that run used up its attempts. A launched run whose `manifest.json`, `dispatch.json`, `plan.json` or ledger is missing, unreadable or in disagreement counts as damaged unless its records show that it ran another plan. Every record must be a complete regular file; a link or a FIFO is refused.
+- To get past a damaged run, move its directory out of `/factory/pilot-runs`, but only in this order:
+  1. Confirm in Gas City that its workflow is closed: `docker compose exec -T -w /factory/city city gc bd list --all --limit 0 --metadata-field 'gc.var.run=RUN_ID' --json` must show exactly one `gc.kind=workflow` record, with status `closed`. `launch` finds open earlier workflows only through the files in these directories, so moving one that is still open lets a second workflow start beside it. If it is open, or none or several match, leave the directory where it is.
+  2. Preserve the evidence, then move the directory.
+  3. Its spent attempts have left the budget with it, and nothing will refuse the plan any more. Treat the next run of that plan as a deliberate repeat: `prepare --plan FILE --trial 'REASON'`, naming the moved run in the reason. Do not launch a run of the plan that was prepared without `--trial`.
 - `verify` makes the same snapshot checks, runs the judging rules again on every accepted commit, writes the results to a new `verify-*.json` in the run directory without touching the ledger, and prints the [approved chain](infra/publisher/README.md) only if all pass. Exit 3 means no chain: do not publish.
 
 `config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the six formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.

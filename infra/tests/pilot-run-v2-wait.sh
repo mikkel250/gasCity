@@ -21,6 +21,7 @@ mkdir -p "$scratch"/{bin,city,tools,tmp} "$scratch/runs/$run/artifacts"
 export PILOT_CITY=$scratch/city PILOT_RUNS=$scratch/runs PILOT_TOOLS=$scratch/tools
 export TMPDIR=$scratch/tmp PATH=$scratch/bin:$PATH FIXTURE=$scratch ROOT=$root RUN=$run PILOT_WAIT_POLL=5
 
+cp /opt/factory/pilot-workflow/{pilot-batch,batch-stage} "$scratch/tools/"  # They read the run directory.
 # Only the wait loop is under test: the completion checks have their own cases in lane-b-batch.
 cat > "$scratch/tools/verification.sh" <<'EOF'
 profile_path=$PILOT_TOOLS/profile.json

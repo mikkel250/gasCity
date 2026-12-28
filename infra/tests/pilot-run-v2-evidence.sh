@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# What pilot-run accepts as the records of a run. Offline, no city and no model:
+#   infra/tests/pilot-run-v2-evidence.sh IMAGE
+# Workers can write the run directory. A record that is a link, a FIFO, a directory or half a file must be refused
+# at once: a launch that waits for one holds the launch lock. Neither may a spent run of the same plan vanish with
+# one of its files, nor a trial without a reason repeat it. Every case ends with the good record accepted again.
+set -euo pipefail
+
+if [[ ${1:-} != --inside ]]; then
+    [[ $# == 1 ]] || { echo "usage: $0 IMAGE" >&2; exit 2; }
+    exec docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges:true --pull never \
+        --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"),target=/test.sh,readonly" \
+        --entrypoint bash "$1" /test.sh --inside
+fi
+
+export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+repo=/factory/pilot runs=/factory/pilot-runs
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+failed=0
+problem() { printf 'FAIL %s\n' "$*" >&2; failed=$((failed + 1)); }
+
+cp -R /opt/factory/city-template /factory/city
+git init -qb main "$repo"
+cp /opt/factory/pilot/{go.mod,main.go,main_test.go} "$repo/"
+git -C "$repo" add .
+git -C "$repo" commit -qm base
+base=$(git -C "$repo" rev-parse HEAD)
+mkdir "$scratch/bin"
+# The real gc answers whatever needs no running city. Every cooked workflow is ff-root, in the state STATE.
+cat > "$scratch/bin/gc" <<SHIM
+#!/bin/bash
+case "\$1 \$2" in
+    'events --seq') echo 1; exit ;;
+    'formula cook')
+        exec jq -nc --arg f "\$3" '{ok: true, mode: "cook", formula: \$f, root_id: "ff-root", id_mapping: {(\$f): "ff-root"}}' ;;
+    'bd show')
+        exec jq -nc --arg run "\${RUN:-}" --arg status "\${STATE:-closed}" '[{id: "ff-root", status: \$status,
+            metadata: {"gc.kind": "workflow", "gc.var.run": \$run, "gc.outcome": "fail"}}]' ;;
+esac
+exec "$(command -v gc)" "\$@"
+SHIM
+chmod +x "$scratch/bin/gc"
+export PATH=$scratch/bin:$PATH
+
+# try STATUS TEXT COMMAND...: the command exits so, promptly, and says TEXT.
+try() {
+    local expected=$1 text=$2 status=0
+    shift 2
+    SECONDS=0
+    timeout -k 2 30 pilot-run "$@" > "$scratch/out" 2> "$scratch/err" || status=$?
+    [[ $status == "$expected" ]] && grep -Fq -- "$text" "$scratch/out" "$scratch/err" ||
+        problem "$label: $1 exited $status after ${SECONDS}s, not $expected with \"$text\": $(tail -n 1 "$scratch/err")"
+}
+# spoilt FILE STATUS TEXT COMMAND...: the command refuses every kind of record that is not a complete regular file.
+spoilt() {
+    local file=$1 kind
+    shift
+    mv -- "$file" "$scratch/kept"
+    for kind in missing FIFO link directory half; do
+        case $kind in
+            missing) ;;
+            FIFO) mkfifo "$file" ;;
+            link) ln -s "$scratch/kept" "$file" ;;
+            directory) mkdir "$file" ;;
+            half) printf '{"a": ' > "$file" ;;
+        esac
+        [[ $kind != missing || -z ${not_missing:-} ]] || continue
+        label="$kind ${file##*/}"
+        try "$@"
+        rm -rf -- "$file"
+    done
+    mv -- "$scratch/kept" "$file"
+}
+undispatched() { [[ ! -e $runs/$1/dispatch.json ]] || problem "$label: a refused launch left a dispatch record"; }
+
+# A single-bead run beside an earlier one.
+earlier=$(pilot-run prepare --task help "$base" 2>/dev/null)
+label='a good run'
+try 0 'Workflow bead: ff-root' launch "$earlier"
+run=$(pilot-run prepare --task help "$base" 2>/dev/null)
+not_missing=1 spoilt "$runs/$run/manifest.json" 1 "unreadable manifest for $run" launch "$run"
+not_missing=1 spoilt "$runs/$earlier/dispatch.json" 1 'unconfirmed earlier launch' launch "$run"
+# Without its dispatch record, cook.json still shows that the earlier run was launched.
+mv "$runs/$earlier/dispatch.json" "$scratch/kept"
+label='an earlier run without its dispatch record'
+try 1 'unconfirmed earlier launch' launch "$run"
+mv "$scratch/kept" "$runs/$earlier/dispatch.json"
+undispatched "$run"
+ln -s /nowhere "$runs/$run/dispatch.json"
+label='a link to nothing as the dispatch record'
+try 1 'launch already attempted' launch "$run"
+rm "$runs/$run/dispatch.json"
+mkfifo "$runs/$run/dispatch.json.tmp" "$runs/$run/.events-after.tmp"
+label='FIFOs under the names launch writes first'
+try 0 'Workflow bead: ff-root' launch "$run"
+
+export RUN=$run
+spoilt "$runs/$run/manifest.json" 3 "no prepared run at $runs/$run" wait "$run" --timeout 2s
+not_missing=1 spoilt "$runs/$run/dispatch.json" 3 'malformed or missing workflow_id' wait "$run" --timeout 2s
+spoilt "$runs/$run/dispatch.json" 1 'no confirmed workflow ID' review "$run"
+jq 'del(.events_after)' "$runs/$run/dispatch.json" > "$scratch/legacy"
+cp "$runs/$run/dispatch.json" "$scratch/dispatch"
+cp "$scratch/legacy" "$runs/$run/dispatch.json"
+export STATE=open
+not_missing=1 spoilt "$runs/$run/events-after" 3 "malformed events-after cursor for $run" wait "$run" --timeout 2s
+unset STATE
+cp "$scratch/dispatch" "$runs/$run/dispatch.json"
+label='the restored run'
+try 1 "Run $run: fail (workflow ff-root)" wait "$run" --timeout 2s
+
+# Two runs of one plan. pilot-run prepares a batch only on the catalog's base, so these are made by hand.
+batch() {
+    mkdir "$runs/$1"
+    jq -nc --arg base "$base" '{base_commit: $base, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
+    : > "$runs/$1/ledger.jsonl"
+    jq --arg run "$1" --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" 'del(.task) + {run: $run,
+        kind: "batch", formula: "catalog-batch-5", beads: [range(1; 6) | "C\(.)"], plan_sha256: $plan, trial: null}' \
+        "$runs/$run/manifest.json" > "$runs/$1/manifest.json"
+}
+batch run-First1
+batch run-Second1
+label='the first run of a plan'
+try 0 'Workflow bead: ff-root' launch run-First1
+second=(launch run-Second1)
+spoilt "$runs/run-Second1/plan.json" 1 'stored plan is missing or changed since prepare' "${second[@]}"
+mkdir "$runs/run-First1/C1"  # A worker had this tree, so half a record is not a first one that nobody ever saw.
+spoilt "$runs/run-First1/ledger.jsonl" 1 'could not read the earlier runs of this plan' "${second[@]}"
+rmdir "$runs/run-First1/C1"
+spoilt "$runs/run-First1/manifest.json" 1 'run-First1 may have used attempts of this plan' "${second[@]}"
+cp "$runs/run-First1/manifest.json" "$scratch/manifest"
+jq '.plan_sha256 = ("b" * 64)' "$scratch/manifest" > "$runs/run-First1/manifest.json"
+label='an earlier run whose manifest names another plan'
+try 1 'the manifest changed since the launch' "${second[@]}"
+cp "$scratch/manifest" "$runs/run-First1/manifest.json"
+cp "$runs/run-Second1/manifest.json" "$scratch/manifest"
+for trial in true false 0 1 '""' '" \t"' '[]' '["again"]' '{}'; do
+    jq --argjson trial "$trial" '.trial = $trial' "$scratch/manifest" > "$runs/run-Second1/manifest.json"
+    label="the trial $trial"
+    try 1 'the manifest has a trial that is not a reason' "${second[@]}"
+done
+undispatched run-Second1
+jq '.trial = "again"' "$scratch/manifest" > "$runs/run-Second1/manifest.json"
+label='a trial with a reason'
+try 0 'Workflow bead: ff-root' "${second[@]}"
+batch run-Third1
+label='a third run without a trial, none being exhausted'
+try 0 'Workflow bead: ff-root' launch run-Third1
+for reason in '' ' ' $'\t\n'; do
+    label='prepare with a blank reason'
+    try 1 'expected --plan FILE [--trial REASON]' prepare --plan "$runs/run-First1/plan.json" --trial "$reason"
+done
+
+[[ $failed == 0 ]] || { echo "pilot-run evidence: $failed checks failed" >&2; exit 1; }
+echo 'PASS pilot-run takes only complete regular files as the records of a run, and refuses the rest at once'
