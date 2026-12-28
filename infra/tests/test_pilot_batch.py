@@ -14,17 +14,21 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
+import time
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE, CONFIG = 'a' * 40, 'c' * 64
 BEADS = ('C1', 'C2')
 STEPS = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
-# Stands in for judge.py: it accepts every commit but the ones listed beside it, and notes each request.
-JUDGE = '''import argparse, hashlib, json, sys
+# Stands in for judge.py: it accepts every commit but the ones listed beside it, and notes each request. On a
+# commit listed as slow it waits for a child in another session, which it stops on TERM, as judge.py does.
+JUDGE = '''import argparse, hashlib, json, os, signal, subprocess, sys
 from pathlib import Path
 parser = argparse.ArgumentParser()
 for name in ('git-dir', 'plan', 'bead', 'stage', 'parent', 'commit', 'test-commit'):
@@ -34,6 +38,15 @@ args = parser.parse_args()
 here = Path(__file__).parent
 with (here / 'calls').open('a') as calls:
     calls.write(args.commit + '\\n')
+if args.commit in (here / 'slow').read_text().split():
+    child = subprocess.Popen(['/bin/sleep', '60'], start_new_session=True)
+    def stop(*_):
+        child.kill()
+        os._exit(143)
+    signal.signal(signal.SIGTERM, stop)
+    (here / 'child.tmp').write_text(str(child.pid))
+    (here / 'child.tmp').rename(here / 'child')
+    child.wait()
 ok = args.commit not in (here / 'rejected').read_text().split()
 verdict = dict(stage=args.stage, bead=args.bead, parent=args.parent, commit=args.commit, seed=args.seed,
                plan_sha256=hashlib.sha256(Path(args.plan).read_bytes()).hexdigest(), reason='stand-in',
@@ -42,6 +55,20 @@ if args.test_commit:
     verdict['test_commit'] = args.test_commit
 print(json.dumps(verdict))
 sys.exit(0 if ok else 10)
+'''
+
+# Runs pilot-batch as its own process, under a parent that a test can kill.
+RUNNER = '''import importlib.machinery, importlib.util, sys
+from pathlib import Path
+from types import SimpleNamespace
+program, judge, directory = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader('pilot_batch', program)
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader('pilot_batch', loader))
+loader.exec_module(module)
+module.JUDGE = Path(judge)
+if sys.platform != 'linux':
+    module.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
+sys.exit(module.main(['verify', directory]))
 '''
 
 
@@ -76,6 +103,16 @@ class Ledger(unittest.TestCase):
         self.program.JUDGE.write_text(JUDGE)
         self.rejected = self.root / 'rejected'
         self.rejected.write_text('')
+        self.slow = self.root / 'slow'
+        self.slow.write_text('')
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):  # verify replaces these.
+            self.addCleanup(signal.signal, sig, signal.getsignal(sig))
+        if sys.platform != 'linux':  # Only Linux has prctl.
+            self.program.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
+        # Stands in for gc: it prints the bead that a test wrote, or fails without one.
+        self.program.batch_stage.CITY, self.program.batch_stage.GC = self.root, self.root / 'gc'
+        self.program.batch_stage.GC.write_text(f'#!/bin/sh\nexec cat "{self.root}/bead.json"\n')
+        self.program.batch_stage.GC.chmod(0o755)
         self.batch = self.new_run('run-good')
         self.fill(self.batch)
         self.path = self.batch.ledger
@@ -176,7 +213,8 @@ class Ledger(unittest.TestCase):
         self.assertEqual((status, json.loads(out), self.calls()), (0, expected, []), err)
         status, out, err = self.call('report', self.batch.directory)
         self.assertEqual(status, 0, err)
-        self.assertIn('Accepted 4 of 4 stages; 1 failed attempts; 5 launches; 0 refused launches', out)
+        self.assertIn('Accepted 4 of 4 stages; 1 failed attempts; 0 without a verdict; 5 launches; '
+                      '0 refused launches', out)
         self.assertIn('Trial: A/A rerun', out)
         self.assertNotIn('unfinished', out)
         status, out, err = self.call('verify', self.batch.directory)
@@ -313,6 +351,123 @@ class Ledger(unittest.TestCase):
         # A damaged run of another plan is not read.
         self.path.write_bytes(self.good[1:])
         self.assertEqual(self.call('exhausted', runs, 'b' * 64, 2)[:2], (0, ''))
+
+    def workflow(self, run, status='closed', **changed):
+        """Record this run's launch, and what Gas City answers about its workflow."""
+        (run.directory / 'dispatch.json').write_text(json.dumps({'workflow_id': 'root-1'}))
+        metadata = {'gc.kind': 'workflow', 'gc.var.run': run.name, 'gc.outcome': 'fail', **changed}
+        (self.root / 'bead.json').write_text(json.dumps([{'id': 'root-1', 'status': status, 'metadata': metadata}]))
+
+    def launch(self, run, iteration, attempt=None, stage='red'):
+        run.append('launch', bead='C1', stage=stage, attempt=attempt or f'C1-{stage}-{iteration}',
+                   iteration=iteration, parent=BASE)
+
+    def exhausted(self):
+        return self.call('exhausted', self.root / 'runs', self.plan_sha256, 2)
+
+    def test_exhausted_counts_a_last_attempt_without_a_verdict(self):
+        """A worker that sets gc.outcome=fail skips the gate, and after the last attempt nothing records the gap."""
+        spent = self.new_run('run-spent')
+        self.attempt(spent, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
+        self.launch(spent, 2)
+        self.workflow(spent)
+        self.assertEqual(self.exhausted()[:2], (0, 'run-spent'))
+        # The attempt may still be running or held.
+        for status in ('open', 'in_progress'):
+            self.workflow(spent, status)
+            self.assertEqual(self.exhausted()[:2], (0, ''))
+        # No answer is not the answer "not exhausted".
+        self.workflow(spent, **{'gc.var.run': 'run-other'})
+        self.assertEqual(self.exhausted()[:2], (3, ''))
+        (self.root / 'bead.json').unlink()
+        self.assertEqual(self.exhausted()[:2], (3, ''))
+        self.workflow(spent)
+        for record in ('{}', 'no JSON'):
+            (spent.directory / 'dispatch.json').write_text(record)
+            self.assertEqual(self.exhausted()[:2], (3, ''))
+        (spent.directory / 'dispatch.json').unlink()
+        status, out, err = self.exhausted()
+        self.assertEqual((status, out), (3, ''))
+        self.assertIn('the state of its workflow is unreadable', err)
+
+    def test_exhausted_counts_attempts_not_launches(self):
+        run = self.new_run('run-relaunched')
+        self.launch(run, 1)
+        self.launch(run, 1)
+        self.workflow(run)
+        self.assertEqual(self.exhausted()[:2], (0, ''))
+        # A last attempt that passed leaves the step accepted.
+        self.attempt(run, 'C1', 'red', 2, BASE, 'e' * 40, 'pass', 'red:pass')
+        self.assertEqual(self.exhausted()[:2], (0, ''))
+        self.launch(run, 2, stage='green')
+        self.launch(run, 2, stage='green')
+        self.assertEqual(self.exhausted()[:2], (0, 'run-relaunched'))
+
+    def test_report_shows_every_launched_attempt(self):
+        run = self.new_run('run-open')
+        self.attempt(run, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
+        self.launch(run, 2)
+        self.launch(run, 2)
+        status, out, err = self.call('report', run.directory)
+        self.assertEqual(status, 0, err)
+        lines = out.splitlines()
+        self.assertIn('C1 red attempt 1: quality (red:scope), 1 launch, s to e', lines)
+        self.assertIn('C1 red attempt 2: no verdict, 2 launches', lines)
+        self.assertIn('C1 green: not launched', lines)
+        self.assertIn('Accepted 0 of 4 stages; 1 failed attempts; 1 without a verdict; 3 launches; '
+                      '0 refused launches', lines)
+
+    def slow_child(self):
+        """The process that the stand-in judge is waiting for."""
+        path, deadline = self.root / 'child', time.monotonic() + 10
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, 'the judge never started')
+            time.sleep(.02)
+        return int(path.read_text())
+
+    def assert_gone(self, pid):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(.05)
+        os.kill(pid, signal.SIGKILL)
+        self.fail("the judge's own child outlived it")
+
+    def test_a_judge_timeout_stops_its_children_and_leaves_the_other_results(self):
+        self.program.batch_stage.JUDGE_LIMIT = 2
+        self.slow.write_text('2' * 40)
+        status, out, err = self.call('verify', self.batch.directory)
+        self.assertEqual((status, out), (3, ''))
+        self.assertIn('no longer accept: C1 green (infra:timeout)', err)
+        self.assert_gone(self.slow_child())
+        record, = self.batch.directory.glob('verify-*.json')
+        self.assertEqual([row['ok'] for row in json.loads(record.read_text())['results']], [True, False, True, True])
+
+    def test_a_stopped_verify_stops_the_judge_and_its_children(self):
+        self.slow.write_text('2' * 40)
+        script = self.root / 'runner.py'
+        script.write_text(RUNNER)
+        argv = [sys.executable, '-I', '-B', str(script), str(self.root / 'tools/pilot-batch'),
+                str(self.program.JUDGE), str(self.batch.directory)]
+        for name in ('TERM', 'INT', 'HUP', 'its parent was killed'):
+            with self.subTest(name):
+                (self.root / 'child').unlink(missing_ok=True)
+                orphan = name.startswith('its')
+                # The shell stays the parent, because a command follows.
+                process = subprocess.Popen(['/bin/sh', '-c', '"$@"; exit $?', '_', *argv] if orphan else argv,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                child = self.slow_child()
+                os.kill(process.pid, signal.SIGKILL if orphan else getattr(signal, 'SIG' + name))
+                # An orphan keeps the pipes open, so this also waits for it.
+                out, err = process.communicate(timeout=15)
+                self.assertEqual(out, '')
+                self.assertIn('stopped before every commit was judged again', err)
+                self.assertEqual(process.returncode, -signal.SIGKILL if orphan else 3)
+                self.assert_gone(child)
+        self.assertEqual(list(self.batch.directory.glob('verify-*')), [])
 
 
 if __name__ == '__main__':

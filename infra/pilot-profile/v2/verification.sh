@@ -92,6 +92,13 @@ launch_binding() {
         else {task: (.task // "whitespace")} end' "$dir/manifest.json"
 }
 
+# stored_plan_matches RECORD: plan.json still has the bytes whose hash this binding or snapshot names.
+stored_plan_matches() {
+    local hash
+    hash=$(sha256_of "$dir/plan.json") || return 1
+    jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$1" >/dev/null
+}
+
 verify_completion() {
     local snapshot expected_hash main hash identity binding
     snapshot=$(jq -ces --arg run "$id" '
@@ -105,9 +112,7 @@ verify_completion() {
     jq -e --argjson binding "$binding" '. + $binding == .' <<<"$snapshot" >/dev/null ||
         die "manifest changed since launch for $id (base, task, plan hash, bead order or another field)"
     if jq -e 'has("plan_sha256")' <<<"$binding" >/dev/null; then
-        hash=$(sha256_of "$dir/plan.json") || die "could not read the stored plan for $id"
-        jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$snapshot" >/dev/null ||
-            die "stored plan changed since launch for $id"
+        stored_plan_matches "$snapshot" || die "stored plan is missing or changed since launch for $id"
     fi
     manifest_matches_config "$expected_hash" || die "prepared config_sha256 disagrees with launch snapshot for $id"
     main=$(main_ref) || die "could not read current refs/heads/main for $id"

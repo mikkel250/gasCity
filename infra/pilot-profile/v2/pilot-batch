@@ -3,6 +3,7 @@
 
   pilot-batch exhausted RUNS PLAN_SHA256 MAX_ATTEMPTS
       Print each earlier run of this plan in which a step used every attempt without a pass.
+      Asks Gas City whether the workflow is closed when only that tells.
   pilot-batch chain RUN_DIR
       Print the approved chain from the accepted verdicts. Judges nothing.
   pilot-batch verify RUN_DIR
@@ -20,13 +21,11 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
+import signal
 import sys
 
 GIT_DIR = Path('/factory/pilot/.git')
 JUDGE = Path('/opt/factory/bead_judge/judge.py')
-ENV = {'HOME': '/home/factory', 'PATH': '/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin'}
-JUDGE_LIMIT = 240
 STAGES = ('red', 'green')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 
@@ -72,8 +71,29 @@ def verdicts(records, bead=None, stage=None):
             and (bead is None or (record['bead'], record['stage']) == (bead, stage))]
 
 
+def workflow_closed(run):
+    """Whether Gas City closed this run's workflow. A state that cannot be read is not an answer."""
+    try:
+        root = json.loads(batch_stage.read_file(run.directory / 'dispatch.json'))['workflow_id']
+        if not isinstance(root, str) or not batch_stage.BEAD_ID.fullmatch(root):
+            raise ValueError('no confirmed workflow ID')
+        bead = batch_stage.read_bead(root)
+        metadata, status = bead['metadata'], bead['status']
+        if metadata['gc.kind'] != 'workflow' or metadata['gc.var.run'] != run.name or not isinstance(status, str):
+            raise ValueError(f'{root} is not the workflow of this run')
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, batch_stage.Infrastructure) as exc:
+        raise Invalid(f'{run.name}: a last attempt has no verdict, and the state of its workflow is unreadable: '
+                      f'{exc!r}') from None
+    return status == 'closed'
+
+
 def exhausted(runs, plan_sha256, max_attempts):
-    """Earlier runs of this plan with a step that failed every attempt it had."""
+    """Earlier runs of this plan with a step that used every attempt it had and was never accepted.
+
+    A last attempt can end without a verdict: Gas City skips the gate when the worker sets gc.outcome=fail, and
+    no later attempt records the gap. It counts as spent once the workflow is closed. Until then the attempt may
+    still be running, held or judged.
+    """
     found = []
     for manifest_path in sorted(runs.glob('run-*/manifest.json')):
         try:
@@ -82,13 +102,18 @@ def exhausted(runs, plan_sha256, max_attempts):
                 continue
         except (OSError, ValueError, AttributeError, RecursionError) as exc:
             raise Invalid(f'cannot read {manifest_path}: {exc!r}') from None
-        failed = {}
         run, records, _ = read_run(manifest_path.parent)
-        for record in verdicts(records):
-            if record['class'] == 'quality':
-                step = (record['bead'], record['stage'])
-                failed[step] = failed.get(step, 0) + 1
-        if any(count >= max_attempts and not batch_stage.accepted(records, *step) for step, count in failed.items()):
+        spent = unjudged = False
+        for step in {(record['bead'], record['stage']) for record in records}:
+            if batch_stage.accepted(records, *step):
+                continue
+            # By attempt, so relaunches of one attempt count once.
+            launched = {record['attempt'] for record in records if record['type'] == 'launch'
+                        and (record['bead'], record['stage']) == step and record['iteration'] >= max_attempts}
+            judged = {record['attempt'] for record in verdicts(records, *step)}
+            spent = spent or len(judged) >= max_attempts or bool(launched & judged)
+            unjudged = unjudged or bool(launched - judged)
+        if spent or unjudged and workflow_closed(run):
             found.append(run.name)
     return found
 
@@ -119,8 +144,12 @@ def approved(run, chain):
             'commits': [{key: entry[key] for key in ('bead', 'stage', 'commit')} for entry in chain]}
 
 
-def rejudge(run, entry):
-    """One accepted commit through the judging rules again, with the arguments of its verdict."""
+def rejudge(run, entry, tick):
+    """One accepted commit through the judging rules again, with the arguments of its verdict.
+
+    batch_stage.call bounds the judge and, on a timeout or a stop, sends it TERM before KILL. The judge needs
+    the TERM to stop its own children, which run in other sessions.
+    """
     argv = ['/usr/bin/python3', '-I', str(JUDGE), '--git-dir', str(GIT_DIR), '--plan', str(run.directory / 'plan.json'),
             '--bead', entry['bead'], '--stage', entry['stage'], '--parent', entry['start'],
             '--commit', entry['commit'], '--seed', str(entry['seed'])]
@@ -132,24 +161,43 @@ def rejudge(run, entry):
         expected['test_commit'] = entry['test_commit']
     result = {key: entry[key] for key in ('bead', 'stage', 'commit')}
     try:
-        done = subprocess.run(argv, cwd='/', env=ENV, stdin=subprocess.DEVNULL, capture_output=True,
-                              timeout=JUDGE_LIMIT, start_new_session=True)
-        verdict = json.loads(done.stdout.decode('utf-8').strip().splitlines()[-1])
+        status, out, _ = batch_stage.call(argv, cwd='/', seconds=batch_stage.JUDGE_LIMIT, tick=tick)
+        verdict = json.loads(out.decode('utf-8').strip().splitlines()[-1])
         if not isinstance(verdict, dict):
             raise ValueError('not an object')
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+    except batch_stage.Infrastructure as exc:
+        return dict(result, ok=False, result='infrastructure', check=exc.check, reason=exc.reason)
+    except (OSError, ValueError, IndexError, RecursionError) as exc:
         return dict(result, ok=False, result='infrastructure', check='infra:judge-output',
                     reason=f'the judge gave no verdict: {type(exc).__name__}')
-    result.update(exit=done.returncode, result=verdict.get('result'), check=verdict.get('check'),
+    result.update(exit=status, result=verdict.get('result'), check=verdict.get('check'),
                   reason=verdict.get('reason'))
-    result['ok'] = done.returncode == 0 and all(verdict.get(key) == value for key, value in expected.items())
+    result['ok'] = status == 0 and all(verdict.get(key) == value for key, value in expected.items())
     return result
+
+
+def stop_check():
+    """A function that raises once this command is told to stop, or once pilot-run is gone."""
+    parent = os.getppid()
+    for sig in batch_stage.STOP_SIGNALS:
+        signal.signal(sig, batch_stage.request_stop)
+
+    def tick():
+        if os.getppid() != parent:
+            raise batch_stage.Orphaned
+        if batch_stage.stop_signal is not None:
+            raise batch_stage.Stopped
+    return tick
 
 
 def verify(directory):
     run, records, _ = read_run(directory)
     chain = accepted_chain(run, records)
-    results = [rejudge(run, entry) for entry in chain]
+    tick = stop_check()
+    try:
+        results = [rejudge(run, entry, tick) for entry in chain]
+    except (batch_stage.Stopped, batch_stage.Orphaned):
+        raise Invalid(f'{run.name}: stopped before every commit was judged again; nothing was recorded') from None
     ok = all(result['ok'] for result in results)
     at = datetime.now(timezone.utc)
     record = {'schema': 1, **run.identity, 'base': run.base,
@@ -177,24 +225,30 @@ def report(directory):
         lines.append(f'Trial: {trial}')
     if torn:
         lines.append('The last ledger record is unfinished because its writer was killed. It does not count')
-    launches = [record for record in records if record['type'] == 'launch']
+    launches, unjudged = [record for record in records if record['type'] == 'launch'], 0
     for bead in run.beads:
         for stage in STAGES:
-            rows = verdicts(records, bead, stage)
-            for row in rows:
-                count = sum(launch.get('attempt') == row.get('attempt') for launch in launches)
-                lines.append(f"{bead} {stage} attempt {row.get('iteration')}: {row.get('class')} "
-                             f"({row.get('check')}), {count} launch{'' if count == 1 else 'es'}"
+            rows = {row['attempt']: row for row in verdicts(records, bead, stage)}
+            # Every launched attempt has a line, with or without a verdict. batch-stage judges none without a launch.
+            attempts = {launch['attempt']: launch['iteration'] for launch in launches
+                        if (launch['bead'], launch['stage']) == (bead, stage)}
+            for attempt, iteration in attempts.items():
+                count = sum(launch['attempt'] == attempt for launch in launches)
+                row, times = rows.get(attempt), f"{count} launch{'' if count == 1 else 'es'}"
+                if row is None:
+                    unjudged += 1
+                    lines.append(f'{bead} {stage} attempt {iteration}: no verdict, {times}')
+                    continue
+                lines.append(f"{bead} {stage} attempt {iteration}: {row.get('class')} ({row.get('check')}), {times}"
                              + (f", commit {row['commit']}" if row.get('class') == 'pass' else '')
                              + f", {row.get('started_at')} to {row.get('ended_at')}")
-            if not rows:
-                waiting = sum((launch.get('bead'), launch.get('stage')) == (bead, stage) for launch in launches)
-                lines.append(f"{bead} {stage}: no verdict, {waiting} launch{'' if waiting == 1 else 'es'}")
+            if not attempts:
+                lines.append(f'{bead} {stage}: not launched')
     rows = verdicts(records)
     passed = sum(row.get('class') == 'pass' for row in rows)
     refused = sum(record['type'] == 'refused' for record in records)
     lines.append(f"Accepted {passed} of {2 * len(run.beads)} stages; {len(rows) - passed} failed attempts; "
-                 f"{len(launches)} launches; {refused} refused launches")
+                 f"{unjudged} without a verdict; {len(launches)} launches; {refused} refused launches")
     return lines
 
 

@@ -26,6 +26,16 @@ planner() {
 batch() { python3 -I "$tools/pilot-batch" "$@"; }
 is_batch() { jq -e '.kind == "batch"' "$dir/manifest.json" >/dev/null; }
 
+# refuse_exhausted PLAN_SHA256 TRIAL: stop unless this plan still has attempts, or TRIAL repeats it on purpose.
+refuse_exhausted() {
+    local attempts earlier
+    attempts=$(jq -er '.max_attempts_per_step' "$profile_path") || fail "could not read max_attempts_per_step"
+    earlier=$(batch exhausted "$runs" "$1" "$attempts") || fail "could not read the earlier runs of this plan"
+    [[ -z $earlier || -n $2 ]] ||
+        fail "plan $1 already used every attempt of a step in $(tr '\n' ' ' <<<"$earlier")" \
+            "without a pass. Change the plan, or repeat it on purpose with prepare --trial REASON"
+}
+
 install_config() {
     local template=/opt/factory/city-template file staged
     local files=(agents/pilot-{test-author,implementer}/{agent.toml,prompt.md})
@@ -67,7 +77,7 @@ install_config() {
 # prepare --plan FILE [--trial REASON]: an accepted schema 2 plan becomes a run directory with the
 # plan, its context packs, an empty ledger and, last, the manifest that makes it launchable.
 prepare_batch() {
-    local plan=$1 trial=$2 base plan_hash count attempts earlier identity hash dir id
+    local plan=$1 trial=$2 base plan_hash beads count identity hash dir id
     base=$(jq -er .base "$catalog")
     [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
         fail "the pilot repository does not have base $base"
@@ -85,26 +95,24 @@ prepare_batch() {
     # The planner's own checks again, on this base; they also render the workers' context packs.
     planner render_packs --checkout "$staged/checkout" --spec "$spec" --output "$staged/packs" "$staged/plan.json" ||
         fail "the plan did not pass preflight; nothing was prepared"
+    # The run follows preflight's dependency order. The stored plan keeps its own bytes and may list beads otherwise.
+    beads=$(planner preflight --checkout "$staged/checkout" --spec "$spec" "$staged/plan.json" 2>/dev/null |
+        jq -ce '[.beads[].id] | select(length > 0)') || fail "preflight gave no bead order; nothing was prepared"
     rm -rf -- "$staged/checkout"
     jq -e --arg base "$base" '.base_commit == $base' "$staged/plan.json" >/dev/null ||
         fail "the plan is not on base $base"
     plan_hash=$(sha256_of "$staged/plan.json")
-    count=$(jq -er '.beads | length' "$staged/plan.json")
+    count=$(jq -er length <<<"$beads")
     formula=catalog-batch-$count
     gc_city formula show "$formula" >/dev/null || fail "no protected formula for $count beads"
-    attempts=$(jq -er '.max_attempts_per_step' "$profile_path")
-    earlier=$(batch exhausted "$runs" "$plan_hash" "$attempts") || fail "could not read the earlier runs of this plan"
-    if [[ -n $earlier && -z $trial ]]; then
-        fail "plan $plan_hash already used every attempt of a step in $(tr '\n' ' ' <<<"$earlier")" \
-            "without a pass. Change the plan, or repeat it on purpose with --trial REASON"
-    fi
+    refuse_exhausted "$plan_hash" "$trial"
     chmod 0444 "$staged/plan.json"
     : > "$staged/ledger.jsonl"
     dir=$(mktemp -d "$runs/run-XXXXXXXX")
     id=${dir##*/}
     mv -- "$staged/plan.json" "$staged/packs" "$staged/ledger.jsonl" "$dir/"
     jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg plan "$plan_hash" \
-        --arg trial "$trial" --argjson beads "$(jq -c '[.beads[].id]' "$dir/plan.json")" \
+        --arg trial "$trial" --argjson beads "$beads" \
         --arg city_version "$(gc version)" --arg provider_version "$(guard --version)" \
         --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
         '$identity + {schema: 1, kind: "batch", run: $run, base: $base, formula: $formula, beads: $beads,
@@ -219,6 +227,11 @@ launch() {
     require_layout
     main=$(main_ref) || fail "could not read refs/heads/main before launch"
     binding=$(launch_binding) || fail "invalid manifest; prepare a new run"
+    if is_batch; then
+        stored_plan_matches "$binding" || fail "stored plan is missing or changed since prepare; prepare a new run"
+        # Again, under the launch lock: another run of this plan may have used up a step since prepare.
+        refuse_exhausted "$(jq -er .plan_sha256 <<<"$binding")" "$(jq -r '.trial // ""' "$dir/manifest.json")"
+    fi
     # Record an unconfirmed dispatch before cook. Ambiguous/partial cook must
     # leave this snapshot and no confirmed root, so no new launch can follow it.
     jq -n --arg run "$id" --arg main "$main" --arg hash "$hash" --argjson seq "$events_after" \
@@ -251,7 +264,10 @@ status() {
     gc_city bd show "$root" --json |
         jq -r '.[] | "Workflow \(.id): \(.status) (\(.metadata["gc.outcome"] // "pending"))"'
     gc_city bd list --all --limit 0 --metadata-field "gc.root_bead_id=$root" --json |
-        jq -r '.[] | [.id, .status, (.metadata["gc.outcome"] // "-"), .title] | @tsv'
+        jq -r '.[] | ([.id, .status, (.metadata["gc.outcome"] // "-"), .title] | @tsv),
+            # A worker wrote this text: one line, no control or formatting characters, and not all of it.
+            (.metadata["factory.blocked"] // empty | tostring | gsub("[\\p{C}\\p{Z}]+"; " ") |
+                "  worker reported blocked: \(.[:400])")'
     for stage in red green; do
         if [[ -f $dir/artifacts/$stage.json ]]; then
             jq -r '"\(.stage): \(.result) — \(.reason // .commit)"' "$dir/artifacts/$stage.json"
@@ -316,7 +332,7 @@ review() {
 # Authoritative workflow resolution for wait. Prints: open | pass | <non-pass outcome>
 workflow_resolution() {
     local json
-    json=$(gc_city bd show "$1" --json) || return 3
+    json=$(cd "$city" && timeout -k 2 15 gc bd show "$1" --json) || return 3
     jq -er --arg root "$1" --arg run "$id" '
         if type != "array" or length != 1 then
             error("unreadable bead")
@@ -343,7 +359,7 @@ workflow_resolution() {
 }
 
 # Exit 0 only for closed pass with a passing green gate and intact snapshot.
-# Exit 1 for closed non-pass with intact snapshot. Exit 3 for invalid state.
+# Exit 1 for closed non-pass with intact snapshot and, for a batch, a readable ledger. Exit 3 for invalid state.
 # Returns 1 (without exiting) when still open so the caller can wait.
 settle_wait() {
     local state=$1
@@ -366,6 +382,9 @@ settle_wait() {
             die "workflow $root reports pass but green gate artifact is missing or not pass"
             ;;
         *)
+            # A failed batch is still read under the gate's rules: a refused ledger explains nothing.
+            ! is_batch || batch report "$dir" >/dev/null ||
+                die "workflow $root closed ($state) and its batch records are damaged or unreadable"
             printf 'Run %s: %s (workflow %s)\n' "$id" "$state" "$root"
             exit 1
             ;;
