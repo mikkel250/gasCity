@@ -1013,6 +1013,13 @@ def ledger_order(base):
         'another seed': [started, judged, dict(passed, seed=judged['seed'] + 1)],
         'no seed': [started, without(judged, 'seed'), without(passed, 'seed')],
         'a judged verdict with no commit': [started, judged, dict(quality, commit=None)],
+        # The judging record and its verdict agree, on something that names no commit or no seed.
+        **{f'{field} {value!r} in both': [started, dict(judged, **{field: value}), dict(passed, **{field: value})]
+           for field, values in (('commit', (None, 'HEAD', head[:12], head.upper(), head + '\n', 5)),
+                                 ('seed', (None, True, '5', 5.0))) for value in values},
+        'no commit and no seed in both': every(started, judged, passed, commit=None, seed=None),
+        'judging without a commit, not yet judged': [started, dict(judged, commit=None)],
+        'judging with a seed that is a bool, not yet judged': [started, dict(judged, seed=True)],
         'two verdicts': [started, judged, quality, quality],
         'a failure and a pass for one attempt': [started, judged, quality, passed],
         'two verdicts without a judge': [started, lost, dict(unjudged, check='worker:blocked')],

@@ -306,6 +306,8 @@ def check_ledger(records, identity):
                 problem = 'disagrees with the earlier records of its attempt'
             elif kind not in FOLLOWS[latest.get('type')]:
                 problem = f'cannot follow the {latest.get("type", "start")} of its attempt'
+            elif kind == 'judging' and not (SHA.fullmatch(record['commit']) and type(record['seed']) is int):
+                problem = 'does not name a full commit and an integer seed'
             elif kind == 'verdict' and not verdict_fits(record['stage'], record['class'], record['check'],
                                                         record['commit']):
                 problem = f'is a {record["class"]} verdict that cannot have check {record["check"]}'
