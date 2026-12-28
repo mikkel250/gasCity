@@ -182,6 +182,8 @@ Workers share a user with the controller and can write the whole run directory. 
 
 A batch holds when a worker overruns its 30-minute wall time, the worker CLI exits with an error, a gate cannot reach a verdict after its retries, or the same attempt is relaunched a third time. No attempt is spent. `pilot-run wait` names the incident.
 
+Gas City also stops a worker whose terminal shows nothing new for about three minutes while it holds a bead, and relaunches the same attempt on a clean tree. The event log then has `execution.step_stalled`, and each such relaunch counts toward that limit.
+
 1. In `/factory/city`, run `/opt/factory/pilot-workflow/cursor-guard status` and read each marker. Preserve the evidence listed under [Worker-only guard](#worker-only-guard-stop-recover-or-roll-back), plus the run's `ledger.jsonl` and `stage.log`. Find and fix the cause first; on a provider or quota error, do not switch models.
 2. If any marker is an `inflight` reservation, or a guard incident without `reaped_all: true`, do [Restart recovery](#restart-recovery) first. A gate hold (`class: gate_infrastructure`) or an incident with `reaped_all: true` needs no restart.
 3. Run `cursor-guard clear EXACT_INCIDENT_ID --reason 'specific reason'` for each marker, and check that `status` reports `clear`.
@@ -190,11 +192,11 @@ A batch holds when a worker overruns its 30-minute wall time, the worker CLI exi
 
 ### Stalled second attempt
 
-A worker that sets `gc.outcome=fail` on its first attempt, against its instructions, can leave its idle session in the only seat, so attempt 2 cannot start.
+A worker that sets `gc.outcome=fail` on its first attempt, against its instructions, normally frees the seat within seconds. If it finishes before Gas City has recorded its session's start, up to about 25 seconds after launch, Gas City can lose its sign-off and leave the session in the only seat, so attempt 2 cannot start ([cause](infra/tests/catalog-batch/README.md#what-the-rehearsal-showed-about-gas-city-151)). No real worker has done this yet.
 
 - **Recognise it:** `pilot-run status "$RUN"` shows a step's first attempt closed with `fail` and another bead of that title still open. `pilot-run report "$RUN"` shows attempt 1 with `no verdict` and no attempt 2. `cursor-guard status` still shows an `inflight` marker whose `at` is when attempt 1 launched.
-- **What happens by itself:** when that worker reaches its wall time, at most 30 minutes after it started, the guard stops it and holds with `worker_wall_time_exceeded`. Attempt 2 is not spent.
-- **What to do:** wait for the hold, then follow [Guard recovery](#guard-recovery). Its `clear`, then the resume, let attempt 2 launch from a clean tree.
+- **What happens by itself:** Gas City nudges the old session after a few minutes. If the worker obeys, it claims attempt 2 without a launch record, and the gate should then hold with `infra:ledger`. Otherwise the guard stops it at its wall time, at most 30 minutes after it started, and holds with `worker_wall_time_exceeded`. Attempt 2 is not spent.
+- **What to do:** wait for the hold, then follow [Guard recovery](#guard-recovery). After a wall-time hold, its `clear`, then the resume, let attempt 2 launch from a clean tree.
 
 ### Restart recovery
 

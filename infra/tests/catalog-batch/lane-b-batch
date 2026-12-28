@@ -860,8 +860,7 @@ class Rehearsal:
             prepared.append(out)
         spent, late = prepared
         # Gas City skips the gate of a worker that fails itself, so nothing records a verdict for the last attempt.
-        # The first attempt fails at its gate instead: a worker that fails itself there can keep the seat, and so
-        # hold up attempt 2, until its wall time (see "What the rehearsal showed" in README.md).
+        # The first attempt fails at its gate instead, so that the plan has one verdict to report.
         self.use_run(spent)
         self.script({'C1/red/1': 'empty-commit', 'C1/red/2': 'self-fail'})
         self.seat_free()
@@ -882,8 +881,6 @@ class Rehearsal:
         status, out, err = self.pilot_run(*settled)
         require(status == 1, f'the restored failed run: {status} {out} {err}')
 
-        self.use_run(run)  # For the evidence. The spent run's report is in pilot-run.log.
-
         # Now the plan is exhausted, also for the run that was prepared before.
         self.seat_free()
         self.launch_refused('a run of a plan exhausted since prepare', f'already used every attempt of a step in {spent}',
@@ -894,10 +891,22 @@ class Rehearsal:
                 == 'A/A rerun', f'--trial did not prepare a recorded trial: {err}')
         require(sorted(self.x('ls', '/factory/pilot-runs').split()) == sorted([run, spent, late, trial, 'launch.lock']),
                 'a refused prepare left something behind')
-        self.script({})
+        # A worker that fails its own first attempt must leave the seat to attempt 2 long before its wall time of
+        # 30 minutes, also after many sessions in one container.
+        self.use_run(trial)
+        self.script({'C1/red/1': 'self-fail', 'C1/red/2': 'empty-commit'})
         status, out, err = self.pilot_run('launch', trial)
         require(status == 0 and json.loads(out.splitlines()[-1])['plan_sha256'] == plan_sha256,
                 f'a trial of the exhausted plan did not launch: {err}')
+        self.wait_failed(trial, out)
+        left = [row['at'] for row in self.worker('submitted') if row['action'] == 'self-fail'][-1]
+        relaunched = self.worker('launch')[-1]['at'] - left
+        print(f'installed-full: attempt 2 launched {relaunched:.0f} s after attempt 1 failed itself', flush=True)
+        require(0 < relaunched <= 300 and len(self.ledger('launch')) == 2 and not self.held()
+                and self.verdicts() == [('C1', 'red', 1, 'quality', 'worker:self-failed'),
+                                        ('C1', 'red', 2, 'quality', 'red:scope')],
+                f'attempt 2 did not follow the self-reported failure: {relaunched} {self.verdicts()}')
+        self.use_run(run)  # For the evidence. The later runs are in pilot-run.log.
 
     # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
     def case_installed_single(self, image):
