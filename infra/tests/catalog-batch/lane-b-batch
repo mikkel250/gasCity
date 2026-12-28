@@ -349,6 +349,11 @@ class Rehearsal:
             return root
         return wait('the workflow to close', closed, seconds=seconds, interval=3)
 
+    def seat_free(self):
+        """Wait for the last worker to leave. Its session outlives its bead by up to 3 minutes, and until it has
+        gone pilot-run refuses to launch."""
+        wait('the last worker to leave', lambda: not self.marker('inflight'), seconds=420)
+
     def failed(self, launched):
         """Wait until the workflow that this launch output names has closed without a pass.
 
@@ -850,15 +855,18 @@ class Rehearsal:
             prepared.append(out)
         spent, late = prepared
         # Gas City skips the gate of a worker that fails itself, so nothing records a verdict for the last attempt.
+        # The first attempt fails at its gate instead: a worker that fails itself there can keep the seat, and so
+        # hold up attempt 2, until its wall time (see "What the rehearsal showed" in README.md).
         self.use_run(spent)
-        self.script({'C1/red/1': 'self-fail', 'C1/red/2': 'self-fail'})
+        self.script({'C1/red/1': 'empty-commit', 'C1/red/2': 'self-fail'})
+        self.seat_free()
         status, out, err = self.pilot_run('launch', spent)
         require(status == 0, f'launch failed: {err}')
         settled = ('wait', spent, '--timeout', '5s')
         self.failed(out)
         status, out, err = self.pilot_run(*settled)
         require(status == 1 and out.startswith(f'Run {spent}: fail (workflow '), f'wait: {status} {out} {err}')
-        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'worker:self-failed')]
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope')]
                 and len(self.ledger('launch')) == 2, f'unexpected verdicts: {self.verdicts()}')
         for command in ('report', 'status'):
             status, out, err = self.pilot_run(command, spent)
@@ -866,7 +874,7 @@ class Rehearsal:
                     and out.endswith('Accepted 0 of 12 stages; 1 failed attempts; 1 without a verdict; 2 launches; '
                                      '0 refused launches'), f'{command} hides the last attempt: {out} {err}')
         # A failed batch is read under the gate's rules too, so a damaged ledger is not an ordinary failure.
-        with self.changed(f'{RUN}/ledger.jsonl', 'sed -i "s/worker:self-failed/red:scope/" "$1"'):
+        with self.changed(f'{RUN}/ledger.jsonl', 'sed -i "s/red:scope/red:test-names/" "$1"'):
             self.refused('a failed run with a damaged ledger', 'the ledger is DAMAGED', settled)
         status, out, err = self.pilot_run(*settled)
         require(status == 1, f'the restored failed run: {status} {out} {err}')
@@ -874,6 +882,7 @@ class Rehearsal:
         self.use_run(run)  # For the evidence. The spent run's report is in pilot-run.log.
 
         # Now the plan is exhausted, also for the run that was prepared before.
+        self.seat_free()
         self.launch_refused('a run of a plan exhausted since prepare', f'already used every attempt of a step in {spent}',
                             late)
         self.refused('an exhausted plan', '--trial REASON', ('prepare', '--plan', '/dev/stdin'), status=1, stdin=plan)
@@ -937,6 +946,7 @@ class Rehearsal:
         status, blocked, err = self.pilot_run('prepare', '--task', 'help')
         require(status == 0, f'prepare failed: {err}')
         self.x('sh', '-ec', 'printf "blocked\n" > "$1/rehearsal-case"', '_', f'/factory/pilot-runs/{blocked}')
+        self.seat_free()
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
         self.failed(out)
@@ -997,7 +1007,7 @@ class Rehearsal:
         hold = wait('the gate hold', self.held, seconds=240)
         require(hold['class'] == 'gate_infrastructure', f'unexpected hold: {hold}')
         wait('the city to suspend', self.suspended, seconds=60)
-        wait('the green worker to leave', lambda: not self.marker('inflight'), seconds=420)
+        self.seat_free()
         self.docker('restart', '--timeout', '10', self.container, timeout=120)
         self.wait_city()
         require(self.held() == hold and self.suspended(), 'the gate hold or the suspension did not survive a restart')
@@ -1181,7 +1191,7 @@ class Rehearsal:
         self.stop_dispatcher(3, suspended=True)
         self.x('mv', f'{RUN}/ledger.away', f'{RUN}/ledger.jsonl')
         require(self.held() == hold and len(self.ledger('verdict')) == 1, 'the hold changed, or a verdict appeared')
-        wait('the green worker to leave', lambda: not self.marker('inflight'), seconds=420)
+        self.seat_free()
         self.clear_and_resume(hold, 'rehearsal: ledger restored')
         self.finished('pass', seconds=900)
         self.one_verdict_each([('C1', 'red', 1, 'pass', 'red:pass'), ('C1', 'green', 1, 'pass', 'green:pass')])
