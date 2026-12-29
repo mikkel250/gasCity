@@ -564,7 +564,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual(self.commands(), ['status'])
 
     def test_hold_the_guard_is_still_recording_is_judged_on_the_next_pass(self):
-        # The guard publishes the hold, stops the workers (1.5 seconds at most), then records reaped_all true.
+        # The guard publishes the hold, stops the workers (8 seconds at most), then records reaped_all true.
         for at in (NOW - 59, NOW + 60):
             with self.subTest(at=at):
                 self.setUp()

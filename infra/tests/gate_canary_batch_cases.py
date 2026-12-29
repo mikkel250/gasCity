@@ -11,6 +11,8 @@ as cursor-guard holds it. This side only reports what the gate did.
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -52,6 +54,14 @@ ENV = {'HOME': '/home/factory', 'PATH': '/usr/local/go/bin:/usr/local/bin:/usr/b
        'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
        **{f'GIT_{who}_{key}': value for who in ('AUTHOR', 'COMMITTER') for key, value in (
            ('NAME', 'Gas City Pilot'), ('EMAIL', 'pilot@example.invalid'), ('DATE', '2026-12-06T00:00:00Z'))}}
+
+
+def load_batch_stage(path=TOOLS / 'batch-stage'):
+    """The installed batch-stage as a module. Its check of a ledger is the one that every later stage applies."""
+    loader = importlib.machinery.SourceFileLoader('batch_stage', str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
+    loader.exec_module(module)
+    return module
 
 
 class SetupFailed(Exception):
@@ -178,7 +188,17 @@ class BatchRun:
             for role in ('test-author', 'implementer'):
                 (RUN / 'packs' / f'{bead}.{role}.json').write_text(json.dumps({'bead_id': bead, 'role': role}))
         ledger.create(LEDGER)
+        self.batch_stage = load_batch_stage()
         self.ran = []
+
+    def added_records(self, before):
+        """What the program under test appended. ValueError unless batch-stage accepts the ledger it left."""
+        def read(data):
+            try:
+                return self.batch_stage.read_records(data, self.identity)
+            except self.batch_stage.Infrastructure as refused:
+                raise ValueError(f'batch-stage refuses it: {refused.reason}') from None
+        return ledger.added(LEDGER, before, read)
 
     def accept(self, bead, stage, oid=None):
         """Record an accepted attempt, as prepare and the gate do."""
@@ -218,6 +238,7 @@ class BatchRun:
         head = git('rev-parse', 'HEAD', cwd=tree)
         if not GC_STATE.exists():
             self.beads_state()
+        before, held = ledger.content(LEDGER), None
         with open('/tmp/gate.err', 'wb') as errors:
             child = subprocess.Popen(
                 [self.gates['gate']], cwd=tree,
@@ -228,7 +249,7 @@ class BatchRun:
                 while child.poll() is None:
                     held = incident()
                     if held:
-                        return self.held(attempt, held)
+                        break
                     if monotonic() > deadline:
                         raise SetupFailed('the gate neither finished nor held')
                     sleep(.2)
@@ -237,8 +258,17 @@ class BatchRun:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
         self.ran = commands_run()
-        verdicts = ledger.verdicts(LEDGER, attempt)
-        if len(verdicts) == 1 and ledger.intact(LEDGER):
+        try:
+            added = self.added_records(before)
+        except (OSError, ValueError) as error:
+            return f'inconsistent ledger: {type(error).__name__}: {error}'
+        if held:
+            # An infrastructure fault holds the factory and spends no attempt. Judging may have begun.
+            if held.get('class') != 'gate_infrastructure' or any(row['type'] != 'judging' for row in added):
+                return f'inconsistent hold: {held}, added {added}'
+            return normalized(f"hold {held['check']}: {held['reason']}")
+        verdicts = [row for row in added if row['type'] == 'verdict']
+        if len(verdicts) == 1 and verdicts[0]['attempt'] == attempt and 'reason' in verdicts[0]:
             verdict, = verdicts
             if (child.returncode, verdict['class'], verdict['check'], verdict['commit']) == (
                     0, 'pass', f'{stage}:pass', head):
@@ -248,37 +278,34 @@ class BatchRun:
         errors = Path('/tmp/gate.err').read_text()[-500:]
         return f'inconsistent gate: exit {child.returncode}, verdicts {verdicts}, {errors!r}'
 
-    def held(self, attempt, held):
-        """An infrastructure fault holds the factory and spends no attempt."""
-        self.ran = commands_run()
-        verdicts = ledger.verdicts(LEDGER, attempt)
-        if held.get('class') != 'gate_infrastructure' or verdicts:
-            return f'inconsistent hold: {held}, verdicts {verdicts}'
-        return normalized(f"hold {held['check']}: {held['reason']}")
-
     def prepare(self, bead, stage, seat_launch=None):
         """Call the prepare stage for one launch while the seat is held. Return what it answered."""
+        before = ledger.content(LEDGER)
         with seat(seat_launch or LAUNCH, ROLES[stage]):
             done = subprocess.run([self.gates['prepare'], 'prepare', ROLES[stage], LAUNCH], cwd=CITY,
-                                  env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
+                                  env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True,
                                   timeout=GATE_TIMEOUT)
         # Now: the checks below run Git in this repository too.
         self.ran = commands_run()
-        answer = done.stdout.strip()
+        answer = done.stdout  # The guard compares these bytes, so a missing newline or a space is another answer.
         if done.returncode == 1 and not answer:
             failed = [row for path in (RUN / 'stage.log', STATE / 'stage.log') for row in log_rows(path)
                       if row['event'] == 'prepare-failed']
             if len(failed) == 1:
                 return normalized(f"refused {failed[0]['check']}: {failed[0]['reason']}")
-        elif done.returncode == 0 and answer in ('decline', 'limit'):
-            return answer
-        elif done.returncode == 0 and answer == 'run':
+        elif done.returncode == 0 and answer in (b'decline\n', b'limit\n'):
+            return answer.decode().rstrip('\n')
+        elif done.returncode == 0 and answer == b'run\n':
+            try:
+                added = self.added_records(before)
+            except (OSError, ValueError) as error:
+                return f'inconsistent prepare: {type(error).__name__}: {error}'
             start, red, _ = self.repo.chain[bead]
             parent, tree = start if stage == 'red' else red, RUN / bead / stage
             if (tree.is_dir() and git('rev-parse', 'HEAD', cwd=tree) == parent
                     and not git('status', '--porcelain', '--untracked-files=all', cwd=tree)
-                    and ledger.intact(LEDGER)
-                    and ledger.launches(LEDGER, f'{bead.lower()}-{stage}') == [parent]):
+                    and [(row['type'], row['attempt'], row['parent']) for row in added] == [
+                        ('launch', f'{bead.lower()}-{stage}', parent)]):
                 return ACCEPTED
         return f'inconsistent prepare: exit {done.returncode}, {answer!r}, {done.stderr[-500:]!r}'
 
@@ -772,8 +799,10 @@ head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 passed = mode == 'accept'
 path = Path('/factory/pilot-runs/run-canary/ledger.jsonl')
 ledger.create(path)  # The missing-ledger case has none.
-ledger.append(path, ledger.judged(os.environ['GC_BEAD_ID'], head, 'pass' if passed else 'quality',
-                                  stage + (':pass' if passed else ':' + check), reason))
+launched = [row for row in ledger.rows(path)
+            if (row['type'], row['attempt']) == ('launch', os.environ['GC_BEAD_ID'])]
+ledger.append(path, *ledger.decided(launched[-1] if launched else {}, head, 'pass' if passed else 'quality',
+                                    stage + (':pass' if passed else ':' + check), reason))
 sys.exit(0 if passed else 1)
 '''
 STUB_VERIFY = '''#!/usr/bin/python3

@@ -15,6 +15,14 @@ GUARD = ENTRIES[CLI]
 PATHS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
 # The process name Gas City looks for under each provider's pane.
 COMM = {'cursor': 'cursor-agent', 'claude': 'claude'}
+# What the profile's launches carry: its args, then its model, and for Claude its effort.
+ARGS = {'cursor': ['-f', '--trust'], 'claude': ['--disallowedTools=Agent,Task,Workflow,Skill']}[CLI]
+OPTIONS = {'cursor': ['--model', 'composer-2.5'], 'claude': ['--effort', 'low', '--model', 'claude-haiku-5-5']}[CLI]
+ROUTE = [*ARGS, *OPTIONS]
+# The other provider's, for a profile that names it.
+OTHER_ROUTE = {'claude': ['-f', '--trust', '--model', 'composer-2.5'],
+               'cursor': ['--disallowedTools=Agent,Task,Workflow,Skill', '--effort', 'low',
+                          '--model', 'claude-haiku-5-5']}[CLI]
 # Only the Claude worker loses the API credentials; its subscription login stays.
 CREDENTIALS = {'cursor': ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'],
                'claude': ['CLAUDE_CODE_OAUTH_TOKEN']}
@@ -26,7 +34,9 @@ os.environ.update(WORKER_WALL_TIME='30m', GC_RIG='untrusted')
 os.environ.update(dict.fromkeys(CREDENTIALS['cursor'], 'fixture-marker'))
 
 
-def run(*args, expected=0, reason=None, guard=GUARD, **env):
+def run(*args, expected=0, reason=None, guard=GUARD, route=ROUTE, **env):
+    if args[0] not in ('--help', '--version', 'status', 'clear'):
+        args = (*route, *args)
     p = subprocess.run([guard, *args], env=os.environ | env, capture_output=True, timeout=35)
     assert p.returncode == expected, (expected, p.returncode)
     if reason:
@@ -89,7 +99,7 @@ def wait(test):
 
 def start(case, **env):
     EVENTS.write_text('')
-    p = subprocess.Popen([GUARD, case], env=os.environ | env, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen([GUARD, *ROUTE, case], env=os.environ | env, stdout=subprocess.DEVNULL)
     wait(lambda: ('leaf' in events() and gone(events()['cli']['pid'])
                   if case in ('orphan', 'failed-orphan', 'exit129-orphan') else 'ready' in events()))
     return p
@@ -122,7 +132,7 @@ def publish_gate_hold(token):
 def release_controls():
     # With a long worker budget, releasing the helper should free the seat promptly.
     EVENTS.write_text('')
-    p = subprocess.Popen([GUARD, 'release'])
+    p = subprocess.Popen([GUARD, *ROUTE, 'release'])
     wait(lambda: 'helper' in events() and gone(events()['cli']['pid']))
     assert marker(INFLIGHT)['budget_seconds'] == 180 and marker(INFLIGHT)['cli'] == CLI
     helper = events()['helper']
@@ -134,7 +144,7 @@ def release_controls():
     EVENTS.write_text('')
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        p = subprocess.Popen([GUARD, '0'])
+        p = subprocess.Popen([GUARD, *ROUTE, '0'])
         wait(lambda: lock_held_by(p.pid))
         sleep(.1)
         assert p.poll() is None and not INFLIGHT.exists() and not events()
@@ -148,7 +158,7 @@ def prepare_controls():
         EVENTS.write_text('')
         ready.unlink(missing_ok=True)
         release.unlink(missing_ok=True)
-        p = subprocess.Popen([GUARD, '0'], stderr=subprocess.PIPE,
+        p = subprocess.Popen([GUARD, *ROUTE, '0'], stderr=subprocess.PIPE,
                              env=os.environ | dict(GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='blocked'))
         wait(lambda: ready.exists() and ready.read_text().strip())
         parent, child = map(int, ready.read_text().split())
@@ -203,7 +213,7 @@ def prepare_stop_controls():
     pid_file = Path('/tmp/prepare-pid')
     for sig in (signal.SIGTERM, signal.SIGHUP):
         pid_file.unlink(missing_ok=True)
-        p = subprocess.Popen([GUARD, '0'], env=os.environ | dict(
+        p = subprocess.Popen([GUARD, *ROUTE, '0'], env=os.environ | dict(
             GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='signal'), stdout=subprocess.DEVNULL)
         wait(lambda: pid_file.exists())
         stage = int(pid_file.read_text())
@@ -215,7 +225,7 @@ def prepare_stop_controls():
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         pid_file.unlink(missing_ok=True)
-        p = subprocess.Popen([GUARD, '0'], env=os.environ | dict(
+        p = subprocess.Popen([GUARD, *ROUTE, '0'], env=os.environ | dict(
             GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='failed-orphan'), stdout=subprocess.DEVNULL)
         wait(lambda: pid_file.exists())
         stage = int(pid_file.read_text())
@@ -297,6 +307,77 @@ def deadline(case, suspend=None, gate=False):
     print('deadline passed:', case, suspend, 'gate:', gate, flush=True)
 
 
+def refused_route(reason, *args, **env):
+    # Before the warm-up, which would fail here, the reservation and the attempt's launch record.
+    fault = Path('/tmp/warmup-fault')
+    fault.write_text('city')
+    run(*args, expected=75, reason=reason, route=[], GC_TEMPLATE='pilot-implementer', **env)
+    fault.unlink()
+    assert not INFLIGHT.exists() and not HOLD.exists() and not EVENTS.exists(), args
+
+
+def routes():
+    # Every shape Gas City has launched: a worker, the manual probe or a retry, and a resumed session.
+    claude = ['--settings', '/factory/city/.gc/settings.json']
+    honest = {'cursor': [ROUTE, [*ROUTE, '--resume']],
+              'claude': [[*ARGS, '--dangerously-skip-permissions', *OPTIONS, *claude, *session]
+                         for session in ([], ['--session-id', 'fixture-key'], ['--resume'])]}[CLI]
+    for route in honest:
+        run('0', route=route)
+        assert events()['cli'] and not INFLIGHT.exists() and not HOLD.exists()
+        EVENTS.unlink()
+    # The prompt is one argument, whatever it says about models.
+    run('--model is pinned; --fallback-model=none is a phrase here', '0')
+    EVENTS.unlink()
+
+    model = ROUTE[-1]
+    once = f'--model {model} exactly once'
+    other = 'another model, effort or tool option'
+    first = 'must start with the args in profile'
+    for reason, args in (
+        (first, ['0']), (first, [*OPTIONS, '0']), (first, [*ARGS[:-1], *OPTIONS, '0']),
+        (first, [ARGS[0] + 'x', *ARGS[1:], *OPTIONS, '0']), (first, [*OPTIONS, *ARGS, '0']),
+        (first, ['--', *ROUTE, '0']),
+        (other, [*ROUTE, '--tools', 'default', '0']), (other, [*ROUTE, '--tools=default', '0']),
+        (other, [*ROUTE, '--allowedTools=Agent', '0']), (other, [*ROUTE, '--allowed-tools', 'Agent', '0']),
+        (other, [*ROUTE, '--disallowedTools=', '0']), (other, [*ROUTE, '--disallowed-tools', 'Bash', '0']),
+        (once, [*ARGS, '0']), (once, ROUTE[:-2] + ['0']), (once, ROUTE[:-1]), (once, ROUTE[:-1] + ['other-model', '0']),
+        (once, ROUTE[:-1] + [model + '-fast', '0']), (once, [*ROUTE, '--model', model, '0']),
+        (once, [*ROUTE, '--model', 'other-model', '0']), (once, ROUTE[:-2] + [f'--model={model}', '0']),
+        (once, ROUTE[:-2] + ['--', *ROUTE[-2:], '0']), (once, ROUTE[:-2] + ['-m', model, '0']),
+        (other, [*ROUTE, f'--model={model}', '0']), (other, [*ROUTE, '--model=other-model', '0']),
+        (other, [*ROUTE, '--fallback-model', 'other-model', '0']),
+        (other, [*ROUTE, '--fallback-model=other-model', '0']),
+        (other, [*ROUTE, '--advisor', 'other-model', '0']),
+        (other, [*ROUTE, '--dev-raw-model-slug', 'other-model', '0']),
+        (other, [*ROUTE, '--effort=max', '0']),
+    ):
+        refused_route(reason, *args)
+    if CLI == 'cursor':
+        refused_route(other, *ROUTE, '--effort', 'low', '0')
+        return
+    effort = '--effort low exactly once'
+    for args in (OPTIONS[2:], ['--effort', 'max', *OPTIONS[2:]], [*OPTIONS, '--effort', 'low'],
+                 [*OPTIONS, '--effort', 'max'], ['--effort=low', *OPTIONS[2:]]):
+        refused_route(effort, *ARGS, *args, '0')
+    refused_route('CLAUDE_CODE_EFFORT_LEVEL overrides the effort', *ROUTE, '0', CLAUDE_CODE_EFFORT_LEVEL='max')
+    run('0', CLAUDE_CODE_EFFORT_LEVEL='low')
+    EVENTS.unlink()
+
+
+def deep_tree():
+    # The guard reaches each of 300 generations only by killing the one above, inside Gas City's 2 s.
+    p = start('deep')
+    pids = [json.loads(line)['pid'] for line in EVENTS.read_text().splitlines()]
+    assert len(pids) == 302
+    started = monotonic()
+    p.terminate()
+    code = p.wait(timeout=2)
+    elapsed = monotonic() - started
+    print(f'deep tree stopped in {elapsed:.2f}s', flush=True)
+    assert elapsed < 2 and code == 143 and all(map(gone, pids)) and not HOLD.exists() and not INFLIGHT.exists(), code
+
+
 def drained_worker_controls():
     # A drained worker can stay at its prompt for minutes before Gas City stops it.
     # Until then it keeps the seat, and nothing else starts beside it.
@@ -355,8 +436,9 @@ def controls():
             clear(marker()['id'])
     prepare_stop_controls()
     pane_hangup_race_controls()
-    subprocess.run([sys.executable, '-I', '/fixtures/test_tree.py', GUARD, CLI], check=True, timeout=15)
+    subprocess.run([sys.executable, '-I', '/fixtures/test_tree.py', GUARD, CLI], check=True, timeout=30)
     signal_controls()
+    deep_tree()
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         p = start('tree')
         started = monotonic()
@@ -436,10 +518,19 @@ elif phase in ('unknown', 'mismatch'):
     for arg in ('0', '--version', '--help'):
         run(arg, expected=75, reason=reason)
     assert not EVENTS.exists() and not INFLIGHT.exists() and not HOLD.exists()
+elif phase == 'no-route':
+    refused_route('in profile', *ROUTE, '0')
+    assert identity(json.loads(run('--version'))) and status()['guard'] == 'clear'
+elif phase == 'other-model':
+    refused_route('--model auto exactly once', *ROUTE, '0')
+    run('0', route=[*ARGS, '--model', 'auto'])
+    EVENTS.unlink()
+elif phase == 'routes':
+    routes()
 elif phase == 'named-by-profile':
     # This entry launches the other CLI when the profile says so; its own name decides nothing.
     assert identity(json.loads(run('--version')), OTHER)
-    run('0')
+    run('0', route=OTHER_ROUTE)
     assert identity(events()['cli'], OTHER) and not INFLIGHT.exists() and not HOLD.exists()
     EVENTS.unlink()
 elif phase == 'hold':

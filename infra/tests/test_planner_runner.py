@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -234,6 +235,11 @@ class PlannerRunnerTests(unittest.TestCase):
                 call = self.commands[-1]
                 self.assertEqual(call[call.index('--model') + 1], model)
 
+    def test_the_planner_models_are_the_ones_the_profile_validator_approves(self):
+        validator = runpy.run_path(str(ROOT / 'infra/pilot-profile/v2/validate-profile.py'))
+        self.assertEqual(runner.PLANNER_MODELS, validator['PLANNER_MODELS'])
+        self.assertEqual(runner.PLANNER_MODELS.keys(), validator['ROUTES'].keys())
+
     def test_profile_is_read_without_mounts_network_or_the_factory_tmpfs(self):
         status, _ = self.plan([stream(json.dumps(catalog_plan()))])
         self.assertEqual(status, 0)
@@ -246,8 +252,8 @@ class PlannerRunnerTests(unittest.TestCase):
         self.assertEqual(read, [*expected, IMAGE, '/opt/factory/profiles/active.json'])
 
     def test_unreadable_profile_or_other_model_is_refused_before_any_model_call(self):
-        def planner(model):
-            return json.dumps({'name': 'x', 'planner': {'model': model}}).encode()
+        def planner(model, name='x'):
+            return json.dumps({'name': name, 'planner': {'model': model}}).encode()
 
         for case, profile, status_of_read in (
             ('cannot be read', b'', 1),
@@ -263,6 +269,10 @@ class PlannerRunnerTests(unittest.TestCase):
             ('unknown model', planner('gpt-6.2-sol'), 0),
             ('other spelling', planner('Auto'), 0),
             ('model is not text', planner(['auto']), 0),
+            ('unknown profile with an allowed model', planner('composer-2.5'), 0),
+            ('Composer profile that plans on Auto', planner('auto', 'composer-pilot-v2'), 0),
+            ('Haiku profile that plans on Auto', planner('auto', 'haiku-pilot-v1'), 0),
+            ('Auto profile that plans on Composer', planner('composer-2.5', 'auto-pilot-v1'), 0),
         ):
             with self.subTest(case):
                 shutil.rmtree(self.output, ignore_errors=True)
@@ -471,6 +481,9 @@ class PlannerRunnerTests(unittest.TestCase):
             ('two models', stream(good, model='GPT-6.2 Sol') + stream(good), 'model_mismatch'),
             ('model is not text', stream(good, model={'id': 'composer-2.5'}), 'model_mismatch'),
             ('API key', stream(good, source='env'), 'api_key_route'),
+            *((f'key source {source!r}', stream(good, source=source), 'api_key_route')
+              for source in ({'type': 'login'}, ['login'], [], {}, None, True, 1, '', 'Login', 'login ')),
+            ('a second key source', stream(good) + stream(good, source=['login']), 'api_key_route'),
             ('no result', no_result, 'no_result'),
             # A provider failure can arrive as a result event with exit status 0.
             ('error result', stream(good, is_error=True), 'no_result'),
