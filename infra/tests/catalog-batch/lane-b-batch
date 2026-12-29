@@ -379,14 +379,19 @@ class Rehearsal:
         gone pilot-run refuses to launch."""
         wait('the last worker to leave', lambda: not self.marker('inflight'), seconds=420)
 
-    def failed(self, launched):
-        """Wait until the workflow that this launch output names has closed without a pass.
+    def wait_failed(self, run, launched):
+        """pilot-run wait must report this run's failure soon after its workflow closed.
 
-        Gas City 1.5.1 wrote no bead.closed event for one that failed, so pilot-run wait would see it only at its
-        --timeout.
+        Gas City 1.5.1 sends no bead.closed event for a workflow that failed, so an operator's wait has to look.
         """
         self.root = next(line for line in launched.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
-        self.finished('fail', seconds=900)
+        status, out, err = self.pilot_run('wait', run, '--timeout', '25m', timeout=1600)
+        now = int(self.x('date', '+%s'))
+        require(status == 1 and out == f'Run {run}: fail (workflow {self.root})', f'wait: {status} {out} {err}')
+        root, = json.loads(self.x('gc', '--city', CITY, 'bd', 'show', self.root, '--json'))
+        late = now - int(self.x('date', '-d', root['closed_at'], '+%s'))
+        print(f'{self.case}: wait reported the failed run {late} s after its workflow closed', flush=True)
+        require(late <= 45, f'wait reported the failure {late} s after the workflow closed')
 
     def verdicts(self):
         return [(row['bead'], row['stage'], row['iteration'], row['class'], row['check'])
@@ -487,6 +492,31 @@ class Rehearsal:
     # Test 10, and the out-of-scope canary.
     def case_two_same_failures(self, image):
         self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
+
+    # The same stop in six beads, with a session launched for C2 red just before Gas City skips it.
+    def case_launch_beside_skip(self, image):
+        self.start(image, beads=6, script={'C1/red/1': 'out-of-scope', 'C1/red/2': 'out-of-scope'})
+        self.x('sh', '-ec', 'cat > /tmp/lane-b/bd; chmod 755 /tmp/lane-b/bd', input=(HERE / 'lane-b-bd').read_text())
+        self.docker('exec', '-u', '0', self.container, 'sh', '-ec',
+                    'cd /usr/local/bin; cp /tmp/lane-b/bd bd-slow; mv bd bd-real; mv bd-slow bd')
+        self.cook()
+        # C1 green never becomes ready: it waits for a check of C1 red that Gas City closes last.
+        late, = self.attempts()['C2/red']
+        self.x('sh', '-ec', 'printf %s "$1" > /tmp/lane-b/skip.tmp; mv /tmp/lane-b/skip.tmp /tmp/lane-b/skip-late', '_',
+               late['id'])
+        ended = wait('the workflow to close or hold', lambda: self.held() or next(
+            bead for bead in self.beads() if bead['id'] == self.root)['status'] == 'closed', seconds=900, interval=3)
+        require(ended is True, f'a launch beside the skip held the worker route: {ended}')
+        self.finished('fail')
+        sleep(75)  # As in stops_at_two.
+        declined = [row['attempt'] for row in self.stage_log('skipped')]
+        later = [rows for step, rows in self.attempts().items() if step != 'C1/red']
+        require(late['id'] in declined and len(set(declined)) == len(declined), f'launches declined: {declined}')
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope'), ('C1', 'red', 2, 'quality', 'red:scope')]
+                and len(self.worker('launch')) == 2 and len(self.ledger('launch')) == 2 and not self.ledger('refused')
+                and not self.stage_log('prepare-failed') and not self.held() and not self.suspended()
+                and len(later) == 11 and all(len(rows) == 1 and meta(rows[0], 'outcome') == 'skipped' for rows in later)
+                and not self.exists('C2'), 'the declined launch left a hold, a record, a worker or a worktree')
 
     def working(self, key):
         """Wait for the worker of `key` to start. With `hold-submit` in place it then stops short of submitting.
@@ -907,16 +937,13 @@ class Rehearsal:
         require(status == 0 and json.loads(self.x('cat', f'/factory/pilot-runs/{failing}/manifest.json'))['trial']
                 == 'A/A rerun', f'--trial did not prepare a recorded trial: {err}')
         # Gas City skips the gate of a worker that fails itself, so nothing records a verdict for the last attempt.
-        # The first attempt fails at its gate instead: a worker that fails itself there can keep the seat, and so
-        # hold up attempt 2, until its wall time (see "What the rehearsal showed" in README.md).
+        # The first attempt fails at its gate instead, so that the run has one verdict to report.
         self.use_run(failing)
         self.script({'C1/red/1': 'empty-commit', 'C1/red/2': 'self-fail'})
         status, out, err = self.pilot_run('launch', failing)
         require(status == 0, f'launch failed: {err}')
+        self.wait_failed(failing, out)
         settled = ('wait', failing, '--timeout', '5s')
-        self.failed(out)
-        status, out, err = self.pilot_run(*settled)
-        require(status == 1 and out.startswith(f'Run {failing}: fail (workflow '), f'wait: {status} {out} {err}')
         require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope')]
                 and len(self.ledger('launch')) == 2, f'unexpected verdicts: {self.verdicts()}')
         for command in ('report', 'status'):
@@ -939,7 +966,9 @@ class Rehearsal:
         require(status == 0, f'--trial did not prepare a run of a failed plan: {err}')
         require(sorted(self.x('ls', '/factory/pilot-runs').split())
                 == sorted([run, failing, late, trial, 'launch.lock']), 'a refused prepare left something behind')
-        self.script({})
+        # A worker that fails its own first attempt must leave the seat to attempt 2 long before its wall time of
+        # 30 minutes, also after many sessions in one container.
+        self.script({'C1/red/1': 'self-fail', 'C1/red/2': 'empty-commit'})
         self.seat_free()
         # The workflow of the first run is closed, but it is not the one that the failed run launched.
         first = json.loads(self.x('cat', f'{RUN}/dispatch.json'))['workflow_id']
@@ -953,6 +982,16 @@ class Rehearsal:
                 f'a trial of a failed plan did not launch: {err}')
         # run() checks how its worker was started, so there must be one.
         wait('the worker of the trial', lambda: len(self.worker('launch')) > launched, seconds=600)
+        self.use_run(trial)
+        self.wait_failed(trial, out)
+        left = [row['at'] for row in self.worker('submitted') if row['action'] == 'self-fail'][-1]
+        relaunched = self.worker('launch')[-1]['at'] - left
+        print(f'installed-full: attempt 2 launched {relaunched:.0f} s after attempt 1 failed itself', flush=True)
+        require(0 < relaunched <= 300 and len(self.ledger('launch')) == 2 and not self.held()
+                and self.verdicts() == [('C1', 'red', 1, 'quality', 'worker:self-failed'),
+                                        ('C1', 'red', 2, 'quality', 'red:scope')],
+                f'attempt 2 did not follow the self-reported failure: {relaunched} {self.verdicts()}')
+        self.use_run(run)  # For the evidence. The later runs are in pilot-run.log.
 
     # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
     def case_installed_single(self, image):
@@ -1017,9 +1056,7 @@ class Rehearsal:
         self.seat_free()
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
-        self.failed(out)
-        status, out, err = self.pilot_run('wait', blocked, '--timeout', '5s')
-        require(status == 1 and f'Run {blocked}: fail' in out, f'wait: {status} {out} {err}')
+        self.wait_failed(blocked, out)
         status, out, err = self.pilot_run('status', blocked)
         # Exactly the first 400 characters of the cleaned text.
         shown = ('the brief contradicts [31mthe example' + ' again' * 80)[:400]
