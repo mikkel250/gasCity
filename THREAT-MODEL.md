@@ -67,10 +67,10 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - invariants:
   - I6 The worker container drops all capabilities, sets `no-new-privileges`, and mounts no host path or Docker socket. Enforced: `compose.yaml`, `infra/tests/compose-policy.py`.
   - I7 Downloaded tools are pinned by version or checksum. Enforced: `infra/install-tools.sh` (assumed).
-- sinks: image layers, the `city-home` volume holding the Cursor login.
+- sinks: image layers, the `city-home` volume holding the Cursor login, and the environment of a Haiku factory's container, which holds the Claude login (`infra/compose-claude-login.yaml`).
 
 ### S4 Host operator scripts
-- paths: `infra/operator/*`, `infra/option-c/*.sh`, `infra/option-c/*.py`, `infra/pilot-telemetry/*`
+- paths: `infra/operator/*` (`claude-factory-up` reads the Claude login from the macOS Keychain), `infra/option-c/*.sh`, `infra/option-c/*.py`, `infra/pilot-telemetry/*`
 - reached by: P5 directly; P1 indirectly through volume contents these scripts read
 - input: Docker volume contents, container output, event streams, JSON written inside the container
 - invariants:

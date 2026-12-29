@@ -21,6 +21,8 @@ Haiku therefore needs to be ready by item 16. It must not delay items 4 to 15.
 
 ### Switching rules
 
+**Owner, December 29, 2026:** when Cursor hits its limits, start new runs on Haiku instead of pausing the factory. Until a Haiku factory has passed H6 there is nothing to switch to, so dispatch still pauses. The rules below, including the 75% limit in rule 6, are unchanged. Auto counts as a Cursor allowance under rule 1: once it was at 100%, Auto runs drew on Cursor's separate third-party pool (measured December 29).
+
 1. The host may start **new** runs on Haiku when Cursor reports a quota error, or when a Cursor allowance that Composer uses is at 95% or more.
 2. Never switch inside a run. A stopped Composer run stays recorded as blocked; its work starts again as a new run with its own ID.
 3. A batch uses one profile from start to finish. Results from two profiles are never pooled.
