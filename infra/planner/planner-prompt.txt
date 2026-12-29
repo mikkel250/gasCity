@@ -38,11 +38,13 @@ Rules for beads:
   "cli_changes". Leave it out of the earlier bead, and state only the final
   behavior, in the bead that changes it.
 - Do not name a later bead's option in an earlier bead. Beads run after the ones
-  they need, then in order of ID. If a bead lists ["--flag"] under
+  they need, then in order of ID. If a bead lists an argument list under
   "cli_changes", a bead that runs before it and does not list it must not:
-  - quote that exact list, ["--flag"], in "given", "expect" or "keep";
-  - name --flag in "given" or "keep", except inside a longer quoted list such as
-    ["--flag", "X"]. "expect" may name it, as help text does.
+  - quote that exact list, whatever its length, such as ["--flag"] or
+    ["add", "X"], in "given", "expect" or "keep";
+  - if the list is one option, such as ["--flag"], name --flag in "given" or
+    "keep", except inside a longer quoted list such as ["--flag", "X"].
+    "expect" may name it, as help text does.
   This is checked mechanically, with no other exceptions: "any argument other
   than --flag" is refused too. Leave the mention out.
 - Copy limits, message text and exit codes from the specification exactly.

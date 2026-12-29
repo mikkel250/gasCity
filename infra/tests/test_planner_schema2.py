@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1255,7 +1256,11 @@ class PlannerSchema2Tests(unittest.TestCase):
             ('except when args is ["--batch"]', batch, anywhere), ('args is not exactly ["--batch"]', batch, anywhere),
             ('neither ["--help"] nor ["--batch"]', batch, anywhere), ('other than ["--help"]/["--batch"]', batch, anywhere),
             ('args ["--batch","X"] or ["--batch"]', batch, anywhere),
+            # Also inside another quoted text.
+            ("args ['run([\"--batch\"])', 'run([\"X\"])']", batch, anywhere),
+            ('args [`run([]string{"--batch"})`, "X"]', batch, anywhere),
             # The option by itself is refused in given and keep.
+            ('args ["run(--batch)", "X"]', batch, named),
             ('--batch as the only argument is still treated as a catalog code until the next bead.', batch, named),
             ('--batch and --help as the only argument still return 1', batch, named),
             ('As the only argument, --batch and --help still take the invalid-code path', help_, named),
@@ -1279,6 +1284,13 @@ class PlannerSchema2Tests(unittest.TestCase):
         ):
             with self.subTest(text=text, args=args):
                 self.assertEqual({field for field in anywhere if refused(text, args, field)}, fields)
+
+    def test_later_option_check_is_fast_on_unfinished_lists(self):
+        text = '["--batch"' + ' ' * 30_000  # Far over the length limit, to tell linear from quadratic time.
+        started = time.monotonic()
+        self.assertTrue(preflight.names_arguments(text, ['--batch'], True))
+        self.assertFalse(preflight.names_arguments(text, ['--help'], True))
+        self.assertLess(time.monotonic() - started, 1)
 
     def test_later_option_follows_dispatch_order(self):
         keep = ['args ["--flag"] exit 1']

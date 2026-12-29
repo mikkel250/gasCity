@@ -70,7 +70,7 @@ CATALOG_CLI_REQUIREMENTS = {'--batch': 'R6', '--help': 'R7'}
 VAGUE = re.compile(r'\b(?:properly|correctly|handles?)\b', re.I)
 # An argument list as written in text, such as ["--batch"] or []string{"--batch", "X"}.
 QUOTED_ARGUMENT = r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`|“[^”]*”|‘[^’]*’)'
-QUOTED_LIST = re.compile(rf'[\[{{]\s*{QUOTED_ARGUMENT}(?:\s*,\s*{QUOTED_ARGUMENT})*\s*,?\s*[\]}}]')
+QUOTED_LIST = re.compile(rf'[\[{{]\s*{QUOTED_ARGUMENT}(?:\s*,\s*{QUOTED_ARGUMENT})*\s*(?:,\s*)?[\]}}]')
 # Room for the start of a refusal after its instruction. The planner sees only the runner's RETRY_ERROR_LIMIT characters.
 LATER_OPTION_DETAIL = 1500
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
@@ -429,18 +429,22 @@ def cli_changes(value, bead_id):
 
 def names_arguments(text, args, bare):
     """Return whether text quotes exactly this argument list or, if bare, names its only option outside a longer list."""
-    def is_list(found):
-        written = [argument[1:-1] for argument in re.findall(QUOTED_ARGUMENT, found[0])]
-        return len(written) == len(args) and all(
-            value in (arg, json.dumps(arg, ensure_ascii=False)[1:-1]) for value, arg in zip(written, args))
+    def quoted(arg):
+        written = '|'.join(re.escape(value) for value in {arg, json.dumps(arg, ensure_ascii=False)[1:-1]})
+        return '(?:' + '|'.join(f'{left}(?:{written}){right}' for left, right in ('""', "''", '``', '“”', '‘’')) + ')'
 
-    if any(map(is_list, QUOTED_LIST.finditer(text))):
+    # Searched for directly, so that a list inside another quoted text counts too.
+    if args and re.search(r'[\[{]\s*' + r'\s*,\s*'.join(map(quoted, args)) + r'\s*(?:,\s*)?[\]}]', text):
         return True
     if not bare or len(args) != 1 or not args[0].startswith('-') or not args[0].strip('-'):
         return False
-    rest = QUOTED_LIST.sub(lambda found: ' ' if len(re.findall(QUOTED_ARGUMENT, found[0])) > 1 else found[0], text)
+
+    def without_option(found):
+        # Only a longer list may name the option, and only as an argument of its own.
+        return re.sub(quoted(args[0]), ' ', found[0]) if len(re.findall(QUOTED_ARGUMENT, found[0])) > 1 else found[0]
+
     # A complete token: not part of --batch-size, --batch=x or --batch.txt.
-    return re.search(rf'(?<![\w-]){re.escape(args[0])}(?![\w=-]|\.\w)', rest) is not None
+    return re.search(rf'(?<![\w-]){re.escape(args[0])}(?![\w=-]|\.\w)', QUOTED_LIST.sub(without_option, text)) is not None
 
 
 def check_later_options(ordered):

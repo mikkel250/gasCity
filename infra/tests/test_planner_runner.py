@@ -376,8 +376,8 @@ class PlannerRunnerTests(unittest.TestCase):
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',
                      # The rule that preflight.check_later_options enforces.
-                     '- quote that exact list, ["--flag"], in "given", "expect" or "keep";',
-                     '- name --flag in "given" or "keep", except inside a longer quoted list such as\n    ["--flag", "X"].',
+                     '- quote that exact list, whatever its length, such as ["--flag"] or\n    ["add", "X"], in "given", "expect" or "keep";',
+                     '- if the list is one option, such as ["--flag"], name --flag in "given" or\n    "keep", except inside a longer quoted list such as ["--flag", "X"].',
                      'with no other exceptions',
                      'no\ncriterion or "keep" entry describes behavior that a later bead changes.'):
             self.assertIn(text, prompt)
