@@ -576,7 +576,7 @@ wait_run() {
     watch_pid=$!
     # Unlike a synchronous foreground command, wait is interrupted immediately
     # by our traps, which terminate/reap the child and remove its private files.
-    # Between looks at the guard, the same wait covers the watcher and a short sleep. The sleep is
+    # Between looks at the guard and the workflow, the same wait covers the watcher and a short sleep. The sleep is
     # never signalled, only left to end: stopped before its exec, it would run this shell's traps.
     while [[ ${finished:-} != "$watch_pid" ]]; do
         guard_notice
@@ -588,7 +588,13 @@ wait_run() {
         watch_status=0
         wait -n -p finished "$watch_pid" "$pause_pid" || watch_status=$?
         [[ -n ${finished:-} ]] || die "lost the events watcher for $id"
-        [[ $finished != "$pause_pid" ]] || pause_pid=
+        [[ $finished == "$pause_pid" ]] || continue
+        pause_pid=
+        # Gas City 1.5.1 sends no close event for a workflow that failed, so look at the workflow as well.
+        # A look that cannot be read decides nothing; the read after the watcher ends still does.
+        if state=$(workflow_resolution "$root" 2>/dev/null); then
+            settle_wait "$state" || true
+        fi
     done
     watch_pid=
     watch_out=$(<"$watch_dir/events")
