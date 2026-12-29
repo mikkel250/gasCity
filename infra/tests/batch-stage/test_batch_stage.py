@@ -1370,6 +1370,9 @@ def skipped_step(base):
         fault, case = events('prepare-failed')[-1], (status, fail, metadata)
         assert (fault['launch'], fault['check']) == (launch_id, 'infra:ledger'), (case, fault)
         assert 'C2 has no accepted green commit' in fault['reason'], (case, fault)
+        seen = events('not-skipped')[-1]
+        assert seen['launch'] == launch_id, (case, seen)
+        assert ('gc bd show exited' if fail else f'{status}, outcome {metadata.get("gc.outcome")}') in seen['last'], (case, seen)
         assert (took >= stage_module().SKIP_WAIT) == waits and took < int(limit), (case, took)
     # A read that fails for a moment is repeated.
     publish({'ready': ['c3-red'], 'fail': ['show'],

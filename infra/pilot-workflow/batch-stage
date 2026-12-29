@@ -655,7 +655,7 @@ def reopened(attempt):
         sleep(.5)
 
 
-def skipped(attempt):
+def skipped(run, attempt, launch):
     """Wait for Gas City to close an attempt as skipped. False if it stays open or unreadable, or closes otherwise.
 
     After a failed step Gas City closes the later ones one at a time, so each is ready for a moment
@@ -665,12 +665,16 @@ def skipped(attempt):
     while True:
         try:
             bead = read_bead(attempt)
-        except Infrastructure:
-            bead = {}
-        if bead.get('status') == 'closed':
             metadata = bead.get('metadata')
-            return isinstance(metadata, dict) and metadata.get('gc.outcome') == 'skipped'
-        if monotonic() >= deadline:
+            outcome = metadata.get('gc.outcome') if isinstance(metadata, dict) else None
+            last = f'{bead.get("status")}, outcome {outcome}'
+        except Infrastructure as exc:
+            bead, last = {}, exc.reason
+        closed = bead.get('status') == 'closed'
+        if closed and outcome == 'skipped':
+            return True
+        if closed or monotonic() >= deadline:
+            run.log('not-skipped', attempt=attempt, launch=launch, last=shorten(last, 300))  # The hold names only the ledger.
             return False
         sleep(.5)
 
@@ -797,7 +801,7 @@ def prepare(role, launch):
         try:
             start, red = lineage(records, run, bead, stage)
         except Unaccepted as missing:
-            if not skipped(attempt):
+            if not skipped(run, attempt, launch):
                 raise
             # No ledger record: the attempt is closed, so no later launch can find it.
             run.log('skipped', attempt=attempt, launch=launch, reason=missing.reason)
