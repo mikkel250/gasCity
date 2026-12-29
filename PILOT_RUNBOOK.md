@@ -54,7 +54,7 @@ The [Composer pilot baseline](profiles/composer-pilot-v1.json) is baked into a s
 
 Reproduce the [offline fresh-volume profile checks](docs/evidence/2026-12-08-pilot-profile/README.md) with `bash infra/tests/rehearse-pilot-profile.sh`. The current factory did not import old volumes or use the [historical suspended migration procedure](docs/evidence/suspended-profile-rollout/README.md).
 
-## Claude Code image and subscription login (H2, offline only)
+## Claude Code image and subscription login
 
 The `factory-claude` Docker target adds the pinned CLI. It does not activate a Claude profile or change the default Cursor image. To check the CLI without any login, network, or factory mounts:
 
@@ -70,9 +70,9 @@ image=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)
 security add-generic-password -a "$USER" -s gascity-factory-claude -w
 ```
 
-For an authorized launch, the launcher takes `CLAUDE_CODE_OAUTH_TOKEN` from its environment and passes only the name to Docker; leave the token in Keychain until needed. Do not put its value in commands, shell profiles, `.env`, Compose, build inputs, or run evidence. Do not dump the container environment or inspect a token-bearing container: workers and people with local Docker access can read the value while it runs. The H2 launcher is offline; H4 owns the live launch and profile wiring.
+Leave the token in Keychain. Only [`claude-factory-up`](#install-and-qualify-a-haiku-factory) reads it, when it starts a Haiku factory. `claude-offline` above is for checks without a network. Do not put the value in commands, shell profiles, `.env`, Compose files, build inputs or run evidence. Do not dump the container's environment, print a full `docker inspect` of a container that holds the token, or run `docker compose config` with it set: each shows the value.
 
-**Remove or revoke:** Stop any token-bearing container, unset `CLAUDE_CODE_OAUTH_TOKEN` in any shell that loaded it, and run `security delete-generic-password -a "$USER" -s gascity-factory-claude`. That removes local access, not server-side authorization. In Claude account security settings, sign out the corresponding session if you can identify it; contact Anthropic Support to confirm revocation if it cannot be identified or the token was exposed. [Individual revocation of `setup-token` tokens is not documented](https://github.com/anthropics/claude-code/issues/119211); minting another token does not revoke the old one.
+**Remove or revoke:** Remove every container that holds the token; stopping one is not enough, because a stopped container keeps its environment. For a Haiku factory, settle its work and run `docker --context desktop-linux compose -p PROJECT down`, without `--volumes`, which keeps its state. Then run `security delete-generic-password -a "$USER" -s gascity-factory-claude`. The volumes and [snapshots](docs/OPERATOR_POLICY.md) of a Haiku factory [may still hold a copy](#install-and-qualify-a-haiku-factory). Removing the container and the Keychain item doesn't revoke the token on Anthropic's side. In Claude account security settings, sign out the corresponding session if you can identify it; contact Anthropic Support to confirm revocation if it cannot be identified or the token was exposed. [Individual revocation of `setup-token` tokens is not documented](https://github.com/anthropics/claude-code/issues/119211); minting another token does not revoke the old one.
 
 ## Phase 1b batch dispatch
 
@@ -168,7 +168,7 @@ Never start the old image on volumes the batch image prepared, or the reverse: e
 
 ### Haiku batch image (H4, offline only)
 
-**Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. Use it only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): for new runs, never inside a run or batch, and never pooled with Composer results.
+**Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
 
 Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts four profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
@@ -192,7 +192,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
 The Haiku image is the same pinned Option C image plus two layers. The first holds the files of the Composer batch image with four differences: the guard is also installed as `claude-guard`, the city template routes the two worker roles to a `claude` provider that launches through that name with `--disallowedTools=Agent,Task,Workflow,Skill`, `haiku-pilot-v1` is `/opt/factory/profiles/active.json`, and the pilot's `.gitignore` also ignores `.claude/`. The second holds `/opt/claude/claude`, copied from `CLAUDE_IMAGE`; the build refuses it unless its SHA-256 is the one [`install-tools.sh`](infra/install-tools.sh) pins for the image's architecture. The image sets `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_EFFORT_LEVEL=low`, and the validator refuses to run without the second. The build itself uses no network.
 
 - **Install** it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`. A city that a Composer image created is not migrated: the validator refuses it because its provider and agents differ from the profile.
-- **Login:** passing `CLAUDE_CODE_OAUTH_TOKEN` to a Compose-run factory is not wired. It needs a Compose change, which is an owner-merge PR, and belongs to the live qualification (H6). Until then the image can only be rehearsed.
+- **Login:** start it only as described under [Install and qualify a Haiku factory](#install-and-qualify-a-haiku-factory). A plain `docker compose up` gives it no login.
 - **Plans:** this profile's planner is Composer, and the profile records that. A Haiku batch needs a plan that was [accepted earlier](#plan-a-batch). If Cursor is out of quota and no accepted plan exists, there is nothing to dispatch on Haiku.
 - **Manual probe:** the `cursor-smoke` agent stays in the city, but its guard refuses to start Cursor while the active profile names Claude (`profile launches claude through another command`).
 - **Records:** `prepare` and `launch` record `haiku-pilot-v1`, its hash, `claude` and `claude-haiku-5-5` as they do for Composer, and `config_sha256` also covers `claude-guard`.
@@ -200,9 +200,68 @@ The Haiku image is the same pinned Option C image plus two layers. The first hol
 
 The denied tools are the ones that started a subagent on another model in the pinned CLI, tested offline against a stub. `claude-guard` refuses a launch that does not start with the profile's `args`, or that carries another tool option (exit 75, no attempt spent). They do not make other models impossible: a worker can still run the `claude` binary itself through Bash.
 
-Unproven until a live run: that the real CLI starts without a first-run dialog, becomes ready for Gas City, runs the session-start hooks and keeps `--effort low` (the fake only shows which flags and variables reach it). Gas City writes its skills for a Claude worker under `.claude/` in the rig's main work tree. A rig that this image seeds ignores that directory; no gate reads that tree, and worker attempt trees stayed clean in the rehearsal.
+With no network and a fake token, the real pinned CLI, started by Gas City, got past its first-run screens to its prompt (`installed-login`). Unproven until a live run: that the subscription accepts the login, and that a real worker finishes a bead. Gas City writes its skills for a Claude worker under `.claude/` in the rig's main work tree. A rig that this image seeds ignores that directory; no gate reads that tree, and worker attempt trees stayed clean in the rehearsal.
+
+#### Install and qualify a Haiku factory
+
+Not done yet: everything here has run only offline with a fake token. Don't run a live Haiku batch before the live `help` pilot in step 5 has passed.
+
+1. **Owner, once:** store the token in Keychain ([subscription login](#claude-code-image-and-subscription-login)).
+2. Build the image and run its checks (above), plus the login rehearsal, which uses a fake token and no network. Keep the image ID.
+
+   ```sh
+   bash infra/tests/claude-factory-up.sh
+   python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+       --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-login
+   ```
+
+3. Check that Claude is under 75% of its week (`claude -p '/usage'`). Then start the factory under a project name that has no containers or volumes:
+
+   ```sh
+   NEW_PROJECT=gascity-factory-haiku-v1
+   infra/operator/claude-factory-up "$NEW_PROJECT" "$IMAGE"
+   ```
+
+   The script refuses a shell that has `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` set, an image that does not run `haiku-pilot-v1`, and a project that already has a container on another image. If the project has any volumes, with or without a container, it reads `city-data` without write access or network and continues only if the city there starts Claude through `claude-guard`. Empty volumes, as a start that failed early can leave, are refused too: use a new project name.
+4. Check the installation without a model call. The first command must print `login present`. Compare `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`.
+
+   ```sh
+   hq() { docker --context desktop-linux compose -p "$NEW_PROJECT" exec -T -w /factory/city city "$@"; }
+   hq sh -c 'test -n "$CLAUDE_CODE_OAUTH_TOKEN" && echo login present'
+   hq python3 -I /opt/factory/pilot-workflow/validate-profile.py
+   hq /opt/factory/pilot-workflow/claude-guard status
+   hq gc doctor --check config-valid,config-refs,config-semantics,controller
+   ```
+
+5. Run one live `help` pilot (H6). The last command lists the models that answered; anything but `claude-haiku-5-5` fails the qualification.
+
+   ```sh
+   RUN=$(hq pilot-run prepare --task help)
+   hq pilot-run launch "$RUN"
+   hq pilot-run wait "$RUN" --timeout 20m
+   hq pilot-run review "$RUN"
+   hq sh -c 'find ~/.claude/projects -name "*.jsonl" -exec jq -r ".message.model? // empty" {} + | sort | uniq -c'
+   ```
+
+6. Run the [gate canaries](#gate-canaries) on the image ID before the first batch, and record the factory in [`FACTORY_SETUP.md`](FACTORY_SETUP.md#current-factory). Leave the project name and image in `compose.yaml` alone: its plain `up` can't pass the login. Use `-p "$NEW_PROJECT"` on every command for this factory.
+
+**Restart and recreate.** `docker compose stop`, `start` and `restart` keep the login. Any other command that recreates the container drops it, and workers then show `Not logged in` until their time limit. Settle running work first, then recover:
+
+- **After `down`** (without `--volumes`), or to apply a token you replaced in Keychain: run `claude-factory-up` again with the same project and image.
+- **After a plain `docker compose up`:** that also moved the project to the default image in `compose.yaml`, and `claude-factory-up` refuses a container on another image. Remove that container but keep its volumes, then start the factory again:
+
+  ```sh
+  docker --context desktop-linux compose -p "$NEW_PROJECT" down   # never --volumes
+  infra/operator/claude-factory-up "$NEW_PROJECT" "$IMAGE"
+  ```
+
+**What the login exposes.** Workers can read the token, as they can the Cursor login, and can start the `claude` binary with another model from Bash. Neither is prevented. The token is in the container's environment, so `docker inspect` shows it until the container is removed. Starting the factory writes it to no volume, but a worker that prints its environment puts it in its transcript under `~/.claude`, which is on the `city-home` volume. Treat the transcripts, volumes and snapshots of a Haiku factory as if they hold the token.
+
+**The first-run setting.** The overlay sets `hasCompletedOnboarding` in the CLI's `~/.claude.json` before the city starts. Without it the CLI ran its onboarding even with a token; offline it exited and the guard held the factory. The CLI also asks whether to trust the worker's directory, but Gas City 1.5.1 answered that itself.
 
 ### Auto batch image
+
+**When to use it:** [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` sets the order of models. On December 29, 2026 Cursor's own pool reached 100% in the middle of a batch. Auto then drew on the separate third-party pool, which rose from 84.5% to 92.2% over four worker launches.
 
 **This is the [current factory's](FACTORY_SETUP.md#current-factory) image.** It was rehearsed offline with a fake Cursor CLI, then installed on December 29, 2026, where a live single-bead pilot passed on the installed image ([record](docs/evidence/2026-12-29-auto-factory-install.md)). [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
 
@@ -225,7 +284,7 @@ Install it only as a new factory on fresh volumes, as for the Composer batch ima
 
 **Never swap this image and a Composer image on existing volumes.** The city config on the volume keeps the old model, and `cursor-guard` refuses every launch whose `--model` is not the active profile's (`launch must carry --model auto exactly once, as the profile does`). It exits 75 before it reserves the seat, so no attempt is spent, but an open batch gets no worker until the matching image is back.
 
-The live pilots show that the pinned CLI accepted the interactive worker launch with `--model auto` on this account. Still unproven: the `--print` planner call, what the CLI reports as the model, that Auto draws on the included allowance with on-demand usage off, and how it behaves when that allowance runs out.
+The live pilots show that the pinned CLI accepted the interactive worker launch with `--model auto` on this account. Still unproven: the `--print` planner call and what the CLI reports as the model.
 
 ### Luna batch image
 

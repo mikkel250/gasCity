@@ -54,6 +54,10 @@ printf 'services:\n  city:\n    cap_drop: !reset []\n    security_opt: !reset []
 printf 'services:\n  city:\n    network_mode: ${ZZ_NET:-none}\n' > infra/zz-selftest/compose.interp.yaml
 printf 'services:\n  city:\n    privileged: ${ZZ_PRIV:-false}\n' > infra/zz-selftest/compose.privinterp.yaml
 printf 'services:\n  dbg:\n    image: x\n    profiles: [debug]\n    privileged: true\n' > infra/zz-selftest/compose.profile.yaml
+# Only the login overlay may set an environment, and it may not hold or default the value. Neither value may be printed.
+printf 'services:\n  city:\n    environment: {CLAUDE_CODE_OAUTH_TOKEN: zz-login-value}\n' > infra/zz-selftest/compose.env.yaml
+sed 's/CLAUDE_CODE_OAUTH_TOKEN:?[^}]*/CLAUDE_CODE_OAUTH_TOKEN:-zz-login-value/' infra/compose-claude-login.yaml > "$tmp/login"
+cp "$tmp/login" infra/compose-claude-login.yaml
 # Changes to existing stacks that only the rendered-config snapshot can see.
 printf '      network: host\n' >> infra/compose-bootstrap.yaml
 grep -v 'network_mode: none' infra/operator/compose-staging.yaml > "$tmp/staging" && cp "$tmp/staging" infra/operator/compose-staging.yaml
@@ -108,6 +112,10 @@ expect compose 'compose\.reset\.yaml service city: missing security_opt no-new-p
 expect compose 'compose\.interp\.yaml service city: network_mode: policy-sentinel'
 expect compose 'failed to render compose\.yaml \+ infra/zz-selftest/compose\.privinterp\.yaml'
 expect compose 'compose\.profile\.yaml service dbg: unreviewed key privileged'
+expect compose 'compose\.env\.yaml service city: unreviewed key environment'
+expect compose 'live: .*compose-claude-login\.yaml service city: environment must be CLAUDE_CODE_OAUTH_TOKEN alone'
+expect compose '^\+ +"CLAUDE_CODE_OAUTH_TOKEN": "<redacted>"'
+if grep -Fq zz-login-value "$tmp/log"; then sed -i.bak 's/zz-login-value/[planted login]/' "$tmp/log"; fail 'the scan printed a login'; fi
 expect compose 'rendered config differs'
 expect compose '^-.*"network_mode": "none"'
 expect compose '^\+.*"network": "host"'
@@ -124,6 +132,22 @@ expect compose '^\+ +"name": "changed-project_city-data"'
 expect compose '^\+ +"name": "changed-project_city-home"'
 expect compose '^- +"__render_error__": ".*required variable OPTION_C_IMAGE is missing'
 echo "selftest: every scanner failed on its planted problem"
+
+# Another input in place of the login: what the caller gives as the image would reach the workers as their login.
+git clone -q --no-local "$root" "$tmp/other-input"
+(
+  cd "$tmp/other-input"
+  sed 's/\(\${CLAUDE_CODE_OAUTH_TOKEN:?[^}]*}\)/${GASCITY_FACTORY_IMAGE:-\1}/' infra/compose-claude-login.yaml > "$tmp/login"
+  cp "$tmp/login" infra/compose-claude-login.yaml
+)
+rc=0
+(cd "$tmp/other-input" && bash infra/tests/security-scan.sh compose) > "$tmp/log" 2>&1 || rc=$?
+((rc != 0)) || fail 'compose accepted another input as the login'
+for stack in 'compose-policy: compose' 'compose-policy: live with inputs: compose'; do
+  grep -Eq "^$stack.*compose-claude-login\.yaml service city: environment must be CLAUDE_CODE_OAUTH_TOKEN alone" "$tmp/log" ||
+    fail "not refused as the login: $stack"
+done
+echo "selftest: another input cannot pass for the login"
 
 # Coverage floors: a scan that covers too little must fail even when it finds
 # nothing. Each check below feeds one floor an undersized input.

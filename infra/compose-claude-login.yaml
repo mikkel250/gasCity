@@ -1,0 +1,21 @@
+# The Claude subscription login for a Haiku factory, and for no other. Start it only with
+# infra/operator/claude-factory-up, which reads the token and adds this file to compose.yaml and
+# compose-qualified.yaml. The value never belongs in this file, in .env or in a command. Don't run
+# `docker compose config` on this stack with the token set: it prints the value.
+services:
+  city:
+    environment:
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:?start this factory with infra/operator/claude-factory-up}
+    # On a fresh home the pinned CLI runs its onboarding first, even with a login, and no worker gets
+    # past it. Record it as done, keep every other setting, then start the city as the image does.
+    # Gas City answers the next question, whether to trust the worker's directory, itself.
+    command:
+      - sh
+      - -ec
+      - |
+        settings=$$HOME/.claude.json
+        [ -s "$$settings" ] || echo '{}' > "$$settings"
+        jq '.hasCompletedOnboarding = true' "$$settings" > "$$settings.new"
+        chmod 600 "$$settings.new"
+        mv "$$settings.new" "$$settings"
+        exec sh /opt/factory/start-city.sh

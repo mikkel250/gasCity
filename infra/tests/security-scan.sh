@@ -134,11 +134,17 @@ scan_zizmor() {
 # the isolation overlays in rehearse-worker-guard-exact.sh and
 # rehearse-suspended-profile-rollout.sh belong to disposable rehearsals.
 COMPOSE_STACKS=(
+  "compose.yaml infra/compose-qualified.yaml infra/compose-claude-login.yaml"
   "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
   "infra/option-c/rehearsal-compose.yaml -"
 )
 COMPOSE_STUB='volumes: {city-data: {external: true}, city-home: {external: true}}'
 COMPOSE_SNAPSHOT=infra/tests/compose-rendered.json
+
+# The value a variable has in every render. The Claude login has its own, so that no other input can pass for it.
+sentinel() {
+  if [[ $1 == CLAUDE_CODE_OAUTH_TOKEN ]]; then echo policy-login-sentinel; else echo policy-sentinel; fi
+}
 
 scan_compose() {
   # Render each supported stack with the pinned Docker CLI, offline and with
@@ -161,7 +167,7 @@ scan_compose() {
   while IFS= read -r f; do files+=("$f"); done < <(git ls-files | grep -E '(^|/)[^/]*compose[^/]*\.ya?ml$')
   [[ " ${files[*]} " == *" compose.yaml "* ]] || { echo "compose: compose.yaml not found" >&2; return 1; }
   for f in $(grep -hoE '\$\{?[A-Za-z_][A-Za-z0-9_]*' "${files[@]}" | sed 's/[${]//g' | sort -u); do
-    env+=(-e "$f=policy-sentinel")
+    env+=(-e "$f=$(sentinel "$f")")
   done
   stacks=("compose.yaml")
   for f in "${files[@]}"; do [[ $f == compose.yaml ]] || stacks+=("compose.yaml $f"); done
@@ -187,7 +193,7 @@ scan_compose() {
         missing=$(sed -nE 's/^[Ee]rror while interpolating [^ ]+: required variable ([A-Za-z_][A-Za-z0-9_]*) is missing a value.*$/\1/p' "$tmp/$i.err")
         # Only retry for known inputs, and never supply the same one twice.
         if [[ $pass != live || ! $missing =~ ^[A-Za-z_][A-Za-z0-9_]*$ ||
-          " ${env[*]-} " != *" $missing=policy-sentinel "* || " ${penv[*]-} " == *" $missing=policy-sentinel "* ]]; then
+          " ${env[*]-} " != *" $missing=$(sentinel "$missing") "* || " ${penv[*]-} " == *" $missing="* ]]; then
           cat "$tmp/$i.err" >&2
           echo "compose: failed to render $label" >&2; rc=1
           break
@@ -197,7 +203,7 @@ scan_compose() {
             "$tmp/$i.err" "$label" > "$tmp/$i.json" || rc=1
           label="live with inputs: ${label#live: }"
         fi
-        penv+=(-e "$missing=policy-sentinel")
+        penv+=(-e "$missing=$(sentinel "$missing")")
       done
     done
   done

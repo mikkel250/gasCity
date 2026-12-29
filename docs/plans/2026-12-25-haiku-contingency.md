@@ -21,6 +21,8 @@ Haiku therefore needs to be ready by item 16. It must not delay items 4 to 15.
 
 ### Switching rules
 
+**During development (owner, December 29, 2026):** [Model runs and dispatch](../../AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` decides which model a new run starts on, in place of rules 1 and 4. The other rules still apply, including the 75% limit in rule 6. No live Haiku batch runs before the live `help` pilot (H6) has passed.
+
 1. The host may start **new** runs on Haiku when Cursor reports a quota error, or when a Cursor allowance that Composer uses is at 95% or more.
 2. Never switch inside a run. A stopped Composer run stays recorded as blocked; its work starts again as a new run with its own ID.
 3. A batch uses one profile from start to finish. Results from two profiles are never pooled.
