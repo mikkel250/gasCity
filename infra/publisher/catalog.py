@@ -42,7 +42,7 @@ class Target:
     base: str  # Seed commit. Both `main` refs must still point to it.
     repo: str
     upstream_id: int
-    fork_id: int | None  # None until the owner creates the fork and records its ID here.
+    fork_id: int | None  # None while a target has no fork yet; --publish is then refused.
     seed_files: frozenset
     # A factory batch takes its files from the accepted plan, and needs a lineage
     # verdict and a branch ruleset on the fork. The rehearsal needs none of these.
@@ -61,7 +61,7 @@ class Target:
 REHEARSAL = Target('4fd72401957fad4bdd7677ab994d378e644ce267', 'gascity-bootstrap-rehearsal-20261220212555-477a79',
                    1504844954, 1504879255, frozenset({'README.md'}), False, 'synthetic-')
 CATALOG = Target('2aff2b21b6a5fb9d9b192013db169ab83738b9b6', 'gascity-catalog-pilot',
-                 1504823644, None, frozenset({'go.mod', 'main.go', 'main_test.go'}), True, 'catalog-batch-')
+                 1504823644, 1516844442, frozenset({'go.mod', 'main.go', 'main_test.go'}), True, 'catalog-batch-')
 TARGETS = {target.base: target for target in (REHEARSAL, CATALOG)}
 # Which root-level names the outgoing trees may hold. `history`: allowed in any
 # tree. `tip`: allowed in the last tree. `required`: the last tree must have

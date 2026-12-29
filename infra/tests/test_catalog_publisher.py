@@ -903,7 +903,7 @@ class CatalogTests(CatalogFixture):
                 self.token.assert_not_called()
 
     def test_unprovisioned_fork_refuses_publication_before_any_credential(self):
-        self.assertIsNone(pub.CATALOG.fork_id)  # Recorded by the owner once the fork exists.
+        self.assertEqual(pub.CATALOG.fork_id, 1516844442)
         with mock.patch.dict(pub.TARGETS, {self.base: dataclasses.replace(self.target, fork_id=None)}):
             self.refused_batch('fork_not_provisioned', publish=True)
         self.sandbox.assert_not_called()

@@ -191,7 +191,8 @@ update, delete or retry operation.
 
 For the Catalog target:
 
-- Until the fork exists and its ID is recorded in `catalog.py`, `--publish` is
+- The fork was created on December 29, 2026 (ID `1516844442`, ruleset `30806251`).
+  Without an ID recorded in `catalog.py`, `--publish` is
   refused as `fork_not_provisioned` before any credential is requested.
 - The branch is `catalog-batch-<candidate SHA>`, so one batch has one branch
   name. Before any push the publisher reads every PR GitHub lists for that
