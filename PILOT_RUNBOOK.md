@@ -231,12 +231,15 @@ The live pilots show that the pinned CLI accepted the interactive worker launch 
 
 **Built and rehearsed offline with a fake Cursor CLI; not installed, no model called.** [`luna-pilot-v1`](profiles/luna-pilot-v1.json) is `composer-pilot-v2` with the model `gpt-6-luna-medium` (GPT-6 Luna, medium effort) for both worker roles and the planner. The owner decided on December 29, 2026 that development runs name the cheapest model directly through Cursor instead of Auto, to control use of the third-party pool. Never change the profile inside a run or batch, and don't pool its results with those of another profile.
 
-**Quota:** Luna draws on Cursor's third-party model pool. The pinned CLI lists no bare `gpt-6-luna`; the other efforts and every `-fast` variant are refused.
+**Quota:** Luna draws on Cursor's third-party model pool. Before and after each Luna run, record both Cursor pools, `primary` and `secondary` under `usageByProvider.cursor` in `~/.pi/agent/provider-failover-state.json`, with its `fetchedAt`: `quota-snapshot` saves only one combined figure. There is no stop limit below 100%: the owner wants the third-party pool used up on Luna. For the order of models (Composer, Luna, Auto, Haiku) see [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch).
+
+The pinned CLI lists no bare `gpt-6-luna`; the other efforts and every `-fast` variant are refused.
 
 ```sh
 bash infra/pilot-profile/v2/build-image.sh --luna gascity-factory-batch:luna-pilot-v1-candidate   # prints the image ID
 infra/tests/pilot-profile-v2-auto-image.sh   # Auto and Luna contents, and the default build is still Composer
 IMAGE=sha256:IMAGE_ID
+python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps --profile luna-pilot-v1 installed-single
 ```
