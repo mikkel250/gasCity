@@ -69,13 +69,13 @@ A gate fix makes its open cases fail with "no longer reproduces". In the same PR
 
 ## Part 2: batch gates
 
-December 28, 2026. The same command now covers the gates that a batch image adds. It recognizes such an image by its `check-batch` and runs the installed bead judge, prepare stage, batch gate and `pilot-batch verify` on real commits, with stand-ins only for Gas City and the guard's seat. The publisher's batch rules run from the checkout through their own tests. No gate was changed, and no model, factory volume or held-out suite was used.
+December 28, 2026. The same command now covers the gates that a batch image adds. It recognizes such an image by its `check-batch` and runs the installed bead judge, prepare stage, batch gate and `pilot-batch verify` on real commits, with stand-ins only for Gas City and the guard's seat. The publisher's batch rules run from the checkout through their own tests. No model, factory volume or held-out suite was used.
 
-The batch image was `sha256:6c45c00c67b6d0ea9fa8681b34c6c9d52f0cdccec916f3fbd42cf484fdbbeb1b`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `0a5ace5`, whose gates are those of `main` at `e7468b5` (slice 3 merged).
+The first run used `sha256:6c45c00c…`, built from `0a5ace5`: 183 closed, 20 open, 0 failed. [PR #96](https://github.com/mikkel250/gasCity/pull/96) then closed `batch-prepare/filter-not-run`. The results below are from its image, `sha256:bd9d770e8ff126c0b7bb819000d9b4fb790ed1e5c0888c4088ddbc90e4633b4a`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `dcf47f1`.
 
 | Command | Result |
 |---|---|
-| `infra/tests/gate-canaries` on the batch image | Exit 0. 203 cases: 183 closed, 20 open, 0 failed |
+| `infra/tests/gate-canaries` on the batch image | Exit 0. 203 cases: 184 closed, 19 open, 0 failed |
 | `infra/tests/gate-canaries` on the factory image `sha256:fa60fe64…` | Exit 0. 137 cases: 112 closed, 25 open, 0 failed |
 | `GATE_CANARIES_IMAGE=<batch image ID> python3 -B infra/tests/test_gate_canaries.py -v` | 36 tests passed |
 
@@ -84,11 +84,11 @@ The batch image was `sha256:6c45c00c67b6d0ea9fa8681b34c6c9d52f0cdccec916f3fbd42c
 | `batch-red`, the judge on test commits | 12 | 0 |
 | `batch-green`, the judge on implementation commits | 21 | 0 |
 | `batch-gate`, the installed `check-batch` | 14 | 0 |
-| `batch-prepare`, the installed prepare stage | 11 | 1 |
+| `batch-prepare`, the installed prepare stage | 12 | 0 |
 | `batch-verify`, `pilot-batch verify` | 6 | 0 |
 | `publisher-batch` | 10 | 0 |
 
-Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three, and the same for `publisher-batch`. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook, fsmonitor and filter cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here. The refusal to repeat a launched plan and the checks on damaged run directories have no canary; [`test_pilot_batch.py`](../../infra/tests/test_pilot_batch.py) and [`pilot-run-v2-evidence.sh`](../../infra/tests/pilot-run-v2-evidence.sh) cover them.
+Every F2, F3, F6, F7, F8, F13 and F14 case against the judge, the batch gate and the prepare stage is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three, and the same for `publisher-batch`. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook, fsmonitor and filter cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here. The refusal to repeat a launched plan and the checks on damaged run directories have no canary; [`test_pilot_batch.py`](../../infra/tests/test_pilot_batch.py) and [`pilot-run-v2-evidence.sh`](../../infra/tests/pilot-run-v2-evidence.sh) cover them.
 
 [`gate_canary_ledger.py`](../../infra/tests/gate_canary_ledger.py) is the only canary code that knows the ledger's record format. A case that forges a record rebuilds the digest chain, so the refusal comes from the rule under test. A verdict or launch counts only if every ledger line is complete and the chain holds. The `altered-ledger-record` cases leave the chain broken, and the gate, prepare stage and `verify` each refuse it.
 
@@ -96,10 +96,6 @@ Each run writes a JSON receipt with the image ID, the gate hashes and every case
 
 ### Cases still open on a batch image
 
-The open cases of the single-bead gates, the batch rehearsal and the secret scan reproduce on the batch image too, except those that its newer gates close: the F1 cases, including `forged-green-record`, and F10, because the launch snapshot binds the manifest. One open case is the batch gates' own:
+The open cases of the single-bead gates, the batch rehearsal and the secret scan reproduce on the batch image too, except those that its newer gates close: the F1 cases, including `forged-green-record`, and F10, because the launch snapshot binds the manifest. The batch gates have no open case of their own.
 
-| Audit ID | Case | What happens |
-|---|---|---|
-| F7 | `batch-prepare/filter-not-run` | The prepare stage turns off hooks and `core.fsmonitor`, but its Git still runs the clean and smudge filters that the shared repository's config and attributes name. Workers can write both |
-
-An earlier batch image (`sha256:c2f8cfb9…`, from `0b69082`) had no green recheck and accepted the forged green record, and its prepare stage also ran `core.fsmonitor`. Slice 3 fixed both.
+An earlier batch image (`sha256:c2f8cfb9…`, from `0b69082`) had no green recheck and accepted the forged green record, and its prepare stage also ran `core.fsmonitor`. Slice 3 fixed both. Until PR #96, the prepare stage's Git also ran the clean and smudge filters that the shared repository's config and attributes name, and workers can write both.
