@@ -857,6 +857,16 @@ class RehearsalLaunchCheck(unittest.TestCase):
             with self.subTest(change=change):
                 self.refused('haiku-pilot-v1', argv=shown, **{**good, **change})
 
+    def test_the_login_case_requires_exactly_the_login(self):
+        rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+        rehearsal.profile = 'haiku-pilot-v1'
+        rehearsal.credentials = [self.batch.LOGIN_VARIABLE]
+        launch = {**self.STARTED, 'argv': self.SHOWN}
+        rehearsal.launched_by_profile([{**launch, 'credentials': ['CLAUDE_CODE_OAUTH_TOKEN']}])
+        for credentials in ([], ['ANTHROPIC_API_KEY'], ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']):
+            with self.subTest(credentials=credentials), self.assertRaisesRegex(self.batch.Failure, 'not launched as'):
+                rehearsal.launched_by_profile([{**launch, 'credentials': credentials}])
+
     def test_an_installed_case_checks_every_launch_after_its_last_run(self):
         composer = {'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], 'comm': 'cursor-agent',
                     'credentials': [], 'effort_variable': None}
@@ -867,7 +877,8 @@ class RehearsalLaunchCheck(unittest.TestCase):
                                     ('installed-single', 'composer-pilot-v2', composer),
                                     ('installed-single', 'auto-pilot-v1', auto),
                                     ('installed-full', 'haiku-pilot-v1', haiku),
-                                    ('installed-single', 'haiku-pilot-v1', haiku)):
+                                    ('installed-single', 'haiku-pilot-v1', haiku),
+                                    ('installed-login', 'haiku-pilot-v1', haiku)):
             for last, result in ((good, 'pass'), ({**good, 'comm': 'other'}, 'fail'), (None, 'fail')):
                 with self.subTest(case=case, profile=profile, result=result):
                     rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)

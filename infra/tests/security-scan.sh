@@ -134,6 +134,7 @@ scan_zizmor() {
 # the isolation overlays in rehearse-worker-guard-exact.sh and
 # rehearse-suspended-profile-rollout.sh belong to disposable rehearsals.
 COMPOSE_STACKS=(
+  "compose.yaml infra/compose-qualified.yaml infra/compose-claude-login.yaml"
   "compose.yaml infra/worker-guard-exact/compose.yaml infra/worker-guard-exact/compose-guarded-health.yaml"
   "infra/option-c/rehearsal-compose.yaml -"
 )

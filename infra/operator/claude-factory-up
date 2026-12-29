@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Start a Haiku factory with the Claude subscription login. See "Haiku factory" in PILOT_RUNBOOK.md.
+#
+#   infra/operator/claude-factory-up PROJECT sha256:IMAGE_ID
+#
+# The token comes from the macOS Keychain, only after every other check has passed, and only the one
+# `docker compose up` receives it, as an environment variable. Nothing here prints, logs or stores it.
+set +x  # never trace: the token is read below
+set -euo pipefail
+
+service=gascity-factory-claude
+context=desktop-linux
+die() { printf 'claude-factory-up: %s\n' "$*" >&2; exit 2; }
+
+[[ $# -eq 2 && $1 =~ ^[a-z0-9][a-z0-9_-]*$ && $2 =~ ^sha256:[0-9a-f]{64}$ ]] ||
+    die 'usage: claude-factory-up PROJECT sha256:IMAGE_ID'
+project=$1 image=$2
+# Even an empty one is refused. API credentials bill per call, and a token in the shell is not the Keychain's.
+for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
+    [[ ! ${!name+x} ]] || die "unset $name before launch; the login is read from the Keychain item $service"
+done
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
+
+# The token must not reach another engine.
+unset DOCKER_HOST
+endpoint=$(docker context inspect "$context" --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || endpoint=
+[[ $endpoint == unix:///* ]] || die "Docker context $context is not a local Unix socket"
+docker=(docker --context "$context")
+
+# Only an image whose workers use this login may have it.
+profile=$("${docker[@]}" run --rm --pull never --network none --cap-drop ALL --security-opt no-new-privileges:true \
+    --entrypoint cat "$image" /opt/factory/profiles/active.json | jq -er .name) ||
+    die "$image is not a local batch factory image"
+[[ $profile == haiku-pilot-v1 ]] || die "the image runs $profile, not haiku-pilot-v1"
+# A project that runs another image holds another factory's volumes, which this image must never start on.
+city=$("${docker[@]}" ps -aq --filter "label=com.docker.compose.project=$project" \
+    --filter label=com.docker.compose.service=city) || die 'cannot list the containers of this project'
+for container in $city; do
+    [[ $("${docker[@]}" container inspect --format '{{.Image}}' "$container") == "$image" ]] ||
+        die "project $project already has a container on another image"
+done
+
+# A shell variable, not exported: only the compose call below has it in its environment.
+token=$(security find-generic-password -a "$USER" -s "$service" -w 2>/dev/null) ||
+    die "cannot read the Keychain item $service (account $USER)"
+[[ -n $token ]] || die "the Keychain item $service is empty"
+[[ $token =~ ^[A-Za-z0-9_-]+$ && $token != sk-ant-api* ]] ||
+    die "the Keychain item $service does not hold a token from claude setup-token"
+
+status=0
+# --env-file: a .env file must not supply any value. Hints would start another Docker program with this environment.
+CLAUDE_CODE_OAUTH_TOKEN=$token GASCITY_FACTORY_IMAGE=$image DOCKER_CLI_HINTS=false \
+    "${docker[@]}" compose --env-file /dev/null --project-directory "$root" -p "$project" \
+    -f "$root/compose.yaml" -f "$root/infra/compose-qualified.yaml" -f "$root/infra/compose-claude-login.yaml" \
+    up --no-build --pull never -d --wait --wait-timeout 180 city || status=$?
+unset token
+[[ $status == 0 ]] || die "docker compose up failed (exit $status); a container it created may hold the login"
+
+cat <<MESSAGE
+Started $project on $image with the Claude login.
+- The login is part of this container. It survives a stop, start or restart.
+- Any other command that recreates the container (a plain "docker compose up", or up after down) drops the login:
+  workers then show "Not logged in" and do nothing until their time limit. Run this script again to restore it.
+- Workers, and anyone who can run "docker inspect" here, can read the login until the container is removed.
+MESSAGE

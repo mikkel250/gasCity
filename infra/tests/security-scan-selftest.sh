@@ -54,6 +54,10 @@ printf 'services:\n  city:\n    cap_drop: !reset []\n    security_opt: !reset []
 printf 'services:\n  city:\n    network_mode: ${ZZ_NET:-none}\n' > infra/zz-selftest/compose.interp.yaml
 printf 'services:\n  city:\n    privileged: ${ZZ_PRIV:-false}\n' > infra/zz-selftest/compose.privinterp.yaml
 printf 'services:\n  dbg:\n    image: x\n    profiles: [debug]\n    privileged: true\n' > infra/zz-selftest/compose.profile.yaml
+# Only the login overlay may set an environment, and it may not hold or default the value.
+printf 'services:\n  city:\n    environment: {CLAUDE_CODE_OAUTH_TOKEN: x}\n' > infra/zz-selftest/compose.env.yaml
+sed 's/CLAUDE_CODE_OAUTH_TOKEN:?[^}]*/CLAUDE_CODE_OAUTH_TOKEN:-zz-default/' infra/compose-claude-login.yaml > "$tmp/login"
+cp "$tmp/login" infra/compose-claude-login.yaml
 # Changes to existing stacks that only the rendered-config snapshot can see.
 printf '      network: host\n' >> infra/compose-bootstrap.yaml
 grep -v 'network_mode: none' infra/operator/compose-staging.yaml > "$tmp/staging" && cp "$tmp/staging" infra/operator/compose-staging.yaml
@@ -108,6 +112,8 @@ expect compose 'compose\.reset\.yaml service city: missing security_opt no-new-p
 expect compose 'compose\.interp\.yaml service city: network_mode: policy-sentinel'
 expect compose 'failed to render compose\.yaml \+ infra/zz-selftest/compose\.privinterp\.yaml'
 expect compose 'compose\.profile\.yaml service dbg: unreviewed key privileged'
+expect compose 'compose\.env\.yaml service city: unreviewed key environment'
+expect compose 'live: .*compose-claude-login\.yaml service city: environment must be CLAUDE_CODE_OAUTH_TOKEN alone'
 expect compose 'rendered config differs'
 expect compose '^-.*"network_mode": "none"'
 expect compose '^\+.*"network": "host"'

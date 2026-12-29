@@ -21,6 +21,9 @@ Two checks, both fail closed:
     allowlist can't express (nested build options, a dropped network_mode:
     none, an extra network) and shows it as a diff. --update rewrites the
     snapshot after the allowlist passes.
+One stack may pass an environment variable: LOGIN_FILE passes LOGIN_VARIABLE, by
+name. Every render sets it to a sentinel, so any other value is written in a
+file or is a default, and fails.
 Changing this file or the snapshot is an owner-merge change (AGENTS.md).
 """
 import argparse
@@ -37,14 +40,20 @@ VOLUME_KEYS = {'name', 'external'}
 NETWORK_KEYS = {'name', 'ipam'}  # Compose renders an empty ipam on the default network
 SECURITY_OPTS = {'no-new-privileges:true'}
 NETWORK_MODES = {'none'}
+# The Claude login of a Haiku factory (infra/operator/claude-factory-up).
+LOGIN_FILE, LOGIN_VARIABLE = 'infra/compose-claude-login.yaml', 'CLAUDE_CODE_OAUTH_TOKEN'
+SENTINEL = 'policy-sentinel'
 
 
 def unknown(where, obj, allowed):
     return [f'{where}: unreviewed key {k}' for k in sorted(set(obj) - allowed)]
 
 
-def check_service(where, svc):
-    errs = unknown(where, svc, SERVICE_KEYS)
+def check_service(where, svc, login=False):
+    errs = unknown(where, svc, SERVICE_KEYS | ({'environment'} if login else set()))
+    # Never print the value: it may be a real token.
+    if login and svc.get('environment') != {LOGIN_VARIABLE: SENTINEL}:
+        errs.append(f'{where}: environment must be {LOGIN_VARIABLE} alone, required from the caller')
     opts = {str(o).lower().replace('=', ':') for o in svc.get('security_opt') or []}
     errs += [f'{where}: security_opt {o} not allowed' for o in sorted(opts - SECURITY_OPTS)]
     if 'no-new-privileges:true' not in opts:
@@ -73,7 +82,7 @@ def check_stack(doc):
     if not services:
         errs.append(f'{stack}: no services rendered')
     for name, svc in services.items():
-        errs += check_service(f'{stack} service {name}', svc or {})
+        errs += check_service(f'{stack} service {name}', svc or {}, LOGIN_FILE in stack.split(' '))
     for name, vol in (doc.get('volumes') or {}).items():
         errs += unknown(f'{stack} volume {name}', vol or {}, VOLUME_KEYS)
     for name, net in (doc.get('networks') or {}).items():

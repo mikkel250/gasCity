@@ -135,6 +135,79 @@
       }
     }
   },
+  "compose.yaml + infra/compose-claude-login.yaml": {
+    "name": "policy",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "policy_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": [
+          "sh",
+          "-ec",
+          "settings=$$HOME/.claude.json\n[ -s \"$$settings\" ] || echo '{}' > \"$$settings\"\njq '.hasCompletedOnboarding = true' \"$$settings\" > \"$$settings.new\"\nchmod 600 \"$$settings.new\"\nmv \"$$settings.new\" \"$$settings\"\nexec sh /opt/factory/start-city.sh\n"
+        ],
+        "entrypoint": null,
+        "environment": {
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+        },
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "policy_city-data"
+      },
+      "city-home": {
+        "name": "policy_city-home"
+      }
+    }
+  },
   "compose.yaml + infra/compose-qualified.yaml": {
     "name": "policy",
     "networks": {
@@ -150,6 +223,79 @@
         ],
         "command": null,
         "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "policy_city-data"
+      },
+      "city-home": {
+        "name": "policy_city-home"
+      }
+    }
+  },
+  "compose.yaml + infra/compose-qualified.yaml + infra/compose-claude-login.yaml": {
+    "name": "policy",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "policy_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": [
+          "sh",
+          "-ec",
+          "settings=$$HOME/.claude.json\n[ -s \"$$settings\" ] || echo '{}' > \"$$settings\"\njq '.hasCompletedOnboarding = true' \"$$settings\" > \"$$settings.new\"\nchmod 600 \"$$settings.new\"\nmv \"$$settings.new\" \"$$settings\"\nexec sh /opt/factory/start-city.sh\n"
+        ],
+        "entrypoint": null,
+        "environment": {
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+        },
         "healthcheck": {
           "interval": "5s",
           "retries": 12,
@@ -542,6 +688,79 @@
       }
     }
   },
+  "live with inputs: compose.yaml + infra/compose-claude-login.yaml": {
+    "name": "gascity-factory-auto-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-auto-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": [
+          "sh",
+          "-ec",
+          "settings=$$HOME/.claude.json\n[ -s \"$$settings\" ] || echo '{}' > \"$$settings\"\njq '.hasCompletedOnboarding = true' \"$$settings\" > \"$$settings.new\"\nchmod 600 \"$$settings.new\"\nmv \"$$settings.new\" \"$$settings\"\nexec sh /opt/factory/start-city.sh\n"
+        ],
+        "entrypoint": null,
+        "environment": {
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+        },
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-auto-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-auto-v1_city-home"
+      }
+    }
+  },
   "live with inputs: compose.yaml + infra/compose-qualified.yaml": {
     "name": "gascity-factory-auto-v1",
     "networks": {
@@ -557,6 +776,79 @@
         ],
         "command": null,
         "entrypoint": null,
+        "healthcheck": {
+          "interval": "5s",
+          "retries": 12,
+          "start_period": "45s",
+          "test": [
+            "CMD",
+            "curl",
+            "-fsS",
+            "--max-time",
+            "2",
+            "-o",
+            "/dev/null",
+            "http://127.0.0.1:8372/v0/city/first-factory/status"
+          ],
+          "timeout": "5s"
+        },
+        "image": "policy-sentinel",
+        "init": true,
+        "networks": {
+          "default": null
+        },
+        "pull_policy": "never",
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "stop_grace_period": "45s",
+        "volumes": [
+          {
+            "source": "city-data",
+            "target": "/factory",
+            "type": "volume",
+            "volume": {}
+          },
+          {
+            "source": "city-home",
+            "target": "/home/factory",
+            "type": "volume",
+            "volume": {}
+          }
+        ]
+      }
+    },
+    "volumes": {
+      "city-data": {
+        "name": "gascity-factory-auto-v1_city-data"
+      },
+      "city-home": {
+        "name": "gascity-factory-auto-v1_city-home"
+      }
+    }
+  },
+  "live with inputs: compose.yaml + infra/compose-qualified.yaml + infra/compose-claude-login.yaml": {
+    "name": "gascity-factory-auto-v1",
+    "networks": {
+      "default": {
+        "ipam": {},
+        "name": "gascity-factory-auto-v1_default"
+      }
+    },
+    "services": {
+      "city": {
+        "cap_drop": [
+          "ALL"
+        ],
+        "command": [
+          "sh",
+          "-ec",
+          "settings=$$HOME/.claude.json\n[ -s \"$$settings\" ] || echo '{}' > \"$$settings\"\njq '.hasCompletedOnboarding = true' \"$$settings\" > \"$$settings.new\"\nchmod 600 \"$$settings.new\"\nmv \"$$settings.new\" \"$$settings\"\nexec sh /opt/factory/start-city.sh\n"
+        ],
+        "entrypoint": null,
+        "environment": {
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+        },
         "healthcheck": {
           "interval": "5s",
           "retries": 12,
@@ -967,7 +1259,13 @@
       }
     }
   },
+  "live: compose.yaml + infra/compose-claude-login.yaml": {
+    "__render_error__": "error while interpolating services.city.environment.CLAUDE_CODE_OAUTH_TOKEN: required variable CLAUDE_CODE_OAUTH_TOKEN is missing a value: start this factory with infra/operator/claude-factory-up"
+  },
   "live: compose.yaml + infra/compose-qualified.yaml": {
+    "__render_error__": "error while interpolating services.city.image: required variable GASCITY_FACTORY_IMAGE is missing a value: set the verified local image ID"
+  },
+  "live: compose.yaml + infra/compose-qualified.yaml + infra/compose-claude-login.yaml": {
     "__render_error__": "error while interpolating services.city.image: required variable GASCITY_FACTORY_IMAGE is missing a value: set the verified local image ID"
   },
   "live: compose.yaml + infra/operator/compose-staging.yaml": {
