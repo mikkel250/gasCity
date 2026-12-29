@@ -2261,6 +2261,8 @@ def marker_rules(module, gate_):
     # Every class the guard writes is on the list, and what the guard and the gate really write is readable.
     kinds = {node.args[1].value for node in ast.walk(ast.parse(Path(GUARD).read_text()))
              if isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'latch'}
+    # The guard drains a worker past its deadline and then suspends the city, before a gate gives up on the seat.
+    assert guard.DRAIN_LIMIT + 10 + guard.STOP_LIMIT < module.KILL_MARGIN
     assert len(kinds) > 4 and kinds | {'reservation'} == set(module.GUARD_CLASSES), kinds
     assert module.marker(INFLIGHT) is None and module.marker(HOLD) is None and not gate_hold(None)
     for kind in module.GUARD_CLASSES:

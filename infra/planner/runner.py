@@ -30,9 +30,9 @@ HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
-# The image's active profile names the model. With `auto`, Cursor picks it, so no name can be required of
-# the CLI's report.
-MODELS = (MODEL, 'auto')
+# The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
+# With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
+PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'haiku-pilot-v1': MODEL}
 # The CLI's init event reports the display name, not the requested slug.
 REPORTED_MODELS = frozenset({'Composer 2.5', MODEL})
 CLI = '/opt/cursor-agent/cursor-agent'
@@ -347,9 +347,11 @@ def planner_profile(image, output):
             raise ValueError('the profile has no name')
         planner = profile.get('planner')
         model = planner.get('model') if isinstance(planner, dict) else None
-        if model not in MODELS:
-            raise ValueError(f'profile {profile["name"]!r:.80} names planner model {model!r:.80}, not one of '
-                             f'{", ".join(MODELS)}')
+        approved = PLANNER_MODELS.get(profile['name'])
+        if approved is None:
+            raise ValueError(f'profile {profile["name"]!r:.80} is not one of {", ".join(PLANNER_MODELS)}')
+        if model != approved:
+            raise ValueError(f'profile {profile["name"]} names planner model {model!r:.80}, not {approved}')
     except (ValueError, RecursionError) as exc:
         raise Refused('invalid_profile', str(exc)) from None
     return profile['name'], model
@@ -398,7 +400,8 @@ def judge_call(stream, status, model):
         raise Refused('cli_failed', f'the CLI exited with status {status}')
     if not models:
         raise Refused('model_mismatch', 'the CLI reported no model')
-    if set(stream['api_key_sources']) != {'login'}:
+    # One source per init event, and there is one or `models` would be empty. The CLI may report any JSON type.
+    if any(source != 'login' for source in stream['api_key_sources']):
         raise Refused('api_key_route', 'the CLI did not use the saved subscription login')
     result = stream['result']
     if result is None or result.get('subtype') != 'success' or result.get('is_error') is not False:

@@ -16,7 +16,7 @@ def launch(identity, bead, stage, parent):
 
 
 def passed(identity, bead, stage, parent, commit):
-    """The records of an accepted attempt. Its verdict has no reason, which verdicts() relies on."""
+    """The records of an accepted attempt."""
     judged_commit = dict(commit=commit, seed=7)
     return [launch(identity, bead, stage, parent),
             _row('judging', identity, bead, stage, parent, **judged_commit),
@@ -25,7 +25,7 @@ def passed(identity, bead, stage, parent, commit):
 
 
 def judged(attempt, commit, result, check, reason):
-    """The fields that verdicts() reads, for the self-test's stand-in gate."""
+    """The fields of a verdict that the canaries read, for the self-test's stand-in gate."""
     return {'type': 'verdict', 'attempt': attempt, 'commit': commit, 'class': result, 'check': check,
             'reason': reason}
 
@@ -101,13 +101,27 @@ def launches(path, attempt):
     return [row['parent'] for row in rows(path) if row['type'] == 'launch' and row['attempt'] == attempt]
 
 
-def verdicts(path, attempt):
-    """The verdicts a gate wrote for one attempt, not the ones passed() seeded."""
+def content(path):
+    """The ledger as it is, or None without one: some cases remove it on purpose."""
     try:
-        records = rows(path)
-    except (OSError, ValueError):
-        return []
-    return [row for row in records if row['type'] == 'verdict' and row['attempt'] == attempt and 'reason' in row]
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def new_verdicts(path, before):
+    """Every verdict added since content(path) was `before`. ValueError if the two cannot be compared."""
+    after = content(path)
+    if after == before:
+        return []  # Also when a case damaged or removed it.
+    if after is None:
+        raise ValueError('the ledger is gone')
+    # A stand-in gate recomputes the digests of a damaged chain, so compare the records without them.
+    old, new = ([{key: value for key, value in dict(json.loads(line)).items() if key != 'digest'}
+                 for line in data.splitlines()] for data in (before or b'', after))
+    if new[:len(old)] != old:
+        raise ValueError('the gate changed earlier ledger records')
+    return [row for row in new[len(old):] if row.get('type') == 'verdict']
 
 
 def without_launch(records, attempt):

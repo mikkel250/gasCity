@@ -26,6 +26,11 @@ PROFILE = Path('/opt/factory/profiles/active.json')
 CLIS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
 # Claude Code prefers either of these to the subscription login.
 CLAUDE_API_CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
+# Claude Code ranks this above --effort.
+CLAUDE_EFFORT_VARIABLE = 'CLAUDE_CODE_EFFORT_LEVEL'
+# Every option of the two pinned CLIs that names a model or an effort, hidden ones included
+# (--fallback-model, --advisor, --dev-raw-model-slug), alone or as --option=value. Neither has a short form.
+ROUTE_OPTION = re.compile(r'--(?:[a-z-]*(?:model|effort)[a-z-]*|advisor)(?:=|\Z)')
 ENTRY = sys.argv[0]
 BATCH_STAGE = '/opt/factory/pilot-workflow/batch-stage'
 RELEASE = (0, 130, 137, 143)
@@ -33,6 +38,9 @@ INCARNATION = re.compile(r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}:[0-9]+')
 PR_SET_PDEATHSIG, PR_SET_CHILD_SUBREAPER = 1, 36
 STOP_SIGNALS = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
 STOP_LIMIT, TERM_WINDOW = 1.5, .4
+# After a deadline nothing kills the guard, so it goes on reaping under the hold for this long.
+# This and the suspend that follows (at most 10 s, plus STOP_LIMIT) fit batch-stage's KILL_MARGIN of 20 s.
+DRAIN_LIMIT = 8
 # Correlate separately delivered terminal HUPs without letting a later stop erase an isolated failure.
 PANE_HANGUP_WINDOW = .25
 PREPARE_LIMIT = 30
@@ -96,6 +104,29 @@ def worker_cli(data):
         for variable in CLAUDE_API_CREDENTIALS:
             os.environ.pop(variable, None)
     return name, CLIS[name]
+
+
+def check_route(data, args):
+    # The profile's model, and for Claude its effort, must each be on the command line exactly once
+    # and nothing there may name another. Never print the arguments: they hold the prompt.
+    provider = data['provider']
+    defaults = provider.get('option_defaults')
+    if not isinstance(defaults, dict):
+        defaults = {}
+    route = {'--model': defaults.get('model')}
+    if provider['name'] == 'claude':
+        route['--effort'] = defaults.get('effort')
+    if '--' in args:
+        args = args[:args.index('--')]  # The CLI reads no options after it.
+    for option, value in route.items():
+        if not isinstance(value, str) or not value:
+            refuse(f'missing or invalid {option[2:]} in profile')
+        if args.count(option) != 1 or args[args.index(option) + 1:][:1] != [value]:
+            refuse(f'launch must carry {option} {value} exactly once, as the profile does')
+    if any(ROUTE_OPTION.match(arg) and arg not in route for arg in args):
+        refuse('launch carries another model or effort option')
+    if '--effort' in route and os.getenv(CLAUDE_EFFORT_VARIABLE, route['--effort']) != route['--effort']:
+        refuse(f'{CLAUDE_EFFORT_VARIABLE} overrides the effort in profile')
 
 
 def incarnation():
@@ -238,6 +269,7 @@ class Tree:
         self.root_signal = None
         self.root_exit_at = None
         self.empty = False
+        self.reaped = 0
         parent = os.getpid()
         self.pid = os.fork()
         if not self.pid:
@@ -270,6 +302,7 @@ class Tree:
                 return True
             if not pid:
                 break
+            self.reaped += 1
             if pid == self.pid:
                 code = os.waitstatus_to_exitcode(status)
                 if code < 0:
@@ -305,7 +338,9 @@ class Tree:
                 on_exit = None
             sleep(.01)
 
-    def stop(self):
+    def stop(self, limit=STOP_LIMIT):
+        # An external stop also ends this at stop_deadline, whatever the limit.
+        pause = 0
         started = monotonic()
         termed = set()
         empty = self.reap()
@@ -313,8 +348,9 @@ class Tree:
         self.code_before_stop = self.code
         while not empty:
             elapsed = monotonic() - started
-            if elapsed >= STOP_LIMIT or (stop_deadline is not None and monotonic() >= stop_deadline):
+            if elapsed >= limit or (stop_deadline is not None and monotonic() >= stop_deadline):
                 return False
+            before = self.reaped
             # Only direct children. Their PIDs cannot be reused until we reap
             # them. Repeat as orphans (including late forks) are adopted.
             for pid in children():
@@ -326,8 +362,15 @@ class Tree:
                         termed.add(pid)
                 except ProcessLookupError:
                     pass
-            sleep(.01)
+            if elapsed < TERM_WINDOW:
+                sleep(.01)
             empty = self.reap()
+            if elapsed >= TERM_WINDOW and not empty:
+                # Each kill can hand over one more generation. Keep sweeping while children are
+                # reaped, and otherwise wait only as long as a kill needs to land.
+                pause = 0 if self.reaped > before else min(.01, pause * 2 or .0001)
+                if pause:
+                    sleep(pause)
         return True
 
     def stopped_cleanly(self):
@@ -392,7 +435,7 @@ def latch(data, kind, code, tree=None):
         pass  # The original reservation remains a deny marker.
     finally:
         if tree and not tree.empty:
-            tree.stop()
+            tree.stop(DRAIN_LIMIT)
     if tree and tree.empty:
         data['reaped_all'] = True
         try:
@@ -438,6 +481,7 @@ def launch(args):
     active = profile()
     seconds = budget(active)
     name, cli = worker_cli(active)
+    check_route(active, args)
     if not os.access(cli, os.X_OK):
         refuse('CLI unavailable')
     role = os.getenv('GC_TEMPLATE') or os.getenv('GC_AGENT') or 'unknown'

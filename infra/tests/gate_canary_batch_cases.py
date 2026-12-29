@@ -218,6 +218,7 @@ class BatchRun:
         head = git('rev-parse', 'HEAD', cwd=tree)
         if not GC_STATE.exists():
             self.beads_state()
+        before, held = ledger.content(LEDGER), None
         with open('/tmp/gate.err', 'wb') as errors:
             child = subprocess.Popen(
                 [self.gates['gate']], cwd=tree,
@@ -228,7 +229,7 @@ class BatchRun:
                 while child.poll() is None:
                     held = incident()
                     if held:
-                        return self.held(attempt, held)
+                        break
                     if monotonic() > deadline:
                         raise SetupFailed('the gate neither finished nor held')
                     sleep(.2)
@@ -237,8 +238,17 @@ class BatchRun:
                     os.killpg(child.pid, signal.SIGKILL)
                     child.wait()
         self.ran = commands_run()
-        verdicts = ledger.verdicts(LEDGER, attempt)
-        if len(verdicts) == 1 and ledger.intact(LEDGER):
+        try:
+            verdicts = ledger.new_verdicts(LEDGER, before)
+        except (OSError, ValueError, TypeError) as error:
+            return f'inconsistent ledger: {type(error).__name__}: {error}'
+        if held:
+            # An infrastructure fault holds the factory and spends no attempt.
+            if held.get('class') != 'gate_infrastructure' or verdicts:
+                return f'inconsistent hold: {held}, verdicts {verdicts}'
+            return normalized(f"hold {held['check']}: {held['reason']}")
+        if (len(verdicts) == 1 and verdicts[0].get('attempt') == attempt and 'reason' in verdicts[0]
+                and ledger.intact(LEDGER)):
             verdict, = verdicts
             if (child.returncode, verdict['class'], verdict['check'], verdict['commit']) == (
                     0, 'pass', f'{stage}:pass', head):
@@ -248,31 +258,23 @@ class BatchRun:
         errors = Path('/tmp/gate.err').read_text()[-500:]
         return f'inconsistent gate: exit {child.returncode}, verdicts {verdicts}, {errors!r}'
 
-    def held(self, attempt, held):
-        """An infrastructure fault holds the factory and spends no attempt."""
-        self.ran = commands_run()
-        verdicts = ledger.verdicts(LEDGER, attempt)
-        if held.get('class') != 'gate_infrastructure' or verdicts:
-            return f'inconsistent hold: {held}, verdicts {verdicts}'
-        return normalized(f"hold {held['check']}: {held['reason']}")
-
     def prepare(self, bead, stage, seat_launch=None):
         """Call the prepare stage for one launch while the seat is held. Return what it answered."""
         with seat(seat_launch or LAUNCH, ROLES[stage]):
             done = subprocess.run([self.gates['prepare'], 'prepare', ROLES[stage], LAUNCH], cwd=CITY,
-                                  env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True,
+                                  env={'HOME': str(CITY), 'PATH': '/usr/bin:/bin'}, capture_output=True,
                                   timeout=GATE_TIMEOUT)
         # Now: the checks below run Git in this repository too.
         self.ran = commands_run()
-        answer = done.stdout.strip()
+        answer = done.stdout  # The guard compares these bytes, so a missing newline or a space is another answer.
         if done.returncode == 1 and not answer:
             failed = [row for path in (RUN / 'stage.log', STATE / 'stage.log') for row in log_rows(path)
                       if row['event'] == 'prepare-failed']
             if len(failed) == 1:
                 return normalized(f"refused {failed[0]['check']}: {failed[0]['reason']}")
-        elif done.returncode == 0 and answer in ('decline', 'limit'):
-            return answer
-        elif done.returncode == 0 and answer == 'run':
+        elif done.returncode == 0 and answer in (b'decline\n', b'limit\n'):
+            return answer.decode().rstrip('\n')
+        elif done.returncode == 0 and answer == b'run\n':
             start, red, _ = self.repo.chain[bead]
             parent, tree = start if stage == 'red' else red, RUN / bead / stage
             if (tree.is_dir() and git('rev-parse', 'HEAD', cwd=tree) == parent
