@@ -15,7 +15,7 @@ import time
 import uuid
 
 EXPECTED = ['--print', '--mode', 'ask', '--model', None, '--output-format', 'stream-json', '--trust']
-MODELS = ('composer-2.5', 'auto')
+MODELS = ('composer-2.5', 'auto', 'gpt-6-luna-medium')
 RETRY_NOTICE = 'Your previous answer was refused.'
 LOGIN = Path.home() / '.config/cursor/auth.json'
 WRITE_TARGETS = ('/planner/checkout/planner-fixture-write', '/planner/checkout/main.go', '/planner/spec.md',

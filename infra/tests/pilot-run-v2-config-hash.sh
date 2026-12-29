@@ -43,7 +43,7 @@ done < <(find /opt/factory/bead_judge /opt/factory/planner -type f -print0)
 # The Haiku image launches its workers through the guard's second name; the Cursor images have no such file.
 guard=$(jq -er .provider.command /opt/factory/profiles/active.json)
 case "$(jq -er .name /opt/factory/profiles/active.json)" in
-    composer-pilot-v2|auto-pilot-v1) [[ $guard == "$tools/cursor-guard" && ! -e $tools/claude-guard ]] || fail "unexpected guard for Cursor" ;;
+    composer-pilot-v2|auto-pilot-v1|luna-pilot-v1) [[ $guard == "$tools/cursor-guard" && ! -e $tools/claude-guard ]] || fail "unexpected guard for Cursor" ;;
     haiku-pilot-v1)
         [[ $guard == "$tools/claude-guard" ]] || fail "unexpected guard for Haiku"
         cmp -s -- "$guard" "$tools/cursor-guard" || fail "claude-guard is not the guard"
