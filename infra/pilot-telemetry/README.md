@@ -81,8 +81,9 @@ its prices change.
 
 The result is `{"run_id": ..., "status": "unavailable", "reason": ...}` (exit 0),
 never zero, for a model without a price, a missing, unreadable, empty or
-truncated file, no assistant usage, a message with no finished record, or a
-usage shape the table can't price (fast or batch tier, web search, advisor or
+truncated file, no assistant usage, a message with no finished record, a
+cache-write breakdown that disagrees with its total (zero included), or a usage
+shape the table can't price (fast or batch tier, web search, advisor or
 other extra iterations).
 
 Treat available totals as a lower bound. Model calls that Claude Code doesn't
