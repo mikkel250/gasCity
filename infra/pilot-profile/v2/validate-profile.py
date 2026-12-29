@@ -224,12 +224,14 @@ def validate():
         if worker.get('provider') == route:
             require_equal('options of an agent on the worker provider', [{'model': model}, None, None],
                           [worker.get('option_defaults', {'model': model}), worker.get('args'), worker.get('env')])
-    # A start_command bypasses the guard. Only Gas City's own dispatcher, which runs no model, has one.
-    commands = [a for a in config['agent'] if 'start_command' in a or a['name'] == 'control-dispatcher']
-    if commands and [[a['name'], a.get('process_names'), hashlib.sha256(str(a.get('start_command')).encode()).hexdigest(),
-                      a.keys() - {'name', 'description', 'start_command', 'prompt_mode', 'process_names',
-                                  'max_active_sessions'}] for a in commands] != [
-            ['control-dispatcher', ['gc'], DISPATCHER_COMMAND, set()]]:
+    # A start_command bypasses the guard. Only Gas City's own dispatchers, which run no model, have one: the city's
+    # and, once the start script has added the rig, the pilot's.
+    dispatchers = [a for a in config['agent'] if 'start_command' in a or a['name'] == 'control-dispatcher']
+    if [a.get('dir') for a in dispatchers] not in ([], [None], [None, 'pilot']) or any(
+            [a['name'], a.get('process_names'), hashlib.sha256(str(a.get('start_command')).encode()).hexdigest()]
+            != ['control-dispatcher', ['gc'], DISPATCHER_COMMAND]
+            or a.keys() - {'name', 'description', 'dir', 'start_command', 'prompt_mode', 'process_names',
+                           'max_active_sessions'} for a in dispatchers):
         raise ValueError('profile/config mismatch: an agent has its own start_command')
 
     for formula, limits in profile['formulas'].items():

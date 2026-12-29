@@ -420,11 +420,17 @@ class Routes(ValidatorCase):
         command = json.dumps(DISPATCHER)
         dispatcher = (f'[[agent]]\nname = "control-dispatcher"\nstart_command = {command}\nprompt_mode = "none"\n'
                       'process_names = ["gc"]\nmax_active_sessions = 1\n')
+        # A started city has a second one, for its rig.
+        rig = dispatcher.replace('start_command', 'dir = "pilot"\nstart_command')
         for name in self.each_profile():
-            with self.subTest(profile=name, control=True):
-                self.agents = dispatcher
-                self.validate()
-            for agents in ('[[agent]]\nname = "extra"\nstart_command = "claude --model opus"\n',
+            for agents in (dispatcher, dispatcher + rig):
+                with self.subTest(profile=name, control=agents):
+                    self.agents = agents
+                    self.validate()
+            for agents in (rig, dispatcher + rig * 2, dispatcher + rig.replace('"pilot"', '"other"'),
+                           dispatcher + rig.replace(command, '"claude --model opus"'),
+                           dispatcher + rig + '[agent.env]\nGC_BIN = "claude"\n',
+                           '[[agent]]\nname = "extra"\nstart_command = "claude --model opus"\n',
                            dispatcher + '[[agent]]\nname = "extra"\nstart_command = "claude"\nprocess_names = ["gc"]\n',
                            dispatcher * 2, dispatcher + '[[agent]]\nname = "control-dispatcher"\n',
                            dispatcher + f'provider = "{self.route}"\n',
