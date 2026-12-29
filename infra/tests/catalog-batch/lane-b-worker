@@ -9,6 +9,7 @@ Gas City, changes the worktree prepare made, and lingers after the drain like th
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -21,7 +22,6 @@ CONTROL = Path('/tmp/lane-b')
 HOLD = Path(CITY, '.gc/runtime/cursor-guard/hold')
 SOLUTIONS = Path('/rehearsal/solutions')
 GIT = ['git', '-c', 'user.name=Rehearsal Worker', '-c', 'user.email=worker@example.invalid']
-ROUTE_FLAGS = ('--model', '--effort', '--dangerously-skip-permissions', '--permission-mode', '-f', '--trust')
 CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CURSOR_API_KEY')
 
 
@@ -32,9 +32,36 @@ def record(event, **fields):
 
 
 def shown(args):
-    """The arguments with everything but the route flags and their values omitted, --flag=value included."""
-    return [arg if arg.split('=')[0] in ROUTE_FLAGS or (i and args[i - 1] in ROUTE_FLAGS[:2]) else '[omitted]'
-            for i, arg in enumerate(args)]
+    """Every flag by name, and the values that choose a model, effort, permission or tool.
+
+    Every other argument is "[omitted]", never the prompt or a session ID. claude-pilot-fixture does the same.
+    """
+    def one(arg, before):
+        if re.fullmatch(r'--(model|effort|permission-mode|disallowedTools)=[\w.,-]*|--?[A-Za-z][A-Za-z-]*', arg, re.A):
+            return arg
+        if re.match(r'--?[A-Za-z][A-Za-z-]*=', arg):
+            return arg.split('=')[0] + '=[omitted]'
+        return arg if (before in ('--model', '--effort', '--permission-mode')
+                       and re.fullmatch(r'[\w.-]+', arg, re.A)) else '[omitted]'
+    return [one(arg, before) for before, arg in zip([None, *args], args)]
+
+
+def start_session(comm, args):
+    """Run the session-start hook the way this CLI does."""
+    if comm != 'claude':
+        gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
+        return
+    # Claude Code: Gas City passes the session-start hooks in --settings, and the CLI runs them.
+    if '--settings' not in args:
+        raise ValueError('started as Claude without --settings')
+    settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
+    commands = [hook['command'] for group in settings.get('hooks', {}).get('SessionStart', [])
+                for hook in group.get('hooks', []) if hook.get('command')]
+    if not commands:
+        raise ValueError('--settings has no SessionStart hook')
+    for hook in commands:
+        subprocess.run(['sh', '-c', hook], check=True, stdout=subprocess.DEVNULL, timeout=30,
+                       input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'startup'}).encode())
 
 
 def gc(*args, **kwargs):
@@ -99,21 +126,13 @@ def main():
         return 0
     session = os.environ.get('GC_SESSION_ID')
     args = sys.argv[1:]
-    # How it was started: the process name, the flags that choose a model, and credentials by name only.
-    record('launch', session=session, role=os.environ.get('GC_TEMPLATE'),
-           comm=Path('/proc/self/comm').read_text().strip(),
+    comm = Path('/proc/self/comm').read_text().strip()
+    # How it was started: the process name, the flags, and credentials by name only.
+    record('launch', session=session, role=os.environ.get('GC_TEMPLATE'), comm=comm,
            argv=shown(args),
            credentials=sorted(set(CREDENTIALS) & os.environ.keys()),
            effort_variable=os.environ.get('CLAUDE_CODE_EFFORT_LEVEL'))
-    if '--settings' in args:
-        # Claude Code: Gas City passes the session-start hooks in --settings, and the CLI runs them.
-        settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
-        for group in settings.get('hooks', {}).get('SessionStart', []):
-            for hook in group.get('hooks', []):
-                subprocess.run(['sh', '-c', hook['command']], check=True, stdout=subprocess.DEVNULL, timeout=30,
-                               input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'startup'}).encode())
-    else:
-        gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
+    start_session(comm, args)
     print('❯ ', flush=True)
     hook = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
     name = hook.get('bead_id')

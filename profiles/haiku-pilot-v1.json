@@ -5,7 +5,7 @@
     "name": "claude",
     "builtin_ancestor": "claude",
     "command": "/opt/factory/pilot-workflow/claude-guard",
-    "args": null,
+    "args": ["--disallowedTools=Agent,Task,Workflow,Skill"],
     "option_defaults": {"model": "claude-haiku-5-5", "permission_mode": "unrestricted", "effort": "low"}
   },
   "roles": {

@@ -34,6 +34,7 @@ inside "$haiku" '
     cd /opt/factory
     test "$(jq -r "[.name, .provider.name, .provider.command] | join(\" \")" profiles/active.json)" = \
         "haiku-pilot-v1 claude /opt/factory/pilot-workflow/claude-guard"
+    grep -qxF "args = [\"--disallowedTools=Agent,Task,Workflow,Skill\"]" city-template/city.toml
     cmp -s pilot-workflow/claude-guard pilot-workflow/cursor-guard
     test "$CLAUDE_CODE_EFFORT_LEVEL" = low
     test "$DISABLE_AUTOUPDATER" = 1
@@ -77,4 +78,5 @@ COPY --from=source /usr/bin/true /opt/claude/claude
 DOCKERFILE
 refused 'is not the pinned Claude Code' "$tag:other-cli"
 refused 'no local image' "$tag:absent"
-echo "PASS the Haiku image holds haiku-pilot-v1 and Claude Code $version; the default image is still Composer; three sources refused"
+refused '--haiku needs a CLAUDE_IMAGE' ''
+echo "PASS the Haiku image holds haiku-pilot-v1 and Claude Code $version; the default image is still Composer; four sources refused"

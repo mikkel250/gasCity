@@ -41,13 +41,15 @@ CONFIG_FILE = f'{CITY}/city.toml'
 SINGLE_BEAD_WORKER = ROOT / 'infra/tests/cursor-agent-pilot-fixture'
 CLAUDE_SINGLE_BEAD_WORKER = ROOT / 'infra/tests/claude-pilot-fixture'
 # What a built image must do under each profile: the path its guard starts the worker CLI at, the
-# process name Gas City then sees, and the flags every worker launch carries.
+# process name Gas City then sees, and every argument of a worker launch as the fakes record it. The last is the prompt.
 PROFILES = {
     'composer-pilot-v2': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
-                          'flags': ['-f', '--trust', '--model', 'composer-2.5'], 'credentials': set(),
+                          'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], 'credentials': set(),
                           'effort_variable': None},
     'haiku-pilot-v1': {'provider': 'claude', 'cli': '/opt/claude/claude', 'comm': 'claude',
-                       'flags': ['--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5'],
+                       'argv': ['--disallowedTools=Agent,Task,Workflow,Skill', '--dangerously-skip-permissions',
+                                '--effort', 'low', '--model', 'claude-haiku-5-5', '--settings', '[omitted]',
+                                '--session-id', '[omitted]', '[omitted]'],
                        'credentials': {'CLAUDE_CODE_OAUTH_TOKEN'}, 'effort_variable': 'low'},
 }
 OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
@@ -252,8 +254,7 @@ class Rehearsal:
         """Every worker started as the profile's CLI, with its model and nothing that selects another."""
         route = PROFILES[self.profile]
         for row in launches:
-            shown = [arg for arg in row['argv'] if arg != '[omitted]']
-            require(row['comm'] == route['comm'] and shown == route['flags']
+            require(row['comm'] == route['comm'] and row['argv'] == route['argv']
                     and set(row['credentials']) <= route['credentials']
                     and row['effort_variable'] == route['effort_variable'],
                     f'a worker was not launched as {self.profile} says: {row}')

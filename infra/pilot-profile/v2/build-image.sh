@@ -17,6 +17,7 @@ fail() { printf 'build-image: %s\n' "$*" >&2; exit 1; }
 profile=composer-pilot-v2 claude_image=''
 if [[ ${1:-} == --haiku ]]; then
     [[ $# == 3 || $# == 4 ]] || fail "usage: build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]"
+    [[ -n $2 ]] || fail "--haiku needs a CLAUDE_IMAGE"
     profile=haiku-pilot-v1 claude_image=$2
     shift 2
 fi
