@@ -25,6 +25,10 @@ import implementations  # noqa: E402
 NOTE = 'Diagnostic only. Not a gate: it neither accepts nor rejects a candidate.'
 TREE_LIMIT = 16 * 1024 * 1024
 JOB_OUTPUT_LIMIT = 2 * 1024 * 1024
+# The host holds this output in memory, so the total does not grow with the number of jobs.
+TOTAL_OUTPUT_LIMIT = 64 * 1024 * 1024
+# Each file is another job. An 8-bead plan writes eight test files, plus any edit to the seed's own.
+MAX_TEST_FILES = 16
 JOBS_AT_ONCE = 4
 # go test's own limit ends a hanging test first, so its output still names the tests that ran.
 GO_TEST_SECONDS = 60
@@ -214,7 +218,7 @@ def run_jobs(jobs):
               file=sys.stderr, flush=True)
         limits = [JOB_OUTPUT_LIMIT, GO_TEST_SECONDS, JOB_SECONDS, JOBS_AT_ONCE]
         status, output = sandbox(stdin, RUN_JOBS, list(map(str, limits)), seconds=jobs_deadline(len(jobs)),
-                                 limit=len(jobs) * (JOB_OUTPUT_LIMIT + 4096) + 65536,
+                                 limit=min(len(jobs) * (JOB_OUTPUT_LIMIT + 4096) + 65536, TOTAL_OUTPUT_LIMIT),
                                  scratch='exec,size=2g', memory='4g', cpus='4')
     if status:
         raise Refused('infra_error')
@@ -276,6 +280,8 @@ def test_quality(args, result):
     base, candidate = extract(args)
     tests = {path: body for path, body in candidate.items() if '/' not in path and is_test(path)}
     written = {path: body for path, body in tests.items() if base.get(path) != body}
+    if len(written) > MAX_TEST_FILES:
+        raise Refused('too_many_test_files')
     result['test_files'] = sorted(written)
     if not written:
         raise Refused('no_worker_tests')
@@ -307,9 +313,9 @@ def test_quality(args, result):
         # Only a test the reference passes says anything by failing.
         if fault_outcomes is not None and any(fault_outcomes.get(test) == 'fail' for test in trusted):
             caught.append(name)
-        # A trusted test that hung or never ran on the fault might have caught it.
+        # A trusted test or subtest that hung or never ran on the fault might have caught it.
         elif fault_status in ('pass', 'fail') and all(
-                fault_outcomes.get(test, 'unfinished') != 'unfinished' for test in trusted if '/' not in test):
+                fault_outcomes.get(test, 'unfinished') != 'unfinished' for test in trusted):
             uncaught.append(name)
         else:
             inconclusive.append(name)

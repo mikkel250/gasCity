@@ -39,6 +39,11 @@ Its cost is a restart that a person does by hand.
   every hold but as `provider` only on a CLI exit, so a time overrun of another
   provider's CLI goes to the owner on `cli`. A hold with no `cli` is judged
   without it.
+- The first look at a stop is saved before quota is read. If the pass ends before it
+  saves a verdict, the hold goes to the owner: quota read later could show a limit
+  reached after the stop.
+- Every quota window must have a reset still to come, whether it is exhausted or not.
+  One already past means the data is out of date, and the hold goes to the owner.
 - An incident belongs to the provider whose quota confirmed it. A run under
   another `--provider` hands it to the owner.
 - Stops for which the guard names no task share one budget of two resumes, so no
@@ -112,10 +117,11 @@ INCIDENT_ID = r'[A-Za-z0-9-]{1,128}'
 TASK_ID = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}'
 UTC = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z'
 STATE_VERSION = 1
-# waiting: confirmed, before the reset. resuming: counted, clear and resume under way.
+# observing: first seen, quota being read, no verdict yet. waiting: confirmed, before the reset.
+# resuming: counted, clear and resume under way.
 # resumed, owner, closed: final; the script never acts on the incident again.
 # A resumed incident also records its one gc reload: pending, then done, failed or interrupted.
-STAGES = ('waiting', 'resuming', 'resumed', 'owner', 'closed')
+STAGES = ('observing', 'waiting', 'resuming', 'resumed', 'owner', 'closed')
 
 
 class Unreadable(Exception):
@@ -258,10 +264,10 @@ def same_account_check(path, now):
 
 def exhausted_reset(windows, now):
     """The latest reset among exhausted windows, or None if no window is exhausted."""
-    resets = [reset for _, used, reset in windows if used >= 100]
-    if any(reset <= now for reset in resets):
-        raise Unreadable('an exhausted window has no future reset time')
-    return max(resets, default=None)
+    # A window whose reset is past is old data, so its percentage is no evidence of room either.
+    if any(reset <= now for _, _, reset in windows):
+        raise Unreadable('a quota window has no future reset time')
+    return max((reset for _, used, reset in windows if used >= 100), default=None)
 
 
 def dispatch_pause(provider, windows):
@@ -493,13 +499,16 @@ class Run:
                 self.hand_to_owner(key, f'an automatic resume was interrupted; {where}. '
                                         'Check the city and finish or abandon the resume by hand.')
             elif key in present:
-                continue
+                if incident['stage'] == 'observing':
+                    # Quota may have run out since that pass, so a reading now cannot explain the stop.
+                    self.hand_to_owner(key, 'not a confirmed rate limit: the pass that first saw this stop ended '
+                                            'before it saved what the quota data showed. Left held.')
             elif unidentified(key):
                 # Forget the occurrence so the next one is reported, but not before its notice is out.
                 if incident['stage'] != 'owner' or incident['notified']:
                     del self.incidents[key]
                     self.save()
-            elif incident['stage'] == 'waiting' and not any(unidentified(other) for other in present):
+            elif incident['stage'] in ('observing', 'waiting') and not any(unidentified(other) for other in present):
                 # An unreadable marker may be this very hold, so only a readable answer closes it.
                 incident['stage'] = 'closed'
                 self.save()
@@ -519,25 +528,28 @@ class Run:
             if check is None:
                 cause = (f'no valid {self.account_path} records that this host and the factory use the same '
                          f'{self.provider} account, so quota data read here cannot confirm the stop')
+        incident = self.incidents[key] = {
+            'task': task_key(marker), 'class': label(marker.get('class')), 'first_seen': utc_text(self.now),
+            'provider': self.provider, 'account_check': check, 'cause': cause, 'reset_at': None,
+            'stage': 'observing', 'notice': None, 'notified': False}
         if cause is None:
-            self.save()  # A state file that cannot be written must stop the pass before the provider is called.
+            # A pass that dies from here on leaves a record, so no later one reads quota for this stop again.
+            # A state file that cannot be written stops the pass before the provider is called.
+            self.save()
             try:
                 reset = exhausted_reset(QUOTA_READERS[self.provider](), self.now)
                 if reset is None:
                     cause = f'the {self.provider} quota data shows no exhausted window'
             except Unreadable as error:
                 cause = f'{self.provider} quota data is unreadable ({error})'
-        self.incidents[key] = {
-            'task': task_key(marker), 'class': label(marker.get('class')), 'first_seen': utc_text(self.now),
-            'provider': self.provider, 'account_check': check,
-            'cause': 'rate_limit' if cause is None else cause,
-            'reset_at': None if reset is None else utc_text(reset),
-            'stage': 'waiting', 'notice': None, 'notified': False}
+        incident.update(cause='rate_limit' if cause is None else cause,
+                        reset_at=None if reset is None else utc_text(reset))
         if cause is not None:
             self.hand_to_owner(key, f'not a confirmed rate limit: {cause}. Left held.')
         elif reset - self.now > FAR_RESET_SECONDS:
             self.hand_to_owner(key, self.far_reset(reset))
         else:
+            incident['stage'] = 'waiting'
             self.save()
             self.log(f'incident {key}: confirmed {self.provider} rate limit; waiting for the reset at {utc_text(reset)}')
 

@@ -212,7 +212,9 @@ def message_usage(message, name):
     written = counts.pop('cache_creation_input_tokens')
     split = usage.get('cache_creation')
     for ttl in ('5m', '1h'):
-        counts[ttl] = token_count(split, f'ephemeral_{ttl}_input_tokens', name) if written else 0
+        # Only a record with no cache writes may leave the breakdown out.
+        counted = written or split is not None
+        counts[ttl] = token_count(split, f'ephemeral_{ttl}_input_tokens', name) if counted else 0
     require(counts['5m'] + counts['1h'] == written, f'{name}: cache write lifetimes disagree with the total')
     require(usage.get('speed') in (None, 'standard') and usage.get('service_tier') in (None, 'standard'),
             f'{name}: unpriced speed or service tier')
