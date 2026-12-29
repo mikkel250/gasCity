@@ -59,11 +59,18 @@ PROFILES = {
 }
 OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
 LOGIN_VARIABLE = 'CLAUDE_CODE_OAUTH_TOKEN'
-# Run in the container as the workers' user: every file it can read that holds one of the texts on stdin.
+# Run in the container as the workers' user: every file below ROOT that it can read and that holds one of the texts
+# on stdin, and every directory it can't list. UNLISTED are the exceptions: the image's own directories that only
+# root may open, so no worker can have written there.
+UNLISTED = ('/etc/ssl/private', '/root', '/var/cache/apt/archives/partial', '/var/cache/ldconfig')
 FIND_TEXTS = '''
 import os, sys
+root, *closed = sys.argv[1:]
 texts, found, read = sys.stdin.buffer.read().split(), [], 0
-for top, directories, files in os.walk('/'):
+def unlisted(error):
+    if error.filename not in closed and not isinstance(error, FileNotFoundError):
+        found.append('cannot list ' + error.filename)
+for top, directories, files in os.walk(root, onerror=unlisted):
     if top == '/':
         directories[:] = [name for name in directories if name not in ('proc', 'sys', 'dev')]
     for path in (os.path.join(top, name) for name in files):
@@ -74,7 +81,7 @@ for top, directories, files in os.walk('/'):
                 read += 1
                 if any(text in data for text in texts):
                     found.append(path)
-        except PermissionError:
+        except (PermissionError, FileNotFoundError):  # Closed to every worker, or gone since it was listed.
             pass
 print(read, *found, sep='\\n')
 '''
@@ -183,6 +190,7 @@ class Rehearsal:
     # The credential variables every worker must see, by name. Only installed-login has one, and it is a fake.
     credentials = []
     project = None
+    texts = ()  # What the evidence may not hold: the parts of that fake.
 
     def __init__(self, case, evidence, work, dependencies, profile):
         self.case, self.work, self.dependencies, self.profile = case, work, dependencies, profile
@@ -469,6 +477,9 @@ class Rehearsal:
             if self.container:
                 self.save_evidence()
                 subprocess.run(['docker', 'rm', '-f', self.container], capture_output=True, timeout=60)
+            if found := self.evidence_leaks():  # Searched as it is kept: nothing is saved after this.
+                result = 'fail'
+                print(f'{self.case}: FAILED: the login was written to {found}', flush=True)
             if self.project:  # This case's own Compose project, also when its start failed half way.
                 left = self.docker('ps', '-aq', '--filter', f'label=com.docker.compose.project={self.project}').split()
                 subprocess.run(['docker', 'rm', '-f', *left], capture_output=True, timeout=60)
@@ -1315,11 +1326,10 @@ class Rehearsal:
     def start_with_login(self, image, token):
         """Start a disposable factory with the operator's script, a stand-in for the Keychain, and no network."""
         tools = self.work / 'login-tools'
-        tools.mkdir()
+        tools.mkdir(exist_ok=True)
         overlay = tools / 'isolate.yaml'
         overlay.write_text(f'services: {{city: {{network_mode: none, labels: {{{OWNER_LABEL}: {self.name}}}}}}}\n')
-        (tools / 'token').write_text(token)
-        (tools / 'security').write_text(f'#!/bin/sh\nexec cat "{tools}/token"\n')
+        (tools / 'security').write_text('#!/bin/sh\nexec cat\n')  # The token comes on the script's stdin.
         # The real Docker. `compose up` gets one more file, which only takes the network away and names the owner.
         (tools / 'docker').write_text(f'''#!/bin/bash
 for arg in "$@"; do
@@ -1335,9 +1345,10 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                        if key not in (LOGIN_VARIABLE, 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')}
         # Traced, as an operator hunting a fault might run it.
         done = subprocess.run(['bash', '-x', ROOT / 'infra/operator/claude-factory-up', self.project, image],
-                              capture_output=True, timeout=400,
+                              capture_output=True, timeout=400, input=token.encode(),
                               env=dict(environment, PATH=f'{tools}:{environment["PATH"]}', USER='rehearsal'))
-        (self.evidence / 'claude-factory-up.log').write_bytes(done.stdout + done.stderr)
+        with (self.evidence / 'claude-factory-up.log').open('ab') as log:
+            log.write(done.stdout + done.stderr)
         require(done.returncode == 0, f'claude-factory-up failed, see its log in {self.evidence}')
         self.container = self.docker('ps', '-q', '--no-trunc', '--filter', f'label={OWNER_LABEL}={self.name}')
         spec, = json.loads(self.docker('inspect', self.container))
@@ -1347,10 +1358,15 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and f'{LOGIN_VARIABLE}={token}' in spec['Config']['Env'],
                 'not the isolated rehearsal factory, or it has no login')
 
-    def leaks(self, texts):
-        """Where any of these texts was written: container files, Git objects, both bead stores, Gas City's own
-        views, the container's log and this case's evidence. Never the texts themselves."""
-        read, *found = self.x('python3', '-I', '-c', FIND_TEXTS, input='\n'.join(texts), timeout=300).splitlines()
+    def evidence_leaks(self):
+        return [str(path) for path in self.evidence.rglob('*') if path.is_file()
+                and any(text.encode() in path.read_bytes() for text in self.texts)] if self.texts else []
+
+    def leaks(self):
+        """Where any part of the login was written: container files, Git objects, both bead stores, Gas City's own
+        views, the container's log and this case's evidence. Never the text itself."""
+        read, *found = self.x('python3', '-I', '-c', FIND_TEXTS, '/', *UNLISTED, input='\n'.join(self.texts),
+                              timeout=300).splitlines()
         require(int(read) > 1000, f'only {read} files were searched')
         views = {'container log': ['docker', 'logs', self.container]}
         for name, script in {
@@ -1364,9 +1380,18 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         for name, argv in views.items():
             shown = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
             require(shown.returncode == 0 and shown.stdout, f'cannot search the {name}')
-            found += [name] if any(text.encode() in shown.stdout for text in texts) else []
-        return found + [str(path) for path in self.evidence.rglob('*') if path.is_file()
-                        and any(text.encode() in path.read_bytes() for text in texts)]
+            found += [name] if any(text.encode() in shown.stdout for text in self.texts) else []
+        return found + self.evidence_leaks()
+
+    def came_back(self, token):
+        """The city is up again, with the login, and the CLI's settings were kept."""
+        self.wait_city()
+        self.x('sh', '-c', 'test "$(cat)" = "$CLAUDE_CODE_OAUTH_TOKEN"', input=token)
+        settings = json.loads(self.x('sh', '-c', 'cat ~/.claude.json'))
+        require(settings.get('rehearsalMarker') == 'kept' and settings.get('hasCompletedOnboarding') is True,
+                f'the settings of the CLI were not kept: {sorted(settings)}')
+        self.save_evidence()
+        require(not (found := self.leaks()), f'the login was written to {found}')
 
     # The Claude login of a Haiku factory: started by the operator's script with a fake token, it must reach the
     # workers Gas City starts through claude-guard and be written nowhere. Last, the real CLI must get past its
@@ -1375,7 +1400,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         require(self.profile == 'haiku-pilot-v1', 'only the Haiku image takes a Claude login: --profile haiku-pilot-v1')
         secret = uuid4().hex
         token = f'fake-login-{secret}'
-        texts = [secret[:16], secret[16:]]  # A shortened token is a leak too.
+        self.texts = [secret[:16], secret[16:]]  # A shortened token is a leak too.
         self.start_with_login(image, token)
         self.credentials = [LOGIN_VARIABLE]
         # Copied, not mounted: volume-snapshot.sh accepts a factory with its two volumes and nothing else.
@@ -1424,21 +1449,33 @@ for pid in workers:
         self.save_evidence()
         planted = '/factory/pilot-runs/planted'
         self.x('sh', '-ec', 'cat > "$1"', '_', planted, input=token)
-        require(self.leaks(texts) == [planted], f'the search does not find a planted token: {self.leaks(texts)}')
+        require((found := self.leaks()) == [planted], f'the search does not find a planted token: {found}')
         self.x('rm', planted)
-        require(self.leaks(texts) == [], f'the login was written to {self.leaks(texts)}')
+        require(not (found := self.leaks()), f'the login was written to {found}')
 
+        self.x('sh', '-ec', '''jq '.rehearsalMarker = "kept"' ~/.claude.json > ~/.claude.json.new
+            mv ~/.claude.json.new ~/.claude.json''')
         self.docker('stop', '--timeout', '45', self.container, timeout=90)
         backup = self.work / 'login-snapshot'
         command('bash', str(ROOT / 'infra/operator/volume-snapshot.sh'), '--project', self.project, '--archive-image',
                 image, '--archive-home', '--backup-dir', str(backup), timeout=300)
         contents = [(backup / 'manifest.json').read_bytes(),
                     *(gzip.decompress((backup / f'city-{name}.tar.gz').read_bytes()) for name in ('data', 'home'))]
-        require(b'.claude.json' in contents[2] and not any(text.encode() in data for text in texts for data in contents),
+        require(b'.claude.json' in contents[2] and not any(text.encode() in data for text in self.texts for data in contents),
                 'the volume snapshot holds the login, or is not of this factory')
-        # A stopped container keeps its login.
+        # A stopped container keeps its login. The log now also covers the stop and the second start.
         self.docker('start', self.container)
-        self.x('sh', '-c', 'test "$(cat)" = "$CLAUDE_CODE_OAUTH_TOKEN"', input=token)
+        self.came_back(token)
+        self.x('sh', '-c', 'cat > /proc/1/fd/1', input=token + '\n')  # Docker logs whole lines.
+        require((found := self.leaks()) == ['container log'], f'the search does not find a token logged late: {found}')
+
+        # `down` removes it and keeps the volumes, on which the script starts this factory again.
+        launched = self.x('cat', '/tmp/lane-b/claude-launches.jsonl')
+        self.docker('compose', '-p', self.project, 'down', timeout=120, cwd=ROOT)
+        self.start_with_login(image, token)
+        # /tmp went with the old container. run() still checks these launches.
+        self.x('sh', '-ec', 'mkdir -p /tmp/lane-b; cat > /tmp/lane-b/claude-launches.jsonl', input=launched + '\n')
+        self.came_back(token)
 
     def await_verdicts(self, count):
         wait(f'verdict {count}', lambda: len(self.ledger('verdict')) >= count, seconds=420)
@@ -1795,6 +1832,10 @@ def main(argv=None):
         parser.error('installed-* cases take the built factory image; run them apart from the others')
     if args.profile != parser.get_default('profile') and not set(args.cases) & set(INSTALLED):
         parser.error('--profile applies to the installed-* cases only')
+    if 'installed-login' in args.cases:
+        # The engine claude-factory-up starts it on, for every Docker command from here on. DOCKER_HOST would win.
+        os.environ['DOCKER_CONTEXT'] = 'desktop-linux'
+        os.environ.pop('DOCKER_HOST', None)
     args.evidence.mkdir(parents=True, exist_ok=True)
     image = command('docker', 'image', 'inspect', '--format', '{{.Id}}', args.image, timeout=15)
     with tempfile.TemporaryDirectory(prefix='lane-b-batch-', dir=os.environ.get('TMPDIR', '/tmp')) as scratch:

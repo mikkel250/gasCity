@@ -155,7 +155,7 @@
         ],
         "entrypoint": null,
         "environment": {
-          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-login-sentinel"
         },
         "healthcheck": {
           "interval": "5s",
@@ -294,7 +294,7 @@
         ],
         "entrypoint": null,
         "environment": {
-          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-login-sentinel"
         },
         "healthcheck": {
           "interval": "5s",
@@ -708,7 +708,7 @@
         ],
         "entrypoint": null,
         "environment": {
-          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-login-sentinel"
         },
         "healthcheck": {
           "interval": "5s",
@@ -847,7 +847,7 @@
         ],
         "entrypoint": null,
         "environment": {
-          "CLAUDE_CODE_OAUTH_TOKEN": "policy-sentinel"
+          "CLAUDE_CODE_OAUTH_TOKEN": "policy-login-sentinel"
         },
         "healthcheck": {
           "interval": "5s",

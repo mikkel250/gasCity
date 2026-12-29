@@ -867,6 +867,58 @@ class RehearsalLaunchCheck(unittest.TestCase):
             with self.subTest(credentials=credentials), self.assertRaisesRegex(self.batch.Failure, 'not launched as'):
                 rehearsal.launched_by_profile([{**launch, 'credentials': credentials}])
 
+    def test_the_login_case_pins_every_docker_command_to_the_launchers_engine(self):
+        elsewhere = {'DOCKER_CONTEXT': 'elsewhere', 'DOCKER_HOST': 'tcp://example.invalid:2376'}
+        for case, expected in (('installed-login', ('desktop-linux', None)),
+                               ('installed-single', tuple(elsewhere.values()))):
+            seen = []
+
+            def note(*_args, **_kwargs):
+                seen.append((os.environ.get('DOCKER_CONTEXT'), os.environ.get('DOCKER_HOST')))
+                return 'pass'
+
+            patch = unittest.mock.patch
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as scratch, \
+                    patch.dict(os.environ, elsewhere), patch.object(self.batch, 'command', note), \
+                    patch.object(self.batch, 'build_inputs'), patch.object(self.batch.Rehearsal, 'run', note):
+                self.batch.main(['--evidence', scratch, '--python-dependencies', scratch,
+                                 '--profile', 'haiku-pilot-v1', case])
+                self.assertEqual(seen, [expected] * 2)  # Finding the image, and the case itself.
+
+    def find_texts(self, root, *closed):
+        read, *found = subprocess.run([sys.executable, '-I', '-c', self.batch.FIND_TEXTS, root, *closed], input='planted',
+                                      capture_output=True, text=True, check=True).stdout.splitlines()
+        return int(read), found
+
+    @unittest.skipIf(os.getuid() == 0, 'root can list every directory')
+    def test_the_leak_search_reports_a_directory_it_cannot_list(self):
+        with tempfile.TemporaryDirectory() as root:
+            closed = Path(root, 'closed')
+            closed.mkdir()
+            Path(root, 'clean').write_text('nothing')
+            self.assertEqual(self.find_texts(root), (1, []))
+            Path(closed, 'file').write_text('a planted text')
+            self.assertEqual(self.find_texts(root), (2, [f'{closed}/file']))
+            closed.chmod(0o300)
+            try:
+                self.assertEqual(self.find_texts(root), (1, [f'cannot list {closed}']))
+                self.assertEqual(self.find_texts(root, str(closed)), (1, []))
+            finally:
+                closed.chmod(0o700)
+
+    def test_the_login_case_searches_the_evidence_as_it_is_kept(self):
+        for late, result in (('nothing', 'pass'), ('a planted text', 'fail')):
+            with self.subTest(late=late), tempfile.TemporaryDirectory() as evidence:
+                rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+                rehearsal.case, rehearsal.profile, rehearsal.container = 'installed-login', 'haiku-pilot-v1', 'none'
+                rehearsal.evidence, rehearsal.texts = Path(evidence), ('planted',)
+                rehearsal.case_installed_login = lambda _image: None
+                rehearsal.lines = lambda _path: [{'argv': self.SHOWN, **self.STARTED}]
+                # Written by the last save, after the case made its own searches.
+                rehearsal.save_evidence = lambda: Path(evidence, 'stage.log').write_text(late)
+                with unittest.mock.patch.object(self.batch.subprocess, 'run'), contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(rehearsal.run('image'), result)
+
     def test_an_installed_case_checks_every_launch_after_its_last_run(self):
         composer = {'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], 'comm': 'cursor-agent',
                     'credentials': [], 'effort_variable': None}

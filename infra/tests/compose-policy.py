@@ -22,8 +22,10 @@ Two checks, both fail closed:
     none, an extra network) and shows it as a diff. --update rewrites the
     snapshot after the allowlist passes.
 One stack may pass an environment variable: LOGIN_FILE passes LOGIN_VARIABLE, by
-name. Every render sets it to a sentinel, so any other value is written in a
-file or is a default, and fails.
+name. Every render sets it to a sentinel of its own, so any other value is
+written in a file, is a default or comes from another input, and fails. So does
+the login's sentinel anywhere else. Environment values are never printed or
+written to the snapshot, except the sentinels: one may be a real token.
 Changing this file or the snapshot is an owner-merge change (AGENTS.md).
 """
 import argparse
@@ -42,17 +44,28 @@ SECURITY_OPTS = {'no-new-privileges:true'}
 NETWORK_MODES = {'none'}
 # The Claude login of a Haiku factory (infra/operator/claude-factory-up).
 LOGIN_FILE, LOGIN_VARIABLE = 'infra/compose-claude-login.yaml', 'CLAUDE_CODE_OAUTH_TOKEN'
-SENTINEL = 'policy-sentinel'
+# What security-scan.sh gives that variable, and every other one.
+LOGIN_SENTINEL, SENTINEL = 'policy-login-sentinel', 'policy-sentinel'
 
 
 def unknown(where, obj, allowed):
     return [f'{where}: unreviewed key {k}' for k in sorted(set(obj) - allowed)]
 
 
+def redacted(doc):
+    """A copy without the environment values."""
+    doc = json.loads(json.dumps(doc))
+    for svc in (doc.get('services') or {}).values():
+        if svc and 'environment' in svc:
+            values = svc['environment']
+            svc['environment'] = {name: value if value in (SENTINEL, LOGIN_SENTINEL) else '<redacted>'
+                                  for name, value in values.items()} if isinstance(values, dict) else '<redacted>'
+    return doc
+
+
 def check_service(where, svc, login=False):
     errs = unknown(where, svc, SERVICE_KEYS | ({'environment'} if login else set()))
-    # Never print the value: it may be a real token.
-    if login and svc.get('environment') != {LOGIN_VARIABLE: SENTINEL}:
+    if login and svc.get('environment') != {LOGIN_VARIABLE: LOGIN_SENTINEL}:
         errs.append(f'{where}: environment must be {LOGIN_VARIABLE} alone, required from the caller')
     opts = {str(o).lower().replace('=', ':') for o in svc.get('security_opt') or []}
     errs += [f'{where}: security_opt {o} not allowed' for o in sorted(opts - SECURITY_OPTS)]
@@ -81,8 +94,11 @@ def check_stack(doc):
     services = doc.get('services') or {}
     if not services:
         errs.append(f'{stack}: no services rendered')
+    login = LOGIN_FILE in stack.split(' ')
+    if json.dumps(doc).count(LOGIN_SENTINEL) != login:
+        errs.append(f'{stack}: {LOGIN_VARIABLE} may reach the environment of the login overlay and nothing else')
     for name, svc in services.items():
-        errs += check_service(f'{stack} service {name}', svc or {}, LOGIN_FILE in stack.split(' '))
+        errs += check_service(f'{stack} service {name}', svc or {}, login)
     for name, vol in (doc.get('volumes') or {}).items():
         errs += unknown(f'{stack} volume {name}', vol or {}, VOLUME_KEYS)
     for name, net in (doc.get('networks') or {}).items():
@@ -114,7 +130,11 @@ def check_snapshot(stacks, path, update):
         return [f'snapshot {path} missing; run with COMPOSE_SNAPSHOT_UPDATE=1 and review it']
     if committed == current:
         return []
-    diff = difflib.unified_diff(committed.splitlines(), current.splitlines(), path, 'rendered', lineterm='', n=2)
+    try:
+        shown = json.dumps({name: redacted(doc) for name, doc in json.loads(committed).items()}, indent=2, sort_keys=True)
+    except (ValueError, AttributeError):
+        return [f'snapshot {path} is not a snapshot; regenerate it with COMPOSE_SNAPSHOT_UPDATE=1']
+    diff = difflib.unified_diff(shown.splitlines(), current.splitlines(), path, 'rendered', lineterm='', n=2)
     print('\n'.join(diff), file=sys.stderr)
     return [f'rendered config differs from {path}; review the diff, then regenerate with COMPOSE_SNAPSHOT_UPDATE=1']
 
@@ -134,7 +154,7 @@ def main(argv):
         if name in stacks:
             errs.append(f'{name}: rendered twice')
         e, n = check_stack(dict(doc))
-        stacks[name] = {k: v for k, v in doc.items() if k != '__stack__'}
+        stacks[name] = redacted({k: v for k, v in doc.items() if k != '__stack__'})
         errs += e
         services += n
     if a.update and errs:

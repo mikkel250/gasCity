@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$(pwd -P)
-fixture=$(mktemp -d)
+fixture=$(cd "$(mktemp -d)" && pwd -P)
 trap 'rm -rf "$fixture"' EXIT
 marker="fake-login-marker_$RANDOM$RANDOM"
 image=sha256:$(printf '0123456789abcdef%.0s' 1 2 3 4)
@@ -32,14 +32,24 @@ cat > "$fixture/docker" <<'SH'
 printf '%s\n' "$@" >> "$FIXTURE/docker-args"
 case " $* " in
     *' context inspect '*) sh "$FIXTURE/witness" context; echo "${ENDPOINT-unix:///fixture.sock}" ;;
+    *' --mount '*) sh "$FIXTURE/witness" probe; printf '%s\n' "$@" > "$FIXTURE/probe-args"
+        [ -z "${PROBE_FAILS-}" ] || exit 1
+        # The probe itself, on a directory in place of the volume.
+        while [ "$1" != -I ]; do shift; done
+        exec python3 -I -c "$3" "$FIXTURE/volume" ;;
     *' run '*) sh "$FIXTURE/witness" run; [ -n "${PROFILE-haiku-pilot-v1}" ] || exit 1
         printf '{"name": "%s"}\n' "${PROFILE-haiku-pilot-v1}" ;;
-    *' ps '*) sh "$FIXTURE/witness" ps; echo "${EXISTING-}" ;;
+    *' ps '*) sh "$FIXTURE/witness" ps; printf '%s\n' "$@" > "$FIXTURE/ps-args"
+        [ -z "${PS_FAILS-}" ] || exit 1
+        echo "${EXISTING-}" ;;
+    *' volume ls '*) sh "$FIXTURE/witness" volumes; [ -z "${VOLUMES_FAIL-}" ] || exit 1
+        printf 'other-project_city-data\ntest-project_city-data-old\nx-test-project_city-home\n'
+        for name in ${VOLUMES-}; do echo "$name"; done ;;
     *' container inspect '*) sh "$FIXTURE/witness" inspect; echo "$EXISTING_IMAGE" ;;
     *' compose '*) sh "$FIXTURE/witness" compose
         [ "$CLAUDE_CODE_OAUTH_TOKEN" = "$MARKER" ] || exit 3
         printf '%s\n' "$@" > "$FIXTURE/compose-args"
-        echo "$GASCITY_FACTORY_IMAGE ${DOCKER_HOST-no-host}" > "$FIXTURE/compose-environment"
+        echo "$GASCITY_FACTORY_IMAGE ${DOCKER_HOST-no-host} ${DOCKER_CLI_HINTS-hints}" > "$FIXTURE/compose-environment"
         exit "${COMPOSE_EXIT-0}" ;;
     *) exit 9 ;;
 esac
@@ -49,12 +59,12 @@ chmod +x "$fixture"/{docker,security,jq}
 # up [NAME=VALUE...]: run the script on $arguments, traced, as someone hunting a fault might.
 arguments=(test-project "$image")
 up() {
-    rm -f "$fixture"/{received,security-args,docker-args,compose-args,compose-environment}
-    env -i PATH="$fixture:$PATH" HOME="$fixture" USER=tester FIXTURE="$fixture" MARKER="$marker" "$@" \
+    rm -f "$fixture"/{received,security-args,docker-args,ps-args,probe-args,compose-args,compose-environment}
+    env -i PATH="$fixture:$PATH" HOME="$fixture" TMPDIR="$fixture" USER=tester FIXTURE="$fixture" MARKER="$marker" "$@" \
         bash -x infra/operator/claude-factory-up ${arguments[@]+"${arguments[@]}"} > "$fixture/out" 2>&1
 }
 quiet() {
-    ! grep -RlF "$marker" "$fixture/out" "$fixture"/*-args >/dev/null 2>&1 || fail "$1: the token was printed or put on a command line"
+    ! grep -RlF "$marker" "$fixture" >/dev/null 2>&1 || fail "$1: the token was printed, saved or put on a command line"
 }
 refused() {
     local reason=$1 status=0
@@ -77,11 +87,32 @@ printf '%s\n' --context desktop-linux compose --env-file /dev/null --project-dir
     up --no-build --pull never -d --wait --wait-timeout 180 city > "$fixture/expected"
 diff "$fixture/expected" "$fixture/compose-args"
 [[ $(<"$fixture/received") == compose ]] || fail "the token also reached: $(<"$fixture/received")"
-[[ $(<"$fixture/compose-environment") == "$image no-host" ]] || fail 'wrong image, or DOCKER_HOST was kept'
+[[ $(<"$fixture/compose-environment") == "$image no-host false" ]] || fail 'wrong image, or DOCKER_HOST or hints were kept'
+printf '%s\n' --context desktop-linux ps -aq --filter label=com.docker.compose.project=test-project \
+    --filter label=com.docker.compose.service=city > "$fixture/expected"
+diff "$fixture/expected" "$fixture/ps-args"
+[[ ! -e $fixture/probe-args ]] || fail 'it read a volume that does not exist'
 [[ $(<"$fixture/security-args") == 'find-generic-password -a tester -s gascity-factory-claude -w' ]] || fail 'wrong Keychain item'
 grep -Fq 'recreates the container' "$fixture/out" || fail 'it does not say what happens to the login'
+grep -Fxq '    docker --context desktop-linux compose -p test-project down' "$fixture/out" ||
+    fail 'it does not say how to recover from a plain docker compose up'
 quiet 'good launch'
-up EXISTING=c1 EXISTING_IMAGE="$image" || fail 'a project on the same image was refused'
+both='test-project_city-data test-project_city-home'
+up EXISTING=c1 EXISTING_IMAGE="$image" VOLUMES="$both" || fail 'a project on the same image was refused'
+
+# Volumes without a container, as `down` leaves them. The probe has no network, no capability and no write access.
+volume=$fixture/volume
+mkdir "$volume"
+up VOLUMES="$both" || fail 'unused volumes were refused'
+printf '%s\n' --context desktop-linux run --rm --pull never --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges:true \
+    --mount type=volume,source=test-project_city-data,target=/factory,volume-nocopy,readonly \
+    --entrypoint python3 "$image" -I -c > "$fixture/expected"
+diff "$fixture/expected" <(head -n "$(wc -l < "$fixture/expected")" "$fixture/probe-args")
+[[ $(tail -n 1 "$fixture/probe-args") == /factory && $(<"$fixture/received") == compose ]] || fail 'wrong probe'
+mkdir "$volume/city"
+cp infra/pilot-profile/v2/haiku/city.toml "$volume/city/"
+up VOLUMES="$both" || fail "a Haiku factory's own volumes were refused after down"
 
 for arguments in '' test-project "test-project gascity:latest" "test-project ${image}0" "Bad/Project $image" \
     "-p $image" "test-project $image extra"; do
@@ -97,6 +128,25 @@ refused_early 'Docker context desktop-linux is not a local Unix socket' ENDPOINT
 refused_early 'the image runs auto-pilot-v1, not haiku-pilot-v1' PROFILE=auto-pilot-v1
 refused_early "$image is not a local batch factory image" PROFILE=
 refused_early 'project test-project already has a container on another image' EXISTING=c1 EXISTING_IMAGE=sha256:other
+refused_early 'cannot list the containers of this project' PS_FAILS=1
+refused_early 'cannot list the Docker volumes' VOLUMES_FAIL=1
+for one in $both; do
+    refused_early "project test-project has only one of its two volumes, $one" VOLUMES="$one"
+    refused_early "project test-project has only one of its two volumes, $one" VOLUMES="$one" EXISTING=c1 EXISTING_IMAGE="$image"
+done
+refused_early 'cannot read the volume test-project_city-data' VOLUMES="$both" PROBE_FAILS=1
+foreign() { refused_early 'the volumes of project test-project are not from a Haiku factory' VOLUMES="$both"; }
+for other in infra/pilot-profile/v2/auto/city.toml city/city.toml; do
+    { cat "$other"; echo '# not /opt/factory/pilot-workflow/claude-guard'; } > "$volume/city/city.toml"
+    foreign
+done
+echo 'not TOML' > "$volume/city/city.toml"
+refused_early 'cannot read the volume test-project_city-data' VOLUMES="$both"
+# A link leads out of the volume, to the image's own city.
+ln -sf "$root/infra/pilot-profile/v2/haiku/city.toml" "$volume/city/city.toml"
+foreign
+rm "$volume/city/city.toml"
+foreign  # Something is there, but nothing says whose.
 refused 'cannot read the Keychain item gascity-factory-claude (account tester)' NO_ITEM=1
 refused 'the Keychain item gascity-factory-claude is empty' ITEM=
 for item in "sk-ant-""api03-$marker" "$marker $marker" "\$$marker"; do

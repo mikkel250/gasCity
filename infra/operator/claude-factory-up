@@ -21,6 +21,21 @@ for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
 done
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 
+# Whose city-data is it? "unused" only without a single entry; "haiku" only if its city starts Claude through the guard.
+read -r -d '' whose <<'PYTHON' || true
+import os, sys, tomllib
+root = sys.argv[1]
+city = os.path.join(root, 'city/city.toml')
+if not os.listdir(root):
+    print('unused')
+elif os.path.isfile(city) and os.path.realpath(city) == city:
+    with open(city, 'rb') as source:
+        claude = tomllib.load(source).get('providers', {}).get('claude', {})
+    print('haiku' if claude.get('command') == '/opt/factory/pilot-workflow/claude-guard' else 'other')
+else:
+    print('other')
+PYTHON
+
 # The token must not reach another engine.
 unset DOCKER_HOST
 endpoint=$(docker context inspect "$context" --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || endpoint=
@@ -32,13 +47,27 @@ profile=$("${docker[@]}" run --rm --pull never --network none --cap-drop ALL --s
     --entrypoint cat "$image" /opt/factory/profiles/active.json | jq -er .name) ||
     die "$image is not a local batch factory image"
 [[ $profile == haiku-pilot-v1 ]] || die "the image runs $profile, not haiku-pilot-v1"
-# A project that runs another image holds another factory's volumes, which this image must never start on.
+# This image must never start on another factory's volumes. A container on this image has started on them already.
 city=$("${docker[@]}" ps -aq --filter "label=com.docker.compose.project=$project" \
     --filter label=com.docker.compose.service=city) || die 'cannot list the containers of this project'
 for container in $city; do
     [[ $("${docker[@]}" container inspect --format '{{.Image}}' "$container") == "$image" ]] ||
-        die "project $project already has a container on another image"
+        die "project $project already has a container on another image; see \"Restart and recreate\" in PILOT_RUNBOOK.md"
 done
+# `down` removes the container and keeps the volumes, so the volumes themselves must show whose they are.
+volumes=$("${docker[@]}" volume ls --format '{{.Name}}') || die 'cannot list the Docker volumes'
+kept=()
+for volume in city-data city-home; do
+    ! grep -Fxq -- "${project}_$volume" <<<"$volumes" || kept+=("${project}_$volume")
+done
+[[ ${#kept[@]} -ne 1 ]] || die "project $project has only one of its two volumes, ${kept[0]}"
+if [[ ${#kept[@]} -eq 2 && -z $city ]]; then
+    owner=$("${docker[@]}" run --rm --pull never --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges:true \
+        --mount "type=volume,source=${project}_city-data,target=/factory,volume-nocopy,readonly" \
+        --entrypoint python3 "$image" -I -c "$whose" /factory) || die "cannot read the volume ${project}_city-data"
+    [[ $owner == haiku || $owner == unused ]] || die "the volumes of project $project are not from a Haiku factory"
+fi
 
 # A shell variable, not exported: only the compose call below has it in its environment.
 token=$(security find-generic-password -a "$USER" -s "$service" -w 2>/dev/null) ||
@@ -59,7 +88,10 @@ unset token
 cat <<MESSAGE
 Started $project on $image with the Claude login.
 - The login is part of this container. It survives a stop, start or restart.
-- Any other command that recreates the container (a plain "docker compose up", or up after down) drops the login:
-  workers then show "Not logged in" and do nothing until their time limit. Run this script again to restore it.
+- Any other command that recreates the container drops the login: workers then show "Not logged in" and do
+  nothing until their time limit. After a "down" (without --volumes), run this script again.
+- A plain "docker compose up" also moves this project to the default image. Remove that container, keeping its volumes,
+  then run this script again:
+    docker --context $context compose -p $project down
 - Workers, and anyone who can run "docker inspect" here, can read the login until the container is removed.
 MESSAGE
