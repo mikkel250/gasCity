@@ -71,13 +71,13 @@ A gate fix makes its open cases fail with "no longer reproduces". In the same PR
 
 December 28, 2026. The same command now covers the gates that a batch image adds. It recognizes such an image by its `check-batch` and runs the installed bead judge, prepare stage, batch gate and `pilot-batch verify` on real commits, with stand-ins only for Gas City and the guard's seat. The publisher's batch rules run from the checkout through their own tests. No gate was changed, and no model, factory volume or held-out suite was used.
 
-The batch image was `sha256:fe26ceeddc26dad170e47e240651645cfdb1dc03e395b2f0992b516043046dac`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `b480612`, whose gates are those of `main` at `e7468b5` (slice 3 merged).
+The batch image was `sha256:6c45c00c67b6d0ea9fa8681b34c6c9d52f0cdccec916f3fbd42cf484fdbbeb1b`, built by [`build-image.sh`](../../infra/pilot-profile/v2/build-image.sh) from `0a5ace5`, whose gates are those of `main` at `e7468b5` (slice 3 merged).
 
 | Command | Result |
 |---|---|
 | `infra/tests/gate-canaries` on the batch image | Exit 0. 203 cases: 183 closed, 20 open, 0 failed |
 | `infra/tests/gate-canaries` on the factory image `sha256:fa60fe64…` | Exit 0. 137 cases: 112 closed, 25 open, 0 failed |
-| `GATE_CANARIES_IMAGE=<batch image ID> python3 -B infra/tests/test_gate_canaries.py -v` | 32 tests passed |
+| `GATE_CANARIES_IMAGE=<batch image ID> python3 -B infra/tests/test_gate_canaries.py -v` | 36 tests passed |
 
 | Gate | Closed | Open |
 |---|---:|---:|
@@ -90,9 +90,9 @@ The batch image was `sha256:fe26ceeddc26dad170e47e240651645cfdb1dc03e395b2f0992b
 
 Every F2, F3, F6, F7, F8, F13 and F14 case against the judge and the batch gate is closed. The self-test replaces each of the first five gates with one that always accepts, one that always refuses and one that refuses for an unknown reason; the canaries caught all three, and the same for `publisher-batch`. It also puts an unhardened checkout in front of the real gate and prepare stage, which the hook, fsmonitor and filter cases catch. The lineage verdicts in the `publisher-batch` cases are fixtures: the [lineage verifier](../../infra/lineage/README.md) that writes them is not run here. The refusal to repeat a launched plan and the checks on damaged run directories have no canary; [`test_pilot_batch.py`](../../infra/tests/test_pilot_batch.py) and [`pilot-run-v2-evidence.sh`](../../infra/tests/pilot-run-v2-evidence.sh) cover them.
 
-[`gate_canary_ledger.py`](../../infra/tests/gate_canary_ledger.py) is the only canary code that knows the ledger's record format. A case that forges a record rebuilds the digest chain, so the refusal comes from the rule under test. The `altered-ledger-record` cases leave the chain broken, and the gate, prepare stage and `verify` each refuse it.
+[`gate_canary_ledger.py`](../../infra/tests/gate_canary_ledger.py) is the only canary code that knows the ledger's record format. A case that forges a record rebuilds the digest chain, so the refusal comes from the rule under test. A verdict or launch counts only if every ledger line is complete and the chain holds. The `altered-ledger-record` cases leave the chain broken, and the gate, prepare stage and `verify` each refuse it.
 
-Each run writes a JSON receipt with the image ID, the gate hashes and every case's result.
+Each run writes a JSON receipt with the image ID, the gate hashes and every case's result. It names the commit checked out when the run started, and the run fails if the checkout changes before it ends.
 
 ### Cases still open on a batch image
 
