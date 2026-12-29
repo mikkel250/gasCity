@@ -42,16 +42,17 @@ You may release dispatch, run `pilot-run launch`, and run pilot and benchmark wo
 
 Cursor's included allowance has two pools: Cursor's own (`primary` in `provider-failover-state.json`), which Auto and Composer use, and the third-party "other models" pool (`secondary`), which the owner also uses for his own work. Once `primary` runs out, Auto picks third-party models itself and drains `secondary` at a rate we don't control.
 
-**Which model to use through Cursor for factory development (owner, December 29, 2026):**
+**Which model to use for factory development runs (owner, December 29, 2026):**
 
 1. Composer (`composer-pilot-v2`) while Cursor's own pool has quota.
-2. GPT-6 Luna by name, never a `-fast` variant, once Cursor's own pool has hit its limit and the third-party pool still has quota. Naming the cheapest model controls how fast that pool is used.
+2. GPT-6 Luna through Cursor, by name and never a `-fast` variant, once Cursor's own pool has hit its limit. Use up the third-party pool this way: naming the cheapest model controls how fast it goes.
 3. Auto (`auto-pilot-v1`) only once both pools have hit their limits.
-4. `haiku-pilot-v1` if Cursor refuses Auto too.
+4. GPT-6 Luna through the owner's Codex subscription once Auto hits its limit too.
+5. `haiku-pilot-v1` if Codex is also out.
 
 Check both pools before each new run. Never change the model or provider inside a run or batch. If Cursor stops one partway, record it as blocked and restart the work as a new run on the next model in this order that has quota (`--trial` with the reason, since it repeats a launched plan).
 
-The Luna profile isn't built yet; the owner has approved it. Until it is merged and qualified, use Haiku in its place.
+Neither Luna profile (Cursor or Codex) is built yet; the owner has approved both. Until each is merged and qualified, use Haiku in its place. Luna on Codex shares its quota with Astra's reviews and the owner's own work, so check both Codex accounts first.
 
 ## Git and pull requests
 
