@@ -40,6 +40,18 @@ covered=("$tools"/{batch-stage,pilot-run,pilot-batch,verification.sh,cursor-guar
 while IFS= read -r -d '' file; do
     covered+=("$file")
 done < <(find /opt/factory/bead_judge /opt/factory/planner -type f -print0)
+# The Haiku image launches its workers through the guard's second name; the Composer image has no such file.
+guard=$(jq -er .provider.command /opt/factory/profiles/active.json)
+case "$(jq -er .name /opt/factory/profiles/active.json)" in
+    composer-pilot-v2) [[ $guard == "$tools/cursor-guard" && ! -e $tools/claude-guard ]] || fail "unexpected guard for Composer" ;;
+    haiku-pilot-v1)
+        [[ $guard == "$tools/claude-guard" ]] || fail "unexpected guard for Haiku"
+        cmp -s -- "$guard" "$tools/cursor-guard" || fail "claude-guard is not the guard"
+        covered+=("$guard") ;;
+    *) fail "unknown active profile" ;;
+esac
+# Where the city routes its workers.
+covered+=("$city"/city.toml "$city"/agents/pilot-{test-author,implementer}/agent.toml)
 [[ ${#covered[@]} -ge 30 ]] || fail "expected the launcher, gates, six formulas and the judging module, found ${#covered[@]} files"
 for file in "${covered[@]}"; do
     [[ $'\n'$(printf '%s\n' "${listed[@]}")$'\n' == *$'\n'"$file"$'\n'* ]] || fail "config_hash does not list $file"
@@ -63,6 +75,10 @@ rm /opt/factory/planner/link.py
 mv "$tools/batch-stage" /tmp/batch-stage
 ! config_hash >/dev/null 2>&1 || fail "a missing batch-stage was not refused"
 mv /tmp/batch-stage "$tools/batch-stage"
+mv "$guard" /tmp/guard
+! config_hash >/dev/null 2>&1 || fail "a missing guard was not refused"
+mv /tmp/guard "$guard"
+[[ $(config_hash) == "$before" ]] || fail "restoring the guard did not restore config_sha256"
 
 # Control: the retired v1 profile is a record, not an input.
 printf '\n' >> /opt/factory/profiles/composer-pilot-v1.json
