@@ -24,6 +24,8 @@ with mock.patch.object(sys, 'path', [str(ROOT / 'infra'), *sys.path]):
 MAIN = 'package main\n\nimport "fmt"\n\nfunc main() { fmt.Println("synthetic") }\n'
 TEST = 'package main\n\nimport "testing"\n\nfunc TestSynthetic(t *testing.T) {}\n'
 FAKE = 'ghp_' + 'Y8xuVk2a9fZ0' * 3
+# Shaped like a GitHub token, but made of words, which the publisher's opaque-string rule allows.
+WORDY_TOKEN = 'ghp_' + 'catalogRecordsReaderServiceProductio'
 REAL_SANDBOX = pub.sandbox
 
 
@@ -131,7 +133,7 @@ class Fixture(unittest.TestCase):
         if path.startswith(fork + '/rulesets/'):
             return self.rulesets.get(int(path.removeprefix(fork + '/rulesets/')))
         if path.startswith(upstream + '/pulls?'):
-            head = path.removeprefix(upstream + '/pulls?head=').removesuffix('&base=main&state=all&per_page=100')
+            head = path.removeprefix(upstream + '/pulls?head=').removesuffix('&state=all&per_page=100')
             self.assertRegex(head, rf'^{pub.ACTOR}:[A-Za-z0-9-]+$')
             opened = [dict(number=42) for post in self.posts if post['head'] == head]
             return opened if self.listed is None else self.listed
@@ -145,7 +147,8 @@ class Fixture(unittest.TestCase):
         if path == upstream + '/pulls/42':
             branch = self.posts[0]['head'].split(':')[1]
             head = self.git('--git-dir', self.fork, 'rev-parse', 'refs/heads/' + branch)
-            return dict(number=42, state='open', merged=False, auto_merge=None, maintainer_can_modify=False,
+            return dict(number=42, title=self.posts[0].get('title'), body=self.posts[0].get('body'),
+                        state='open', merged=False, auto_merge=None, maintainer_can_modify=False,
                         user=self.account, base=dict(ref='main', sha=self.base, repo=dict(id=self.target.upstream_id)),
                         head=dict(ref=branch, sha=self.base if self.wrong_head else head,
                                   repo=dict(id=self.target.fork_id))) | self.pr_readback
@@ -800,7 +803,7 @@ class CatalogTests(CatalogFixture):
         closed = dict(pr_readback=dict(state='closed'))
         for name, sha, opened, changes, reason in (
                 ('the earlier run opened no PR', candidate, False, {}, 'branch_exists'),
-                ('the PR list is unreadable', candidate, True, dict(listed=dict(number=42)), 'branch_exists'),
+                ('the PR list is unreadable', candidate, True, dict(listed=dict(number=42)), 'pr_history_unverified'),
                 ('the branch is another commit', self.base, True, {}, 'head_mismatch'),
                 ('the PR was closed', candidate, True, closed, 'pr_mismatch'),
                 ('the PR was merged', candidate, True, dict(pr_readback=dict(merged=True)), 'pr_mismatch'),
@@ -822,6 +825,73 @@ class CatalogTests(CatalogFixture):
                 self.assertNotIn('url', result)
                 # The receipt says the branch was there before this run, once the publisher has looked at it.
                 self.assertIs(result.get('existing', False), reason in ('branch_exists', 'head_mismatch', 'pr_mismatch'))
+
+    def test_published_batch_whose_branch_was_removed_is_never_published_again(self):
+        first = self.run_batch(publish=True)
+        self.assertEqual((first['reason'], first['state']), ('pass', 'open_pr'), first)
+        self.git('--git-dir', self.fork, 'update-ref', '-d', 'refs/heads/' + first['branch'])
+        refs = self.fork_refs()
+        self.assertNotIn(first['branch'], refs)
+        for name, listed, reason in (('one earlier PR', None, 'already_published'),
+                                     ('two earlier PRs', [dict(number=42), dict(number=43)], 'already_published'),
+                                     ('unreadable history', dict(number=42), 'pr_history_unverified')):
+            with self.subTest(name=name), mock.patch.object(self, 'listed', listed), \
+                    mock.patch.object(pub, 'run_push') as push:
+                self.api.reset_mock()
+                result = self.run_batch(publish=True)
+                self.assertEqual((result['reason'], result['state']), (reason, 'not_published'), result)
+                push.assert_not_called()
+                self.assertEqual((len(self.posts), self.fork_refs()), (1, refs))
+                self.assertFalse([call for call in self.api.call_args_list if call.args[2:] or call.kwargs])
+
+    def test_second_run_must_describe_the_pr_that_exists(self):
+        first = self.run_batch(publish=True)
+        self.assertEqual((first['reason'], first['state']), ('pass', 'open_pr'), first)
+        body = self.posts[0]['body']
+        same, other = ('pass', 'open_pr'), ('provenance_mismatch', 'not_published')
+        for name, options, readback, expected in (
+                ('CRLF newlines', {}, dict(body=body.replace('\n', '\r\n')), same),
+                ('final newline dropped', {}, dict(body=body.strip()), same),
+                ('text edited and added', {}, dict(body='Reviewed on Monday.\n\n' + body.replace(
+                    'The owner reviews and merges.', 'Merging tomorrow.') + '\n## Summary by an app\n\n- New: b1.go\n'), same),
+                ('another run ID', dict(run_id='run-2'), {}, other),
+                ('another profile', dict(chain=dict(profile='catalog-batch-v2')), {}, other),
+                ('another config', dict(chain=dict(config_sha256='d' * 64)), {}, other),
+                ('base allowed to pass', dict(extra=['--expect-base-pass']), {}, other),
+                ('title names another run', {}, dict(title='Catalog batch run-2'), other),
+                ('a provenance line removed', {}, dict(body=body.replace('- Run: `run-1`\n', '')), other),
+                ('a second run line', {}, dict(body=body + '- Run: `run-2`\n'), other),
+                ('a bead row changed', {}, dict(body=body.replace(self.commits[0]['commit'], '1' * 40)), other),
+                ('no body', {}, dict(body=None), other)):
+            with self.subTest(name=name), mock.patch.object(self, 'pr_readback', readback), \
+                    mock.patch.object(pub, 'run_push') as push:
+                result = self.run_batch(*options.pop('extra', ()), publish=True, **options)
+                self.assertEqual((result['reason'], result['state'], result['existing']), (*expected, True), result)
+                self.assertEqual('url' in result, expected == same)
+                push.assert_not_called()
+                self.assertEqual(len(self.posts), 1)
+
+    def test_operator_names_are_scanned_before_they_are_recorded(self):
+        def scan(inputs, allowed):
+            if any(pub.secret_rules.finding(data, allowed) for data in inputs):
+                raise pub.Refused('secret_found')
+            return len(inputs)
+
+        self.scan.side_effect = scan
+        self.assertEqual(self.run_batch()['reason'], 'pass')
+        inputs = self.scan.call_args.args[0]
+        for name in (b'run-1', b'catalog-batch-v1', b'B1', b'B5'):
+            self.assertIn(name, inputs)
+        self.oracle.reset_mock()
+        secret = synthetic('operator metadata')[:40]
+        for options in (dict(run_id=secret), dict(chain=dict(profile=secret))):
+            with self.subTest(option=list(options)):
+                result = self.run_batch(publish=True, **options)
+                self.assertEqual((result['reason'], result['state']), ('secret_found', 'not_published'), result)
+                self.assertNotIn(secret, json.dumps(result))
+                self.oracle.assert_not_called()
+                self.api.assert_not_called()
+                self.token.assert_not_called()
 
     def test_unprovisioned_fork_refuses_publication_before_any_credential(self):
         self.assertIsNone(pub.CATALOG.fork_id)  # Recorded by the owner once the fork exists.
@@ -1495,6 +1565,13 @@ func init() {
         with mock.patch.object(pub, 'sandbox', wraps=pub.sandbox) as sandbox:
             self.refused_batch('integration_failed')
         self.assertEqual(sandbox.call_args.args[-1], 'list_tests')
+
+    def test_token_as_the_run_id_is_refused_and_not_echoed(self):
+        # The publisher's own rules pass this one, so the pinned Gitleaks must see the run ID.
+        self.assertIsNone(pub.secret_rules.finding(WORDY_TOKEN.encode()))
+        result = self.run_batch('--expect-base-pass', run_id=WORDY_TOKEN)
+        self.assertEqual((result['reason'], result['state']), ('secret_found', 'not_published'), result)
+        self.assertNotIn(WORDY_TOKEN, json.dumps(result))
 
     def test_opaque_string_in_an_earlier_commit_is_refused(self):
         # Gitleaks passes a bare random hex string; the publisher's rule refuses it, even once removed.
