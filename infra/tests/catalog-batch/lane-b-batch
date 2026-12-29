@@ -1073,7 +1073,7 @@ class Rehearsal:
         self.x('sh', '-ec', '''cp "$1" /tmp/lane-b/manifest.kept
                jq '.trial = null' /tmp/lane-b/manifest.kept > "$1"''', '_', f'{directory}/manifest.json')
         try:
-            self.launch_refused('a replay that lost its trial', f'was already launched by {source}', run)
+            self.launch_refused('a replay that lost its trial', 'the manifest has no trial reason', run)
         finally:
             self.x('sh', '-ec', 'cat /tmp/lane-b/manifest.kept > "$1"', '_', f'{directory}/manifest.json')
         kept.append(beside)
