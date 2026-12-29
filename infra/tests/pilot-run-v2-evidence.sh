@@ -224,7 +224,8 @@ printf '[filter "worker"]\n\tsmudge = %s\n' "$scratch/bin/smudge" | cat /tmp/con
 label='the control for a planted filter'
 python3 -I /opt/factory/pilot-workflow/pilot-batch git -C "$repo" archive "$base" > "$scratch/base.tar"
 [[ -e $scratch/ran ]] || problem "$label: it did not run"
-! tar -tf "$scratch/base.tar" | grep -qx main_test.go || problem "$label: the attributes hid no file"
+archived=$(tar -tf "$scratch/base.tar")
+[[ -n $archived ]] && ! grep -qx main_test.go <<<"$archived" || problem "$label: the attributes hid no file"
 rm -f "$scratch/ran"
 label='prepare beside a worker that plants a filter and hides a file'
 try 0 run- "${prepare[@]}"
