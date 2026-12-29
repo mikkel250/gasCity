@@ -225,7 +225,9 @@ class PlannerRunnerTests(unittest.TestCase):
         good = json.dumps(catalog_plan())
         for name, model, reported in (('composer-pilot-v2', 'composer-2.5', 'Composer 2.5'),
                                       ('haiku-pilot-v1', 'composer-2.5', 'Composer 2.5'),
-                                      ('auto-pilot-v1', 'auto', 'Auto')):
+                                      ('auto-pilot-v1', 'auto', 'Auto'),
+                                      ('luna-pilot-v1', 'gpt-6-luna-medium', 'GPT-6 Luna Medium'),
+                                      ('luna-pilot-v1', 'gpt-6-luna-medium', 'gpt-6-luna-medium')):
             with self.subTest(name):
                 shutil.rmtree(self.output, ignore_errors=True)
                 self.commands.clear()
@@ -273,6 +275,10 @@ class PlannerRunnerTests(unittest.TestCase):
             ('Composer profile that plans on Auto', planner('auto', 'composer-pilot-v2'), 0),
             ('Haiku profile that plans on Auto', planner('auto', 'haiku-pilot-v1'), 0),
             ('Auto profile that plans on Composer', planner('composer-2.5', 'auto-pilot-v1'), 0),
+            ('Luna profile that plans on Composer', planner('composer-2.5', 'luna-pilot-v1'), 0),
+            ('Luna profile at another effort', planner('gpt-6-luna-high', 'luna-pilot-v1'), 0),
+            ('Luna profile on the fast variant', planner('gpt-6-luna-medium-fast', 'luna-pilot-v1'), 0),
+            ('Composer profile that plans on Luna', planner('gpt-6-luna-medium', 'composer-pilot-v2'), 0),
         ):
             with self.subTest(case):
                 shutil.rmtree(self.output, ignore_errors=True)
@@ -284,6 +290,21 @@ class PlannerRunnerTests(unittest.TestCase):
                 self.assertEqual([command[-1] for command in self.commands], [runner.PROFILE])
                 if status_of_read:
                     self.assertIn('--image must be a batch factory image', record['detail'])
+
+    def test_each_named_model_refuses_every_other_reported_name(self):
+        good = json.dumps(catalog_plan())
+        for profile, others in (
+            ('luna-pilot-v1', ('GPT-6 Luna', 'gpt-6-luna', 'GPT-6 Luna High', 'GPT-6 Luna Medium Fast',
+                               'gpt-6-luna-medium-fast', 'Composer 2.5', 'composer-2.5', 'Auto')),
+            ('composer-pilot-v2', ('GPT-6 Luna Medium', 'gpt-6-luna-medium')),
+        ):
+            self.profile = profile_text(profile)
+            for reported in others:
+                with self.subTest(profile=profile, reported=reported):
+                    shutil.rmtree(self.output, ignore_errors=True)
+                    status, record = self.plan([stream(good, model=reported)])
+                    self.assertEqual((status, record['reason'], len(record['attempts'])), (2, 'model_mismatch', 1))
+                    self.assertFalse((self.output / 'plan.json').exists())
 
     def test_auto_accepts_any_one_reported_name(self):
         good = json.dumps(catalog_plan())
@@ -955,6 +976,7 @@ class PlannerRunnerDockerTests(unittest.TestCase):
     def setUpClass(cls):
         cls.image = cls.build_image('composer-pilot-v2')
         cls.auto_image = cls.build_image('auto-pilot-v1')
+        cls.luna_image = cls.build_image('luna-pilot-v1')
         # Docker assigns the volume ID, so no argument can select an existing volume. Tests don't delete
         # volumes: this one holds only the fake CLI's script and is left for the operator.
         cls.volume = subprocess.check_output(['docker', 'volume', 'create'], text=True, timeout=60).strip()
@@ -1058,6 +1080,13 @@ class PlannerRunnerDockerTests(unittest.TestCase):
         self.assertEqual(self.seen()['arguments'][3:5], ['--model', 'auto'])
         # The profile read lifts the tmpfs over /opt/factory; the model call keeps it.
         self.assertEqual(self.seen()['opt_factory'], [])
+
+    def test_luna_profile_image_is_asked_for_luna(self):
+        status, record = self.plan({'model': 'GPT-6 Luna Medium', 'text': json.dumps(catalog_plan())},
+                                   image=self.luna_image)
+        self.assertEqual((status, record['outcome'], record['profile'], record['requested_model']),
+                         (0, 'ready', 'luna-pilot-v1', 'gpt-6-luna-medium'), self.stderr)
+        self.assertEqual(self.seen()['arguments'][3:5], ['--model', 'gpt-6-luna-medium'])
 
     def test_blocked_plan(self):
         status, record = self.plan({'text': json.dumps(blocked_plan())}, {'text': json.dumps(catalog_plan())})

@@ -218,9 +218,10 @@ class BatchTelemetryTest(unittest.TestCase):
         data['requested_models']['green'] = 'claude-haiku-5-5'
         self.refusal(self.cli('validate', self.save(data)), 'requested_models disagree with the profile')
 
-    def test_validate_accepts_composer_v2_and_auto_profile_pins(self):
+    def test_validate_accepts_composer_v2_auto_and_luna_profile_pins(self):
         for profile, model, other in (('composer-pilot-v2', 'composer-2.5', 'auto'),
-                                      ('auto-pilot-v1', 'auto', 'composer-2.5')):
+                                      ('auto-pilot-v1', 'auto', 'composer-2.5'),
+                                      ('luna-pilot-v1', 'gpt-6-luna-medium', 'composer-2.5')):
             data = json.loads(self.clean.read_text())
             data['profile'] = profile
             for row in data['ledger']:

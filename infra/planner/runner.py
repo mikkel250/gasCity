@@ -30,11 +30,15 @@ HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
+LUNA_MODEL = 'gpt-6-luna-medium'
 # The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
 # With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
-PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'haiku-pilot-v1': MODEL}
-# The CLI's init event reports the display name, not the requested slug.
-REPORTED_MODELS = frozenset({'Composer 2.5', MODEL})
+PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'luna-pilot-v1': LUNA_MODEL,
+                  'haiku-pilot-v1': MODEL}
+# The names accepted in the CLI's report, by requested model: the display name its init event gives, or the slug.
+# Luna's display name is the one in the CLI's model list; no live call has confirmed the init event's.
+REPORTED_MODELS = {MODEL: frozenset({'Composer 2.5', MODEL}),
+                   LUNA_MODEL: frozenset({'GPT-6 Luna Medium', LUNA_MODEL})}
 CLI = '/opt/cursor-agent/cursor-agent'
 PROFILE = '/opt/factory/profiles/active.json'
 CONTAINER_UID = 10001
@@ -394,7 +398,7 @@ def judge_call(stream, status, model):
     if len(set(map(repr, models))) > 1:
         raise Refused('model_mismatch', f'the CLI reported several models: {models!r:.200}')
     if models and (not isinstance(models[0], str) or not models[0].strip()
-                   or (model != 'auto' and models[0] not in REPORTED_MODELS)):
+                   or (model != 'auto' and models[0] not in REPORTED_MODELS[model])):
         raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {model}')
     if status:
         raise Refused('cli_failed', f'the CLI exited with status {status}')

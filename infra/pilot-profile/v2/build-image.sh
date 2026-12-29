@@ -2,11 +2,13 @@
 # Build the batch factory image from one commit of this repository, offline.
 #   infra/pilot-profile/v2/build-image.sh TAG [COMMIT]
 #   infra/pilot-profile/v2/build-image.sh --auto TAG [COMMIT]
+#   infra/pilot-profile/v2/build-image.sh --luna TAG [COMMIT]
 #   infra/pilot-profile/v2/build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]
 # It adds whole files from COMMIT (default HEAD) to the pinned Option C image, then checks that
 # the image holds exactly those bytes, root-owned and not writable by workers. Prints the image ID.
 # The image runs composer-pilot-v2. With --auto it runs auto-pilot-v1 instead: the same files
-# and a city that asks Cursor for Auto. With --haiku it runs haiku-pilot-v1 instead: the same files,
+# and a city that asks Cursor for Auto. With --luna it runs luna-pilot-v1: the Auto city with GPT-6 Luna
+# named instead. With --haiku it runs haiku-pilot-v1 instead: the same files,
 # the guard under a second name, a city that routes the two workers to Claude, and the Claude
 # Code CLI copied from CLAUDE_IMAGE (a local build of the factory-claude target of infra/Dockerfile)
 # and checked against the pin in infra/install-tools.sh.
@@ -17,9 +19,9 @@ base_id=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
 fail() { printf 'build-image: %s\n' "$*" >&2; exit 1; }
 
 profile=composer-pilot-v2 claude_image=''
-if [[ ${1:-} == --auto ]]; then
-    [[ $# == 2 || $# == 3 ]] || fail "usage: build-image.sh --auto TAG [COMMIT]"
-    profile=auto-pilot-v1
+if [[ ${1:-} == --auto || ${1:-} == --luna ]]; then
+    [[ $# == 2 || $# == 3 ]] || fail "usage: build-image.sh $1 TAG [COMMIT]"
+    profile=${1#--}-pilot-v1
     shift
 elif [[ ${1:-} == --haiku ]]; then
     [[ $# == 3 || $# == 4 ]] || fail "usage: build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]"
@@ -27,10 +29,10 @@ elif [[ ${1:-} == --haiku ]]; then
     profile=haiku-pilot-v1 claude_image=$2
     shift 2
 fi
-[[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh [--auto | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
+[[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh [--auto | --luna | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
 # An empty TAG is an empty argument, and one that starts with "-" is a second or unknown option.
 [[ -n $1 && $1 != -* && $claude_image != -* ]] ||
-    fail "usage: build-image.sh [--auto | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
+    fail "usage: build-image.sh [--auto | --luna | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
 tag=$1
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 commit=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
@@ -79,11 +81,21 @@ done
 install -d -m 0755 "$context/factory/profiles"
 install -m 0644 "profiles/$profile.json" "$context/factory/profiles/active.json"
 dockerfile=Dockerfile added_layers=1
-if [[ $profile == auto-pilot-v1 ]]; then
+if [[ $profile == auto-pilot-v1 || $profile == luna-pilot-v1 ]]; then
     put 0644 city-template "$v2/auto/city.toml"
     for role in pilot-test-author pilot-implementer cursor-smoke; do
         put 0644 "city-template/agents/$role" "$v2/auto/agents/$role/agent.toml"
     done
+fi
+# The Luna city is the Auto city with the model named; the image check below covers the rewritten bytes.
+if [[ $profile == luna-pilot-v1 ]]; then
+    for file in "$context"/factory/city-template/{city.toml,agents/*/agent.toml}; do
+        sed -e 's/model = "auto"/model = "gpt-6-luna-medium"/' \
+            -e 's/auto-pilot-v1\. Cursor picks the model\./luna-pilot-v1./' -e 's/Cursor Auto/GPT-6 Luna/' \
+            "$file" > "$context/rewritten"
+        cat "$context/rewritten" > "$file"
+    done
+    rm "$context/rewritten"
 fi
 if [[ -n $claude_image ]]; then
     dockerfile=Dockerfile.haiku added_layers=2
