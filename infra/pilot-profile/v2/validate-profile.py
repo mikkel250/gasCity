@@ -5,8 +5,8 @@ Do not print resolved config or provider environment values on failures.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
@@ -31,6 +31,27 @@ BATCH_COUNTS = range(5, 9)
 # One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
 # list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
 REPLAY_FORMULA = 'catalog-replay'
+# The two approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
+# Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
+# defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
+# can start a subagent on another model. The "=" keeps the flag from reading the prompt as a tool name.
+ROUTES = {
+    'composer-pilot-v2': ('cursor', ['-f', '--trust'], {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
+    'haiku-pilot-v1': ('claude', ['--disallowedTools=Agent,Task,Workflow,Skill'],
+                       {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
+}
+# The flags a provider may turn a permission mode into: none for Cursor, the built-in's for Claude.
+PERMISSION_MODES = {
+    'cursor': None,
+    'claude': {'auto-edit': '--permission-mode acceptEdits', 'full-auto': '--permission-mode dontAsk',
+               'plan': '--permission-mode plan', 'unrestricted': '--dangerously-skip-permissions'},
+}
+# Claude Code ranks this variable above --effort and its settings files, so it must say the same.
+# Workers inherit the container's environment, which is also this process's.
+EFFORT_VARIABLE = 'CLAUDE_CODE_EFFORT_LEVEL'
+ENVIRONMENT = os.environ
+# The SHA-256 of the start_command Gas City 1.5.1 gives its own control-dispatcher, the same in every city.
+DISPATCHER_COMMAND = 'b3a4db081ca59a34aaa395fabaae00b2af5c1c14a59b5fc3aa994053f1c8e4c3'
 POLICY = {
     'schema_version': 2,
     'max_worker_seats': 1,
@@ -140,7 +161,7 @@ def validate():
         'name', 'provider', 'roles', 'max_active_sessions', 'skipped_orders', 'formulas', 'superpowers_revision',
     }:
         raise ValueError('invalid profile fields')
-    if not isinstance(profile['name'], str) or not re.fullmatch(r'[a-z0-9]+(-[a-z0-9]+)*-v[1-9][0-9]*', profile['name']):
+    if not isinstance(profile['name'], str) or profile['name'] not in ROUTES:
         raise ValueError('invalid profile name')
     for key, value in POLICY.items():
         require_equal(key, profile[key], value)
@@ -157,23 +178,37 @@ def validate():
     if config.get('daemon', {}).get('auto_reap_closed_bead_worktrees', False) is not False:
         raise ValueError('profile/config mismatch: auto_reap_closed_bead_worktrees must stay off')
     declared = profile['provider']
-    if not isinstance(declared, dict) or not isinstance(declared.get('name'), str):
+    if not isinstance(declared, dict):
         raise ValueError('invalid profile fields')
-    provider = json.loads(gc_output('config', 'explain', '--provider', declared['name'], '--json'))
+    # Premium speed modes must never launch, however the name is written.
+    model = declared['option_defaults']['model']
+    if not isinstance(model, str) or not model.strip() or model.strip().casefold().endswith('-fast'):
+        raise ValueError('unsupported model slug')
+    route, args, options = ROUTES[profile['name']]
+    require_equal('provider and model pair', [declared.get('name'), declared.get('args'), declared.get('option_defaults')],
+                  [route, args, options])
+    if 'effort' in options:
+        require_equal(EFFORT_VARIABLE + ' in the environment', ENVIRONMENT.get(EFFORT_VARIABLE), options['effort'])
+    provider = json.loads(gc_output('config', 'explain', '--provider', route, '--json'))
     resolved = provider['resolved']
     require_equal('provider ancestry and executable',
                   [provider['ok'], provider['builtin_ancestor'], resolved['command']],
-                  [True, declared['name'], str(TOOLS / (declared['name'] + '-guard'))])
-    if resolved['env'] or resolved['resume_command'] or resolved['permission_modes']:
+                  [True, route, str(TOOLS / (route + '-guard'))])
+    if (resolved['env'] or resolved['resume_command'] or
+            (resolved['permission_modes'] or None) != PERMISSION_MODES[route]):
         raise ValueError('profile/config mismatch: provider launch overrides')
     require_equal('provider', declared, {
         'name': provider['name'], 'builtin_ancestor': provider['builtin_ancestor'],
         **{key: resolved[key] for key in ('command', 'args', 'option_defaults')},
     })
-    model = declared['option_defaults']['model']
-    # Premium speed modes must never launch, however the name is written.
-    if not isinstance(model, str) or not model.strip() or model.strip().casefold().endswith('-fast'):
-        raise ValueError('unsupported model slug')
+    # An agent on the other approved provider (the manual cursor-smoke probe in a Claude city) must
+    # launch through that provider's guard, which refuses a provider the profile does not name.
+    for other in sorted({agent['provider'] for agent in config['agent'] if 'provider' in agent} - {route}):
+        if other not in PERMISSION_MODES:
+            raise ValueError('profile/config mismatch: an agent names an unapproved provider')
+        explained = json.loads(gc_output('config', 'explain', '--provider', other, '--json'))
+        require_equal(other + ' provider executable', [explained['ok'], explained['resolved']['command']],
+                      [True, str(TOOLS / (other + '-guard'))])
 
     def agent(name):
         matches = [a for a in config['agent'] if a['name'] == name]
@@ -192,7 +227,7 @@ def validate():
             raise ValueError(f'profile/config mismatch: {name} has unsupported agent overrides')
         require_equal(name + ' options', {'model': model}, role['option_defaults'])
         require_equal(name + ' routing', [role['provider'], role['wake_mode'], role['prompt_template']],
-                      [declared['name'], 'fresh', str(Path.cwd() / 'agents' / name / 'prompt.md')])
+                      [route, 'fresh', str(Path.cwd() / 'agents' / name / 'prompt.md')])
         roles[name] = {
             'provider': role['provider'], 'model': role['option_defaults']['model'],
             'wake_mode': role['wake_mode'], 'work_dir': role['work_dir'],
@@ -200,6 +235,21 @@ def validate():
     require_equal('profile roles', profile['roles'], roles)
     if len({role['work_dir'] for role in roles.values()}) != len(roles):
         raise ValueError('profile/config mismatch: worker seats are not distinct')
+    # Gas City adds an agent named after each provider. It has no options, so it takes the provider's, checked above.
+    # An agent's own arguments or environment could name another model as well.
+    for worker in config['agent']:
+        if worker.get('provider') == route:
+            require_equal('options of an agent on the worker provider', [{'model': model}, None, None],
+                          [worker.get('option_defaults', {'model': model}), worker.get('args'), worker.get('env')])
+    # A start_command bypasses the guard. Only Gas City's own dispatchers, which run no model, have one: the city's
+    # and, once the start script has added the rig, the pilot's.
+    dispatchers = [a for a in config['agent'] if 'start_command' in a or a['name'] == 'control-dispatcher']
+    if [a.get('dir') for a in dispatchers] not in ([], [None], [None, 'pilot']) or any(
+            [a['name'], a.get('process_names'), hashlib.sha256(str(a.get('start_command')).encode()).hexdigest()]
+            != ['control-dispatcher', ['gc'], DISPATCHER_COMMAND]
+            or a.keys() - {'name', 'description', 'dir', 'start_command', 'prompt_mode', 'process_names',
+                           'max_active_sessions'} for a in dispatchers):
+        raise ValueError('profile/config mismatch: an agent has its own start_command')
 
     # The installed formulas are the profile's and the replay formula, which takes the batch limits.
     installed = {**profile['formulas'], REPLAY_FORMULA: batch}
@@ -219,7 +269,7 @@ def validate():
     require_equal('Superpowers revision', profile['superpowers_revision'], skills)
     return {
         'profile': profile['name'], 'profile_schema_version': profile['schema_version'],
-        'profile_sha256': hashlib.sha256(raw).hexdigest(), 'provider': declared['name'],
+        'profile_sha256': hashlib.sha256(raw).hexdigest(), 'provider': route,
         'requested_model': model, 'superpowers_revision': skills,
     }
 
