@@ -17,7 +17,7 @@ On the `desktop-linux` Docker context, project `gascity-factory-auto-v1` runs se
 
 Both worker roles and the planner ask for `auto`. **Results name no model:** don't pool them with Composer or Haiku results, or cite them as evidence about any model ([Auto batch image](PILOT_RUNBOOK.md#auto-batch-image)).
 
-Compose defaults to the local image ID `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0`. It was built offline from commit `b5bb17c` (same tree as `main` at `8e70333`) on the pinned Option C image. On the factory host it is tagged `gascity-xfix-a:auto`; the tag `gascity-factory-batch:auto-pilot-v1` still names the first install's image until the export step below moves it. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
+Compose defaults to the local image ID `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0`. It was built offline from commit `b5bb17c` (same tree as `main` at `8e70333`) on the pinned Option C image. On the factory host it is tagged `gascity-factory-batch:auto-pilot-v1`; the first install's image is `gascity-factory-batch:auto-pilot-v1-f159efd8`. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
 
 SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `8e70333`:
 

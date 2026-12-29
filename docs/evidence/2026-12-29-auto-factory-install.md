@@ -8,7 +8,7 @@ The factory was first installed on image `sha256:f159efd8cd9a6fe94a0c96ba9f083dd
 
 | Item | Value |
 | --- | --- |
-| Image | `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0` (local tag on the host: `gascity-xfix-a:auto`) |
+| Image | `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0` (local tag on the host: `gascity-factory-batch:auto-pilot-v1`) |
 | Source | Commit `b5bb17c`, same tree as `main` at `8e70333`; built offline on the pinned Option C image |
 | Volumes | Created fresh for the first install and reused. Only Cursor's `auth.json` was copied from `gascity-factory-clean-v1_city-home`, volume to volume |
 | Login | `cursor-agent status`: logged in |
