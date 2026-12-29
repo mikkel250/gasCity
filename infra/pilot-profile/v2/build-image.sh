@@ -127,6 +127,9 @@ fi
    $(find "$context/factory/bead_judge" "$context/factory/planner" -type f | wc -l) ]] ||
     fail "a file of the judging module was not staged"
 
+# Checked before the build, which moves the tag: an older commit's recipe doesn't add the links.
+grep -Fxq 'COPY bin/ /usr/local/bin/' "$v2/$dockerfile" ||
+    fail "commit $commit predates the go links; build it with its own build-image.sh"
 cp "$v2/$dockerfile" "$context/Dockerfile"
 rm -rf "$context/source"
 cd "$context"
