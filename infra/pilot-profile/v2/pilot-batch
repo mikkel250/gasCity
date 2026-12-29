@@ -465,6 +465,7 @@ def accepting_run(runs, commit, tick):
     bead = record['bead']
     if bead not in run.beads:
         raise Invalid(f'{run.name} accepted {commit} for {bead!r}, which is not a bead of its plan')
+    # Raises if this ledger holds another run's records that its manifest does not account for.
     replay_of(run, records)
     return run, records, bead, accepted_chain(run, records, (bead, 'red'))
 
@@ -495,8 +496,11 @@ def replay_source(runs, commit, plan_copy, parent):
     except (batch_stage.Stopped, batch_stage.Orphaned):
         raise Invalid(f'stopped before every commit up to {commit} was judged again') from None
     if refused:
-        raise Invalid(f'the judging rules no longer accept, in {run.name}: '
-                      + ', '.join(f"{r['bead']} {r['stage']} ({r['check']})" for r in refused))
+        # One rule refusal settles it, since rerunning cannot help. Without one, nothing was decided about the tests.
+        rules = [result for result in refused if result['result'] != 'infrastructure']
+        problem = 'the judging rules no longer accept' if rules else 'the judge could not decide, rerun prepare'
+        raise Invalid(f'{problem}, in {run.name}: '
+                      + ', '.join(f"{r['bead']} {r['stage']} ({r['check']}: {r['reason']})" for r in rules or refused))
     source = {key: run.identity[key] for key in ('run', 'profile', 'config_sha256')}
     seeds = []
     for entry in chain:

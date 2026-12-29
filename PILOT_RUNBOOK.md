@@ -200,32 +200,37 @@ Workers share a user with the controller and can write the whole run directory. 
 
 ### Replay one implementation step
 
-**Built and rehearsed offline with the batch image; not installed on the current factory.** To run one bead's green step again from tests a batch already accepted, name the accepted test commit by its full ID. `report` on the batch shows it on the bead's passing red line.
+**Built and rehearsed offline with the batch image; not installed on the current factory.** To run one bead's green step again from tests a batch already accepted, name the accepted test commit by its full ID. `report` on the batch shows it on the bead's passing red line. Type the batch's run ID, the bead and that commit yourself, note them on the host, and keep the batch's `plan.json` in the current directory: they are what you check the result against.
 
 ```sh
-RUN=$(docker compose exec -T city pilot-run prepare --from-test-commit TEST_COMMIT --trial 'REASON')
+SOURCE_RUN=BATCH_RUN_ID BEAD=BEAD_ID TEST_COMMIT=FULL_COMMIT_ID
+RUN=$(docker compose exec -T city pilot-run prepare --from-test-commit "$TEST_COMMIT" --trial 'REASON')
 docker compose exec -T city pilot-run launch "$RUN" | tee "launch-$RUN.txt"   # keep this file on the host
 docker compose exec -T city pilot-run wait "$RUN" --timeout 55m
 docker compose exec -T city pilot-run report "$RUN"
 docker compose exec -T city pilot-run verify "$RUN" > "replay-$RUN.json"
 ```
 
-Workers can write the run directory here too, so compare the result with the launch snapshot you kept before you rely on it:
+Workers can write the run directory here too. One from another run can swap the prepared replay's test commit or plan before the launch, and the launch snapshot, `verify` and the result then all agree on the substitute. So compare the result with what you typed and your `plan.json`, as well as with the launch snapshot, before you rely on it:
 
 ```sh
-jq -enr --slurpfile result "replay-$RUN.json" --argjson launch "$(tail -n 1 "launch-$RUN.txt")" '
+jq -enr --arg run "$RUN" --arg source "$SOURCE_RUN" --arg bead "$BEAD" --arg commit "$TEST_COMMIT" \
+    --arg plan "$(shasum -a 256 plan.json | cut -d ' ' -f 1)" \
+    --slurpfile result "replay-$RUN.json" --argjson launch "$(tail -n 1 "launch-$RUN.txt")" '
     def bound: [.run, .base, .plan_sha256, .config_sha256, .profile];
-    ($result[0] + {}) as $r | ($launch.replay + {}) as $from |
+    def replayed: [.source_run, .bead, .test_commit];
+    ($result[0] + {}) as $r | ($launch.replay + {}) as $from | [$source, $bead, $commit] as $typed |
     if $r.kind == "replay" and ($launch | bound | all(type == "string")) and ($r | bound) == ($launch | bound)
-        and [$r.source_run, $r.bead, $r.test_commit] == [$from.source_run, $from.bead, $from.test_commit]
+        and $launch.run == $run and $launch.plan_sha256 == $plan
+        and ($r | replayed) == $typed and ($from | replayed) == $typed
     then "The replay result matches the launch"
-    else error("DO NOT USE: the replay result and the launch snapshot differ") end'
+    else error("DO NOT USE: the replay result differs from the launch snapshot, plan.json or what you typed") end'
 ```
 
 - `prepare` takes nothing but the commit. The run, bead and plan are those of the one run whose own ledger has a passing red verdict for it; the manifest names them under `replay`, and `launch` binds them in the snapshot. It prepares nothing for any other commit: an implementation commit, tests that failed the red check, an abbreviated ID, or tests whose run no longer has an accepted commit for every earlier stage. It reads every launched batch run, ledger included, to find the one source. So a damaged run directory, or a damaged ledger in any batch run, stops it until that directory is moved aside, in the order given under [Run a batch](#run-a-batch). If the source run itself is moved aside, its tests cannot be replayed.
-- Before it prepares anything it reruns the judging rules of this image on the test commit and on every accepted commit before it, so tests the current rules would refuse are refused here too. This takes about as long as `verify` on those stages.
-- The plan is the earlier run's stored plan, read once: the copy the commits were judged against becomes the new run's plan. `prepare` reruns preflight on it and renders new context packs, so the worker does not see the failed attempts of the earlier run.
-- The earlier run launched the plan, so a replay always repeats it: `--trial 'REASON'` is required, and the reason cannot be blank. Once launched, the replay counts as a launch of the plan like any other, whether it passes or fails, and the next run of the plan needs a reason too. A prepared replay blocks no other run. Before its launch its ledger must hold exactly the accepted stages it starts from; with anything more or less, the directory counts as damaged. The [failure policy](#phase-1b-batch-dispatch) still applies: a step that failed twice stops for the owner, and a replay is not a way around that. Use it when the owner asks for the trial, or to compare workers on the same tests.
+- Before it prepares anything it reruns the judging rules of this image on the test commit and on every accepted commit before it, so tests the current rules would refuse are refused here too. This takes about as long as `verify` on those stages. `the judge could not decide, rerun prepare` means that the judge timed out, could not start or gave no verdict, not that the tests were refused.
+- The plan is the earlier run's stored plan, read once: the copy the commits were judged against becomes the new run's plan. `prepare` reruns preflight on it and renders new context packs. The packs leave out the earlier run's failed attempts, but nothing stops the worker from reading them: that run's `batch/RUN/BEAD/green/*` branches and its run directory stay in the shared volume. So does an accepted implementation, so don't use a replay to compare workers on a bead that already passed: copying that commit would pass the gate.
+- The earlier run launched the plan, so a replay always repeats it: `--trial 'REASON'` is required, and the reason cannot be blank. Once launched, the replay counts as a launch of the plan like any other, whether it passes or fails, and the next run of the plan needs a reason too. A prepared replay blocks no other run. Before its launch its ledger must hold exactly the accepted stages it starts from; with anything more or less, the directory counts as damaged. The [failure policy](#phase-1b-batch-dispatch) still applies: a step that failed twice stops for the owner, and a replay is not a way around that. Use it when the owner asks for the trial, or to compare workers on the same tests of a bead that has not passed.
 - The step is the batch's own green step: the same worker role and prompt, two attempts, the same guard and the same gate, which starts the tree at the test commit and judges the commit against those tests and the plan. The new run's ledger starts with a launch, judging and verdict record for each stage the earlier run accepted up to the test commit, which is where the gate reads what the step builds on. Each names the earlier run under `source`, and no approved chain can contain such a record, even if the manifest no longer says that the run is a replay. The earlier run and its commits are not changed.
 - The replay formula (`catalog-replay`) is generated from the batch formulas' green step and is covered by `config_sha256`. The profile's `formulas` table does not list it, because it has no limits of its own: the validator names it and requires the batch's attempts and gate timeout, so allowing it changes no profile and no `profile_sha256`. The validator refuses any other formula file in the image.
 - `wait`, `status` and `report` work as for a batch. `verify` reruns the judging rules on the one accepted commit and prints a replay result: the run, the source run, the bead, the test commit and the accepted commit. **It is not an approved chain and cannot be published**: the publisher accepts only a whole batch. Exit 3 means no result.

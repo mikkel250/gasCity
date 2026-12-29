@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -24,6 +25,8 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+with mock.patch.object(sys, 'path', [str(ROOT / 'infra'), *sys.path]):
+    from publisher import catalog as publisher
 # What infra/publisher/catalog.py accepts as an approved chain: exactly these keys.
 APPROVED_KEYS = {'schema', 'base', 'plan_sha256', 'profile', 'config_sha256', 'commits'}
 JUDGE = '''
@@ -257,14 +260,35 @@ class ReplaySource(Case):
 
     def test_refuses_tests_the_judging_rules_no_longer_accept(self):
         self.judge(refuse=[self.c2_red])
-        self.refused(f'the judging rules no longer accept, in {SOURCE}: C2 red (red:tests)',
+        self.refused(f'the judging rules no longer accept, in {SOURCE}: C2 red (red:tests: a test failed)',
                      'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_tests_built_on_a_commit_the_judging_rules_no_longer_accept(self):
         self.judge(refuse=[self.c1_green])
         self.refused('the judging rules no longer accept', 'replay', self.runs, self.c2_red, self.copy())
+
+    def test_a_judge_without_a_verdict_is_not_a_rule_refusal(self):
         self.judge(silent=[self.c1_red])
-        self.refused('C1 red (infra:judge-output)', 'replay', self.runs, self.c2_red, self.copy())
+        status, out, err = self.main('replay', self.runs, self.c2_red, self.copy())
+        self.assertEqual((status, out), (3, ''), err)
+        self.assertIn(f'the judge could not decide, rerun prepare, in {SOURCE}: C1 red (infra:judge-output: '
+                      'the judge gave no verdict: IndexError)', err)
+        self.assertNotIn('no longer accept', err)
+        # A rule refusal beside it settles the matter: rerunning would not help, and only the refusal is named.
+        self.judge(silent=[self.c1_red], refuse=[self.c2_red])
+        status, _, err = self.main('replay', self.runs, self.c2_red, self.copy())
+        self.assertEqual(status, 3)
+        self.assertIn(f'the judging rules no longer accept, in {SOURCE}: C2 red (red:tests: a test failed)', err)
+        self.assertNotIn('rerun prepare', err)
+
+    def test_refuses_a_source_ledger_with_records_of_a_run_its_manifest_does_not_name(self):
+        """The source's own tests still pass the chain's rules, so only this check sees it."""
+        foreign = {'run': 'run-third', 'profile': PROFILE, 'config_sha256': OLD_CONFIG}
+        self.edit_ledger(SOURCE, lambda rows: [
+            dict(row, source=foreign) if row['attempt'] == 'ff-1' else row for row in rows])
+        self.refused(f'{SOURCE}: the ledger has records of another run, but the manifest names no replay',
+                     'replay', self.runs, self.c2_red, self.copy())
+        self.assertEqual(self.judged(), [])
 
     def test_refuses_a_commit_that_is_not_a_full_id(self):
         for commit in (self.c2_red[:12], self.c2_red.upper(), self.c2_red + '0', 'HEAD', ''):
@@ -452,14 +476,27 @@ class ReplayRun(Case):
         self.assertEqual(self.judged(), [])
 
     def test_the_result_is_not_an_approved_chain(self):
-        """The publisher takes exactly an approved chain's keys, so it refuses this."""
+        """The publisher reads it as it reads an approved chain, and refuses it."""
         self.accept()
         result = self.answer('chain', self.directory)
-        self.assertNotEqual(result.keys(), APPROVED_KEYS)
         self.assertNotIn('commits', result)
-        publisher = (ROOT / 'infra/publisher/catalog.py').read_text()
-        self.assertIn("chain.keys() != {'schema', 'base', 'plan_sha256', 'profile', 'config_sha256', 'commits'}",
-                      publisher)
+
+        def read(chain):
+            path = self.root / 'chain.json'
+            path.write_text(json.dumps(chain))
+            return publisher.approved_chain(SimpleNamespace(chain=path, plan_sha256=PLAN_SHA256),
+                                            SimpleNamespace(base=BASE), SimpleNamespace(beads=BEADS))
+
+        commits = [{'bead': bead, 'stage': stage, 'commit': sha(f'{bead} {stage}')}
+                   for bead in BEADS for stage in ('red', 'green')]
+        approved = {key: result[key] for key in ('schema', 'base', 'plan_sha256', 'profile', 'config_sha256')}
+        # Control: with these commits, an approved chain's own keys are accepted.
+        self.assertEqual(read({**approved, 'commits': commits}), {**approved, 'commits': commits})
+        # Nor would a list of commits make a replay result publishable.
+        for chain in (result, {**result, 'commits': commits}):
+            with self.assertRaises(publisher.Refused) as refused:
+                read(chain)
+            self.assertEqual(str(refused.exception), 'invalid_approval')
 
     def test_a_ledger_with_every_stage_accepted_is_still_no_approved_chain(self):
         """A replay of the last step has a pass for every stage, five of them under another run's gate."""
@@ -595,26 +632,66 @@ class ReplayRun(Case):
             '2026-12-27T10:00:00Z to 2026-12-27T10:01:00Z',
             'Accepted 1 of 1 stages; 1 failed attempts; 0 without a verdict; 3 launches; 0 refused launches'])
 
-    def test_the_runbook_check_compares_the_result_with_the_launch(self):
-        """The command an operator pastes, on sample files."""
-        text = (ROOT / 'PILOT_RUNBOOK.md').read_text()
-        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:] if part.startswith('jq -enr --slurpfile')]
-        self.accept()
-        result = self.answer('chain', self.directory)
+    def launch_snapshot(self):
+        """What pilot-run launch prints of the run, as far as the runbook reads it."""
         manifest = json.loads((self.directory / 'manifest.json').read_text())
-        launch = {key: manifest[key] for key in ('run', 'base', 'plan_sha256', 'profile', 'config_sha256', 'replay')}
+        return {key: manifest[key] for key in ('run', 'base', 'plan_sha256', 'profile', 'config_sha256', 'replay')}
 
-        def compared(result=result, launch=launch):
-            (self.root / f'replay-{REPLAY}.json').write_text(json.dumps(result))
-            (self.root / f'launch-{REPLAY}.txt').write_text(f'Launch snapshot:\n{json.dumps(launch)}\n')
-            done = subprocess.run(['/bin/bash', '-c', block], cwd=self.root, env={**os.environ, 'RUN': REPLAY},
+    def compared(self, result, launch, **typed):
+        """Paste the runbook's command after what the operator typed, in each shell. True if it accepts the result."""
+        text = (ROOT / 'PILOT_RUNBOOK.md').read_text()
+        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:]
+                  if 'The replay result matches the launch' in part]
+        typed = {'RUN': REPLAY, 'SOURCE_RUN': SOURCE, 'BEAD': 'C2', 'TEST_COMMIT': self.c2_red, **typed}
+        (self.root / 'plan.json').write_bytes(PLAN)  # The operator's own copy.
+        (self.root / f'replay-{REPLAY}.json').write_text(json.dumps(result))
+        (self.root / f'launch-{REPLAY}.txt').write_text(f'Launch snapshot:\n{json.dumps(launch)}\n')
+        answers = set()
+        for shell in (['/bin/bash'], *([[zsh, '-f']] if (zsh := shutil.which('zsh')) else [])):
+            done = subprocess.run([*shell, '-c', block], cwd=self.root, env={**os.environ, **typed},
                                   capture_output=True, text=True, timeout=30)
-            return done.returncode == 0 and done.stdout == 'The replay result matches the launch\n'
+            accepted = done.returncode == 0 and done.stdout == 'The replay result matches the launch\n'
+            if not accepted:  # Refused by the comparison, not by a command that does not run.
+                self.assertIn('DO NOT USE', done.stderr, shell)
+            answers.add(accepted)
+        answer, = answers
+        return answer
 
-        self.assertTrue(compared())
+    def test_the_runbook_check_compares_the_result_with_what_the_operator_typed(self):
+        """The command an operator pastes, on sample files."""
+        self.accept()
+        result, launch = self.answer('chain', self.directory), self.launch_snapshot()
+        self.assertTrue(self.compared(result, launch))
         for key in ('run', 'base', 'plan_sha256', 'profile', 'config_sha256', 'source_run', 'bead', 'test_commit', 'kind'):
-            self.assertFalse(compared({**result, key: 'changed'}), key)
-        self.assertFalse(compared({}, {}))
+            self.assertFalse(self.compared({**result, key: 'changed'}, launch), key)
+        # Another ID in the result and the snapshot alike, as after a swap before the launch.
+        for key, value in (('source_run', 'run-third'), ('bead', 'C1'), ('test_commit', sha('weaker tests'))):
+            self.assertFalse(self.compared({**result, key: value},
+                                           {**launch, 'replay': {**launch['replay'], key: value}}), key)
+        other = 'e' * 64
+        self.assertFalse(self.compared({**result, 'plan_sha256': other}, {**launch, 'plan_sha256': other}))
+        self.assertFalse(self.compared({**result, 'run': 'run-other'}, {**launch, 'run': 'run-other'}))
+        # The snapshot must agree too, and nothing typed may be missing.
+        for key in ('source_run', 'bead', 'test_commit'):
+            self.assertFalse(self.compared(result, {**launch, 'replay': {**launch['replay'], key: 'changed'}}), key)
+        for name in ('SOURCE_RUN', 'BEAD', 'TEST_COMMIT'):
+            self.assertFalse(self.compared(result, launch, **{name: ''}), name)
+        self.assertFalse(self.compared({}, {}))
+
+    def test_tests_swapped_before_the_launch_show_in_the_result(self):
+        """Nothing in the container can tell: a commit, its records and the manifest all change together. The result
+        names the test commit that was used, so the operator's own ID refuses it."""
+        other = sha('weaker tests')
+        self.edit_manifest(lambda manifest: manifest['replay'].update(test_commit=other))
+        self.edit_ledger(REPLAY, lambda rows: [
+            {key: other if value == self.c2_red else value for key, value in row.items()} for row in rows])
+        self.dispatch(REPLAY)
+        launch = self.launch_snapshot()
+        self.accept(parent=other)
+        result = self.answer('verify', self.directory)
+        self.assertEqual((result['test_commit'], self.judged()[-1]['--test-commit']), (other, other))
+        self.assertFalse(self.compared(result, launch))
+        self.assertTrue(self.compared(result, launch, TEST_COMMIT=other))  # Only that ID refuses it.
 
 
 class RunDirectory(Case):
