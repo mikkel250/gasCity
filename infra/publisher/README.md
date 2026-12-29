@@ -7,7 +7,7 @@ you pass as the base:
 
 | Seed (`base`) | Upstream | Fork | Use |
 | --- | --- | --- | --- |
-| `2aff2b21b6a5fb9d9b192013db169ab83738b9b6` | `mikkel250/gascity-catalog-pilot` (ID `1504823644`) | `mikkel250-alt/gascity-catalog-pilot` (not created yet) | A factory batch |
+| `2aff2b21b6a5fb9d9b192013db169ab83738b9b6` | `mikkel250/gascity-catalog-pilot` (ID `1504823644`) | `mikkel250-alt/gascity-catalog-pilot` (ID `1516844442`) | A factory batch |
 | `4fd72401957fad4bdd7677ab994d378e644ce267` | `mikkel250/gascity-bootstrap-rehearsal-20261220212555-477a79` (ID `1504844954`) | same name under `mikkel250-alt` (ID `1504879255`) | Disposable rehearsal |
 
 Any other base is `wrong_base`. No remote, repository, branch, identity or
