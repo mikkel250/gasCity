@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -573,12 +574,16 @@ def compare_with_checkout(hashes):
     return f'differs: {", ".join(differs)}' if differs else ACCEPTED
 
 
-def receipt(image, layout, hashes, batch_files, cases, outcomes, failures):
-    """What this run checked and found, for the records that install and dispatch keep."""
-    def git(*args):
-        return subprocess.run(['git', '-C', str(ROOT), *args], capture_output=True, text=True, check=True,
-                              timeout=60).stdout.strip()
+def checkout():
+    """The checkout's commit and changes, whatever repository the caller's Git variables name."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    return tuple(subprocess.run(['git', '-C', str(ROOT), *args], env=env, capture_output=True, text=True, check=True,
+                                timeout=60).stdout.strip()
+                 for args in (('rev-parse', 'HEAD'), ('status', '--porcelain')))
 
+
+def receipt(image, layout, hashes, batch_files, cases, outcomes, failures, tested):
+    """What this run checked and found, for the records that install and dispatch keep."""
     wrong = {(gate, name): reason for gate, name, reason in failures}
     rows = [{'gate': case.gate, 'case': case.name, 'status': 'open' if case.today else 'closed',
              'audit': case.audit, 'want': case.want, 'outcome': outcomes.get((case.gate, case.name), NOT_RUN),
@@ -586,7 +591,7 @@ def receipt(image, layout, hashes, batch_files, cases, outcomes, failures):
             for case in cases]
     still_open = sum(bool(case.today) for case in cases)
     return {'schema': 1, 'image': image, 'layout': layout, 'at': datetime.now(timezone.utc).isoformat('T', 'seconds'),
-            'checkout': {'commit': git('rev-parse', 'HEAD'), 'clean': not git('status', '--porcelain')},
+            'checkout': {'commit': tested[0], 'clean': not tested[1]},
             'gate_hashes': hashes, 'batch_hashes': batch_files, 'cases': rows,
             'total': len(cases), 'closed': len(cases) - still_open, 'open': still_open, 'failed': len(failures),
             'failures': [{'gate': gate, 'case': name, 'reason': reason} for gate, name, reason in failures],
@@ -603,14 +608,15 @@ def main(argv):
     # Found out now, not after the hour that the cases take.
     try:
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            raise OSError('it already exists')
+        destination.open('x').close()  # Refuses an existing file and a directory that takes no new one.
+        destination.unlink()
     except OSError as exc:
         print(f'gate-canaries: cannot write the receipt {destination}: {exc}', file=sys.stderr)
         return 2
     if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL).returncode:
         print(f'gate-canaries: no local image {image}', file=sys.stderr)
         return 2
+    tested = checkout()  # Before the cases load from it and before the receipt, which may be inside it.
     try:
         details, _ = run_in_image(image, [])
         old_check = details['hashes']['check'] == OLD_CHECK
@@ -637,7 +643,12 @@ def main(argv):
     print(f'image {image} ({details["layout"]})')
     for name, value in details['hashes'].items():
         print(f'  {name} {value or "absent"}')
+    for name, value in (batch_files or {}).items():
+        print(f'  /opt/factory/{name} {value}')
     failures = report(cases, outcomes)
+    if checkout() != tested:
+        failures.append(('receipt', 'same-checkout', 'the checkout changed while the cases ran'))
+        print('FAIL receipt/same-checkout: the checkout changed while the cases ran')
     if details['layout'] != 'option-c':
         print('note: this stock image has no completion gate; run an Option C image to cover it')
     if not batch:
@@ -645,8 +656,8 @@ def main(argv):
     still_open = sum(bool(case.today) for case in cases)
     print(f'{len(cases)} cases, {len(cases) - still_open} closed, {still_open} open, {len(failures)} failed')
     with destination.open('x') as out:
-        json.dump(receipt(image, details['layout'], details['hashes'], batch_files, cases, outcomes, failures),
-                  out, indent=2)
+        json.dump(receipt(image, details['layout'], details['hashes'], batch_files, cases, outcomes, failures,
+                          tested), out, indent=2)
         out.write('\n')
     print(f'receipt {destination}')
     return 1 if failures else 0

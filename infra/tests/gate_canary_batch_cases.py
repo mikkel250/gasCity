@@ -238,7 +238,7 @@ class BatchRun:
                     child.wait()
         self.ran = commands_run()
         verdicts = ledger.verdicts(LEDGER, attempt)
-        if len(verdicts) == 1:
+        if len(verdicts) == 1 and ledger.intact(LEDGER):
             verdict, = verdicts
             if (child.returncode, verdict['class'], verdict['check'], verdict['commit']) == (
                     0, 'pass', f'{stage}:pass', head):
@@ -277,6 +277,7 @@ class BatchRun:
             parent, tree = start if stage == 'red' else red, RUN / bead / stage
             if (tree.is_dir() and git('rev-parse', 'HEAD', cwd=tree) == parent
                     and not git('status', '--porcelain', '--untracked-files=all', cwd=tree)
+                    and ledger.intact(LEDGER)
                     and ledger.launches(LEDGER, f'{bead.lower()}-{stage}') == [parent]):
                 return ACCEPTED
         return f'inconsistent prepare: exit {done.returncode}, {answer!r}, {done.stderr[-500:]!r}'
@@ -289,12 +290,12 @@ class BatchRun:
         if done.returncode == 0:
             expected = [{'bead': bead, 'stage': stage, 'commit': self.repo.chain[bead][index]}
                         for bead in self.beads for stage, index in (('red', 1), ('green', 2))]
+            approved = {'schema': 1, 'base': self.repo.base, 'commits': expected,
+                        **{key: self.identity[key] for key in ('plan_sha256', 'profile', 'config_sha256')}}
             try:
-                chain = json.loads(done.stdout)
-                if (chain['base'], chain['plan_sha256'], chain['commits']) == (
-                        self.repo.base, self.identity['plan_sha256'], expected):
+                if json.loads(done.stdout) == approved:
                     return ACCEPTED
-            except (ValueError, KeyError, TypeError):
+            except ValueError:
                 pass
         lines = [line for line in done.stderr.splitlines() if line.startswith('pilot-batch: ')]
         if done.returncode == 3 and not done.stdout and len(lines) == 1:
@@ -769,9 +770,10 @@ if sys.argv[1:2] == ['prepare']:
 stage = Path.cwd().name
 head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 passed = mode == 'accept'
-ledger.append_unsealed(Path('/factory/pilot-runs/run-canary/ledger.jsonl'), ledger.judged(
-    os.environ['GC_BEAD_ID'], head, 'pass' if passed else 'quality',
-    stage + (':pass' if passed else ':' + check), reason))
+path = Path('/factory/pilot-runs/run-canary/ledger.jsonl')
+ledger.create(path)  # The missing-ledger case has none.
+ledger.append(path, ledger.judged(os.environ['GC_BEAD_ID'], head, 'pass' if passed else 'quality',
+                                  stage + (':pass' if passed else ':' + check), reason))
 sys.exit(0 if passed else 1)
 '''
 STUB_VERIFY = '''#!/usr/bin/python3

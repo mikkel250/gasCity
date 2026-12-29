@@ -42,7 +42,7 @@ def _digest(previous, body):
 def sealed(records):
     """The records with the digest chain that batch-stage would give them, computed here from its description."""
     done = []
-    previous = _digest('', {key: records[0][key] for key in IDENTITY}) if records else ''
+    previous = _digest('', {key: records[0].get(key) for key in IDENTITY}) if records else ''
     for row in records:
         body = {key: value for key, value in row.items() if key != 'digest'}
         previous = _digest(previous, body)
@@ -63,10 +63,22 @@ def append(path, *records):
     rewrite(path, [*rows(path), *records])
 
 
+def _line(record):
+    return json.dumps(record, sort_keys=True) + '\n'
+
+
 def append_unsealed(path, record):
-    """Add one record as it is, for the self-test's stand-in gate."""
+    """Add one record as it is."""
     with path.open('a') as out:
-        out.write(json.dumps(record, sort_keys=True) + '\n')
+        out.write(_line(record))
+
+
+def intact(path):
+    """Whether every record is a complete line and continues the chain, without which the next stage refuses all."""
+    try:
+        return path.read_bytes() == ''.join(map(_line, sealed(rows(path)))).encode()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def rewrite(path, records):

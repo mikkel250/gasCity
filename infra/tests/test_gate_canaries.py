@@ -2,7 +2,7 @@
 
 Set GATE_CANARIES_IMAGE to a factory image ID to include the Docker cases.
 """
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from hashlib import sha256
 from importlib.machinery import SourceFileLoader
 import importlib.util
@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -90,7 +91,7 @@ class JudgeTests(unittest.TestCase):
         outcomes = {('check-red', 'gap'): ACCEPTED, ('batch-red', 'gap'): ACCEPTED, ('batch-red', 'bad'): ACCEPTED}
         failures = [('batch-red', 'bad', 'wrong'), ('batch-red', 'lost', canaries.NOT_RUN)]
         record = canaries.receipt('sha256:' + 'a' * 64, 'option-c', {'check': 'b' * 64}, None, cases, outcomes,
-                                  failures)
+                                  failures, ('d' * 40, ''))
         self.assertEqual([(row['gate'], row['case'], row['outcome'], row['ok'], row['smoke_test_only'])
                           for row in record['cases']],
                          [('check-red', 'gap', ACCEPTED, True, True), ('batch-red', 'gap', ACCEPTED, True, False),
@@ -105,6 +106,63 @@ class JudgeTests(unittest.TestCase):
                 mock.patch.object(canaries.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
             self.assertEqual(canaries.main(['sha256:' + 'a' * 64, existing.name]), 2)
         ran.assert_not_called()
+
+    def test_receipt_in_a_directory_that_takes_no_file_is_refused_before_any_case_runs(self):
+        if os.geteuid() == 0:
+            self.skipTest('root can write anywhere')
+        with tempfile.TemporaryDirectory() as scratch, mock.patch('sys.stderr', io.StringIO()), \
+                mock.patch.object(canaries, 'run_in_image') as ran, \
+                mock.patch.object(canaries.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            os.chmod(scratch, 0o500)
+            self.assertEqual(canaries.main(['sha256:' + 'a' * 64, scratch + '/receipt.json']), 2)
+        ran.assert_not_called()
+
+    def test_run_prints_batch_hashes_and_names_the_commit_it_started_on(self):
+        hashes = {'check': 'b' * 64, 'check-batch': 'c' * 64, 'verification.sh': ''}
+        files = {'pilot-workflow/batch-stage': 'd' * 64, 'bead_judge/judge.py': 'e' * 64}
+        real = subprocess.run
+
+        def without_docker(command, **options):
+            return subprocess.CompletedProcess(command, 0) if command[0] == 'docker' else real(command, **options)
+
+        def image(image_id, cases, stubs=None, batch=False):
+            return ({'files': files} if batch else {'layout': 'option-c', 'hashes': hashes}), {}
+
+        for moved in (False, True):
+            with self.subTest(moved=moved), tempfile.TemporaryDirectory() as scratch:
+                tested, other = Path(scratch) / 'tested', Path(scratch) / 'other'
+
+                def git(repository, *args):
+                    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+                    env.update({f'GIT_{who}_{key}': value for who in ('AUTHOR', 'COMMITTER')
+                                for key, value in (('NAME', 't'), ('EMAIL', 't@example.invalid'))})
+                    return real(['git', '-C', str(repository), *args], env=env, capture_output=True, text=True,
+                                check=True).stdout.strip()
+
+                for repository in (tested, other):
+                    repository.mkdir()
+                    git(repository, 'init', '-q')
+                    git(repository, 'commit', '-q', '--allow-empty', '-m', repository.name)
+                started = git(tested, 'rev-parse', 'HEAD')
+
+                def host(cases):
+                    if moved:
+                        git(tested, 'commit', '-q', '--allow-empty', '-m', 'moved')
+                    return {}
+
+                output, destination = io.StringIO(), tested / 'receipt.json'
+                with mock.patch.multiple(canaries, ROOT=tested, run_in_image=image, run_host_cases=host,
+                                         report=lambda cases, outcomes: [],
+                                         compare_with_checkout=lambda hashes: ACCEPTED,
+                                         compare_batch_with_checkout=lambda files: ACCEPTED), \
+                        mock.patch.object(canaries.subprocess, 'run', without_docker), \
+                        mock.patch.dict(os.environ, GIT_DIR=str(other / '.git')), redirect_stdout(output):
+                    status = canaries.main(['sha256:' + 'a' * 64, str(destination)])
+                record = json.loads(destination.read_text())
+                self.assertEqual(record['checkout'], {'commit': started, 'clean': True})
+                self.assertEqual((status, record['passed']), (int(moved), not moved))
+                for name, value in files.items():
+                    self.assertIn(f'  /opt/factory/{name} {value}\n', output.getvalue())
 
     def test_batch_image_that_differs_from_the_checkout_is_named(self):
         files = {name: sha256((canaries.ROOT / path).read_bytes()).hexdigest()
@@ -364,6 +422,60 @@ class HostOutcomeTests(unittest.TestCase):
                 with self.subTest(case=case.__name__, **result), \
                         mock.patch.object(host_cases.publisher.pub, 'run', return_value=result):
                     self.assertEqual(case(fixture).split(' ')[0], expected)
+
+
+class BatchOutcomeTests(unittest.TestCase):
+    """The batch canaries credit only an answer that the next stage could use."""
+
+    def batch_run(self):
+        run = object.__new__(batch_cases.BatchRun)
+        run.gates = {'gate': 'gate', 'prepare': 'prepare', 'verify': 'verify'}
+        run.identity = {'run': 'run-canary', 'profile': 'canary', 'config_sha256': 'c' * 64, 'plan_sha256': 'd' * 64}
+        run.beads, run.repo = ['C2'], SimpleNamespace(base='0' * 40, chain={'C2': ('1' * 40, '2' * 40, '3' * 40)})
+        return run
+
+    def test_verdict_or_launch_in_a_damaged_ledger_is_not_accepted(self):
+        run, parent = self.batch_run(), '1' * 40
+        child = mock.Mock(returncode=0, **{'poll.return_value': 0})
+        answer = subprocess.CompletedProcess([], 0, 'run\n', '')
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            (directory / 'C2/red').mkdir(parents=True)
+            path = directory / 'ledger.jsonl'
+            launch = batch_cases.ledger.launch(run.identity, 'C2', 'red', parent)
+            verdict = batch_cases.ledger.judged('c2-red', parent, 'pass', 'red:pass', '')
+            with mock.patch.multiple(batch_cases, RUN=directory, LEDGER=path, GC_STATE=directory / 'gc.json',
+                                     git=lambda *args, **kw: parent if args[0] == 'rev-parse' else '',
+                                     commands_run=lambda: [], incident=lambda: None,
+                                     seat=lambda *args: nullcontext()):
+                for stage, records, call in (('gate', (launch, verdict), lambda: run.gate('C2', 'red')),
+                                             ('prepare', (launch,), lambda: run.prepare('C2', 'red'))):
+                    path.write_text('')
+                    batch_cases.ledger.append(path, *records)
+                    good = path.read_bytes()
+                    digest = json.loads(good.splitlines()[-1])['digest'].encode()
+                    for damage, data in (('none', good), ('torn last record', good[:-1]),
+                                         ('wrong last digest', good.replace(digest, b'0' * 64))):
+                        path.write_bytes(data)
+                        with self.subTest(stage=stage, damage=damage), \
+                                mock.patch.object(batch_cases.subprocess, 'Popen', return_value=child), \
+                                mock.patch.object(batch_cases.subprocess, 'run', return_value=answer):
+                            outcome = call()
+                            self.assertEqual(outcome == ACCEPTED, damage == 'none', outcome)
+
+    def test_verify_must_name_the_run_profile_and_configuration(self):
+        run = self.batch_run()
+        approved = {'schema': 1, 'base': run.repo.base, 'plan_sha256': 'd' * 64, 'profile': 'canary',
+                    'config_sha256': 'c' * 64,
+                    'commits': [{'bead': 'C2', 'stage': 'red', 'commit': '2' * 40},
+                                {'bead': 'C2', 'stage': 'green', 'commit': '3' * 40}]}
+        without = {key: value for key, value in approved.items() if key != 'profile'}
+        for response in (approved, {**approved, 'profile': 'other'}, {**approved, 'config_sha256': 'e' * 64},
+                         without):
+            done = subprocess.CompletedProcess([], 0, json.dumps(response), '')
+            with self.subTest(response=response), \
+                    mock.patch.object(batch_cases.subprocess, 'run', return_value=done):
+                self.assertEqual(run.verify() == ACCEPTED, response == approved)
 
 
 class DiscoveryTests(unittest.TestCase):
