@@ -9,6 +9,7 @@ must do, `red.tests` names the tests to write, `red.missing_symbols` and
 you may create. Heed `keep` and `traps`. If the pack has `previous_attempt`,
 an earlier attempt at this step failed that check: read its output and do not
 repeat the failure. A bead without a pack states the whole task itself.
+When `red.tests` names one test, make every criterion a subtest of that test.
 
 Use the pinned test-driven-development skill for the red phase only. Read
 `/opt/factory/skills/test-driven-development/SKILL.md` before editing. Work

@@ -4,8 +4,9 @@
 #   infra/pilot-profile/v2/build-image.sh --auto TAG [COMMIT]
 #   infra/pilot-profile/v2/build-image.sh --luna TAG [COMMIT]
 #   infra/pilot-profile/v2/build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]
-# It adds whole files from COMMIT (default HEAD) to the pinned Option C image, then checks that
-# the image holds exactly those bytes, root-owned and not writable by workers. Prints the image ID.
+# It adds whole files from COMMIT (default HEAD) to the pinned Option C image, and links to go and gofmt
+# in /usr/local/bin, then checks that the image holds exactly those bytes and links, root-owned and not
+# writable by workers. Prints the image ID.
 # The image runs composer-pilot-v2. With --auto it runs auto-pilot-v1 instead: the same files
 # and a city that asks Cursor for Auto. With --luna it runs luna-pilot-v1: the Auto city with GPT-6 Luna
 # named instead. With --haiku it runs haiku-pilot-v1 instead: the same files,
@@ -44,7 +45,8 @@ v2=infra/pilot-profile/v2
 context=$(mktemp -d)
 trap 'rm -rf -- "$context"' EXIT
 umask 022
-mkdir "$context/source" "$context/factory"
+mkdir "$context/source" "$context/factory" "$context/bin"
+ln -s /usr/local/go/bin/go /usr/local/go/bin/gofmt "$context/bin/"
 git -C "$root" archive "$commit" -- infra/experimental/cursor-guard infra/worker-guard.sha256 infra/pilot-workflow \
     infra/bead_judge infra/planner infra/start-city.sh pilot/.gitignore "$v2" "profiles/$profile.json" \
     infra/install-tools.sh | tar -xf - -C "$context/source"
@@ -80,7 +82,7 @@ done
 # The one active profile. The guard, the validator and pilot-run all read this path.
 install -d -m 0755 "$context/factory/profiles"
 install -m 0644 "profiles/$profile.json" "$context/factory/profiles/active.json"
-dockerfile=Dockerfile added_layers=1
+dockerfile=Dockerfile added_layers=2
 if [[ $profile == auto-pilot-v1 || $profile == luna-pilot-v1 ]]; then
     put 0644 city-template "$v2/auto/city.toml"
     for role in pilot-test-author pilot-implementer cursor-smoke; do
@@ -98,7 +100,7 @@ if [[ $profile == luna-pilot-v1 ]]; then
     rm "$context/rewritten"
 fi
 if [[ -n $claude_image ]]; then
-    dockerfile=Dockerfile.haiku added_layers=2
+    dockerfile=Dockerfile.haiku added_layers=3
     # The guard starts Claude only through the path the profile names, and Cursor only through the other.
     install -m 0755 infra/experimental/cursor-guard "$context/factory/pilot-workflow/claude-guard"
     put 0644 city-template "$v2/haiku/city.toml"
@@ -125,6 +127,9 @@ fi
    $(find "$context/factory/bead_judge" "$context/factory/planner" -type f | wc -l) ]] ||
     fail "a file of the judging module was not staged"
 
+# Checked before the build, which moves the tag: an older commit's recipe doesn't add the links.
+grep -Fxq 'COPY bin/ /usr/local/bin/' "$v2/$dockerfile" ||
+    fail "commit $commit predates the go links; build it with its own build-image.sh"
 cp "$v2/$dockerfile" "$context/Dockerfile"
 rm -rf "$context/source"
 cd "$context"
@@ -145,6 +150,13 @@ docker run --rm -i --network none --entrypoint sh "$tag" -ec '
         test "$(stat -c "%u %g" "$file")" = "0 0" && test -z "$(find "$file" -perm /022)" ||
             { echo "not root-owned or writable by others: $file" >&2; exit 1; }
     done
+    # /usr/local/bin holds the tools of the pinned image and the two links, and nothing else.
+    test "$(LC_ALL=C ls -A /usr/local/bin | tr "\n" " ")" = "bd cursor-agent dolt gc go gofmt pilot-run "
+    test "$(stat -c "%u %g %a" /usr/local/bin)" = "0 0 755"
+    for tool in go gofmt; do
+        test "$(readlink "/usr/local/bin/$tool")" = "/usr/local/go/bin/$tool"
+        test "$(stat -c "%u %g" "/usr/local/bin/$tool")" = "0 0"
+    done
     test ! -e "profiles/$1.json"
     # Only the Haiku image holds the Claude CLI, its guard name and its effort.
     if [ "$1" = haiku-pilot-v1 ]; then
@@ -152,5 +164,5 @@ docker run --rm -i --network none --entrypoint sh "$tag" -ec '
     else
         test ! -e /opt/claude && test ! -e pilot-workflow/claude-guard && test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
     fi
-' _ "$profile" < installed.sha256 || fail "the image does not hold the staged files"
+' _ "$profile" < installed.sha256 || fail "the image does not hold the staged files and links"
 docker image inspect --format '{{.Id}}' "$tag"

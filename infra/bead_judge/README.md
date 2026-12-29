@@ -105,6 +105,7 @@ The current publisher also refuses trees over 512 bytes and file names with digi
 The judge handles a narrow kind of plan. Preflight refuses these shapes in a Catalog plan, when the plan is accepted and nobody can be charged. Plans for other bases keep them, and the judge doesn't read those.
 
 - A Go file outside the root package, and so any produced declaration outside it.
+- A bead that names more than one test in `red.tests`. Every planned test must fail at red, so a second one that covers only existing behavior would refuse every commit. Its cases belong in subtests of the one test.
 - A path, a test name or a produced name that is not printable ASCII without spaces.
 - A produced `init`, and any produced name `_`. Go lets a package declare these any number of times, so nothing can check one.
 - A produced constant, or a variable without a type, whose value is absent or computed: `const Size = 1 << 20`, a constant that follows `iota`, `var errStream = errors.New("x")`. The judge can't write its zero value. State the variable's type, and give the constant a literal value.

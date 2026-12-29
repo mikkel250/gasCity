@@ -767,7 +767,14 @@ esac
         self.assertFalse((staged / 'claude').exists())
         self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
         self.assertFalse((staged / 'factory/city-template/city.toml').exists())
+        self.assertEqual({path.name: os.readlink(path) for path in (staged / 'bin').iterdir()},
+                         {tool: f'/usr/local/go/bin/{tool}' for tool in ('go', 'gofmt')})
         self.assertEqual(list((staged / 'factory/city-template').rglob('agent.toml')), [])
+
+    def test_a_commit_from_before_the_go_links_is_refused_before_the_build(self):
+        done, calls, _ = self.build('test:tag', '8d10bbdb380e5dfe36f2b74814487f7aad15f00c5b79ae33f7cf7ef03cb456ef')
+        self.assertEqual((done.returncode, 'build' in calls), (1, False), done.stderr)  # The build would move the tag.
+        self.assertIn('predates the go links', done.stderr)
 
     def test_an_auto_build_installs_the_auto_profile(self):
         done, calls, staged = self.build('--auto', 'test:tag')

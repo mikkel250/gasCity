@@ -387,6 +387,10 @@ class PlannerRunnerTests(unittest.TestCase):
         self.plan([stream(json.dumps(catalog_plan()))])
         prompt = (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8')
         for text in ('- Between 5 and 8 beads. Prefer fewer.', 'exactly one test file: a new *_test.go file',
+                     # The rule in preflight.judge_refusal, and the red gate's rule behind it.
+                     '- Each bead names exactly one test function under "red" "tests".', 'are subtests of that one test',
+                     'must fail before its bead is implemented',
+                     'never name a test that covers only existing behavior.',
                      '- 5 to 8 beads.', SPEC.read_text(encoding='utf-8').strip(),
                      runner.PLAN_SCHEMA.read_text(encoding='utf-8').strip(), f'exported from commit {self.head}',
                      'Files:\ngo.mod\nmain.go\nmain_test.go\n', 'main.go (package main): ', 'TestRun',
@@ -433,8 +437,10 @@ class PlannerRunnerTests(unittest.TestCase):
         status, record = self.plan([stream('{}'), stream('{}')], spec=spec, repo=repo, head=other_repo(repo))
         self.assertEqual((status, record['reason'], record['limits'], len(record['attempts'])),
                          (2, 'invalid_plan', {'min_beads': 1, 'max_beads': 6}, 2))
-        self.assertIn('- At most 6 beads. Prefer fewer. One bead is a good plan for a small\n  change.',
-                      (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8'))
+        prompt = (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8')
+        self.assertIn('- At most 6 beads. Prefer fewer. One bead is a good plan for a small\n  change.', prompt)
+        self.assertIn('must fail before its bead is implemented', prompt)
+        self.assertNotIn('exactly one test function', prompt)
 
     def test_schema_file_names_the_fields_preflight_accepts(self):
         schema = json.loads(runner.PLAN_SCHEMA.read_text(encoding='utf-8'))

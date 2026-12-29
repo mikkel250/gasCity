@@ -601,7 +601,7 @@ class PlannerSchema2Tests(unittest.TestCase):
             {'package': 'pkg', 'declaration': item} for item in ('func init()', 'var _ int', 'const Size = 1 << 20',
                                                                  'func caf\u00e9()', 'func Count() int', 'const Width int = 4',
                                                                  'type TestCaf\u00e9 struct{}')],
-            red={'tests': ['TestCaf\u00e9'], 'missing_symbols': ['Count']})))
+            red={'tests': ['TestCaf\u00e9', 'TestCount'], 'missing_symbols': ['Count']})))
         self.accept(self.draft(bead(path='pkg/_new.go')))
 
         # Each of these plans was accepted, and then no commit for the bead could pass red or green.
@@ -630,6 +630,10 @@ class PlannerSchema2Tests(unittest.TestCase):
             ('space-in-a-path', plan(path='record parser.go'), f"C2: 'record parser.go'{plain}"),
             ('space-in-the-test-path', plan(test_file='catalog c2_test.go'), f"C2: 'catalog c2_test.go'{plain}"),
             ('accent-in-a-path', plan(path='caf\u00e9.go'), f"C2: 'caf\u00e9.go'{plain}"),
+            # Red needs every planned test to fail, and one that covers only existing behavior passes.
+            ('two-red-tests', plan(tests=['TestCatalogC2', 'TestRunUnchangedSingleCode']),
+             'C2: red.tests must name exactly one test function in a Catalog bead, not 2. Name one test, and make every '
+             'criterion a subtest of it, unchanged behavior included, so that it fails while any new behavior is missing'),
             ('accent-in-a-test-name', plan(tests=['TestCaf\u00e9']), f"C2: 'TestCaf\u00e9'{plain}"),
             ('accent-in-a-produced-name', plan(['func caf\u00e9() int'], ['caf\u00e9']), f"C2: 'caf\u00e9'{plain}"),
             ('init', plan(['func init()']), f"C2: produces cannot declare 'init'{unchecked}"),
@@ -1102,7 +1106,6 @@ class PlannerSchema2Tests(unittest.TestCase):
         records_bead = five['beads'][2]
         records_bead['title'] = 'Validate batch records and report reader or writer errors'
         records_bead['criteria'].extend(errors_bead['criteria'])
-        records_bead['red']['tests'].extend(errors_bead['red']['tests'])
         five['beads'][3]['needs'] = [records_bead['id']]
         self.assertEqual(len(self.accept(five, checkout=checkout)['beads']), 5)
         self.reject({**five, 'beads': five['beads'][1:]}, 'requires 5 to 8 beads', checkout=checkout)

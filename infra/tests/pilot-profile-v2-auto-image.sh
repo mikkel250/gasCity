@@ -65,4 +65,5 @@ inside "$composer" '
     grep -qx "model = \"composer-2.5\"" city-template/agents/cursor-smoke/agent.toml
     if grep -rqE "\"auto\"|gpt-6-luna" city-template/city.toml city-template/agents; then exit 1; fi
 ' || fail "the default image is not the Composer image"
+bash infra/tests/go-in-worker-shells.sh "$auto" "$luna" "$composer" || fail "a worker shell has no go or gofmt"
 echo "PASS the Auto and Luna images hold their profiles and ask for their models; the default image is still Composer"

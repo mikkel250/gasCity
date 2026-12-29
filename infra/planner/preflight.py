@@ -517,6 +517,12 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, tes
         symbol, path = min(in_base)
         return (f'produced symbol {symbol!r} is already declared in {path!r}; a Catalog bead cannot declare '
                 'it again, so name it under reads')
+    if (count := len(bead['red']['tests'])) != 1:
+        # Red passes only when every planned test fails, so a second test that covers only behavior the code
+        # already has refuses every commit. As a subtest it cannot: one new behavior missing fails the whole test.
+        return (f'red.tests must name exactly one test function in a Catalog bead, not {count}. Name one test, and make '
+                'every criterion a subtest of it, unchanged behavior included, so that it fails while any new behavior '
+                'is missing')
     paths = [entry['path'] for entry in bead['files']] + bead['test_files']
     names = [name for found in produced for name in found['symbols']]
     for value in paths + bead['red']['tests'] + names:
