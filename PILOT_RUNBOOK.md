@@ -209,7 +209,7 @@ Unproven until a live run: that the real CLI starts without a first-run dialog, 
 **Results name no model.** A run records `requested_model: auto`, which says nothing about which model did the work, and different calls in one run may use different models. Don't pool Auto results with Composer or Haiku results, and don't cite them as evidence about any model.
 
 ```sh
-bash infra/pilot-profile/v2/build-image.sh --auto gascity-factory-batch:auto-pilot-v1   # prints the image ID
+bash infra/pilot-profile/v2/build-image.sh --auto gascity-factory-batch:auto-pilot-v1-candidate   # prints the image ID
 infra/tests/pilot-profile-v2-auto-image.sh   # contents, and the default build is still Composer
 IMAGE=sha256:IMAGE_ID
 infra/tests/pilot-run-v2-wait.sh "$IMAGE"
@@ -219,7 +219,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-single
 ```
 
-Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated.
+Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated. The tag `gascity-factory-batch:auto-pilot-v1` names the [installed image](FACTORY_SETUP.md#current-factory): build under a candidate tag, and move that tag only when you record a replacement.
 
 [Plan a batch](#plan-a-batch) on this image asks for `auto`, because the runner takes the model from the image's active profile. `planner-run.json` records `requested_model: auto` and whatever name the CLI reported.
 
@@ -498,7 +498,7 @@ GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
   -f compose.yaml -f infra/compose-qualified.yaml up --no-build --pull never -d --wait city
 ```
 
-Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to the `shasum -a 256` of the profile this image runs, in the checkout: `profiles/composer-pilot-v1.json` for the Option C image, `profiles/composer-pilot-v2.json` for the [batch image](#batch-image-build-install-and-roll-back). The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
+Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to the `shasum -a 256` of the profile this image runs, in the checkout: `profiles/auto-pilot-v1.json` for the [Auto batch image](#auto-batch-image) (the current factory's), `profiles/composer-pilot-v2.json` for the [Composer batch image](#batch-image-build-install-and-roll-back), `profiles/haiku-pilot-v1.json` for the Haiku image, `profiles/composer-pilot-v1.json` for the Option C image. The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
 
 After qualification, set the top-level `name:` in [`compose.yaml`](compose.yaml) to the value of `NEW_PROJECT` and update the [current factory designation](FACTORY_SETUP.md#current-factory). If the image changed, update the default `city.image` pin in `compose.yaml` to `QUALIFIED_IMAGE` too. Clear any rehearsal overrides from the shell and `.env`, then verify that `docker compose config` shows the new project name and qualified image ID before using plain Compose commands.
 
@@ -517,7 +517,14 @@ To roll back **only this helper**, select the recorded root-owned backup (set `B
 
 ## Restart or rehearse
 
-**Before `up` on the existing factory:** Compose recreates the controller if it was created from another image reference or set of Compose files, such as the [fresh-volume procedure](#option-c-and-composer-profile-fresh-volumes)'s override, even when the image and volumes are unchanged. Stop new launches, settle active workflows, and close or durably suspend idle model sessions before running `up`. Gas City can resume sleeping sessions after a restart.
+**Before `up` on the existing factory:** Compose recreates the controller if its resolved service configuration or image has changed. To check the configuration, compare these two hashes; if they differ, expect `up` to recreate it:
+
+```sh
+docker compose config --hash city
+docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$(docker compose ps -aq city)"
+```
+
+Stop new launches, settle active workflows, and close or durably suspend idle model sessions before running `up`. Gas City can resume sleeping sessions after a restart.
 
 `docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For upgrades, settle work before changing the image or configuration and [qualify the replacement image before selecting it](FACTORY_SETUP.md#load-the-image-on-a-new-host). Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
 

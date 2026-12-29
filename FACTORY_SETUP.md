@@ -33,23 +33,35 @@ SHA-256 of the gate files under `/opt/factory` in the running container, each eq
 
 ### Load the image on a new host
 
+Both blocks below read the image from `compose.yaml` alone, ignoring `.env`, `GASCITY_FACTORY_IMAGE` and `COMPOSE_FILE`, and stop unless it is the recorded ID. Each runs in a subshell, so a failure doesn't close your terminal.
+
 Export from the factory host. `docker save` does not include live volumes or Cursor login:
 
 ```sh
-unset GASCITY_FACTORY_IMAGE
-image=$(docker compose config --images)
-docker image tag "$image" gascity-factory-batch:auto-pilot-v1
-docker image save -o gascity-auto-image.tar gascity-factory-batch:auto-pilot-v1
+(
+  set -eu
+  recorded=sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0
+  unset GASCITY_FACTORY_IMAGE COMPOSE_FILE
+  image=$(docker compose --env-file /dev/null -f compose.yaml config --images)
+  test "$image" = "$recorded" || { echo "compose.yaml does not pin $recorded" >&2; exit 1; }
+  docker image tag "$recorded" gascity-factory-batch:auto-pilot-v1
+  docker image save -o gascity-auto-image.tar gascity-factory-batch:auto-pilot-v1
+)
 ```
 
-Transfer the archive privately to the new Linux ARM64 Docker host. From the checkout there, load it and verify that its ID matches the Compose default:
+Transfer the archive privately to the new Linux ARM64 Docker host. From the checkout there, load it and verify its ID:
 
 ```sh
-set -e
-unset GASCITY_FACTORY_IMAGE
-docker image load -i gascity-auto-image.tar
-image=$(docker compose config --images)
-test "$(docker image inspect --format '{{.Id}}' gascity-factory-batch:auto-pilot-v1)" = "$image"
+(
+  set -eu
+  recorded=sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0
+  unset GASCITY_FACTORY_IMAGE COMPOSE_FILE
+  image=$(docker compose --env-file /dev/null -f compose.yaml config --images)
+  test "$image" = "$recorded" || { echo "compose.yaml does not pin $recorded" >&2; exit 1; }
+  docker image load -i gascity-auto-image.tar
+  loaded=$(docker image inspect --format '{{.Id}}' gascity-factory-batch:auto-pilot-v1)
+  test "$loaded" = "$recorded" || { echo "loaded image is $loaded, not $recorded" >&2; exit 1; }
+)
 ```
 
 A checkout alone cannot reproduce the qualified image. [`build-image.sh --auto`](PILOT_RUNBOOK.md#auto-batch-image) needs the pinned local Option C image as its parent ([build evidence](docs/evidence/suspended-profile-rollout/README.md)), and a rebuild from the same tree gets a different image ID, so it is a new candidate to qualify. A stock build or a passing stock rehearsal does not qualify a live image.
@@ -94,7 +106,7 @@ Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_PO
 
 - `city-data` holds `/factory/city` (live config and Beads data), `/factory/pilot` (the pilot’s Git repo and working tree), and `/factory/pilot-runs` (the workflow worktrees and artifacts). `city-home` holds `/home/factory` (supervisor registry, caches, and Cursor login). A restart preserves both. `docker compose stop` pauses the factory; `docker compose up -d --wait` resumes it. `docker compose down --volumes` deletes both volumes for the selected project, including pilot history and login.
 - `city/` and `pilot/` are image inputs, not live bind mounts. First boot seeds them into the volumes. Rebuilding the image does **not** overwrite the live copies. Record config changes in the source files for future boots and apply them separately to an existing city. Review the live copy first: it may have its own rig entries or operator edits.
-- For a template-only change, stage the changed files inside the container and replace only those files under `/factory/city/agents/<template>/` as `factory`. Install prompt files before config that references them. Reload with `docker compose exec -T -w /factory/city city gc reload`, then check `gc config show` and `gc doctor` in that directory. Reload can restart sessions whose config changed. Use `gc prime --strict <template>` to check the resolved prompt without starting a session. Do not copy the seed `city.toml` wholesale onto an existing city.
+- For a template-only change, stage the changed files inside the container and replace only those files under `/factory/city/agents/<template>/` as `factory`. Install prompt files before config that references them. Reload with `docker compose exec -T -w /factory/city city gc reload`, then check `gc config show` and `gc doctor` in that directory. Reload can restart sessions whose config changed. Use `gc prime --strict <template>` to check the resolved prompt without starting a session. Do not copy the seed `city.toml` wholesale onto an existing city. On the current factory, the city config and worker `agent.toml` files come from [`infra/pilot-profile/v2/auto/`](infra/pilot-profile/v2/auto/) and the two workers' prompts from [`infra/pilot-profile/v2/agents/`](infra/pilot-profile/v2/agents/). Never copy `city/agents/*/agent.toml` onto it: they ask for `composer-2.5`, and the validator and `cursor-guard` refuse that beside the Auto profile.
 - To start fresh in the cloud, bring the source checkout, load the qualified image, and sign in again. To move the existing factory, follow the [backup and restore policy](docs/OPERATOR_POLICY.md). Cross-host restore has not been tested; treat backups as same-machine recovery until verified.
 
 ## What we learned and verified
@@ -112,7 +124,7 @@ Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_PO
 - The [comparison workload](PILOT_RUNBOOK.md#frozen-comparison-workload) uses the disposable catalog CLI, not a product repository. Prepare `whitespace`, `help`, and `quiet` independently from the pinned seed. On an existing city, run `pilot-run install-config` after rebuilding to install the additional `catalog-cli` formula; the original bare `prepare` still runs the whitespace exercise from `main`.
 - The first live `help` (`run-oF5PgGek`) and `quiet` (`run-F0EVhmfk`) runs used the same seed and configuration; each passed both gates on its first attempt and left `main` unchanged. The run IDs locate their manifests, accepted commits, and gate evidence on `city-data`.
 
-**Source-only review fixes (not installed):** Docker build inputs now exclude `.env`, `.env.*` and `.config/cursor/` at any depth. Fresh bootstrap preserves the frozen seed commit and verifies `.beads/config.yaml` is trackable after rig registration. `bash infra/tests/red-contract.sh` verifies the append-only, flat-test contract; `bash infra/tests/rehearse-pilot.sh gates` passed all five cases. The paired cook candidate also recovered the original `help` workflow `ff-1d3` across a synthetic quota failure and restart with the revised check and prompt (`bash infra/tests/rehearse-cursor-guard.sh quota command restart cook help`).
+**Review fixes:** Docker build inputs now exclude `.env`, `.env.*` and `.config/cursor/` at any depth (a build-input rule, not a file in an image). The bootstrap and red-check fixes are installed with the current batch image; the previous factory's image lacks them. Fresh bootstrap preserves the frozen seed commit and verifies `.beads/config.yaml` is trackable after rig registration. `bash infra/tests/red-contract.sh` verifies the append-only, flat-test contract; `bash infra/tests/rehearse-pilot.sh gates` passed all five cases. The paired cook candidate also recovered the original `help` workflow `ff-1d3` across a synthetic quota failure and restart with the revised check and prompt (`bash infra/tests/rehearse-cursor-guard.sh quota command restart cook help`).
 
 <a name="current-phase-1-blocker-provider-error-stopping"></a>
 
