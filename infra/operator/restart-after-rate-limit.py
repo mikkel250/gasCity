@@ -381,7 +381,7 @@ def stale_stop(marker, now):
         return 'the guard recorded no valid stop time'
     if age > STALE_STOP_SECONDS:
         return (f'the stop was recorded at {marker["at"]}, more than {STALE_STOP_SECONDS // 60} minutes '
-                'before it was first seen, so quota data read now cannot confirm it')
+                'before this check, so quota data read now cannot confirm it')
     if age < -CLOCK_SKEW_SECONDS:
         return f'the guard recorded a stop time in the future ({marker["at"]})'
     return None

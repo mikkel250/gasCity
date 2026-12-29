@@ -558,7 +558,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.cursor(100, NOW + 2 * HOUR)
                 self.slow_pass(NOW, 'cursor', seconds)
                 if stage == 'owner':
-                    self.assert_owner(incident, 'more than 15 minutes')
+                    self.assert_owner(incident, 'more than 15 minutes before this check')
                 else:
                     self.assertEqual(self.stage(incident), stage)
 
@@ -567,10 +567,10 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         self.cursor(100, NOW + 6 * HOUR + 30)  # More than 6 hours from the start of the pass, less from the read.
         self.slow_pass(NOW, 'cursor', 40)
         self.assertEqual(self.stage(incident), 'waiting')
-        self.cursor(100, NOW + 13 * HOUR)
-        self.slow_pass(NOW + 7 * HOUR, 'cursor', HOUR)  # Six hours minus the read's hour from there.
+        self.cursor(100, NOW + 13 * HOUR + 30)
+        self.slow_pass(NOW + 7 * HOUR, 'cursor', HOUR)  # Again more than 6 hours from the start, less from the read.
         self.assertEqual((self.stage(incident), self.state()['incidents'][incident]['reset_at']),
-                         ('waiting', utc(NOW + 13 * HOUR)))
+                         ('waiting', utc(NOW + 13 * HOUR + 30)))
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
         incident = self.marker(cli='claude')
@@ -874,8 +874,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual(self.commands(before), ['status'])
 
     def test_stop_first_seen_long_after_it_happened_is_never_confirmed(self):
-        cases = ((NOW - 15 * 60 - 1, 'more than 15 minutes before it was first seen'),
-                 (NOW - 30 * 24 * HOUR, 'more than 15 minutes before it was first seen'),
+        cases = ((NOW - 15 * 60 - 1, 'more than 15 minutes before this check'),
+                 (NOW - 30 * 24 * HOUR, 'more than 15 minutes before this check'),
                  (NOW + 61, 'a stop time in the future'),
                  (None, 'no valid stop time'),
                  ('yesterday', 'no valid stop time'),
