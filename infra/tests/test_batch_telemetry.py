@@ -420,7 +420,7 @@ class BatchTelemetryTest(unittest.TestCase):
         streamed = self.reply(stop=None, output_tokens=1)
         main = self.session('logs/session.jsonl', streamed, streamed, self.reply(), self.reply())
         self.session('logs/session/subagents/agent-a.jsonl', self.reply('msg-2'), self.reply())
-        synthetic = self.reply(model='<synthetic>', input_tokens=0, output_tokens=0,
+        synthetic = self.reply(model='<synthetic>', input_tokens=0, output_tokens=0, cache_creation=None,
                                cache_creation_input_tokens=0, cache_read_input_tokens=0)
         other = self.session('other.jsonl', self.reply('msg-3'), synthetic)
         for paths in ((main, other), (self.root,), (self.root / 'logs', main, other)):
@@ -466,6 +466,12 @@ class BatchTelemetryTest(unittest.TestCase):
                 path = self.session('session.jsonl', self.reply(**counts | changes))
                 self.assertAlmostEqual(self.usage(path)['cost_usd'], cost, places=9)
 
+    def test_usage_accepts_no_cache_writes_with_a_zero_or_absent_breakdown(self):
+        for split in (None, {'ephemeral_5m_input_tokens': 0, 'ephemeral_1h_input_tokens': 0}):
+            with self.subTest(split=split):
+                path = self.session('session.jsonl', self.reply(cache_creation_input_tokens=0, cache_creation=split))
+                self.assertEqual(self.usage(path)['models']['claude-haiku-5-5']['cache_write_tokens'], 0)
+
     def test_usage_is_unavailable_with_a_reason_for_unknown_or_partial_data(self):
         def unavailable(reason, *paths):
             with self.subTest(reason=reason):
@@ -483,6 +489,7 @@ class BatchTelemetryTest(unittest.TestCase):
             ('missing or invalid cache_read_input_tokens', (no_field,)),
             ('missing or invalid output_tokens', (self.reply(output_tokens='private'),)),
             ('cache write lifetimes disagree', (self.reply(cache_creation_input_tokens=5),)),
+            ('cache write lifetimes disagree', (self.reply(cache_creation_input_tokens=0),)),
             ('missing or invalid ephemeral_5m_input_tokens', (self.reply(cache_creation=None),)),
             ('unpriced speed', (self.reply(speed='fast'),)),
             ('unpriced inference geography', (self.reply(inference_geo='private'),)),
@@ -492,7 +499,7 @@ class BatchTelemetryTest(unittest.TestCase):
             ('synthetic message reports usage', (self.reply(model='<synthetic>'),)),
             ('without an ID', (self.reply(message_id=None),)),
             ('a model reports no tokens', (self.reply(input_tokens=0, output_tokens=0, cache_read_input_tokens=0,
-                                                     cache_creation_input_tokens=0),)),
+                                                     cache_creation_input_tokens=0, cache_creation=None),)),
         ):
             unavailable(reason, self.session('session.jsonl', *records))
         good = self.session('good.jsonl', self.reply())

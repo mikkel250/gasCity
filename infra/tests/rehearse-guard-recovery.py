@@ -286,8 +286,9 @@ def recover_restart_script(city, incident):
         Path(directory, 'same-account-cursor').write_text(restart.utc_text(start - 60) + '\n', encoding='utf-8')
         args = ['--provider', 'cursor', '--state-dir', directory, '--project-directory', str(ROOT)]
         restart.main(args, now=start)
-        used = 0
-        restart.main(args, now=reset + restart.RESET_MARGIN_SECONDS + 1)
+        later = reset + restart.RESET_MARGIN_SECONDS + 1
+        used, reset = 0, later + 30 * 24 * 3600  # Quota is back, in a window whose reset is still to come.
+        restart.main(args, now=later)
         state = json.loads(Path(directory, 'state.json').read_text(encoding='utf-8'))
     require(state['incidents'][incident]['stage'] == 'resumed', f'the script did not resume: {state}')
     require(state['incidents'][incident]['reload'] == 'done', f'the script did not reload: {state}')
