@@ -42,7 +42,7 @@ class Target:
     base: str  # Seed commit. Both `main` refs must still point to it.
     repo: str
     upstream_id: int
-    fork_id: int | None  # None until the owner creates the fork and records its ID here.
+    fork_id: int | None  # None while a target has no fork yet; --publish is then refused.
     seed_files: frozenset
     # A factory batch takes its files from the accepted plan, and needs a lineage
     # verdict and a branch ruleset on the fork. The rehearsal needs none of these.
@@ -61,7 +61,7 @@ class Target:
 REHEARSAL = Target('4fd72401957fad4bdd7677ab994d378e644ce267', 'gascity-bootstrap-rehearsal-20261220212555-477a79',
                    1504844954, 1504879255, frozenset({'README.md'}), False, 'synthetic-')
 CATALOG = Target('2aff2b21b6a5fb9d9b192013db169ab83738b9b6', 'gascity-catalog-pilot',
-                 1504823644, None, frozenset({'go.mod', 'main.go', 'main_test.go'}), True, 'catalog-batch-')
+                 1504823644, 1516844442, frozenset({'go.mod', 'main.go', 'main_test.go'}), True, 'catalog-batch-')
 TARGETS = {target.base: target for target in (REHEARSAL, CATALOG)}
 # Which root-level names the outgoing trees may hold. `history`: allowed in any
 # tree. `tip`: allowed in the last tree. `required`: the last tree must have
@@ -87,6 +87,10 @@ BEAD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,31}')
 RUN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 PROFILE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
+# The lines of a PR body that say which run and inputs it came from. A rerun must find exactly its own.
+PROVENANCE = re.compile(r'(?:Run|Profile|Config SHA-256|Plan SHA-256|Base|Candidate|Held-out oracle) ?:'
+                        r'|The oracle ran with --expect-base-pass')
+LIST_MARKERS = re.compile(r'(?:(?:[-*+>]|[0-9]+[.)]|\[[ xX]\]) ?)*')  # Bullets, numbers, quotes and task boxes.
 CONTROL_TEST = 'publisher_control_test.go'  # Added by the publisher's control run; no plan may use it.
 Plan = namedtuple('Plan', 'beads scope risks')  # Bead IDs in plan order, the tree scope and each bead's risk.
 SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
@@ -627,13 +631,17 @@ def check(args, bundle, repo, result):
     result.update(bundle_sha256=args.bundle_sha256, tree=tree)
     if chain:
         lineage_verdict(args, target, chain['commits'], tree)
+        # The operator's own names reach the receipt, title and body, so none is recorded before it is scanned.
+        inputs.extend(name.encode() for name in (args.run_id, chain['profile'], *plan.beads))
+    scanned = scan(inputs, object_ids)
+    if chain:
         commits = chain['commits']
         result.update(run_id=args.run_id, plan_sha256=args.plan_sha256, profile=chain['profile'],
                       config_sha256=chain['config_sha256'], beads=[
                           dict(bead=red['bead'], red=red['commit'], green=green['commit'],
                                risk=plan.risks[red['bead']]['tier'], flags=plan.risks[red['bead']]['flags'])
                           for red, green in zip(commits[::2], commits[1::2])])
-    result.update(scanner=SCANNER, scanned=scan(inputs, object_ids))
+    result.update(scanner=SCANNER, scanned=scanned)
     integrate(files)
     result.update(integration=IMAGE)
     verdict = oracle_verdict(bundle, args.suite, base, args.candidate, args.suite_sha256, args.expect_base_pass)
@@ -759,6 +767,24 @@ def pull_request(target, result):
     return f'Catalog batch {result["run_id"]}', '\n'.join(lines) + '\n'
 
 
+def provenance(body):
+    """The provenance lines and bead rows of a PR body, without spacing, list markers, outer pipes or backticks.
+
+    GitHub may return CRLF, and other text may be edited or added. A second or reformatted line that
+    renders as provenance must not be skipped.
+    """
+    found = []
+    for line in body.splitlines():
+        text = ' '.join(line.replace('`', '').split())
+        item = text[LIST_MARKERS.match(text).end():]
+        cells = [cell.strip() for cell in text.strip('| ').split('|')]
+        if PROVENANCE.match(item):
+            found.append(item)
+        elif len(cells) > 1 and any(SHA.fullmatch(cell) for cell in cells):
+            found.append('|'.join(cells))
+    return found
+
+
 def run_push(repo, command, *, env, timeout=45):
     cancelled = False
 
@@ -819,8 +845,11 @@ def push(repo, token, target, branch, candidate):
         raise Refused('creation_unconfirmed')
 
 
-def certify_pr(token, target, branch, result, number):
-    """Read PR `number` back and refuse unless it is open, unmerged and exactly this branch at this candidate."""
+def certify_pr(token, target, branch, result, number, *, existing=False):
+    """Read PR `number` back and refuse unless it is open, unmerged and exactly this branch at this candidate.
+
+    An `existing` PR must also describe this run: its title and provenance lines are the ones this run would write.
+    """
     upstream, base = target.upstream, target.base
     if type(number) is not int or number <= 0:
         raise Refused('pr_mismatch')
@@ -835,10 +864,22 @@ def certify_pr(token, target, branch, result, number):
             or pr_base['repo']['id'] != target.upstream_id or pr_base['ref'] != 'main' or pr_base['sha'] != base
             or head['repo']['id'] != target.fork_id or head['ref'] != branch or head['sha'] != result['candidate']):
         raise Refused('pr_mismatch')
+    if existing:
+        title, body = pull_request(target, result)
+        if pr['title'].strip() != title or provenance(pr['body'] or '') != provenance(body):
+            raise Refused('provenance_mismatch')
     result.update(state='open_pr', url=f'https://github.com/{upstream}/pull/{number}')
 
 
-def report_earlier_run(token, target, branch, result):
+def earlier_pulls(token, target, branch):
+    """Every PR ever opened from `branch`: open, closed or merged, on any base, even if the branch is gone."""
+    pulls = api(token, f'/repos/{target.upstream}/pulls?head={ACTOR}:{branch}&state=all&per_page=100')
+    if not isinstance(pulls, list):
+        raise Refused('pr_history_unverified')
+    return pulls
+
+
+def report_earlier_run(token, target, branch, result, pulls):
     """An earlier run of this batch created `branch`. Certify its one PR, or refuse.
 
     This pushes nothing, opens nothing and changes nothing: one batch gets at most one branch and one PR.
@@ -846,12 +887,11 @@ def report_earlier_run(token, target, branch, result):
     result.update(actor=ACTOR, fork=target.fork, upstream=target.upstream, branch=branch, existing=True)
     verify_ref(token, target.fork, branch, result['candidate'])
     # Closed and merged PRs count: a batch whose PR was closed is not published again.
-    pulls = api(token, f'/repos/{target.upstream}/pulls?head={ACTOR}:{branch}&base=main&state=all&per_page=100')
-    if not isinstance(pulls, list) or not pulls:
+    if not pulls:
         raise Refused('branch_exists')  # The earlier run opened no PR that GitHub lists. The owner reconciles.
     if len(pulls) != 1:
         raise Refused('pr_mismatch')
-    certify_pr(token, target, branch, result, pulls[0]['number'])
+    certify_pr(token, target, branch, result, pulls[0]['number'], existing=True)
 
 
 def publish(target, repo, result):
@@ -874,12 +914,16 @@ def publish(target, repo, result):
         raise Refused('branch_exists')
     verify_ref(token, fork, 'main', base)
     verify_ref(token, upstream, 'main', base)
+    pulls = []
     if target.batch:
         verify_ruleset(token, target, branch)
+        pulls = earlier_pulls(token, target, branch)
     verify_actor(api(token, '/user'))
     if exists:
-        report_earlier_run(token, target, branch, result)
+        report_earlier_run(token, target, branch, result, pulls)
         return
+    if pulls:
+        raise Refused('already_published')  # Its branch was removed since. The owner reconciles.
     result.update(actor=ACTOR, fork=fork, upstream=upstream, branch=branch, state='push_unconfirmed')
     push(repo, token, target, branch, candidate)
     result['state'] = 'branch_created'
