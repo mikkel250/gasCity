@@ -55,7 +55,7 @@ A test author can edit `test_files`; an implementer can edit `files`. Both packs
 
 Use the [runbook's planning command](../../PILOT_RUNBOOK.md#plan-a-batch), which takes `--image` and `--login-volume` from the same Compose container. `--repo` is a local clone that contains the base commit. `--image` must be an image ID (`sha256:...`) that is already local; the runner never pulls. `--login-volume` is the home volume of the factory that runs that image. `--output` must not exist yet. The host needs Docker, Git, the local Go toolchain and the Python environment that preflight uses.
 
-**The model.** There is no option for it. Before the first call the runner reads `/opt/factory/profiles/active.json` from `--image`, in a container with no network and no mounts, and asks for that profile's `planner.model`. A profile without a `planner` field (`composer-pilot-v1`) means `composer-2.5`. A profile that can't be read, has no name or names another model is refused (`invalid_profile`) before any model call. `planner-run.json` records the profile name and the requested model.
+**The model.** There is no option for it. Before the first call the runner reads `/opt/factory/profiles/active.json` from `--image`, in a container with no network and no mounts, and asks for that profile's `planner.model`. So `--image` must be a batch factory image. An image without that file, such as the pinned Option C image, and a profile that has no name or no `planner.model`, or names a model other than `composer-2.5` or `auto`, are refused (`invalid_profile`) before any model call. `planner-run.json` records the profile name and the requested model.
 
 **What the container gets.** Four read-only mounts and nothing else: an export of the base commit at `/planner/checkout`, the spec at `/planner/spec.md`, the [plan schema](plan-schema.json) at `/planner/plan-schema.json`, and the CLI login file, mounted alone from the volume. The runner never opens the login file or the volume. The export is written from Git objects, so uncommitted files, hooks, attributes and Git configuration can't change it. A base commit with a symlink or submodule is refused. The design doesn't ask for that; it is the runner's own safety rule. The runner and preflight read the export on the host and would follow a link out of it, a link could point the model at the login file inside the container, and a submodule's files aren't in the repository to export.
 
@@ -74,7 +74,7 @@ These stop the run with no retry:
 | Reason | Meaning |
 |---|---|
 | `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused |
-| `invalid_profile` | The image's active profile can't be read, has no name or names a planner model the runner doesn't allow. No model call was made |
+| `invalid_profile` | The image isn't a batch factory image: its active profile can't be read, has no name or no `planner.model`, or names a model the runner doesn't allow. No model call was made |
 | `api_key_route` | The CLI didn't use the saved subscription login |
 | `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |
 | `timeout`, `output_limit` | No result within the limit, or more output than the runner keeps. The container is removed |

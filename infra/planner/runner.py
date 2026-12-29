@@ -341,12 +341,11 @@ def planner_profile(image, output):
                            output / 'profile.stderr', 60)
     try:
         if status:
-            raise ValueError(f'cannot read {PROFILE}')
+            raise ValueError(f'cannot read {PROFILE}; --image must be a batch factory image')
         profile = json.loads(path.read_bytes(), object_pairs_hook=preflight.unique_json_object)
         if not isinstance(profile, dict) or not isinstance(profile.get('name'), str) or not profile['name']:
             raise ValueError('the profile has no name')
-        # composer-pilot-v1 predates the planner field.
-        planner = profile.get('planner', {'model': MODEL})
+        planner = profile.get('planner')
         model = planner.get('model') if isinstance(planner, dict) else None
         if model not in MODELS:
             raise ValueError(f'profile {profile["name"]!r:.80} names planner model {model!r:.80}, not one of '

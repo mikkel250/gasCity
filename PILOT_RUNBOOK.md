@@ -98,7 +98,7 @@ Who decides what during a batch:
 
 The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, or `auto` on the [Auto image](#auto-batch-image-offline-only)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
 
-The image and the login volume come from the same running Compose `city` container. The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
+The image and the login volume come from the same running Compose `city` container, which must run a [batch image](#batch-image-build-install-and-roll-back): the pinned Option C image has no active profile, so the runner refuses it (`invalid_profile`). The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
 
 ```sh
 (

@@ -222,8 +222,7 @@ class PlannerRunnerTests(unittest.TestCase):
 
     def test_the_active_profile_names_the_requested_model(self):
         good = json.dumps(catalog_plan())
-        for name, model, reported in (('composer-pilot-v1', 'composer-2.5', 'Composer 2.5'),
-                                      ('composer-pilot-v2', 'composer-2.5', 'Composer 2.5'),
+        for name, model, reported in (('composer-pilot-v2', 'composer-2.5', 'Composer 2.5'),
                                       ('haiku-pilot-v1', 'composer-2.5', 'Composer 2.5'),
                                       ('auto-pilot-v1', 'auto', 'Auto')):
             with self.subTest(name):
@@ -253,6 +252,7 @@ class PlannerRunnerTests(unittest.TestCase):
         for case, profile, status_of_read in (
             ('cannot be read', b'', 1),
             ('valid text but the read failed', profile_text('auto-pilot-v1'), 1),
+            ('no planner field', profile_text('composer-pilot-v1'), 0),
             ('not JSON', b'{', 0),
             ('not an object', b'[]', 0),
             ('no name', b'{"planner": {"model": "auto"}}', 0),
@@ -272,6 +272,8 @@ class PlannerRunnerTests(unittest.TestCase):
                 self.assertEqual((status, record['reason'], record['requested_model'], record['attempts']),
                                  (2, 'invalid_profile', None, []))
                 self.assertEqual([command[-1] for command in self.commands], [runner.PROFILE])
+                if status_of_read:
+                    self.assertIn('--image must be a batch factory image', record['detail'])
 
     def test_auto_accepts_any_one_reported_name(self):
         good = json.dumps(catalog_plan())
