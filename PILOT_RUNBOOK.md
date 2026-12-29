@@ -204,7 +204,7 @@ Unproven until a live run: that the real CLI starts without a first-run dialog, 
 
 ### Auto batch image
 
-**This is the [current factory's](FACTORY_SETUP.md#current-factory) image.** It was rehearsed offline with a fake Cursor CLI, then installed on December 29, 2026, where one live single-bead pilot passed ([record](docs/evidence/2026-12-29-auto-factory-install.md)). [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
+**This is the [current factory's](FACTORY_SETUP.md#current-factory) image.** It was rehearsed offline with a fake Cursor CLI, then installed on December 29, 2026, where a live single-bead pilot passed on the installed image ([record](docs/evidence/2026-12-29-auto-factory-install.md)). [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
 
 **Results name no model.** A run records `requested_model: auto`, which says nothing about which model did the work, and different calls in one run may use different models. Don't pool Auto results with Composer or Haiku results, and don't cite them as evidence about any model.
 
@@ -225,7 +225,7 @@ Install it only as a new factory on fresh volumes, as for the Composer batch ima
 
 **Never swap this image and a Composer image on existing volumes.** The city config on the volume keeps the old model, and `cursor-guard` refuses every launch whose `--model` is not the active profile's (`launch must carry --model auto exactly once, as the profile does`). It exits 75 before it reserves the seat, so no attempt is spent, but an open batch gets no worker until the matching image is back.
 
-The live pilot shows that the pinned CLI accepted the interactive worker launch with `--model auto` on this account. Still unproven: the `--print` planner call, what the CLI reports as the model, that Auto draws on the included allowance with on-demand usage off, and how it behaves when that allowance runs out.
+The live pilots show that the pinned CLI accepted the interactive worker launch with `--model auto` on this account. Still unproven: the `--print` planner call, what the CLI reports as the model, that Auto draws on the included allowance with on-demand usage off, and how it behaves when that allowance runs out.
 
 ### Run a batch
 

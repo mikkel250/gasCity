@@ -36,7 +36,7 @@ Updated December 29, 2026. Update this section in the PR that changes an item's 
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
 | H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
 | H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
-| 16 (W9) | Installed December 29: `gascity-factory-auto-v1` runs the batch image with `auto-pilot-v1`, so its results name no model. One live single-bead pilot passed; no batch has run ([record](../../evidence/2026-12-29-auto-factory-install.md)). The Compose and docs PR is the owner's to merge |
+| 16 (W9) | Installed December 29: `gascity-factory-auto-v1` runs the batch image with `auto-pilot-v1`, so its results name no model. A live single-bead pilot passed on the current image; no batch has run ([record](../../evidence/2026-12-29-auto-factory-install.md)). The Compose and docs PR is the owner's to merge |
 | 14 (Lane B slice 3) | Merged in [PR #93](https://github.com/mikkel250/gasCity/pull/93) |
 | 15 (W5 part 2) | Merged in [PR #97](https://github.com/mikkel250/gasCity/pull/97) |
 | 18 (W11) | Merged in [PR #98](https://github.com/mikkel250/gasCity/pull/98) |

@@ -13,19 +13,19 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 ## Current factory
 
-On the `desktop-linux` Docker context, project `gascity-factory-auto-v1` runs service `city` with the batch image and [`auto-pilot-v1`](profiles/auto-pilot-v1.json) on a normal Compose network. It was installed on December 29, 2026 on fresh volumes; only Cursor's `auth.json` was copied from the previous factory, volume to volume. It has passed one live single-bead pilot, `run-GUXQrJkQ`, and no batch ([install record](docs/evidence/2026-12-29-auto-factory-install.md)).
+On the `desktop-linux` Docker context, project `gascity-factory-auto-v1` runs service `city` with the batch image and [`auto-pilot-v1`](profiles/auto-pilot-v1.json) on a normal Compose network. It was installed on December 29, 2026 on fresh volumes; only Cursor's `auth.json` was copied from the previous factory, volume to volume. A live single-bead pilot, `run-ZzAUEQb4`, passed on its current image, and no batch has run ([install record](docs/evidence/2026-12-29-auto-factory-install.md)).
 
 Both worker roles and the planner ask for `auto`. **Results name no model:** don't pool them with Composer or Haiku results, or cite them as evidence about any model ([Auto batch image](PILOT_RUNBOOK.md#auto-batch-image)).
 
-Compose defaults to the local image `gascity-factory-batch:auto-pilot-v1` by ID `sha256:f159efd8cd9a6fe94a0c96ba9f083ddbc3d8cf10ba3d2b341850840cab925510`. It was built offline from commit `314238c` (same tree as `main` at `117ee32`) on the pinned Option C image. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
+Compose defaults to the local image ID `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0`. It was built offline from commit `b5bb17c` (same tree as `main` at `8e70333`) on the pinned Option C image. On the factory host it is tagged `gascity-xfix-a:auto`; the tag `gascity-factory-batch:auto-pilot-v1` still names the first install's image until the export step below moves it. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
 
-SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `117ee32`:
+SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `8e70333`:
 
 | File | Source | SHA-256 |
 | --- | --- | --- |
 | `pilot-workflow/check` | [`infra/pilot-workflow/check`](infra/pilot-workflow/check) | `3ece0953c8f8827a29b8651c0d530625d891c87e7e48b571e5a827cde1a9a6de` |
 | `bead_judge/judge.py` | [`infra/bead_judge/judge.py`](infra/bead_judge/judge.py) | `6e7bcc4c9b396496626ee92fa931d538b2dbdf10e91bae59aacd9686c797cb8f` |
-| `pilot-workflow/batch-stage` | [`infra/pilot-workflow/batch-stage`](infra/pilot-workflow/batch-stage) | `58d7c5ac94ec58cff417cede9d1b43d7032fab5e3094c3f1e3d77d2ce1278846` |
+| `pilot-workflow/batch-stage` | [`infra/pilot-workflow/batch-stage`](infra/pilot-workflow/batch-stage) | `750e29ea5e66efeae12d80298521c775745dccb24f6f9db4f0eab51191a1744d` |
 
 ### Previous factory
 
