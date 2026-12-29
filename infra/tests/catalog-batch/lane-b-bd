@@ -1,0 +1,36 @@
+#!/usr/bin/python3 -I
+"""Fault fixture for the Lane B batch rehearsal: the `bd` that Gas City runs, slow to close one skipped step.
+
+After a failed step Gas City closes the later ones with this command, and each is ready for a moment before.
+The harness installs this over the real bd and names an attempt in /tmp/lane-b/skip-late. This holds back the
+close of that attempt until prepare, launched for it, reads its bead again, or until the guard holds the route.
+Then it becomes the real bd, as it does at once for every other command.
+"""
+import os
+from pathlib import Path
+import sys
+from time import monotonic, sleep
+
+HOLD = Path('/factory/city/.gc/runtime/cursor-guard/hold')
+LATE, MET = Path('/tmp/lane-b/skip-late'), Path('/tmp/lane-b/skip-met')
+LIMIT = 240  # Then the step closes with no launch, and the case fails.
+
+
+def called_by_prepare():
+    """Whether the gc that runs this command is a child of batch-stage."""
+    try:
+        parent = Path(f'/proc/{os.getppid()}/stat').read_text().rpartition(')')[2].split()[1]
+        return b'batch-stage\0prepare\0' in Path(f'/proc/{parent}/cmdline').read_bytes()
+    except OSError:
+        return False
+
+
+command = sys.argv[1:]
+if command[:1] in (['show'], ['close']) and LATE.exists() and LATE.read_text() in command:
+    if command[0] == 'close':
+        end = monotonic() + LIMIT
+        while not MET.exists() and not HOLD.exists() and monotonic() < end:
+            sleep(.05)
+    elif called_by_prepare():
+        MET.touch()
+os.execv('/usr/local/bin/bd-real', ['bd', *command])
