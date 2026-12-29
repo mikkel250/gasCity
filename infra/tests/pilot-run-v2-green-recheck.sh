@@ -11,6 +11,7 @@ if [[ ${1:-} != --inside ]]; then
     [[ $# == 1 ]] || { echo "usage: $0 IMAGE" >&2; exit 2; }
     exec docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true --pull never \
         --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"),target=/test.sh,readonly" \
+        --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/batch-stage/git,target=/usr/local/bin/git,readonly" \
         --entrypoint bash "$1" /test.sh --inside
 fi
 
@@ -37,9 +38,39 @@ exec "$real_gc" "\$@"
 EOF
 chmod +x "$scratch/bin/gc"
 export PATH=$scratch/bin:$PATH
+
+# Workers can write the shared repository's config and attributes. A command they name there must not run in
+# pilot-run's own Git (`check` and its rerun are the single-bead gate, which this does not cover).
+marks=$scratch/marks
+mark() { printf '#!/bin/sh\ntouch "%s-%s"\ncat\n' "$marks" "$1" > "$scratch/bin/$1"; chmod +x "$scratch/bin/$1"; }
+ran() { compgen -G "$marks-*" >/dev/null; }
+for command in smudge external command textconv; do mark "$command"; done
+git -C "$repo" config filter.worker.smudge "$scratch/bin/smudge"
+printf '*.go filter=worker diff=worker\n' > "$repo/.git/info/attributes"
+git -C "$repo" worktree add -q --detach "$scratch/control" && git -C "$repo" worktree remove --force "$scratch/control"
+ran && rm -f "$marks"-* || problem 'the control ran no configured filter'
 run=$(pilot-run prepare --task help "$(git -C "$repo" rev-parse HEAD)" 2> "$scratch/prepare.err") ||
     { cat "$scratch/prepare.err" >&2; exit 1; }
 dir=/factory/pilot-runs/$run
+! ran || problem 'prepare ran a filter from the repository config'
+git -C "$repo" config --remove-section filter.worker
+
+# A live worker of another run adds the filter just after each listing of the config (see batch-stage/git).
+cp "$repo/.git/config" /tmp/config-listed
+printf '[filter "worker"]\n\tsmudge = %s\n' "$scratch/bin/smudge" | cat /tmp/config-listed - > /tmp/config-used
+pilot-batch() { python3 -I /opt/factory/pilot-workflow/pilot-batch "$@"; }
+pilot-batch git -C "$repo" archive HEAD >/dev/null
+ran && rm -f "$marks"-* || problem 'the control ran no filter that was added after the listing'
+raced=$(pilot-run prepare --task help "$(git -C "$repo" rev-parse HEAD)" 2> "$scratch/prepare.err") ||
+    problem "prepare failed beside a worker that changes the config: $(tail -n 1 "$scratch/prepare.err")"
+! ran || problem 'prepare ran a filter that a worker added after the listing'
+cp /tmp/config-listed "$repo/.git/config"
+rm -f /tmp/config-listed /tmp/config-used "$marks"-*
+for tree in tests implementation; do
+    [[ -z $(git -C "/factory/pilot-runs/$raced/$tree" status --porcelain --untracked-files=all) &&
+        $(git -C "/factory/pilot-runs/$raced/$tree" symbolic-ref --short HEAD) == "pilot/$raced/$tree" ]] ||
+        problem "prepare left no clean $tree worktree on its own branch"
+done
 jq --arg root "$root" --arg hash "$(sha256sum "$dir/manifest.json" | cut -d ' ' -f 1)" \
     '{workflow_id: $root, events_after: 0, pre_launch: (. + {main: .base, manifest_sha256: $hash})}' \
     "$dir/manifest.json" > "$dir/dispatch.json"
@@ -96,6 +127,40 @@ rechecks=("$dir"/green-recheck-*/green.json)
 [[ ${#rechecks[@]} == 2 && -f ${rechecks[0]} ]] &&
     jq -es --arg commit "$good" 'all(.[]; .result == "pass" and .commit == $commit)' "${rechecks[@]}" >/dev/null ||
     problem 'good run: review and wait did not each record a passing rerun of their own'
+
+# The diff that review prints is Git's own, whatever diff command the repository names.
+git -C "$repo" config diff.external "$scratch/bin/external"
+git -C "$repo" config diff.worker.command "$scratch/bin/command"
+git -C "$repo" config diff.worker.textconv "$scratch/bin/textconv"
+git -C "$repo" diff "$good~2" "$good" -- >/dev/null
+ran && rm -f "$marks"-* || problem 'the control ran no configured diff command'
+expect 'planted diff commands' review 0 '+	if len(args) == 1 && args[0] == "--help"'
+! ran || problem 'review ran a diff command from the repository config'
+rm "$repo/.git/info/attributes"
+git -C "$repo" config --unset diff.external
+git -C "$repo" config --remove-section diff.worker
+
+# review and wait read main under a time limit. In a partial clone, a missing commit there makes Git fetch it with a
+# command that the config names.
+cp "$repo/.git/config" "$scratch/config"
+git -C "$repo" config core.repositoryFormatVersion 1
+git -C "$repo" config extensions.partialClone worker
+git -C "$repo" config remote.worker.promisor true
+git -C "$repo" config remote.worker.url "$repo"
+git -C "$repo" config remote.worker.uploadpack "touch $marks-uploadpack; false"
+accepted 'a partial clone that lacks nothing'
+main=$(<"$repo/.git/refs/heads/main")
+printf '%040d\n' 12 > "$repo/.git/refs/heads/main"
+git -C "$repo" show-ref --verify --hash refs/heads/main >/dev/null 2>&1 </dev/null || true
+ran && rm -f "$marks"-* || problem 'the control ran no configured fetch command'
+for action in review wait; do
+    expect 'planted fetch command' "$action" 3 "could not read current refs/heads/main for $run"
+    ! ran || problem "$action ran a fetch command from the repository config"
+    rm -f "$marks"-*
+done
+printf '%s\n' "$main" > "$repo/.git/refs/heads/main"
+cp "$scratch/config" "$repo/.git/config"
+accepted 'the restored repository'
 
 # The original record with another commit in it.
 forge() { jq --arg commit "$1" '.commit = $commit' "$scratch/green.json" > "$dir/artifacts/green.json"; }
