@@ -212,7 +212,7 @@ A worker that sets `gc.outcome=fail` on its first attempt, against its instructi
 
 - **Recognise it:** `pilot-run status "$RUN"` shows a step's first attempt closed with `fail` and another bead of that title still open. `pilot-run report "$RUN"` shows attempt 1 with `no verdict` and no attempt 2. `/opt/factory/pilot-workflow/cursor-guard status` still shows an `inflight` marker whose `at` is when attempt 1 launched.
 - **What happens by itself:** Gas City nudges the old session after a few minutes. If the worker obeys, it claims attempt 2 without a launch record, and the gate should then hold with `infra:ledger`. Otherwise the guard stops it at its wall time, at most 30 minutes after it started, and holds with `worker_wall_time_exceeded`. Attempt 2 is not spent.
-- **What to do:** wait for the hold, then follow [Guard recovery](#guard-recovery). After a wall-time hold, its `clear`, then the resume, let attempt 2 launch from a clean tree.
+- **What to do:** if attempt 1's bead has been closed for a minute, attempt 2's bead is unclaimed and nothing is held, repeat the sign-off. In `/factory/city`, find the old worker's session ID with `gc session list` and run `gc runtime drain-ack SESSION_ID`. Attempt 2 should launch within about 15 seconds: it did in both rehearsed stalls. Never do this to a session whose bead is open. If attempt 2 is already claimed, or this doesn't free the seat, wait for the hold, then follow [Guard recovery](#guard-recovery). After a wall-time hold, its `clear`, then the resume, let attempt 2 launch from a clean tree.
 
 ### Restart recovery
 
