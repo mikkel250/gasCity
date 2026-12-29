@@ -44,13 +44,13 @@ CLAUDE_SINGLE_BEAD_WORKER = ROOT / 'infra/tests/claude-pilot-fixture'
 # process name Gas City then sees, and every argument of a worker launch as the fakes record it. The last is the prompt.
 PROFILES = {
     'composer-pilot-v2': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
-                          'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], 'credentials': set(),
+                          'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'],
                           'effort_variable': None},
     'haiku-pilot-v1': {'provider': 'claude', 'cli': '/opt/claude/claude', 'comm': 'claude',
                        'argv': ['--disallowedTools=Agent,Task,Workflow,Skill', '--dangerously-skip-permissions',
                                 '--effort', 'low', '--model', 'claude-haiku-5-5', '--settings', '[omitted]',
                                 '--session-id', '[omitted]', '[omitted]'],
-                       'credentials': {'CLAUDE_CODE_OAUTH_TOKEN'}, 'effort_variable': 'low'},
+                       'effort_variable': 'low'},
 }
 OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
 
@@ -251,11 +251,11 @@ class Rehearsal:
                 f'the image does not run {self.profile}')
 
     def launched_by_profile(self, launches):
-        """Every worker started as the profile's CLI, with its model and nothing that selects another."""
+        """Every worker started as the profile's CLI, with its model, nothing that selects another, and no credential."""
         route = PROFILES[self.profile]
         for row in launches:
             require(row['comm'] == route['comm'] and row['argv'] == route['argv']
-                    and set(row['credentials']) <= route['credentials']
+                    and row['credentials'] == []
                     and row['effort_variable'] == route['effort_variable'],
                     f'a worker was not launched as {self.profile} says: {row}')
 
@@ -412,6 +412,13 @@ class Rehearsal:
         result = 'fail'
         try:
             getattr(self, 'case_' + self.case.replace('-', '_'))(image)
+            # Last, so that the workers of every later run in the case are checked too. The Cursor single-bead
+            # fixture records no launches.
+            if self.case in INSTALLED and (self.case, self.profile) != ('installed-single', 'composer-pilot-v2'):
+                launches = (self.worker('launch') if self.case == 'installed-full'
+                            else self.lines('/tmp/lane-b/claude-launches.jsonl'))
+                require(launches, 'no worker launch was recorded')
+                self.launched_by_profile(launches)
             result = 'pass'
         except Exception as error:  # A fault in this driver is a failed case too, and the next case still runs.
             detail = getattr(error, 'stderr', None) or getattr(error, 'output', None) or ''
@@ -940,9 +947,12 @@ class Rehearsal:
                           f'''jq '.workflow_id = "{first}"' /tmp/lane-b/changed > "$1"'''):
             self.launch_refused('a launch record that names the workflow of another run',
                                 f'or is not the workflow of {failing}', trial)
+        launched = len(self.worker('launch'))
         status, out, err = self.pilot_run('launch', trial)
         require(status == 0 and json.loads(out.splitlines()[-1])['plan_sha256'] == plan_sha256,
                 f'a trial of a failed plan did not launch: {err}')
+        # run() checks how its worker was started, so there must be one.
+        wait('the worker of the trial', lambda: len(self.worker('launch')) > launched, seconds=600)
 
     # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
     def case_installed_single(self, image):

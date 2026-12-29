@@ -27,6 +27,11 @@ GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CLAUDE_GUARD = '/opt/factory/pilot-workflow/claude-guard'
 DENIED = '--disallowedTools=Agent,Task,Workflow,Skill'
+# The start_command of Gas City 1.5.1's control-dispatcher, from `gc config show` in both images on December 29.
+DISPATCHER = (
+    'sh -c \'export GC_WORKFLOW_TRACE="${GC_WORKFLOW_TRACE:-${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-${GC_CITY}/.gc/runtime/control-dispatcher-trace.log}}"; '
+    'trace_dir="${GC_WORKFLOW_TRACE%/*}"; if [ "$trace_dir" = "$GC_WORKFLOW_TRACE" ]; then trace_dir="."; elif [ -z "$trace_dir" ]; '
+    'then trace_dir="/"; fi; mkdir -p "$trace_dir"; exec "${GC_BIN:-gc}" convoy control --serve --follow {{.Agent}}\'')
 CONFIG = '''
 [workspace]
 max_active_sessions = 2
@@ -412,8 +417,9 @@ class Routes(ValidatorCase):
             self.config = CONFIG
 
     def test_only_the_dispatcher_has_its_own_start_command(self):
-        dispatcher = ('[[agent]]\nname = "control-dispatcher"\nstart_command = "gc convoy control --serve"\n'
-                      'process_names = ["gc"]\n')
+        command = json.dumps(DISPATCHER)
+        dispatcher = (f'[[agent]]\nname = "control-dispatcher"\nstart_command = {command}\nprompt_mode = "none"\n'
+                      'process_names = ["gc"]\nmax_active_sessions = 1\n')
         for name in self.each_profile():
             with self.subTest(profile=name, control=True):
                 self.agents = dispatcher
@@ -422,7 +428,11 @@ class Routes(ValidatorCase):
                            dispatcher + '[[agent]]\nname = "extra"\nstart_command = "claude"\nprocess_names = ["gc"]\n',
                            dispatcher * 2, dispatcher + '[[agent]]\nname = "control-dispatcher"\n',
                            dispatcher + f'provider = "{self.route}"\n',
-                           dispatcher.replace('["gc"]', '["gc", "claude"]')):
+                           dispatcher.replace('["gc"]', '["gc", "claude"]'),
+                           dispatcher.replace(command, '"claude --model opus"'),
+                           dispatcher.replace(command, json.dumps(DISPATCHER.replace('exec ', 'claude; exec '))),
+                           dispatcher.replace(f'start_command = {command}\n', ''),
+                           dispatcher + 'args = ["--model", "opus"]\n', dispatcher + '[agent.env]\nGC_BIN = "claude"\n'):
                 with self.subTest(profile=name, agents=agents):
                     self.agents = agents
                     self.refused('profile/config mismatch: an agent has its own start_command')
@@ -649,16 +659,36 @@ class RehearsalLaunchCheck(unittest.TestCase):
     def test_accepts_the_recorded_haiku_launch_and_refuses_altered_ones(self):
         shown, good = self.SHOWN, self.STARTED
         self.check('haiku-pilot-v1', argv=shown, **good)
-        self.check('haiku-pilot-v1', argv=shown, **{**good, 'credentials': ['CLAUDE_CODE_OAUTH_TOKEN']})
         for argv in (shown[1:], ['--disallowedTools=Agent,Task,Workflow', *shown[1:]], [*shown[:3], 'max', *shown[4:]],
                      [*shown[:5], 'claude-opus-5-6', *shown[6:]], [*shown[:6], *shown[8:]], shown[:-1],
                      [*shown[:-1], '--fallback-model', *shown[-2:]], [*shown, '[omitted]']):
             with self.subTest(argv=argv):
                 self.refused('haiku-pilot-v1', argv=argv, **good)
+        # Offline, so not even the subscription login may be there.
         for change in ({'comm': 'cursor-agent'}, {'credentials': ['ANTHROPIC_API_KEY']},
+                       {'credentials': ['CLAUDE_CODE_OAUTH_TOKEN']},
                        {'credentials': ['CURSOR_API_KEY']}, {'effort_variable': None}):
             with self.subTest(change=change):
                 self.refused('haiku-pilot-v1', argv=shown, **{**good, **change})
+
+    def test_an_installed_case_checks_every_launch_after_its_last_run(self):
+        composer = {'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], 'comm': 'cursor-agent',
+                    'credentials': [], 'effort_variable': None}
+        haiku = {'argv': self.SHOWN, **self.STARTED}
+        for case, profile, good in (('installed-full', 'composer-pilot-v2', composer),
+                                    ('installed-full', 'haiku-pilot-v1', haiku),
+                                    ('installed-single', 'haiku-pilot-v1', haiku)):
+            for last, result in ((good, 'pass'), ({**good, 'comm': 'other'}, 'fail'), (None, 'fail')):
+                with self.subTest(case=case, profile=profile, result=result):
+                    rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+                    rehearsal.case, rehearsal.profile, rehearsal.evidence, rehearsal.container = case, profile, '', None
+                    launches = []
+                    rehearsal.lines = lambda _path: launches
+                    # The last run of the case starts one more worker, after any check of its own.
+                    setattr(rehearsal, 'case_' + case.replace('-', '_'),
+                            lambda _image: launches.extend([{'event': 'launch', **row} for row in (good, last) if last]))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(rehearsal.run('image'), result)
 
     def recorders(self):
         """The two fakes' argument filters."""
@@ -700,21 +730,29 @@ class RehearsalLaunchCheck(unittest.TestCase):
                             "echo '{}' | gc --city /city prime --hook >/dev/null\necho claimed", '_', settings],
                            check=True, capture_output=True, timeout=30)
 
-        def hooks(*commands):
-            return {'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': c} for c in commands]}]}}
+        def hooks(*commands, **matcher):
+            return {'hooks': {'SessionStart': [
+                {**matcher, 'hooks': [{'type': 'command', 'command': c} for c in commands]}]}}
 
         with tempfile.TemporaryDirectory() as scratch:
             ran, path = Path(scratch, 'ran'), Path(scratch, 'settings.json')
             args = ['--model', 'claude-haiku-5-5', '--settings', str(path), 'the prompt']
             for name, start in (('worker', lambda args: self.worker.start_session('claude', args)), ('fixture', fixture)):
                 with self.subTest(name=name, control=True):
-                    path.write_text(json.dumps(hooks(f'cat >> "{ran}"', f'echo second >> "{ran}"')))
-                    start(args)
-                    self.assertIn('SessionStart', ran.read_text())
-                    self.assertIn('second', ran.read_text())
-                    ran.unlink()
+                    for matcher in ({}, {'matcher': ''}, {'matcher': '*'}, {'matcher': 'startup'},
+                                    {'matcher': 'startup|resume'}):
+                        settings = hooks(f'cat >> "{ran}"', f'echo second >> "{ran}"', **matcher)
+                        settings['hooks']['SessionStart'] += hooks(f'echo resumed >> "{ran}"',
+                                                                   matcher='resume')['hooks']['SessionStart']
+                        path.write_text(json.dumps(settings))
+                        start(args)
+                        self.assertIn('SessionStart', ran.read_text())
+                        self.assertIn('second', ran.read_text())
+                        self.assertNotIn('resumed', ran.read_text())
+                        ran.unlink()
                 for settings in ({}, {'hooks': {}}, {'hooks': {'UserPromptSubmit': hooks('true')['hooks']['SessionStart']}},
-                                 {'hooks': {'SessionStart': []}}, {'hooks': {'SessionStart': [{'hooks': []}]}}, hooks('false')):
+                                 {'hooks': {'SessionStart': []}}, {'hooks': {'SessionStart': [{'hooks': []}]}}, hooks('false'),
+                                 hooks('true', matcher='resume'), hooks('true', matcher='resume|clear')):
                     with self.subTest(name=name, settings=settings):
                         path.write_text(json.dumps(settings))
                         with self.assertRaises((ValueError, subprocess.CalledProcessError)):

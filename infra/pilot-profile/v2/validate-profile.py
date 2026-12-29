@@ -47,6 +47,8 @@ PERMISSION_MODES = {
 # Workers inherit the container's environment, which is also this process's.
 EFFORT_VARIABLE = 'CLAUDE_CODE_EFFORT_LEVEL'
 ENVIRONMENT = os.environ
+# The SHA-256 of the start_command Gas City 1.5.1 gives its own control-dispatcher, the same in every city.
+DISPATCHER_COMMAND = 'b3a4db081ca59a34aaa395fabaae00b2af5c1c14a59b5fc3aa994053f1c8e4c3'
 POLICY = {
     'schema_version': 2,
     'max_worker_seats': 1,
@@ -223,9 +225,11 @@ def validate():
             require_equal('options of an agent on the worker provider', [{'model': model}, None, None],
                           [worker.get('option_defaults', {'model': model}), worker.get('args'), worker.get('env')])
     # A start_command bypasses the guard. Only Gas City's own dispatcher, which runs no model, has one.
-    dispatchers = [[a['name'], a.get('provider'), a.get('process_names')] for a in config['agent']
-                   if 'start_command' in a or a['name'] == 'control-dispatcher']
-    if dispatchers not in ([], [['control-dispatcher', None, ['gc']]]):
+    commands = [a for a in config['agent'] if 'start_command' in a or a['name'] == 'control-dispatcher']
+    if commands and [[a['name'], a.get('process_names'), hashlib.sha256(str(a.get('start_command')).encode()).hexdigest(),
+                      a.keys() - {'name', 'description', 'start_command', 'prompt_mode', 'process_names',
+                                  'max_active_sessions'}] for a in commands] != [
+            ['control-dispatcher', ['gc'], DISPATCHER_COMMAND, set()]]:
         raise ValueError('profile/config mismatch: an agent has its own start_command')
 
     for formula, limits in profile['formulas'].items():

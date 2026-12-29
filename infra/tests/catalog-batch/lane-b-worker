@@ -55,10 +55,12 @@ def start_session(comm, args):
     if '--settings' not in args:
         raise ValueError('started as Claude without --settings')
     settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
+    # Only the groups that apply to a new session: a "resume" matcher, for one, does not.
     commands = [hook['command'] for group in settings.get('hooks', {}).get('SessionStart', [])
+                if group.get('matcher') in (None, '', '*') or re.fullmatch(group['matcher'], 'startup')
                 for hook in group.get('hooks', []) if hook.get('command')]
     if not commands:
-        raise ValueError('--settings has no SessionStart hook')
+        raise ValueError('--settings has no SessionStart hook for a new session')
     for hook in commands:
         subprocess.run(['sh', '-c', hook], check=True, stdout=subprocess.DEVNULL, timeout=30,
                        input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'startup'}).encode())

@@ -32,8 +32,11 @@ gc() {
         cat >/dev/null
         local hooks hook
         [[ -n $settings ]] || { echo 'claude-pilot-fixture: started without --settings' >&2; return 1; }
-        hooks=$(jq -er '.hooks.SessionStart[].hooks[].command | strings | select(. != "")' "$settings") ||
-            { echo 'claude-pilot-fixture: --settings has no SessionStart hook' >&2; return 1; }
+        # Only the groups that apply to a new session: a "resume" matcher, for one, does not.
+        hooks=$(jq -er '.hooks.SessionStart[] | (.matcher // "") as $matcher |
+            select($matcher == "" or $matcher == "*" or ("startup" | test("\\A(?:" + $matcher + ")\\z"))) |
+            .hooks[].command | strings | select(. != "")' "$settings") ||
+            { echo 'claude-pilot-fixture: --settings has no SessionStart hook for a new session' >&2; return 1; }
         while IFS= read -r hook; do
             printf '{"hook_event_name":"SessionStart","source":"startup"}\n' | sh -c "$hook" || return 1
         done <<<"$hooks"
