@@ -28,13 +28,15 @@ SINGLE_BEAD_STEPS = {
     'implement': ('implementation', 'green', ['write-test']),
 }
 BATCH_COUNTS = range(5, 9)
-# The three approved worker routes: a profile, its provider and the options that provider resolves to.
+# The three approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
 # Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
-# defaults to effort = max, so the Claude route states its effort.
+# defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
+# can start a subagent on another model. The "=" keeps the flag from reading the prompt as a tool name.
 ROUTES = {
-    'composer-pilot-v2': ('cursor', {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
-    'auto-pilot-v1': ('cursor', {'model': 'auto', 'mcp_approval': 'prompt'}),
-    'haiku-pilot-v1': ('claude', {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
+    'composer-pilot-v2': ('cursor', ['-f', '--trust'], {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
+    'auto-pilot-v1': ('cursor', ['-f', '--trust'], {'model': 'auto', 'mcp_approval': 'prompt'}),
+    'haiku-pilot-v1': ('claude', ['--disallowedTools=Agent,Task,Workflow,Skill'],
+                       {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
 }
 # The model runner.py is told to ask for, by profile. The Claude route plans on Composer too.
 PLANNER_MODELS = {'composer-pilot-v2': 'composer-2.5', 'auto-pilot-v1': 'auto', 'haiku-pilot-v1': 'composer-2.5'}
@@ -48,6 +50,8 @@ PERMISSION_MODES = {
 # Workers inherit the container's environment, which is also this process's.
 EFFORT_VARIABLE = 'CLAUDE_CODE_EFFORT_LEVEL'
 ENVIRONMENT = os.environ
+# The SHA-256 of the start_command Gas City 1.5.1 gives its own control-dispatcher, the same in every city.
+DISPATCHER_COMMAND = 'b3a4db081ca59a34aaa395fabaae00b2af5c1c14a59b5fc3aa994053f1c8e4c3'
 POLICY = {
     'schema_version': 2,
     'max_worker_seats': 1,
@@ -167,8 +171,9 @@ def validate():
     model = declared['option_defaults']['model']
     if not isinstance(model, str) or not model.strip() or model.strip().casefold().endswith('-fast'):
         raise ValueError('unsupported model slug')
-    route, options = ROUTES[profile['name']]
-    require_equal('provider and model pair', [declared.get('name'), declared.get('option_defaults')], [route, options])
+    route, args, options = ROUTES[profile['name']]
+    require_equal('provider and model pair', [declared.get('name'), declared.get('args'), declared.get('option_defaults')],
+                  [route, args, options])
     if 'effort' in options:
         require_equal(EFFORT_VARIABLE + ' in the environment', ENVIRONMENT.get(EFFORT_VARIABLE), options['effort'])
     provider = json.loads(gc_output('config', 'explain', '--provider', route, '--json'))
@@ -217,6 +222,21 @@ def validate():
     require_equal('profile roles', profile['roles'], roles)
     if len({role['work_dir'] for role in roles.values()}) != len(roles):
         raise ValueError('profile/config mismatch: worker seats are not distinct')
+    # Gas City adds an agent named after each provider. It has no options, so it takes the provider's, checked above.
+    # An agent's own arguments or environment could name another model as well.
+    for worker in config['agent']:
+        if worker.get('provider') == route:
+            require_equal('options of an agent on the worker provider', [{'model': model}, None, None],
+                          [worker.get('option_defaults', {'model': model}), worker.get('args'), worker.get('env')])
+    # A start_command bypasses the guard. Only Gas City's own dispatchers, which run no model, have one: the city's
+    # and, once the start script has added the rig, the pilot's.
+    dispatchers = [a for a in config['agent'] if 'start_command' in a or a['name'] == 'control-dispatcher']
+    if [a.get('dir') for a in dispatchers] not in ([], [None], [None, 'pilot']) or any(
+            [a['name'], a.get('process_names'), hashlib.sha256(str(a.get('start_command')).encode()).hexdigest()]
+            != ['control-dispatcher', ['gc'], DISPATCHER_COMMAND]
+            or a.keys() - {'name', 'description', 'dir', 'start_command', 'prompt_mode', 'process_names',
+                           'max_active_sessions'} for a in dispatchers):
+        raise ValueError('profile/config mismatch: an agent has its own start_command')
 
     for formula, limits in profile['formulas'].items():
         document = tomllib.loads((FORMULAS / (formula + '.formula.toml')).read_text())

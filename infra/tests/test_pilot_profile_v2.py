@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,12 @@ HAIKU_PROFILE = ROOT / 'profiles/haiku-pilot-v1.json'
 GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CLAUDE_GUARD = '/opt/factory/pilot-workflow/claude-guard'
+DENIED = '--disallowedTools=Agent,Task,Workflow,Skill'
+# The start_command of Gas City 1.5.1's control-dispatcher, from `gc config show` in both images on December 29.
+DISPATCHER = (
+    'sh -c \'export GC_WORKFLOW_TRACE="${GC_WORKFLOW_TRACE:-${GC_CONTROL_DISPATCHER_TRACE_DEFAULT:-${GC_CITY}/.gc/runtime/control-dispatcher-trace.log}}"; '
+    'trace_dir="${GC_WORKFLOW_TRACE%/*}"; if [ "$trace_dir" = "$GC_WORKFLOW_TRACE" ]; then trace_dir="."; elif [ -z "$trace_dir" ]; '
+    'then trace_dir="/"; fi; mkdir -p "$trace_dir"; exec "${GC_BIN:-gc}" convoy control --serve --follow {{.Agent}}\'')
 CONFIG = '''
 [workspace]
 max_active_sessions = 2
@@ -36,6 +43,8 @@ skip = ["mol-dog-stale-db"]
 name = "cursor-smoke"
 provider = "cursor"
 max_active_sessions = 0
+[agent.option_defaults]
+model = "{probe}"
 [[agent]]
 name = "pilot-test-author"
 description = "Write only the test"
@@ -61,7 +70,7 @@ EXPLAINED = {
         'command': GUARD, 'args': ['-f', '--trust'], 'env': None, 'resume_command': '', 'permission_modes': None,
         'option_defaults': {'mcp_approval': 'prompt', 'model': 'composer-2.5'}}},
     'claude': {'ok': True, 'name': 'claude', 'builtin_ancestor': 'claude', 'resolved': {
-        'command': CLAUDE_GUARD, 'args': None, 'env': None, 'resume_command': '',
+        'command': CLAUDE_GUARD, 'args': [DENIED], 'env': None, 'resume_command': '',
         'permission_modes': {'auto-edit': '--permission-mode acceptEdits', 'full-auto': '--permission-mode dontAsk',
                              'plan': '--permission-mode plan', 'unrestricted': '--dangerously-skip-permissions'},
         'option_defaults': {'effort': 'low', 'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted'}}},
@@ -106,8 +115,10 @@ class ValidatorCase(unittest.TestCase):
     def gc_output(self, *args):
         self.asked.append(args)
         if args == ('config', 'show'):
+            # The manual probe is on Cursor: it runs the profile's model in a Cursor city, Composer beside Claude.
             return self.config.format(city=self.root / 'city', daemon=self.daemon, agents=self.agents,
-                                 provider=self.route, model=self.model)
+                                      provider=self.route, model=self.model,
+                                      probe=self.model if self.route == 'cursor' else 'composer-2.5')
         self.assertEqual((args[:3], args[4:]), (('config', 'explain', '--provider'), ('--json',)))
         return json.dumps(self.explained[args[3]])
 
@@ -396,6 +407,78 @@ class Routes(ValidatorCase):
                     self.city_agrees()
                     self.refused(self.PAIR)
 
+    def test_rejects_altered_arguments(self):
+        cursor = (['-f', '--trust', '--model', 'composer-2.5-fast'], ['-f', '--trust', '--cloud'], ['-f'],
+                  ['--trust', '-f'], [], None)
+        cases = {'composer-pilot-v2': cursor,
+                 'auto-pilot-v1': (*cursor, ['-f', '--trust', '--model', 'composer-2.5'],
+                                   ['-f', '--trust', '--model', 'auto']),
+                 'haiku-pilot-v1': ([DENIED, '--model', 'claude-opus-5-6'], [DENIED, '--fallback-model', 'opus'],
+                                    [DENIED, '--effort', 'max'], [DENIED, '--settings', '{"env": {}}'],
+                                    ['--disallowedTools=Agent,Task,Workflow'],
+                                    ['--disallowedTools', 'Agent,Task,Workflow,Skill'], [], None)}
+        for name in self.each_profile():
+            for args in cases[name]:
+                with self.subTest(profile=name, args=args):
+                    self.reset()
+                    self.profile['provider']['args'] = args
+                    self.city_agrees()
+                    self.refused(self.PAIR)
+
+    def test_every_agent_on_the_worker_provider_runs_the_profile_model(self):
+        reason = 'profile/config mismatch: options of an agent on the worker provider'
+        for name in self.each_profile():
+            extra = f'[[agent]]\nname = "extra"\nprovider = "{self.route}"\n'
+            options = '[agent.option_defaults]\nmodel = "%s"\n'
+            # Controls: the approved model, and no options, as in the agent Gas City names after the provider.
+            for agents in (extra, extra + options % self.model):
+                with self.subTest(profile=name, agents=agents):
+                    self.agents = agents
+                    self.validate()
+            for agents in (extra + options % 'another-model', extra + options % self.model + 'effort = "max"\n',
+                           extra + '[agent.option_defaults]\n', extra + 'args = ["--model", "another-model"]\n',
+                           extra + '[agent.env]\nANTHROPIC_MODEL = "another-model"\n'):
+                with self.subTest(profile=name, agents=agents):
+                    self.agents = agents
+                    self.refused(reason)
+            self.agents = ''
+            probe = 'provider = "cursor"\nmax_active_sessions = 0\n[agent.option_defaults]\nmodel = "{probe}"'
+            self.assertIn(probe, CONFIG)
+            for model in (self.model, 'another-model', *sorted({'composer-2.5', 'auto'} - {self.model})):
+                with self.subTest(profile=name, probe=model):
+                    self.config = CONFIG.replace(probe, probe.replace('"cursor"', f'"{self.route}"')
+                                                 .replace('{probe}', model))
+                    self.validate() if model == self.model else self.refused(reason)
+            self.config = CONFIG
+
+    def test_only_the_dispatcher_has_its_own_start_command(self):
+        command = json.dumps(DISPATCHER)
+        dispatcher = (f'[[agent]]\nname = "control-dispatcher"\nstart_command = {command}\nprompt_mode = "none"\n'
+                      'process_names = ["gc"]\nmax_active_sessions = 1\n')
+        # A started city has a second one, for its rig.
+        rig = dispatcher.replace('start_command', 'dir = "pilot"\nstart_command')
+        for name in self.each_profile():
+            for agents in (dispatcher, dispatcher + rig):
+                with self.subTest(profile=name, control=agents):
+                    self.agents = agents
+                    self.validate()
+            for agents in (rig, dispatcher + rig * 2, dispatcher + rig.replace('"pilot"', '"other"'),
+                           dispatcher + rig.replace(command, '"claude --model opus"'),
+                           dispatcher + rig + '[agent.env]\nGC_BIN = "claude"\n',
+                           '[[agent]]\nname = "extra"\nstart_command = "claude --model opus"\n',
+                           dispatcher + '[[agent]]\nname = "extra"\nstart_command = "claude"\nprocess_names = ["gc"]\n',
+                           dispatcher * 2, dispatcher + '[[agent]]\nname = "control-dispatcher"\n',
+                           dispatcher + f'provider = "{self.route}"\n',
+                           dispatcher.replace('["gc"]', '["gc", "claude"]'),
+                           dispatcher.replace(command, '"claude --model opus"'),
+                           dispatcher.replace(command, json.dumps(DISPATCHER.replace('exec ', 'claude; exec '))),
+                           dispatcher.replace(f'start_command = {command}\n', ''),
+                           dispatcher + 'args = ["--model", "opus"]\n', dispatcher + '[agent.env]\nGC_BIN = "claude"\n'):
+                with self.subTest(profile=name, agents=agents):
+                    self.agents = agents
+                    self.refused('profile/config mismatch: an agent has its own start_command')
+            self.agents = ''
+
     def test_rejects_another_profile_name(self):
         for name in self.each_profile():
             for renamed in ('composer-pilot-v1', 'composer-pilot-v3', 'auto-pilot-v2', 'haiku-pilot-v2', 'opus-pilot-v1', '', None, 2):
@@ -441,7 +524,7 @@ class HaikuValidator(ValidatorCase):
             'provider': 'claude', 'requested_model': 'claude-haiku-5-5',
             'superpowers_revision': self.profile['superpowers_revision']})
         self.assertEqual(self.profile['provider'], {
-            'name': 'claude', 'builtin_ancestor': 'claude', 'command': CLAUDE_GUARD, 'args': None,
+            'name': 'claude', 'builtin_ancestor': 'claude', 'command': CLAUDE_GUARD, 'args': [DENIED],
             'option_defaults': {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}})
         # The cursor-smoke probe still names Cursor, so its provider is checked as well.
         self.assertEqual(self.asked, [('config', 'show'), ('config', 'explain', '--provider', 'claude', '--json'),
@@ -474,8 +557,9 @@ class HaikuValidator(ValidatorCase):
         del self.explained['claude']['resolved']['option_defaults']['effort']
         self.refused('profile/config mismatch: provider')
         self.reset()
-        self.explained['claude']['resolved']['args'] = ['--effort', 'max']
-        self.refused('profile/config mismatch: provider')
+        for args in ([DENIED, '--effort', 'max'], None):
+            self.explained['claude']['resolved']['args'] = args
+            self.refused('profile/config mismatch: provider')
 
     def test_rejects_a_claude_provider_outside_its_guard(self):
         for command in ('/opt/claude/claude', GUARD, 'claude'):
@@ -533,8 +617,9 @@ class HaikuImageSources(unittest.TestCase):
         declared = self.profile['provider']
         claude = self.city['providers']['claude']
         # Gas City adds permission_mode from the built-in; the template states the model and the effort.
-        self.assertEqual(claude, {'base': 'builtin:claude', 'command': declared['command'], 'option_defaults': {
-            key: declared['option_defaults'][key] for key in ('model', 'effort')}})
+        self.assertEqual(claude, {
+            'base': 'builtin:claude', 'command': declared['command'], 'args': declared['args'],
+            'option_defaults': {key: declared['option_defaults'][key] for key in ('model', 'effort')}})
         self.assertEqual(self.city['providers']['cursor']['command'], GUARD)
         self.assertEqual(set(self.city['providers']), {'claude', 'cursor'})
         self.assertEqual(self.city['workspace']['max_active_sessions'], self.profile['max_active_sessions'])
@@ -564,13 +649,43 @@ class HaikuImageSources(unittest.TestCase):
         probe = tomllib.loads((V2 / 'auto/agents/cursor-smoke/agent.toml').read_text())
         self.assertEqual((probe['option_defaults'], probe['max_active_sessions']), ({'model': 'auto'}, 0))
 
-    def test_the_default_build_installs_the_composer_profile(self):
+    def build(self, *args):
+        """Run build-image.sh with a docker that keeps the staged files and then fails the build."""
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
         script = (V2 / 'build-image.sh').read_text()
-        self.assertIn("profile=composer-pilot-v2 claude_image=''\n", script)
-        self.assertEqual(script.count('profile=haiku-pilot-v1'), 1)
-        self.assertEqual(script.count('profile=auto-pilot-v1\n'), 1)
-        self.assertIn('if [[ ${1:-} == --auto ]]; then', script)
-        self.assertIn('elif [[ ${1:-} == --haiku ]]; then', script)
+        base_id, = re.findall(r'^base_id=(sha256:[0-9a-f]{64})$', script, re.M)
+        docker = root / 'docker'
+        docker.write_text(f'''#!/bin/sh
+echo "$1" >> "{root}/calls"
+case "$1 $2" in
+    'image inspect') echo {base_id} ;;
+    build*) cp -R . "{root}/staged"; exit 1 ;;
+    *) exit 1 ;;
+esac
+''')
+        docker.chmod(0o755)
+        done = subprocess.run(['bash', str(V2 / 'build-image.sh'), *args], capture_output=True, text=True, timeout=60,
+                              env={**os.environ, 'PATH': f'{root}{os.pathsep}{os.environ["PATH"]}'})
+        calls = root / 'calls'
+        return done, calls.read_text().split() if calls.exists() else [], root / 'staged'
+
+    def test_the_default_build_installs_the_composer_profile(self):
+        done, calls, staged = self.build('test:tag')
+        self.assertEqual((done.returncode, calls), (1, ['image', 'build']), done.stderr)
+        committed = subprocess.run(['git', 'show', 'HEAD:profiles/composer-pilot-v2.json'], cwd=ROOT, check=True,
+                                   capture_output=True).stdout
+        self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
+        self.assertEqual((staged / 'factory/profiles/active.json').read_bytes(), committed)
+        self.assertEqual(json.loads(committed)['name'], 'composer-pilot-v2')
+        self.assertFalse((staged / 'claude').exists())
+        self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
+
+    def test_a_haiku_build_without_a_claude_image_stops_before_docker(self):
+        done, calls, _ = self.build('--haiku', '', 'test:tag')
+        self.assertEqual((done.returncode, done.stderr, calls),
+                         (1, 'build-image: --haiku needs a CLAUDE_IMAGE\n', []))
 
 
 class RehearsalLaunchCheck(unittest.TestCase):
@@ -581,6 +696,10 @@ class RehearsalLaunchCheck(unittest.TestCase):
         loader = SourceFileLoader('lane_b_batch', str(ROOT / 'infra/tests/catalog-batch/lane-b-batch'))
         cls.batch = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(cls.batch)
+        loader = SourceFileLoader('lane_b_worker', str(ROOT / 'infra/tests/catalog-batch/lane-b-worker'))
+        cls.worker = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.worker)
+        cls.fixture = (ROOT / 'infra/tests/claude-pilot-fixture').read_text()
 
     def check(self, profile, **launch):
         rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
@@ -599,37 +718,154 @@ class RehearsalLaunchCheck(unittest.TestCase):
         good = {'comm': 'cursor-agent', 'credentials': [], 'effort_variable': None}
         for *flags, _prompt in recorded:
             self.check('composer-pilot-v2', argv=[*flags, '[omitted]'], **good)
-        for argv in (['-f', '--trust', '--model', 'auto'], ['-f', '--trust'], ['--model', 'composer-2.5'],
-                     [*flags, '--model', 'auto'], [*flags, '--effort', 'max']):
+        for argv in (['-f', '--trust', '--model', 'auto', '[omitted]'], ['-f', '--trust', '[omitted]'],
+                     ['--model', 'composer-2.5', '[omitted]'], [*flags, '--model', 'auto', '[omitted]'],
+                     [*flags, '--effort', 'max', '[omitted]'], [*flags, '--cloud', '[omitted]'],
+                     [*flags, '[omitted]', '[omitted]'], flags):
             with self.subTest(argv=argv):
                 self.refused('composer-pilot-v2', argv=argv, **good)
         for change in ({'comm': 'claude'}, {'credentials': ['CURSOR_API_KEY']}, {'effort_variable': 'low'}):
             with self.subTest(change=change):
-                self.refused('composer-pilot-v2', argv=flags, **{**good, **change})
+                self.refused('composer-pilot-v2', argv=[*flags, '[omitted]'], **{**good, **change})
+
+    # A Haiku worker's arguments in Gas City's order, and what a fake may record of them.
+    HAIKU = [DENIED, '--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5',
+             '--settings', '/city/settings.json', '--session-id', '7e5df28e-4936-4d6f-a677-a3fd12f3bd38',
+             'Do the bead.\n--model\nlow\nclaude-secret']
+    SHOWN = [*HAIKU[:6], '--settings', '[omitted]', '--session-id', '[omitted]', '[omitted]']
+    STARTED = {'comm': 'claude', 'credentials': [], 'effort_variable': 'low'}
 
     def test_accepts_an_auto_launch_and_refuses_altered_ones(self):
         flags = ['-f', '--trust', '--model', 'auto']
         good = {'comm': 'cursor-agent', 'credentials': [], 'effort_variable': None}
         self.check('auto-pilot-v1', argv=[*flags, '[omitted]'], **good)
-        for argv in (['-f', '--trust', '--model', 'composer-2.5'], ['-f', '--trust'], [*flags, '--model', 'composer-2.5']):
+        for argv in (['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], ['-f', '--trust', '[omitted]'],
+                     ['--model', 'auto', '[omitted]'], [*flags, '--model', 'composer-2.5', '[omitted]'],
+                     [*flags, '--effort', 'max', '[omitted]'], [*flags, '--cloud', '[omitted]'],
+                     [*flags, '[omitted]', '[omitted]'], flags):
             with self.subTest(argv=argv):
                 self.refused('auto-pilot-v1', argv=argv, **good)
-        for change in ({'comm': 'claude'}, {'credentials': ['CURSOR_API_KEY']}):
+        for change in ({'comm': 'claude'}, {'credentials': ['CURSOR_API_KEY']}, {'effort_variable': 'low'}):
             with self.subTest(change=change):
-                self.refused('auto-pilot-v1', argv=flags, **{**good, **change})
+                self.refused('auto-pilot-v1', argv=[*flags, '[omitted]'], **{**good, **change})
 
     def test_accepts_the_recorded_haiku_launch_and_refuses_altered_ones(self):
-        # As recorded in the Haiku image on December 27.
-        flags = ['--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5']
-        good = {'comm': 'claude', 'credentials': [], 'effort_variable': 'low'}
-        self.check('haiku-pilot-v1', argv=[*flags, '[omitted]'], **good)
-        self.check('haiku-pilot-v1', argv=flags, **{**good, 'credentials': ['CLAUDE_CODE_OAUTH_TOKEN']})
-        for argv in ([*flags[:2], 'max', *flags[3:]], [*flags[:4], 'claude-opus-5-6'], flags[:3]):
+        shown, good = self.SHOWN, self.STARTED
+        self.check('haiku-pilot-v1', argv=shown, **good)
+        # Gas City's second start of a session whose first one died has no session ID. Recorded on December 29.
+        retried = [*shown[:8], shown[-1]]
+        self.check('haiku-pilot-v1', argv=retried, **good)
+        for argv in (retried[1:], [*retried[:5], 'claude-opus-5-6', *retried[6:]], [*retried[:6], retried[-1]],
+                     [*retried[:-1], '--resume', *retried[-2:]], [*shown[:8], '--resume', *shown[9:]],
+                     [*shown[:9], shown[-1]],
+                     shown[1:], ['--disallowedTools=Agent,Task,Workflow', *shown[1:]], [*shown[:3], 'max', *shown[4:]],
+                     [*shown[:5], 'claude-opus-5-6', *shown[6:]], [*shown[:6], *shown[8:]], shown[:-1],
+                     [*shown[:-1], '--fallback-model', *shown[-2:]], [*shown, '[omitted]']):
             with self.subTest(argv=argv):
                 self.refused('haiku-pilot-v1', argv=argv, **good)
-        for change in ({'comm': 'cursor-agent'}, {'credentials': ['ANTHROPIC_API_KEY']}, {'effort_variable': None}):
+        # Offline, so not even the subscription login may be there.
+        for change in ({'comm': 'cursor-agent'}, {'credentials': ['ANTHROPIC_API_KEY']},
+                       {'credentials': ['CLAUDE_CODE_OAUTH_TOKEN']},
+                       {'credentials': ['CURSOR_API_KEY']}, {'effort_variable': None}):
             with self.subTest(change=change):
-                self.refused('haiku-pilot-v1', argv=flags, **{**good, **change})
+                self.refused('haiku-pilot-v1', argv=shown, **{**good, **change})
+
+    def test_an_installed_case_checks_every_launch_after_its_last_run(self):
+        composer = {'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'], 'comm': 'cursor-agent',
+                    'credentials': [], 'effort_variable': None}
+        haiku = {'argv': self.SHOWN, **self.STARTED}
+        auto = {**composer, 'argv': ['-f', '--trust', '--model', 'auto', '[omitted]']}
+        for case, profile, good in (('installed-full', 'composer-pilot-v2', composer),
+                                    ('installed-full', 'auto-pilot-v1', auto),
+                                    ('installed-single', 'composer-pilot-v2', composer),
+                                    ('installed-single', 'auto-pilot-v1', auto),
+                                    ('installed-full', 'haiku-pilot-v1', haiku),
+                                    ('installed-single', 'haiku-pilot-v1', haiku)):
+            for last, result in ((good, 'pass'), ({**good, 'comm': 'other'}, 'fail'), (None, 'fail')):
+                with self.subTest(case=case, profile=profile, result=result):
+                    rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+                    rehearsal.case, rehearsal.profile, rehearsal.evidence, rehearsal.container = case, profile, '', None
+                    launches = []
+                    # The full batch reads the batch worker's log, a single bead the log of its provider's fake.
+                    log = ('/tmp/lane-b/worker.jsonl' if case == 'installed-full' else
+                           f"/tmp/lane-b/{self.batch.PROFILES[profile]['provider']}-launches.jsonl")
+                    rehearsal.lines = lambda path: launches if path == log else []
+                    # The last run of the case starts one more worker, after any check of its own.
+                    setattr(rehearsal, 'case_' + case.replace('-', '_'),
+                            lambda _image: launches.extend([{'event': 'launch', **row} for row in (good, last) if last]))
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(rehearsal.run('image'), result)
+
+    def recorders(self):
+        """The two fakes' argument filters."""
+        program, = re.findall(r'argv: \((\$ARGS\.positional \| .*?)\)\}\'', self.fixture, re.S)
+
+        def filtered(args):
+            return json.loads(subprocess.run(['jq', '-nc', '--args', program, '--', *args],
+                                             check=True, capture_output=True, text=True).stdout)
+
+        return (('worker', self.worker.shown), ('fixture', filtered))
+
+    def test_both_fake_workers_record_every_flag_and_no_prompt_or_session(self):
+        flags, rest = self.HAIKU[:6], self.HAIKU[6:]
+        for name, record in self.recorders():
+            with self.subTest(name=name):
+                self.assertEqual(record(self.HAIKU), self.SHOWN)
+                self.assertEqual(record(['-f', '--trust', '--model', 'composer-2.5', 'the prompt']),
+                                 ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'])
+                self.assertEqual(record(['--session-id=7e5d', '--model', 'the prompt', '--x y', '--settings={"a": 1}\nb']),
+                                 ['--session-id=[omitted]', '--model', '[omitted]', '[omitted]', '--settings=[omitted]'])
+            for extra in (['--model', 'claude-opus-5-6'], ['--model=claude-opus-5-6'], ['--effort=high'],
+                          ['--permission-mode=plan'], ['--fallback-model', 'opus'], ['--fallback-model=opus'],
+                          ['--cloud'], ['-c'], ['--allowedTools=Agent'], ['a second prompt']):
+                with self.subTest(name=name, extra=extra):
+                    self.refused('haiku-pilot-v1', argv=record([*flags, *extra, *rest]), **self.STARTED)
+
+    def test_both_fake_workers_record_the_same_credentials(self):
+        names, = re.findall(r"grep -E '\^\(([A-Z_|]+)\)\$'", self.fixture)
+        self.assertEqual(sorted(names.split('|')), sorted(self.worker.CREDENTIALS))
+        self.assertIn('CURSOR_API_KEY', self.worker.CREDENTIALS)
+
+    def test_both_fake_workers_fail_as_claude_without_a_session_start_hook(self):
+        function, = re.findall(r'^gc\(\) \{\n.*?^\}\n', self.fixture, re.M | re.S)
+
+        def fixture(args):
+            settings = args[args.index('--settings') + 1] if '--settings' in args else ''
+            # The pilot fixture reports its session start through a pipe, under the same shell options.
+            subprocess.run(['bash', '-c', f"set -euo pipefail\nsettings=$1\n{function}"
+                            "echo '{}' | gc --city /city prime --hook >/dev/null\necho claimed", '_', settings],
+                           check=True, capture_output=True, timeout=30)
+
+        def hooks(*commands, **matcher):
+            return {'hooks': {'SessionStart': [
+                {**matcher, 'hooks': [{'type': 'command', 'command': c} for c in commands]}]}}
+
+        with tempfile.TemporaryDirectory() as scratch:
+            ran, path = Path(scratch, 'ran'), Path(scratch, 'settings.json')
+            args = ['--model', 'claude-haiku-5-5', '--settings', str(path), 'the prompt']
+            for name, start in (('worker', lambda args: self.worker.start_session('claude', args)), ('fixture', fixture)):
+                with self.subTest(name=name, control=True):
+                    for matcher in ({}, {'matcher': ''}, {'matcher': '*'}, {'matcher': 'startup'},
+                                    {'matcher': 'startup|resume'}):
+                        settings = hooks(f'cat >> "{ran}"', f'echo second >> "{ran}"', **matcher)
+                        settings['hooks']['SessionStart'] += hooks(f'echo resumed >> "{ran}"',
+                                                                   matcher='resume')['hooks']['SessionStart']
+                        path.write_text(json.dumps(settings))
+                        start(args)
+                        self.assertIn('SessionStart', ran.read_text())
+                        self.assertIn('second', ran.read_text())
+                        self.assertNotIn('resumed', ran.read_text())
+                        ran.unlink()
+                for settings in ({}, {'hooks': {}}, {'hooks': {'UserPromptSubmit': hooks('true')['hooks']['SessionStart']}},
+                                 {'hooks': {'SessionStart': []}}, {'hooks': {'SessionStart': [{'hooks': []}]}}, hooks('false'),
+                                 hooks('true', matcher='resume'), hooks('true', matcher='resume|clear')):
+                    with self.subTest(name=name, settings=settings):
+                        path.write_text(json.dumps(settings))
+                        with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                            start(args)
+                with self.subTest(name=name, settings='not passed'):
+                    with self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                        start(args[:2])
 
 
 class ComposerCityWithClaude(ValidatorCase):

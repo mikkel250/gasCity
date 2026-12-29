@@ -13,23 +13,33 @@ settings=
 for ((i = 1; i < $#; i++)); do
     if [[ ${!i} == --settings ]]; then j=$((i + 1)); settings=${!j}; fi
 done
-# How it was started: flags and the pinned model and effort only, never the prompt or a session ID.
-# Credential variables by name, never by value.
+# How it was started: every flag by name, and the values that choose a model, effort, permission or tool. Every
+# other argument is "[omitted]", never the prompt or a session ID. Credential variables by name, never by value.
 jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm")" \
-    --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)$' | paste -sd ' ' - || true)" \
+    --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|CURSOR_API_KEY)$' | paste -sd ' ' - || true)" \
     --arg effort "${CLAUDE_CODE_EFFORT_LEVEL-unset}" --args \
     '{role: $role, comm: $comm, credentials: ($credentials | split(" ")), effort_variable: $effort,
-      argv: ($ARGS.positional | map(if test("^(--model|--effort|--dangerously-skip-permissions|--permission-mode|claude-[a-z0-9-]+|low|medium|high|xhigh|max)$") then . else "[omitted]" end))}' \
+      argv: ($ARGS.positional | . as $args | to_entries | map(.key as $i | .value |
+        if test("\\A--(model|effort|permission-mode|disallowedTools)=[\\w.,-]*\\z|\\A--?[A-Za-z][A-Za-z-]*\\z") then .
+        elif test("\\A--?[A-Za-z][A-Za-z-]*=") then split("=")[0] + "=[omitted]"
+        elif $i > 0 and ($args[$i - 1] | IN("--model", "--effort", "--permission-mode")) and test("\\A[\\w.-]+\\z") then .
+        else "[omitted]" end))}' \
     -- "$@" >> /tmp/lane-b/claude-launches.jsonl
 # The pilot fixture reports a Cursor session-start hook through `gc prime`.
 # Claude Code runs the SessionStart hooks from --settings instead.
 gc() {
     if [[ ${3:-} == prime ]]; then
         cat >/dev/null
-        [[ -n $settings ]] || return 0
-        jq -r '.hooks.SessionStart[]?.hooks[]?.command' "$settings" | while IFS= read -r hook; do
-            printf '{"hook_event_name":"SessionStart","source":"startup"}\n' | sh -c "$hook"
-        done
+        local hooks hook
+        [[ -n $settings ]] || { echo 'claude-pilot-fixture: started without --settings' >&2; return 1; }
+        # Only the groups that apply to a new session: a "resume" matcher, for one, does not.
+        hooks=$(jq -er '.hooks.SessionStart[] | (.matcher // "") as $matcher |
+            select($matcher == "" or $matcher == "*" or ("startup" | test("\\A(?:" + $matcher + ")\\z"))) |
+            .hooks[].command | strings | select(. != "")' "$settings") ||
+            { echo 'claude-pilot-fixture: --settings has no SessionStart hook for a new session' >&2; return 1; }
+        while IFS= read -r hook; do
+            printf '{"hook_event_name":"SessionStart","source":"startup"}\n' | sh -c "$hook" || return 1
+        done <<<"$hooks"
     else
         command gc "$@"
     fi

@@ -7,6 +7,9 @@ max_active_sessions = 2
 [providers.claude]
 command = "/opt/factory/pilot-workflow/claude-guard"
 base = "builtin:claude"
+# Each of these tools can start a subagent on another model. Keep the "=": after a space the flag
+# would also take the prompt as a tool name.
+args = ["--disallowedTools=Agent,Task,Workflow,Skill"]
 option_defaults = { model = "claude-haiku-5-5", effort = "low" }
 
 # Only the manual cursor-smoke probe names this provider. Its guard refuses to start

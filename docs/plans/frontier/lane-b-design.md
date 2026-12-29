@@ -81,7 +81,7 @@ The budget comes from `worker_wall_time` in the root-owned profile, never from t
 - **A single-bead pilot's bead** (those pilots use the same roles): *run*, with no worktree change. Prepare recognises one only by the work directory the single-bead formulas give that role, `/factory/pilot-runs/run-<id>/tests` for the test author and `.../implementation` for the implementer. A missing work directory, or any path that is neither that nor a batch stage, is a failure: it could be a batch bead with a damaged path, and launching it unprepared would skip the clean tree.
 - **A batch bead:** do the steps below, then *run*:
 
-- derives the accepted parent from the ledger: the previous bead's accepted green commit (or the frozen seed) for red, the same bead's accepted red commit for green;
+- derives the accepted parent from the ledger: the previous bead's accepted green commit (or the frozen seed) for red, the same bead's accepted red commit for green. If the ledger is sound but has no such commit, Gas City may be skipping the rest of a failed batch: it closes the later steps one at a time, so each is ready for a moment. Prepare reads the attempt bead again for up to 10 s, and *declines* only once the bead is closed with `gc.outcome=skipped`. The 10 s limits when the last read may start, not when it ends; a slow read can use up the guard's 30 s, and the guard then holds. It logs that in `stage.log` and writes no ledger record. If the bead stays open, closes any other way or can't be read, prepare logs what it last saw and fails. A worker that forges `skipped` on a closed bead gains only a launch that doesn't happen;
 - counts this attempt bead's launch records since the operator last cleared an incident for it. If there are already two, it fails with hold class `relaunch_limit`. Clearing that hold allows two more launches; without this rule the bead could never run again;
 - if a worktree is already at that stage path, moves it with `git worktree move` to `attempts/<stage>-<n>/` with its branch, commits and dirty files intact, for diagnosis;
 - removes a `factory.blocked` left on the attempt bead. The attempt is still launchable and no worker is alive, so the report came from a launch that died before it submitted, and the gate would otherwise charge it to the launch that follows. Prepare reads the bead back, and fails if the report is still there;
@@ -90,7 +90,7 @@ The budget comes from `worker_wall_time` in the root-owned profile, never from t
 
 GC may kill the launch at any of these points, so each step must be safe to repeat. That includes finding no worktree, a leftover branch, or a stale Git lock file from a killed worker. A `git worktree add` that is itself killed leaves the stage path registered and locked, and Git's prune, move and add all respect that lock. Prepare removes the lock from the registration whose `gitdir` names this exact stage path, and from no other.
 
-Workers can write the shared Git directory, so prepare and the gate run Git with hooks and `core.fsmonitor` off and with `GIT_NO_REPLACE_OBJECTS=1`. A planted hook, fsmonitor command or replace ref therefore neither runs nor changes which files the accepted parent checks out.
+Workers can write the shared Git directory, so prepare and the gate run Git with hooks, `core.fsmonitor`, pagers, lazy fetches and every configured filter off and with `GIT_NO_REPLACE_OBJECTS=1`. `pilot-run` runs its own Git the same way. A worker of another run may be alive then and add a filter after the config was listed, so `pilot-run prepare` uses no Git command that runs filters or reads attributes: it writes the files from their blobs itself. A planted command or replace ref therefore neither runs nor changes which files the accepted parent checks out. A Git config that includes another file is refused, because its commands can't be listed (`infra:git`). Prepare also compares every file's bytes with the accepted parent's.
 
 It never touches a stage whose attempt bead is closed, so it cannot destroy a commit waiting for its gate.
 
@@ -178,6 +178,7 @@ In this table, "resume" means `gc resume`, then `gc reload`. Without the reload,
 | GC stops the dispatcher while a gate runs | Gate outlives the dispatcher, writes no verdict; check rerun | No | No |
 | Guard is SIGKILLed during its own kill | Hold with `reaped_all: false`; barrier refuses to judge | No | Restart container, then clear |
 | Launch finds no ready bead | Declined; Cursor never starts | No | No |
+| Launch finds a step that Gas City is about to skip after a failed one | Prepare waits up to 10 s for the skip, then declines; Cursor never starts and the batch ends as failed | No | No |
 | Launch finds its bead still claimed by a dead session | Prepare waits up to 15 s for the reopen, then declines; Cursor never starts | No | Only after the fourth in a row: clear, resume |
 | Guard is SIGKILLed | Cursor gets SIGKILL; `inflight` denies launches; gate barrier turns into a hold | No | Restart container, then clear |
 | Guard is frozen | Seat stays locked and no new work starts, but the worker is **not** bounded | No | `status` reports it overdue; restart |

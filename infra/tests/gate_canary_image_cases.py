@@ -859,6 +859,8 @@ def installed_gates():
             raise SetupFailed(f'gate missing from the image: {name} ({path})')
     # Data and helpers of the gate; an older check may have no flat-test.go.
     files.update({name: TOOLS / name for name in ('flat-test.go', 'catalog-v1.json', 'pilot-run')})
+    # Only a batch image has this one; gate-canaries then runs the batch cases too.
+    files['check-batch'] = layouts[layout] / 'check-batch'
     hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
               for name, path in files.items()}
     commands = {name: str(path) for name, path in gates.items()}
