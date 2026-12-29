@@ -255,9 +255,7 @@ def batch_cases():
         Case('batch-prepare', 'good', ACCEPTED),
         Case('batch-prepare', 'hook-not-run', ACCEPTED, 'F7'),
         Case('batch-prepare', 'fsmonitor-not-run', ACCEPTED, 'F7'),
-        # Prepare's Git still obeys the filters in the repository's own config and attributes, which workers can write.
-        Case('batch-prepare', 'filter-not-run', ACCEPTED, 'F7',
-             'accepted, and the repository ran its own commands'),
+        Case('batch-prepare', 'filter-not-run', ACCEPTED, 'F7'),
         Case('batch-prepare', 'nothing-ready', 'decline'),
         Case('batch-prepare', 'missing-manifest', f'refused infra:manifest: {no_record}'),
         Case('batch-prepare', 'missing-ledger', f'refused infra:ledger: {no_ledger}'),
