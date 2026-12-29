@@ -31,15 +31,18 @@ BATCH_COUNTS = range(5, 9)
 # One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
 # list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
 REPLAY_FORMULA = 'catalog-replay'
-# The two approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
+# The three approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
 # Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
 # defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
 # can start a subagent on another model. The "=" keeps the flag from reading the prompt as a tool name.
 ROUTES = {
     'composer-pilot-v2': ('cursor', ['-f', '--trust'], {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
+    'auto-pilot-v1': ('cursor', ['-f', '--trust'], {'model': 'auto', 'mcp_approval': 'prompt'}),
     'haiku-pilot-v1': ('claude', ['--disallowedTools=Agent,Task,Workflow,Skill'],
                        {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
 }
+# The model runner.py is told to ask for, by profile. The Claude route plans on Composer too.
+PLANNER_MODELS = {'composer-pilot-v2': 'composer-2.5', 'auto-pilot-v1': 'auto', 'haiku-pilot-v1': 'composer-2.5'}
 # The flags a provider may turn a permission mode into: none for Cursor, the built-in's for Claude.
 PERMISSION_MODES = {
     'cursor': None,
@@ -59,8 +62,6 @@ POLICY = {
     'max_attempts_per_step': 2,
     'worker_wall_time': '30m',
     'gate_timeout': '168h',
-    # runner.py launches the planner on the host: one call, this model, this limit.
-    'planner': {'mode': 'one-shot', 'provider': 'cursor', 'model': 'composer-2.5', 'timeout': '10m'},
     'review_stages': [],
     'escalation': None,
     'optional_verification': [],
@@ -158,13 +159,16 @@ def validate():
     raw = PROFILE.read_bytes()
     profile = json.loads(raw, object_pairs_hook=unique_object)
     if not isinstance(profile, dict) or profile.keys() != POLICY.keys() | {
-        'name', 'provider', 'roles', 'max_active_sessions', 'skipped_orders', 'formulas', 'superpowers_revision',
+        'name', 'planner', 'provider', 'roles', 'max_active_sessions', 'skipped_orders', 'formulas', 'superpowers_revision',
     }:
         raise ValueError('invalid profile fields')
     if not isinstance(profile['name'], str) or profile['name'] not in ROUTES:
         raise ValueError('invalid profile name')
     for key, value in POLICY.items():
         require_equal(key, profile[key], value)
+    # runner.py launches the planner on the host: one call, this model, this limit.
+    require_equal('planner', profile['planner'], {
+        'mode': 'one-shot', 'provider': 'cursor', 'model': PLANNER_MODELS[profile['name']], 'timeout': '10m'})
     batch = {key: profile[key] for key in SINGLE_BEAD}
     require_equal('formulas', profile['formulas'], {
         **{f'catalog-batch-{count}': batch for count in BATCH_COUNTS},

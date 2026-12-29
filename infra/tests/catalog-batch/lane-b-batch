@@ -46,6 +46,9 @@ PROFILES = {
     'composer-pilot-v2': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
                           'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'],
                           'effort_variable': None},
+    'auto-pilot-v1': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
+                      'argv': ['-f', '--trust', '--model', 'auto', '[omitted]'],
+                      'effort_variable': None},
     'haiku-pilot-v1': {'provider': 'claude', 'cli': '/opt/claude/claude', 'comm': 'claude',
                        'argv': ['--disallowedTools=Agent,Task,Workflow,Skill', '--dangerously-skip-permissions',
                                 '--effort', 'low', '--model', 'claude-haiku-5-5', '--settings', '[omitted]',
@@ -411,7 +414,8 @@ class Rehearsal:
         for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/ledger.away', 'ledger.away'),
                              (f'{RUN}/stage.log', 'stage.log'), ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'),
                              ('/tmp/lane-b/judge.jsonl', 'judge.jsonl'), (f'{GUARD_STATE}/.', 'guard'),
-                             ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl')):
+                             ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl'),
+                             ('/tmp/lane-b/cursor-launches.jsonl', 'cursor-launches.jsonl')):
             subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
                            capture_output=True, timeout=60)
         try:
@@ -423,11 +427,10 @@ class Rehearsal:
         result = 'fail'
         try:
             getattr(self, 'case_' + self.case.replace('-', '_'))(image)
-            # Last, so that the workers of every later run in the case are checked too. The Cursor single-bead
-            # fixture records no launches.
-            if self.case in INSTALLED and (self.case, self.profile) != ('installed-single', 'composer-pilot-v2'):
-                launches = (self.lines('/tmp/lane-b/claude-launches.jsonl') if self.case == 'installed-single'
-                            else self.worker('launch'))
+            # Last, so that the workers of every later run in the case are checked too.
+            if self.case in INSTALLED:
+                launches = (self.lines(f"/tmp/lane-b/{PROFILES[self.profile]['provider']}-launches.jsonl")
+                            if self.case == 'installed-single' else self.worker('launch'))
                 require(launches, 'no worker launch was recorded')
                 self.launched_by_profile(launches)
             result = 'pass'
@@ -1229,11 +1232,10 @@ class Rehearsal:
         status, out, err = self.pilot_run('review', run)
         green = json.loads(self.x('cat', f'{directory}/artifacts/green.json'))
         require(status == 0 and f"Verified commit: {green['commit']}" in out and not self.held(), f'review: {err}')
-        if self.profile == 'haiku-pilot-v1':
-            launches = self.lines('/tmp/lane-b/claude-launches.jsonl')
-            require([row['role'] for row in launches] == ['pilot-test-author', 'pilot-implementer'],
-                    f'expected one Claude launch per role: {launches}')
-            self.launched_by_profile(launches)
+        launches = self.lines(f"/tmp/lane-b/{PROFILES[self.profile]['provider']}-launches.jsonl")
+        require([row['role'] for row in launches] == ['pilot-test-author', 'pilot-implementer'],
+                f'expected one worker launch per role: {launches}')
+        self.launched_by_profile(launches)
         # Workers can write green.json. One that names a commit the green gate refuses is not accepted.
         self.x('sh', '-ec', '''cd "$1/implementation"; cp ../artifacts/green.json ../green.kept
             git commit -q --allow-empty -m Unapproved
@@ -1266,6 +1268,10 @@ class Rehearsal:
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
         self.wait_failed(blocked, out)
+        # The last check of every launch cannot tell a run that recorded none from the runs before it.
+        since = self.lines(f"/tmp/lane-b/{PROFILES[self.profile]['provider']}-launches.jsonl")[len(launches):]
+        require(since and all(row['role'] == 'pilot-test-author' for row in since),
+                f'no launch of the blocked run was recorded: {since}')
         status, out, err = self.pilot_run('status', blocked)
         # Exactly the first 400 characters of the cleaned text.
         shown = ('the brief contradicts [31mthe example' + ' again' * 80)[:400]

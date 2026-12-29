@@ -96,20 +96,35 @@ Who decides what during a batch:
 
 ### Plan a batch
 
-The [planner runner](infra/planner/README.md#planner-runner) makes one `composer-2.5` call on the included Cursor allowance, in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
+The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, or `auto` on the [Auto image](#auto-batch-image-offline-only)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
+
+The image and the login volume come from the same running Compose `city` container, which must run a [batch image](#batch-image-build-install-and-roll-back): the pinned Option C image has no active profile, so the runner refuses it (`invalid_profile`). The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
 
 ```sh
+(
+set -eu
+CITY=$(docker compose ps -q city)
+[ "$(printf '%s' "$CITY" | grep -c .)" = 1 ] || { echo 'need exactly one city container' >&2; exit 1; }
+IMAGE=$(docker inspect --format '{{.Image}}' "$CITY")
+LOGIN=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/home/factory")}}{{println .Name}}{{end}}{{end}}' "$CITY")
+[ "$(printf '%s' "$LOGIN" | grep -c .)" = 1 ] || { echo 'need exactly one volume at /home/factory' >&2; exit 1; }
 mkdir -p ~/.local/state/gascity/planner
-IMAGE=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q city)")
 python3 infra/planner/runner.py \
   --repo /path/to/gascity-catalog-pilot \
   --base-commit 2aff2b21b6a5fb9d9b192013db169ab83738b9b6 \
   --spec infra/planner/specs/catalog-batch-v1.md \
-  --image "$IMAGE" --login-volume gascity-factory-clean-v1_city-home \
+  --image "$IMAGE" --login-volume "$LOGIN" \
   --output ~/.local/state/gascity/planner/"$(date -u +%Y%m%dT%H%M%SZ)"
+)
 ```
 
-Use the login volume of the [current factory](FACTORY_SETUP.md#current-factory). Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
+Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
+
+A plan's planner model is the one in its `planner-run.json`, not the profile of the run that uses it: a batch may use a plan accepted earlier on another profile, and `prepare` doesn't compare the two. Keep `planner-run.json` with the run's evidence. This shows the profile, the requested model, the name the CLI reported and the plan hash:
+
+```sh
+jq -r '[.profile, .requested_model, .attempts[-1].reported_model, .plan_sha256] | @tsv' planner-run.json
+```
 
 The runner retries once, and only when the answer is not valid JSON or fails preflight. After a timeout, a nonzero CLI exit, a wrong reported model or a non-login key source, keep the output directory, treat it as a provider failure and don't rerun to get past it. If the live planner is refused twice, the [roadmap fallback](docs/plans/frontier/roadmap-phase-1b.md#what-can-wait) is the hand-written plan, and the planner build item stays open.
 
@@ -155,7 +170,7 @@ Never start the old image on volumes the batch image prepared, or the reverse: e
 
 **Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. Use it only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): for new runs, never inside a run or batch, and never pooled with Composer results.
 
-Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts two profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
+Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts three profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image-offline-only) with `cursor` and `auto`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
 ```sh
 CLAUDE_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)   # needs the network once
@@ -178,14 +193,39 @@ The Haiku image is the same pinned Option C image plus two layers. The first hol
 
 - **Install** it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`. A city that a Composer image created is not migrated: the validator refuses it because its provider and agents differ from the profile.
 - **Login:** passing `CLAUDE_CODE_OAUTH_TOKEN` to a Compose-run factory is not wired. It needs a Compose change, which is an owner-merge PR, and belongs to the live qualification (H6). Until then the image can only be rehearsed.
-- **Plans:** the planner runs on Composer only, and the profile records that. A Haiku batch needs a plan that was [accepted earlier](#plan-a-batch). If Cursor is out of quota and no accepted plan exists, there is nothing to dispatch on Haiku.
+- **Plans:** this profile's planner is Composer, and the profile records that. A Haiku batch needs a plan that was [accepted earlier](#plan-a-batch). If Cursor is out of quota and no accepted plan exists, there is nothing to dispatch on Haiku.
 - **Manual probe:** the `cursor-smoke` agent stays in the city, but its guard refuses to start Cursor while the active profile names Claude (`profile launches claude through another command`).
 - **Records:** `prepare` and `launch` record `haiku-pilot-v1`, its hash, `claude` and `claude-haiku-5-5` as they do for Composer, and `config_sha256` also covers `claude-guard`.
-- **Quota:** a Haiku quota error pauses dispatch like any provider error; there is no third profile. Pause Haiku dispatch at 75% of the Claude week.
+- **Quota:** a Haiku quota error pauses dispatch like any provider error; nothing switches profiles. Pause Haiku dispatch at 75% of the Claude week.
 
 The denied tools are the ones that started a subagent on another model in the pinned CLI, tested offline against a stub. They do not make other models impossible: a worker can still run the `claude` binary itself through Bash.
 
 Unproven until a live run: that the real CLI starts without a first-run dialog, becomes ready for Gas City, runs the session-start hooks and keeps `--effort low` (the fake only shows which flags and variables reach it). Gas City writes its skills for a Claude worker under `.claude/` in the rig's main work tree. A rig that this image seeds ignores that directory; no gate reads that tree, and worker attempt trees stayed clean in the rehearsal.
+
+### Auto batch image (offline only)
+
+**Built and rehearsed offline with a fake Cursor CLI; not installed, no model called.** [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
+
+**Results name no model.** A run records `requested_model: auto`, which says nothing about which model did the work, and different calls in one run may use different models. Don't pool Auto results with Composer or Haiku results, and don't cite them as evidence about any model.
+
+```sh
+bash infra/pilot-profile/v2/build-image.sh --auto gascity-factory-batch:auto-pilot-v1   # prints the image ID
+infra/tests/pilot-profile-v2-auto-image.sh   # contents, and the default build is still Composer
+IMAGE=sha256:IMAGE_ID
+infra/tests/pilot-run-v2-wait.sh "$IMAGE"
+infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
+infra/tests/start-city-v2.sh "$IMAGE"
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-single
+```
+
+Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated.
+
+[Plan a batch](#plan-a-batch) on this image asks for `auto`, because the runner takes the model from the image's active profile. `planner-run.json` records `requested_model: auto` and whatever name the CLI reported.
+
+**Never swap this image and a Composer image on existing volumes.** `cursor-guard` does not tell them apart: both profiles name the `cursor` provider and the same command. Workers of an open batch would still launch after a swap, with the model in the city config on the volume, and only `pilot-run wait` and `verify` would refuse.
+
+Unproven until a live run: that the pinned CLI accepts `--model auto` on this account, in the interactive worker and in the `--print` planner call; what it reports as the model; that Auto draws on the included allowance with on-demand usage off; and how it behaves when that allowance runs out.
 
 ### Run a batch
 
