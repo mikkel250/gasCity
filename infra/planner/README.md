@@ -60,7 +60,7 @@ A test author can edit `test_files`; an implementer can edit `files`. Both packs
 
 ## Planner runner
 
-[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one call to the model named by the factory image's active profile: `composer-2.5`, `auto` for `auto-pilot-v1`, or `gpt-6-luna-medium` for `luna-pilot-v1`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
+[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one call to the model named by the factory image's active profile: `composer-2.5`, `auto` for `auto-pilot-v1`, or `gpt-6-luna-medium` for `luna-pilot-v1`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; an operator runs the live command below by hand.
 
 Use the [runbook's planning command](../../PILOT_RUNBOOK.md#plan-a-batch), which takes `--image` and `--login-volume` from the same Compose container. `--repo` is a local clone that contains the base commit. `--image` must be an image ID (`sha256:...`) that is already local; the runner never pulls. `--login-volume` is the home volume of the factory that runs that image. `--output` must not exist yet. The host needs Docker, Git, the local Go toolchain and the Python environment that preflight uses.
 
