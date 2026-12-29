@@ -52,7 +52,8 @@ case "$(jq -er .name /opt/factory/profiles/active.json)" in
 esac
 # Where the city routes its workers.
 covered+=("$city"/city.toml "$city"/agents/pilot-{test-author,implementer}/agent.toml)
-[[ ${#covered[@]} -ge 30 ]] || fail "expected the launcher, gates, six formulas and the judging module, found ${#covered[@]} files"
+[[ ${#covered[@]} -ge 30 && " ${covered[*]} " == *"/catalog-replay.formula.toml "* ]] ||
+    fail "expected the launcher, gates, seven formulas and the judging module, found ${#covered[@]} files"
 for file in "${covered[@]}"; do
     [[ $'\n'$(printf '%s\n' "${listed[@]}")$'\n' == *$'\n'"$file"$'\n'* ]] || fail "config_hash does not list $file"
 done

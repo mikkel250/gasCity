@@ -28,6 +28,9 @@ SINGLE_BEAD_STEPS = {
     'implement': ('implementation', 'green', ['write-test']),
 }
 BATCH_COUNTS = range(5, 9)
+# One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
+# list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
+REPLAY_FORMULA = 'catalog-replay'
 # The two approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
 # Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
 # defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
@@ -135,6 +138,20 @@ def check_batch(formula, count, document, limits):
         previous = [name]
 
 
+def check_replay(formula, document, limits):
+    """The green step of a batch formula and nothing else: same role, tree, gate and limits."""
+    require_equal(formula + ' variables', {name: {'required': True} for name in ('run', 'plan_sha256', 'bead')},
+                  document['vars'])
+    steps = document['steps']
+    require_equal(formula + ' step IDs', ['replay', 'green'], [step['id'] for step in steps])
+    require_equal(formula + ' scope', [['green'], 'scope', 'body', '{{plan_sha256}}'],
+                  [steps[0]['needs'], steps[0]['metadata']['gc.kind'], steps[0]['metadata']['gc.scope_role'],
+                   steps[0]['metadata']['factory.plan_sha256']])
+    require_equal(formula + '/green routing',
+                  [ROLES['green'], RUN + '{{bead}}/green', 'abort_scope', 'replay', 'member', []], routing(steps[1]))
+    require_equal(formula + '/green gate', gate('check-batch', limits), steps[1]['check'])
+
+
 def validate():
     if PROFILE.is_symlink():
         raise ValueError('profile must not be a symlink')
@@ -234,11 +251,17 @@ def validate():
                            'max_active_sessions'} for a in dispatchers):
         raise ValueError('profile/config mismatch: an agent has its own start_command')
 
-    for formula, limits in profile['formulas'].items():
+    # The installed formulas are the profile's and the replay formula, which takes the batch limits.
+    installed = {**profile['formulas'], REPLAY_FORMULA: batch}
+    require_equal('installed formulas', sorted(formula + '.formula.toml' for formula in installed),
+                  sorted(path.name for path in FORMULAS.iterdir()))
+    for formula, limits in installed.items():
         document = tomllib.loads((FORMULAS / (formula + '.formula.toml')).read_text())
         require_equal(formula + ' name', formula, document['formula'])
         if formula in SINGLE_BEAD_FORMULAS:
             check_single_bead(formula, document, limits)
+        elif formula == REPLAY_FORMULA:
+            check_replay(formula, document, limits)
         else:
             check_batch(formula, int(formula.rsplit('-', 1)[1]), document, limits)
 
