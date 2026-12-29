@@ -1261,6 +1261,7 @@ class PlannerSchema2Tests(unittest.TestCase):
             ('args [`run([]string{"--batch"})`, "X"]', batch, anywhere),
             # The option by itself is refused in given and keep.
             ('args ["run(--batch)", "X"]', batch, named),
+            ('["run(\'--batch\') exits 1", "run(\'X\') exits 0"]', batch, named),
             ('--batch as the only argument is still treated as a catalog code until the next bead.', batch, named),
             ('--batch and --help as the only argument still return 1', batch, named),
             ('As the only argument, --batch and --help still take the invalid-code path', help_, named),

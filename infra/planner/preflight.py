@@ -440,8 +440,10 @@ def names_arguments(text, args, bare):
         return False
 
     def without_option(found):
-        # Only a longer list may name the option, and only as an argument of its own.
-        return re.sub(quoted(args[0]), ' ', found[0]) if len(re.findall(QUOTED_ARGUMENT, found[0])) > 1 else found[0]
+        # Only a longer list may name the option, and only as a whole argument of that list.
+        if len(re.findall(QUOTED_ARGUMENT, found[0])) == 1:
+            return found[0]
+        return re.sub(QUOTED_ARGUMENT, lambda item: ' ' if re.fullmatch(quoted(args[0]), item[0]) else item[0], found[0])
 
     # A complete token: not part of --batch-size, --batch=x or --batch.txt.
     return re.search(rf'(?<![\w-]){re.escape(args[0])}(?![\w=-]|\.\w)', QUOTED_LIST.sub(without_option, text)) is not None
