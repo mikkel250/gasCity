@@ -31,6 +31,12 @@ def record(event, **fields):
         out.write(line.encode())
 
 
+def shown(args):
+    """The arguments with everything but the route flags and their values omitted, --flag=value included."""
+    return [arg if arg.split('=')[0] in ROUTE_FLAGS or (i and args[i - 1] in ROUTE_FLAGS[:2]) else '[omitted]'
+            for i, arg in enumerate(args)]
+
+
 def gc(*args, **kwargs):
     return subprocess.run(['gc', '--city', CITY, *args], check=True, stdout=subprocess.PIPE, text=True,
                           timeout=30, **kwargs).stdout
@@ -96,8 +102,7 @@ def main():
     # How it was started: the process name, the flags that choose a model, and credentials by name only.
     record('launch', session=session, role=os.environ.get('GC_TEMPLATE'),
            comm=Path('/proc/self/comm').read_text().strip(),
-           argv=[arg if arg in ROUTE_FLAGS or (i and args[i - 1] in ROUTE_FLAGS[:2]) else '[omitted]'
-                 for i, arg in enumerate(args)],
+           argv=shown(args),
            credentials=sorted(set(CREDENTIALS) & os.environ.keys()),
            effort_variable=os.environ.get('CLAUDE_CODE_EFFORT_LEVEL'))
     if '--settings' in args:

@@ -19,7 +19,7 @@ jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm
     --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN)$' | paste -sd ' ' - || true)" \
     --arg effort "${CLAUDE_CODE_EFFORT_LEVEL-unset}" --args \
     '{role: $role, comm: $comm, credentials: ($credentials | split(" ")), effort_variable: $effort,
-      argv: ($ARGS.positional | map(if test("^(--model|--effort|--dangerously-skip-permissions|--permission-mode|claude-[a-z0-9-]+|low|medium|high|xhigh|max)$") then . else "[omitted]" end))}' \
+      argv: ($ARGS.positional | map(if test("^((--model|--effort|--dangerously-skip-permissions|--permission-mode)(=.*)?|claude-[a-z0-9-]+|low|medium|high|xhigh|max)$") then . else "[omitted]" end))}' \
     -- "$@" >> /tmp/lane-b/claude-launches.jsonl
 # The pilot fixture reports a Cursor session-start hook through `gc prime`.
 # Claude Code runs the SessionStart hooks from --settings instead.

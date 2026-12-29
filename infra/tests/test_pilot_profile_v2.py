@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -549,6 +550,28 @@ class RehearsalLaunchCheck(unittest.TestCase):
         for change in ({'comm': 'cursor-agent'}, {'credentials': ['ANTHROPIC_API_KEY']}, {'effort_variable': None}):
             with self.subTest(change=change):
                 self.refused('haiku-pilot-v1', argv=flags, **{**good, **change})
+
+    def test_both_fake_workers_record_a_route_flag_in_either_form(self):
+        loader = SourceFileLoader('lane_b_worker', str(ROOT / 'infra/tests/catalog-batch/lane-b-worker'))
+        worker = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(worker)
+        fixture = (ROOT / 'infra/tests/claude-pilot-fixture').read_text()
+        program, = re.findall(r'argv: \(\$ARGS\.positional \| (map\(.*\))\)\}', fixture)
+
+        def filtered(args):
+            return json.loads(subprocess.run(['jq', '-nc', '--args', f'$ARGS.positional | {program}', '--', *args],
+                                             check=True, capture_output=True, text=True).stdout)
+
+        flags = ['--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5']
+        good = {'comm': 'claude', 'credentials': [], 'effort_variable': 'low'}
+        for name, record in (('worker', worker.shown), ('fixture', filtered)):
+            with self.subTest(name=name):
+                self.assertEqual(record([*flags, '--settings', 'x', 'the prompt']), [*flags, *['[omitted]'] * 3])
+                self.check('haiku-pilot-v1', argv=record([*flags, 'the prompt']), **good)
+            for extra in (['--model', 'claude-opus-5-6'], ['--model=claude-opus-5-6'], ['--effort=high'],
+                          ['--permission-mode=plan']):
+                with self.subTest(name=name, extra=extra):
+                    self.refused('haiku-pilot-v1', argv=record([*flags, *extra, 'the prompt']), **good)
 
 
 class ComposerCityWithClaude(ValidatorCase):
