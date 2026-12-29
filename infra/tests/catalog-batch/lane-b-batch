@@ -1065,6 +1065,10 @@ class Rehearsal:
         status, out, err = self.pilot_run('launch', blocked)
         require(status == 0, f'launch failed: {err}')
         self.wait_failed(blocked, out)
+        # The last check of every launch cannot tell a run that recorded none from the runs before it.
+        since = self.lines(f"/tmp/lane-b/{PROFILES[self.profile]['provider']}-launches.jsonl")[len(launches):]
+        require(since and all(row['role'] == 'pilot-test-author' for row in since),
+                f'no launch of the blocked run was recorded: {since}')
         status, out, err = self.pilot_run('status', blocked)
         # Exactly the first 400 characters of the cleaned text.
         shown = ('the brief contradicts [31mthe example' + ' again' * 80)[:400]

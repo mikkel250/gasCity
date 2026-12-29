@@ -30,11 +30,13 @@ HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
-# With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
+# The image's active profile names the model. With `auto`, Cursor picks it, so no name can be required of
+# the CLI's report.
 MODELS = (MODEL, 'auto')
 # The CLI's init event reports the display name, not the requested slug.
 REPORTED_MODELS = frozenset({'Composer 2.5', MODEL})
 CLI = '/opt/cursor-agent/cursor-agent'
+PROFILE = '/opt/factory/profiles/active.json'
 CONTAINER_UID = 10001
 CONTAINER_HOME = '/home/factory'
 LOGIN_FILE = '.config/cursor/auth.json'
@@ -231,8 +233,8 @@ def cli_arguments(model):
     return ('--print', '--mode', 'ask', '--model', model, '--output-format', 'stream-json', '--trust')
 
 
-def container_command(name, image, network, arguments, staging=None, login_volume=None):
-    """Build `docker create` for one CLI call. Without staging, nothing is mounted."""
+def container_command(name, image, network, arguments, staging=None, login_volume=None, entrypoint=CLI):
+    """Build `docker create` for one call in the image. Without staging, nothing is mounted."""
     command = [
         'docker', 'create', '--name', name, '--pull', 'never', '--label', f'org.gascity.planner.pid={os.getpid()}',
         '--network', network, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -240,9 +242,10 @@ def container_command(name, image, network, arguments, staging=None, login_volum
         '--log-driver', 'none',
         '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
         '--tmpfs', f'{CONTAINER_HOME}:rw,nosuid,nodev,size=256m,uid={CONTAINER_UID},gid={CONTAINER_UID},mode=0700',
-        # Hide the factory files and tools baked into the image.
-        '--tmpfs', '/opt/factory:ro,size=4k', '--tmpfs', '/usr/local/bin:ro,size=4k',
-        '--entrypoint', CLI,
+        # Hide the tools and factory files baked into the image. Only reading the profile needs the latter.
+        *(['--tmpfs', '/opt/factory:ro,size=4k'] if entrypoint == CLI else []),
+        '--tmpfs', '/usr/local/bin:ro,size=4k',
+        '--entrypoint', entrypoint,
     ]
     if staging is not None:
         for source, target in (('checkout', CHECKOUT), ('spec.md', SPEC), ('plan-schema.json', SCHEMA)):
@@ -330,6 +333,29 @@ def cli_version(image, output):
     return version
 
 
+def planner_profile(image, output):
+    """Return the name of the image's active profile and the model its planner asks for."""
+    name = f'gascity-planner-{uuid.uuid4().hex}'
+    path = output / 'profile.json'
+    status = run_container(container_command(name, image, 'none', [PROFILE], entrypoint='/bin/cat'), name, path,
+                           output / 'profile.stderr', 60)
+    try:
+        if status:
+            raise ValueError(f'cannot read {PROFILE}')
+        profile = json.loads(path.read_bytes(), object_pairs_hook=preflight.unique_json_object)
+        if not isinstance(profile, dict) or not isinstance(profile.get('name'), str) or not profile['name']:
+            raise ValueError('the profile has no name')
+        # composer-pilot-v1 predates the planner field.
+        planner = profile.get('planner', {'model': MODEL})
+        model = planner.get('model') if isinstance(planner, dict) else None
+        if model not in MODELS:
+            raise ValueError(f'profile {profile["name"]!r:.80} names planner model {model!r:.80}, not one of '
+                             f'{", ".join(MODELS)}')
+    except (ValueError, RecursionError) as exc:
+        raise Refused('invalid_profile', str(exc)) from None
+    return profile['name'], model
+
+
 def token_counts(usage):
     if not isinstance(usage, dict):
         return None
@@ -383,11 +409,11 @@ def judge_call(stream, status, model):
     return stream['text']
 
 
-def ask(args, staging, sealed, number, prompt, attempt):
+def ask(args, staging, sealed, model, number, prompt, attempt):
     """Make one CLI call in a disposable container and return the model's answer."""
     name = f'gascity-planner-{uuid.uuid4().hex}'
     stream_path = args.output / f'attempt-{number}.stream.jsonl'
-    command = container_command(name, args.image, args.network, [*cli_arguments(args.model), prompt], staging,
+    command = container_command(name, args.image, args.network, [*cli_arguments(model), prompt], staging,
                                 args.login_volume)
     started = time.monotonic()
     try:
@@ -409,7 +435,7 @@ def ask(args, staging, sealed, number, prompt, attempt):
     attempt['exit_status'] = status
     if tree_digest(staging) != sealed:
         raise Refused('checkout_modified', 'the mounted checkout, spec or schema changed during the call')
-    return judge_call(stream, status, args.model)
+    return judge_call(stream, status, model)
 
 
 def fill_plan(answer, spec_sha256, base_commit):
@@ -454,6 +480,8 @@ def run(args, record):
         if len(prompt.encode('utf-8')) > PROMPT_LIMIT:
             raise Refused('prompt_too_large', f'the prompt exceeds {PROMPT_LIMIT} bytes')
         sealed = tree_digest(staging)
+        record['profile'], model = planner_profile(args.image, args.output)
+        record['requested_model'] = model
         record['cli_version'] = cli_version(args.image, args.output)
         error = None
         for number in (1, 2):
@@ -462,7 +490,7 @@ def run(args, record):
             record['attempts'].append(attempt)
             (args.output / f'attempt-{number}.prompt.txt').write_text(text, encoding='utf-8')
             try:
-                answer = ask(args, staging, sealed, number, text, attempt)
+                answer = ask(args, staging, sealed, model, number, text, attempt)
             except Refused as exc:
                 attempt['outcome'] = exc.reason
                 raise
@@ -524,8 +552,6 @@ def main(argv=None):
                         help='ID of the local factory image that holds the Cursor CLI')
     parser.add_argument('--login-volume', type=pattern(VOLUME, 'a Docker volume name'), required=True,
                         help='home volume of the current factory; only its CLI login file is mounted')
-    parser.add_argument('--model', choices=MODELS, default=MODEL,
-                        help='model to request; with "auto", Cursor picks it and any one reported name is accepted')
     parser.add_argument('--output', type=Path, required=True, help='new directory for the plan and run record')
     parser.add_argument('--timeout-seconds', type=timeout_seconds, default=600, help='limit for each model call')
     parser.add_argument('--network', choices=('bridge', 'none'), default='bridge',
@@ -548,7 +574,7 @@ def main(argv=None):
 def plan_and_record(args):
     """Run the planner, write planner-run.json whatever happened and return the exit status."""
     record = {
-        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'requested_model': args.model,
+        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'profile': None, 'requested_model': None,
         'image': args.image, 'network': args.network, 'cli_version': None, 'base_commit': args.base_commit,
         'spec_sha256': None, 'limits': None, 'timeout_seconds': args.timeout_seconds, 'plan': None,
         'plan_sha256': None, 'warnings': [], 'attempts': [], 'tokens': None, 'duration_ms': None,

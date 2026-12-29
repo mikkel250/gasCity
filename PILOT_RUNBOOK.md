@@ -96,22 +96,35 @@ Who decides what during a batch:
 
 ### Plan a batch
 
-For the Auto image, add `--model auto` to the command below; see [Auto batch image](#auto-batch-image-offline-only).
+The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, or `auto` on the [Auto image](#auto-batch-image-offline-only)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
 
-The [planner runner](infra/planner/README.md#planner-runner) makes one `composer-2.5` call on the included Cursor allowance, in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
+The image and the login volume come from the same running Compose `city` container. The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
 
 ```sh
+(
+set -eu
+CITY=$(docker compose ps -q city)
+[ "$(printf '%s' "$CITY" | grep -c .)" = 1 ] || { echo 'need exactly one city container' >&2; exit 1; }
+IMAGE=$(docker inspect --format '{{.Image}}' "$CITY")
+LOGIN=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/home/factory")}}{{println .Name}}{{end}}{{end}}' "$CITY")
+[ "$(printf '%s' "$LOGIN" | grep -c .)" = 1 ] || { echo 'need exactly one volume at /home/factory' >&2; exit 1; }
 mkdir -p ~/.local/state/gascity/planner
-IMAGE=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q city)")
 python3 infra/planner/runner.py \
   --repo /path/to/gascity-catalog-pilot \
   --base-commit 2aff2b21b6a5fb9d9b192013db169ab83738b9b6 \
   --spec infra/planner/specs/catalog-batch-v1.md \
-  --image "$IMAGE" --login-volume gascity-factory-clean-v1_city-home \
+  --image "$IMAGE" --login-volume "$LOGIN" \
   --output ~/.local/state/gascity/planner/"$(date -u +%Y%m%dT%H%M%SZ)"
+)
 ```
 
-Use the login volume of the [current factory](FACTORY_SETUP.md#current-factory). Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
+Exit 0 leaves an accepted `plan.json`; record its `plan_sha256` from `planner-run.json` yourself, since later checks compare against the operator's copy. Exit 3 means the planner blocked the spec: take the questions in `plan.json` to the owner and don't answer them yourself. Exit 2 is a refusal, and `planner-run.json` gives the reason.
+
+A plan's planner model is the one in its `planner-run.json`, not the profile of the run that uses it: a batch may use a plan accepted earlier on another profile, and `prepare` doesn't compare the two. Keep `planner-run.json` with the run's evidence. This shows the profile, the requested model, the name the CLI reported and the plan hash:
+
+```sh
+jq -r '[.profile, .requested_model, .attempts[-1].reported_model, .plan_sha256] | @tsv' planner-run.json
+```
 
 The runner retries once, and only when the answer is not valid JSON or fails preflight. After a timeout, a nonzero CLI exit, a wrong reported model or a non-login key source, keep the output directory, treat it as a provider failure and don't rerun to get past it. If the live planner is refused twice, the [roadmap fallback](docs/plans/frontier/roadmap-phase-1b.md#what-can-wait) is the hand-written plan, and the planner build item stays open.
 
@@ -204,7 +217,9 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
 
 Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated.
 
-Plan with `python3 infra/planner/runner.py ... --model auto`. Without the flag the runner asks for Composer. `planner-run.json` records `requested_model: auto` and whatever name the CLI reported.
+[Plan a batch](#plan-a-batch) on this image asks for `auto`, because the runner takes the model from the image's active profile. `planner-run.json` records `requested_model: auto` and whatever name the CLI reported.
+
+**Never swap this image and a Composer image on existing volumes.** `cursor-guard` does not tell them apart: both profiles name the `cursor` provider and the same command. Workers of an open batch would still launch after a swap, with the model in the city config on the volume, and only `pilot-run wait` and `verify` would refuse.
 
 Unproven until a live run: that the pinned CLI accepts `--model auto` on this account, in the interactive worker and in the `--print` planner call; what it reports as the model; that Auto draws on the included allowance with on-demand usage off; and how it behaves when that allowance runs out.
 

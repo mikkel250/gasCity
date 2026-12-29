@@ -51,20 +51,11 @@ A test author can edit `test_files`; an implementer can edit `files`. Both packs
 
 ## Planner runner
 
-[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one `composer-2.5` call, or one `auto` call with `--model auto`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
+[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one call to the model named by the factory image's active profile: `composer-2.5`, or `auto` for `auto-pilot-v1`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
 
-```sh
-mkdir -p ~/.local/state/gascity/planner
-IMAGE=$(docker inspect --format '{{.Image}}' "$(docker compose ps -q city)")
-python3 infra/planner/runner.py \
-  --repo /path/to/gascity-catalog-pilot \
-  --base-commit 2aff2b21b6a5fb9d9b192013db169ab83738b9b6 \
-  --spec infra/planner/specs/catalog-batch-v1.md \
-  --image "$IMAGE" --login-volume gascity-factory-clean-v1_city-home \
-  --output ~/.local/state/gascity/planner/"$(date -u +%Y%m%dT%H%M%SZ)"
-```
+Use the [runbook's planning command](../../PILOT_RUNBOOK.md#plan-a-batch), which takes `--image` and `--login-volume` from the same Compose container. `--repo` is a local clone that contains the base commit. `--image` must be an image ID (`sha256:...`) that is already local; the runner never pulls. `--login-volume` is the home volume of the factory that runs that image. `--output` must not exist yet. The host needs Docker, Git, the local Go toolchain and the Python environment that preflight uses.
 
-`--repo` is a local clone that contains the base commit. `--image` must be an image ID (`sha256:...`) that is already local; the runner never pulls. `--login-volume` is the home volume of the [current factory](../../FACTORY_SETUP.md#current-factory). `--output` must not exist yet. The host needs Docker, Git, the local Go toolchain and the Python environment that preflight uses.
+**The model.** There is no option for it. Before the first call the runner reads `/opt/factory/profiles/active.json` from `--image`, in a container with no network and no mounts, and asks for that profile's `planner.model`. A profile without a `planner` field (`composer-pilot-v1`) means `composer-2.5`. A profile that can't be read, has no name or names another model is refused (`invalid_profile`) before any model call. `planner-run.json` records the profile name and the requested model.
 
 **What the container gets.** Four read-only mounts and nothing else: an export of the base commit at `/planner/checkout`, the spec at `/planner/spec.md`, the [plan schema](plan-schema.json) at `/planner/plan-schema.json`, and the CLI login file, mounted alone from the volume. The runner never opens the login file or the volume. The export is written from Git objects, so uncommitted files, hooks, attributes and Git configuration can't change it. A base commit with a symlink or submodule is refused. The design doesn't ask for that; it is the runner's own safety rule. The runner and preflight read the export on the host and would follow a link out of it, a link could point the model at the login file inside the container, and a submodule's files aren't in the repository to export.
 
@@ -72,7 +63,7 @@ A base commit that holds agent configuration is refused too (`agent_configuratio
 
 The container has a read-only root, no capabilities, temporary storage for `/tmp` and `/home/factory`, and empty read-only mounts over `/opt/factory` and `/usr/local/bin`, which hide the factory files and tools baked into the image. It does not get the hand-written plan, the rehearsal fixtures, `city-data`, the rest of the home volume or the Docker socket.
 
-**The call.** `/opt/cursor-agent/cursor-agent --print --mode ask --model MODEL --output-format stream-json --trust PROMPT`, where `MODEL` is `--model`: `composer-2.5` (the default) or `auto`, in a new session, with a host-side limit of 600 seconds (`--timeout-seconds`). [`planner-prompt.txt`](planner-prompt.txt) is the prompt in use; edit it there, not by copying from the design. It started as the prompt in the [Phase 2 design](../../docs/plans/frontier/phase-2-design.md#53-prompt) and adds two things: the rule that a bead lists one `cli_changes` argument list, and bead limits that depend on the spec. The runner appends the spec, the file list, the top-level Go declaration names in each file and the limits. For the approved Catalog spec, the prompt states the limits preflight enforces, 5 to 8 beads with one new root-level test file each, and asks for one chain of beads, which preflight does not enforce. Other specs keep the design's limit of 6 beads; `--min-beads` and `--max-beads` are passed to preflight unchanged.
+**The call.** `/opt/cursor-agent/cursor-agent --print --mode ask --model MODEL --output-format stream-json --trust PROMPT`, where `MODEL` is the profile's planner model, `composer-2.5` or `auto`, in a new session, with a host-side limit of 600 seconds (`--timeout-seconds`). [`planner-prompt.txt`](planner-prompt.txt) is the prompt in use; edit it there, not by copying from the design. It started as the prompt in the [Phase 2 design](../../docs/plans/frontier/phase-2-design.md#53-prompt) and adds two things: the rule that a bead lists one `cli_changes` argument list, and bead limits that depend on the spec. The runner appends the spec, the file list, the top-level Go declaration names in each file and the limits. For the approved Catalog spec, the prompt states the limits preflight enforces, 5 to 8 beads with one new root-level test file each, and asks for one chain of beads, which preflight does not enforce. Other specs keep the design's limit of 6 beads; `--min-beads` and `--max-beads` are passed to preflight unchanged.
 
 **Accepting the answer.** The answer is the last assistant message in the stream. It must be one JSON object with no other text. The runner fills `spec_sha256` and `base_commit` itself, then runs `preflight_schema2` on the export. If the answer isn't valid JSON or preflight refuses it, the runner asks once more in a new session with the exact error attached. A second failure refuses the plan.
 
@@ -82,7 +73,8 @@ These stop the run with no retry:
 
 | Reason | Meaning |
 |---|---|
-| `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one. With `--model auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused |
+| `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused |
+| `invalid_profile` | The image's active profile can't be read, has no name or names a planner model the runner doesn't allow. No model call was made |
 | `api_key_route` | The CLI didn't use the saved subscription login |
 | `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |
 | `timeout`, `output_limit` | No result within the limit, or more output than the runner keeps. The container is removed |
@@ -97,10 +89,10 @@ After `cli_failed`, `timeout`, `model_mismatch` or `api_key_route`, keep the out
 **Output.** Exit 0 means a ready plan, 3 a valid blocked plan with questions for the owner, and 2 a refusal. The output directory (mode 0700) holds:
 
 - `plan.json`: the accepted plan, only on exit 0 or 3. Its SHA-256 is `plan_sha256` in the record, and it passes `preflight.py` unchanged.
-- `planner-run.json`: outcome, reason, requested model, image ID, CLI version, base commit, spec hash, limits, and for each attempt the prompt hash, reported model, tokens, CLI-reported and wall-clock duration, exit status and any plan error. Total tokens and wall time are at the top level. An attempt's `tokens` is null when the CLI reported no usage for it, and the total is null unless every attempt reported usage, so a total never leaves a call out.
+- `planner-run.json`: outcome, reason, profile name, requested model, image ID, CLI version, base commit, spec hash, limits, and for each attempt the prompt hash, reported model, tokens, CLI-reported and wall-clock duration, exit status and any plan error. Total tokens and wall time are at the top level. An attempt's `tokens` is null when the CLI reported no usage for it, and the total is null unless every attempt reported usage, so a total never leaves a call out.
 - `attempt-N.prompt.txt`, `attempt-N.stream.jsonl`, `attempt-N.stderr` and `attempt-N.plan.json`: the evidence for each attempt. Keep them private; they hold the model's raw output.
 
-**Tests.** `infra/tests/test_planner_runner.py` covers the runner's rules with canned streams, and its container handling (stop signals, cleanup failures, the container's exit state, output limits, a nonzero exit) with a stub in place of the `docker` client. With `PLANNER_RUNNER_DOCKER=1` it also runs a [fake CLI](../tests/cursor-agent-planner-fixture) in real containers with the network off: a valid plan, a blocked plan, invalid JSON then a valid retry, two invalid answers, a timeout, a wrong reported model, a quota error with no retry, and writes to the read-only mounts. Those need the pinned Go image locally. They build a throwaway image with a generated name and create a volume whose ID Docker assigns. The image is removed. The volume, which holds only the fake CLI's script, is kept and its ID printed, because tests don't delete volumes; remove it yourself under the [operator policy](../../docs/OPERATOR_POLICY.md#back-up-retained-rehearsal-volumes).
+**Tests.** `infra/tests/test_planner_runner.py` covers the runner's rules with canned streams, and its container handling (stop signals, cleanup failures, the container's exit state, output limits, a nonzero exit) with a stub in place of the `docker` client. With `PLANNER_RUNNER_DOCKER=1` it also runs a [fake CLI](../tests/cursor-agent-planner-fixture) in real containers with the network off: a valid plan, a blocked plan, invalid JSON then a valid retry, two invalid answers, an Auto profile image, a timeout, a wrong reported model, a quota error with no retry, and writes to the read-only mounts. Those need the pinned Go image locally. They build a throwaway image with a generated name and create a volume whose ID Docker assigns. The image is removed. The volume, which holds only the fake CLI's script, is kept and its ID printed, because tests don't delete volumes; remove it yourself under the [operator policy](../../docs/OPERATOR_POLICY.md#back-up-retained-rehearsal-volumes).
 
 **Not yet verified, because it needs a real call:**
 

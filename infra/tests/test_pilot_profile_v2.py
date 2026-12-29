@@ -838,6 +838,101 @@ class RehearsalLaunchCheck(unittest.TestCase):
                     with contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(rehearsal.run('image'), result)
 
+    def test_installed_single_needs_a_launch_record_from_the_blocked_run(self):
+        profiles = self.batch.PROFILES
+        for profile in ('composer-pilot-v2', 'auto-pilot-v1', 'haiku-pilot-v1'):
+            route = profiles[profile]
+            row = {'comm': route['comm'], 'argv': route['argv'], 'credentials': [],
+                   'effort_variable': route['effort_variable']}
+            for recorded, result in ((True, 'pass'), (False, 'fail')):
+                with self.subTest(profile=profile, recorded=recorded), \
+                        contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    self.assertEqual(self.installed_single(profile, row, recorded).run('image'), result,
+                                     stdout.getvalue())
+                    if not recorded:
+                        self.assertIn('no launch of the blocked run was recorded', stdout.getvalue())
+
+    def installed_single(self, profile, row, blocked_recorded):
+        """A rehearsal whose factory answers installed-single as a passing image would.
+
+        The two good launches are always recorded. The blocked run's launch is recorded only if asked for.
+        """
+        rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+        rehearsal.case, rehearsal.profile, rehearsal.evidence, rehearsal.container = 'installed-single', profile, '', None
+        launches, runs = [], []
+        log = f"/tmp/lane-b/{self.batch.PROFILES[profile]['provider']}-launches.jsonl"
+        base = self.batch.BASE
+        manifest = {'profile': profile, 'formula': 'catalog-cli', 'base': base,
+                    'provider': self.batch.PROFILES[profile]['provider']}
+        forged = []
+        changed = []
+
+        def pilot_run(command, *args, **_):
+            if command == 'prepare':
+                runs.append(f'run-{len(runs)}')
+                return 0, runs[-1], ''
+            if command == 'launch':
+                if len(runs) == 1:
+                    launches.extend({'role': role, **row} for role in ('pilot-test-author', 'pilot-implementer'))
+                elif blocked_recorded:
+                    launches.append({'role': 'pilot-test-author', **row})
+                return 0, json.dumps({'task': 'help', 'base': base, 'manifest_sha256': 'digest'}), ''
+            if command == 'status':
+                shown = ('the brief contradicts [31mthe example' + ' again' * 80)[:400]
+                return 0, f'  worker reported blocked: {shown}' if args[0] == runs[-1] else '', ''
+            if changed:
+                return 3, '', changed[-1]
+            if forged:
+                return 3, '', 'green gate rejected implementation worktree'
+            return 0, f'Run {runs[0]}: pass\nVerified commit: {base}', ''
+
+        def x(*command, **_):
+            script = command[2] if command[:2] == ('sh', '-ec') else ''
+            if 'Unapproved' in script:
+                forged.append(True)
+            elif 'reset -q --hard' in script:
+                forged.clear()
+            if command[0] == 'cat':
+                return json.dumps(manifest if command[1].endswith('manifest.json') else {'commit': base})
+            return ''
+
+        @contextlib.contextmanager
+        def change(path, _edit):
+            changed.append('manifest changed since launch' if path.endswith('manifest.json')
+                           else 'configuration changed since launch')
+            try:
+                yield
+            finally:
+                changed.pop()
+
+        def refused(label, reason, *actions, **_):
+            self.assertEqual(reason, changed[-1])
+
+        rehearsal.pilot_run, rehearsal.x, rehearsal.changed, rehearsal.refused = pilot_run, x, change, refused
+        rehearsal.sha256 = lambda _path: 'digest'
+        rehearsal.lines = lambda path: list(launches) if path == log else []
+        for name in ('start_installed', 'launch_refused', 'seat_free', 'wait_failed'):
+            setattr(rehearsal, name, lambda *_: None)
+        return rehearsal
+
+    def test_cursor_fixture_records_a_direct_launch_under_any_name_and_nothing_when_sourced(self):
+        block, = re.findall(r'^if \[\[ -d /tmp/lane-b .*?^fi\n', SINGLE_BEAD_FIXTURE.read_text(), re.M | re.S)
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp)
+            # This host has no /proc: a file stands in for the process name.
+            (temp / 'comm').write_text('some-other-name\n')
+            for name in ('direct', 'sourced'):
+                (temp / name).mkdir()
+            script = temp / 'fixture'
+            script.write_text(block.replace('/tmp/lane-b', str(temp / 'direct')).replace('/proc/$$/comm', str(temp / 'comm')))
+            subprocess.run(['bash', str(script), '-f', 'the prompt'], check=True, capture_output=True)
+            row = json.loads((temp / 'direct/cursor-launches.jsonl').read_text())
+            self.assertEqual((row['comm'], row['argv']), ('some-other-name', ['-f', '[omitted]']))
+            self.refused('composer-pilot-v2', **{key: value for key, value in row.items() if key != 'role'})
+            script.write_text(script.read_text().replace(str(temp / 'direct'), str(temp / 'sourced')))
+            subprocess.run(['bash', '-c', 'source "$1"', 'claude', str(script)], check=True, capture_output=True)
+            self.assertEqual(list((temp / 'sourced').iterdir()), [])
+
     def recorders(self):
         """The argument filters of the batch worker and of the two single-bead fixtures."""
         def filtered(fixture):

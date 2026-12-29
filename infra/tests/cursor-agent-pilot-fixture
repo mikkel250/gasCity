@@ -6,8 +6,9 @@ case "${1:-}" in
     --help) exit 0 ;;
 esac
 # How the batch image started it, for lane-b-batch: every flag by name, filtered as claude-pilot-fixture does, never
-# the prompt. Credential variables by name, never by value. Claude Code's fixture sources this file and records its own.
-if [[ -d /tmp/lane-b && $(< "/proc/$$/comm") == cursor-agent ]]; then
+# the prompt. Credential variables by name, never by value. Run directly, under whatever process name, this is a Cursor
+# launch. Claude Code's fixture sources this file and records its own.
+if [[ -d /tmp/lane-b && ${BASH_SOURCE[0]} == "$0" ]]; then
     jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm")" \
         --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|CURSOR_API_KEY)$' | paste -sd ' ' - || true)" \
         --arg effort "${CLAUDE_CODE_EFFORT_LEVEL-}" --args \
