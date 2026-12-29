@@ -262,18 +262,22 @@ A commit submitted before the restart is still judged. An interrupted gate is re
 
 ### Gate canaries
 
-Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes, and take about five minutes:
+Before each batch, run the canaries against the image ID in the [current factory record](FACTORY_SETUP.md#current-factory). They use synthetic inputs in disposable containers, without a model or factory volumes. On a busy ten-core host, an image without batch gates took five to nine minutes and a batch image (one with `check-batch`) about 20:
 
 ```sh
 infra/tests/gate-canaries sha256:IMAGE_ID
 ```
+
+Each run writes a JSON receipt with the image ID, the gate hashes and every case's result, and prints its path (under `~/.local/state/gascity/gate-canaries/`; a second argument picks another file). Keep it with the install or batch record. A commit or a new changed file in the checkout during the run fails it, because the receipt could not say what was tested. Cases marked `[smoke test only]` are open cases of the old single-bead gate, so a `whitespace`, `help` or `quiet` run shows that the installation works and nothing about quality.
+
+On a batch image, `batch-matches-checkout` fails unless the image holds this checkout's bead judge, planner, batch programs and formulas. Run the canaries from the commit that built the image, or rebuild it.
 
 This needs the pinned Go and Gitleaks images locally, and a Python environment with [`infra/planner/requirements.txt`](infra/planner/requirements.txt) installed. Don't dispatch unless it exits 0. Exit 0 means every case behaved as recorded, including the `open` ones, which are known false passes that no gate catches yet. See the [open cases and gaps](docs/evidence/2026-12-23-gate-canaries.md). If a gate fix makes an open case fail, move that case to closed in the fix's PR.
 
 The disposable run exercises the `pilot-run` helper baked into the image. Completion coverage uses that copy; it does not read the running city's writable layer. An [operator-only helper replacement](#operator-only-helper-rollout-and-rollback) can change live bytes without changing the image ID. Before dispatch on the live factory, check both:
 
 1. `docker inspect --format '{{.Image}}' "$(docker compose ps -q city)"` equals the image ID you ran the canaries on.
-2. `docker compose exec -T city sha256sum FILE` matches the hash the canary run printed just before its results, for every gate file it lists.
+2. `docker compose exec -T city sha256sum FILE` matches the hash the canary run printed just before its results, for every gate file it lists. On a batch image the list ends with the files under `/opt/factory` that the batch gates run (`batch-stage`, `pilot-batch`, the judge, the planner and the formulas); compare those too.
 
 Repeat this check after any helper install, rollback, or container recreate. A prior exit 0 does not cover a newly installed helper. If the hashes differ, rerunning the canaries on the same image can't clear it: don't dispatch a batch until you restore the matching helper or replace the city with an image that contains the new one and passes the canaries.
 

@@ -223,7 +223,8 @@ def docker_cases_enabled():
     """Run the host tests' opt-in Docker cases, without opting in anything else in this process."""
     with mock.patch.dict(os.environ, CATALOG_ORACLE_DOCKER='1', CATALOG_PUBLISHER_DOCKER='1'), \
             mock.patch.object(oracle.DockerCanaries, '__unittest_skip__', False, create=True), \
-            mock.patch.object(publisher.DockerCanaries, '__unittest_skip__', False, create=True):
+            mock.patch.object(publisher.DockerCanaries, '__unittest_skip__', False, create=True), \
+            mock.patch.object(publisher.CatalogDockerCanaries, '__unittest_skip__', False, create=True):
         yield
 
 

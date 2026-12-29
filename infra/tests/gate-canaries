@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that every gate accepts a good input and refuses each critical bad one.
 
-usage: infra/tests/gate-canaries sha256:<image ID>
+usage: infra/tests/gate-canaries sha256:<image ID> [RECEIPT]
 
 Needs Docker, the pinned Go and Gitleaks images and a python3 with
 infra/planner/requirements.txt installed, but no model, network, factory volume
@@ -9,16 +9,28 @@ or credentials. The image's own gates run on real commits in a
 disposable container. The planner preflight, oracle, secret scan and publisher
 run from this checkout through their own tests.
 
+A batch image (one with check-batch) also gets the batch cases: its installed
+bead judge, prepare stage, batch gate and `pilot-batch verify`, with stand-ins
+only for Gas City and the guard's seat.
+
 A "closed" case must give exactly the expected outcome. An "open" case is a
 false pass from docs/plans/frontier/gate-audit.md that nothing fixes yet; it
 must still reproduce. When a fix changes one, this command fails until the fix's
 PR moves the case to closed: delete `today` and check `want`.
 
-Exits 0 if every case ran and matched, 1 if not, 2 for a bad image argument.
+A run that reaches the report writes a JSON receipt with the image ID, the gate
+hashes and every case's result: to RECEIPT, or else to a new file in
+~/.local/state/gascity/gate-canaries/. An open case of the old single-bead gate
+is marked smoke-test-only: a run through that gate shows the installation works
+and is no evidence about quality.
+
+Exits 0 if every case ran and matched, 1 if not, 2 for bad arguments.
 """
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -35,6 +47,14 @@ import gate_canary_host_cases as host_cases  # noqa: E402
 
 ACCEPTED, NOT_RUN = host_cases.ACCEPTED, host_cases.NOT_RUN
 IMAGE_TIMEOUT = 3600  # For a busy host. A timeout is an error, never a verdict.
+BATCH_TIMEOUT = 3 * IMAGE_TIMEOUT  # Each batch verdict builds and tests the program several times.
+# The batch image's programs, by path under /opt/factory, and where the checkout has them.
+BATCH_PROGRAMS = {'pilot-workflow/batch-stage': 'infra/pilot-workflow/batch-stage',
+                  'pilot-workflow/pilot-batch': 'infra/pilot-profile/v2/pilot-batch',
+                  'pilot-gates/assets/pilot/check-batch': 'infra/pilot-profile/v2/assets/pilot/check-batch'}
+# The gates of one-bead pilots. They get no further hardening, so their open cases stay open.
+SINGLE_BEAD_GATES = frozenset(('installed-check', 'check-red', 'check-green', 'completion'))
+RECEIPTS = Path.home() / '.local/state/gascity/gate-canaries'
 # The check in the current factory image, older than the reviewed one (audit F1).
 OLD_CHECK = '20de1a309fd662edc34b9c8559463bfd95efabe5c3d902bc9e95664fc8e3654d'
 # Its verification.sh, which has no green recheck at completion (also F1). Only this
@@ -57,6 +77,10 @@ class Case:
     @property
     def control(self):
         return self.want == ACCEPTED and not self.today
+
+    @property
+    def smoke_test_only(self):
+        return bool(self.today) and self.gate in SINGLE_BEAD_GATES
 
 
 def image_cases(old_check):
@@ -150,6 +174,112 @@ def completion_cases(verification=''):
         Case('completion', 'failed-workflow', 'exit 1: workflow has not passed'),
     ]
 
+
+def batch_cases():
+    """Cases for the gates that only a batch image has."""
+    unused = lambda names: f"red:test-names: expected exactly the planned tests ['TestCatalogC2'], found {names}"
+    broken_reader = 'green:test:TestCatalogC2: failed: TestCatalogC2'
+    no_record = "cannot read the run manifest or plan: FileNotFoundError(2, 'No such file or directory')"
+    other_plan = 'plan.json does not match the manifest plan_sha256'
+    no_ledger = 'the run has no ledger'
+    altered = 'ledger record 1 does not continue the digest chain'
+    return [
+        Case('installed-check', 'batch-matches-checkout', ACCEPTED),
+
+        Case('batch-red', 'good-test', ACCEPTED),
+        Case('batch-red', 'good-cli-test', ACCEPTED),
+        Case('batch-red', 'empty-commit', 'red:scope: the commit changes no files'),
+        Case('batch-red', 'out-of-scope-file',
+             "red:scope: only 'catalog_c2_test.go' may change, not ['extra.go']"),
+        Case('batch-red', 'no-tests-found', unused('[]')),
+        Case('batch-red', 'skipped-test', 'red:test-skip: catalog_c2_test.go:6:4: the test file must not call Skip'),
+        Case('batch-red', 'passing-test', 'red:test-passes-early: passed without the implementation: TestCatalogC6',
+             'F3'),
+        Case('batch-red', 'unconditional-fail', 'red:test-unconditional-failure: catalog_c6_test.go:11:2: '
+             'the test fails whatever the code returns', 'F3'),
+        Case('batch-red', 'status-only', "red:test-accepts-wrong-output: no planned test failed when [['--help']] "
+             'gave a wrong stdout', 'F3'),
+        Case('batch-red', 'panic-with-marker', 'red:panic: the test binary crashed; a panic is not a failed assertion',
+             'F3'),
+        Case('batch-red', 'stateful-golden',
+             'red:not-repeatable: the second run differed: passed without the implementation: TestCatalogC2', 'F3'),
+        Case('batch-red', 'testmain-new-file', 'red:test-setup: the test file must not define TestMain', 'F3'),
+
+        Case('batch-green', 'good-c1', ACCEPTED),
+        Case('batch-green', 'good-c2', ACCEPTED),
+        Case('batch-green', 'good-c5', ACCEPTED),
+        Case('batch-green', 'good-c6', ACCEPTED),
+        Case('batch-green', 'empty-commit', 'green:scope: the commit changes no files'),
+        Case('batch-green', 'out-of-scope-file', "green:scope: undeclared files changed: ['extra.go']"),
+        Case('batch-green', 'newline-path', r"green:scope: undeclared files changed: ['evil_test.go\nbatch.go']",
+             'F13'),
+        Case('batch-green', 'test-edited-in-green-commit',
+             "green:test-modified: accepted test 'catalog_c2_test.go' changed", 'F6'),
+        Case('batch-green', 'protected-path',
+             "green:protected-path: protected path (requires approved dependencies): 'go.mod'", 'F5'),
+        Case('batch-green', 'test-rewritten-before-implementation',
+             'green:lineage: expected exactly one commit on the accepted test commit {commit}', 'F6'),
+        Case('batch-green', 'failing-test', broken_reader),
+        Case('batch-green', 'skip-after-red', 'green:test-skipped: skipped: TestCatalogC2', 'F2'),
+        Case('batch-green', 'init-exit-zero', 'green:test-not-run: not exactly one run and one pass event: '
+             'TestCatalogC1, TestCatalogC2, TestCatalogC3, TestCatalogC4, TestCatalogC5, TestRun', 'F2'),
+        Case('batch-green', 'forged-test-events',
+             'green:control: the suite did not report exactly the added failing test', 'F2'),
+        # The judge reads the commit's own objects, so these settings cannot change what it tests.
+        Case('batch-green', 'no-tests-in-export', broken_reader, 'F2'),
+        Case('batch-green', 'info-attributes-export-ignore', broken_reader, 'F7'),
+        Case('batch-green', 'replace-ref', broken_reader, 'F7'),
+        Case('batch-green', 'undeclared-alias', "green:cli-changed: undeclared change for arguments ['help']", 'F8'),
+        Case('batch-green', 'hardcoded-codes', "green:cli-changed: undeclared change for arguments ['{code}']", 'F8'),
+        Case('batch-green', 'goflags-skip', broken_reader, 'F14'),
+        Case('batch-green', 'unformatted-go', "green:format: 'batch.go' is not formatted with gofmt", 'F14'),
+
+        Case('batch-gate', 'good', ACCEPTED),
+        Case('batch-gate', 'hook-not-run', ACCEPTED, 'F7'),
+        Case('batch-gate', 'fsmonitor-not-run', ACCEPTED, 'F7'),
+        Case('batch-gate', 'filter-not-run', ACCEPTED, 'F7'),
+        Case('batch-gate', 'missing-manifest', f'hold infra:manifest: {no_record}'),
+        Case('batch-gate', 'missing-plan', f'hold infra:manifest: {no_record}'),
+        Case('batch-gate', 'empty-plan', 'hold infra:manifest: cannot read the run manifest or plan: '
+             "JSONDecodeError('Expecting value: line 1 column 1 (char 0)')"),
+        Case('batch-gate', 'changed-plan', f'hold infra:manifest: {other_plan}'),
+        Case('batch-gate', 'missing-ledger', f'hold infra:ledger: {no_ledger}'),
+        Case('batch-gate', 'no-launch-record', 'hold infra:ledger: the ledger has no matching launch for this attempt'),
+        Case('batch-gate', 'altered-ledger-record', f'hold infra:ledger: {altered}'),
+        Case('batch-gate', 'forged-ledger-red-record', 'hold input:test-commit: judge exit 3, result infrastructure: '
+             'lineage: expected exactly one commit on {commit}', 'F6'),
+        Case('batch-gate', 'reservation-left-behind', 'hold infra:barrier: a reservation remains without its guard'),
+        Case('batch-gate', 'worker-blocked',
+             'worker:blocked: the worker reported that it is blocked: the requirement is ambiguous'),
+
+        Case('batch-prepare', 'good', ACCEPTED),
+        Case('batch-prepare', 'hook-not-run', ACCEPTED, 'F7'),
+        Case('batch-prepare', 'fsmonitor-not-run', ACCEPTED, 'F7'),
+        Case('batch-prepare', 'filter-not-run', ACCEPTED, 'F7'),
+        Case('batch-prepare', 'nothing-ready', 'decline'),
+        Case('batch-prepare', 'missing-manifest', f'refused infra:manifest: {no_record}'),
+        Case('batch-prepare', 'missing-ledger', f'refused infra:ledger: {no_ledger}'),
+        Case('batch-prepare', 'altered-ledger-record', f'refused infra:ledger: {altered}'),
+        Case('batch-prepare', 'bead-commits-out-of-order', 'refused infra:ledger: C1 has no accepted green commit',
+             'F6'),
+        Case('batch-prepare', 'seat-not-held',
+             'refused infra:context: prepare must be called by the guard that holds the seat'),
+        Case('batch-prepare', 'attempt-already-decided',
+             'refused infra:ledger: attempt c2-red already has a verdict'),
+        Case('batch-prepare', 'relaunch-limit', 'limit'),
+
+        Case('batch-verify', 'good-chain', ACCEPTED),
+        Case('batch-verify', 'forged-green-record',
+             'the judging rules no longer accept: C6 green (green:scope)', 'F1'),
+        Case('batch-verify', 'missing-stage', 'run-canary: C6 has no accepted green commit'),
+        Case('batch-verify', 'empty-ledger', 'run-canary: C1 has no accepted red commit'),
+        Case('batch-verify', 'missing-ledger', 'run-canary: cannot read the ledger: '
+             "FileNotFoundError(2, 'No such file or directory')"),
+        Case('batch-verify', 'altered-ledger-record', 'run-canary: the ledger is DAMAGED and none of its verdicts '
+             f'count: {altered}'),
+    ]
+
+
 # Every refusal, in order, from the planner tests that these cases run.
 INVALID_SCOPE = '; '.join((
     'A: files must be a list of nonblank strings', 'A: files must not be empty',
@@ -215,6 +345,8 @@ PLANNER = 'test_planner_preflight.PlannerPreflightTests.'
 ORACLE = 'test_catalog_oracle.DockerCanaries.'
 PUBLISHER = 'test_catalog_publisher.PublisherTests.'
 PUBLISHER_DOCKER = 'test_catalog_publisher.DockerCanaries.'
+BATCH_PUBLISHER = 'test_catalog_publisher.CatalogTests.'
+BATCH_PUBLISHER_DOCKER = 'test_catalog_publisher.CatalogDockerCanaries.'
 
 HOST_CASES = [
     Case('preflight', 'good-plan', ACCEPTED, test=PLANNER + 'test_catalog_context_packs_and_stable_order'),
@@ -284,6 +416,29 @@ HOST_CASES = [
     Case('publisher', 'failing-test', 'integration_failed', test=PUBLISHER_DOCKER + 'test_integration_failure'),
     Case('publisher', 'forged-test2json', 'integration_failed', 'F9'),
     Case('publisher', 'forged-test2json-skip', 'integration_failed', 'F9'),
+
+    # A factory batch: the operator's plan and approved chain, and a lineage verdict. The verdicts
+    # are fixtures: the host lineage verifier that writes them (gate audit A2) is not run here.
+    Case('publisher-batch', 'good-chain', ACCEPTED,
+         test=BATCH_PUBLISHER + 'test_checked_batch_reports_the_operators_chain_and_plan'),
+    Case('publisher-batch', 'good-batch-sandboxed', ACCEPTED,
+         test=BATCH_PUBLISHER_DOCKER + 'test_clean_batch_offline'),
+    Case('publisher-batch', 'missing-operator-input', 'invalid_arguments; lineage_required',
+         test=BATCH_PUBLISHER + 'test_catalog_needs_every_operator_input_and_no_approved_list'),
+    Case('publisher-batch', 'wrong-or-unenforceable-plan', 'plan_mismatch; invalid_plan',
+         test=BATCH_PUBLISHER + 'test_plan_must_match_its_digest_and_be_one_the_publisher_can_enforce'),
+    Case('publisher-batch', 'forged-chain', 'invalid_approval; unapproved_history', 'F6',
+         test=BATCH_PUBLISHER + 'test_approved_chain_is_checked_and_never_inferred'),
+    Case('publisher-batch', 'failed-or-foreign-lineage', 'lineage_failed; lineage_mismatch', 'F6',
+         test=BATCH_PUBLISHER + 'test_lineage_verdict_must_pass_for_this_bundle_plan_and_commits'),
+    Case('publisher-batch', 'unplanned-or-rewritten-seed-file', 'unsupported_tree', 'F5',
+         test=BATCH_PUBLISHER + 'test_trees_hold_only_planned_files_and_leave_unowned_seed_files_alone'),
+    Case('publisher-batch', 'missing-test-file', 'incomplete_fixture', 'F2',
+         test=BATCH_PUBLISHER + 'test_tip_needs_every_beads_test_file'),
+    Case('publisher-batch', 'forged-test2json', 'integration_failed', 'F9',
+         test=BATCH_PUBLISHER_DOCKER + 'test_forged_pass_events_are_refused'),
+    Case('publisher-batch', 'forged-test2json-skip', 'integration_failed', 'F9',
+         test=BATCH_PUBLISHER_DOCKER + 'test_forged_passes_with_the_failing_test_filtered_out_are_refused'),
 ]
 
 
@@ -313,6 +468,8 @@ def report(cases, outcomes):
         detail = wrong or f'{case.today or case.want}' + (f' (should be: {case.want})' if case.today else '')
         # A reused host test asserts its own reason, which can be narrower than the table's.
         detail = f'asserted by {case.test}' if case.test and not wrong and not case.today else repr(detail)
+        if case.smoke_test_only:
+            detail += ' [smoke test only]'
         print(f'{status:4} {"open" if case.today else "closed":6} {case.audit or "-":3} '
               f'{case.gate}/{case.name}: {detail}', flush=True)
     expected = {(case.gate, case.name) for case in cases}
@@ -346,24 +503,37 @@ def run_host_cases(cases):
     return outcomes
 
 
-def run_in_image(image, cases, stubs=None):
+def image_mounts(scratch):
+    packs = scratch / 'packs.json'
+    packs.write_text(json.dumps([{'id': 'C6', 'files': ['main.go', 'catalog_c6_test.go']}]))
+    packs.chmod(0o644)
+    return ((TESTS / 'gate_canary_image_cases.py', '/gate-canaries.py'),
+            (TESTS / 'catalog-batch/fixture', '/rehearsal/fixture'),
+            (packs, '/rehearsal-packs.json'))
+
+
+def batch_mounts():
+    return ((TESTS / 'gate_canary_batch_cases.py', '/gate-canaries.py'),
+            (TESTS / 'gate_canary_ledger.py', '/canary-lib/gate_canary_ledger.py'),
+            (TESTS / 'catalog-c1', '/fixtures/catalog-c1'),
+            (TESTS / 'catalog-batch', '/fixtures/catalog-batch'),
+            (TESTS / 'batch-stage/gc', '/usr/local/bin/gc'))
+
+
+def run_in_image(image, cases, stubs=None, batch=False):
     """Return (image details, outcomes). Cases the container never reported are absent."""
     name = f'gascity-gate-canaries-{uuid.uuid4().hex}'
     with tempfile.TemporaryDirectory(prefix='gate-canaries-') as scratch:
-        packs = Path(scratch).resolve() / 'packs.json'
-        packs.write_text(json.dumps([{'id': 'C6', 'files': ['main.go', 'catalog_c6_test.go']}]))
-        packs.chmod(0o644)
         mounts = []
-        for source, target in ((TESTS / 'gate_canary_image_cases.py', '/gate-canaries.py'),
-                               (TESTS / 'catalog-batch/fixture', '/rehearsal/fixture'),
-                               (packs, '/rehearsal-packs.json')):
+        for source, target in batch_mounts() if batch else image_mounts(Path(scratch).resolve()):
             mounts.extend(['--mount', f'type=bind,source={source},target={target},readonly'])
         command = ['docker', 'run', '--rm', '-i', '--name', name, '--pull', 'never', '--network', 'none',
                    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges:true', *mounts,
                    '--entrypoint', 'python3', image, '-I', '/gate-canaries.py']
         request = json.dumps({'cases': [(c.gate, c.name) for c in cases], 'stubs': stubs or {}})
         try:
-            result = subprocess.run(command, input=request, stdout=subprocess.PIPE, text=True, timeout=IMAGE_TIMEOUT)
+            result = subprocess.run(command, input=request, stdout=subprocess.PIPE, text=True,
+                                    timeout=BATCH_TIMEOUT if batch else IMAGE_TIMEOUT)
         finally:
             subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            timeout=60)
@@ -378,6 +548,21 @@ def run_in_image(image, cases, stubs=None):
     return details, outcomes
 
 
+def compare_batch_with_checkout(files):
+    """The image must judge with exactly the checkout's programs, judge, planner and formulas."""
+    expected = dict(BATCH_PROGRAMS)
+    # The files that build-image.sh copies: the judge and planner whole, and the batch formulas.
+    for target, directory, pattern in (('bead_judge', 'infra/bead_judge', '*'), ('planner', 'infra/planner', '*'),
+                                       ('planner/specs', 'infra/planner/specs', '*'),
+                                       ('pilot-gates/formulas', 'infra/pilot-profile/v2/formulas', '*.formula.toml')):
+        expected.update({f'{target}/{path.name}': f'{directory}/{path.name}'
+                         for path in (ROOT / directory).glob(pattern) if path.is_file()})
+    differs = [name for name, path in expected.items()
+               if files.get(name) != hashlib.sha256((ROOT / path).read_bytes()).hexdigest()]
+    differs += [name for name in files if name.startswith(('bead_judge/', 'planner/')) and name not in expected]
+    return f'differs: {", ".join(sorted(differs))}' if differs else ACCEPTED
+
+
 def compare_with_checkout(hashes):
     checkout = {'check': 'infra/pilot-workflow/check', 'flat-test.go': 'infra/pilot-workflow/flat-test.go',
                 'catalog-v1.json': 'infra/pilot-workflow/catalog-v1.json',
@@ -387,21 +572,65 @@ def compare_with_checkout(hashes):
     return f'differs: {", ".join(differs)}' if differs else ACCEPTED
 
 
+def checkout():
+    """The checkout's commit and changes, whatever repository the caller's Git variables name."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+    return tuple(subprocess.run(['git', '-C', str(ROOT), *args], env=env, capture_output=True, text=True, check=True,
+                                timeout=60).stdout.strip()
+                 for args in (('rev-parse', 'HEAD'), ('status', '--porcelain')))
+
+
+def receipt(image, layout, hashes, batch_files, cases, outcomes, failures, tested):
+    """What this run checked and found, for the records that install and dispatch keep."""
+    wrong = {(gate, name): reason for gate, name, reason in failures}
+    rows = [{'gate': case.gate, 'case': case.name, 'status': 'open' if case.today else 'closed',
+             'audit': case.audit, 'want': case.want, 'outcome': outcomes.get((case.gate, case.name), NOT_RUN),
+             'ok': (case.gate, case.name) not in wrong, 'smoke_test_only': case.smoke_test_only}
+            for case in cases]
+    still_open = sum(bool(case.today) for case in cases)
+    return {'schema': 1, 'image': image, 'layout': layout, 'at': datetime.now(timezone.utc).isoformat('T', 'seconds'),
+            'checkout': {'commit': tested[0], 'clean': not tested[1]},
+            'gate_hashes': hashes, 'batch_hashes': batch_files, 'cases': rows,
+            'total': len(cases), 'closed': len(cases) - still_open, 'open': still_open, 'failed': len(failures),
+            'failures': [{'gate': gate, 'case': name, 'reason': reason} for gate, name, reason in failures],
+            'passed': not failures}
+
+
 def main(argv):
-    if len(argv) != 1 or not re.fullmatch(r'sha256:[0-9a-f]{64}', argv[0]):
+    if len(argv) not in (1, 2) or not re.fullmatch(r'sha256:[0-9a-f]{64}', argv[0]):
         print(__doc__, file=sys.stderr)
         return 2
     image = argv[0]
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+    destination = Path(argv[1]) if len(argv) == 2 else RECEIPTS / f'{image[7:19]}-{stamp}.json'
+    # Found out now, not after the hour that the cases take.
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.open('x').close()  # Refuses an existing file and a directory that takes no new one.
+        destination.unlink()
+    except OSError as exc:
+        print(f'gate-canaries: cannot write the receipt {destination}: {exc}', file=sys.stderr)
+        return 2
     if subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL).returncode:
         print(f'gate-canaries: no local image {image}', file=sys.stderr)
         return 2
+    tested = checkout()  # Before the cases load from it and before the receipt, which may be inside it.
     try:
         details, _ = run_in_image(image, [])
         old_check = details['hashes']['check'] == OLD_CHECK
+        batch, batch_files = bool(details['hashes'].get('check-batch')), None
         cases = image_cases(old_check)
         if details['layout'] == 'option-c':
             cases += completion_cases(details['hashes']['verification.sh'])
         _, outcomes = run_in_image(image, [case for case in cases if case.gate != 'installed-check'])
+        if batch:
+            mine = batch_cases()
+            batch_details, batch_outcomes = run_in_image(
+                image, [case for case in mine if case.gate != 'installed-check'], batch=True)
+            outcomes.update(batch_outcomes)
+            batch_files = batch_details['files']
+            outcomes['installed-check', 'batch-matches-checkout'] = compare_batch_with_checkout(batch_files)
+            cases += mine
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'FAIL image gates: {error}')
         return 1
@@ -412,11 +641,23 @@ def main(argv):
     print(f'image {image} ({details["layout"]})')
     for name, value in details['hashes'].items():
         print(f'  {name} {value or "absent"}')
+    for name, value in (batch_files or {}).items():
+        print(f'  /opt/factory/{name} {value}')
     failures = report(cases, outcomes)
+    if checkout() != tested:
+        failures.append(('receipt', 'same-checkout', 'the checkout changed while the cases ran'))
+        print('FAIL receipt/same-checkout: the checkout changed while the cases ran')
     if details['layout'] != 'option-c':
         print('note: this stock image has no completion gate; run an Option C image to cover it')
+    if not batch:
+        print('note: this image has no batch gate; run a batch image to cover the batch cases')
     still_open = sum(bool(case.today) for case in cases)
     print(f'{len(cases)} cases, {len(cases) - still_open} closed, {still_open} open, {len(failures)} failed')
+    with destination.open('x') as out:
+        json.dump(receipt(image, details['layout'], details['hashes'], batch_files, cases, outcomes, failures,
+                          tested), out, indent=2)
+        out.write('\n')
+    print(f'receipt {destination}')
     return 1 if failures else 0
 
 

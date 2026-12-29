@@ -41,9 +41,11 @@ PROFILE = Path('/opt/factory/profiles/active.json')
 JUDGE = '/opt/factory/bead_judge/judge.py'
 GC = '/usr/local/bin/gc'
 ENV = {'HOME': '/home/factory', 'PATH': '/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin'}
-# Replace refs live in the shared Git directory, which workers can write: read the real objects.
-GIT_ENV = dict(ENV, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_TERMINAL_PROMPT='0',
-               GIT_NO_REPLACE_OBJECTS='1')
+# Workers can write the shared Git directory. Read the real objects there, not its replace refs, and never
+# start its pagers or fetch a missing object: a partial clone's remote names a command. git_env adds the rest.
+GIT_ENV = dict(ENV, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_ATTR_NOSYSTEM='1',
+               GIT_TERMINAL_PROMPT='0', GIT_NO_REPLACE_OBJECTS='1', GIT_PAGER='cat', GIT_NO_LAZY_FETCH='1',
+               GIT_ALLOW_PROTOCOL='none')
 STAGE_OF_ROLE = {'pilot-test-author': 'red', 'pilot-implementer': 'green'}
 PACK_ROLE = {'red': 'test-author', 'green': 'implementer'}
 # A batch step's gc.work_dir.
@@ -89,8 +91,9 @@ PREPARE_LIMIT = 30
 # A busy seat with no usable reservation: warm-up, a refusal or a clear in progress, or a damaged marker.
 UNRESERVED_LIMIT = 60
 # How long a gate waits for gate.lock, besides a worker's own deadline. Longer than one try can keep it:
-# the seat, the judge, and six waits of at most TOOL_LIMIT (three for the ledger lock, one gc, two git).
-GATE_LOCK_LIMIT = UNRESERVED_LIMIT + JUDGE_LIMIT + 8 * TOOL_LIMIT
+# the seat, the judge, and eight waits of at most TOOL_LIMIT (three for the ledger lock, one gc, and two git
+# calls that each read the config first).
+GATE_LOCK_LIMIT = UNRESERVED_LIMIT + JUDGE_LIMIT + 10 * TOOL_LIMIT
 LIBC = ctypes.CDLL(None)
 stop_signal = None
 
@@ -290,11 +293,35 @@ def show(bead, tick=lambda: None):
     return metadata
 
 
-def git(*args, cwd=REPO, tick=lambda: None):
-    # Hooks and the fsmonitor command are set in the shared Git directory, which workers can write;
-    # never run them here.
-    status, out, err = call(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', *args],
+def git_env(cwd, tick=lambda: None):
+    """The environment for a Git command in this repository that starts no program its config names.
+
+    Workers can write that config, and Git cannot be told to ignore it. So list its keys, which starts nothing,
+    and override each one that names a command. A filter without commands passes content through unchanged,
+    even if it is required. pilot-run's Git goes through here too (pilot-batch git), but a worker may be alive then
+    and add a filter after the listing: it uses no command that runs filters.
+    """
+    status, out, err = call(['git', 'config', '--list', '--no-includes', '--name-only', '-z'],
                             cwd=cwd, seconds=TOOL_LIMIT, env=GIT_ENV, tick=tick)
+    if status:
+        raise Infrastructure('infra:git', f'cannot list the Git config: exit {status}: {shorten(err, 300)}')
+    override = {'core.hooksPath': '/dev/null', 'core.fsmonitor': 'false'}
+    for name in map(os.fsdecode, out.split(b'\0')):
+        section, variable = name.partition('.')[0], name.rpartition('.')[2]
+        if section in ('include', 'includeif'):
+            # A condition can hold only inside a tree or branch that the command is about to make.
+            raise Infrastructure('infra:git', f'the Git config includes another file, whose commands cannot be '
+                                              f'listed: remove {shorten(name, 200)}')
+        if section == 'filter' and variable in ('clean', 'smudge', 'process', 'required'):
+            override[name] = 'false' if variable == 'required' else ''
+    env = dict(GIT_ENV, GIT_CONFIG_COUNT=str(len(override)))
+    for number, (name, value) in enumerate(override.items()):
+        env.update({f'GIT_CONFIG_KEY_{number}': name, f'GIT_CONFIG_VALUE_{number}': value})
+    return env
+
+
+def git(*args, cwd=REPO, tick=lambda: None):
+    status, out, err = call(['git', *args], cwd=cwd, seconds=TOOL_LIMIT, env=git_env(cwd, tick), tick=tick)
     if status:
         raise Infrastructure('infra:git', f'git {args[0]} exited {status}: {shorten(err, 300)}')
     return out.decode('utf-8', 'replace').strip()
@@ -678,6 +705,12 @@ def fresh_tree(run, bead, stage, parent, launch):
     git('worktree', 'add', '-q', '-B', branch, path, parent)
     if git('rev-parse', 'HEAD', cwd=path) != parent or git('status', '--porcelain', '--untracked-files=all', cwd=path):
         raise Infrastructure('infra:git', 'the new stage tree is not a clean checkout of the accepted parent')
+    # Status converts files before it compares them, so settings such as eol can change bytes that it calls clean.
+    # Each entry is "MODE TYPE BLOB<tab>NAME". With --format, Git would quote names even after -z.
+    listed = [entry.split('\t', 1) for entry in git('ls-tree', '-r', '-z', parent, cwd=path).split('\0') if entry]
+    if git('hash-object', '--no-filters', '--', *(name for _, name in listed), cwd=path).split() != [
+            fields.split(' ')[2] for fields, _ in listed]:
+        raise Infrastructure('infra:git', 'the new stage tree does not hold the exact bytes of the accepted parent')
     return branch
 
 

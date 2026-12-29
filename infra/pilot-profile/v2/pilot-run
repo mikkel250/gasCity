@@ -26,6 +26,16 @@ planner() {
     python3 -I -c 'import sys; sys.path.insert(0, "/opt/factory"); from planner.'"$module"' import main; main()' "$@"
 }
 batch() { python3 -I "$tools/pilot-batch" "$@"; }
+# Every `git -C DIR` here and in verification.sh: workers can write these repositories' config. A command that
+# starts Git itself, such as timeout, needs `pilot-batch git`. Another run's worker may change the config at any time,
+# so use none here that could run a filter: `batch export` writes files instead of archive and checkout.
+git() { batch git "$@"; }
+# new_tree BRANCH DIR COMMIT: a worktree on a new branch. Git itself writes no file in it, only the index.
+new_tree() {
+    git -C "$repo" worktree add --no-checkout -b "$1" "$2" "$3" >&2
+    git -C "$2" read-tree "$3"
+    batch export "$repo" "$3" "$2"
+}
 # A read that Gas City does not answer must not hang its caller, which may hold the launch lock.
 gc_read() { (cd "$city" && timeout -k 2 15 gc "$@"); }
 
@@ -123,7 +133,7 @@ prepare_batch() {
         cat -- "$plan" > "$staged/plan.json" || fail "cannot read the plan: $plan"
     fi
     mkdir "$staged/checkout"
-    git -C "$repo" archive "$base" | tar -xf - -C "$staged/checkout"
+    batch export "$repo" "$base" "$staged/checkout"
     # The planner's own checks again, on this base; they also render the workers' context packs.
     planner render_packs --checkout "$staged/checkout" --spec "$spec" --output "$staged/packs" "$staged/plan.json" ||
         fail "the plan did not pass preflight; nothing was prepared"
@@ -197,8 +207,8 @@ prepare() {
     id=${dir##*/}
     mkdir "$dir/artifacts"
     # An interrupted prepare leaves an inspectable directory but no launchable manifest.
-    git -C "$repo" worktree add -b "pilot/$id/tests" "$dir/tests" "$base" >&2
-    git -C "$repo" worktree add -b "pilot/$id/implementation" "$dir/implementation" "$base" >&2
+    new_tree "pilot/$id/tests" "$dir/tests" "$base"
+    new_tree "pilot/$id/implementation" "$dir/implementation" "$base"
     jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg task "$task" \
         --arg city_version "$(gc version)" --arg provider_version "$(guard --version)" \
         --argjson identity "$identity" --arg time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
@@ -391,7 +401,8 @@ review() {
     commit=$(evidence artifacts/green.json | jq -er 'select(.result == "pass") | .commit') ||
         fail "no passing green result"
     printf 'Verified commit: %s\nLocal review only; nothing was published.\n' "$commit"
-    git -C "$repo" --no-pager diff "$base" "$commit" --
+    # Attributes could name another diff command, and the config what it runs.
+    git -C "$repo" diff --no-ext-diff --no-textconv "$base" "$commit" --
 }
 
 # workflow_resolution ROOT [RUN]: what Gas City says of the workflow of RUN, by default the current run.
