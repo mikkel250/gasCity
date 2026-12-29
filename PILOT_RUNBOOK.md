@@ -198,7 +198,7 @@ The Haiku image is the same pinned Option C image plus two layers. The first hol
 - **Records:** `prepare` and `launch` record `haiku-pilot-v1`, its hash, `claude` and `claude-haiku-5-5` as they do for Composer, and `config_sha256` also covers `claude-guard`.
 - **Quota:** a Haiku quota error pauses dispatch like any provider error; nothing switches profiles. Pause Haiku dispatch at 75% of the Claude week.
 
-The denied tools are the ones that started a subagent on another model in the pinned CLI, tested offline against a stub. They do not make other models impossible: a worker can still run the `claude` binary itself through Bash.
+The denied tools are the ones that started a subagent on another model in the pinned CLI, tested offline against a stub. `claude-guard` refuses a launch that does not start with the profile's `args`, or that carries another tool option (exit 75, no attempt spent). They do not make other models impossible: a worker can still run the `claude` binary itself through Bash.
 
 Unproven until a live run: that the real CLI starts without a first-run dialog, becomes ready for Gas City, runs the session-start hooks and keeps `--effort low` (the fake only shows which flags and variables reach it). Gas City writes its skills for a Claude worker under `.claude/` in the rig's main work tree. A rig that this image seeds ignores that directory; no gate reads that tree, and worker attempt trees stayed clean in the rehearsal.
 
@@ -352,7 +352,7 @@ Before each batch, run the canaries against the image ID in the [current factory
 infra/tests/gate-canaries sha256:IMAGE_ID
 ```
 
-Each run writes a JSON receipt with the image ID, the gate hashes and every case's result, and prints its path (under `~/.local/state/gascity/gate-canaries/`; a second argument picks another file). Keep it with the install or batch record. A commit or a new changed file in the checkout during the run fails it, because the receipt could not say what was tested. Cases marked `[smoke test only]` are open cases of the old single-bead gate, so a `whitespace`, `help` or `quiet` run shows that the installation works and nothing about quality.
+Each run writes a JSON receipt with the image ID, the gate hashes and every case's result, and prints its path (under `~/.local/state/gascity/gate-canaries/`; a second argument picks another file). Keep it with the install or batch record. A commit or any change to a tracked or untracked file in the checkout during the run fails it, including another edit to a file that was already changed, because the receipt could not say what was tested. Don't redirect the output into the checkout. Cases marked `[smoke test only]` are open cases of the old single-bead gate, so a `whitespace`, `help` or `quiet` run shows that the installation works and nothing about quality.
 
 On a batch image, `batch-matches-checkout` fails unless the image holds this checkout's bead judge, planner, batch programs and formulas. Run the canaries from the commit that built the image, or rebuild it.
 

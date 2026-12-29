@@ -21,9 +21,9 @@ MOCK
 set -euo pipefail
 case "${1:-}" in --version|--help) echo fixture; exit 0 ;; esac
 if [[ ! -e /tmp/cli-calls ]]; then
-    [[ $1 == --model && $2 == "$GC_GUARD_UNIT_MODEL" ]]
-    shift 2
-    if [[ $1 == --effort ]]; then [[ $2 == low ]]; shift 2; fi
+    read -ra route <<< "$GC_GUARD_UNIT_ROUTE"
+    [[ ${*:1:${#route[@]}} == "$GC_GUARD_UNIT_ROUTE" ]]
+    shift "${#route[@]}"
     [[ $# == 3 && $1 == 'prompt with spaces' && $2 == --resume && $3 == session-id ]]
 fi
 # The name Gas City would see, and credential variable names (never values). Builtins only:
@@ -49,14 +49,15 @@ MOCK
     chmod 0755 "$fixtures/gc" "$fixtures/cli"
     for cli in ${GUARD_TEST_CLI:-cursor claude}; do
         case $cli in
-            cursor) target=/opt/cursor-agent/cursor-agent model=composer-2.5 ;;
-            claude) target=/opt/claude/claude model=claude-haiku-5-5 ;;
+            cursor) target=/opt/cursor-agent/cursor-agent route='-f --trust --model composer-2.5' ;;
+            claude) target=/opt/claude/claude
+                route='--disallowedTools=Agent,Task,Workflow,Skill --effort low --model claude-haiku-5-5' ;;
             *) echo 'expected cursor|claude' >&2; exit 2 ;;
         esac
         # Marker values, not credentials: they show which names reach each worker.
         cid=$(docker create --init --pull never --network none --entrypoint bash \
             --security-opt no-new-privileges:true --cap-drop ALL \
-            -e GC_GUARD_UNIT_DISPOSABLE=1 -e GC_GUARD_UNIT_MODEL="$model" \
+            -e GC_GUARD_UNIT_DISPOSABLE=1 -e GC_GUARD_UNIT_ROUTE="$route" \
             -e ANTHROPIC_API_KEY=fixture-marker -e ANTHROPIC_AUTH_TOKEN=fixture-marker \
             -e CLAUDE_CODE_OAUTH_TOKEN=fixture-marker \
             --mount "type=bind,source=$PWD/infra/tests/cursor-guard-unit.sh,target=/test.sh,readonly" \
@@ -74,7 +75,6 @@ fi
 [[ -f /.dockerenv && ${GC_GUARD_UNIT_DISPOSABLE:-} == 1 && $# == 2 ]] || exit 2
 # Only this disposable container's CLI and GC are replaced. No live mounts.
 cli=$2
-model=$GC_GUARD_UNIT_MODEL
 guard=/opt/factory/pilot-workflow/$cli-guard
 state=/factory/city/.gc/runtime/cursor-guard
 # Only the Claude worker loses the API credentials; its subscription login stays.
@@ -82,9 +82,8 @@ case $cli in
     cursor) worker='cursor-agent ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN' ;;
     claude) worker='claude CLAUDE_CODE_OAUTH_TOKEN' ;;
 esac
-# The profile's model, and for Claude its effort: the guard launches nothing without them.
-route=(--model "$model")
-[[ $cli != claude ]] || route+=(--effort low)
+# The profile's args and model, and for Claude its effort: the guard launches nothing without them.
+read -ra route <<< "$GC_GUARD_UNIT_ROUTE"
 passed=0
 expect() {
     local wanted=$1 got=0
@@ -96,6 +95,13 @@ expect() {
         exit 1
     fi
     passed=$((passed + 1))
+}
+# refused MESSAGE ARG...: a launch the guard refuses for exactly this reason, not for its arguments.
+refused() {
+    local message=$1
+    shift
+    expect 75 "$guard" "$@"
+    grep -Fxq "cursor-guard: $message" /tmp/assert.err || { cat /tmp/assert.err >&2; exit 1; }
 }
 mode() { printf '%s\n' "$1" > /tmp/cli-mode; }
 mode ok
@@ -110,7 +116,7 @@ jq -e --arg cli "$cli" '.exit_code == 1 and .class == "cli_exit_failure" and .pr
 grep -Fx -- '--city /factory/city suspend --json' /tmp/gc-calls >/dev/null
 before=$(wc -l < /tmp/cli-calls)
 expect 75 "$guard" "${route[@]}" prompt
-expect 75 "$guard" --resume session-id "${route[@]}"
+refused 'route held; inspect cursor-guard status' "${route[@]}" --resume session-id
 expect 0 "$guard" --version
 expect 0 "$guard" status
 test "$(wc -l < /tmp/cli-calls)" -eq "$before"
@@ -159,7 +165,7 @@ test ! -e "$state/hold"
 mode child-hup
 expect 129 "$guard" "${route[@]}"
 id=$(jq -er 'select(.exit_code == 129) | .id' "$state/hold/incident.json")
-expect 75 "$guard" --resume fixture
+refused 'route held; inspect cursor-guard status' "${route[@]}" --resume fixture
 expect 0 "$guard" clear "$id" --reason inspected-child-hup
 mode tty
 expect 0 script -q -e -c "$guard ${route[*]} prompt" /dev/null
@@ -194,7 +200,7 @@ test -f "$state/hold/incident.json"
 mv "$state/hold" "$state/legacy-evidence"
 # Simulate an abandoned reservation with no complete incident to acknowledge.
 mkdir "$state/inflight"
-expect 75 "$guard" --resume fixture
+refused 'abandoned reservation' "${route[@]}" --resume fixture
 expect 75 "$guard" clear unknown --reason test
 test "$(wc -l < /tmp/cli-calls)" -eq "$before" && test -d "$state/inflight"
 test "$(sort -u /tmp/cli-calls)" = "$worker"

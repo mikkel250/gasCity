@@ -47,7 +47,8 @@ x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 -
     http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null 2>/dev/null
 city=/factory/city; p=/opt/factory/pilot-workflow; probe=/factory/guard-lifecycle
 # What the guard requires of every launch. No value has a space: the container scripts split the joined list.
-route_args=(--model "$model"); [[ $cli != claude ]] || route_args+=(--effort low)
+route_args=(-f --trust --model "$model")
+[[ $cli != claude ]] || route_args=("--disallowedTools=Agent,Task,Workflow,Skill" --effort low --model "$model")
 g=$p/$cli-guard; smoke=$city/agents/cursor-smoke/agent.toml
 route() { gc_test config explain --provider "${1:-cursor}" --json | jq -ec '.resolved | {command,resume_flag,resume_style,process_names}'; }
 identity_files() {
@@ -86,7 +87,7 @@ if [[ $cli == claude ]]; then
     # Only in this disposable city: a guarded Claude provider with the model and effort
     # pinned (the built-in default is effort = max), and the manual probe agent moved to it.
     x bash -euc '
-        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
+        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\nargs = [\"--disallowedTools=Agent,Task,Workflow,Skill\"]\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
             "$1" "$2" >> /factory/city/city.toml
         test "$(grep -c -e '\''^provider = "cursor"$'\'' -e '\''^model = "composer-2.5"$'\'' "$3")" = 2
         sed -i -e '\''s/^provider = "cursor"$/provider = "claude"/'\'' -e "s/^model = \"composer-2.5\"\$/model = \"$2\"/" "$3"

@@ -25,7 +25,8 @@ conversation = 'b97ea24e-a430-4039-b1ed-a526eced971c'  # synthetic provider hook
 CLAUDE = Path(sys.argv[0]).name == 'claude'
 MODEL = 'claude-haiku-5-5' if CLAUDE else 'composer-2.5'
 # What the guard requires of a launch, before the operator's own fixture arguments.
-ROUTE = ['--model', MODEL, *(('--effort', 'low') if CLAUDE else ())]
+ROUTE = [*(('--disallowedTools=Agent,Task,Workflow,Skill', '--effort', 'low') if CLAUDE else ('-f', '--trust')),
+         '--model', MODEL]
 # Flags recorded with their values. Never the prompt.
 SHOWN = ('--resume', '--model') + (('--session-id', '--effort') if CLAUDE else ())
 CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')

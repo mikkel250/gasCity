@@ -14,11 +14,13 @@ phase() { docker exec "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$cli
 profile() {
     docker exec -u 0 "$cid" bash -euc 'printf "%s\n" "$1" > /opt/factory/profiles/active.json' _ "$1"
 }
-# provider NAME ENTRY [OPTIONS]: the profile's provider object, launched through ENTRY's guard path.
+# provider NAME ENTRY [OPTIONS [ARGS]]: the profile's provider object, launched through ENTRY's guard path.
 provider() {
-    local options='{"model":"composer-2.5"}'
-    [[ $1 != claude ]] || options='{"model":"claude-haiku-5-5","effort":"low"}'
-    printf '{"name":"%s","command":"%s/%s-guard","option_defaults":%s}' "$1" "$wf" "$2" "${3:-$options}"
+    local options='{"model":"composer-2.5"}' args='["-f","--trust"]'
+    [[ $1 != claude ]] || { options='{"model":"claude-haiku-5-5","effort":"low"}'
+        args='["--disallowedTools=Agent,Task,Workflow,Skill"]'; }
+    printf '{"name":"%s","command":"%s/%s-guard","option_defaults":%s,"args":%s}' "$1" "$wf" "$2" \
+        "${3:-$options}" "${4:-$args}"
 }
 timed() { printf '{"worker_wall_time":"%s","provider":%s}' "$1" "$(provider "${2:-$cli}" "${3:-$cli}")"; }
 qualify() {
@@ -73,6 +75,11 @@ qualify() {
     [[ $cli != claude ]] || routes+=('{"model":"claude-haiku-5-5"}')
     for value in "${routes[@]}"; do
         profile "{\"worker_wall_time\":\"1h\",\"provider\":$(provider "$cli" "$cli" "$value")}"
+        phase no-route
+    done
+    # Nor does one without the arguments that Gas City must put first.
+    for value in null '[]' '"-f"' '[""]' '[1]'; do
+        profile "{\"worker_wall_time\":\"1h\",\"provider\":$(provider "$cli" "$cli" '' "$value")}"
         phase no-route
     done
     # A city created for one Cursor profile, under the image of the other.

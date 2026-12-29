@@ -19,7 +19,9 @@ loader = SourceFileLoader('guard', entry)
 guard = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(guard)
 guard.ENTRY = entry  # As launched by Gas City, not as imported here.
-ROUTE = [item for key, value in guard.profile()['provider']['option_defaults'].items() for item in (f'--{key}', value)]
+PROVIDER = guard.profile()['provider']
+ROUTE = [*PROVIDER['args'], *(item for key in ('model', 'effort') if key in PROVIDER['option_defaults']
+                              for item in (f'--{key}', PROVIDER['option_defaults'][key]))]
 assert Path('/.dockerenv').exists() and Path(guard.CLIS[cli]).samefile('/fixtures/cursor-agent')
 
 
@@ -134,16 +136,21 @@ def incomplete(operation):
 
 def deadline_drain():
     # KILL starts only after STOP_LIMIT here, so an ordinary stop gives up on this worker.
+    # As launch() does. Otherwise init adopts the descendant, and the guard calls its tree empty.
+    guard.prctl(guard.PR_SET_CHILD_SUBREAPER, 1)
     with tempfile.TemporaryFile() as output:
-        tree = guard.Tree(['/bin/sh', '-c', 'trap "" TERM; echo ready; sleep 30'], output)
-        while not os.fstat(output.fileno()).st_size:  # The trap is set.
+        tree = guard.Tree(['/bin/sh', '-c', 'trap "" TERM; sleep 30 & echo $!; wait'], output)
+        while not (line := os.pread(output.fileno(), 20, 0)).endswith(b'\n'):
             sleep(.01)
+    processes = [Path(f'/proc/{pid}') for pid in (tree.pid, int(line))]
+    assert (processes[1] / 'stat').read_text().rsplit(')', 1)[1].split()[1] == str(tree.pid)
     data = guard.reserve('drain-test', 60, cli)
     with patch.object(guard, 'TERM_WINDOW', guard.STOP_LIMIT + .1):
         assert tree.stop() is False
         assert guard.latch(data, 'worker_wall_time_exceeded', 124, tree) == 124
     incident = json.loads((guard.HOLD / 'incident.json').read_text())
     assert incident['reaped_all'] is True and tree.empty and tree.root_signal == signal.SIGKILL
+    assert not any(process.exists() for process in processes), processes  # Whatever the guard recorded.
     shutil.rmtree(guard.HOLD)
 
 

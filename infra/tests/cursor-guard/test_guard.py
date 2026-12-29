@@ -15,9 +15,14 @@ GUARD = ENTRIES[CLI]
 PATHS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
 # The process name Gas City looks for under each provider's pane.
 COMM = {'cursor': 'cursor-agent', 'claude': 'claude'}
-# What the profile's launches carry: its model, and for Claude its effort.
-ROUTES = {'cursor': ['--model', 'composer-2.5'], 'claude': ['--effort', 'low', '--model', 'claude-haiku-5-5']}
-ROUTE = ROUTES[CLI]
+# What the profile's launches carry: its args, then its model, and for Claude its effort.
+ARGS = {'cursor': ['-f', '--trust'], 'claude': ['--disallowedTools=Agent,Task,Workflow,Skill']}[CLI]
+OPTIONS = {'cursor': ['--model', 'composer-2.5'], 'claude': ['--effort', 'low', '--model', 'claude-haiku-5-5']}[CLI]
+ROUTE = [*ARGS, *OPTIONS]
+# The other provider's, for a profile that names it.
+OTHER_ROUTE = {'claude': ['-f', '--trust', '--model', 'composer-2.5'],
+               'cursor': ['--disallowedTools=Agent,Task,Workflow,Skill', '--effort', 'low',
+                          '--model', 'claude-haiku-5-5']}[CLI]
 # Only the Claude worker loses the API credentials; its subscription login stays.
 CREDENTIALS = {'cursor': ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'],
                'claude': ['CLAUDE_CODE_OAUTH_TOKEN']}
@@ -314,11 +319,8 @@ def refused_route(reason, *args, **env):
 def routes():
     # Every shape Gas City has launched: a worker, the manual probe or a retry, and a resumed session.
     claude = ['--settings', '/factory/city/.gc/settings.json']
-    honest = {'cursor': [['-f', '--trust', *ROUTE], ['-f', '--trust', *ROUTE, '--resume']],
-              'claude': [[*options, *ROUTE, *claude, *session]
-                         for options in (['--dangerously-skip-permissions'],
-                                         ['--disallowedTools=Agent,Task,Workflow,Skill',
-                                          '--dangerously-skip-permissions'])
+    honest = {'cursor': [ROUTE, [*ROUTE, '--resume']],
+              'claude': [[*ARGS, '--dangerously-skip-permissions', *OPTIONS, *claude, *session]
                          for session in ([], ['--session-id', 'fixture-key'], ['--resume'])]}[CLI]
     for route in honest:
         run('0', route=route)
@@ -330,9 +332,16 @@ def routes():
 
     model = ROUTE[-1]
     once = f'--model {model} exactly once'
-    other = 'another model or effort option'
+    other = 'another model, effort or tool option'
+    first = 'must start with the args in profile'
     for reason, args in (
-        (once, ['0']), (once, ROUTE[:-2] + ['0']), (once, ROUTE[:-1]), (once, ROUTE[:-1] + ['other-model', '0']),
+        (first, ['0']), (first, [*OPTIONS, '0']), (first, [*ARGS[:-1], *OPTIONS, '0']),
+        (first, [ARGS[0] + 'x', *ARGS[1:], *OPTIONS, '0']), (first, [*OPTIONS, *ARGS, '0']),
+        (first, ['--', *ROUTE, '0']),
+        (other, [*ROUTE, '--tools', 'default', '0']), (other, [*ROUTE, '--tools=default', '0']),
+        (other, [*ROUTE, '--allowedTools=Agent', '0']), (other, [*ROUTE, '--allowed-tools', 'Agent', '0']),
+        (other, [*ROUTE, '--disallowedTools=', '0']), (other, [*ROUTE, '--disallowed-tools', 'Bash', '0']),
+        (once, [*ARGS, '0']), (once, ROUTE[:-2] + ['0']), (once, ROUTE[:-1]), (once, ROUTE[:-1] + ['other-model', '0']),
         (once, ROUTE[:-1] + [model + '-fast', '0']), (once, [*ROUTE, '--model', model, '0']),
         (once, [*ROUTE, '--model', 'other-model', '0']), (once, ROUTE[:-2] + [f'--model={model}', '0']),
         (once, ROUTE[:-2] + ['--', *ROUTE[-2:], '0']), (once, ROUTE[:-2] + ['-m', model, '0']),
@@ -348,9 +357,9 @@ def routes():
         refused_route(other, *ROUTE, '--effort', 'low', '0')
         return
     effort = '--effort low exactly once'
-    for args in (ROUTE[2:], ['--effort', 'max', *ROUTE[2:]], [*ROUTE, '--effort', 'low'], [*ROUTE, '--effort', 'max'],
-                 ['--effort=low', *ROUTE[2:]]):
-        refused_route(effort, *args, '0')
+    for args in (OPTIONS[2:], ['--effort', 'max', *OPTIONS[2:]], [*OPTIONS, '--effort', 'low'],
+                 [*OPTIONS, '--effort', 'max'], ['--effort=low', *OPTIONS[2:]]):
+        refused_route(effort, *ARGS, *args, '0')
     refused_route('CLAUDE_CODE_EFFORT_LEVEL overrides the effort', *ROUTE, '0', CLAUDE_CODE_EFFORT_LEVEL='max')
     run('0', CLAUDE_CODE_EFFORT_LEVEL='low')
     EVENTS.unlink()
@@ -363,9 +372,10 @@ def deep_tree():
     assert len(pids) == 302
     started = monotonic()
     p.terminate()
-    code = p.wait(timeout=4)
-    print(f'deep tree stopped in {monotonic() - started:.2f}s', flush=True)
-    assert code == 143 and all(map(gone, pids)) and not HOLD.exists() and not INFLIGHT.exists(), code
+    code = p.wait(timeout=2)
+    elapsed = monotonic() - started
+    print(f'deep tree stopped in {elapsed:.2f}s', flush=True)
+    assert elapsed < 2 and code == 143 and all(map(gone, pids)) and not HOLD.exists() and not INFLIGHT.exists(), code
 
 
 def drained_worker_controls():
@@ -513,14 +523,14 @@ elif phase == 'no-route':
     assert identity(json.loads(run('--version'))) and status()['guard'] == 'clear'
 elif phase == 'other-model':
     refused_route('--model auto exactly once', *ROUTE, '0')
-    run('0', route=['--model', 'auto'])
+    run('0', route=[*ARGS, '--model', 'auto'])
     EVENTS.unlink()
 elif phase == 'routes':
     routes()
 elif phase == 'named-by-profile':
     # This entry launches the other CLI when the profile says so; its own name decides nothing.
     assert identity(json.loads(run('--version')), OTHER)
-    run('0', route=ROUTES[OTHER])
+    run('0', route=OTHER_ROUTE)
     assert identity(events()['cli'], OTHER) and not INFLIGHT.exists() and not HOLD.exists()
     EVENTS.unlink()
 elif phase == 'hold':

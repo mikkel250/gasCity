@@ -455,45 +455,64 @@ class BatchOutcomeTests(unittest.TestCase):
         run = object.__new__(batch_cases.BatchRun)
         run.gates = {'gate': 'gate', 'prepare': 'prepare', 'verify': 'verify'}
         run.identity = {'run': 'run-canary', 'profile': 'canary', 'config_sha256': 'c' * 64, 'plan_sha256': 'd' * 64}
+        run.batch_stage = batch_cases.load_batch_stage(TESTS.parent / 'pilot-workflow/batch-stage')
         run.beads, run.repo = ['C2'], SimpleNamespace(base='0' * 40, chain={'C2': ('1' * 40, '2' * 40, '3' * 40)})
         return run
 
-    def test_verdict_or_launch_in_a_damaged_ledger_is_not_accepted(self):
-        run, parent = self.batch_run(), '1' * 40
+    def test_answer_is_accepted_only_with_a_ledger_that_the_next_stage_reads(self):
+        run, ledger, parent = self.batch_run(), batch_cases.ledger, '1' * 40
         child = mock.Mock(returncode=0, **{'poll.return_value': 0})
         answer = subprocess.CompletedProcess([], 0, b'run\n', b'')
+        launch, judging, verdict = ledger.passed(run.identity, 'C2', 'red', parent, parent)
+        other = ledger.passed(run.identity, 'C1', 'red', parent, parent)
+        nameless = {key: value for key, value in verdict.items() if key != 'run'}
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             (directory / 'C2/red').mkdir(parents=True)
             path = directory / 'ledger.jsonl'
-            launch = batch_cases.ledger.launch(run.identity, 'C2', 'red', parent)
-            verdict = batch_cases.ledger.judged('c2-red', parent, 'pass', 'red:pass', '')
+
+            def sealed(*records):
+                path.write_bytes(b'')
+                ledger.append(path, *records)
+                return path.read_bytes()
+
+            def broken(data):
+                """The same ledger with another last digest."""
+                return data.replace(json.loads(data.splitlines()[-1])['digest'].encode(), b'0' * 64)
 
             def writes(data, result):
-                """The gate leaves this ledger, which the canary compares with the empty one before the call."""
                 def called(*_args, **_options):
                     path.write_bytes(data)
                     return result
                 return called
 
+            seeded, judged = sealed(launch), sealed(launch, judging, verdict)
+            cases = [('gate', seeded, *case) for case in (
+                ('good', judged, True), ('torn last record', judged[:-1], False),
+                ('wrong last digest', broken(judged), False),
+                ('verdict without judging', sealed(launch, verdict), False),
+                ('verdict without the run', sealed(launch, judging, nameless), False),
+                ('verdict on another commit', sealed(launch, judging, {**verdict, 'commit': '4' * 40}), False),
+                ('verdict of another attempt', sealed(launch, *other), False),
+                ('second verdict', sealed(launch, judging, verdict, *other), False),
+                ('no verdict', seeded, False))]
+            cases += [('prepare', b'', *case) for case in (
+                ('good', seeded, True), ('torn last record', seeded[:-1], False),
+                ('wrong last digest', broken(seeded), False),
+                ('launch without the run', sealed({**launch, 'run': None}), False),
+                ('two launches', sealed(launch, launch), False),
+                ('no launch', b'', False))]
             with mock.patch.multiple(batch_cases, RUN=directory, LEDGER=path, GC_STATE=directory / 'gc.json',
                                      git=lambda *args, **kw: parent if args[0] == 'rev-parse' else '',
                                      commands_run=lambda: [], incident=lambda: None,
                                      seat=lambda *args: nullcontext()):
-                for stage, records, call in (('gate', (launch, verdict), lambda: run.gate('C2', 'red')),
-                                             ('prepare', (launch,), lambda: run.prepare('C2', 'red'))):
-                    path.write_text('')
-                    batch_cases.ledger.append(path, *records)
-                    good = path.read_bytes()
-                    digest = json.loads(good.splitlines()[-1])['digest'].encode()
-                    for damage, data in (('none', good), ('torn last record', good[:-1]),
-                                         ('wrong last digest', good.replace(digest, b'0' * 64))):
-                        path.write_bytes(b'')
-                        with self.subTest(stage=stage, damage=damage), \
-                                mock.patch.object(batch_cases.subprocess, 'Popen', writes(data, child)), \
-                                mock.patch.object(batch_cases.subprocess, 'run', writes(data, answer)):
-                            outcome = call()
-                            self.assertEqual(outcome == ACCEPTED, damage == 'none', outcome)
+                for stage, before, name, after, accepted in cases:
+                    path.write_bytes(before)
+                    with self.subTest(stage=stage, name=name), \
+                            mock.patch.object(batch_cases.subprocess, 'Popen', writes(after, child)), \
+                            mock.patch.object(batch_cases.subprocess, 'run', writes(after, answer)):
+                        outcome = getattr(run, stage)('C2', 'red')
+                        self.assertEqual(outcome == ACCEPTED, accepted, outcome)
 
     def test_prepare_answer_must_be_the_exact_bytes_the_guard_accepts(self):
         guard = (TESTS.parent / 'experimental/cursor-guard').read_text()
@@ -502,8 +521,7 @@ class BatchOutcomeTests(unittest.TestCase):
             directory = Path(scratch)
             (directory / 'C2/red').mkdir(parents=True)
             path = directory / 'ledger.jsonl'
-            path.touch()
-            batch_cases.ledger.append(path, batch_cases.ledger.launch(run.identity, 'C2', 'red', parent))
+            launch = batch_cases.ledger.launch(run.identity, 'C2', 'red', parent)
             with mock.patch.multiple(batch_cases, RUN=directory, STATE=directory, LEDGER=path, commands_run=lambda: [],
                                      git=lambda *args, **kw: parent if args[0] == 'rev-parse' else '',
                                      seat=lambda *args: nullcontext()):
@@ -511,9 +529,13 @@ class BatchOutcomeTests(unittest.TestCase):
                     self.assertIn(f'answer == {answer!r}', guard)
                     word = answer.strip()
                     for stdout in (answer, word, b' ' + answer, word + b' \n', answer + b'\n', word + b'\r\n'):
-                        done = subprocess.CompletedProcess([], 0, stdout, b'')
+                        def prepared(*_args, **_options):
+                            batch_cases.ledger.append(path, launch)
+                            return subprocess.CompletedProcess([], 0, stdout, b'')
+
+                        path.write_bytes(b'')
                         with self.subTest(stdout=stdout), \
-                                mock.patch.object(batch_cases.subprocess, 'run', return_value=done):
+                                mock.patch.object(batch_cases.subprocess, 'run', prepared):
                             outcome = run.prepare('C2', 'red')
                             self.assertEqual(outcome == expected, stdout == answer, outcome)
                             self.assertEqual(outcome.startswith('inconsistent prepare'), stdout != answer, outcome)
@@ -522,8 +544,9 @@ class BatchOutcomeTests(unittest.TestCase):
         run, ledger = self.batch_run(), batch_cases.ledger
         held = {'class': 'gate_infrastructure', 'check': 'infra:ledger', 'reason': 'why'}
         identity = run.identity
-        seeded = [ledger.launch(identity, 'C2', 'red', '1' * 40)]
-        _, judging, verdict = ledger.passed(identity, 'C2', 'red', '1' * 40, '2' * 40)
+        launch, judging, verdict = ledger.passed(identity, 'C2', 'red', '1' * 40, '2' * 40)
+        seeded, unexplained = [launch], {key: value for key, value in verdict.items() if key != 'reason'}
+        other = ledger.passed(identity, 'C1', 'red', '1' * 40, '2' * 40)
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             (directory / 'C2/red').mkdir(parents=True)
@@ -538,10 +561,20 @@ class BatchOutcomeTests(unittest.TestCase):
             for name, before, after, credited in (
                     ('unchanged', good, good, True), ('judging only', good, sealed(*seeded, judging), True),
                     ('removed on purpose', None, None, True), ('damaged on purpose', b'{', b'{', True),
-                    ('verdict without a reason', good, sealed(*seeded, verdict), False),
-                    ('verdict with a reason', good, sealed(*seeded, {**verdict, 'reason': 'x'}), False),
-                    ('verdict of another attempt', good, sealed(*seeded, {**verdict, 'attempt': 'c1-red'}), False),
-                    ('verdict in a removed ledger', None, sealed(verdict), False),
+                    ('verdict without a reason', good, sealed(*seeded, judging, unexplained), False),
+                    ('verdict with a reason', good, sealed(*seeded, judging, verdict), False),
+                    ('verdict of another attempt', good, sealed(*seeded, *other), False),
+                    ('another launch', good, sealed(*seeded, launch), False),
+                    ('verdict in a removed ledger', None, sealed(launch, judging, verdict), False),
+                    ('empty one for a removed one', None, b'', False),
+                    ('judging without a launch', b'', sealed(judging), False),
+                    ('judging without its digest', good,
+                     good + json.dumps(judging, sort_keys=True).encode() + b'\n', False),
+                    ('earlier record rewritten', good, sealed({**launch, 'parent': '3' * 40}), False),
+                    ('earlier digest changed', good,
+                     good.replace(json.loads(good)['digest'].encode(), b'0' * 64), False),
+                    ('final newline removed', good, good[:-1], False),
+                    ('torn one completed', sealed(launch, judging)[:-1], sealed(launch, judging), False),
                     ('unreadable', good, good + b'{', False), ('gone', good, None, False),
                     ('emptied', good, b'', False),
                     ('damaged one changed', b'{', b'{}', False), ('not records', good, good + b'1\n', False)):
@@ -635,6 +668,8 @@ class DockerStubTests(StubChecks):
         # A stub answers prepare and verify without the state that an acceptance has, so their
         # false passes show up as these inconsistencies.
         false_pass = (ACCEPTED, "inconsistent prepare: exit 0, b'run\\n'", 'inconsistent verify: exit 0')
+        # A stub's verdict cannot make these ledgers usable, whatever it says.
+        unusable = {('batch-gate', name) for name in ('missing-ledger', 'no-launch-record', 'altered-ledger-record')}
         for gate in batch_cases.CASES:
             cases = [case for case in canaries.batch_cases() if case.gate == gate]
             for mode in ('accept', 'refuse', 'nonsense'):
@@ -648,7 +683,9 @@ class DockerStubTests(StubChecks):
                     for case in expected:
                         outcome = outcomes[case.gate, case.name]
                         self.assertIn(case.name, caught, f'{mode} stub not caught')
-                        if mode == 'accept':
+                        if (gate, case.name) in unusable:
+                            self.assertTrue(outcome.startswith('inconsistent ledger: '), f'{case.name}: {outcome}')
+                        elif mode == 'accept':
                             self.assertTrue(outcome.startswith(false_pass), f'{case.name}: {outcome}')
                         else:
                             self.assertIn(batch_cases.STUB_REASONS[mode][1], outcome, case.name)

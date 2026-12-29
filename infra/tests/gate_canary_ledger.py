@@ -17,17 +17,16 @@ def launch(identity, bead, stage, parent):
 
 def passed(identity, bead, stage, parent, commit):
     """The records of an accepted attempt."""
-    judged_commit = dict(commit=commit, seed=7)
-    return [launch(identity, bead, stage, parent),
-            _row('judging', identity, bead, stage, parent, **judged_commit),
-            _row('verdict', identity, bead, stage, parent, **judged_commit, check=f'{stage}:pass',
-                 **{'class': 'pass'})]
+    launched = launch(identity, bead, stage, parent)
+    return [launched, *decided(launched, commit, 'pass', f'{stage}:pass', 'accepted')]
 
 
-def judged(attempt, commit, result, check, reason):
-    """The fields of a verdict that the canaries read, for the self-test's stand-in gate."""
-    return {'type': 'verdict', 'attempt': attempt, 'commit': commit, 'class': result, 'check': check,
-            'reason': reason}
+def decided(launched, commit, result, check, reason):
+    """The records that a gate adds to a launch when it judges a commit. The self-test's stand-in gate writes these."""
+    common = {key: launched.get(key) for key in (*IDENTITY, 'bead', 'stage', 'attempt', 'iteration', 'parent')}
+    common.update(commit=commit, seed=7)
+    return [{'type': 'judging', **common},
+            {'type': 'verdict', **common, 'class': result, 'check': check, 'reason': reason}]
 
 
 def _row(kind, identity, bead, stage, parent, **fields):
@@ -73,14 +72,6 @@ def append_unsealed(path, record):
         out.write(_line(record))
 
 
-def intact(path):
-    """Whether every record is a complete line and continues the chain, without which the next stage refuses all."""
-    try:
-        return path.read_bytes() == ''.join(map(_line, sealed(rows(path)))).encode()
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return False
-
-
 def rewrite(path, records):
     """Replace the ledger and recompute its chain, as someone who can write the run directory could."""
     path.write_text('')
@@ -96,11 +87,6 @@ def alter_first(path):
         append_unsealed(path, record)
 
 
-def launches(path, attempt):
-    """The parent of every launch of one attempt."""
-    return [row['parent'] for row in rows(path) if row['type'] == 'launch' and row['attempt'] == attempt]
-
-
 def content(path):
     """The ledger as it is, or None without one: some cases remove it on purpose."""
     try:
@@ -109,19 +95,21 @@ def content(path):
         return None
 
 
-def new_verdicts(path, before):
-    """Every verdict added since content(path) was `before`. ValueError if the two cannot be compared."""
+def added(path, before, read):
+    """The records added since content(path) was `before`. ValueError if anything else happened to the ledger.
+
+    read(data) returns the records of a whole ledger, or raises ValueError for one that the next stage would refuse.
+    A ledger that a case damaged or removed on purpose can only be left alone.
+    """
     after = content(path)
     if after == before:
-        return []  # Also when a case damaged or removed it.
-    if after is None:
-        raise ValueError('the ledger is gone')
-    # A stand-in gate recomputes the digests of a damaged chain, so compare the records without them.
-    old, new = ([{key: value for key, value in dict(json.loads(line)).items() if key != 'digest'}
-                 for line in data.splitlines()] for data in (before or b'', after))
-    if new[:len(old)] != old:
-        raise ValueError('the gate changed earlier ledger records')
-    return [row for row in new[len(old):] if row.get('type') == 'verdict']
+        return []
+    if before is None or after is None or not after.startswith(before):
+        raise ValueError('the earlier records changed')
+    for data in (before, after):
+        if data and not data.endswith(b'\n'):
+            raise ValueError('a record is unfinished')  # batch-stage cuts one off as a killed writer's.
+    return read(after)[before.count(b'\n'):]
 
 
 def without_launch(records, attempt):
