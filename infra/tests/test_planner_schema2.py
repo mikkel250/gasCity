@@ -1194,6 +1194,88 @@ class PlannerSchema2Tests(unittest.TestCase):
                 changed['beads'][0]['cli_changes'] = [[flag]]
                 self.reject(changed, f'C1: Catalog cli_changes for {flag} must cover {requirement}', checkout=checkout)
 
+    # From the plan of batch run-mKAHFUBk, whose --batch bead no implementation could pass.
+    TEMPORARY = {'id': 'B4.6', 'requirements': ['R1', 'R6'], 'given': 'run is called with args ["--batch"]',
+                 'expect': 'status 1, stdout empty, stderr invalid catalog code: expected AA-123 followed by a newline'}
+    TEMPORARY_KEEP = '--batch as the only argument is still treated as a catalog code until the next bead.'
+
+    def test_catalog_refuses_behavior_that_a_later_bead_changes(self):
+        checkout = ROOT / 'pilot'
+        draft = self.catalog_draft()
+        self.accept(draft, checkout=checkout)
+        draft['beads'][3]['criteria'].append(self.TEMPORARY)
+        draft['beads'][3]['keep'].append(self.TEMPORARY_KEEP)
+        number = len(draft['beads'][3]['keep'])
+        draft['beads'][0]['keep'] = ['Standalone --help is a catalog code.']
+        # The planner gets one retry, so the refusal names every entry and says how to fix them.
+        self.reject(draft, 'C1: keep entry 1 about running ["--help"], which later bead C6 changes; '
+                    f'C4: criterion B4.6, keep entry {number} about running ["--batch"], which later bead C5 changes. ',
+                    'state only the final behavior, in the bead that changes it', checkout=checkout)
+        draft = self.catalog_draft()  # The bead that changes --batch, and the one after it, may state what it does.
+        for item in draft['beads'][4:]:
+            item['criteria'].append({**self.TEMPORARY, 'id': f'{item["id"]}.9'})
+            item['keep'].append(self.TEMPORARY_KEEP)
+        self.accept(draft, checkout=checkout)
+
+    def test_temporary_behavior_wording(self):
+        def later(text, args, field):
+            first = {'id': 'B1', 'cli_changes': [], 'keep': [], 'criteria': []}
+            if field == 'keep':
+                first['keep'] = [text]
+            else:
+                first['criteria'] = [{'id': 'B1.1', 'given': 'input', 'expect': 'result', field: text}]
+            return [first, {'id': 'B2', 'cli_changes': [args], 'keep': [], 'criteria': []}]
+
+        batch, both = ['--batch'], ('given', 'keep')
+        for text, args, fields in (
+            ('run(["--batch"]) exits 1', batch, ('given', 'expect', 'keep')),
+            ('run([]string{ "--batch" }) exits 1', batch, ('given', 'expect', 'keep')),
+            ('args ["list", "a b"]', ['list', 'a b'], ('given', 'expect', 'keep')),
+            ('args ["say \\"hi\\""]', ['say "hi"'], both),
+            ('Everything except ["--help"] is unchanged, so ["--batch"] exits 1', batch, both),
+            ('`--batch` as the only argument is a code', batch, both),
+            ('"list" as the only argument is a code', ['list'], both),
+            # Two keep entries of the first answer in that planner run.
+            ('--batch and --help as the only argument still return 1', batch, both),
+            ('--batch and --help as the only argument still return 1', ['--help'], both),
+            ('As the only argument, --batch and --help still take the invalid-code path', batch, both),
+            ('As the only argument, --batch and --help still take the invalid-code path', ['--help'], both),
+            ('Invoke with only --batch', batch, both), ('The single argument --batch exits 1', batch, both),
+            ('--batch alone exits 1', batch, both), ('--batch with no other arguments exits 1', batch, both),
+        ):
+            for field in fields:
+                with self.subTest(text=text, args=args, field=field), self.assertRaisesRegex(ValueError, 'later bead B2'):
+                    preflight.check_no_temporary_behavior(later(text, args, field))
+        for text, args in (
+            ('stdout is usage: catalog-check CODE, then catalog-check --batch', batch),
+            ('args ["--batch","X"]', batch), ('args ["X", "--batch"]', batch), ('args ["--batch"]', ['--batch', 'X']),
+            ('args ["--Batch"] or ["--batch=1"] or ["-batch"] or ["--batches"]', batch),
+            ('the single argument --Batch, --batch=1 or --batches', batch), ('--Batch alone', batch),
+            ('usage: catalog-check [--batch]', batch), ('Invoke with --batch extra', batch),
+            ('Extra arguments after --batch or --help exit 2', batch),
+            ('With --help as the only argument, --batch is not read', batch),
+            ('Any argument list other than ["--help"] or ["--batch"] is a code', batch),
+            ('One argument other than --batch or --help as the only argument', batch),
+            ('One argument other than --batch or --help as the only argument', ['--help']),
+            ('Keep all argument lists other than the exact standalone --batch unchanged', batch),
+            ('the single argument list is parsed', ['list']), ('returns []', []),
+        ):
+            for field in both:
+                with self.subTest(text=text, args=args, field=field):
+                    preflight.check_no_temporary_behavior(later(text, args, field))
+        # Help text can say this, and expected output quotes help text.
+        preflight.check_no_temporary_behavior(later('stdout is "--batch alone reads stdin"', batch, 'expect'))
+
+    def test_temporary_behavior_follows_dispatch_order(self):
+        keep = ['args ["--flag"] exit 1']
+        first, second = bead(keep=keep), bead('B2', 'other.go', cli_changes=[['--flag']])
+        reason = 'B1: keep entry 1 about running ["--flag"], which later bead B2 changes'
+        self.reject(self.draft(first, second), reason)
+        self.reject(self.draft(second, first), reason)  # Unordered beads run by ID, not by their place in the plan.
+        self.accept(self.draft({**first, 'needs': ['B2']}, second))
+        self.accept(self.draft({**first, 'cli_changes': [['--flag']]}, second))
+        self.accept(self.draft(first, {**second, 'cli_changes': [['--other']]}))
+
 
 if __name__ == '__main__':
     unittest.main()
