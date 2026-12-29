@@ -47,6 +47,9 @@ Rules for beads:
     "expect" may name it, as help text does.
   This is checked mechanically, with no other exceptions: "any argument other
   than --flag" is refused too. Leave the mention out.
+- Every test named under "red" "tests" must fail before its bead is implemented. If
+  one passes on the old code, the bead is refused, whoever writes the tests. So
+  never name a test that covers only existing behavior.
 - Copy limits, message text and exit codes from the specification exactly.
 - Under "cli_changes", give the one exact argument list, without the program
   name, whose behavior the bead changes. A bead may change at most one; put each

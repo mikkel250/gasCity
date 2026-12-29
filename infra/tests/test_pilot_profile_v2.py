@@ -767,6 +767,8 @@ esac
         self.assertFalse((staged / 'claude').exists())
         self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
         self.assertFalse((staged / 'factory/city-template/city.toml').exists())
+        self.assertEqual({path.name: os.readlink(path) for path in (staged / 'bin').iterdir()},
+                         {tool: f'/usr/local/go/bin/{tool}' for tool in ('go', 'gofmt')})
         self.assertEqual(list((staged / 'factory/city-template').rglob('agent.toml')), [])
 
     def test_an_auto_build_installs_the_auto_profile(self):

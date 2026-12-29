@@ -61,6 +61,8 @@ inside "$composer" '
     /opt/factory/pilot-workflow/cursor-guard --version >/dev/null
 ' || fail "the default image is not the Composer image"
 
+bash infra/tests/go-in-worker-shells.sh "$haiku" "$composer" || fail "a worker shell has no go or gofmt"
+
 # refused REASON SOURCE_IMAGE: the build fails for that reason and tags nothing.
 refused() {
     local out

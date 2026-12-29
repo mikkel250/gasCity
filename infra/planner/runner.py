@@ -194,6 +194,9 @@ def bead_rules(catalog, minimum, maximum):
     if catalog:
         rules += ['- Each bead has exactly one test file: a new *_test.go file in the repository\n'
                   '  root that no other bead uses.',
+                  '- Each bead names exactly one test function under "red" "tests". All its criteria,\n'
+                  '  those about unchanged behavior included, are subtests of that one test, so it\n'
+                  '  fails while any new behavior is missing.',
                   '- Beads run one at a time. Order them as one chain: each bead after the first\n'
                   '  needs the bead before it.']
     return '\n'.join(rules)
