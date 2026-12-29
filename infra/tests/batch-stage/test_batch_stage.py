@@ -1787,10 +1787,12 @@ def worker_settings(attributes, *settings):
         info.unlink()
 
 
-def checked_out(base, branch='control'):
+def checked_out(base, branch='control', fails=False):
     """The control: what runs when Git checks out this commit with only hooks and fsmonitor off."""
     tree = Path('/tmp/control-tree')
-    subprocess.run([*GIT, *HOOKS_OFF, 'worktree', 'add', '-q', '-B', branch, tree, base], cwd=REPO, capture_output=True)
+    done = subprocess.run([*GIT, *HOOKS_OFF, 'worktree', 'add', '-q', '-B', branch, tree, base], cwd=REPO,
+                          capture_output=True)
+    assert (done.returncode != 0) == fails, ('the control checkout', done)
     content = (tree / 'main.go').read_bytes() if (tree / 'main.go').exists() else None
     if content is not None:
         os.utime(tree / 'main.go', (1, 1))  # Status then reads the file again, through the clean filter.
@@ -1818,21 +1820,25 @@ def configured_commands(base):
     # characters that `git -c NAME=VALUE` cannot carry.
     driver = 'filter.W=x.y'
     smudge, clean_ = (f'{driver}.smudge', marking('smudge')), (f'{driver}.clean', marking('clean'))
-    for number, (settings, expected) in enumerate((
-        ((smudge, clean_), {'smudge', 'clean'}),
-        ((smudge, clean_, (f'{driver}.required', 'true')), {'smudge', 'clean'}),
-        (((f'{driver}.process', marking('process', 1)), (f'{driver}.required', 'true')), {'process'}),
+    for number, (settings, expected, fails) in enumerate((
+        ((smudge, clean_), {'smudge', 'clean'}, False),
+        ((smudge, clean_, (f'{driver}.required', 'true')), {'smudge', 'clean'}, False),
+        (((f'{driver}.process', marking('process', 1)), (f'{driver}.required', 'true')), {'process'}, True),
         # In the config file of the main worktree, which `worktree add` copies to the new one.
-        ((('extensions.worktreeConfig', 'true'), ('--worktree', *smudge), ('--worktree', *clean_)), {'smudge', 'clean'}),
+        ((('extensions.worktreeConfig', 'true'), ('--worktree', *smudge), ('--worktree', *clean_)), {'smudge', 'clean'},
+         False),
         # An attribute may also name a filter that has no command, or none at all.
-        (((f'{driver}.required', 'true'),), set()),
-        ((), set()),
+        (((f'{driver}.required', 'true'),), set(), False),
+        ((), set(), False),
     )):
         new_run(f'r-filter-{number}', base)
         with worker_settings('*.go filter=W=x.y\n', *settings):
-            ran, _ = checked_out(base)
+            ran, _ = checked_out(base, fails=fails)
             assert ran == expected, ('the control ran', ran, settings)
+            reread = Path('/tmp/reread-new-tree')
+            reread.touch()  # Else the index could tell prepare's status enough, and no clean filter would be due.
             launch('C1', 'red', f'filter-{number}')
+            reread.unlink()
             assert not marks(), ('prepare ran a configured filter', settings)
             assert (RUN / 'C1/red/main.go').read_bytes() == seed
             judge('pass')
@@ -1863,6 +1869,16 @@ def configured_commands(base):
         assert checked_out(base) == (set(), seed.replace(b'\n', b'\r\n'))
         refused_launch('eol', 'exact bytes')
 
+    # Git quotes this name in some listings, but it is an ordinary file.
+    git('checkout', '-q', '-b', 'quoted')
+    (REPO / 'notes".txt').write_text('kept\n')
+    git('add', 'notes".txt')
+    git('commit', '-qm', 'Quoted')
+    new_run('r-quoted', git('rev-parse', 'HEAD'))
+    git('checkout', '-q', 'main')
+    launch('C1', 'red', 'quoted')
+    assert (RUN / 'C1/red/notes".txt').read_text() == 'kept\n'
+
     # In a partial clone, reading a missing object fetches it with a command that the config names.
     new_run('r-fetch', base)
     launch('C1', 'red', 'fetch')
@@ -1889,7 +1905,9 @@ def pilot_run_git(base):
     """pilot-run's Git, which goes through `pilot-batch git`, starts no configured program even on a terminal."""
     git('checkout', '-q', '-b', 'changed')
     (REPO / 'main.go').write_text('package main // changed\n')
-    git('commit', '-qam', 'Changed')
+    (REPO / 'other.go').write_text('package main\n')
+    git('add', '.')
+    git('commit', '-qm', 'Changed')
     changed = git('rev-parse', 'HEAD')
     git('checkout', '-q', 'main')
 
@@ -1912,6 +1930,7 @@ def pilot_run_git(base):
     tree = Path('/tmp/pilot-tree')
     no_programs = ('--no-ext-diff', '--no-textconv')
     commands = ((('worktree', 'add', '-b', 'pilot/x', str(tree), base), {'smudge', 'pager.worktree'}),
+                (('worktree', 'add', '--no-checkout', '-b', 'pilot/x', str(tree), base), {'pager.worktree'}),
                 (('archive', base), {'smudge', 'pager.archive'}),
                 (('show-ref', '--verify', '--hash', 'refs/heads/main'), {'pager.show-ref'}),
                 (('diff', *no_programs, base, changed, '--'), {'pager.diff'}))
@@ -1925,7 +1944,7 @@ def pilot_run_git(base):
                 output, ran = run(prefix, *args)
                 assert ran == wanted, (prefix, args, ran)
                 if args[0] == 'worktree':
-                    assert (tree / 'main.go').read_text() == 'package main\n'
+                    assert '--no-checkout' in args or (tree / 'main.go').read_text() == 'package main\n'
                     git(*HOOKS_OFF, 'worktree', 'remove', '--force', tree)
                     git('branch', '-qD', 'pilot/x')
                     marks()
@@ -1936,6 +1955,100 @@ def pilot_run_git(base):
         done = subprocess.run([PILOT_BATCH, 'git', '-C', str(REPO), 'rev-parse', 'HEAD'], capture_output=True, text=True)
         assert (done.returncode, done.stdout) == (3, '') and 'includes another file' in done.stderr, done
     git('branch', '-qD', 'changed')
+    config_race(base, changed)
+    exports(base)
+
+
+def config_race(base, changed):
+    """A live worker adds commands after git_env listed the config: nothing that pilot-run calls starts one."""
+    config, late, listed, used = REPO / '.git/config', *map(Path, ('/tmp/late', '/tmp/config-listed', '/tmp/config-used'))
+    hooks, tree, out = Path('/tmp/late-hooks'), Path('/tmp/race-tree'), Path('/tmp/race-export')
+    hooks.mkdir()
+    for name in ('post-checkout', 'reference-transaction', 'post-index-change'):
+        (hooks / name).symlink_to(marking('late-hook'))
+    late.write_text(f'[core]\n\thooksPath = {hooks}\n\tfsmonitor = {marking("late-monitor", 1)}\n'
+                    f'[filter "w"]\n\tsmudge = {marking("late-smudge")}\n\tclean = {marking("late-clean")}\n'
+                    f'[diff]\n\texternal = {marking("late-external")}\n'
+                    f'[diff "w"]\n\tcommand = {marking("late-command")}\n\ttextconv = {marking("late-textconv")}\n')
+
+    def ran(*args):
+        done = subprocess.run([PILOT_BATCH, *map(str, args)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        assert done.returncode == 0, (args, done)
+        assert config.read_bytes() == used.read_bytes(), 'the worker changed nothing'
+        return marks()
+
+    def remove(path):
+        config.write_bytes(listed.read_bytes())
+        git('worktree', 'remove', '--force', path)
+        git('branch', '-qD', 'race')
+        marks()
+
+    with worker_settings('* filter=w diff=w\nmain.go export-ignore\n'):
+        listed.write_bytes(config.read_bytes())
+        used.write_bytes(config.read_bytes() + f'[include]\n\tpath = {late}\n'.encode())
+        try:
+            # Controls: the listing cannot protect a command that runs filters.
+            assert ran('git', '-C', REPO, 'archive', changed) == {'late-smudge'}
+            assert ran('git', '-C', REPO, 'worktree', 'add', '-b', 'race', tree, base) == {'late-smudge'}
+            remove(tree)
+            # What pilot-run calls instead, in its order, and its other commands.
+            os.utime(REPO / 'main.go', (1, 1))
+            out.mkdir()
+            for args in (('git', '-C', REPO, 'rev-parse', '--verify', f'{base}^{{commit}}'),
+                         ('export', REPO, changed, out),
+                         ('git', '-C', REPO, 'worktree', 'add', '--no-checkout', '-b', 'race', tree, base),
+                         ('git', '-C', tree, 'read-tree', base),
+                         ('export', REPO, base, tree),
+                         ('git', '-C', tree, 'rev-parse', 'HEAD'),
+                         ('git', '-C', REPO, 'show-ref', '--verify', '--hash', 'refs/heads/main'),
+                         ('git', '-C', REPO, 'diff', '--no-ext-diff', '--no-textconv', base, changed, '--')):
+                assert ran(*args) == set(), args
+            assert (out / 'main.go').read_text() == 'package main // changed\n', 'an attribute hid or changed a file'
+            config.write_bytes(listed.read_bytes())
+            assert (tree / 'main.go').read_text() == 'package main\n'
+            assert git('status', '--porcelain', '--untracked-files=all', cwd=tree) == '', 'not a clean worktree'
+            remove(tree)
+        finally:
+            listed.unlink()
+            used.unlink()
+    shutil.rmtree(out)
+
+
+def exports(base):
+    """pilot-batch export writes every regular file as committed, and refuses anything else."""
+    git('checkout', '-q', '-b', 'odd')
+    contents = {'notes".txt': b'', 'a dir/x.sh': b'#!/bin/sh\r\n\xff', 'main.go': b'no newline at the end'}
+    for name, content in contents.items():
+        (REPO / name).parent.mkdir(exist_ok=True)
+        (REPO / name).write_bytes(content)
+    (REPO / 'a dir/x.sh').chmod(0o755)
+    git('add', '.')
+    git('commit', '-qm', 'Odd')
+    odd = git('rev-parse', 'HEAD')
+    (REPO / 'link').symlink_to('/etc')
+    git('add', 'link')
+    git('commit', '-qm', 'Link')
+    link = git('rev-parse', 'HEAD')
+    git('checkout', '-q', 'main')
+    git('branch', '-qD', 'odd')
+
+    def export(commit, status):
+        target = Path('/tmp/exported')
+        target.mkdir()
+        done = subprocess.run([PILOT_BATCH, 'export', REPO, commit, target], capture_output=True, text=True, timeout=60)
+        assert done.returncode == status, (commit, done)
+        found = {path.relative_to(target).as_posix(): (path.read_bytes(), path.stat().st_mode & 0o111 != 0)
+                 for path in target.rglob('*') if path.is_file()}
+        shutil.rmtree(target)
+        return found, done.stderr
+
+    found, _ = export(odd, 0)
+    assert found.keys() == set(git('ls-tree', '-r', '-z', '--name-only', odd).strip('\0').split('\0'))
+    for name, content in contents.items():
+        assert found[name] == (content, name == 'a dir/x.sh'), name
+    found, reason = export(link, 3)
+    assert not found and "'link' is not a regular file" in reason, (found, reason)
+    assert 'cannot export' in export('12' * 20, 3)[1]
 
 
 def fail_closed_rules(base):

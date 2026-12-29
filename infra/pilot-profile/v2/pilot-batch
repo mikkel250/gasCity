@@ -19,6 +19,10 @@
   pilot-batch recheck RECORDS SECONDS PARENT_PID
       Run the single-bead green gate again in the current worktree, with its records in RECORDS, and exit as it
       does. No process it started is left after its end, after SECONDS, or once the parent is gone.
+  pilot-batch export REPO COMMIT DIR
+      Write exactly the files of COMMIT into the existing directory DIR.
+  pilot-batch git -C DIR ARGUMENT...
+      Run Git with batch-stage's protections. For a command that writes or reads work tree files, use export: see there.
 
 Exit 3 means the run's records are missing, damaged or do not hold up.
 """
@@ -32,6 +36,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 
@@ -343,6 +348,45 @@ def recheck(records, seconds, parent):
     return status
 
 
+def export(repo, commit, target):
+    """Write the files of a commit without starting a program, even if a worker changes the config meanwhile.
+
+    git_env can only switch off the filters it finds, and pilot-run does not know that no worker is alive to add one
+    after that. `git archive` and a checkout would run it. These two commands never run a filter, and read no
+    attributes, which could leave files out or change them.
+    """
+    def git(*args, stdin=b''):
+        done = subprocess.run(['git', '-C', repo, *args], input=stdin, capture_output=True, check=True,
+                              timeout=batch_stage.TOOL_LIMIT, env=env)
+        return done.stdout
+
+    try:
+        env = batch_stage.git_env(repo)
+        files = []
+        for entry in git('ls-tree', '-r', '-z', '--full-tree', commit).split(b'\0')[:-1]:
+            fields, _, name = entry.partition(b'\t')
+            mode, _, blob = fields.split(b' ')
+            path = Path(os.fsdecode(name))
+            if mode not in (b'100644', b'100755') or path.is_absolute() or {'..', '.git'} & set(path.parts):
+                raise ValueError(f'{os.fsdecode(name)!r} is not a regular file of the pilot')
+            files.append((path, mode, blob))
+        contents = git('cat-file', '--batch', stdin=b''.join(blob + b'\n' for _, _, blob in files))
+        for path, mode, blob in files:
+            header, _, contents = contents.partition(b'\n')
+            found, kind, size = header.split(b' ')
+            if (found, kind) != (blob, b'blob'):
+                raise ValueError(f'{os.fsdecode(blob)} is not a readable file')
+            (target / path).parent.mkdir(parents=True, exist_ok=True)
+            with (target / path).open('xb') as out:
+                out.write(contents[:int(size)])
+            if mode == b'100755':
+                (target / path).chmod(0o755)
+            contents = contents[int(size) + 1:]
+    except (OSError, ValueError, subprocess.SubprocessError, batch_stage.Infrastructure) as exc:
+        detail = batch_stage.shorten(getattr(exc, 'stderr', None) or b'', 300)
+        raise Invalid(f'cannot export {commit}: {exc} {detail}'.rstrip()) from None
+
+
 def main(args):
     try:
         if len(args) == 2 and args[0] == 'read':
@@ -362,6 +406,8 @@ def main(args):
             print('\n'.join(report(Path(args[1]))))
         elif len(args) == 4 and args[0] == 'recheck' and args[2].isdecimal() and args[3].isdecimal():
             return recheck(Path(args[1]), int(args[2]), int(args[3]))
+        elif len(args) == 4 and args[0] == 'export':
+            export(args[1], args[2], Path(args[3]))
         elif len(args) > 3 and args[:2] == ['git', '-C']:
             try:
                 os.execvpe('git', args, batch_stage.git_env(args[2]))
@@ -370,7 +416,7 @@ def main(args):
         else:
             print('usage: pilot-batch read FILE | workflows RUNS | launched RUNS PLAN_SHA256 | '
                   'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR | '
-                  'recheck RECORDS SECONDS PARENT_PID | git -C DIR ARGUMENT...', file=sys.stderr)
+                  'recheck RECORDS SECONDS PARENT_PID | export REPO COMMIT DIR | git -C DIR ARGUMENT...', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)

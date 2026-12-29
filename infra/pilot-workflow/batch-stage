@@ -298,7 +298,8 @@ def git_env(cwd, tick=lambda: None):
 
     Workers can write that config, and Git cannot be told to ignore it. So list its keys, which starts nothing,
     and override each one that names a command. A filter without commands passes content through unchanged,
-    even if it is required. pilot-run's Git goes through here too (pilot-batch git).
+    even if it is required. pilot-run's Git goes through here too (pilot-batch git), but a worker may be alive then
+    and add a filter after the listing: it uses no command that runs filters.
     """
     status, out, err = call(['git', 'config', '--list', '--no-includes', '--name-only', '-z'],
                             cwd=cwd, seconds=TOOL_LIMIT, env=GIT_ENV, tick=tick)
@@ -705,10 +706,10 @@ def fresh_tree(run, bead, stage, parent, launch):
     if git('rev-parse', 'HEAD', cwd=path) != parent or git('status', '--porcelain', '--untracked-files=all', cwd=path):
         raise Infrastructure('infra:git', 'the new stage tree is not a clean checkout of the accepted parent')
     # Status converts files before it compares them, so settings such as eol can change bytes that it calls clean.
-    listed = git('ls-tree', '-r', '-z', '--format=%(objectname) %(path)', parent, cwd=path).split('\0')
-    blobs = [entry.split(' ', 1) for entry in listed if entry]
-    if git('hash-object', '--no-filters', '--', *(name for _, name in blobs), cwd=path).split() != [
-            blob for blob, _ in blobs]:
+    # Each entry is "MODE TYPE BLOB<tab>NAME". With --format, Git would quote names even after -z.
+    listed = [entry.split('\t', 1) for entry in git('ls-tree', '-r', '-z', parent, cwd=path).split('\0') if entry]
+    if git('hash-object', '--no-filters', '--', *(name for _, name in listed), cwd=path).split() != [
+            fields.split(' ')[2] for fields, _ in listed]:
         raise Infrastructure('infra:git', 'the new stage tree does not hold the exact bytes of the accepted parent')
     return branch
 

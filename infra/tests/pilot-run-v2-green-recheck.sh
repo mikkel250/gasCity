@@ -11,6 +11,7 @@ if [[ ${1:-} != --inside ]]; then
     [[ $# == 1 ]] || { echo "usage: $0 IMAGE" >&2; exit 2; }
     exec docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges:true --pull never \
         --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"),target=/test.sh,readonly" \
+        --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/batch-stage/git,target=/usr/local/bin/git,readonly" \
         --entrypoint bash "$1" /test.sh --inside
 fi
 
@@ -53,6 +54,23 @@ run=$(pilot-run prepare --task help "$(git -C "$repo" rev-parse HEAD)" 2> "$scra
 dir=/factory/pilot-runs/$run
 ! ran || problem 'prepare ran a filter from the repository config'
 git -C "$repo" config --remove-section filter.worker
+
+# A live worker of another run adds the filter just after each listing of the config (see batch-stage/git).
+cp "$repo/.git/config" /tmp/config-listed
+printf '[filter "worker"]\n\tsmudge = %s\n' "$scratch/bin/smudge" | cat /tmp/config-listed - > /tmp/config-used
+pilot-batch() { python3 -I /opt/factory/pilot-workflow/pilot-batch "$@"; }
+pilot-batch git -C "$repo" archive HEAD >/dev/null
+ran && rm -f "$marks"-* || problem 'the control ran no filter that was added after the listing'
+raced=$(pilot-run prepare --task help "$(git -C "$repo" rev-parse HEAD)" 2> "$scratch/prepare.err") ||
+    problem "prepare failed beside a worker that changes the config: $(tail -n 1 "$scratch/prepare.err")"
+! ran || problem 'prepare ran a filter that a worker added after the listing'
+cp /tmp/config-listed "$repo/.git/config"
+rm -f /tmp/config-listed /tmp/config-used "$marks"-*
+for tree in tests implementation; do
+    [[ -z $(git -C "/factory/pilot-runs/$raced/$tree" status --porcelain --untracked-files=all) &&
+        $(git -C "/factory/pilot-runs/$raced/$tree" symbolic-ref --short HEAD) == "pilot/$raced/$tree" ]] ||
+        problem "prepare left no clean $tree worktree on its own branch"
+done
 jq --arg root "$root" --arg hash "$(sha256sum "$dir/manifest.json" | cut -d ' ' -f 1)" \
     '{workflow_id: $root, events_after: 0, pre_launch: (. + {main: .base, manifest_sha256: $hash})}' \
     "$dir/manifest.json" > "$dir/dispatch.json"
