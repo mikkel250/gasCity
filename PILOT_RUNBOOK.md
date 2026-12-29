@@ -222,7 +222,7 @@ Not done yet: everything here has run only offline with a fake token. Don't run 
    infra/operator/claude-factory-up "$NEW_PROJECT" "$IMAGE"
    ```
 
-   The script refuses a shell that has `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` set, an image that does not run `haiku-pilot-v1`, and a project that already has a container on another image. If the project has volumes but no container, it reads them without write access and refuses unless their city starts Claude through `claude-guard` or `city-data` is empty. It also refuses if only one of the two volumes exists. It reads the token only after those checks and hands it to one `docker compose up`, which adds [`compose-claude-login.yaml`](infra/compose-claude-login.yaml).
+   The script refuses a shell that has `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `CLAUDE_CODE_OAUTH_TOKEN` set, an image that does not run `haiku-pilot-v1`, and a project that already has a container on another image. If the project has any volumes, with or without a container, it reads `city-data` without write access or network and continues only if the city there starts Claude through `claude-guard`. Empty volumes, as a start that failed early can leave, are refused too: use a new project name.
 4. Check the installation without a model call. The first command must print `login present`. Compare `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`.
 
    ```sh

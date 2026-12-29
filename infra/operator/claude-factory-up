@@ -21,14 +21,12 @@ for name in ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN; do
 done
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 
-# Whose city-data is it? "unused" only without a single entry; "haiku" only if its city starts Claude through the guard.
+# Is this city-data from a Haiku factory? Only if its city starts Claude through the guard.
 read -r -d '' whose <<'PYTHON' || true
 import os, sys, tomllib
 root = sys.argv[1]
 city = os.path.join(root, 'city/city.toml')
-if not os.listdir(root):
-    print('unused')
-elif os.path.isfile(city) and os.path.realpath(city) == city:
+if os.path.isfile(city) and os.path.realpath(city) == city:
     with open(city, 'rb') as source:
         claude = tomllib.load(source).get('providers', {}).get('claude', {})
     print('haiku' if claude.get('command') == '/opt/factory/pilot-workflow/claude-guard' else 'other')
@@ -47,26 +45,28 @@ profile=$("${docker[@]}" run --rm --pull never --network none --cap-drop ALL --s
     --entrypoint cat "$image" /opt/factory/profiles/active.json | jq -er .name) ||
     die "$image is not a local batch factory image"
 [[ $profile == haiku-pilot-v1 ]] || die "the image runs $profile, not haiku-pilot-v1"
-# This image must never start on another factory's volumes. A container on this image has started on them already.
+# This image must never start on another factory's volumes.
 city=$("${docker[@]}" ps -aq --filter "label=com.docker.compose.project=$project" \
     --filter label=com.docker.compose.service=city) || die 'cannot list the containers of this project'
 for container in $city; do
-    [[ $("${docker[@]}" container inspect --format '{{.Image}}' "$container") == "$image" ]] ||
+    used=$("${docker[@]}" container inspect --format '{{.Image}}' "$container") || die "cannot inspect container $container"
+    [[ $used == "$image" ]] ||
         die "project $project already has a container on another image; see \"Restart and recreate\" in PILOT_RUNBOOK.md"
 done
-# `down` removes the container and keeps the volumes, so the volumes themselves must show whose they are.
+# A container proves nothing about its volumes: it may never have started. `down` keeps them without one. So existing
+# volumes must show themselves that they are a Haiku factory's; empty ones don't. Only a project without any is new.
 volumes=$("${docker[@]}" volume ls --format '{{.Name}}') || die 'cannot list the Docker volumes'
 kept=()
-for volume in city-data city-home; do
-    ! grep -Fxq -- "${project}_$volume" <<<"$volumes" || kept+=("${project}_$volume")
-done
+while IFS= read -r volume; do
+    [[ $volume != "${project}_city-data" && $volume != "${project}_city-home" ]] || kept+=("$volume")
+done <<<"$volumes"
 [[ ${#kept[@]} -ne 1 ]] || die "project $project has only one of its two volumes, ${kept[0]}"
-if [[ ${#kept[@]} -eq 2 && -z $city ]]; then
+if [[ ${#kept[@]} -ne 0 ]]; then
     owner=$("${docker[@]}" run --rm --pull never --network none --read-only --cap-drop ALL \
         --security-opt no-new-privileges:true \
         --mount "type=volume,source=${project}_city-data,target=/factory,volume-nocopy,readonly" \
         --entrypoint python3 "$image" -I -c "$whose" /factory) || die "cannot read the volume ${project}_city-data"
-    [[ $owner == haiku || $owner == unused ]] || die "the volumes of project $project are not from a Haiku factory"
+    [[ $owner == haiku ]] || die "the volumes of project $project are not from a Haiku factory that has started; use a new project name"
 fi
 
 # A shell variable, not exported: only the compose call below has it in its environment.

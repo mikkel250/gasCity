@@ -45,7 +45,8 @@ case " $* " in
     *' volume ls '*) sh "$FIXTURE/witness" volumes; [ -z "${VOLUMES_FAIL-}" ] || exit 1
         printf 'other-project_city-data\ntest-project_city-data-old\nx-test-project_city-home\n'
         for name in ${VOLUMES-}; do echo "$name"; done ;;
-    *' container inspect '*) sh "$FIXTURE/witness" inspect; echo "$EXISTING_IMAGE" ;;
+    *' container inspect '*) sh "$FIXTURE/witness" inspect; echo "$EXISTING_IMAGE"
+        [ -z "${INSPECT_FAILS-}" ] || exit 1 ;;
     *' compose '*) sh "$FIXTURE/witness" compose
         [ "$CLAUDE_CODE_OAUTH_TOKEN" = "$MARKER" ] || exit 3
         printf '%s\n' "$@" > "$FIXTURE/compose-args"
@@ -98,21 +99,21 @@ grep -Fxq '    docker --context desktop-linux compose -p test-project down' "$fi
     fail 'it does not say how to recover from a plain docker compose up'
 quiet 'good launch'
 both='test-project_city-data test-project_city-home'
-up EXISTING=c1 EXISTING_IMAGE="$image" VOLUMES="$both" || fail 'a project on the same image was refused'
 
-# Volumes without a container, as `down` leaves them. The probe has no network, no capability and no write access.
+# Existing volumes, with a container or without one, as `down` leaves them. The probe has no network, no capability
+# and no write access.
 volume=$fixture/volume
-mkdir "$volume"
-up VOLUMES="$both" || fail 'unused volumes were refused'
+mkdir -p "$volume/city"
+cp infra/pilot-profile/v2/haiku/city.toml "$volume/city/"
+up VOLUMES="$both" || fail "a Haiku factory's own volumes were refused after down"
 printf '%s\n' --context desktop-linux run --rm --pull never --network none --read-only --cap-drop ALL \
     --security-opt no-new-privileges:true \
     --mount type=volume,source=test-project_city-data,target=/factory,volume-nocopy,readonly \
     --entrypoint python3 "$image" -I -c > "$fixture/expected"
 diff "$fixture/expected" <(head -n "$(wc -l < "$fixture/expected")" "$fixture/probe-args")
 [[ $(tail -n 1 "$fixture/probe-args") == /factory && $(<"$fixture/received") == compose ]] || fail 'wrong probe'
-mkdir "$volume/city"
-cp infra/pilot-profile/v2/haiku/city.toml "$volume/city/"
-up VOLUMES="$both" || fail "a Haiku factory's own volumes were refused after down"
+up EXISTING=c1 EXISTING_IMAGE="$image" VOLUMES="$both" || fail 'a project on the same image was refused'
+[[ -e $fixture/probe-args ]] || fail 'a container on this image was taken as proof of whose the volumes are'
 
 for arguments in '' test-project "test-project gascity:latest" "test-project ${image}0" "Bad/Project $image" \
     "-p $image" "test-project $image extra"; do
@@ -128,6 +129,7 @@ refused_early 'Docker context desktop-linux is not a local Unix socket' ENDPOINT
 refused_early 'the image runs auto-pilot-v1, not haiku-pilot-v1' PROFILE=auto-pilot-v1
 refused_early "$image is not a local batch factory image" PROFILE=
 refused_early 'project test-project already has a container on another image' EXISTING=c1 EXISTING_IMAGE=sha256:other
+refused_early 'cannot inspect container c1' EXISTING=c1 EXISTING_IMAGE="$image" VOLUMES="$both" INSPECT_FAILS=1
 refused_early 'cannot list the containers of this project' PS_FAILS=1
 refused_early 'cannot list the Docker volumes' VOLUMES_FAIL=1
 for one in $both; do
@@ -135,7 +137,11 @@ for one in $both; do
     refused_early "project test-project has only one of its two volumes, $one" VOLUMES="$one" EXISTING=c1 EXISTING_IMAGE="$image"
 done
 refused_early 'cannot read the volume test-project_city-data' VOLUMES="$both" PROBE_FAILS=1
-foreign() { refused_early 'the volumes of project test-project are not from a Haiku factory' VOLUMES="$both"; }
+foreign() {  # Also beside a container on this image that was created and never started.
+    refused_early 'the volumes of project test-project are not from a Haiku factory' VOLUMES="$both"
+    refused_early 'the volumes of project test-project are not from a Haiku factory' VOLUMES="$both" \
+        EXISTING=c1 EXISTING_IMAGE="$image"
+}
 for other in infra/pilot-profile/v2/auto/city.toml city/city.toml; do
     { cat "$other"; echo '# not /opt/factory/pilot-workflow/claude-guard'; } > "$volume/city/city.toml"
     foreign
@@ -147,6 +153,8 @@ ln -sf "$root/infra/pilot-profile/v2/haiku/city.toml" "$volume/city/city.toml"
 foreign
 rm "$volume/city/city.toml"
 foreign  # Something is there, but nothing says whose.
+rmdir "$volume/city"
+foreign  # Empty data says nothing about the home volume beside it.
 refused 'cannot read the Keychain item gascity-factory-claude (account tester)' NO_ITEM=1
 refused 'the Keychain item gascity-factory-claude is empty' ITEM=
 for item in "sk-ant-""api03-$marker" "$marker $marker" "\$$marker"; do
