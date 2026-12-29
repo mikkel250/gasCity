@@ -373,9 +373,12 @@ class PlannerRunnerTests(unittest.TestCase):
                      # The prompt file states two of preflight's limits in its own words.
                      f'- At most {preflight.MAX_FILES} production files per bead.',
                      f'state up to {preflight.MAX_TRAPS} mistakes',
-                     # Preflight catches only some wordings of this, so the prompt states it, in the last check too.
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',
+                     # The rule that preflight.check_later_options enforces.
+                     '- quote that exact list, ["--flag"], in "given", "expect" or "keep";',
+                     '- name --flag in "given" or "keep", except inside a longer quoted list such as\n    ["--flag", "X"].',
+                     'with no other exceptions',
                      'no\ncriterion or "keep" entry describes behavior that a later bead changes.'):
             self.assertIn(text, prompt)
         for text in ('{BEAD_LIMITS}', '{SCHEMA}', 'At most 6 beads'):

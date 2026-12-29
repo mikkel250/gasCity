@@ -68,13 +68,11 @@ REQUIREMENT = re.compile(
 SEPARATE_PARAGRAPH = re.compile(r'(?:\r?\n[ \t]*)+\r?\n[ \t]+[^ \t\r\n]')
 CATALOG_CLI_REQUIREMENTS = {'--batch': 'R6', '--help': 'R7'}
 VAGUE = re.compile(r'\b(?:properly|correctly|handles?)\b', re.I)
-# Text just before an argument list that sets it apart, as in: any argument other than ["--help"] or ["--batch"].
-# Between the two there may be only options, brackets, quotes and these filler words.
-EXCLUDED_ARGUMENTS = re.compile(
-    r'\b(?:other than|except(?: for)?|excluding|apart from|aside from|besides|unless|(?:any|every|all)(?:thing)? but'
-    r'|that (?:is|are) not)\b(?:[\s,()\[\]{}"\'`“”]|(?<![\w-])-[\w-]*(?![\w-])'
-    r'|\b(?:or|and|the|an?|exact|exactly|standalone|single|sole|only|one|arguments?|args|with|for)\b)*\Z', re.I,
-)
+# An argument list as written in text, such as ["--batch"] or []string{"--batch", "X"}.
+QUOTED_ARGUMENT = r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`|“[^”]*”|‘[^’]*’)'
+QUOTED_LIST = re.compile(rf'[\[{{]\s*{QUOTED_ARGUMENT}(?:\s*,\s*{QUOTED_ARGUMENT})*\s*,?\s*[\]}}]')
+# Room for the start of a refusal after its instruction. The planner sees only the runner's RETRY_ERROR_LIMIT characters.
+LATER_OPTION_DETAIL = 1500
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
 # What the bead judge takes as a path, as the publisher does: printable ASCII without spaces.
 PRINTABLE = re.compile(r'[!-~]+')
@@ -429,67 +427,56 @@ def cli_changes(value, bead_id):
     return values
 
 
-def argument_patterns(args):
-    """Return patterns for text about running the program with exactly these arguments: a list, and a phrase or None.
+def names_arguments(text, args, bare):
+    """Return whether text quotes exactly this argument list or, if bare, names its only option outside a longer list."""
+    def is_list(found):
+        written = [argument[1:-1] for argument in re.findall(QUOTED_ARGUMENT, found[0])]
+        return len(written) == len(args) and all(
+            value in (arg, json.dumps(arg, ensure_ascii=False)[1:-1]) for value, arg in zip(written, args))
 
-    The list is quoted, as in ["--batch"] or []string{"--batch"}. The phrase calls one argument the only one.
+    if any(map(is_list, QUOTED_LIST.finditer(text))):
+        return True
+    if not bare or len(args) != 1 or not args[0].startswith('-') or not args[0].strip('-'):
+        return False
+    rest = QUOTED_LIST.sub(lambda found: ' ' if len(re.findall(QUOTED_ARGUMENT, found[0])) > 1 else found[0], text)
+    # A complete token: not part of --batch-size, --batch=x or --batch.txt.
+    return re.search(rf'(?<![\w-]){re.escape(args[0])}(?![\w=-]|\.\w)', rest) is not None
+
+
+def check_later_options(ordered):
+    """Refuse a bead that mentions an argument list which only a later bead changes.
+
+    Accepted tests can't be edited, so what they say about that list must survive the later bead. The check doesn't
+    try to understand the sentence: a harmless mention is refused too, and the planner can always leave it out.
+    ordered holds the beads in dispatch order. The planner prompt states this rule; keep the two the same.
     """
-    written = [re.escape(json.dumps(arg, ensure_ascii=False)[1:-1]) for arg in args]
-    quoted = [f'(?:"{arg}"|\'{arg}\'|`{arg}`|“{arg}”)' for arg in written]
-    listed = re.compile(r'[\[{]\s*' + r'\s*,\s*'.join(quoted) + r'\s*,?\s*[\]}]')
-    if len(args) != 1:
-        return listed, None
-    # Without quotes, only an option is safe to tell from an ordinary word.
-    one = rf'(?:{quoted[0]}|(?<![\w-]){written[0]}(?![\w=-]))' if args[0].startswith('-') else quoted[0]
-    # The phrase may name other options too, as in: --batch and --help as the only argument.
-    option = r'["\'`“]?-[\w-]+["\'`”]?'
-    join = r'(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)'
-    sole = r'(?:only|sole|single)\s+argument'
-    # The argument keeps its case; the words around it do not.
-    return listed, re.compile(
-        rf'(?i:(?:\b(?:{sole}(?:\s+is)?|standalone)|(?:\A|[.;:]\s+)as\s+(?:the|an?)\s+{sole},)\s+(?:{option}{join})*){one}'
-        rf'|(?i:\bwith\s+only\s+){one}'
-        rf'|{one}(?i:(?:{join}{option})*\s+(?:alone|(?:as|is)\s+(?:the|its|an?)\s+{sole})\b)'
-        rf'|{one}(?i:\s+(?:with|and)\s+no\s+(?:other|further|extra|additional)\s+arguments?\b)'
-    )
+    def short(text):
+        return text if len(text) <= 60 else f'{text[:60]}...'
 
-
-def is_about(pattern, text):
-    return any(not EXCLUDED_ARGUMENTS.search(text[:match.start()]) for match in pattern.finditer(text))
-
-
-def check_no_temporary_behavior(ordered):
-    """Refuse a bead that states what an invocation does before a later bead changes it.
-
-    Accepted tests can't be edited and must pass after every later bead, so the later bead could never pass.
-    ordered holds the beads in dispatch order. README.md lists what this doesn't detect.
-    """
-    problems = []
+    mentions = {}
     for index, bead in enumerate(ordered):
         changed_later = {}
         for later in ordered[index + 1:]:
             for args in later['cli_changes']:
-                if args and args not in bead['cli_changes']:  # [] in prose is as likely to mean an empty result.
+                if args not in bead['cli_changes']:
                     changed_later.setdefault(tuple(args), later['id'])
         for args, later_id in changed_later.items():
-            listed, phrase = argument_patterns(args)
-            entries = []
-            for criterion in bead['criteria']:
-                # Expected output may quote help text such as "--batch alone", so only a list counts there.
-                if (is_about(listed, criterion['given']) or is_about(listed, criterion['expect'])
-                        or phrase and is_about(phrase, criterion['given'])):
-                    entries.append(f'criterion {criterion["id"]}')
-            for number, text in enumerate(bead['keep'], 1):
-                if is_about(listed, text) or phrase and is_about(phrase, text):
-                    entries.append(f'keep entry {number}')
+            # Expected output may quote help text, which names options, so only the exact list counts there.
+            entries = [f'{short(bead["id"])} criterion {short(criterion["id"])}' for criterion in bead['criteria']
+                       if names_arguments(criterion['given'], args, True) or names_arguments(criterion['expect'], args, False)]
+            entries += [f'{short(bead["id"])} keep entry {number}' for number, text in enumerate(bead['keep'], 1)
+                        if names_arguments(text, args, True)]
             if entries:
-                problems.append(f'{bead["id"]}: {", ".join(entries)} about running {json.dumps(args, ensure_ascii=False)}, '
-                                f'which later bead {later_id} changes')
-    if problems:
-        # Report every one: the planner gets a single retry.
-        raise ValueError(f'{"; ".join(problems)}. Accepted tests are never edited, so every criterion and keep entry must '
-                         'still hold after the last bead. Remove these entries from the earlier bead and state only '
-                         'the final behavior, in the bead that changes it')
+                mentions.setdefault((args, later_id), []).extend(entries)
+    if mentions:
+        detail = '; '.join(f'{short(json.dumps(args, ensure_ascii=False))}, which later bead {short(later_id)} changes, is in '
+                           f'{", ".join(entries)}' for (args, later_id), entries in mentions.items())
+        if len(detail) > LATER_OPTION_DETAIL:
+            detail = f'{detail[:LATER_OPTION_DETAIL]}... and more'
+        raise ValueError(
+            'remove every mention of an argument list that a later bead changes from the beads before it, even a harmless one. '
+            'An earlier bead may not quote that exact list in given, expect or keep, or name its option in given or keep '
+            f'outside a longer quoted list such as ["--flag", "X"]. {detail}')
 
 
 def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, test_names):
@@ -942,7 +929,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         raise ValueError(f'uncovered requirements: {", ".join(sorted(missing))}')
     if catalog and (missing_flags := CATALOG_CLI_REQUIREMENTS.keys() - catalog_changes):
         raise ValueError(f'Catalog cli_changes must declare {", ".join(sorted(missing_flags))}')
-    check_no_temporary_behavior([beads[id_] for id_ in ancestors])
+    check_later_options([beads[id_] for id_ in ancestors])
     created = {}
     for bead_id in ancestors:
         for entry in beads[bead_id]['files']:

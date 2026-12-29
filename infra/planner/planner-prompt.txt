@@ -37,6 +37,14 @@ Rules for beads:
   such as what an argument list does until the bead that names it under
   "cli_changes". Leave it out of the earlier bead, and state only the final
   behavior, in the bead that changes it.
+- Do not name a later bead's option in an earlier bead. Beads run after the ones
+  they need, then in order of ID. If a bead lists ["--flag"] under
+  "cli_changes", a bead that runs before it and does not list it must not:
+  - quote that exact list, ["--flag"], in "given", "expect" or "keep";
+  - name --flag in "given" or "keep", except inside a longer quoted list such as
+    ["--flag", "X"]. "expect" may name it, as help text does.
+  This is checked mechanically, with no other exceptions: "any argument other
+  than --flag" is refused too. Leave the mention out.
 - Copy limits, message text and exit codes from the specification exactly.
 - Under "cli_changes", give the one exact argument list, without the program
   name, whose behavior the bead changes. A bead may change at most one; put each
