@@ -665,7 +665,13 @@ class RehearsalLaunchCheck(unittest.TestCase):
     def test_accepts_the_recorded_haiku_launch_and_refuses_altered_ones(self):
         shown, good = self.SHOWN, self.STARTED
         self.check('haiku-pilot-v1', argv=shown, **good)
-        for argv in (shown[1:], ['--disallowedTools=Agent,Task,Workflow', *shown[1:]], [*shown[:3], 'max', *shown[4:]],
+        # Gas City's second start of a session whose first one died has no session ID. Recorded on December 29.
+        retried = [*shown[:8], shown[-1]]
+        self.check('haiku-pilot-v1', argv=retried, **good)
+        for argv in (retried[1:], [*retried[:5], 'claude-opus-5-6', *retried[6:]], [*retried[:6], retried[-1]],
+                     [*retried[:-1], '--resume', *retried[-2:]], [*shown[:8], '--resume', *shown[9:]],
+                     [*shown[:9], shown[-1]],
+                     shown[1:], ['--disallowedTools=Agent,Task,Workflow', *shown[1:]], [*shown[:3], 'max', *shown[4:]],
                      [*shown[:5], 'claude-opus-5-6', *shown[6:]], [*shown[:6], *shown[8:]], shown[:-1],
                      [*shown[:-1], '--fallback-model', *shown[-2:]], [*shown, '[omitted]']):
             with self.subTest(argv=argv):

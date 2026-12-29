@@ -253,8 +253,14 @@ class Rehearsal:
     def launched_by_profile(self, launches):
         """Every worker started as the profile's CLI, with its model, nothing that selects another, and no credential."""
         route = PROFILES[self.profile]
+        expected = [route['argv']]
+        if '--session-id' in route['argv']:
+            # Gas City 1.5.1 repeats a start that died, once and without the session ID. That happens when the guard
+            # refused the first one because the last worker still held the seat.
+            at = route['argv'].index('--session-id')
+            expected.append(route['argv'][:at] + route['argv'][at + 2:])
         for row in launches:
-            require(row['comm'] == route['comm'] and row['argv'] == route['argv']
+            require(row['comm'] == route['comm'] and row['argv'] in expected
                     and row['credentials'] == []
                     and row['effort_variable'] == route['effort_variable'],
                     f'a worker was not launched as {self.profile} says: {row}')
