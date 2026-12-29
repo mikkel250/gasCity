@@ -136,7 +136,8 @@ damaged='unconfirmed earlier launch or damaged run directory; reconcile it befor
 with '.replay.bead = "C3"' 'a replay of another bead than its seeds' "$damaged"
 repeat="plan $(jq -r .plan_sha256 "$manifest") was already launched by run-Source1"
 again='Change the plan, or repeat it on purpose with prepare --plan FILE --trial REASON'
-with '.trial = null' 'a replay that lost its trial' "$repeat. $again"
+lost='a replay repeats a launched plan, but the manifest has no trial reason; prepare a new run'
+with '.trial = null' 'a replay that lost its trial' "$lost"
 
 # A ledger that the gate accepts but that holds one launch more: a launch that lost its record. It stops every run.
 python3 -I - "$tools/batch-stage" "$directory" "$commit" <<'PY'
@@ -160,8 +161,19 @@ expect "prepare with one more launch in the replay's ledger" 1 \
 expect 'a replay without its seeds' 1 "pilot-run: $damaged" launch run-Replay1
 cp "$scratch/ledger" "$directory/ledger.jsonl"
 
-# Restored, it launches as one green step of C2, and then counts as a launch of the plan.
+# With the source run moved aside no directory shows an earlier launch of the plan. A replay still is a repeat.
+mv "$runs/run-Source1" "$scratch/moved"
+with '.trial = null' 'a replay with a null trial and no source run' "$lost"
+with 'del(.trial)' 'a replay without a trial and no source run' "$lost"
+for blank in '""' '"  "'; do
+    with ".trial = $blank" 'a replay with a blank trial and no source run' \
+        'the manifest has a trial that is not a reason; prepare a new run'
+done
+
+# Restored, it launches as one green step of C2, and then counts as a launch of the plan. Its source run is
+# still aside: the trial is all that it needs.
 expect 'the restored replay' 0 '' launch run-Replay1
+mv "$scratch/moved" "$runs/run-Source1"
 [[ $(tail -n 1 "$scratch/cooked") == \
     "formula cook catalog-replay --var run=run-Replay1 --var plan_sha256=$(jq -r .plan_sha256 "$manifest") --var bead=C2 --json" ]] ||
     problem "not the replay formula and its bead: $(tail -n 1 "$scratch/cooked")"

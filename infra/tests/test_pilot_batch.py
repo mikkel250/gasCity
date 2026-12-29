@@ -655,6 +655,12 @@ class Ledger(unittest.TestCase):
         self.assertFalse(compared(main=''))
         self.assertFalse(compared(launch={**launch, 'main': None}, main=''))
         self.assertFalse(compared(run='run-2'))
+        # A replay of the last step holds a verdict for every stage. Stripped of its replay markers in the run
+        # directory, it verifies as a batch with a chain that agrees with the launch in all but this.
+        replay = {'source_run': 'run-0', 'bead': 'C5', 'test_commit': 'e' * 40, 'start': 'f' * 40,
+                  'source_profile': 'composer-pilot-v2', 'source_config_sha256': 'c' * 64}
+        for value in (replay, {}, None):
+            self.assertFalse(compared(launch={**launch, 'replay': value}), value)
         self.assertTrue(compared())
         for damaged in ('', 'no JSON', json.dumps(chain) * 2):
             self.assertFalse(compared(damaged), damaged)

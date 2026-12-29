@@ -303,6 +303,10 @@ launch() {
         # Again, under the launch lock: another run may have launched this plan since prepare.
         trial=$(jq -er '.trial | if . == null then "" else strings | select(test("\\S")) end' <<<"$manifest") ||
             fail "the manifest has a trial that is not a reason; prepare a new run"
+        # A replay repeats its source's launch, which no directory shows once the source run is moved aside. Its
+        # formula stands for every replay here: a batch formula with a replay in the manifest was refused above.
+        [[ $formula != catalog-replay || -n $trial ]] ||
+            fail "a replay repeats a launched plan, but the manifest has no trial reason; prepare a new run"
         refuse_repeat "$(jq -er .plan_sha256 <<<"$binding")" "$trial"
     fi
     # Record an unconfirmed dispatch before cook. Ambiguous/partial cook must
