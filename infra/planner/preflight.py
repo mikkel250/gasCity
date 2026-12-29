@@ -68,6 +68,11 @@ REQUIREMENT = re.compile(
 SEPARATE_PARAGRAPH = re.compile(r'(?:\r?\n[ \t]*)+\r?\n[ \t]+[^ \t\r\n]')
 CATALOG_CLI_REQUIREMENTS = {'--batch': 'R6', '--help': 'R7'}
 VAGUE = re.compile(r'\b(?:properly|correctly|handles?)\b', re.I)
+# An argument list as written in text, such as ["--batch"] or []string{"--batch", "X"}.
+QUOTED_ARGUMENT = r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`|“[^”]*”|‘[^’]*’)'
+QUOTED_LIST = re.compile(rf'[\[{{]\s*{QUOTED_ARGUMENT}(?:\s*,\s*{QUOTED_ARGUMENT})*\s*(?:,\s*)?[\]}}]')
+# Room for the start of a refusal after its instruction. The planner sees only the runner's RETRY_ERROR_LIMIT characters.
+LATER_OPTION_DETAIL = 1500
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
 # What the bead judge takes as a path, as the publisher does: printable ASCII without spaces.
 PRINTABLE = re.compile(r'[!-~]+')
@@ -420,6 +425,64 @@ def cli_changes(value, bead_id):
         for arg in args:
             field_text(arg, label, blank=True)
     return values
+
+
+def names_arguments(text, args, bare):
+    """Return whether text quotes exactly this argument list or, if bare, names its only option outside a longer list."""
+    def quoted(arg):
+        written = '|'.join(re.escape(value) for value in {arg, json.dumps(arg, ensure_ascii=False)[1:-1]})
+        return '(?:' + '|'.join(f'{left}(?:{written}){right}' for left, right in ('""', "''", '``', '“”', '‘’')) + ')'
+
+    # Searched for directly, so that a list inside another quoted text counts too.
+    if args and re.search(r'[\[{]\s*' + r'\s*,\s*'.join(map(quoted, args)) + r'\s*(?:,\s*)?[\]}]', text):
+        return True
+    if not bare or len(args) != 1 or not args[0].startswith('-') or not args[0].strip('-'):
+        return False
+
+    def without_option(found):
+        # Only a longer list may name the option, and only as a whole argument of that list.
+        if len(re.findall(QUOTED_ARGUMENT, found[0])) == 1:
+            return found[0]
+        return re.sub(QUOTED_ARGUMENT, lambda item: ' ' if re.fullmatch(quoted(args[0]), item[0]) else item[0], found[0])
+
+    # A complete token: not part of --batch-size, --batch=x or --batch.txt.
+    return re.search(rf'(?<![\w-]){re.escape(args[0])}(?![\w=-]|\.\w)', QUOTED_LIST.sub(without_option, text)) is not None
+
+
+def check_later_options(ordered):
+    """Refuse a bead that mentions an argument list which only a later bead changes.
+
+    Accepted tests can't be edited, so what they say about that list must survive the later bead. The check doesn't
+    try to understand the sentence: a harmless mention is refused too, and the planner can always leave it out.
+    ordered holds the beads in dispatch order. The planner prompt states this rule; keep the two the same.
+    """
+    def short(text):
+        return text if len(text) <= 60 else f'{text[:60]}...'
+
+    mentions = {}
+    for index, bead in enumerate(ordered):
+        changed_later = {}
+        for later in ordered[index + 1:]:
+            for args in later['cli_changes']:
+                if args not in bead['cli_changes']:
+                    changed_later.setdefault(tuple(args), later['id'])
+        for args, later_id in changed_later.items():
+            # Expected output may quote help text, which names options, so only the exact list counts there.
+            entries = [f'{short(bead["id"])} criterion {short(criterion["id"])}' for criterion in bead['criteria']
+                       if names_arguments(criterion['given'], args, True) or names_arguments(criterion['expect'], args, False)]
+            entries += [f'{short(bead["id"])} keep entry {number}' for number, text in enumerate(bead['keep'], 1)
+                        if names_arguments(text, args, True)]
+            if entries:
+                mentions.setdefault((args, later_id), []).extend(entries)
+    if mentions:
+        detail = '; '.join(f'{short(json.dumps(args, ensure_ascii=False))}, which later bead {short(later_id)} changes, is in '
+                           f'{", ".join(entries)}' for (args, later_id), entries in mentions.items())
+        if len(detail) > LATER_OPTION_DETAIL:
+            detail = f'{detail[:LATER_OPTION_DETAIL]}... and more'
+        raise ValueError(
+            'remove every mention of an argument list that a later bead changes from the beads before it, even a harmless one. '
+            'An earlier bead may not quote that exact list in given, expect or keep, or name its option in given or keep '
+            f'outside a longer quoted list such as ["--flag", "X"]. {detail}')
 
 
 def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, test_names):
@@ -872,6 +935,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         raise ValueError(f'uncovered requirements: {", ".join(sorted(missing))}')
     if catalog and (missing_flags := CATALOG_CLI_REQUIREMENTS.keys() - catalog_changes):
         raise ValueError(f'Catalog cli_changes must declare {", ".join(sorted(missing_flags))}')
+    check_later_options([beads[id_] for id_ in ancestors])
     created = {}
     for bead_id in ancestors:
         for entry in beads[bead_id]['files']:

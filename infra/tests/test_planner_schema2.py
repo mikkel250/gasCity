@@ -7,10 +7,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
-from infra.planner import preflight, render_packs, scope
+from infra.planner import preflight, render_packs, runner, scope
 
 ROOT = Path(__file__).resolve().parents[2]
 PLANNER = ROOT / 'infra' / 'planner'
@@ -1193,6 +1194,128 @@ class PlannerSchema2Tests(unittest.TestCase):
                 changed = copy.deepcopy(draft)
                 changed['beads'][0]['cli_changes'] = [[flag]]
                 self.reject(changed, f'C1: Catalog cli_changes for {flag} must cover {requirement}', checkout=checkout)
+
+    # From the plan of batch run-mKAHFUBk, whose --batch bead no implementation could pass.
+    TEMPORARY = {'id': 'B4.6', 'requirements': ['R1', 'R6'], 'given': 'run is called with args ["--batch"]',
+                 'expect': 'status 1, stdout empty, stderr invalid catalog code: expected AA-123 followed by a newline'}
+    TEMPORARY_KEEP = '--batch as the only argument is still treated as a catalog code until the next bead.'
+
+    def test_catalog_refuses_naming_a_later_option(self):
+        checkout = ROOT / 'pilot'
+        draft = self.catalog_draft()
+        self.accept(draft, checkout=checkout)
+        draft['beads'][3]['criteria'].append(self.TEMPORARY)
+        draft['beads'][3]['keep'].append(self.TEMPORARY_KEEP)
+        number = len(draft['beads'][3]['keep'])
+        draft['beads'][0]['keep'] = ['Standalone --help is a catalog code.']
+        # The planner gets one retry, so the refusal starts with the repair and names every entry.
+        self.reject(draft, 'remove every mention of an argument list that a later bead changes from the beads before it',
+                    '["--help"], which later bead C6 changes, is in C1 keep entry 1; '
+                    f'["--batch"], which later bead C5 changes, is in C4 criterion B4.6, C4 keep entry {number}',
+                    checkout=checkout)
+        draft = self.catalog_draft()  # The bead that changes --batch, and the one after it, may state what it does.
+        for item in draft['beads'][4:]:
+            item['criteria'].append({**self.TEMPORARY, 'id': f'{item["id"]}.9'})
+            item['keep'].append(self.TEMPORARY_KEEP)
+        self.accept(draft, checkout=checkout)
+
+    def test_later_option_wording(self):
+        def refused(text, args, field):
+            first = {'id': 'B1', 'cli_changes': [], 'keep': [], 'criteria': []}
+            if field == 'keep':
+                first['keep'] = [text]
+            else:
+                first['criteria'] = [{'id': 'B1.1', 'given': 'input', 'expect': 'result', field: text}]
+            try:
+                preflight.check_later_options([first, {'id': 'B2', 'cli_changes': [args], 'keep': [], 'criteria': []}])
+            except ValueError as exc:
+                self.assertIn('later bead B2', str(exc))
+                return True
+            return False
+
+        batch, help_ = ['--batch'], ['--help']
+        anywhere, named = {'given', 'expect', 'keep'}, {'given', 'keep'}  # The fields in which the text is refused.
+        for text, args, fields in (
+            # The exact list is refused in every field, whatever the sentence says about it.
+            ('run(["--batch"]) exits 1', batch, anywhere), ('run([]string{ "--batch", }) exits 1', batch, anywhere),
+            ("args ['--batch']", batch, anywhere), ('args [`--batch`]', batch, anywhere),
+            ('args [“--batch”]', batch, anywhere), ('args [‘--batch’]', batch, anywhere),
+            ('args ["list", "a b"]', ['list', 'a b'], anywhere), ('args ["say \\"hi\\""]', ['say "hi"'], anywhere),
+            ('Any argument list other than []string{"--help"} or []string{"--batch"} behaves as today.', batch, anywhere),
+            ('Any argument list other than []string{"--help"} or []string{"--batch"} behaves as today.', help_, anywhere),
+            ('Every call is unchanged except run(["--batch"])', batch, anywhere),
+            ('Any list other than the exact list ["--batch"] is a code', batch, anywhere),
+            ('Any argument list other than ["--batch"] is a code', batch, anywhere),
+            ('Every list exits 0 other than []string{"--batch"}, which exits 1', batch, anywhere),
+            ('run is called with no arguments other than ["--batch"] and exits 1', batch, anywhere),
+            ('run with nothing except ["--batch"] exits 1', batch, anywhere),
+            ('No arguments other than ["--help"], ["--batch"] exits 1', batch, anywhere),
+            ('Unless invoked with --help, run(["--batch"]) exits 1', batch, anywhere),
+            ('Compare an invalid code other than ["--batch"] with ["--help"]', help_, anywhere),
+            ('args ["--batch"] plus any extra argument prints usage and exits 2', batch, anywhere),
+            ('except when args is ["--batch"]', batch, anywhere), ('args is not exactly ["--batch"]', batch, anywhere),
+            ('neither ["--help"] nor ["--batch"]', batch, anywhere), ('other than ["--help"]/["--batch"]', batch, anywhere),
+            ('args ["--batch","X"] or ["--batch"]', batch, anywhere),
+            # Also inside another quoted text.
+            ("args ['run([\"--batch\"])', 'run([\"X\"])']", batch, anywhere),
+            ('args [`run([]string{"--batch"})`, "X"]', batch, anywhere),
+            # The option by itself is refused in given and keep.
+            ('args ["run(--batch)", "X"]', batch, named),
+            ('["run(\'--batch\') exits 1", "run(\'X\') exits 0"]', batch, named),
+            ('--batch as the only argument is still treated as a catalog code until the next bead.', batch, named),
+            ('--batch and --help as the only argument still return 1', batch, named),
+            ('As the only argument, --batch and --help still take the invalid-code path', help_, named),
+            ('All invocations are unchanged except when --batch is the only argument', batch, named),
+            ('For every flag other than --help, --batch alone exits 1', batch, named),
+            ('Keep all argument lists other than the exact standalone --batch unchanged.', batch, named),
+            ('Invoke with only --batch and --help', batch, named),
+            ('Invoke with only --batch and one extra argument', batch, named), ('run is called with `--batch`.', batch, named),
+            ('Extra arguments after --batch or --help exit 2', batch, named), ('usage: catalog-check [--batch]', batch, named),
+            ('usage: catalog-check CODE\n       catalog-check --batch\n', batch, named), ('--batch/--help', batch, named),
+            ('args ["--batch", CODE]', batch, named), ('args ["--batch","X"], then --batch', batch, named),
+            ('args ["--batch extra"]', batch, named),
+            # Longer quoted lists and other arguments are accepted.
+            ('args ["--batch","AA-111"]', batch, set()), ('args []string{"X", "--batch"}', batch, set()),
+            ('args ["--batch"]', ['--batch', 'X'], set()), ('--batch X exits 2', ['--batch', 'X'], set()),
+            ('Invoking with only --batch.txt returns status 1.', batch, set()),
+            ('--Batch, --batch-size, --batches, --batch=x, ---batch or -batch', batch, set()),
+            ('args ["--Batch"] or ["--batch=1"] or ["-batch"] or ["--batches"]', batch, set()),
+            ('list the records', ['list'], set()), ('a - b -- c', ['-'], set()), ('returns []', [], set()),
+            ('Every single argument is a code', batch, set()),
+        ):
+            with self.subTest(text=text, args=args):
+                self.assertEqual({field for field in anywhere if refused(text, args, field)}, fields)
+
+    def test_later_option_check_is_fast_on_unfinished_lists(self):
+        text = '["--batch"' + ' ' * 30_000  # Far over the length limit, to tell linear from quadratic time.
+        started = time.monotonic()
+        self.assertTrue(preflight.names_arguments(text, ['--batch'], True))
+        self.assertFalse(preflight.names_arguments(text, ['--help'], True))
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_later_option_follows_dispatch_order(self):
+        keep = ['args ["--flag"] exit 1']
+        first, second = bead(keep=keep), bead('B2', 'other.go', cli_changes=[['--flag']])
+        reason = '["--flag"], which later bead B2 changes, is in B1 keep entry 1'
+        self.reject(self.draft(first, second), reason)
+        self.reject(self.draft(second, first), reason)  # Unordered beads run by ID, not by their place in the plan.
+        self.accept(self.draft({**first, 'needs': ['B2']}, second))
+        self.accept(self.draft({**first, 'cli_changes': [['--flag']]}, second))
+        self.accept(self.draft(first, {**second, 'cli_changes': [['--other']]}))
+
+    def test_later_option_refusal_fits_the_retry(self):
+        long = '\ud800' * preflight.MAX_TEXT  # The runner escapes each of these to six characters.
+        flag = f'--{long}'[:preflight.MAX_TEXT]
+        beads = [{'id': f'B{number}{"x" * preflight.MAX_TEXT}', 'cli_changes': [], 'keep': [flag] * 50,
+                  'criteria': [{'id': long, 'given': flag, 'expect': ''}] * preflight.MAX_CRITERIA} for number in range(8)]
+        beads.append({'id': 'C' * preflight.MAX_TEXT, 'cli_changes': [[flag]], 'criteria': [], 'keep': []})
+        with self.assertRaises(ValueError) as caught:
+            preflight.check_later_options(beads)
+        sent = runner.UNSENDABLE.sub(lambda found: ascii(found[0])[1:-1], str(caught.exception))[:runner.RETRY_ERROR_LIMIT]
+        self.assertTrue(sent.startswith('remove every mention'))
+        self.assertIn('which later bead CCC', sent)
+        self.assertIn(' criterion \\ud800', sent)
+        self.assertLess(len(str(caught.exception)), 2000)
 
 
 if __name__ == '__main__':
