@@ -29,7 +29,8 @@ Its cost is a restart that a person does by hand.
   the guard may still be stopping its workers.
 - The quota reading must explain the stop: a hold first seen more than 15
   minutes after the guard recorded it goes to the owner, whatever the quota
-  says. A rate limit the Mac slept through is therefore restarted by hand.
+  says. A rate limit the Mac slept through is therefore restarted by hand. The
+  same limit applies to when the first quota reading arrives.
 - The quota reading must be the factory account's. The quota commands report
   this host's login, and the script cannot see the factory's. It reads quota only
   while `STATE_DIR/same-account-PROVIDER` holds the UTC time at which the
@@ -44,6 +45,7 @@ Its cost is a restart that a person does by hand.
   reached after the stop.
 - Every quota window must have a reset still to come, whether it is exhausted or not.
   One already past means the data is out of date, and the hold goes to the owner.
+  "Still to come" is judged by the clock when the reading arrives, not when the pass began.
 - An incident belongs to the provider whose quota confirmed it. A run under
   another `--provider` hands it to the owner.
 - Stops for which the guard names no task share one budget of two resumes, so no
@@ -448,9 +450,13 @@ def notify_owner(state_dir, name, message):
 
 
 class Run:
-    """One pass over the guard's markers, at one reading of the clock."""
+    """One pass over the guard's markers.
 
-    def __init__(self, state_dir, factory, provider, now):
+    `now` is when the pass began. A quota read can take a minute, or hours if the Mac
+    sleeps, so what a reading says is judged by `clock` once it has arrived.
+    """
+
+    def __init__(self, state_dir, factory, provider, now, clock):
         self.state_dir = state_dir
         self.state_path = state_dir / 'state.json'
         self.pause_path = state_dir / 'pause'
@@ -458,6 +464,7 @@ class Run:
         self.factory = factory
         self.provider = provider
         self.now = now
+        self.clock = clock
         self.state = load_state(self.state_path)
         self.incidents = self.state['incidents']
 
@@ -537,16 +544,20 @@ class Run:
             # A state file that cannot be written stops the pass before the provider is called.
             self.save()
             try:
-                reset = exhausted_reset(QUOTA_READERS[self.provider](), self.now)
-                if reset is None:
-                    cause = f'the {self.provider} quota data shows no exhausted window'
+                windows = QUOTA_READERS[self.provider]()
+                read_at = self.clock()
+                cause = stale_stop(marker, read_at)
+                if cause is None:
+                    reset = exhausted_reset(windows, read_at)
+                    if reset is None:
+                        cause = f'the {self.provider} quota data shows no exhausted window'
             except Unreadable as error:
                 cause = f'{self.provider} quota data is unreadable ({error})'
         incident.update(cause='rate_limit' if cause is None else cause,
                         reset_at=None if reset is None else utc_text(reset))
         if cause is not None:
             self.hand_to_owner(key, f'not a confirmed rate limit: {cause}. Left held.')
-        elif reset - self.now > FAR_RESET_SECONDS:
+        elif reset - read_at > FAR_RESET_SECONDS:
             self.hand_to_owner(key, self.far_reset(reset))
         else:
             incident['stage'] = 'waiting'
@@ -571,12 +582,13 @@ class Run:
         self.save()  # As at first sight: no provider call unless the state file can be written.
         try:
             windows = QUOTA_READERS[self.provider]()
-            reset = exhausted_reset(windows, self.now)
+            read_at = self.clock()
+            reset = exhausted_reset(windows, read_at)
         except Unreadable as error:
             return self.hand_to_owner(key, f'{self.provider} quota data is unreadable at the reset time '
                                            f'({error}). Left held.')
         if reset is not None:
-            if reset - self.now > FAR_RESET_SECONDS:
+            if reset - read_at > FAR_RESET_SECONDS:
                 return self.hand_to_owner(key, self.far_reset(reset))
             incident['reset_at'] = utc_text(reset)
             self.save()
@@ -696,7 +708,10 @@ class Run:
         return 1 if missing else 0
 
 
-def main(argv=None, now=None):
+def main(argv=None, now=None, clock=None):
+    """`now` and `clock` are for tests. A given `now` also stands for every later reading unless `clock` is given."""
+    if clock is None:
+        clock = time.time if now is None else lambda: now
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--provider', choices=tuple(QUOTA_READERS), required=True,
                         help="the installed factory profile's provider; this script never changes it")
@@ -715,7 +730,7 @@ def main(argv=None, now=None):
                 print('restart-after-rate-limit: another run holds the lock; nothing done', file=sys.stderr)
                 return 0
             return Run(args.state_dir, Factory(args.project_directory), args.provider,
-                       time.time() if now is None else now).once()
+                       clock() if now is None else now, clock).once()
     except (OSError, StateError) as error:
         print(f'restart-after-rate-limit: {error}; nothing more done', file=sys.stderr)
         return 1

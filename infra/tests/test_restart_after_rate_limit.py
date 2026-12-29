@@ -191,6 +191,31 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr', stderr or StringIO()):
             return module.main(argv, now=now)
 
+    def slow_pass(self, now, provider, seconds, injected=True):
+        """One in-process pass whose quota read takes `seconds`, on a clock that only the read moves.
+
+        `injected` hands main() that clock; otherwise main() runs as installed, on time.time().
+        """
+        module = load_script()
+        elapsed = [0]
+        read = module.QUOTA_READERS[provider]
+
+        def quota():
+            windows = read()
+            elapsed[0] = seconds
+            return windows
+
+        def clock():
+            return now + elapsed[0]
+
+        argv = ['--provider', provider, '--state-dir', str(self.state_dir),
+                '--project-directory', str(self.root / 'checkout')]
+        with patch.dict(module.QUOTA_READERS, {provider: quota}), patch.dict(os.environ, self.env, clear=True), \
+                patch.object(sys, 'stderr', StringIO()), \
+                patch.object(module.time, 'time', clock if not injected else time.time):
+            result = module.main(argv, now=now, clock=clock) if injected else module.main(argv)
+        self.assertEqual((result, elapsed[0]), (0, seconds))  # The pass did read quota.
+
     def calls(self, start=0):
         path = self.root / 'calls.jsonl'
         lines = path.read_text().splitlines() if path.exists() else []
@@ -498,6 +523,54 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.run_pass(now, 'claude')
                 self.assert_owner(incident, 'a quota window has no future reset time')
                 self.assertEqual(self.state()['resume_counts'], {})
+
+    def test_window_that_expires_while_quota_is_read_is_not_available_quota(self):
+        now = NOW + 2 * HOUR + 60
+        for injected in (True, False):
+            for seconds, stage in ((20, 'owner'), (10, 'owner'), (9, 'resumed')):
+                with self.subTest(injected=injected, seconds=seconds):
+                    self.setUp()
+                    incident = self.marker(cli='claude')
+                    self.claude(five=(1.0, NOW + 2 * HOUR))
+                    self.run_pass(NOW, 'claude')
+                    self.claude(five=(0.01, now + 10))
+                    self.slow_pass(now, 'claude', seconds, injected)
+                    if stage == 'owner':
+                        self.assert_owner(incident, 'a quota window has no future reset time')
+                        self.assertEqual(self.state()['resume_counts'], {})
+                    else:
+                        self.assertEqual(self.stage(incident), stage)
+
+    def test_window_that_expires_during_the_first_read_is_never_a_confirmation(self):
+        for injected in (True, False):
+            with self.subTest(injected=injected):
+                self.setUp()
+                incident = self.marker(cli='claude')
+                self.claude(five=(1.0, NOW + HOUR), week=(0.3, NOW + 10))
+                self.slow_pass(NOW, 'claude', 20, injected)
+                self.assert_owner(incident, 'a quota window has no future reset time')
+
+    def test_stop_is_stale_if_the_first_read_arrives_long_after_it(self):
+        for seconds, stage in ((HOUR, 'owner'), (14 * 60, 'waiting')):  # The stop was 60 s before the pass.
+            with self.subTest(seconds=seconds):
+                self.setUp()
+                incident = self.marker()
+                self.cursor(100, NOW + 2 * HOUR)
+                self.slow_pass(NOW, 'cursor', seconds)
+                if stage == 'owner':
+                    self.assert_owner(incident, 'more than 15 minutes')
+                else:
+                    self.assertEqual(self.stage(incident), stage)
+
+    def test_distance_to_the_reset_is_measured_from_when_quota_arrived(self):
+        incident = self.marker()
+        self.cursor(100, NOW + 6 * HOUR + 30)  # More than 6 hours from the start of the pass, less from the read.
+        self.slow_pass(NOW, 'cursor', 40)
+        self.assertEqual(self.stage(incident), 'waiting')
+        self.cursor(100, NOW + 13 * HOUR)
+        self.slow_pass(NOW + 7 * HOUR, 'cursor', HOUR)  # Six hours minus the read's hour from there.
+        self.assertEqual((self.stage(incident), self.state()['incidents'][incident]['reset_at']),
+                         ('waiting', utc(NOW + 13 * HOUR)))
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
         incident = self.marker(cli='claude')

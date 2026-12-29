@@ -132,7 +132,7 @@ def sandbox(stdin, script, args, *, seconds, limit, scratch, memory, cpus):
             subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            check=True, timeout=15, start_new_session=True)
         status, stdout, _ = bounded_output(['docker', 'start', '-ai', name], stdin, seconds, limit,
-                                           ('sandbox_timeout',), ('sandbox_output_limit',))
+                                           ('sandbox_timeout',), ('sandbox_output_limit',), shared_limit=True)
         state = json.loads(subprocess.check_output(
             ['docker', 'inspect', '--format', '{{json .State}}', name], stderr=subprocess.DEVNULL, timeout=15))
         if state['Status'] != 'exited' or state['Error'] or state['OOMKilled'] or state['ExitCode'] != status:

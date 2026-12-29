@@ -249,6 +249,34 @@ class Reports(unittest.TestCase):
         self.assertEqual(limits[2], 64 * 1024 * 1024)
 
 
+    def test_output_limit_counts_stdout_and_stderr_together(self):
+        read = diagnostics.bounded_output
+        limit = 65536
+
+        def writer(out, err):
+            script = f'import sys; sys.stdout.buffer.write(bytes({out})); sys.stderr.buffer.write(bytes({err}))'
+            return [sys.executable, '-I', '-c', script]
+
+        def sandbox(out, err):
+            def run(_docker_start, _stdin, *args, **kwargs):
+                return read(writer(out, err), subprocess.DEVNULL, *args, **kwargs)
+
+            state = json.dumps({'Status': 'exited', 'Error': '', 'OOMKilled': False, 'ExitCode': 0})
+            with mock.patch.object(diagnostics, 'bounded_output', run), \
+                    mock.patch.object(diagnostics.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(diagnostics.subprocess, 'check_output', return_value=state):
+                return diagnostics.sandbox(subprocess.DEVNULL, 'script', [], seconds=30, limit=limit,
+                                           scratch='size=1m', memory='64m', cpus='1')
+
+        self.assertEqual(sandbox(40000, 20000), (0, bytes(40000)))
+        with self.assertRaises(diagnostics.Refused) as refusal:
+            sandbox(40000, 30000)
+        self.assertEqual(refusal.exception.reason, 'sandbox_output_limit')
+        # Other callers of the reader keep a limit on each stream.
+        status, out, err = read(writer(40000, 30000), subprocess.DEVNULL, 30, limit, ('late',), ('large',))
+        self.assertEqual((status, len(out), len(err)), (0, 40000, 30000))
+
+
 class Stubbed(unittest.TestCase):
     """What the reports say for given `go test` results. No sandbox runs."""
     TESTS = {'catalog_worker_test.go': b'package main\n\nfunc TestGood(t *testing.T) {}\n'
