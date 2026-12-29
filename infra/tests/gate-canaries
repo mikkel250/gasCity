@@ -573,11 +573,20 @@ def compare_with_checkout(hashes):
 
 
 def checkout():
-    """The checkout's commit and changes, whatever repository the caller's Git variables name."""
+    """The checkout's commit, changes and a digest of their content, whatever the caller's Git variables name."""
     env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-    return tuple(subprocess.run(['git', '-C', str(ROOT), *args], env=env, capture_output=True, text=True, check=True,
-                                timeout=60).stdout.strip()
-                 for args in (('rev-parse', 'HEAD'), ('status', '--porcelain')))
+
+    def git(*args):
+        return subprocess.run(['git', '-C', str(ROOT), *args], env=env, capture_output=True, check=True,
+                              timeout=60).stdout
+
+    # Status names a changed file but stays the same when that file changes again.
+    content = hashlib.sha256(git('diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD'))
+    for name in git('ls-files', '--others', '--exclude-standard', '-z').split(b'\0')[:-1]:
+        path = ROOT / os.fsdecode(name)
+        data = os.fsencode(os.readlink(path)) if path.is_symlink() else path.read_bytes() if path.is_file() else b''
+        content.update(hashlib.sha256(name).digest() + hashlib.sha256(data).digest())
+    return git('rev-parse', 'HEAD').decode().strip(), git('status', '--porcelain').decode().strip(), content.hexdigest()
 
 
 def receipt(image, layout, hashes, batch_files, cases, outcomes, failures, tested):

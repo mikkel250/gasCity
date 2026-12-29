@@ -87,7 +87,7 @@ OUTPUT_LIMIT = 4096
 RETRY_PAUSES = (0, 5, 20)
 JUDGE_LIMIT = 240  # A rerun after a native stop must finish inside GC's 5-minute drain limit.
 TOOL_LIMIT = 20
-# The guard's own stop (1.5 s) and bounded suspend (10 s) follow its deadline.
+# The guard's own stop (at most 8 s) and bounded suspend (11.5 s) follow its deadline.
 KILL_MARGIN = 20
 # The guard's own limit on this program's prepare, and so on a reservation in that phase.
 PREPARE_LIMIT = 30
