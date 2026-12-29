@@ -74,7 +74,7 @@ These stop the run with no retry:
 | Reason | Meaning |
 |---|---|
 | `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused |
-| `invalid_profile` | The image isn't a batch factory image: its active profile can't be read, has no name or no `planner.model`, or names a model the runner doesn't allow. No model call was made |
+| `invalid_profile` | The image isn't a batch factory image: its active profile can't be read, is not one of the three approved batch profiles, or its `planner.model` is not the one approved for that profile. No model call was made |
 | `api_key_route` | The CLI didn't use the saved subscription login |
 | `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |
 | `timeout`, `output_limit` | No result within the limit, or more output than the runner keeps. The container is removed |

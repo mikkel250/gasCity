@@ -21,13 +21,25 @@ esac
 cli=${GUARD_TEST_CLI:-cursor}
 wf=/opt/factory/pilot-workflow
 case "$cli" in
-    cursor) model=composer-2.5 wall_time=3m settle=180 ;;
+    cursor) model=composer-2.5 wall_time=3m settle=180
+        route="-f --trust --model $model" ;;
     # A drained Claude worker can stay up about two minutes and keeps the one seat; leave room for it.
     claude) model=claude-haiku-5-5 wall_time=10m settle=420
+        route="--disallowedTools=Agent,Task,Workflow,Skill --effort low --model $model"
         [[ $layout == command ]] || { echo 'claude supports the command layout only' >&2; exit 2; } ;;
     *) echo 'expected GUARD_TEST_CLI=cursor|claude' >&2; exit 2 ;;
 esac
 entry=$wf/$cli-guard
+# denied MESSAGE COMMAND...: refused for exactly this reason. For the container scripts below, which split $route.
+denied='denied() {
+    local message=$1 rc=0
+    shift
+    "$@" >/tmp/denied.out 2>&1 || rc=$?
+    test "$rc" = 75 || { cat /tmp/denied.out >&2; return 1; }
+    grep -Fxq "cursor-guard: $message" /tmp/denied.out || { cat /tmp/denied.out >&2; return 1; }
+}
+held="route held; inspect cursor-guard status"
+'
 # The profile names the path Gas City launches the guard through; the guard refuses any other.
 launched=$entry; [[ $layout != entrypoint ]] || launched=/usr/local/sbin/cursor-agent
 cd "$(dirname "$0")/../.."
@@ -104,7 +116,7 @@ docker exec "$container" bash -euc '
     test "$(grep -c '\''^base = "builtin:cursor"$'\'' /factory/city/city.toml)" -eq 1
     if [[ $3 == claude ]]; then
         # Pin the model and the effort: the built-in Claude provider defaults to effort = max.
-        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
+        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\nargs = [\"--disallowedTools=Agent,Task,Workflow,Skill\"]\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
             "$4" "$5" >> /factory/city/city.toml
         for role in pilot-test-author pilot-implementer; do
             agent=/factory/city/agents/$role/agent.toml
@@ -159,30 +171,28 @@ jq -e --arg cli "$cli" '.class == "cli_exit_failure" and .provider == $cli and .
 snapshot suspended
 if [[ $cli == claude ]]; then
     # Worker arguments of any shape are refused while held, through either entry.
-    docker exec "$container" bash -euc '
+    docker exec "$container" bash -euc "$denied"'
         for guarded in "$2" /opt/factory/pilot-workflow/cursor-guard; do
-            for sub in status models login --resume; do
-                rc=0; "$guarded" "$sub" --model "$3" prompt || rc=$?
-                test "$rc" = 75
-            done
+            denied "usage: cursor-guard status" "$guarded" status $3 prompt
+            for sub in models login --resume; do denied "$held" "$guarded" $3 "$sub" prompt; done
         done
         test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
         test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
         printf "mixed worker arguments denied through both entries; incident unchanged\n"
-    ' _ "$id" "$entry" "$model" > "$evidence/accounts.txt"
+    ' _ "$id" "$entry" "$route" > "$evidence/accounts.txt"
 elif [[ $layout == command ]]; then
     # GC provider command only: no operator PATH shadow or account bypass in the guard.
-    docker exec "$container" bash -euc '
+    docker exec "$container" bash -euc "$denied"'
         test "$(readlink -f "$(command -v cursor-agent)")" = /opt/cursor-agent/cursor-agent
         for sub in status models login; do
             test "$(cursor-agent "$sub")" = "offline-account:$sub"
-            rc=0; /opt/factory/pilot-workflow/cursor-guard "$sub" --model composer-2.5 prompt || rc=$?
-            test "$rc" = 75
         done
+        denied "usage: cursor-guard status" /opt/factory/pilot-workflow/cursor-guard status $2 prompt
+        for sub in models login; do denied "$held" /opt/factory/pilot-workflow/cursor-guard $2 "$sub" prompt; done
         test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
         test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
         printf "account status/models/login reached fixture; mixed worker arguments denied; incident unchanged\n"
-    ' _ "$id" > "$evidence/accounts.txt"
+    ' _ "$id" "$route" > "$evidence/accounts.txt"
 fi
 if [[ $cycle != pause-only ]]; then
     docker restart --timeout 10 "$container" >/dev/null
@@ -198,16 +208,14 @@ if [[ $cycle != pause-only ]]; then
         exit 0
     fi
 fi
-docker exec "$container" bash -euc '
+docker exec "$container" bash -euc "$denied"'
     test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
     jq -e ".city.suspended == true" /factory/city/.gc/runtime/suspension-state.json >/dev/null
     test "$(jq -er .id /factory/city/.gc/runtime/cursor-guard/hold/incident.json)" = "$1"
     test "$(< /factory/provider-error-probe/injected-errors)" = "$3"
     guarded=$5
     [[ $4 != entrypoint ]] || guarded=cursor-agent
-    rc=0
-    "$guarded" --resume fixture-session --model "$6" >/tmp/held.out 2>&1 || rc=$?
-    test "$rc" -eq 75
+    denied "$held" "$guarded" $6 --resume fixture-session
     rc=0
     pilot-run launch "$2" >/tmp/launch-held.out 2>&1 || rc=$?
     test "$rc" -ne 0
@@ -215,7 +223,7 @@ docker exec "$container" bash -euc '
     test "$(wc -l < /factory/provider-error-probe/calls.jsonl)" -eq 1
     test -z "$(find /factory/pilot-runs -path "*/artifacts/*.json" -print)"
     printf "recovery\n" > /factory/provider-error-probe/mode
-' _ "$id" "$run" "$mode" "$layout" "$entry" "$model"
+' _ "$id" "$run" "$mode" "$layout" "$entry" "$route"
 if [[ $construction == cook ]]; then
     # A different prepared run must also be refused, without a launch marker.
     other=$(docker exec "$container" pilot-run prepare)
