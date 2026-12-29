@@ -1,15 +1,36 @@
 #!/bin/bash
 # Build the batch factory image from one commit of this repository, offline.
 #   infra/pilot-profile/v2/build-image.sh TAG [COMMIT]
+#   infra/pilot-profile/v2/build-image.sh --auto TAG [COMMIT]
+#   infra/pilot-profile/v2/build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]
 # It adds whole files from COMMIT (default HEAD) to the pinned Option C image, then checks that
 # the image holds exactly those bytes, root-owned and not writable by workers. Prints the image ID.
+# The image runs composer-pilot-v2. With --auto it runs auto-pilot-v1 instead: the same files
+# and a city that asks Cursor for Auto. With --haiku it runs haiku-pilot-v1 instead: the same files,
+# the guard under a second name, a city that routes the two workers to Claude, and the Claude
+# Code CLI copied from CLAUDE_IMAGE (a local build of the factory-claude target of infra/Dockerfile)
+# and checked against the pin in infra/install-tools.sh.
 set -euo pipefail
 
 base=gascity-factory-option-c:composer-pilot-v1
 base_id=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
 fail() { printf 'build-image: %s\n' "$*" >&2; exit 1; }
 
-[[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh TAG [COMMIT]"
+profile=composer-pilot-v2 claude_image=''
+if [[ ${1:-} == --auto ]]; then
+    [[ $# == 2 || $# == 3 ]] || fail "usage: build-image.sh --auto TAG [COMMIT]"
+    profile=auto-pilot-v1
+    shift
+elif [[ ${1:-} == --haiku ]]; then
+    [[ $# == 3 || $# == 4 ]] || fail "usage: build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]"
+    [[ -n $2 ]] || fail "--haiku needs a CLAUDE_IMAGE"
+    profile=haiku-pilot-v1 claude_image=$2
+    shift 2
+fi
+[[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh [--auto | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
+# An empty TAG is an empty argument, and one that starts with "-" is a second or unknown option.
+[[ -n $1 && $1 != -* && $claude_image != -* ]] ||
+    fail "usage: build-image.sh [--auto | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
 tag=$1
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 commit=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
@@ -23,8 +44,8 @@ trap 'rm -rf -- "$context"' EXIT
 umask 022
 mkdir "$context/source" "$context/factory"
 git -C "$root" archive "$commit" -- infra/experimental/cursor-guard infra/worker-guard.sha256 infra/pilot-workflow \
-    infra/bead_judge infra/planner infra/start-city.sh pilot/.gitignore "$v2" profiles/composer-pilot-v2.json |
-    tar -xf - -C "$context/source"
+    infra/bead_judge infra/planner infra/start-city.sh pilot/.gitignore "$v2" "profiles/$profile.json" \
+    infra/install-tools.sh | tar -xf - -C "$context/source"
 cd "$context/source"
 (cd infra/experimental && grep ' cursor-guard$' ../worker-guard.sha256 | sha256sum -c --quiet -) ||
     fail "cursor-guard does not match infra/worker-guard.sha256"
@@ -56,21 +77,54 @@ for role in pilot-test-author pilot-implementer; do
 done
 # The one active profile. The guard, the validator and pilot-run all read this path.
 install -d -m 0755 "$context/factory/profiles"
-install -m 0644 profiles/composer-pilot-v2.json "$context/factory/profiles/active.json"
+install -m 0644 "profiles/$profile.json" "$context/factory/profiles/active.json"
+dockerfile=Dockerfile added_layers=1
+if [[ $profile == auto-pilot-v1 ]]; then
+    put 0644 city-template "$v2/auto/city.toml"
+    for role in pilot-test-author pilot-implementer cursor-smoke; do
+        put 0644 "city-template/agents/$role" "$v2/auto/agents/$role/agent.toml"
+    done
+fi
+if [[ -n $claude_image ]]; then
+    dockerfile=Dockerfile.haiku added_layers=2
+    # The guard starts Claude only through the path the profile names, and Cursor only through the other.
+    install -m 0755 infra/experimental/cursor-guard "$context/factory/pilot-workflow/claude-guard"
+    put 0644 city-template "$v2/haiku/city.toml"
+    for role in pilot-test-author pilot-implementer; do
+        put 0644 "city-template/agents/$role" "$v2/haiku/agents/$role/agent.toml"
+    done
+    # Gas City writes a Claude worker's skills into the rig, where Git would show them as untracked.
+    printf '\n\n# Skills Gas City writes for a Claude Code worker\n.claude/\n' >> "$context/factory/pilot/.gitignore"
+    # The CLI, by the checksum install-tools.sh pins for the base image's architecture.
+    arch=$(docker image inspect --format '{{.Architecture}}' "$base_id")
+    pin=$(sed -n "/^    $arch)\$/,/^        ;;\$/s/^        claude_sha=\([0-9a-f]\{64\}\)\$/\1/p" infra/install-tools.sh)
+    [[ $pin =~ ^[0-9a-f]{64}$ ]] || fail "infra/install-tools.sh pins no Claude Code checksum for $arch"
+    install -d -m 0755 "$context/claude"
+    source_container=$(docker create --pull never --network none "$claude_image" true) ||
+        fail "no local image $claude_image"
+    docker cp --follow-link "$source_container:/opt/claude/claude" "$context/claude/claude" >/dev/null || copy_failed=1
+    docker rm "$source_container" >/dev/null
+    [[ -z ${copy_failed:-} ]] || fail "$claude_image has no /opt/claude/claude"
+    [[ $(sha256sum < "$context/claude/claude") == "$pin  -" ]] ||
+        fail "/opt/claude/claude in $claude_image is not the pinned Claude Code for $arch"
+    chmod 0755 "$context/claude/claude"
+fi
 [[ $(find infra/bead_judge infra/planner -type f | wc -l) -eq \
    $(find "$context/factory/bead_judge" "$context/factory/planner" -type f | wc -l) ]] ||
     fail "a file of the judging module was not staged"
 
-cp "$v2/Dockerfile" "$context/Dockerfile"
+cp "$v2/$dockerfile" "$context/Dockerfile"
 rm -rf "$context/source"
 cd "$context"
 docker build --quiet --network none --pull=false --build-arg "BASE=$base" \
     --label "io.gascity.source-commit=$commit" -t "$tag" . >/dev/null
 layers() { docker image inspect --format '{{join .RootFS.Layers " "}}' "$1"; }
-[[ $(layers "$tag") == "$(layers "$base_id") "* && $(layers "$tag" | wc -w) -eq $(($(layers "$base_id" | wc -w) + 1)) ]] ||
-    fail "the image is not the pinned image plus one layer"
+[[ $(layers "$tag") == "$(layers "$base_id") "* &&
+   $(layers "$tag" | wc -w) -eq $(($(layers "$base_id" | wc -w) + added_layers)) ]] ||
+    fail "the image is not the pinned image plus $added_layers layer(s)"
 # The image must hold the staged bytes, root-owned and closed to group and others for writing.
 (cd factory && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > installed.sha256
+[[ -z $claude_image ]] || sha256sum claude/claude | sed 's|  claude/claude$|  /opt/claude/claude|' >> installed.sha256
 docker run --rm -i --network none --entrypoint sh "$tag" -ec '
     cd /opt/factory
     cat > /tmp/installed.sha256
@@ -79,6 +133,12 @@ docker run --rm -i --network none --entrypoint sh "$tag" -ec '
         test "$(stat -c "%u %g" "$file")" = "0 0" && test -z "$(find "$file" -perm /022)" ||
             { echo "not root-owned or writable by others: $file" >&2; exit 1; }
     done
-    test ! -e profiles/composer-pilot-v2.json
-' < installed.sha256 || fail "the image does not hold the staged files"
+    test ! -e "profiles/$1.json"
+    # Only the Haiku image holds the Claude CLI, its guard name and its effort.
+    if [ "$1" = haiku-pilot-v1 ]; then
+        test "$CLAUDE_CODE_EFFORT_LEVEL" = low && test "$DISABLE_AUTOUPDATER" = 1
+    else
+        test ! -e /opt/claude && test ! -e pilot-workflow/claude-guard && test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
+    fi
+' _ "$profile" < installed.sha256 || fail "the image does not hold the staged files"
 docker image inspect --format '{{.Id}}' "$tag"

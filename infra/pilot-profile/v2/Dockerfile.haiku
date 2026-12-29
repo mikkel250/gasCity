@@ -1,0 +1,12 @@
+# The Haiku batch factory image: the pinned Option C image plus whole reviewed files and the
+# pinned Claude Code CLI, and nothing else. Build it with build-image.sh --haiku, which checks
+# the base image ID and the CLI's checksum and stages factory/ from one commit.
+ARG BASE
+FROM ${BASE}
+COPY factory/ /opt/factory/
+COPY claude/ /opt/claude/
+# The CLI must not replace itself, and no settings file may raise the effort the profile pins:
+# Claude Code ranks this variable above --effort and its settings.
+ENV DISABLE_AUTOUPDATER=1 CLAUDE_CODE_EFFORT_LEVEL=low
+# Stated, not changed: the base image already runs as this user. The copied files stay root-owned.
+USER factory

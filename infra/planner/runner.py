@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask the pinned planner model for a schema 2 plan and keep it only if preflight accepts it."""
+"""Ask the chosen planner model for a schema 2 plan and keep it only if preflight accepts it."""
 
 import argparse
 from contextlib import contextmanager
@@ -30,10 +30,13 @@ HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
+# The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
+# With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
+PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'haiku-pilot-v1': MODEL}
 # The CLI's init event reports the display name, not the requested slug.
 REPORTED_MODELS = frozenset({'Composer 2.5', MODEL})
 CLI = '/opt/cursor-agent/cursor-agent'
-CLI_ARGUMENTS = ('--print', '--mode', 'ask', '--model', MODEL, '--output-format', 'stream-json', '--trust')
+PROFILE = '/opt/factory/profiles/active.json'
 CONTAINER_UID = 10001
 CONTAINER_HOME = '/home/factory'
 LOGIN_FILE = '.config/cursor/auth.json'
@@ -226,8 +229,12 @@ def mount(*fields):
     return row.getvalue()
 
 
-def container_command(name, image, network, arguments, staging=None, login_volume=None):
-    """Build `docker create` for one CLI call. Without staging, nothing is mounted."""
+def cli_arguments(model):
+    return ('--print', '--mode', 'ask', '--model', model, '--output-format', 'stream-json', '--trust')
+
+
+def container_command(name, image, network, arguments, staging=None, login_volume=None, entrypoint=CLI):
+    """Build `docker create` for one call in the image. Without staging, nothing is mounted."""
     command = [
         'docker', 'create', '--name', name, '--pull', 'never', '--label', f'org.gascity.planner.pid={os.getpid()}',
         '--network', network, '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
@@ -235,9 +242,10 @@ def container_command(name, image, network, arguments, staging=None, login_volum
         '--log-driver', 'none',
         '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
         '--tmpfs', f'{CONTAINER_HOME}:rw,nosuid,nodev,size=256m,uid={CONTAINER_UID},gid={CONTAINER_UID},mode=0700',
-        # Hide the factory files and tools baked into the image.
-        '--tmpfs', '/opt/factory:ro,size=4k', '--tmpfs', '/usr/local/bin:ro,size=4k',
-        '--entrypoint', CLI,
+        # Hide the tools and factory files baked into the image. Only reading the profile needs the latter.
+        *(['--tmpfs', '/opt/factory:ro,size=4k'] if entrypoint == CLI else []),
+        '--tmpfs', '/usr/local/bin:ro,size=4k',
+        '--entrypoint', entrypoint,
     ]
     if staging is not None:
         for source, target in (('checkout', CHECKOUT), ('spec.md', SPEC), ('plan-schema.json', SCHEMA)):
@@ -325,6 +333,30 @@ def cli_version(image, output):
     return version
 
 
+def planner_profile(image, output):
+    """Return the name of the image's active profile and the model its planner asks for."""
+    name = f'gascity-planner-{uuid.uuid4().hex}'
+    path = output / 'profile.json'
+    status = run_container(container_command(name, image, 'none', [PROFILE], entrypoint='/bin/cat'), name, path,
+                           output / 'profile.stderr', 60)
+    try:
+        if status:
+            raise ValueError(f'cannot read {PROFILE}; --image must be a batch factory image')
+        profile = json.loads(path.read_bytes(), object_pairs_hook=preflight.unique_json_object)
+        if not isinstance(profile, dict) or not isinstance(profile.get('name'), str) or not profile['name']:
+            raise ValueError('the profile has no name')
+        planner = profile.get('planner')
+        model = planner.get('model') if isinstance(planner, dict) else None
+        approved = PLANNER_MODELS.get(profile['name'])
+        if approved is None:
+            raise ValueError(f'profile {profile["name"]!r:.80} is not one of {", ".join(PLANNER_MODELS)}')
+        if model != approved:
+            raise ValueError(f'profile {profile["name"]} names planner model {model!r:.80}, not {approved}')
+    except (ValueError, RecursionError) as exc:
+        raise Refused('invalid_profile', str(exc)) from None
+    return profile['name'], model
+
+
 def token_counts(usage):
     if not isinstance(usage, dict):
         return None
@@ -356,17 +388,20 @@ def read_stream(data):
     return seen
 
 
-def judge_call(stream, status):
+def judge_call(stream, status, model):
     """Return the model's answer, or refuse a call that cannot be trusted. None of these is retried."""
     models = stream['models']
-    if models and (len(set(map(repr, models))) > 1 or not isinstance(models[0], str)
-                   or models[0] not in REPORTED_MODELS):
-        raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {MODEL}')
+    if len(set(map(repr, models))) > 1:
+        raise Refused('model_mismatch', f'the CLI reported several models: {models!r:.200}')
+    if models and (not isinstance(models[0], str) or not models[0].strip()
+                   or (model != 'auto' and models[0] not in REPORTED_MODELS)):
+        raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {model}')
     if status:
         raise Refused('cli_failed', f'the CLI exited with status {status}')
     if not models:
         raise Refused('model_mismatch', 'the CLI reported no model')
-    if set(stream['api_key_sources']) != {'login'}:
+    # One source per init event, and there is one or `models` would be empty. The CLI may report any JSON type.
+    if any(source != 'login' for source in stream['api_key_sources']):
         raise Refused('api_key_route', 'the CLI did not use the saved subscription login')
     result = stream['result']
     if result is None or result.get('subtype') != 'success' or result.get('is_error') is not False:
@@ -376,11 +411,11 @@ def judge_call(stream, status):
     return stream['text']
 
 
-def ask(args, staging, sealed, number, prompt, attempt):
+def ask(args, staging, sealed, model, number, prompt, attempt):
     """Make one CLI call in a disposable container and return the model's answer."""
     name = f'gascity-planner-{uuid.uuid4().hex}'
     stream_path = args.output / f'attempt-{number}.stream.jsonl'
-    command = container_command(name, args.image, args.network, [*CLI_ARGUMENTS, prompt], staging,
+    command = container_command(name, args.image, args.network, [*cli_arguments(model), prompt], staging,
                                 args.login_volume)
     started = time.monotonic()
     try:
@@ -402,7 +437,7 @@ def ask(args, staging, sealed, number, prompt, attempt):
     attempt['exit_status'] = status
     if tree_digest(staging) != sealed:
         raise Refused('checkout_modified', 'the mounted checkout, spec or schema changed during the call')
-    return judge_call(stream, status)
+    return judge_call(stream, status, model)
 
 
 def fill_plan(answer, spec_sha256, base_commit):
@@ -447,6 +482,8 @@ def run(args, record):
         if len(prompt.encode('utf-8')) > PROMPT_LIMIT:
             raise Refused('prompt_too_large', f'the prompt exceeds {PROMPT_LIMIT} bytes')
         sealed = tree_digest(staging)
+        record['profile'], model = planner_profile(args.image, args.output)
+        record['requested_model'] = model
         record['cli_version'] = cli_version(args.image, args.output)
         error = None
         for number in (1, 2):
@@ -455,7 +492,7 @@ def run(args, record):
             record['attempts'].append(attempt)
             (args.output / f'attempt-{number}.prompt.txt').write_text(text, encoding='utf-8')
             try:
-                answer = ask(args, staging, sealed, number, text, attempt)
+                answer = ask(args, staging, sealed, model, number, text, attempt)
             except Refused as exc:
                 attempt['outcome'] = exc.reason
                 raise
@@ -539,7 +576,7 @@ def main(argv=None):
 def plan_and_record(args):
     """Run the planner, write planner-run.json whatever happened and return the exit status."""
     record = {
-        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'requested_model': MODEL,
+        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'profile': None, 'requested_model': None,
         'image': args.image, 'network': args.network, 'cli_version': None, 'base_commit': args.base_commit,
         'spec_sha256': None, 'limits': None, 'timeout_seconds': args.timeout_seconds, 'plan': None,
         'plan_sha256': None, 'warnings': [], 'attempts': [], 'tokens': None, 'duration_ms': None,

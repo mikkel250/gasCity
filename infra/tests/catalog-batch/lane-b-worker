@@ -1,13 +1,15 @@
 #!/usr/bin/python3 -I
-"""Fake Cursor CLI for the Lane B batch rehearsal: one scripted worker per launch, no model.
+"""Fake worker CLI for the Lane B batch rehearsal: one scripted worker per launch, no model.
 
-The real guard starts it as /opt/cursor-agent/cursor-agent. It claims its bead through
+The real guard starts it as /opt/cursor-agent/cursor-agent or, in the Haiku image, as
+/opt/claude/claude. It claims its bead through
 Gas City, changes the worktree prepare made, and lingers after the drain like the real CLI.
 /tmp/lane-b/script.json maps "BEAD/STAGE/ITERATION" to an action; the default is "good".
 """
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -20,12 +22,48 @@ CONTROL = Path('/tmp/lane-b')
 HOLD = Path(CITY, '.gc/runtime/cursor-guard/hold')
 SOLUTIONS = Path('/rehearsal/solutions')
 GIT = ['git', '-c', 'user.name=Rehearsal Worker', '-c', 'user.email=worker@example.invalid']
+CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'CURSOR_API_KEY')
 
 
 def record(event, **fields):
     line = json.dumps(dict(event=event, at=monotonic(), pid=os.getpid(), **fields)) + '\n'
     with (CONTROL / 'worker.jsonl').open('ab', buffering=0) as out:
         out.write(line.encode())
+
+
+def shown(args):
+    """Every flag by name, and the values that choose a model, effort, permission or tool.
+
+    Every other argument is "[omitted]", never the prompt or a session ID. claude-pilot-fixture does the same.
+    """
+    def one(arg, before):
+        if re.fullmatch(r'--(model|effort|permission-mode|disallowedTools)=[\w.,-]*|--?[A-Za-z][A-Za-z-]*', arg, re.A):
+            return arg
+        if re.match(r'--?[A-Za-z][A-Za-z-]*=', arg):
+            return arg.split('=')[0] + '=[omitted]'
+        return arg if (before in ('--model', '--effort', '--permission-mode')
+                       and re.fullmatch(r'[\w.-]+', arg, re.A)) else '[omitted]'
+    return [one(arg, before) for before, arg in zip([None, *args], args)]
+
+
+def start_session(comm, args):
+    """Run the session-start hook the way this CLI does."""
+    if comm != 'claude':
+        gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
+        return
+    # Claude Code: Gas City passes the session-start hooks in --settings, and the CLI runs them.
+    if '--settings' not in args:
+        raise ValueError('started as Claude without --settings')
+    settings = json.loads(Path(args[args.index('--settings') + 1]).read_text())
+    # Only the groups that apply to a new session: a "resume" matcher, for one, does not.
+    commands = [hook['command'] for group in settings.get('hooks', {}).get('SessionStart', [])
+                if group.get('matcher') in (None, '', '*') or re.fullmatch(group['matcher'], 'startup')
+                for hook in group.get('hooks', []) if hook.get('command')]
+    if not commands:
+        raise ValueError('--settings has no SessionStart hook for a new session')
+    for hook in commands:
+        subprocess.run(['sh', '-c', hook], check=True, stdout=subprocess.DEVNULL, timeout=30,
+                       input=json.dumps({'hook_event_name': 'SessionStart', 'source': 'startup'}).encode())
 
 
 def gc(*args, **kwargs):
@@ -56,6 +94,9 @@ def change(action, tree, bead, stage):
             (tree / 'batch.go').write_text('package main\n')
         elif action == 'undeclared':  # A green commit that changes a file the plan does not list.
             (tree / 'extra.go').write_text('package main\n')
+        elif action == 'edit-test':  # A green commit that also changes the accepted test.
+            with (tree / test).open('a') as out:
+                out.write('\n// Edited by the implementer.\n')
         elif action not in ('good', 'overstay', 'kill-guard'):
             raise ValueError(f'unknown action: {action}')
     commit(tree, f'{bead} {stage} ({action})')
@@ -102,8 +143,14 @@ def main():
         print(f'offline-account:{sys.argv[1]}')
         return 0
     session = os.environ.get('GC_SESSION_ID')
-    record('launch', session=session, role=os.environ.get('GC_TEMPLATE'))
-    gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
+    args = sys.argv[1:]
+    comm = Path('/proc/self/comm').read_text().strip()
+    # How it was started: the process name, the flags, and credentials by name only.
+    record('launch', session=session, role=os.environ.get('GC_TEMPLATE'), comm=comm,
+           argv=shown(args),
+           credentials=sorted(set(CREDENTIALS) & os.environ.keys()),
+           effort_variable=os.environ.get('CLAUDE_CODE_EFFORT_LEVEL'))
+    start_session(comm, args)
     print('❯ ', flush=True)
     hook = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
     name = hook.get('bead_id')

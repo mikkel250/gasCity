@@ -80,7 +80,7 @@ FAR_RESET_SECONDS = 6 * 3600
 STALE_STOP_SECONDS = 15 * 60
 # How far the guard's clock in the container may run ahead of this host's.
 CLOCK_SKEW_SECONDS = 60
-# How long after recording a stop the guard may still be stopping its workers. Its own limit is 1.5 seconds.
+# How long after recording a stop the guard may still be stopping its workers. Its own limit is 8 seconds.
 LATCH_SETTLE_SECONDS = 60
 # How long `gc reload` may take. Its own limit is 5 minutes, which is when the next pass is due.
 RELOAD_TIMEOUT_SECONDS = 60

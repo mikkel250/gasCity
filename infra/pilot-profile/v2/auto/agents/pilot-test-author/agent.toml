@@ -1,0 +1,8 @@
+description = "Write only the test for one pilot bead"
+provider = "cursor"
+work_dir = "/factory/pilot-seats/test-author"
+wake_mode = "fresh"
+sleep_after_idle = "2m"
+
+[option_defaults]
+model = "auto"

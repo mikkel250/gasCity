@@ -105,7 +105,7 @@ manifests: [clean](../tests/pilot-telemetry/clean.json),
 | `run_id`, `workflow_id`, `profile` | Factory run, native workflow and profile IDs. The profile sets the quota provider: `haiku-pilot-v1` is Claude, any other is Cursor. |
 | `config_sha256`, `plan_sha256`, `spec_sha256`, `base_commit` | Recorded config digest, accepted plan and spec digests, and trusted base commit. Digests are 64 lowercase hex characters; Git commits are 40. |
 | `tool_versions` | Nonblank version strings keyed by tool, including `gas_city` and `cursor_agent` (Cursor) or `claude_code` (Claude). Record the skill revision here if applicable. |
-| `requested_models` | Exact requested slugs keyed by `red` and `green`, not inferred served models. `composer-pilot-v1` requires `composer-2.5` and `haiku-pilot-v1` requires `claude-haiku-5-5` for both. |
+| `requested_models` | Exact requested slugs keyed by `red` and `green`, not inferred served models. `composer-pilot-v1` and `composer-pilot-v2` require `composer-2.5`, `auto-pilot-v1` requires `auto` and `haiku-pilot-v1` requires `claude-haiku-5-5`, each for both. |
 | `beads` | All plan bead IDs in dispatch order, without duplicates, including beads not reached. |
 | `ledger` | Array of judged attempts in order; see below. Empty if no verdict was recorded. |
 | `outcome`, `block_reason` | `complete` for a batch with all gates passed (`block_reason: null`), or `blocked` with a nonblank reason (including a hold after gates finished). |

@@ -218,6 +218,19 @@ class BatchTelemetryTest(unittest.TestCase):
         data['requested_models']['green'] = 'claude-haiku-5-5'
         self.refusal(self.cli('validate', self.save(data)), 'requested_models disagree with the profile')
 
+    def test_validate_accepts_composer_v2_and_auto_profile_pins(self):
+        for profile, model, other in (('composer-pilot-v2', 'composer-2.5', 'auto'),
+                                      ('auto-pilot-v1', 'auto', 'composer-2.5')):
+            data = json.loads(self.clean.read_text())
+            data['profile'] = profile
+            for row in data['ledger']:
+                row['profile'] = profile
+            data['requested_models'] = dict.fromkeys(data['requested_models'], model)
+            with self.subTest(profile=profile):
+                self.assertEqual(self.success('validate', self.save(data)), '')
+                data['requested_models']['green'] = other
+                self.refusal(self.cli('validate', self.save(data)), 'requested_models disagree with the profile')
+
     def test_validate_refuses_provider_profile_and_usage_mismatches(self):
         cursor = json.loads(self.clean.read_text())
         haiku = self.haiku_manifest()

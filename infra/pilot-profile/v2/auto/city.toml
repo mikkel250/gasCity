@@ -1,0 +1,13 @@
+[workspace]
+name = "first-factory"
+# One model session plus the deterministic Formula v2 dispatcher.
+max_active_sessions = 2
+
+# The workers and the manual cursor-smoke probe of auto-pilot-v1. Cursor picks the model.
+[providers.cursor]
+command = "/opt/factory/pilot-workflow/cursor-guard"
+base = "builtin:cursor"
+option_defaults = { model = "auto" }
+
+[orders]
+skip = ["mol-dog-stale-db"]

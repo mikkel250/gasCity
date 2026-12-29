@@ -46,6 +46,9 @@ gc_test() { docker exec -w /factory/city "$cid" timeout -k 2 55 gc "$@"; }
 x curl -fsS --retry 90 --retry-all-errors --retry-max-time 120 --retry-delay 1 --max-time 2 \
     http://127.0.0.1:8372/v0/city/first-factory/status -o /dev/null 2>/dev/null
 city=/factory/city; p=/opt/factory/pilot-workflow; probe=/factory/guard-lifecycle
+# What the guard requires of every launch. No value has a space: the container scripts split the joined list.
+route_args=(-f --trust --model "$model")
+[[ $cli != claude ]] || route_args=("--disallowedTools=Agent,Task,Workflow,Skill" --effort low --model "$model")
 g=$p/$cli-guard; smoke=$city/agents/cursor-smoke/agent.toml
 route() { gc_test config explain --provider "${1:-cursor}" --json | jq -ec '.resolved | {command,resume_flag,resume_style,process_names}'; }
 identity_files() {
@@ -84,7 +87,7 @@ if [[ $cli == claude ]]; then
     # Only in this disposable city: a guarded Claude provider with the model and effort
     # pinned (the built-in default is effort = max), and the manual probe agent moved to it.
     x bash -euc '
-        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
+        printf "\n[providers.claude]\nbase = \"builtin:claude\"\ncommand = \"%s\"\nargs = [\"--disallowedTools=Agent,Task,Workflow,Skill\"]\n[providers.claude.option_defaults]\nmodel = \"%s\"\neffort = \"low\"\n" \
             "$1" "$2" >> /factory/city/city.toml
         test "$(grep -c -e '\''^provider = "cursor"$'\'' -e '\''^model = "composer-2.5"$'\'' "$3")" = 2
         sed -i -e '\''s/^provider = "cursor"$/provider = "claude"/'\'' -e "s/^model = \"composer-2.5\"\$/model = \"$2\"/" "$3"
@@ -157,13 +160,13 @@ worker_proxy_test() {
         gone() { if same "$1"; then echo "$name: $1 survived" >&2; exit 1; fi; }
         record() { jq -ce --arg case "$case" "select(.case == \$case)" "$probe/proxies.jsonl" > "$probe/$case.json" 2>/dev/null; }
         if [[ $case == exit-0 ]]; then
-            rc=0; timeout --preserve-status 45 "$guard" fixture-worker-proxy "$case" || rc=$?
+            rc=0; timeout --preserve-status 45 "$guard" $7 fixture-worker-proxy "$case" || rc=$?
             record; test "$rc" = 124; gone proxy; gone server
             "$guard" status | jq -e ".class == \"worker_wall_time_exceeded\" and .exit_code == 124 and
                 .cli_exit_code == 0 and .reaped_all == true and .guard == \"hold\""
             test ! -e "$state/inflight"
         else
-            "$guard" fixture-worker-proxy "$case" & pid=$!
+            "$guard" $7 fixture-worker-proxy "$case" & pid=$!
             until record; do
                 kill -0 "$pid"; (( SECONDS < 40 )) || { kill "$pid"; exit 1; }; sleep .1
             done
@@ -176,7 +179,7 @@ worker_proxy_test() {
             test ! -e "$state/inflight"; test ! -e "$state/hold"
         fi
         echo "PASS $name"
-    ' _ "$p" "$probe" "$city" "$1" "$2" "$g" | tee -a "$d/worker-proxy-tests.txt"
+    ' _ "$p" "$probe" "$city" "$1" "$2" "$g" "${route_args[*]}" | tee -a "$d/worker-proxy-tests.txt"
 }
 n=1; expected=2
 if [[ $mode == settled ]]; then
@@ -187,11 +190,11 @@ if [[ $mode == settled ]]; then
         pkill -KILL -f "$proxy"
         pkill -KILL -f "$server" || true
         ! pgrep -f "$proxy" || exit 1
-        timeout 25 "$1" fixture-cold-proxy
+        timeout 25 "$1" $4 fixture-cold-proxy
         test "$(pgrep -P 1 -f "$proxy")" = "$(cat "$2/warm-proxy")"
         test ! -e "$3/.gc/runtime/cursor-guard/hold"
         test ! -e "$3/.gc/runtime/cursor-guard/inflight"
-    ' _ "$g" "$probe" "$city"
+    ' _ "$g" "$probe" "$city" "${route_args[*]}"
     worker_proxy_test replacement_proxy_killed_on_stop replacement
     worker_proxy_test detached_proxy_imitator_killed_on_stop imitator
     # Known residual, not desired behavior: a successful CLI still ends in a hold.
@@ -202,12 +205,12 @@ if [[ $mode == settled ]]; then
     x "$g" clear "$(jq -er .id "$d/false-hold.json")" --reason 'false-hold test complete; no work left' > "$d/false-hold-ack.txt"
     x bash -euc '
         rm "$2/warm-proxy"
-        timeout 25 "$1" fixture-cold-proxy
+        timeout 25 "$1" $4 fixture-cold-proxy
         test "$(pgrep -P 1 -f "^/usr/local/bin/bd db-proxy-child --root /factory/pilot/\.beads/dolt ")" = "$(cat "$2/warm-proxy")"
         test ! -e "$3/.gc/runtime/cursor-guard/hold"
         test ! -e "$3/.gc/runtime/cursor-guard/inflight"
         echo "PASS launch_after_clear_warms_shared_proxy"
-    ' _ "$g" "$probe" "$city" | tee -a "$d/worker-proxy-tests.txt"
+    ' _ "$g" "$probe" "$city" "${route_args[*]}" | tee -a "$d/worker-proxy-tests.txt"
     # First-use comparison: let native GC materialize its own hook in the
     # scratch workdir. Never invent a hook or warm a real account this way.
     gc_test resume --json > "$d/calibration-resume.json"
@@ -240,7 +243,7 @@ if [[ $mode == held-wake ]]; then
     expected=1
     # Fault injection only in this no-network fixture. A native wake must not
     # bypass the latch even if the operator resumes GC before acknowledging it.
-    rc=0; x "$g" --model "$model" fixture-inject-quota || rc=$?
+    rc=0; x "$g" "${route_args[@]}" fixture-inject-quota || rc=$?
     test "$rc" = 1; x jq -es 'length == 1' "$probe/injected.jsonl" >/dev/null
     x "$g" status > "$d/injected-incident.json"
     token=$(jq -er --arg cli "$cli" 'select(.exit_code == 1 and .provider == $cli) | .id' "$d/injected-incident.json")

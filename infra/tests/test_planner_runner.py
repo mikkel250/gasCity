@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
@@ -33,7 +34,7 @@ QUESTION = {'requirements': ['R5'], 'question': 'Which stream reports a failed w
 # Stands in for the docker client. It logs each request and plays the container's part; it runs nothing.
 # script.json may set stdout, sleep and exit for the model call, create_sleep and rm_sleep for its container,
 # inspect to change its reported state, model_rm_exit to fail only its removal, and rm_exit with rm_stderr for
-# every removal. Log lines are "request kind name", where kind is version or model.
+# every removal. Log lines are "request kind name", where kind is profile, version or model.
 STUB_DOCKER = r'''
 import json
 import os
@@ -53,13 +54,16 @@ def log(text):
 
 if verb == 'create':
     name = sys.argv[sys.argv.index('--name') + 1]
-    (state / name).write_text('version' if sys.argv[-1] == '--version' else 'model', encoding='utf-8')
+    called = {'--version': 'version', '/opt/factory/profiles/active.json': 'profile'}.get(sys.argv[-1], 'model')
+    (state / name).write_text(called, encoding='utf-8')
 kind = (state / name).read_text(encoding='utf-8')
 model = script if kind == 'model' else {}
 log(f'{verb} {kind} {name}')
 if verb == 'create':
     time.sleep(model.get('create_sleep', 0))
     log(f'created {kind} {name}')
+elif verb == 'start' and kind == 'profile':
+    print('{"name": "composer-pilot-v2", "planner": {"model": "composer-2.5"}}')
 elif verb == 'start' and kind == 'version':
     print('stub-docker')
 elif verb == 'start':
@@ -139,6 +143,10 @@ def stream(text, *, model='Composer 2.5', source='login', preamble=None, usage=U
     return ''.join(json.dumps(event) + '\n' for event in events).encode('utf-8')
 
 
+def profile_text(name):
+    return (ROOT / 'profiles' / f'{name}.json').read_bytes()
+
+
 def create_options(name, network):
     """Every `docker create` option the runner passes before the mounts. A weaker value must fail a test."""
     return ['docker', 'create', '--name', name, '--pull', 'never', '--label', f'org.gascity.planner.pid={os.getpid()}',
@@ -159,6 +167,8 @@ class PlannerRunnerTests(unittest.TestCase):
         self.head = seed_repo(self.repo)
         self.output = self.work / 'output'
         self.commands, self.staged, self.modes = [], [], []
+        # What the image's active profile holds, and the exit status of reading it.
+        self.profile, self.profile_status = profile_text('composer-pilot-v2'), 0
 
     def plan(self, streams, *extra, spec=SPEC, effect=None, repo=None, head=None):
         """Run the runner in-process. Each model call gets the next canned stream."""
@@ -167,6 +177,9 @@ class PlannerRunnerTests(unittest.TestCase):
         def run_container(command, name, stdout_path, stderr_path, timeout):
             self.commands.append(command)
             stderr_path.write_bytes(b'')
+            if command[-1] == runner.PROFILE:
+                stdout_path.write_bytes(self.profile)
+                return self.profile_status
             if command[-1] == '--version':
                 stdout_path.write_text('offline-test\n', encoding='utf-8')
                 return 0
@@ -191,7 +204,7 @@ class PlannerRunnerTests(unittest.TestCase):
     def test_accepts_the_last_message_and_records_the_call(self):
         status, record = self.plan([stream(json.dumps(catalog_plan()), preamble='I will read main.go first.')])
         self.assertEqual((status, record['outcome'], record['reason']), (0, 'ready', None))
-        self.assertEqual(record['requested_model'], 'composer-2.5')
+        self.assertEqual((record['profile'], record['requested_model']), ('composer-pilot-v2', 'composer-2.5'))
         self.assertEqual(record['cli_version'], 'offline-test')
         self.assertEqual(record['limits'], {'min_beads': 5, 'max_beads': 8})
         self.assertEqual(record['tokens'], USAGE)
@@ -208,6 +221,113 @@ class PlannerRunnerTests(unittest.TestCase):
                                  capture_output=True, text=True, check=False, timeout=120)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_the_active_profile_names_the_requested_model(self):
+        good = json.dumps(catalog_plan())
+        for name, model, reported in (('composer-pilot-v2', 'composer-2.5', 'Composer 2.5'),
+                                      ('haiku-pilot-v1', 'composer-2.5', 'Composer 2.5'),
+                                      ('auto-pilot-v1', 'auto', 'Auto')):
+            with self.subTest(name):
+                shutil.rmtree(self.output, ignore_errors=True)
+                self.commands.clear()
+                self.profile = profile_text(name)
+                status, record = self.plan([stream(good, model=reported)])
+                self.assertEqual((status, record['profile'], record['requested_model']), (0, name, model))
+                call = self.commands[-1]
+                self.assertEqual(call[call.index('--model') + 1], model)
+
+    def test_the_planner_models_are_the_ones_the_profile_validator_approves(self):
+        validator = runpy.run_path(str(ROOT / 'infra/pilot-profile/v2/validate-profile.py'))
+        self.assertEqual(runner.PLANNER_MODELS, validator['PLANNER_MODELS'])
+        self.assertEqual(runner.PLANNER_MODELS.keys(), validator['ROUTES'].keys())
+
+    def test_profile_is_read_without_mounts_network_or_the_factory_tmpfs(self):
+        status, _ = self.plan([stream(json.dumps(catalog_plan()))])
+        self.assertEqual(status, 0)
+        read, version = self.commands[:2]
+        self.assertEqual(version[-1], '--version')
+        expected = create_options(read[3], 'none')
+        factory = expected.index('/opt/factory:ro,size=4k')
+        del expected[factory - 1:factory + 1]  # The `--tmpfs` flag and its value.
+        expected[-1] = '/bin/cat'
+        self.assertEqual(read, [*expected, IMAGE, '/opt/factory/profiles/active.json'])
+
+    def test_unreadable_profile_or_other_model_is_refused_before_any_model_call(self):
+        def planner(model, name='x'):
+            return json.dumps({'name': name, 'planner': {'model': model}}).encode()
+
+        for case, profile, status_of_read in (
+            ('cannot be read', b'', 1),
+            ('valid text but the read failed', profile_text('auto-pilot-v1'), 1),
+            ('no planner field', profile_text('composer-pilot-v1'), 0),
+            ('not JSON', b'{', 0),
+            ('not an object', b'[]', 0),
+            ('no name', b'{"planner": {"model": "auto"}}', 0),
+            ('duplicate key', b'{"name": "x", "planner": {"model": "auto", "model": "composer-2.5"}}', 0),
+            ('planner is not an object', b'{"name": "x", "planner": null}', 0),
+            ('planner without a model', b'{"name": "x", "planner": {}}', 0),
+            ('premium model', planner('composer-2.5-fast'), 0),
+            ('unknown model', planner('gpt-6.2-sol'), 0),
+            ('other spelling', planner('Auto'), 0),
+            ('model is not text', planner(['auto']), 0),
+            ('unknown profile with an allowed model', planner('composer-2.5'), 0),
+            ('Composer profile that plans on Auto', planner('auto', 'composer-pilot-v2'), 0),
+            ('Haiku profile that plans on Auto', planner('auto', 'haiku-pilot-v1'), 0),
+            ('Auto profile that plans on Composer', planner('composer-2.5', 'auto-pilot-v1'), 0),
+        ):
+            with self.subTest(case):
+                shutil.rmtree(self.output, ignore_errors=True)
+                self.commands.clear()
+                self.profile, self.profile_status = profile, status_of_read
+                status, record = self.plan([])
+                self.assertEqual((status, record['reason'], record['requested_model'], record['attempts']),
+                                 (2, 'invalid_profile', None, []))
+                self.assertEqual([command[-1] for command in self.commands], [runner.PROFILE])
+                if status_of_read:
+                    self.assertIn('--image must be a batch factory image', record['detail'])
+
+    def test_auto_accepts_any_one_reported_name(self):
+        good = json.dumps(catalog_plan())
+        self.profile = profile_text('auto-pilot-v1')
+        for reported in ('Auto', 'Composer 2.5', 'A model nobody listed'):
+            with self.subTest(reported):
+                shutil.rmtree(self.output, ignore_errors=True)
+                status, record = self.plan([stream(good, model=reported)])
+                self.assertEqual((status, record['outcome']), (0, 'ready'))
+                self.assertEqual(record['attempts'][0]['reported_model'], reported)
+        shutil.rmtree(self.output)
+        # The same name twice is still one name.
+        init = stream(good, model='Auto').splitlines(keepends=True)[0]
+        status, record = self.plan([init + stream(good, model='Auto')])
+        self.assertEqual((status, record['outcome']), (0, 'ready'))
+
+    def test_auto_refuses_no_name_several_names_and_an_api_key(self):
+        good = json.dumps(catalog_plan())
+        self.profile = profile_text('auto-pilot-v1')
+        for name, first, reason in (
+            ('no model', stream(good, model=None), 'model_mismatch'),
+            ('empty name', stream(good, model=''), 'model_mismatch'),
+            ('blank name', stream(good, model='  '), 'model_mismatch'),
+            ('model is not text', stream(good, model={'id': 'auto'}), 'model_mismatch'),
+            ('no init event', b''.join(stream(good).splitlines(keepends=True)[1:]), 'model_mismatch'),
+            ('two names', stream(good, model='Auto') + stream(good, model='Composer 2.5'), 'model_mismatch'),
+            ('API key', stream(good, model='Auto', source='env'), 'api_key_route'),
+        ):
+            with self.subTest(name):
+                shutil.rmtree(self.output, ignore_errors=True)
+                status, record = self.plan([first, stream(good)])
+                self.assertEqual((status, record['reason'], len(record['attempts'])), (2, reason, 1))
+                self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_composer_profile_stays_strict_about_the_reported_name(self):
+        status, record = self.plan([stream(json.dumps(catalog_plan()), model='Auto')])
+        self.assertEqual((status, record['reason'], record['requested_model']), (2, 'model_mismatch', 'composer-2.5'))
+
+    def test_the_operator_cannot_name_a_model(self):
+        with self.assertRaises(SystemExit) as stopped:
+            self.plan([], '--model', 'auto')
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(self.commands, [])
+
     def test_container_gets_only_the_export_spec_schema_and_login(self):
         status, _ = self.plan([stream(json.dumps(catalog_plan()))])
         self.assertEqual(status, 0)
@@ -215,7 +335,7 @@ class PlannerRunnerTests(unittest.TestCase):
                                         'plan-schema.json', 'spec.md']])
         # The container user reads the export; other host users are stopped at the staging directory.
         self.assertEqual(self.modes, [[0o700, 0o755]])
-        version, call = self.commands
+        _, version, call = self.commands
         # The version check has no mounts and no network. Both calls are compared whole, so a dropped or
         # weakened option, or an added one such as --cap-add or --privileged, fails here.
         self.assertRegex(version[3], r'^gascity-planner-[0-9a-f]{32}$')
@@ -361,6 +481,9 @@ class PlannerRunnerTests(unittest.TestCase):
             ('two models', stream(good, model='GPT-6.2 Sol') + stream(good), 'model_mismatch'),
             ('model is not text', stream(good, model={'id': 'composer-2.5'}), 'model_mismatch'),
             ('API key', stream(good, source='env'), 'api_key_route'),
+            *((f'key source {source!r}', stream(good, source=source), 'api_key_route')
+              for source in ({'type': 'login'}, ['login'], [], {}, None, True, 1, '', 'Login', 'login ')),
+            ('a second key source', stream(good) + stream(good, source=['login']), 'api_key_route'),
             ('no result', no_result, 'no_result'),
             # A provider failure can arrive as a result event with exit status 0.
             ('error result', stream(good, is_error=True), 'no_result'),
@@ -781,7 +904,7 @@ class PlannerRunnerStubDockerTests(unittest.TestCase):
         def start(command, **options):
             if command[:2] == ['docker', 'start']:
                 started.append(command)
-                if len(started) == 2:  # The first start is the version check.
+                if len(started) == 3:  # The first two starts are the profile read and the version check.
                     return Exited(options['stdout'])
             return popen(command, **options)
 
@@ -819,30 +942,38 @@ class PlannerRunnerStubDockerTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('PLANNER_RUNNER_DOCKER') == '1', 'opt-in Docker scenarios')
 class PlannerRunnerDockerTests(unittest.TestCase):
-    """The eight acceptance scenarios, with the fake CLI in real containers and the network off."""
+    """The acceptance scenarios, with the fake CLI in real containers and the network off."""
 
     @classmethod
     def setUpClass(cls):
-        cls.tag = f'gascity-planner-fixture:{uuid.uuid4().hex}'
-        cls.addClassCleanup(subprocess.run, ['docker', 'image', 'rm', '-f', cls.tag], capture_output=True,
-                            timeout=120, check=False)
-        # Baked-in copies stand in for the factory files and tools the runner must hide.
-        dockerfile = (f'FROM {GO_IMAGE}\n'
-                      'COPY --chmod=755 cursor-agent /opt/cursor-agent/cursor-agent\n'
-                      'COPY cursor-agent /opt/factory/baked-file\n'
-                      'COPY --chmod=755 cursor-agent /usr/local/bin/baked-tool\n')
-        with tempfile.TemporaryDirectory() as context:
-            shutil.copyfile(FIXTURE, Path(context) / 'cursor-agent')
-            subprocess.run(['docker', 'build', '--quiet', '--pull=false', '--network', 'none', '--tag', cls.tag,
-                            '--file', '-', context], input=dockerfile.encode('ascii'), check=True,
-                           capture_output=True, timeout=180)
-        cls.image = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', cls.tag],
-                                            text=True, timeout=60).strip()
+        cls.image = cls.build_image('composer-pilot-v2')
+        cls.auto_image = cls.build_image('auto-pilot-v1')
         # Docker assigns the volume ID, so no argument can select an existing volume. Tests don't delete
         # volumes: this one holds only the fake CLI's script and is left for the operator.
         cls.volume = subprocess.check_output(['docker', 'volume', 'create'], text=True, timeout=60).strip()
         cls.addClassCleanup(print, f'Retained rehearsal volume: home={cls.volume} (see docs/OPERATOR_POLICY.md'
                             '#back-up-retained-rehearsal-volumes before deletion)', file=sys.stderr)
+
+    @classmethod
+    def build_image(cls, profile):
+        """Build a throwaway image whose active profile is the named one and return its ID."""
+        tag = f'gascity-planner-fixture:{uuid.uuid4().hex}'
+        cls.addClassCleanup(subprocess.run, ['docker', 'image', 'rm', '-f', tag], capture_output=True,
+                            timeout=120, check=False)
+        # Baked-in copies stand in for the factory files and tools the runner must hide.
+        dockerfile = (f'FROM {GO_IMAGE}\n'
+                      'COPY --chmod=755 cursor-agent /opt/cursor-agent/cursor-agent\n'
+                      'COPY cursor-agent /opt/factory/baked-file\n'
+                      'COPY --chmod=755 active.json /opt/factory/profiles/active.json\n'
+                      'COPY --chmod=755 cursor-agent /usr/local/bin/baked-tool\n')
+        with tempfile.TemporaryDirectory() as context:
+            shutil.copyfile(FIXTURE, Path(context) / 'cursor-agent')
+            (Path(context) / 'active.json').write_bytes(profile_text(profile))
+            subprocess.run(['docker', 'build', '--quiet', '--pull=false', '--network', 'none', '--tag', tag,
+                            '--file', '-', context], input=dockerfile.encode('ascii'), check=True,
+                           capture_output=True, timeout=180)
+        return subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Id}}', tag],
+                                       text=True, timeout=60).strip()
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -850,7 +981,7 @@ class PlannerRunnerDockerTests(unittest.TestCase):
         self.head = seed_repo(self.repo)
         self.output = self.work / 'output'
 
-    def plan(self, *steps, timeout=60):
+    def plan(self, *steps, timeout=60, image=None):
         """Store the fake's script as the login file, run the runner and return its status, record and PID."""
         store = ('mkdir -p /home/.config/cursor && cat > /home/.config/cursor/auth.json && '
                  'chown -R 10001:10001 /home && chmod 600 /home/.config/cursor/auth.json')
@@ -860,7 +991,7 @@ class PlannerRunnerDockerTests(unittest.TestCase):
                        capture_output=True, timeout=120)
         child = subprocess.Popen(
             [sys.executable, '-B', str(RUNNER), '--repo', str(self.repo), '--base-commit', self.head,
-             '--spec', str(SPEC), '--image', self.image, '--login-volume', self.volume, '--output', str(self.output),
+             '--spec', str(SPEC), '--image', image or self.image, '--login-volume', self.volume, '--output', str(self.output),
              '--network', 'none', '--timeout-seconds', str(timeout)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         stdout, stderr = child.communicate(timeout=200)
@@ -912,6 +1043,14 @@ class PlannerRunnerDockerTests(unittest.TestCase):
                          {'/etc/resolv.conf', '/etc/hostname', '/etc/hosts'})
         self.assertEqual((seen['planner'], seen['opt_factory'], seen['usr_local_bin']),
                          (['checkout', 'plan-schema.json', 'spec.md'], [], []))
+
+    def test_auto_profile_image_is_asked_for_auto(self):
+        status, record = self.plan({'model': 'Auto', 'text': json.dumps(catalog_plan())}, image=self.auto_image)
+        self.assertEqual((status, record['outcome'], record['profile'], record['requested_model']),
+                         (0, 'ready', 'auto-pilot-v1', 'auto'), self.stderr)
+        self.assertEqual(self.seen()['arguments'][3:5], ['--model', 'auto'])
+        # The profile read lifts the tmpfs over /opt/factory; the model call keeps it.
+        self.assertEqual(self.seen()['opt_factory'], [])
 
     def test_blocked_plan(self):
         status, record = self.plan({'text': json.dumps(blocked_plan())}, {'text': json.dumps(catalog_plan())})

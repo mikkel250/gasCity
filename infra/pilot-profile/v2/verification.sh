@@ -6,7 +6,7 @@
 gate_pack=/opt/factory/pilot-gates
 profile_path=/opt/factory/profiles/active.json
 judging=(/opt/factory/bead_judge /opt/factory/planner)
-formulas=(catalog-batch-{5,6,7,8} catalog-cli catalog-whitespace)
+formulas=(catalog-batch-{5,6,7,8} catalog-cli catalog-replay catalog-whitespace)
 
 profile_identity() (
     cd "$city" && python3 -I "$tools/validate-profile.py"
@@ -32,6 +32,9 @@ config_hash() (
     for file in "${formulas[@]}"; do
         files+=("$gate_pack/formulas/$file.formula.toml")
     done
+    # The guard under the name the active profile launches it by, when that is not cursor-guard.
+    file=$(jq -er '.provider.command | select(type == "string" and startswith("/"))' "$profile_path") || return 1
+    [[ $file == "$tools/cursor-guard" ]] || files+=("$file")
     # The judging module is hashed whole, so a file added to it later cannot go unnoticed.
     stray=$(find "${judging[@]}" ! -type f ! -type d -print -quit) || return 1
     [[ -z $stray ]] || { printf 'invalid config input: %s\n' "$stray" >&2; return 1; }
@@ -81,14 +84,14 @@ sha256_of() {
 }
 
 # What a launch binds, read from the prepared manifest: the base, the task or the plan hash and
-# bead order, and the manifest's own hash (gate-audit.md F10).
+# bead order, what a replay replays, and the manifest's own hash (gate-audit.md F10).
 launch_binding() {
     jq -ces --arg hash "$manifest_sha256" 'select(length == 1) | .[0] |
         select((.base | strings | test("\\A[0-9a-f]{40}\\z"))) |
         {base, manifest_sha256: $hash} +
         if .kind == "batch" then
             select((.plan_sha256 | strings | test("\\A[0-9a-f]{64}\\z")) and (.beads | arrays | length > 0)) |
-            {plan_sha256, beads}
+            {plan_sha256, beads} + (if has("replay") then {replay} else {} end)
         else {task: (.task // "whitespace")} end' <<<"$manifest"
 }
 

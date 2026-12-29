@@ -236,6 +236,8 @@ def test_problem(result):
         return 'no verdict: ' + result.errors[0][1].rstrip().splitlines()[-1]
     if result.failures:
         return 'host test failed: ' + result.failures[0][1].rstrip().splitlines()[-1]
+    if result.expectedFailures or result.unexpectedSuccesses:
+        return 'host test failed: it is marked expectedFailure'
     return ''
 
 

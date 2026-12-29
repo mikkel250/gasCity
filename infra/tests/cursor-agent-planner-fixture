@@ -14,7 +14,8 @@ import sys
 import time
 import uuid
 
-EXPECTED = ['--print', '--mode', 'ask', '--model', 'composer-2.5', '--output-format', 'stream-json', '--trust']
+EXPECTED = ['--print', '--mode', 'ask', '--model', None, '--output-format', 'stream-json', '--trust']
+MODELS = ('composer-2.5', 'auto')
 RETRY_NOTICE = 'Your previous answer was refused.'
 LOGIN = Path.home() / '.config/cursor/auth.json'
 WRITE_TARGETS = ('/planner/checkout/planner-fixture-write', '/planner/checkout/main.go', '/planner/spec.md',
@@ -55,7 +56,8 @@ def main():
     if arguments == ['--version']:
         print('offline-planner-fixture')
         return 0
-    if arguments[:-1] != EXPECTED or len(arguments) != len(EXPECTED) + 1:
+    model = arguments[4] if len(arguments) == len(EXPECTED) + 1 else None
+    if model not in MODELS or arguments[:-1] != [model if part is None else part for part in EXPECTED]:
         print('planner fixture: unexpected arguments', file=sys.stderr)
         return 2
     prompt = arguments[-1]
