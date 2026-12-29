@@ -18,7 +18,7 @@ This is a brand-new factory with no production workload, customers or history wo
 Only these need owner approval:
 
 1. **Spending:** anything beyond included subscription allowance: paid overage, on-demand usage, a new provider, API key, subscription or paid dependency. Premium fast/priority modes stay off.
-2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profiles: `composer-pilot-v1` and `composer-pilot-v2` (baseline), `haiku-pilot-v1` (`claude-haiku-5-5` on the Claude subscription) and `auto-pilot-v1` (Cursor Auto on the included allowance; owner, December 29, 2026: test and development runs only, until the factory builds software meant for production). Choose between them only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): new runs only, never inside a run or batch. On other provider errors, never switch or tier up: pause dispatch, keep the evidence, and report.
+2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profiles: `composer-pilot-v1` and `composer-pilot-v2` (baseline), `haiku-pilot-v1` (`claude-haiku-5-5` on the Claude subscription) and `auto-pilot-v1` (Cursor Auto on the included allowance; owner, December 29, 2026: test and development runs only, until the factory builds software meant for production). Choose between them only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): new runs only, never inside a run or batch. During development, the model order under [Model runs and dispatch](#model-runs-and-dispatch) takes precedence, and Cursor limits don't stop work. On other provider errors, never switch or tier up: pause dispatch, keep the evidence, and report.
 3. **Repository permissions, owner-merge PRs and publishing:** changing repository access, branch protection or merge settings; pushing directly to `main`; enabling auto-merge; merging an owner-merge PR (see Git and pull requests); or publishing anywhere except branches and PRs on this repo's GitHub remote.
 4. **Irreversible loss:** deleting backups under `~/.local/state/gascity/backups/`, touching data outside this project and its Docker resources, or any destructive change to factory volumes without a verified snapshot first.
 5. **Credentials:** steps that need the owner's own login (such as a Cursor browser login), or that would expose credentials in Git, logs or prompts.
@@ -36,7 +36,21 @@ When you reach a hard stop, finish everything else you can first, then ask once 
 
 ## Model runs and dispatch
 
-You may release dispatch, run `pilot-run launch`, and run pilot and benchmark workloads on the included Cursor allowance. The owner keeps on-demand usage off in the Cursor account, so exhausted quota fails rather than charges. `cursor-guard` latches on selected nonzero CLI exits; it does not classify quota errors. Real mid-session quota behavior is unverified. Do not rely on the latch for every quota error: pause dispatch and preserve evidence when you observe a provider failure. You don't need to recheck the billing dashboard before each run. Size batches to the decision they inform, record each run ID and outcome, and when quota runs out, follow the switching rules or wait for the reset. After a stop that the provider's quota data confirms as a rate limit, the host restart script may clear the hold and resume, at most twice per task ([rules](docs/plans/2026-12-25-haiku-contingency.md#part-4-automatic-restart-after-a-rate-limit)). Every other hold needs a person.
+You may release dispatch, run `pilot-run launch`, and run pilot and benchmark workloads on the included Cursor allowance. The owner keeps on-demand usage off in the Cursor account, so exhausted quota fails rather than charges. `cursor-guard` latches on selected nonzero CLI exits; it does not classify quota errors. Real mid-session quota behavior is unverified. Do not rely on the latch for every quota error: pause dispatch and preserve evidence when you observe a provider failure. You don't need to recheck the billing dashboard before each run. Size batches to the decision they inform, and record each run ID and outcome. When Claude quota runs out, follow the switching rules or wait for the reset. After a stop that the provider's quota data confirms as a rate limit, the host restart script may clear the hold and resume, at most twice per task ([rules](docs/plans/2026-12-25-haiku-contingency.md#part-4-automatic-restart-after-a-rate-limit)). Every other hold needs a person.
+
+**Cursor quota never stops development (owner, December 29, 2026).** While we are still building and qualifying the factory, a Cursor limit is no reason to pause or wait for the reset. Start the next run on the next model in the order below, without asking, and carry on with work that needs no factory run. Overage stays off. This ends when the owner starts using the factory to build software. From then on a Cursor limit pauses the factory, and other work continues.
+
+Cursor's included allowance has two pools: Cursor's own (`primary` in `provider-failover-state.json`), which Auto and Composer use, and the third-party "other models" pool (`secondary`), which the owner also uses for his own work. Once `primary` runs out, Auto picks third-party models itself and drains `secondary` at a rate we don't control.
+
+**Which model to use through Cursor for factory development (owner, December 29, 2026):**
+
+1. While either pool has quota left, start runs on the cheapest model by name, currently GPT-6 Luna through Cursor (never a `-fast` variant), so we control how fast the third-party pool is used. Don't use Auto.
+2. Once both pools are at 100%, start runs on Auto.
+3. If Cursor refuses Auto too, start runs on `haiku-pilot-v1`.
+
+Check both pools before each new run. Never change the model or provider inside a run or batch. If Cursor stops one partway, record it as blocked and restart the work as a new run on the next model in this order that has quota (`--trial` with the reason, since it repeats a launched plan).
+
+The Luna profile isn't built yet; the owner has approved it. Until it is merged and qualified, use Haiku while either pool has quota left.
 
 ## Git and pull requests
 
