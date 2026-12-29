@@ -5,16 +5,19 @@ case "${1:-}" in
     --version) echo "offline-pilot-fixture"; exit 0 ;;
     --help) exit 0 ;;
 esac
-# How the batch image started it, for lane-b-batch: the flags and model only, never the prompt.
-# Credential variables by name, never by value. Claude Code's fixture sources this file and records its own.
+# How the batch image started it, for lane-b-batch: every flag by name, filtered as claude-pilot-fixture does, never
+# the prompt. Credential variables by name, never by value. Claude Code's fixture sources this file and records its own.
 if [[ -d /tmp/lane-b && $(< "/proc/$$/comm") == cursor-agent ]]; then
     jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm")" \
         --arg credentials "$(compgen -v | grep -E '^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|CURSOR_API_KEY)$' | paste -sd ' ' - || true)" \
         --arg effort "${CLAUDE_CODE_EFFORT_LEVEL-}" --args \
-        '($ARGS.positional) as $a | {role: $role, comm: $comm, credentials: ($credentials | split(" ")),
+        '{role: $role, comm: $comm, credentials: ($credentials | split(" ")),
           effort_variable: (if $effort == "" then null else $effort end),
-          argv: [range($a | length) as $i | $a[$i] | if IN("-f", "--trust", "--model") or ($i > 0 and $a[$i - 1] == "--model")
-                 then . else "[omitted]" end]}' -- "$@" >> /tmp/lane-b/cursor-launches.jsonl
+          argv: ($ARGS.positional | . as $args | to_entries | map(.key as $i | .value |
+          if test("\\A--(model|effort|permission-mode|disallowedTools)=[\\w.,-]*\\z|\\A--?[A-Za-z][A-Za-z-]*\\z") then .
+          elif test("\\A--?[A-Za-z][A-Za-z-]*=") then split("=")[0] + "=[omitted]"
+          elif $i > 0 and ($args[$i - 1] | IN("--model", "--effort", "--permission-mode")) and test("\\A[\\w.-]+\\z") then .
+          else "[omitted]" end))}' -- "$@" >> /tmp/lane-b/cursor-launches.jsonl
 fi
 
 city=/factory/city

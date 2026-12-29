@@ -27,6 +27,7 @@ HAIKU_PROFILE = ROOT / 'profiles/haiku-pilot-v1.json'
 GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CLAUDE_GUARD = '/opt/factory/pilot-workflow/claude-guard'
+SINGLE_BEAD_FIXTURE = ROOT / 'infra/tests/cursor-agent-pilot-fixture'
 DENIED = '--disallowedTools=Agent,Task,Workflow,Skill'
 # The start_command of Gas City 1.5.1's control-dispatcher, from `gc config show` in both images on December 29.
 DISPATCHER = (
@@ -605,8 +606,8 @@ class HaikuValidator(ValidatorCase):
         self.refused('profile/config mismatch: an agent names an unapproved provider')
 
 
-class HaikuImageSources(unittest.TestCase):
-    """What build-image.sh --haiku installs agrees with the profile. The built image is checked by the
+class ImageSources(unittest.TestCase):
+    """What build-image.sh installs agrees with the profiles. The built image is checked by the
     validator itself against the real Gas City; this catches a drift before a build."""
 
     def setUp(self):
@@ -650,7 +651,10 @@ class HaikuImageSources(unittest.TestCase):
         self.assertEqual((probe['option_defaults'], probe['max_active_sessions']), ({'model': 'auto'}, 0))
 
     def build(self, *args):
-        """Run build-image.sh with a docker that keeps the staged files and then fails the build."""
+        """Run build-image.sh with a docker that keeps the staged files and then fails the build.
+
+        It stands in as far as a Haiku build copying the CLI, which its checksum check then refuses.
+        """
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         root = Path(scratch.name)
@@ -660,7 +664,10 @@ class HaikuImageSources(unittest.TestCase):
         docker.write_text(f'''#!/bin/sh
 echo "$1" >> "{root}/calls"
 case "$1 $2" in
-    'image inspect') echo {base_id} ;;
+    'image inspect') case "$*" in *Architecture*) echo arm64 ;; *) echo {base_id} ;; esac ;;
+    create*) echo "$*" > "{root}/created"; echo source ;;
+    cp*) echo not-claude > "$4" ;;
+    rm*) ;;
     build*) cp -R . "{root}/staged"; exit 1 ;;
     *) exit 1 ;;
 esac
@@ -681,11 +688,46 @@ esac
         self.assertEqual(json.loads(committed)['name'], 'composer-pilot-v2')
         self.assertFalse((staged / 'claude').exists())
         self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
+        self.assertFalse((staged / 'factory/city-template/city.toml').exists())
+        self.assertEqual(list((staged / 'factory/city-template').rglob('agent.toml')), [])
+
+    def test_an_auto_build_installs_the_auto_profile(self):
+        done, calls, staged = self.build('--auto', 'test:tag')
+        self.assertEqual((done.returncode, calls), (1, ['image', 'build']), done.stderr)
+        self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
+        template = staged / 'factory/city-template'
+        for installed, source in ((staged / 'factory/profiles/active.json', 'profiles/auto-pilot-v1.json'),
+                                  (template / 'city.toml', 'infra/pilot-profile/v2/auto/city.toml'),
+                                  *((template / 'agents' / name / 'agent.toml',
+                                     f'infra/pilot-profile/v2/auto/agents/{name}/agent.toml')
+                                    for name in ('pilot-test-author', 'pilot-implementer', 'cursor-smoke'))):
+            with self.subTest(source=source):
+                committed = subprocess.run(['git', 'show', 'HEAD:' + source], cwd=ROOT, check=True,
+                                           capture_output=True).stdout
+                self.assertEqual(installed.read_bytes(), committed)
+        self.assertFalse((staged / 'claude').exists())
+        self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
+
+    def test_a_haiku_build_copies_the_cli_from_the_named_image(self):
+        done, calls, _ = self.build('--haiku', 'claude:local', 'test:tag')
+        self.assertEqual((done.returncode, calls), (1, ['image', 'image', 'create', 'cp', 'rm']), done.stderr)
+        self.assertIn('is not the pinned Claude Code', done.stderr)
 
     def test_a_haiku_build_without_a_claude_image_stops_before_docker(self):
         done, calls, _ = self.build('--haiku', '', 'test:tag')
         self.assertEqual((done.returncode, done.stderr, calls),
                          (1, 'build-image: --haiku needs a CLAUDE_IMAGE\n', []))
+
+    def test_an_empty_or_repeated_option_stops_before_docker(self):
+        for args in (('',), ('', 'HEAD'), ('--auto',), ('--auto', ''), ('--haiku',), ('--haiku', 'claude:local', ''),
+                     ('--auto', '--auto'), ('--auto', '--auto', 'HEAD'), ('--auto', '--haiku', 'claude:local', 'test:tag'),
+                     ('--haiku', 'claude:local', '--auto', 'test:tag'),
+                     ('--haiku', 'claude:local', '--haiku', 'claude:local', 'test:tag'),
+                     ('--haiku', '--auto', 'test:tag'), ('--other', 'HEAD')):
+            with self.subTest(args=args):
+                done, calls, _ = self.build(*args)
+                self.assertEqual((done.returncode, calls), (1, []), done.stderr)
+                self.assertRegex(done.stderr, r'\Abuild-image: (usage: |--haiku needs a CLAUDE_IMAGE)')
 
 
 class RehearsalLaunchCheck(unittest.TestCase):
@@ -797,14 +839,14 @@ class RehearsalLaunchCheck(unittest.TestCase):
                         self.assertEqual(rehearsal.run('image'), result)
 
     def recorders(self):
-        """The two fakes' argument filters."""
-        program, = re.findall(r'argv: \((\$ARGS\.positional \| .*?)\)\}\'', self.fixture, re.S)
+        """The argument filters of the batch worker and of the two single-bead fixtures."""
+        def filtered(fixture):
+            program, = re.findall(r'argv: \((\$ARGS\.positional \| .*?)\)\}\'', fixture, re.S)
+            return lambda args: json.loads(subprocess.run(['jq', '-nc', '--args', program, '--', *args],
+                                                          check=True, capture_output=True, text=True).stdout)
 
-        def filtered(args):
-            return json.loads(subprocess.run(['jq', '-nc', '--args', program, '--', *args],
-                                             check=True, capture_output=True, text=True).stdout)
-
-        return (('worker', self.worker.shown), ('fixture', filtered))
+        return (('worker', self.worker.shown), ('fixture', filtered(self.fixture)),
+                ('cursor fixture', filtered(SINGLE_BEAD_FIXTURE.read_text())))
 
     def test_both_fake_workers_record_every_flag_and_no_prompt_or_session(self):
         flags, rest = self.HAIKU[:6], self.HAIKU[6:]
@@ -820,10 +862,17 @@ class RehearsalLaunchCheck(unittest.TestCase):
                           ['--cloud'], ['-c'], ['--allowedTools=Agent'], ['a second prompt']):
                 with self.subTest(name=name, extra=extra):
                     self.refused('haiku-pilot-v1', argv=record([*flags, *extra, *rest]), **self.STARTED)
+            auto = ['-f', '--trust', '--model', 'auto']
+            cursor = {'comm': 'cursor-agent', 'credentials': [], 'effort_variable': None}
+            self.check('auto-pilot-v1', argv=record([*auto, 'the prompt']), **cursor)
+            for extra in (['--model', 'composer-2.5'], ['--model=composer-2.5'], ['--cloud'], ['a second prompt']):
+                with self.subTest(name=name, auto=extra):
+                    self.refused('auto-pilot-v1', argv=record([*auto, *extra, 'the prompt']), **cursor)
 
     def test_both_fake_workers_record_the_same_credentials(self):
-        names, = re.findall(r"grep -E '\^\(([A-Z_|]+)\)\$'", self.fixture)
-        self.assertEqual(sorted(names.split('|')), sorted(self.worker.CREDENTIALS))
+        for fixture in (self.fixture, SINGLE_BEAD_FIXTURE.read_text()):
+            names, = re.findall(r"grep -E '\^\(([A-Z_|]+)\)\$'", fixture)
+            self.assertEqual(sorted(names.split('|')), sorted(self.worker.CREDENTIALS))
         self.assertIn('CURSOR_API_KEY', self.worker.CREDENTIALS)
 
     def test_both_fake_workers_fail_as_claude_without_a_session_start_hook(self):

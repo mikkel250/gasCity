@@ -28,6 +28,9 @@ elif [[ ${1:-} == --haiku ]]; then
     shift 2
 fi
 [[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh [--auto | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
+# An empty TAG is an empty argument, and one that starts with "-" is a second or unknown option.
+[[ -n $1 && $1 != -* && $claude_image != -* ]] ||
+    fail "usage: build-image.sh [--auto | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
 tag=$1
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 commit=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
