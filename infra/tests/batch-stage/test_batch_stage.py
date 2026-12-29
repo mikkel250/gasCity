@@ -1324,6 +1324,71 @@ def stale_blocked(base):
     assert ledger('verdict')[-1]['check'] == 'worker:blocked' and len(judge_calls()) == calls + 1
 
 
+def skipped_step(base):
+    """A session launched for a step that Gas City is about to skip is declined. Any other missing commit holds."""
+    new_run('r-skip', base)
+    limit, = re.findall(r'^PREPARE_LIMIT = (\d+)$', Path(GUARD).read_text(), re.M)
+    assert 2 * stage_module().SKIP_WAIT <= int(limit)
+
+    def meets(bead, stage, status, expected=0, delay=2, fail=(), **metadata):
+        """Prepare for a ready step whose bead gets this status and metadata after the delay."""
+        name = f'{bead}-{stage}'.lower()
+        state = {'ready': [name], 'fail': list(fail),
+                 'beads': {name: {'status': 'open', 'metadata': attempt(bead, stage, 1)}}}
+        publish(state)
+        later = {**state, 'ready': [name] if status == 'open' else [], 'beads': {
+            name: {'status': status, 'metadata': attempt(bead, stage, 1, **metadata)}}}
+        before, timer = ledger(), Timer(delay, publish, [later])
+        timer.start()
+        started = monotonic()
+        answer, launch_id = prepare(ROLE[stage], expected=expected)
+        took = monotonic() - started
+        timer.join()
+        # Nothing is spent or recorded as a launch, and there is no tree to work in.
+        assert ledger() == before and not (RUN / bead / stage).exists()
+        assert answer == ('' if expected else 'decline\n'), answer
+        return took, launch_id
+
+    # Red waits for the green of the bead before it, and green for its own red.
+    for number, (bead, stage, reason) in enumerate((('C3', 'red', 'C2 has no accepted green commit'),
+                                                    ('C1', 'green', 'C1 has no accepted red commit')), 1):
+        took, launch_id = meets(bead, stage, 'closed', **{'gc.outcome': 'skipped'})
+        assert 2 <= took < stage_module().SKIP_WAIT, took
+        row = events('skipped')[-1]
+        assert (row['attempt'], row['launch']) == (f'{bead}-{stage}'.lower(), launch_id) and reason in row['reason'], row
+        # It cannot repeat: the next launch finds nothing, and does not wait.
+        assert prepare(ROLE[stage])[0] == 'decline\n' and len(events('skipped')) == number
+    assert not events('prepare-failed') and not ledger()
+
+    # Closed with another outcome or none, never closed (whatever a worker wrote on it), or unreadable.
+    for status, waits, fail, metadata in (
+            ('closed', False, (), {'gc.outcome': 'fail'}), ('closed', False, (), {'gc.outcome': 'pass'}),
+            ('closed', False, (), {}), ('open', True, (), {'gc.outcome': 'skipped'}),
+            ('closed', True, ('show',), {'gc.outcome': 'skipped'})):
+        took, launch_id = meets('C3', 'red', status, expected=1, fail=fail, **metadata)
+        fault, case = events('prepare-failed')[-1], (status, fail, metadata)
+        assert (fault['launch'], fault['check']) == (launch_id, 'infra:ledger'), (case, fault)
+        assert 'C2 has no accepted green commit' in fault['reason'], (case, fault)
+        assert (took >= stage_module().SKIP_WAIT) == waits and took < int(limit), (case, took)
+    # A read that fails for a moment is repeated.
+    publish({'ready': ['c3-red'], 'fail': ['show'],
+             'beads': {'c3-red': {'status': 'open', 'metadata': attempt('C3', 'red', 1)}}})
+    timer = Timer(2, beads, kwargs={'c3-red': ('closed', attempt('C3', 'red', 1, **{'gc.outcome': 'skipped'}))})
+    timer.start()
+    assert prepare(ROLE['red'])[0] == 'decline\n'
+    timer.join()
+
+    # A commit accepted on another parent is damage, not a missing commit: no wait, and no decline.
+    launch('C1', 'red', 'k1')
+    commit('C1', 'red', 'catalog_c1_test.go', 'package main // k1\n')
+    judge('pass')
+    gate('C1', 'red', 'k1', 1, 0)
+    write_ledger(*(dict(row, parent='b' * 40) for row in ledger()))
+    took, _ = meets('C1', 'green', 'closed', expected=1, **{'gc.outcome': 'skipped'})
+    assert took < 2 and 'no accepted red commit on' in events('prepare-failed')[-1]['reason'], took
+    assert len(events('skipped')) == 3
+
+
 def killed_add(base):
     """Git itself is killed partway through `worktree add`. The next launch still gets a clean tree."""
     new_run('r-add', base)
@@ -2003,7 +2068,7 @@ def gate_killed_after_pass(base):
 
 GROUPS = {group.__name__: group for group in (
     batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, native_stop, stale_blocked,
-    killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, fail_closed_rules,
+    skipped_step, killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, fail_closed_rules,
     gate_killed_after_pass)}
 
 
