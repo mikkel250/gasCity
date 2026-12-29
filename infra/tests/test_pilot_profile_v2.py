@@ -1,4 +1,4 @@
-"""The three schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
+"""The four schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
 
     python3 -m unittest infra/tests/test_pilot_profile_v2.py
 """
@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 V2 = ROOT / 'infra/pilot-profile/v2'
 PROFILE = ROOT / 'profiles/composer-pilot-v2.json'
 AUTO_PROFILE = ROOT / 'profiles/auto-pilot-v1.json'
+LUNA_PROFILE = ROOT / 'profiles/luna-pilot-v1.json'
 HAIKU_PROFILE = ROOT / 'profiles/haiku-pilot-v1.json'
 GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
@@ -354,16 +355,16 @@ class Validator(ValidatorCase):
 
 
 class Routes(ValidatorCase):
-    """The validator accepts three profiles, each with one provider, one model and one planner model, and no
+    """The validator accepts four profiles, each with one provider, one model and one planner model, and no
     other combination.
 
-    The controls are test_accepts_the_checked_in_profile above and in the Auto and Haiku classes below.
+    The controls are test_accepts_the_checked_in_profile above and in the Auto, Luna and Haiku classes below.
     Each case first makes the city agree with the profile, so only the pinned pair can refuse it.
     """
     PAIR = 'profile/config mismatch: provider and model pair'
 
     def each_profile(self):
-        for path, environment in ((PROFILE, {}), (AUTO_PROFILE, {}),
+        for path, environment in ((PROFILE, {}), (AUTO_PROFILE, {}), (LUNA_PROFILE, {}),
                                   (HAIKU_PROFILE, {'CLAUDE_CODE_EFFORT_LEVEL': 'low'})):
             self.CHECKED_IN = path
             self.validator.ENVIRONMENT = dict(environment)
@@ -377,7 +378,7 @@ class Routes(ValidatorCase):
                 self.assertEqual(self.validate()['profile'], name)
 
     def test_rejects_a_mixed_pair(self):
-        profiles = [PROFILE, AUTO_PROFILE, HAIKU_PROFILE]
+        profiles = [PROFILE, AUTO_PROFILE, LUNA_PROFILE, HAIKU_PROFILE]
         for name in self.each_profile():
             for path in profiles:
                 if path.stem == name:
@@ -395,7 +396,7 @@ class Routes(ValidatorCase):
                     self.validator.ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}
                     self.refused(self.PAIR)
                 self.reset()
-                if theirs['name'] == self.route:  # Composer and Auto differ in the model alone.
+                if theirs['name'] == self.route:  # The Cursor profiles differ in the model alone.
                     continue
                 with self.subTest(profile=name, other=path.stem, mixed='provider'):
                     mine = self.profile['provider']['option_defaults']['model']
@@ -412,7 +413,7 @@ class Routes(ValidatorCase):
     def test_rejects_another_profiles_planner_model(self):
         for name in self.each_profile():
             mine = self.profile['planner']['model']
-            for model in {'composer-2.5', 'auto', 'claude-haiku-5-5'} - {mine}:
+            for model in {'composer-2.5', 'auto', 'gpt-6-luna-medium', 'claude-haiku-5-5'} - {mine}:
                 with self.subTest(profile=name, model=model):
                     self.profile['planner']['model'] = model
                     self.refused('profile/config mismatch: planner')
@@ -426,6 +427,9 @@ class Routes(ValidatorCase):
     def test_rejects_an_altered_model(self):
         models = {'composer-pilot-v2': ('composer-2.5-fast', 'composer-2', 'composer-3', 'auto', '', None),
                   'auto-pilot-v1': ('auto-fast', 'Auto', 'composer-2.5', 'sonnet-5.6', '', None),
+                  'luna-pilot-v1': ('gpt-6-luna-medium-fast', 'gpt-6-luna', 'gpt-6-luna-none', 'gpt-6-luna-low',
+                                    'gpt-6-luna-high', 'gpt-6-luna-xhigh', 'gpt-6-luna-max', 'GPT-6 Luna Medium',
+                                    'composer-2.5', 'auto', '', None),
                   'haiku-pilot-v1': ('claude-haiku-5-5-fast', 'claude-haiku-5', 'haiku', 'claude-sonnet-5-5',
                                      'claude-opus-5-6', '', None)}
         for name in self.each_profile():
@@ -440,7 +444,7 @@ class Routes(ValidatorCase):
 
     def test_rejects_altered_options(self):
         cursor = ({'mcp_approval': 'allow'}, {'effort': 'low'}, {'mcp_approval': None})
-        cases = {'composer-pilot-v2': cursor, 'auto-pilot-v1': cursor,
+        cases = {'composer-pilot-v2': cursor, 'auto-pilot-v1': cursor, 'luna-pilot-v1': cursor,
                  'haiku-pilot-v1': ({'effort': 'max'}, {'effort': 'medium'}, {'effort': None},
                                     {'permission_mode': 'plan'}, {'mcp_approval': 'prompt'})}
         for name in self.each_profile():
@@ -459,6 +463,8 @@ class Routes(ValidatorCase):
         cases = {'composer-pilot-v2': cursor,
                  'auto-pilot-v1': (*cursor, ['-f', '--trust', '--model', 'composer-2.5'],
                                    ['-f', '--trust', '--model', 'auto']),
+                 'luna-pilot-v1': (*cursor, ['-f', '--trust', '--model', 'composer-2.5'],
+                                   ['-f', '--trust', '--model', 'gpt-6-luna-medium']),
                  'haiku-pilot-v1': ([DENIED, '--model', 'claude-opus-5-6'], [DENIED, '--fallback-model', 'opus'],
                                     [DENIED, '--effort', 'max'], [DENIED, '--settings', '{"env": {}}'],
                                     ['--disallowedTools=Agent,Task,Workflow'],
@@ -490,7 +496,7 @@ class Routes(ValidatorCase):
             self.agents = ''
             probe = 'provider = "cursor"\nmax_active_sessions = 0\n[agent.option_defaults]\nmodel = "{probe}"'
             self.assertIn(probe, CONFIG)
-            for model in (self.model, 'another-model', *sorted({'composer-2.5', 'auto'} - {self.model})):
+            for model in (self.model, 'another-model', *sorted({'composer-2.5', 'auto', 'gpt-6-luna-medium'} - {self.model})):
                 with self.subTest(profile=name, probe=model):
                     self.config = CONFIG.replace(probe, probe.replace('"cursor"', f'"{self.route}"')
                                                  .replace('{probe}', model))
@@ -527,7 +533,7 @@ class Routes(ValidatorCase):
 
     def test_rejects_another_profile_name(self):
         for name in self.each_profile():
-            for renamed in ('composer-pilot-v1', 'composer-pilot-v3', 'auto-pilot-v2', 'haiku-pilot-v2', 'opus-pilot-v1', '', None, 2):
+            for renamed in ('composer-pilot-v1', 'composer-pilot-v3', 'auto-pilot-v2', 'luna-pilot-v2', 'haiku-pilot-v2', 'opus-pilot-v1', '', None, 2):
                 with self.subTest(profile=name, renamed=renamed):
                     self.profile['name'] = renamed
                     self.refused('invalid profile name')
@@ -555,6 +561,33 @@ class AutoValidator(ValidatorCase):
         self.reset()
         self.explained['cursor']['resolved']['option_defaults']['model'] = 'composer-2.5'
         self.refused('profile/config mismatch: provider')
+
+
+class LunaValidator(ValidatorCase):
+    """luna-pilot-v1: the Composer route with GPT-6 Luna at medium effort for both workers and the planner."""
+    CHECKED_IN = LUNA_PROFILE
+
+    def test_accepts_the_checked_in_profile(self):
+        raw = LUNA_PROFILE.read_bytes()
+        self.assertEqual(self.validate(raw), {
+            'profile': 'luna-pilot-v1', 'profile_schema_version': 2, 'profile_sha256': hashlib.sha256(raw).hexdigest(),
+            'provider': 'cursor', 'requested_model': 'gpt-6-luna-medium',
+            'superpowers_revision': self.profile['superpowers_revision']})
+        self.assertEqual(self.asked, [('config', 'show'), ('config', 'explain', '--provider', 'cursor', '--json')])
+
+    def test_equals_the_composer_profile_but_for_its_name_and_model(self):
+        composer = PROFILE.read_text().replace('"composer-pilot-v2"', '"luna-pilot-v1"')
+        self.assertEqual(self.profile, json.loads(composer.replace('"composer-2.5"', '"gpt-6-luna-medium"')))
+
+    def test_rejects_a_city_still_on_composer_or_auto(self):
+        for model in ('composer-2.5', 'auto'):
+            with self.subTest(model=model):
+                self.reset()
+                self.model = model
+                self.refused('profile/config mismatch: pilot-test-author options')
+                self.reset()
+                self.explained['cursor']['resolved']['option_defaults']['model'] = model
+                self.refused('profile/config mismatch: provider')
 
 
 class HaikuValidator(ValidatorCase):
@@ -753,6 +786,32 @@ esac
         self.assertFalse((staged / 'claude').exists())
         self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
 
+    def test_a_luna_build_installs_the_luna_profile_and_the_auto_city_on_luna(self):
+        done, calls, staged = self.build('--luna', 'test:tag')
+        self.assertEqual((done.returncode, calls), (1, ['image', 'build']), done.stderr)
+        committed = subprocess.run(['git', 'show', 'HEAD:profiles/luna-pilot-v1.json'], cwd=ROOT, check=True,
+                                   capture_output=True).stdout
+        self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
+        self.assertEqual((staged / 'factory/profiles/active.json').read_bytes(), committed)
+        profile = json.loads(committed)
+        template = staged / 'factory/city-template'
+        city = tomllib.loads((template / 'city.toml').read_text())
+        self.assertEqual(city['providers'], {'cursor': {
+            'base': 'builtin:cursor', 'command': GUARD, 'option_defaults': {'model': 'gpt-6-luna-medium'}}})
+        self.assertEqual(city['workspace']['max_active_sessions'], profile['max_active_sessions'])
+        self.assertEqual(city['orders']['skip'], profile['skipped_orders'])
+        for name, role in profile['roles'].items():
+            agent = tomllib.loads((template / 'agents' / name / 'agent.toml').read_text())
+            self.assertEqual({'provider': agent['provider'], 'model': agent['option_defaults']['model'],
+                              'wake_mode': agent['wake_mode'], 'work_dir': agent['work_dir']}, role)
+        probe = tomllib.loads((template / 'agents/cursor-smoke/agent.toml').read_text())
+        self.assertEqual((probe['option_defaults'], probe['max_active_sessions']), ({'model': 'gpt-6-luna-medium'}, 0))
+        for path in (template / 'city.toml', *template.rglob('agent.toml')):
+            with self.subTest(path=path.name):
+                self.assertNotRegex(path.read_text(), r'(?i)\bauto\b')
+        self.assertFalse((staged / 'claude').exists())
+        self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
+
     def test_a_haiku_build_copies_the_cli_from_the_named_image(self):
         done, calls, _ = self.build('--haiku', 'claude:local', 'test:tag')
         self.assertEqual((done.returncode, calls), (1, ['image', 'image', 'create', 'cp', 'rm']), done.stderr)
@@ -768,7 +827,10 @@ esac
                      ('--auto', '--auto'), ('--auto', '--auto', 'HEAD'), ('--auto', '--haiku', 'claude:local', 'test:tag'),
                      ('--haiku', 'claude:local', '--auto', 'test:tag'),
                      ('--haiku', 'claude:local', '--haiku', 'claude:local', 'test:tag'),
-                     ('--haiku', '--auto', 'test:tag'), ('--other', 'HEAD')):
+                     ('--haiku', '--auto', 'test:tag'), ('--other', 'HEAD'), ('--luna',), ('--luna', ''),
+                     ('--luna', '--luna'), ('--luna', '--auto', 'test:tag'), ('--auto', '--luna', 'test:tag'),
+                     ('--luna', '--haiku', 'claude:local', 'test:tag'),
+                     ('--haiku', 'claude:local', '--luna', 'test:tag')):
             with self.subTest(args=args):
                 done, calls, _ = self.build(*args)
                 self.assertEqual((done.returncode, calls), (1, []), done.stderr)
@@ -836,6 +898,15 @@ class RehearsalLaunchCheck(unittest.TestCase):
             with self.subTest(change=change):
                 self.refused('auto-pilot-v1', argv=[*flags, '[omitted]'], **{**good, **change})
 
+    def test_accepts_a_luna_launch_and_refuses_altered_ones(self):
+        flags = ['-f', '--trust', '--model', 'gpt-6-luna-medium']
+        good = {'comm': 'cursor-agent', 'credentials': [], 'effort_variable': None}
+        self.check('luna-pilot-v1', argv=[*flags, '[omitted]'], **good)
+        for model in ('composer-2.5', 'auto', 'gpt-6-luna-medium-fast', 'gpt-6-luna-high'):
+            with self.subTest(model=model):
+                self.refused('luna-pilot-v1', argv=[*flags[:-1], model, '[omitted]'], **good)
+                self.refused('luna-pilot-v1', argv=[*flags, '--model', model, '[omitted]'], **good)
+
     def test_accepts_the_recorded_haiku_launch_and_refuses_altered_ones(self):
         shown, good = self.SHOWN, self.STARTED
         self.check('haiku-pilot-v1', argv=shown, **good)
@@ -862,10 +933,13 @@ class RehearsalLaunchCheck(unittest.TestCase):
                     'credentials': [], 'effort_variable': None}
         haiku = {'argv': self.SHOWN, **self.STARTED}
         auto = {**composer, 'argv': ['-f', '--trust', '--model', 'auto', '[omitted]']}
+        luna = {**composer, 'argv': ['-f', '--trust', '--model', 'gpt-6-luna-medium', '[omitted]']}
         for case, profile, good in (('installed-full', 'composer-pilot-v2', composer),
                                     ('installed-full', 'auto-pilot-v1', auto),
                                     ('installed-single', 'composer-pilot-v2', composer),
                                     ('installed-single', 'auto-pilot-v1', auto),
+                                    ('installed-full', 'luna-pilot-v1', luna),
+                                    ('installed-single', 'luna-pilot-v1', luna),
                                     ('installed-full', 'haiku-pilot-v1', haiku),
                                     ('installed-single', 'haiku-pilot-v1', haiku)):
             for last, result in ((good, 'pass'), ({**good, 'comm': 'other'}, 'fail'), (None, 'fail')):
@@ -885,7 +959,7 @@ class RehearsalLaunchCheck(unittest.TestCase):
 
     def test_installed_single_needs_a_launch_record_from_the_blocked_run(self):
         profiles = self.batch.PROFILES
-        for profile in ('composer-pilot-v2', 'auto-pilot-v1', 'haiku-pilot-v1'):
+        for profile in ('composer-pilot-v2', 'auto-pilot-v1', 'luna-pilot-v1', 'haiku-pilot-v1'):
             route = profiles[profile]
             row = {'comm': route['comm'], 'argv': route['argv'], 'credentials': [],
                    'effort_variable': route['effort_variable']}

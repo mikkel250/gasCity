@@ -525,6 +525,12 @@ elif phase == 'other-model':
     refused_route('--model auto exactly once', *ROUTE, '0')
     run('0', route=[*ARGS, '--model', 'auto'])
     EVENTS.unlink()
+elif phase == 'luna-model':
+    # The guard takes the model from the profile, so luna-pilot-v1 needs no change to it.
+    for model in ('composer-2.5', 'auto', 'gpt-6-luna-medium-fast', 'gpt-6-luna-high'):
+        refused_route('--model gpt-6-luna-medium exactly once', *ARGS, '--model', model, '0')
+    run('0', route=[*ARGS, '--model', 'gpt-6-luna-medium'])
+    EVENTS.unlink()
 elif phase == 'routes':
     routes()
 elif phase == 'named-by-profile':

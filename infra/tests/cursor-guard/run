@@ -86,6 +86,8 @@ qualify() {
     if [[ $cli == cursor ]]; then
         profile "{\"worker_wall_time\":\"1h\",\"provider\":$(provider cursor cursor '{"model":"auto"}')}"
         phase other-model
+        profile "{\"worker_wall_time\":\"1h\",\"provider\":$(provider cursor cursor '{"model":"gpt-6-luna-medium"}')}"
+        phase luna-model
     fi
     profile "$(timed 1h "$other" "$cli")"
     phase named-by-profile
