@@ -613,7 +613,9 @@ class Ledger(unittest.TestCase):
     def test_the_runbook_check_compares_the_chain_with_the_host_records(self):
         """The commands an operator pastes, on sample files."""
         text = (ROOT / 'PILOT_RUNBOOK.md').read_text()
-        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:] if part.startswith('jq -enr --arg run')]
+        # The replay check has a block of its own (test_pilot_replay.py). This one guards publishing.
+        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:]
+                  if 'DO NOT PUBLISH' in part.split('```')[0]]
         plan = '{"beads": []}\n'
         chain = {'schema': 1, 'base': BASE, 'plan_sha256': hashlib.sha256(plan.encode()).hexdigest(),
                  'profile': 'composer-pilot-v2', 'config_sha256': 'c' * 64, 'commits': []}

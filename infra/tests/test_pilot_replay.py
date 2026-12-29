@@ -641,7 +641,7 @@ class ReplayRun(Case):
         """Paste the runbook's command after what the operator typed, in each shell. True if it accepts the result."""
         text = (ROOT / 'PILOT_RUNBOOK.md').read_text()
         block, = [part.split('```')[0] for part in text.split('```sh\n')[1:]
-                  if 'The replay result matches the launch' in part]
+                  if 'The replay result matches the launch' in part.split('```')[0]]
         typed = {'RUN': REPLAY, 'SOURCE_RUN': SOURCE, 'BEAD': 'C2', 'TEST_COMMIT': self.c2_red, **typed}
         (self.root / 'plan.json').write_bytes(PLAN)  # The operator's own copy.
         (self.root / f'replay-{REPLAY}.json').write_text(json.dumps(result))
