@@ -80,6 +80,9 @@ RELAUNCH_LIMIT = 2
 REOPEN_WAIT = 15
 # Launches in a row that may decline because the claim is still held. The next one fails, and the guard holds.
 HELD_CLAIM_LIMIT = 3
+# How long prepare waits for Gas City to close a step of a failed batch that it is skipping. It never adds to
+# REOPEN_WAIT: a step with no accepted commit before it is declined or fails here.
+SKIP_WAIT = 10
 OUTPUT_LIMIT = 4096
 RETRY_PAUSES = (0, 5, 20)
 JUDGE_LIMIT = 240  # A rerun after a native stop must finish inside GC's 5-minute drain limit.
@@ -104,6 +107,10 @@ class Infrastructure(Exception):
     def __init__(self, check, reason):
         super().__init__(reason)
         self.check, self.reason = check, reason
+
+
+class Unaccepted(Infrastructure):
+    """The ledger is sound, but the step before this one has no accepted commit."""
 
 
 class Stopped(Exception):
@@ -548,12 +555,14 @@ def lineage(records, run, bead, stage):
     if index:
         previous = accepted(records, run.beads[index - 1], 'green')
         if previous is None:
-            raise Infrastructure('infra:ledger', f'{run.beads[index - 1]} has no accepted green commit')
+            raise Unaccepted('infra:ledger', f'{run.beads[index - 1]} has no accepted green commit')
         start = previous['commit']
     if stage == 'red':
         return start, None
     red = accepted(records, bead, 'red')
-    if red is None or red['parent'] != start:
+    if red is None:
+        raise Unaccepted('infra:ledger', f'{bead} has no accepted red commit on {start}')
+    if red['parent'] != start:
         raise Infrastructure('infra:ledger', f'{bead} has no accepted red commit on {start}')
     return start, red['commit']
 
@@ -642,6 +651,30 @@ def reopened(attempt):
         if status != 'in_progress':
             raise Infrastructure('infra:bead', f'attempt {attempt} is {status}, not open')
         if monotonic() >= deadline:
+            return False
+        sleep(.5)
+
+
+def skipped(run, attempt, launch):
+    """Wait for Gas City to close an attempt as skipped. False if it stays open or unreadable, or closes otherwise.
+
+    After a failed step Gas City closes the later ones one at a time, so each is ready for a moment
+    once the step before it has closed, and a session can launch for it.
+    """
+    deadline = monotonic() + SKIP_WAIT
+    while True:
+        try:
+            bead = read_bead(attempt)
+            metadata = bead.get('metadata')
+            outcome = metadata.get('gc.outcome') if isinstance(metadata, dict) else None
+            last = f'{bead.get("status")}, outcome {outcome}'
+        except Infrastructure as exc:
+            bead, last = {}, exc.reason
+        closed = bead.get('status') == 'closed'
+        if closed and outcome == 'skipped':
+            return True
+        if closed or monotonic() >= deadline:
+            run.log('not-skipped', attempt=attempt, launch=launch, last=shorten(last, 300))  # The hold names only the ledger.
             return False
         sleep(.5)
 
@@ -765,7 +798,14 @@ def prepare(role, launch):
         if find(records, type='verdict', attempt=attempt):
             raise Infrastructure('infra:ledger', f'attempt {attempt} already has a verdict')
         record_gaps(run, records, bead, stage, iteration)
-        start, red = lineage(records, run, bead, stage)
+        try:
+            start, red = lineage(records, run, bead, stage)
+        except Unaccepted as missing:
+            if not skipped(run, attempt, launch):
+                raise
+            # No ledger record: the attempt is closed, so no later launch can find it.
+            run.log('skipped', attempt=attempt, launch=launch, reason=missing.reason)
+            return 'decline'
         parent = red or start
         common = dict(bead=bead, stage=stage, attempt=attempt, iteration=iteration, parent=parent, launch=launch)
         count = launches_since_clear(records, attempt)

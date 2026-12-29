@@ -460,6 +460,31 @@ class Rehearsal:
     def case_two_same_failures(self, image):
         self.stops_at_two(image, 'out-of-scope', 'out-of-scope', ('red:scope', 'red:scope'))
 
+    # The same stop in six beads, with a session launched for C2 red just before Gas City skips it.
+    def case_launch_beside_skip(self, image):
+        self.start(image, beads=6, script={'C1/red/1': 'out-of-scope', 'C1/red/2': 'out-of-scope'})
+        self.x('sh', '-ec', 'cat > /tmp/lane-b/bd; chmod 755 /tmp/lane-b/bd', input=(HERE / 'lane-b-bd').read_text())
+        self.docker('exec', '-u', '0', self.container, 'sh', '-ec',
+                    'cd /usr/local/bin; cp /tmp/lane-b/bd bd-slow; mv bd bd-real; mv bd-slow bd')
+        self.cook()
+        # C1 green never becomes ready: it waits for a check of C1 red that Gas City closes last.
+        late, = self.attempts()['C2/red']
+        self.x('sh', '-ec', 'printf %s "$1" > /tmp/lane-b/skip.tmp; mv /tmp/lane-b/skip.tmp /tmp/lane-b/skip-late', '_',
+               late['id'])
+        ended = wait('the workflow to close or hold', lambda: self.held() or next(
+            bead for bead in self.beads() if bead['id'] == self.root)['status'] == 'closed', seconds=900, interval=3)
+        require(ended is True, f'a launch beside the skip held the worker route: {ended}')
+        self.finished('fail')
+        sleep(75)  # As in stops_at_two.
+        declined = [row['attempt'] for row in self.stage_log('skipped')]
+        later = [rows for step, rows in self.attempts().items() if step != 'C1/red']
+        require(late['id'] in declined and len(set(declined)) == len(declined), f'launches declined: {declined}')
+        require(self.verdicts() == [('C1', 'red', 1, 'quality', 'red:scope'), ('C1', 'red', 2, 'quality', 'red:scope')]
+                and len(self.worker('launch')) == 2 and len(self.ledger('launch')) == 2 and not self.ledger('refused')
+                and not self.stage_log('prepare-failed') and not self.held() and not self.suspended()
+                and len(later) == 11 and all(len(rows) == 1 and meta(rows[0], 'outcome') == 'skipped' for rows in later)
+                and not self.exists('C2'), 'the declined launch left a hold, a record, a worker or a worktree')
+
     def working(self, key):
         """Wait for the worker of `key` to start. With `hold-submit` in place it then stops short of submitting.
 
