@@ -31,6 +31,14 @@ Rules for beads:
 - Every requirement ID must appear in the criteria of at least one bead.
 - Each criterion states an input and the exact observable result. Avoid words
   like "properly", "correctly" or "handles".
+- Write the input as a concrete call to a Go function in the package, such as
+  run([]string{"X"}, &out, &errOut), and the result as exact return values and
+  output. No test may start a process or inspect source, imports or go.mod.
+- A limit on the implementation, such as "standard library only", is not a
+  result. State it under "keep", and list its requirement ID on a related criterion.
+- Do not give a bead only behavior that an earlier bead may already implement,
+  such as error handling in a function the earlier bead writes. Put it in the
+  earlier bead.
 - Every criterion and every "keep" entry must still hold when all beads are
   done. The tests written for a bead are never edited, and they run again after
   every later bead. So never state temporary behavior that a later bead changes,
