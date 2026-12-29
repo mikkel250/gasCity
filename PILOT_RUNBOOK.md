@@ -130,7 +130,7 @@ The runner retries once, and only when the answer is not valid JSON or fails pre
 
 ### Batch image: build, install and roll back
 
-**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas, the worker prompts, the current [`start-city.sh`](infra/start-city.sh) with the pilot's `.gitignore`, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
+**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas and `catalog-replay`, the worker prompts, the current [`start-city.sh`](infra/start-city.sh) with the pilot's `.gitignore`, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
 
 ```sh
 bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
@@ -143,14 +143,18 @@ infra/tests/pilot-run-v2-green-recheck.sh "$IMAGE"
 infra/tests/pilot-run-v2-gc-limits.sh "$IMAGE"
 infra/tests/pilot-run-v2-evidence.sh "$IMAGE"
 infra/tests/start-city-v2.sh "$IMAGE"
+infra/tests/pilot-run-v2-replay.sh "$IMAGE"
 python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps installed-full
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps installed-single
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-replay
+python3 -B -m unittest infra/tests/test_pilot_replay.py
 ```
 
-The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The two `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, and one single-bead `help` pilot. For a single-bead run, `review` and `wait` rerun the green gate, for at most 150 seconds and leaving none of its processes, and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes, root-owned. The three `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, one single-bead `help` pilot, and one [replay](#replay-one-implementation-step) of a failed green step. For a single-bead run, `review` and `wait` rerun the green gate, for at most 150 seconds and leaving none of its processes, and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
 
 **Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID. This image's active profile is v2, so where that procedure compares `profile_sha256`, use `shasum -a 256 profiles/composer-pilot-v2.json`. Qualify it with a single-bead pilot, which `review` accepts. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
 
@@ -243,14 +247,15 @@ jq -enr --arg run "$RUN" --arg plan "$(shasum -a 256 plan.json | cut -d ' ' -f 1
     --slurpfile chain "approved-chain-$RUN.json" --argjson launch "$(tail -n 1 "launch-$RUN.txt")" '
     def bound: [.base, .plan_sha256, .config_sha256, .profile];
     if ($chain | length) == 1 and ($launch | bound | all(type == "string")) and $launch.run == $run
+        and ($launch | has("replay") | not)
         and ($chain[0] | bound) == ($launch | bound) and $launch.plan_sha256 == $plan and $launch.main == $main
     then "The approved chain of \($run) matches the launch, plan.json and main"
-    else error("DO NOT PUBLISH: the approved chain, the launch snapshot, plan.json and main differ") end'
+    else error("DO NOT PUBLISH: the launch was a replay, or the approved chain, the launch snapshot, plan.json and main differ") end'
 ```
 
 An approved chain does not name its run, and two runs of one plan can have chains that differ only in their commits. The run ID in the two file names is what ties a chain to its launch: use the names above, set `RUN` once, and never copy or rename these files.
 
-Workers share a user with the controller and can write the whole run directory. One that rewrites the plan, the manifest and `dispatch.json` together passes every check inside the container, `verify` included. So does one that moves `main` and changes `dispatch.json` to agree. Only this comparison, against files that never entered the container again, shows it.
+Workers share a user with the controller and can write the whole run directory. One that rewrites the plan, the manifest and `dispatch.json` together passes every check inside the container, `verify` included. So does one that moves `main` and changes `dispatch.json` to agree. A [replay](#replay-one-implementation-step) of the last step holds a verdict for every stage, so one that also removes the replay from the ledger and recomputes its digests gets an ordinary approved chain from `verify`; the `replay` field of your launch snapshot still shows what was launched. Only this comparison, against files that never entered the container again, shows these.
 
 - `prepare`, `launch`, `wait`, `review` and `verify` allow 15 seconds for each Gas City call that checks the formula layout and the profile, and `launch` also for each earlier workflow and the event cursor. `gc timed out` or "do not resolve to the protected pack" on a busy host can mean only that: check that `gc formula list --json` and `gc config show` answer, then repeat the command.
 - `prepare` reruns the planner's preflight on base `2aff2b21b6a5fb9d9b192013db169ab83738b9b6`, stores the plan read-only with its SHA-256 and renders the workers' context packs. It prepares nothing for a plan that fails preflight or names another base. If any earlier run launched the same plan, it refuses, whether that run passed, failed, was cancelled or was cut short: change the plan, or repeat it on purpose with `--trial 'REASON'`, which the manifest records. The reason cannot be blank. The message names the earlier runs. `prepare` does not read their ledgers, because a damaged or shortened ledger can hide attempts; use `report` to see how they were spent. The formula is chosen by bead count (5 to 8); a plan never adds or edits one.
@@ -259,8 +264,8 @@ Workers share a user with the controller and can write the whole run directory. 
 - `report` lists every launched attempt from the ledger, with its launches, verdict and times, or `no verdict`. `status` adds the workflow's beads and, under a bead whose worker reported itself blocked, what it wrote.
 - `wait`, `verify`, `report` and `status` read the ledger under the same rules as the gate. If the gate would refuse it, none of its verdicts count: `verify`, and `wait` once the workflow has closed, exit 3, and `report` and `status` print `DAMAGED` and exit 3. Preserve the run directory and find the cause; do not edit the ledger. An unfinished last line only means that its writer was killed: it does not count, `report` and `status` say so, and the gate removes it on its next read.
 - A ledger that passes these rules can still be forged. The digest chain has no key, so a worker that rewrites the whole ledger can make one that holds, and `wait` then reports a pass. Only `verify`, which judges every commit again, is grounds to publish.
-- `prepare --plan` and every `launch` look at each directory under `/factory/pilot-runs` and refuse if one is damaged, whichever plan or task it ran and even with `--trial`, because it could be a launch of this plan that lost its record. The message names the run. This catches a record that was lost, cut short, or altered so that it no longer names its own run, its plan or task, and its manifest. Only `launch` also asks Gas City whether the recorded workflow is that run's own and closed. It does not catch a run whose launch records were all removed on purpose, or a removed directory. Only the launch snapshots you keep outside the container show those. **A damaged single-bead run therefore also blocks a batch** until you move it aside. A run directory is sound in one of two states:
-  - Never launched: it holds exactly what `prepare` writes, with nothing but context packs in `packs`, and a readable manifest. Without a manifest `prepare` was interrupted; that directory is ignored. Put no notes or other files in a run directory before its launch; if that is all that is wrong, remove them.
+- `prepare --plan`, `prepare --from-test-commit` and every `launch` look at each directory under `/factory/pilot-runs` and refuse if one is damaged, whichever plan or task it ran and even with `--trial`, because it could be a launch of this plan that lost its record. The message names the run. This catches a record that was lost, cut short, or altered so that it no longer names its own run, its plan or task, and its manifest. Only `launch` also asks Gas City whether the recorded workflow is that run's own and closed. It does not catch a run whose launch records were all removed on purpose, or a removed directory. Only the launch snapshots you keep outside the container show those. **A damaged single-bead run therefore also blocks a batch** until you move it aside. A run directory is sound in one of two states:
+  - Never launched: it holds exactly what `prepare` writes, with nothing but context packs in `packs`, a readable manifest and an empty ledger. The ledger of a [replay](#replay-one-implementation-step) holds the accepted stages it starts from, and nothing else. Without a manifest `prepare` was interrupted; that directory is ignored. Put no notes or other files in a run directory before its launch; if that is all that is wrong, remove them.
   - Launched: `dispatch.json` names this run, its plan or task, and the hash of the `manifest.json` that is there. Both must be complete regular files; a link or a FIFO is refused. Damage to its plan or ledger does not matter here.
 - To get past a damaged run, move its directory out of `/factory/pilot-runs`, but only in this order:
   1. Confirm in Gas City that its workflow is closed: `docker compose exec -T -w /factory/city city gc bd list --all --limit 0 --metadata-field 'gc.var.run=RUN_ID' --json` must show exactly one `gc.kind=workflow` record, with status `closed`. `launch` finds earlier workflows only through the files in these directories, so moving one that is still open lets a second workflow start beside it. If it is open, or none or several match, leave the directory where it is.
@@ -268,7 +273,46 @@ Workers share a user with the controller and can write the whole run directory. 
   3. Nothing will refuse a plan that only this run launched any more. Treat the next run of that plan as a deliberate repeat: `prepare --plan FILE --trial 'REASON'`, naming the moved run in the reason. Do not launch a run of the plan that was prepared without `--trial`.
 - `verify` makes the same snapshot checks, runs the judging rules again on every accepted commit, writes the results to a new `verify-*.json` in the run directory without touching the ledger, and prints the [approved chain](infra/publisher/README.md) only if all pass. Exit 3 means no chain: do not publish.
 
-`config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the six formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.
+`config_sha256` covers the launcher, the guard, `batch-stage`, both single-bead gates, every file of the judging module, the seven formulas, the prompts and the active profile. The plan varies per run, so its hash is recorded separately. A step that fails twice stops the batch for the owner (see the policy above); never prepare a new run to get a fresh budget.
+
+### Replay one implementation step
+
+**Built and rehearsed offline with the batch image; not installed on the current factory.** To run one bead's green step again from tests a batch already accepted, name the accepted test commit by its full ID. `report` on the batch shows it on the bead's passing red line. Type the batch's run ID, the bead and that commit yourself, note them on the host, and keep the batch's `plan.json` in the current directory: they are what you check the result against.
+
+```sh
+SOURCE_RUN=BATCH_RUN_ID BEAD=BEAD_ID TEST_COMMIT=FULL_COMMIT_ID
+RUN=$(docker compose exec -T city pilot-run prepare --from-test-commit "$TEST_COMMIT" --trial 'REASON')
+docker compose exec -T city pilot-run launch "$RUN" | tee "launch-$RUN.txt"   # keep this file on the host
+docker compose exec -T city pilot-run wait "$RUN" --timeout 55m
+docker compose exec -T city pilot-run report "$RUN"
+docker compose exec -T city pilot-run verify "$RUN" > "replay-$RUN.json"
+```
+
+Workers can write the run directory here too. One from another run can swap the prepared replay's test commit or plan before the launch, and the launch snapshot, `verify` and the result then all agree on the substitute. So compare the result with what you typed and your `plan.json`, as well as with the launch snapshot, before you rely on it:
+
+```sh
+jq -enr --arg run "$RUN" --arg source "$SOURCE_RUN" --arg bead "$BEAD" --arg commit "$TEST_COMMIT" \
+    --arg plan "$(shasum -a 256 plan.json | cut -d ' ' -f 1)" \
+    --slurpfile result "replay-$RUN.json" --argjson launch "$(tail -n 1 "launch-$RUN.txt")" '
+    def bound: [.run, .base, .plan_sha256, .config_sha256, .profile];
+    def replayed: [.source_run, .bead, .test_commit];
+    ($result[0] + {}) as $r | ($launch.replay + {}) as $from | [$source, $bead, $commit] as $typed |
+    if $r.kind == "replay" and ($launch | bound | all(type == "string")) and ($r | bound) == ($launch | bound)
+        and $launch.run == $run and $launch.plan_sha256 == $plan
+        and ($r | replayed) == $typed and ($from | replayed) == $typed
+    then "The replay result matches the launch"
+    else error("DO NOT USE: the replay result differs from the launch snapshot, plan.json or what you typed") end'
+```
+
+- `prepare` takes nothing but the commit. The run, bead and plan are those of the one run whose own ledger has a passing red verdict for it; the manifest names them under `replay`, and `launch` binds them in the snapshot. It prepares nothing for any other commit: an implementation commit, tests that failed the red check, an abbreviated ID, or tests whose run no longer has an accepted commit for every earlier stage. It reads every launched batch run, ledger included, to find the one source. So a damaged run directory, or a damaged ledger in any batch run, stops it until that directory is moved aside, in the order given under [Run a batch](#run-a-batch). If the source run itself is moved aside, its tests cannot be replayed.
+- Before it prepares anything it reruns the judging rules of this image on the test commit and on every accepted commit before it, so tests the current rules would refuse are refused here too. This takes about as long as `verify` on those stages. `the judge could not decide, rerun prepare` means that the judge timed out, could not start or gave no verdict, not that the tests were refused.
+- The plan is the earlier run's stored plan, read once: the copy the commits were judged against becomes the new run's plan. `prepare` reruns preflight on it and renders new context packs. The packs leave out the earlier run's failed attempts, but nothing stops the worker from reading them: that run's `batch/RUN/BEAD/green/*` branches and its run directory stay in the shared volume. So does an accepted implementation, so don't use a replay to compare workers on a bead that already passed: copying that commit would pass the gate.
+- The earlier run launched the plan, so a replay always repeats it: `--trial 'REASON'` is required, and the reason cannot be blank. `launch` requires it again, also when the earlier run has since been moved aside. Once launched, the replay counts as a launch of the plan like any other, whether it passes or fails, and the next run of the plan needs a reason too. A prepared replay blocks no other run. Before its launch its ledger must hold exactly the accepted stages it starts from; with anything more or less, the directory counts as damaged. The [failure policy](#phase-1b-batch-dispatch) still applies: a step that failed twice stops for the owner, and a replay is not a way around that. Use it when the owner asks for the trial, or to compare workers on the same tests of a bead that has not passed.
+- The step is the batch's own green step: the same worker role and prompt, two attempts, the same guard and the same gate, which starts the tree at the test commit and judges the commit against those tests and the plan. The new run's ledger starts with a launch, judging and verdict record for each stage the earlier run accepted up to the test commit, which is where the gate reads what the step builds on. Each names the earlier run under `source`, and no approved chain can contain such a record, even if the manifest no longer says that the run is a replay. A worker can rewrite those records too, so the [batch comparison](#run-a-batch) refuses any launch snapshot with a replay. The earlier run and its commits are not changed.
+- The replay formula (`catalog-replay`) is generated from the batch formulas' green step and is covered by `config_sha256`. The profile's `formulas` table does not list it, because it has no limits of its own: the validator names it and requires the batch's attempts and gate timeout, so allowing it changes no profile and no `profile_sha256`. The validator refuses any other formula file in the image.
+- `wait`, `status` and `report` work as for a batch. `verify` reruns the judging rules on the one accepted commit and prints a replay result: the run, the source run, the bead, the test commit and the accepted commit. **It is not an approved chain and cannot be published**: the publisher accepts only a whole batch. Exit 3 means no result.
+
+The offline tests are `python3 -B -m unittest infra/tests/test_pilot_replay.py`, `infra/tests/pilot-run-v2-replay.sh IMAGE` and the `installed-replay` case of the [batch rehearsal](infra/tests/catalog-batch/README.md#the-built-image).
 
 ### Guard recovery
 

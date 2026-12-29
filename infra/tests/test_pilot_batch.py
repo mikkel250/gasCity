@@ -613,7 +613,9 @@ class Ledger(unittest.TestCase):
     def test_the_runbook_check_compares_the_chain_with_the_host_records(self):
         """The commands an operator pastes, on sample files."""
         text = (ROOT / 'PILOT_RUNBOOK.md').read_text()
-        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:] if part.startswith('jq -enr --arg run')]
+        # The replay check has a block of its own (test_pilot_replay.py). This one guards publishing.
+        block, = [part.split('```')[0] for part in text.split('```sh\n')[1:]
+                  if 'DO NOT PUBLISH' in part.split('```')[0]]
         plan = '{"beads": []}\n'
         chain = {'schema': 1, 'base': BASE, 'plan_sha256': hashlib.sha256(plan.encode()).hexdigest(),
                  'profile': 'composer-pilot-v2', 'config_sha256': 'c' * 64, 'commits': []}
@@ -653,6 +655,12 @@ class Ledger(unittest.TestCase):
         self.assertFalse(compared(main=''))
         self.assertFalse(compared(launch={**launch, 'main': None}, main=''))
         self.assertFalse(compared(run='run-2'))
+        # A replay of the last step holds a verdict for every stage. Stripped of its replay markers in the run
+        # directory, it verifies as a batch with a chain that agrees with the launch in all but this.
+        replay = {'source_run': 'run-0', 'bead': 'C5', 'test_commit': 'e' * 40, 'start': 'f' * 40,
+                  'source_profile': 'composer-pilot-v2', 'source_config_sha256': 'c' * 64}
+        for value in (replay, {}, None):
+            self.assertFalse(compared(launch={**launch, 'replay': value}), value)
         self.assertTrue(compared())
         for damaged in ('', 'no JSON', json.dumps(chain) * 2):
             self.assertFalse(compared(damaged), damaged)
