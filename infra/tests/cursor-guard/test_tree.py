@@ -10,6 +10,8 @@ from pathlib import Path
 import shutil
 import signal
 import sys
+import tempfile
+from time import monotonic, sleep
 from unittest.mock import patch
 
 entry, cli = sys.argv[1:]
@@ -17,6 +19,9 @@ loader = SourceFileLoader('guard', entry)
 guard = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(guard)
 guard.ENTRY = entry  # As launched by Gas City, not as imported here.
+PROVIDER = guard.profile()['provider']
+ROUTE = [*PROVIDER['args'], *(item for key in ('model', 'effort') if key in PROVIDER['option_defaults']
+                              for item in (f'--{key}', PROVIDER['option_defaults'][key]))]
 assert Path('/.dockerenv').exists() and Path(guard.CLIS[cli]).samefile('/fixtures/cursor-agent')
 
 
@@ -64,7 +69,7 @@ def failed_before_signal(operation):
             with patch.object(guard, 'BATCH_STAGE', '/bin/false'):
                 assert guard.prepare(guard.reserve('stop-race', 60)) == 75
         else:
-            assert guard.launch(['1']) == 1
+            assert guard.launch([*ROUTE, '1']) == 1
         kill.assert_not_called()
     incident = json.loads((guard.HOLD / 'incident.json').read_text())
     assert incident['class'] == ('prepare_failed' if operation == 'prepare' else 'cli_exit_failure')
@@ -78,7 +83,7 @@ def failed_before_signal(operation):
 def incomplete(operation):
     # Only the worker ignores all kill attempts; gc suspend runs for real.
     tree = guard.Tree(['/bin/sleep', '30'])
-    end = 'deadline' if operation == 'deadline' else 'stop'
+    end = 'deadline' if operation.startswith('deadline') else 'stop'
     real_tree = guard.Tree
 
     def spawn(argv, *args, **kwargs):
@@ -89,22 +94,30 @@ def incomplete(operation):
             guard.request_stop(signal.SIGTERM, None)
         return end
 
+    def kill(_pid, _sig):
+        if operation == 'deadline-then-stop':
+            guard.request_stop(signal.SIGTERM, None)
+
+    started = monotonic()
     try:
         with patch.object(guard, 'Tree', spawn), patch.object(tree, 'wait', wait), \
-                patch.object(os, 'kill', return_value=None):
+                patch.object(os, 'kill', kill), patch.object(guard, 'DRAIN_LIMIT', 3):
             if operation == 'prepare':
                 code = guard.prepare(guard.reserve('stop-budget-test', 60))
             else:
-                code = guard.launch(['0'])
+                code = guard.launch([*ROUTE, '0'])
         incident = json.loads((guard.HOLD / 'incident.json').read_text())
         entry = json.loads((guard.HOLD / 'native-suspend.log').read_text())
+        # Only a deadline without an external stop drains past STOP_LIMIT, and that ends too.
+        elapsed = monotonic() - started
+        assert 3 <= elapsed < 5 if operation == 'deadline' else elapsed < 2, (operation, elapsed)
         assert incident['reaped_all'] is False and not tree.empty
         if end == 'stop':
             assert code == 143 and incident['class'] == 'worker_stop_incomplete'
             assert entry['deferred'] and not entry['ok']
         else:
             assert code == 124 and incident['class'] == 'worker_wall_time_exceeded'
-            assert entry['ok'] and not entry['deferred']
+            assert entry['ok'] == (operation == 'deadline') and entry['deferred'] != entry['ok']
         errors = StringIO()
         try:
             with redirect_stderr(errors):
@@ -119,6 +132,26 @@ def incomplete(operation):
     shutil.rmtree(guard.HOLD)
     guard.stop_deadline = None
     guard.guard_signals.clear()
+
+
+def deadline_drain():
+    # KILL starts only after STOP_LIMIT here, so an ordinary stop gives up on this worker.
+    # As launch() does. Otherwise init adopts the descendant, and the guard calls its tree empty.
+    guard.prctl(guard.PR_SET_CHILD_SUBREAPER, 1)
+    with tempfile.TemporaryFile() as output:
+        tree = guard.Tree(['/bin/sh', '-c', 'trap "" TERM; sleep 30 & echo $!; wait'], output)
+        while not (line := os.pread(output.fileno(), 20, 0)).endswith(b'\n'):
+            sleep(.01)
+    processes = [Path(f'/proc/{pid}') for pid in (tree.pid, int(line))]
+    assert (processes[1] / 'stat').read_text().rsplit(')', 1)[1].split()[1] == str(tree.pid)
+    data = guard.reserve('drain-test', 60, cli)
+    with patch.object(guard, 'TERM_WINDOW', guard.STOP_LIMIT + .1):
+        assert tree.stop() is False
+        assert guard.latch(data, 'worker_wall_time_exceeded', 124, tree) == 124
+    incident = json.loads((guard.HOLD / 'incident.json').read_text())
+    assert incident['reaped_all'] is True and tree.empty and tree.root_signal == signal.SIGKILL
+    assert not any(process.exists() for process in processes), processes  # Whatever the guard recorded.
+    shutil.rmtree(guard.HOLD)
 
 
 def failed_record_write():
@@ -144,7 +177,7 @@ def unavailable_cli():
     with patch.dict(guard.CLIS, {cli: '/opt/missing/' + Path(guard.CLIS[cli]).name}), \
             patch.object(os, 'fork') as fork, redirect_stderr(errors):
         try:
-            guard.launch(['0'])
+            guard.launch([*ROUTE, '0'])
         except SystemExit as error:
             assert error.code == 75 and 'CLI unavailable' in errors.getvalue()
         else:
@@ -155,9 +188,10 @@ def unavailable_cli():
 
 wait_boundaries()
 failed_record_write()
+deadline_drain()
 unavailable_cli()
 with patch.object(guard, 'warm_stores', return_value=True):
     for operation in ('prepare', 'launch'):
         failed_before_signal(operation)
-    for operation in ('prepare', 'launch', 'deadline'):
+    for operation in ('prepare', 'launch', 'deadline', 'deadline-then-stop'):
         incomplete(operation)

@@ -55,7 +55,7 @@ def on_term(*_):
 for fd in Path('/proc/self/fd').iterdir():
     if fd.exists():
         assert not fd.samefile(state / 'lock')
-case, = sys.argv[1:]
+case = sys.argv[-1]  # After the model and any other options.
 emit('cli')
 if case.isdigit():
     sys.exit(int(case))
@@ -71,6 +71,15 @@ if case == 'term-failure':
     emit('ready')
     while True:
         signal.pause()
+if case == 'deep':
+    # Each generation outlives TERM and hands the next one to the guard only when it is killed.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for _ in range(300):
+        if os.fork():
+            while True:
+                signal.pause()
+        emit('generation')
+    linger('ready')
 if case == 'abandoned':
     linger('ready')
 if case == 'drained':

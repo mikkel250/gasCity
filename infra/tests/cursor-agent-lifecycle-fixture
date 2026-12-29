@@ -24,6 +24,9 @@ state = Path('/factory/city/.gc/runtime/cursor-guard')
 conversation = 'b97ea24e-a430-4039-b1ed-a526eced971c'  # synthetic provider hook ID
 CLAUDE = Path(sys.argv[0]).name == 'claude'
 MODEL = 'claude-haiku-5-5' if CLAUDE else 'composer-2.5'
+# What the guard requires of a launch, before the operator's own fixture arguments.
+ROUTE = [*(('--disallowedTools=Agent,Task,Workflow,Skill', '--effort', 'low') if CLAUDE else ('-f', '--trust')),
+         '--model', MODEL]
 # Flags recorded with their values. Never the prompt.
 SHOWN = ('--resume', '--model') + (('--session-id', '--effort') if CLAUDE else ())
 CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN')
@@ -103,7 +106,7 @@ call = str(os.getpid())
 start = (state / 'last-cli').read_text().splitlines()[0] if (state / 'last-cli').is_file() else ''
 parent = os.getppid()
 guarded = (state / 'inflight').is_dir() and start == f'start {parent}'
-if args == ['fixture-cold-proxy'] and guarded and not os.environ.get('GC_SESSION_ID'):
+if args == [*ROUTE, 'fixture-cold-proxy'] and guarded and not os.environ.get('GC_SESSION_ID'):
     # The guard, not this worker query, must have started the shared proxy.
     pid = child_of(1, PROXY)
     if pid is None:
@@ -111,14 +114,14 @@ if args == ['fixture-cold-proxy'] and guarded and not os.environ.get('GC_SESSION
     (probe / 'warm-proxy').write_text(str(pid))
     query_pilot_store()
     sys.exit(0)
-if args[:1] == ['fixture-worker-proxy'] and guarded and not os.environ.get('GC_SESSION_ID'):
-    case = args[1]
+if args[:-1] == [*ROUTE, 'fixture-worker-proxy'] and guarded and not os.environ.get('GC_SESSION_ID'):
+    case = args[-1]
     emit('proxies.jsonl', dict((imitate_proxy if case == 'imitator' else replace_proxy)(parent), case=case, guard=parent))
     if case == 'exit-0':
         sys.exit(0)
     while True:
         time.sleep(60)
-if args == ['--model', MODEL, 'fixture-inject-quota'] and guarded and not os.environ.get('GC_SESSION_ID'):
+if args == [*ROUTE, 'fixture-inject-quota'] and guarded and not os.environ.get('GC_SESSION_ID'):
     emit('injected.jsonl', dict(guarded=True, mode='synthetic-operator-test'))
     sys.exit(1)
 emit('calls.jsonl', dict(call=call, wrapper=identity(parent), cli=identity(os.getpid()), guarded=guarded,
