@@ -191,9 +191,13 @@ class RunnerTests(unittest.TestCase):
 
     def test_blank_or_repeated_model_report_fails(self):
         clean = json.dumps(fixture.answer())
-        twice = step(clean)
-        twice['lines'].insert(0, json.dumps({**INIT, 'model': 'Another Model'}))
-        for label, reported in {'blank': step(clean, model=' '), 'two init events': twice}.items():
+        for label, first in {'two init events': REPORTED, 'two, one blank': ' ', 'two, one null': None}.items():
+            twice = step(clean)
+            twice['lines'].insert(0, json.dumps({**INIT, 'model': first}))
+            with self.subTest(label):
+                self.setUp()
+                self.assert_failed(self.run_review(twice, answered()), 'model_missing')
+        for label, reported in {'blank': step(clean, model=' ')}.items():
             with self.subTest(label):
                 self.setUp()
                 self.assert_failed(self.run_review(reported, answered()), 'model_missing')
@@ -202,6 +206,17 @@ class RunnerTests(unittest.TestCase):
         other = step(json.dumps(fixture.answer()), model='Composer 2.5 Fast')
         record = self.assert_failed(self.run_review(other, answered()), 'model_mismatch', status=4)
         self.assertEqual(record['attempts'][0]['reported_model'], 'Composer 2.5 Fast')
+
+    def test_another_model_in_any_init_event_stops(self):
+        clean = json.dumps(fixture.answer())
+        for label, models in {'first of two': ('Another Model', REPORTED), 'last of two': (REPORTED, 'Another Model'),
+                              'beside a blank': (' ', 'Another Model'), 'not text': ({'id': 'other'},), 'empty object': ({},)}.items():
+            with self.subTest(label):
+                self.setUp()
+                reported = step(clean, model=None)
+                reported['lines'][:0] = [json.dumps({**INIT, 'model': model}) for model in models]
+                record = self.assert_failed(self.run_review(reported, answered()), 'model_mismatch', status=4)
+                self.assertNotIn(record['attempts'][0]['reported_model'], (None, REPORTED))
 
     def test_quota_error_stops_without_a_rerun(self):
         for label, quota in {

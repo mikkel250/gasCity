@@ -1,6 +1,6 @@
 # Catalog CLI pilot workflows
 
-**Live factory:** On the Docker context in the [current factory record](FACTORY_SETUP.md#current-factory), plain `docker compose` from the repo root defaults to `gascity-factory-clean-v1` and its qualified local image. Clear any rehearsal overrides (`COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `GASCITY_FACTORY_IMAGE`) before running the live examples. Agents may launch within the included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
+**Live factory:** On the Docker context in the [current factory record](FACTORY_SETUP.md#current-factory), plain `docker compose` from the repo root defaults to `gascity-factory-auto-v1` and its qualified local image, which runs [`auto-pilot-v1`](#auto-batch-image). Clear any rehearsal overrides (`COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `GASCITY_FACTORY_IMAGE`) before running the live examples. Agents may launch within the included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
 
 The original pilot task is to accept surrounding whitespace on an otherwise valid catalog code: ` AB-123 ` should print `AB-123`; malformed codes, lowercase, and internal whitespace should still be rejected. Task implementations stay on run-specific branches. Nothing is pushed, merged, or published.
 
@@ -28,7 +28,7 @@ Replace `RUN_ID` below with the printed ID and run this **once** (it uses includ
 docker compose exec -T city pilot-run launch RUN_ID
 ```
 
-It prints the Gas City workflow bead ID. Launch can use Cursor allowance. The template pins `composer-2.5` for both roles; there is no fallback. Close any manual smoke session first so it doesn’t occupy the worker seat.
+It prints the Gas City workflow bead ID. Launch can use Cursor allowance. The active profile sets the model for both roles (`auto` on the current factory, `composer-2.5` on a Composer image); there is no fallback. Close any manual smoke session first so it doesn’t occupy the worker seat.
 
 ```sh
 docker compose exec -T city pilot-run status RUN_ID
@@ -76,7 +76,7 @@ For an authorized launch, the launcher takes `CLAUDE_CODE_OAUTH_TOKEN` from its 
 
 ## Phase 1b batch dispatch
 
-The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; on the current factory the commands above still operate single-bead pilots. The [batch image](#batch-image-build-install-and-roll-back) that runs a plan natively is built and rehearsed offline but not installed. Do not use the rehearsal launcher against the live factory.
+The [Catalog plan](docs/plans/phase-1b-catalog-batch.md) is a fixture, not an approved dispatch manifest. The [C1–C6 rehearsal](infra/tests/catalog-batch/README.md) used fake workers; the commands above operate single-bead pilots. The current factory runs a [batch image](#batch-image-build-install-and-roll-back) that can run a plan natively; no batch has run live. Do not use the rehearsal launcher against the live factory.
 
 Before an unattended batch, verify the approved manifest and base, native red and green gates, per-bead attempt and worker wall-time limits, the one-seat and workflow limits, and the stop/recovery steps below. The fake-edit timeout and `pilot-run wait --timeout` do not enforce worker wall time. Run the [gate canaries](#gate-canaries) before live dispatch. Live acceptance also needs the external oracle and a host-side integration and publishing path that stops at an open PR.
 
@@ -96,7 +96,7 @@ Who decides what during a batch:
 
 ### Plan a batch
 
-The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, or `auto` on the [Auto image](#auto-batch-image-offline-only)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
+The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, or `auto` on the [Auto image](#auto-batch-image)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
 
 The image and the login volume come from the same running Compose `city` container, which must run a [batch image](#batch-image-build-install-and-roll-back): the pinned Option C image has no active profile, so the runner refuses it (`invalid_profile`). The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
 
@@ -130,7 +130,7 @@ The runner retries once, and only when the answer is not valid JSON or fails pre
 
 ### Batch image: build, install and roll back
 
-**Built and rehearsed offline; not installed on the current factory.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas and `catalog-replay`, the worker prompts, the current [`start-city.sh`](infra/start-city.sh) with the pilot's `.gitignore`, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
+**Installed on the current factory in its [Auto form](#auto-batch-image); no batch has run live.** The batch image is the pinned Option C image (`sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) plus one layer of whole files from one commit: the guard, `batch-stage`, the [bead judge](infra/bead_judge/README.md) and planner checks, the `catalog-batch-5` to `-8` formulas and `catalog-replay`, the worker prompts, the current [`start-city.sh`](infra/start-city.sh) with the pilot's `.gitignore`, this launcher and [`composer-pilot-v2`](profiles/composer-pilot-v2.json) as `/opt/factory/profiles/active.json`. The guard, the validator and `pilot-run` all read that one profile. `composer-pilot-v1.json` stays in the image as a record; the guard refuses it because it sets no wall time.
 
 ```sh
 bash infra/pilot-profile/v2/build-image.sh gascity-factory-batch:composer-pilot-v2   # prints the image ID
@@ -170,7 +170,7 @@ Never start the old image on volumes the batch image prepared, or the reverse: e
 
 **Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. Use it only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): for new runs, never inside a run or batch, and never pooled with Composer results.
 
-Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts three profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image-offline-only) with `cursor` and `auto`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
+Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts three profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
 ```sh
 CLAUDE_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)   # needs the network once
@@ -202,14 +202,14 @@ The denied tools are the ones that started a subagent on another model in the pi
 
 Unproven until a live run: that the real CLI starts without a first-run dialog, becomes ready for Gas City, runs the session-start hooks and keeps `--effort low` (the fake only shows which flags and variables reach it). Gas City writes its skills for a Claude worker under `.claude/` in the rig's main work tree. A rig that this image seeds ignores that directory; no gate reads that tree, and worker attempt trees stayed clean in the rehearsal.
 
-### Auto batch image (offline only)
+### Auto batch image
 
-**Built and rehearsed offline with a fake Cursor CLI; not installed, no model called.** [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
+**This is the [current factory's](FACTORY_SETUP.md#current-factory) image.** It was rehearsed offline with a fake Cursor CLI, then installed on December 29, 2026, where a live single-bead pilot passed on the installed image ([record](docs/evidence/2026-12-29-auto-factory-install.md)). [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
 
 **Results name no model.** A run records `requested_model: auto`, which says nothing about which model did the work, and different calls in one run may use different models. Don't pool Auto results with Composer or Haiku results, and don't cite them as evidence about any model.
 
 ```sh
-bash infra/pilot-profile/v2/build-image.sh --auto gascity-factory-batch:auto-pilot-v1   # prints the image ID
+bash infra/pilot-profile/v2/build-image.sh --auto gascity-factory-batch:auto-pilot-v1-candidate   # prints the image ID
 infra/tests/pilot-profile-v2-auto-image.sh   # contents, and the default build is still Composer
 IMAGE=sha256:IMAGE_ID
 infra/tests/pilot-run-v2-wait.sh "$IMAGE"
@@ -219,13 +219,13 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-single
 ```
 
-Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated.
+Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated. The tag `gascity-factory-batch:auto-pilot-v1` names the [installed image](FACTORY_SETUP.md#current-factory): build under a candidate tag, and move that tag only when you record a replacement.
 
 [Plan a batch](#plan-a-batch) on this image asks for `auto`, because the runner takes the model from the image's active profile. `planner-run.json` records `requested_model: auto` and whatever name the CLI reported.
 
 **Never swap this image and a Composer image on existing volumes.** The city config on the volume keeps the old model, and `cursor-guard` refuses every launch whose `--model` is not the active profile's (`launch must carry --model auto exactly once, as the profile does`). It exits 75 before it reserves the seat, so no attempt is spent, but an open batch gets no worker until the matching image is back.
 
-Unproven until a live run: that the pinned CLI accepts `--model auto` on this account, in the interactive worker and in the `--print` planner call; what it reports as the model; that Auto draws on the included allowance with on-demand usage off; and how it behaves when that allowance runs out.
+The live pilots show that the pinned CLI accepted the interactive worker launch with `--model auto` on this account. Still unproven: the `--print` planner call, what the CLI reports as the model, that Auto draws on the included allowance with on-demand usage off, and how it behaves when that allowance runs out.
 
 ### Run a batch
 
@@ -277,7 +277,7 @@ Workers share a user with the controller and can write the whole run directory. 
 
 ### Replay one implementation step
 
-**Built and rehearsed offline with the batch image; not installed on the current factory.** To run one bead's green step again from tests a batch already accepted, name the accepted test commit by its full ID. `report` on the batch shows it on the bead's passing red line. Type the batch's run ID, the bead and that commit yourself, note them on the host, and keep the batch's `plan.json` in the current directory: they are what you check the result against.
+**Built and rehearsed offline with the batch image; never run live.** To run one bead's green step again from tests a batch already accepted, name the accepted test commit by its full ID. `report` on the batch shows it on the bead's passing red line. Type the batch's run ID, the bead and that commit yourself, note them on the host, and keep the batch's `plan.json` in the current directory: they are what you check the result against.
 
 ```sh
 SOURCE_RUN=BATCH_RUN_ID BEAD=BEAD_ID TEST_COMMIT=FULL_COMMIT_ID
@@ -385,7 +385,7 @@ If a gate fails, `status` shows the outcome, with the reason of a worker that se
 
 ### Cursor effort before a profile change
 
-Gas City workers use the container’s `cursor-agent`, not the host’s Pi extension. The [approved pilot profile](profiles/composer-pilot-v1.json) requests `composer-2.5` without an effort suffix. No change is needed for that baseline.
+Gas City workers use the container’s `cursor-agent`, not the host’s Pi extension. The [Composer baseline profile](profiles/composer-pilot-v1.json) requests `composer-2.5` without an effort suffix, and the current factory's [`auto-pilot-v1`](profiles/auto-pilot-v1.json) requests `auto`. Neither needs a change.
 
 For comparison, Pi 1.10.0 reported these **host** mappings for its `cursor` provider:
 
@@ -498,7 +498,7 @@ GASCITY_FACTORY_IMAGE="${QUALIFIED_IMAGE:?Set the verified local image ID}" \
   -f compose.yaml -f infra/compose-qualified.yaml up --no-build --pull never -d --wait city
 ```
 
-Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to the `shasum -a 256` of the profile this image runs, in the checkout: `profiles/composer-pilot-v1.json` for the Option C image, `profiles/composer-pilot-v2.json` for the [batch image](#batch-image-build-install-and-roll-back). The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
+Compare the new container's `.Image` (`docker inspect`) with `QUALIFIED_IMAGE`. In `/factory/city`, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` and compare its `profile_sha256` to the `shasum -a 256` of the profile this image runs, in the checkout: `profiles/auto-pilot-v1.json` for the [Auto batch image](#auto-batch-image) (the current factory's), `profiles/composer-pilot-v2.json` for the [Composer batch image](#batch-image-build-install-and-roll-back), `profiles/haiku-pilot-v1.json` for the Haiku image, `profiles/composer-pilot-v1.json` for the Option C image. The validator checks the protected pack, absolute check paths, and resolved worker provider command. Verify that `/opt/factory/pilot-workflow/cursor-guard` is executable and reports a clear `status`, and run the four `gc doctor` checks from the [setup record](FACTORY_SETUP.md#start-and-verify). Stop on any mismatch. Only then enable model access and qualify the replacement with a pilot that passes `wait` and `review`.
 
 After qualification, set the top-level `name:` in [`compose.yaml`](compose.yaml) to the value of `NEW_PROJECT` and update the [current factory designation](FACTORY_SETUP.md#current-factory). If the image changed, update the default `city.image` pin in `compose.yaml` to `QUALIFIED_IMAGE` too. Clear any rehearsal overrides from the shell and `.env`, then verify that `docker compose config` shows the new project name and qualified image ID before using plain Compose commands.
 
@@ -517,7 +517,14 @@ To roll back **only this helper**, select the recorded root-owned backup (set `B
 
 ## Restart or rehearse
 
-**First `up` on the existing factory:** The new default selects the qualified image by ID instead of by tag. Compose will recreate the controller even though the image and volumes are unchanged. Stop new launches, settle active workflows, and close or durably suspend idle model sessions before running `up`. Gas City can resume sleeping sessions after a restart.
+**Before `up` on the existing factory:** Compose recreates the controller if its resolved service configuration or image has changed. To check the configuration, compare these two hashes; if they differ, expect `up` to recreate it:
+
+```sh
+docker compose config --hash city
+docker inspect --format '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$(docker compose ps -aq city)"
+```
+
+Stop new launches, settle active workflows, and close or durably suspend idle model sessions before running `up`. Gas City can resume sleeping sessions after a restart.
 
 `docker compose up -d --wait --wait-timeout 180` uses the local image and retained volumes. Fresh volumes seed configuration from the image; restarting does not reinstall it. For upgrades, settle work before changing the image or configuration and [qualify the replacement image before selecting it](FACTORY_SETUP.md#load-the-image-on-a-new-host). Use the [backup policy](docs/OPERATOR_POLICY.md#upgrades) for volume changes.
 

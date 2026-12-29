@@ -62,7 +62,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. A failed or
 | Reason | Exit | Cause |
 |---|---:|---|
 | `timeout`, `cli_exit`, `cli_error` | 3 | The call timed out, exited nonzero, or reported an error result |
-| `model_missing` | 3 | The stream does not report exactly one model |
+| `model_missing` | 3 | The stream names no other model, but does not report the expected one exactly once |
 | `tool_used` | 3 | The stream reports tool activity. No tools are allowed; this detects usage, not prevention |
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro`; `detail` explains why without copying sandbox output |
@@ -70,7 +70,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. A failed or
 | `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `unclassified_content`, `invalid_arguments` | 3 | Nothing was sent to the model |
 | `infra_error` | 3 | A host file or process error; a call may already have been made (see `attempts`) |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
-| `model_mismatch` | 4 | A model other than `--reported-model` answered |
+| `model_mismatch` | 4 | Any `system`/`init` event reports a model other than `--reported-model` |
 | `cleanup_failed` | 4 | A container may still be running; `detail` names it |
 | `interrupted` | 4 | The runner received a stop signal; any failed container cleanup is reported as `cleanup_failed` instead |
 
