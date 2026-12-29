@@ -118,6 +118,13 @@ reject() {
     [[ ! -e $root/$name/manifest.json ]]
 }
 
+# No default project, from the option or the environment: a default goes stale when the factory is replaced.
+if COMPOSE_PROJECT=$project bash "$repo/infra/operator/volume-snapshot.sh" --context "$context" --skip-archive \
+    --backup-dir "$root/no-project" >no-project.stdout 2>no-project.stderr; then
+    echo 'Unexpected success: no-project' >&2; exit 1
+fi
+grep -F -- '--project is required' no-project.stderr
+[[ ! -e no-project ]]
 new_volume "$data"
 new_volume "$home"
 controller False "$home" 'exit 0'
@@ -382,6 +389,13 @@ if "${D[@]}" container inspect "$(<cancel.job)" >/dev/null 2>&1; then
 fi
 
 reject source-target 'invalid clone destination' --skip-archive --archive-image "$image" --clone-data-to "$data"
+# Neither factory's live volumes may be a destination. The helper refuses the name before it looks for the volume.
+for live in gascity-factory-clean-v1 gascity-factory-auto-v1; do
+    for role in data home; do
+        reject "live-target-$live-$role" 'invalid clone destination' --skip-archive --archive-image "$image" \
+            --clone-$role-to "${live}_city-$role"
+    done
+done
 # An existing empty destination is also somebody else's resource.
 new_volume "${project}-occupied_city-data"
 reject existing-target 'already exists' --skip-archive --archive-image "$image" \
