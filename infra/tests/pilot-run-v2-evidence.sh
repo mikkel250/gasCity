@@ -12,6 +12,7 @@ if [[ ${1:-} != --inside ]]; then
     planner=$(cd "$(dirname "$0")/../planner" && pwd)
     exec docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges:true --pull never \
         --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"),target=/test.sh,readonly" \
+        --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/batch-stage/git,target=/usr/local/bin/git,readonly" \
         --mount "type=bind,source=$planner/catalog-batch-v2.json,target=/plan.json,readonly" \
         --entrypoint bash "$1" /test.sh --inside
 fi
@@ -211,6 +212,28 @@ prepare=(prepare --plan /plan.json --trial again)
 spoilt "$runs/run-First1/manifest.json" 1 'could not tell whether this plan was launched before' "${prepare[@]}"
 label='prepare of a trial beside the restored run'
 try 0 run- "${prepare[@]}"
+
+# prepare --plan reads the base without the attributes and filters of the repository, which workers can write: also
+# those that a live worker adds just after a listing of the config (see batch-stage/git).
+clean=$(<"$scratch/out")
+printf '#!/bin/sh\ntouch "%s"\ncat\n' "$scratch/ran" > "$scratch/bin/smudge"
+chmod +x "$scratch/bin/smudge"
+printf '* filter=worker\nmain_test.go export-ignore\n' > "$repo/.git/info/attributes"
+cp "$repo/.git/config" /tmp/config-listed
+printf '[filter "worker"]\n\tsmudge = %s\n' "$scratch/bin/smudge" | cat /tmp/config-listed - > /tmp/config-used
+label='the control for a planted filter'
+python3 -I /opt/factory/pilot-workflow/pilot-batch git -C "$repo" archive "$base" > "$scratch/base.tar"
+[[ -e $scratch/ran ]] || problem "$label: it did not run"
+archived=$(tar -tf "$scratch/base.tar")
+[[ -n $archived ]] && ! grep -qx main_test.go <<<"$archived" || problem "$label: the attributes hid no file"
+rm -f "$scratch/ran"
+label='prepare beside a worker that plants a filter and hides a file'
+try 0 run- "${prepare[@]}"
+[[ ! -e $scratch/ran ]] || problem "$label: it ran the filter"
+diff -r "$runs/$clean/packs" "$runs/$(<"$scratch/out")/packs" >/dev/null || problem "$label: the packs changed"
+cp /tmp/config-listed "$repo/.git/config"
+rm -f /tmp/config-listed /tmp/config-used "$repo/.git/info/attributes"
+
 for reason in '' ' ' $'\t\n'; do
     label='prepare with a blank reason'
     try 1 'expected --plan FILE [--trial REASON]' prepare --plan "$runs/run-First1/plan.json" --trial "$reason"

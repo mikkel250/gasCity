@@ -8,6 +8,7 @@ tests=$PWD/infra/tests/batch-stage
 image=$(bash infra/tests/cursor-guard/image)
 cid=$(docker create --pull never --network none --init --cap-drop ALL --security-opt no-new-privileges:true \
     --mount "type=bind,source=$PWD/infra/pilot-workflow/batch-stage,target=/opt/factory/pilot-workflow/batch-stage,readonly" \
+    --mount "type=bind,source=$PWD/infra/pilot-profile/v2/pilot-batch,target=/opt/factory/pilot-workflow/pilot-batch,readonly" \
     --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=/opt/factory/pilot-workflow/cursor-guard,readonly" \
     --mount "type=bind,source=$tests,target=/fixtures,readonly" \
     --mount "type=bind,source=$PWD/city/formulas,target=/formulas,readonly" \

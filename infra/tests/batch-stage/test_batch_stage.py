@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 STAGE = '/opt/factory/pilot-workflow/batch-stage'
+PILOT_BATCH = '/opt/factory/pilot-workflow/pilot-batch'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
 CITY = Path('/factory/city')
 STATE = CITY / '.gc/runtime/cursor-guard'
@@ -1401,10 +1402,9 @@ def killed_add(base):
     attributes = REPO / '.git/info/attributes'
     attributes.parent.mkdir(exist_ok=True)
     attributes.write_text('*.go filter=kill\n')
-    git('config', 'filter.kill.smudge', '/fixtures/kill-add')
+    Path('/tmp/kill-during-add').touch()
     before = len(ledger())
     prepare('pilot-test-author', expected=1)
-    git('config', '--unset', 'filter.kill.smudge')
     attributes.unlink()
     assert events('prepare-failed')[-1]['check'] == 'infra:git' and len(ledger()) == before
     assert 'worktree add' in Path('/tmp/killed-git').read_text()
@@ -1714,9 +1714,9 @@ def competing_gates(base):
         with limited(30):
             assert gate_.decide() == 0 and counts() == (before[0], before[1] + 1, before[2])
         shutil.rmtree(HOLD)
-    # Under the lock one try waits for three ledger locks, one gc and two git commands, each for TOOL_LIMIT,
+    # Under the lock one try waits for three ledger locks, one gc and four git commands, each for TOOL_LIMIT,
     # for a seat with no reservation, for the judge, and up to 10 seconds to stop the command that overran.
-    assert module.GATE_LOCK_LIMIT > module.UNRESERVED_LIMIT + module.JUDGE_LIMIT + 6 * module.TOOL_LIMIT + 10
+    assert module.GATE_LOCK_LIMIT > module.UNRESERVED_LIMIT + module.JUDGE_LIMIT + 8 * module.TOOL_LIMIT + 10
     assert not HOLD.exists()
 
 
@@ -1811,6 +1811,309 @@ def git_hardening(base):
         git('replace', '-d', base)
         git('branch', '-qD', 'planted')
     clean('C1', 'red', git('rev-parse', 'HEAD', cwd=RUN / 'C1/red'))
+
+
+MARKS = Path('/tmp/configured-ran')
+HOOKS_OFF = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false')
+
+
+def marking(name, status=0):
+    """A command for a repository setting: it leaves a mark and passes its input through."""
+    path = Path('/tmp') / f'mark-{name}'
+    path.write_text(f'#!/bin/sh\ntouch {MARKS}/{name}\n[ -t 0 ] || cat\nexit {status}\n')
+    path.chmod(0o755)
+    return str(path)
+
+
+def marks():
+    """What ran since the last look."""
+    found = {path.name for path in MARKS.iterdir()}
+    for name in found:
+        (MARKS / name).unlink()
+    return found
+
+
+@contextmanager
+def worker_settings(attributes, *settings):
+    """The shared repository as a worker could leave it: these attributes and settings, until the body ends."""
+    config, info = REPO / '.git/config', REPO / '.git/info/attributes'
+    kept = config.read_bytes()
+    info.parent.mkdir(exist_ok=True)
+    info.write_text(attributes)
+    MARKS.mkdir(exist_ok=True)
+    try:
+        for setting in settings:
+            git('config', *setting)
+        marks()
+        yield
+    finally:
+        config.write_bytes(kept)
+        (REPO / '.git/config.worktree').unlink(missing_ok=True)
+        info.unlink()
+
+
+def checked_out(base, branch='control', fails=False):
+    """The control: what runs when Git checks out this commit with only hooks and fsmonitor off."""
+    tree = Path('/tmp/control-tree')
+    done = subprocess.run([*GIT, *HOOKS_OFF, 'worktree', 'add', '-q', '-B', branch, tree, base], cwd=REPO,
+                          capture_output=True)
+    assert (done.returncode != 0) == fails, ('the control checkout', done)
+    content = (tree / 'main.go').read_bytes() if (tree / 'main.go').exists() else None
+    if content is not None:
+        os.utime(tree / 'main.go', (1, 1))  # Status then reads the file again, through the clean filter.
+        subprocess.run([*GIT, *HOOKS_OFF, 'status', '--porcelain'], cwd=tree, capture_output=True)
+    ran = marks()
+    shutil.rmtree(tree, ignore_errors=True)
+    subprocess.run([*GIT, *HOOKS_OFF, 'worktree', 'prune'], cwd=REPO, check=True)
+    subprocess.run([*GIT, *HOOKS_OFF, 'branch', '-qD', branch], cwd=REPO, capture_output=True)
+    return ran, content
+
+
+def configured_commands(base):
+    """Prepare and the gate start no program that the shared repository's config or attributes name."""
+    module = stage_module()
+    seed = b'package main\n'
+
+    def refused_launch(name, reason):
+        beads([name], **{name: ('open', attempt('C1', 'red', 1))})
+        prepare('pilot-test-author', expected=1)
+        fault = events('prepare-failed')[-1]
+        assert fault['check'] == 'infra:git' and reason in fault['reason'], fault
+        assert not ledger() and not marks()
+
+    # A filter: its commands do not run, required or not, and the tree holds the committed bytes. The name has
+    # characters that `git -c NAME=VALUE` cannot carry.
+    driver = 'filter.W=x.y'
+    smudge, clean_ = (f'{driver}.smudge', marking('smudge')), (f'{driver}.clean', marking('clean'))
+    for number, (settings, expected, fails) in enumerate((
+        ((smudge, clean_), {'smudge', 'clean'}, False),
+        ((smudge, clean_, (f'{driver}.required', 'true')), {'smudge', 'clean'}, False),
+        (((f'{driver}.process', marking('process', 1)), (f'{driver}.required', 'true')), {'process'}, True),
+        # In the config file of the main worktree, which `worktree add` copies to the new one.
+        ((('extensions.worktreeConfig', 'true'), ('--worktree', *smudge), ('--worktree', *clean_)), {'smudge', 'clean'},
+         False),
+        # An attribute may also name a filter that has no command, or none at all.
+        (((f'{driver}.required', 'true'),), set(), False),
+        ((), set(), False),
+    )):
+        new_run(f'r-filter-{number}', base)
+        with worker_settings('*.go filter=W=x.y\n', *settings):
+            ran, _ = checked_out(base, fails=fails)
+            assert ran == expected, ('the control ran', ran, settings)
+            reread = Path('/tmp/reread-new-tree')
+            reread.touch()  # Else the index could tell prepare's status enough, and no clean filter would be due.
+            launch('C1', 'red', f'filter-{number}')
+            reread.unlink()
+            assert not marks(), ('prepare ran a configured filter', settings)
+            assert (RUN / 'C1/red/main.go').read_bytes() == seed
+            judge('pass')
+            tree = RUN / 'C1/red'
+            # A commit made without the index, because the test's own Git would run the filters.
+            git('update-ref', 'HEAD', git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'red', cwd=tree), cwd=tree)
+            gate('C1', 'red', f'filter-{number}', 1, 0)
+            assert not marks(), ('the gate ran a configured filter', settings)
+
+    # A file that the config includes can apply to the new branch or tree only, so its keys cannot be listed.
+    hidden = Path('/tmp/hidden-config')
+    hidden.write_text(f'[filter "w"]\n\tsmudge = {marking("smudge")}\n')
+    for number, key in enumerate(('include.path', 'includeIf.onbranch:batch/**.path')):
+        new_run(f'r-include-{number}', base)
+        with worker_settings('*.go filter=w\n', (key, str(hidden))):
+            assert checked_out(base, 'batch/control')[0] == {'smudge'}, key
+            refused_launch(f'include-{number}', 'includes another file')
+    # Neither can the keys of a config that Git cannot read.
+    new_run('r-damaged', base)
+    with worker_settings(''):
+        with (REPO / '.git/config').open('a') as config:
+            config.write('[filter "w"\n')
+        refused_launch('damaged', 'cannot list the Git config')
+
+    # Attributes can change bytes with no command, and status calls the result clean.
+    new_run('r-eol', base)
+    with worker_settings('*.go eol=crlf\n'):
+        assert checked_out(base) == (set(), seed.replace(b'\n', b'\r\n'))
+        refused_launch('eol', 'exact bytes')
+
+    # Git quotes this name in some listings, but it is an ordinary file.
+    git('checkout', '-q', '-b', 'quoted')
+    (REPO / 'notes".txt').write_text('kept\n')
+    git('add', 'notes".txt')
+    git('commit', '-qm', 'Quoted')
+    new_run('r-quoted', git('rev-parse', 'HEAD'))
+    git('checkout', '-q', 'main')
+    launch('C1', 'red', 'quoted')
+    assert (RUN / 'C1/red/notes".txt').read_text() == 'kept\n'
+
+    # In a partial clone, reading a missing object fetches it with a command that the config names.
+    new_run('r-fetch', base)
+    launch('C1', 'red', 'fetch')
+    commit('C1', 'red', 'catalog_c1_test.go', 'package main // fetch\n')
+    tree, missing = RUN / 'C1/red', '12' * 20
+    branch = REPO / '.git' / git('symbolic-ref', 'HEAD', cwd=tree)
+    with worker_settings('', ('core.repositoryFormatVersion', '1'), ('extensions.partialClone', 'o'),
+                         ('remote.o.promisor', 'true'), ('remote.o.url', str(REPO)),
+                         ('remote.o.uploadpack', f'touch {MARKS}/uploadpack; false')):
+        gate_, head = in_stage('C1', 'red', 'fetch'), branch.read_text()
+        branch.write_text(f'{missing}\n')
+        subprocess.run([*GIT, *HOOKS_OFF, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], cwd=tree,
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        assert marks() == {'uploadpack'}, 'the control fetched nothing'
+        refused(module, 'infra:git', gate_.judge_once)
+        assert not marks() and not ledger('judging'), 'the gate ran a configured fetch command'
+        branch.write_text(head)
+        judge('pass')
+        assert gate_.judge_once() == 0
+    os.chdir('/')
+
+
+def pilot_run_git(base):
+    """pilot-run's Git, which goes through `pilot-batch git`, starts no configured program even on a terminal."""
+    git('checkout', '-q', '-b', 'changed')
+    (REPO / 'main.go').write_text('package main // changed\n')
+    (REPO / 'other.go').write_text('package main\n')
+    git('add', '.')
+    git('commit', '-qm', 'Changed')
+    changed = git('rev-parse', 'HEAD')
+    git('checkout', '-q', 'main')
+
+    def run(prefix, *args):
+        """The output of Git with a terminal, where it would start a pager, and what it started."""
+        master, terminal = os.openpty()
+        done = subprocess.run([*prefix, '-C', str(REPO), *args], stdin=subprocess.DEVNULL, stdout=terminal,
+                              stderr=subprocess.PIPE, timeout=60)
+        os.close(terminal)
+        output = b''
+        try:
+            while part := os.read(master, 65536):
+                output += part
+        except OSError:  # Linux reports the closed terminal so.
+            pass
+        os.close(master)
+        assert done.returncode == 0, (args, done)
+        return output, marks()
+
+    tree = Path('/tmp/pilot-tree')
+    no_programs = ('--no-ext-diff', '--no-textconv')
+    commands = ((('worktree', 'add', '-b', 'pilot/x', str(tree), base), {'smudge', 'pager.worktree'}),
+                (('worktree', 'add', '--no-checkout', '-b', 'pilot/x', str(tree), base), {'pager.worktree'}),
+                (('archive', base), {'smudge', 'pager.archive'}),
+                (('show-ref', '--verify', '--hash', 'refs/heads/main'), {'pager.show-ref'}),
+                (('diff', *no_programs, base, changed, '--'), {'pager.diff'}))
+    settings = [(f'pager.{name}', marking(f'pager.{name}')) for name in ('worktree', 'archive', 'show-ref', 'diff')]
+    settings += [('filter.w.smudge', marking('smudge')), ('filter.w.clean', marking('clean')),
+                 ('diff.external', marking('external')), ('diff.w.command', marking('command')),
+                 ('diff.w.textconv', marking('textconv'))]
+    with worker_settings('*.go filter=w diff=w\n', *settings):
+        for args, expected in commands:
+            for prefix, wanted in ((['/usr/bin/git', *HOOKS_OFF], expected), ([PILOT_BATCH, 'git'], set())):
+                output, ran = run(prefix, *args)
+                assert ran == wanted, (prefix, args, ran)
+                if args[0] == 'worktree':
+                    assert '--no-checkout' in args or (tree / 'main.go').read_text() == 'package main\n'
+                    git(*HOOKS_OFF, 'worktree', 'remove', '--force', tree)
+                    git('branch', '-qD', 'pilot/x')
+                    marks()
+        assert b'+package main // changed' in output, output
+        # Control for the two flags: they, not the environment, stop the configured diff command.
+        assert run([PILOT_BATCH, 'git'], 'diff', base, changed, '--')[1] == {'command'}
+    with worker_settings('', ('include.path', '/tmp/hidden-config')):
+        done = subprocess.run([PILOT_BATCH, 'git', '-C', str(REPO), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+        assert (done.returncode, done.stdout) == (3, '') and 'includes another file' in done.stderr, done
+    git('branch', '-qD', 'changed')
+    config_race(base, changed)
+    exports(base)
+
+
+def config_race(base, changed):
+    """A live worker adds commands after git_env listed the config: nothing that pilot-run calls starts one."""
+    config, late, listed, used = REPO / '.git/config', *map(Path, ('/tmp/late', '/tmp/config-listed', '/tmp/config-used'))
+    hooks, tree, out = Path('/tmp/late-hooks'), Path('/tmp/race-tree'), Path('/tmp/race-export')
+    hooks.mkdir()
+    for name in ('post-checkout', 'reference-transaction', 'post-index-change'):
+        (hooks / name).symlink_to(marking('late-hook'))
+    late.write_text(f'[core]\n\thooksPath = {hooks}\n\tfsmonitor = {marking("late-monitor", 1)}\n'
+                    f'[filter "w"]\n\tsmudge = {marking("late-smudge")}\n\tclean = {marking("late-clean")}\n'
+                    f'[diff]\n\texternal = {marking("late-external")}\n'
+                    f'[diff "w"]\n\tcommand = {marking("late-command")}\n\ttextconv = {marking("late-textconv")}\n')
+
+    def ran(*args):
+        done = subprocess.run([PILOT_BATCH, *map(str, args)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        assert done.returncode == 0, (args, done)
+        assert config.read_bytes() == used.read_bytes(), 'the worker changed nothing'
+        return marks()
+
+    def remove(path):
+        config.write_bytes(listed.read_bytes())
+        git('worktree', 'remove', '--force', path)
+        git('branch', '-qD', 'race')
+        marks()
+
+    with worker_settings('* filter=w diff=w\nmain.go export-ignore\n'):
+        listed.write_bytes(config.read_bytes())
+        used.write_bytes(config.read_bytes() + f'[include]\n\tpath = {late}\n'.encode())
+        try:
+            # Controls: the listing cannot protect a command that runs filters.
+            assert ran('git', '-C', REPO, 'archive', changed) == {'late-smudge'}
+            assert ran('git', '-C', REPO, 'worktree', 'add', '-b', 'race', tree, base) == {'late-smudge'}
+            remove(tree)
+            # What pilot-run calls instead, in its order, and its other commands.
+            os.utime(REPO / 'main.go', (1, 1))
+            out.mkdir()
+            for args in (('git', '-C', REPO, 'rev-parse', '--verify', f'{base}^{{commit}}'),
+                         ('export', REPO, changed, out),
+                         ('git', '-C', REPO, 'worktree', 'add', '--no-checkout', '-b', 'race', tree, base),
+                         ('git', '-C', tree, 'read-tree', base),
+                         ('export', REPO, base, tree),
+                         ('git', '-C', tree, 'rev-parse', 'HEAD'),
+                         ('git', '-C', REPO, 'show-ref', '--verify', '--hash', 'refs/heads/main'),
+                         ('git', '-C', REPO, 'diff', '--no-ext-diff', '--no-textconv', base, changed, '--')):
+                assert ran(*args) == set(), args
+            assert (out / 'main.go').read_text() == 'package main // changed\n', 'an attribute hid or changed a file'
+            config.write_bytes(listed.read_bytes())
+            assert (tree / 'main.go').read_text() == 'package main\n'
+            assert git('status', '--porcelain', '--untracked-files=all', cwd=tree) == '', 'not a clean worktree'
+            remove(tree)
+        finally:
+            listed.unlink()
+            used.unlink()
+    shutil.rmtree(out)
+
+
+def exports(base):
+    """pilot-batch export writes every regular file as committed, and refuses anything else."""
+    git('checkout', '-q', '-b', 'odd')
+    contents = {'notes".txt': b'', 'a dir/x.sh': b'#!/bin/sh\r\n\xff', 'main.go': b'no newline at the end'}
+    for name, content in contents.items():
+        (REPO / name).parent.mkdir(exist_ok=True)
+        (REPO / name).write_bytes(content)
+    (REPO / 'a dir/x.sh').chmod(0o755)
+    git('add', '.')
+    git('commit', '-qm', 'Odd')
+    odd = git('rev-parse', 'HEAD')
+    (REPO / 'link').symlink_to('/etc')
+    git('add', 'link')
+    git('commit', '-qm', 'Link')
+    link = git('rev-parse', 'HEAD')
+    git('checkout', '-q', 'main')
+    git('branch', '-qD', 'odd')
+
+    def export(commit, status):
+        target = Path('/tmp/exported')
+        target.mkdir()
+        done = subprocess.run([PILOT_BATCH, 'export', REPO, commit, target], capture_output=True, text=True, timeout=60)
+        assert done.returncode == status, (commit, done)
+        found = {path.relative_to(target).as_posix(): (path.read_bytes(), path.stat().st_mode & 0o111 != 0)
+                 for path in target.rglob('*') if path.is_file()}
+        shutil.rmtree(target)
+        return found, done.stderr
+
+    found, _ = export(odd, 0)
+    assert found.keys() == set(git('ls-tree', '-r', '-z', '--name-only', odd).strip('\0').split('\0'))
+    for name, content in contents.items():
+        assert found[name] == (content, name == 'a dir/x.sh'), name
+    found, reason = export(link, 3)
+    assert not found and "'link' is not a regular file" in reason, (found, reason)
+    assert 'cannot export' in export('12' * 20, 3)[1]
 
 
 def fail_closed_rules(base):
@@ -2068,8 +2371,8 @@ def gate_killed_after_pass(base):
 
 GROUPS = {group.__name__: group for group in (
     batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, native_stop, stale_blocked,
-    skipped_step, killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, fail_closed_rules,
-    gate_killed_after_pass)}
+    skipped_step, killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, configured_commands,
+    pilot_run_git, fail_closed_rules, gate_killed_after_pass)}
 
 
 def write_profiles():
