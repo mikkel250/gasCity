@@ -18,7 +18,7 @@ This is a brand-new factory with no production workload, customers or history wo
 Only these need owner approval:
 
 1. **Spending:** anything beyond included subscription allowance: paid overage, on-demand usage, a new provider, API key, subscription or paid dependency. Premium fast/priority modes stay off.
-2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profiles: `composer-pilot-v1` and `composer-pilot-v2` (baseline), `haiku-pilot-v1` (`claude-haiku-5-5` on the Claude subscription) and `auto-pilot-v1` (Cursor Auto on the included allowance; owner, December 29, 2026: test and development runs only, until the factory builds software meant for production). Choose between them only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): new runs only, never inside a run or batch. During development, the model order under [Model runs and dispatch](#model-runs-and-dispatch) takes precedence, and Cursor limits don't stop work. On other provider errors, never switch or tier up: pause dispatch, keep the evidence, and report.
+2. **Factory model or billing changes:** changing factory worker models, providers or billing routes away from the approved profiles: `composer-pilot-v1` and `composer-pilot-v2` (baseline), `haiku-pilot-v1` (`claude-haiku-5-5` on the Claude subscription), and `luna-pilot-v1` (GPT-6 Luna through Cursor) and `auto-pilot-v1` (Cursor Auto), both on the included allowance (owner, December 29, 2026: test and development runs only, until the factory builds software meant for production). Choose between them only under the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules): new runs only, never inside a run or batch. During development, the model order under [Model runs and dispatch](#model-runs-and-dispatch) takes precedence, and Cursor limits don't stop work. On other provider errors, never switch or tier up: pause dispatch, keep the evidence, and report.
 3. **Repository permissions, owner-merge PRs and publishing:** changing repository access, branch protection or merge settings; pushing directly to `main`; enabling auto-merge; merging an owner-merge PR (see Git and pull requests); or publishing anywhere except branches and PRs on this repo's GitHub remote.
 4. **Irreversible loss:** deleting backups under `~/.local/state/gascity/backups/`, touching data outside this project and its Docker resources, or any destructive change to factory volumes without a verified snapshot first.
 5. **Credentials:** steps that need the owner's own login (such as a Cursor browser login), or that would expose credentials in Git, logs or prompts.
@@ -45,13 +45,13 @@ Cursor's included allowance has two pools: Cursor's own (`primary` in `provider-
 **Which model to use for factory development runs (owner, December 29, 2026):**
 
 1. Composer (`composer-pilot-v2`) while Cursor's own pool has quota.
-2. GPT-6 Luna through Cursor, by name and never a `-fast` variant, once Cursor's own pool has hit its limit. Use up the third-party pool this way: naming the cheapest model controls how fast it goes.
+2. GPT-6 Luna through Cursor (`luna-pilot-v1`), by name and never a `-fast` variant, once Cursor's own pool has hit its limit. Use up the third-party pool this way: naming the cheapest model controls how fast it goes.
 3. Auto (`auto-pilot-v1`) only once both pools have hit their limits.
 4. `haiku-pilot-v1` once Auto hits its limit too. The owner treats Luna and Haiku as interchangeable for this work, so there is no Codex profile.
 
 Check both pools before each new run. Never change the model or provider inside a run or batch. If Cursor stops one partway, record it as blocked and restart the work as a new run on the next model in this order that has quota (`--trial` with the reason, since it repeats a launched plan).
 
-The Luna profile isn't built yet; the owner has approved it. Until it is merged and qualified, use Haiku in its place.
+Qualify each profile with a live single-bead pilot before its first batch.
 
 ## Git and pull requests
 
