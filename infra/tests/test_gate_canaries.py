@@ -2,7 +2,7 @@
 
 Set GATE_CANARIES_IMAGE to a factory image ID to include the Docker cases.
 """
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from hashlib import sha256
 from importlib.machinery import SourceFileLoader
 import importlib.util
@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -21,12 +22,14 @@ TESTS = Path(__file__).resolve().parent
 loader = SourceFileLoader('gate_canaries', str(TESTS / 'gate-canaries'))
 canaries = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
 loader.exec_module(canaries)
-import gate_canary_host_cases as host_cases  # noqa: E402  (gate-canaries sets the path)
+import gate_canary_batch_cases as batch_cases  # noqa: E402  (gate-canaries sets the path)
+import gate_canary_host_cases as host_cases  # noqa: E402
 import gate_canary_image_cases as image_cases  # noqa: E402
 
 ACCEPTED, Case = canaries.ACCEPTED, canaries.Case
 IMAGE = os.getenv('GATE_CANARIES_IMAGE')
-ALL_CASES = canaries.image_cases(False) + canaries.completion_cases() + canaries.HOST_CASES
+ALL_CASES = (canaries.image_cases(False) + canaries.completion_cases() + canaries.batch_cases()
+             + canaries.HOST_CASES)
 
 
 def failed(cases, outcomes):
@@ -82,8 +85,96 @@ class JudgeTests(unittest.TestCase):
                     case = Case('gate', name, 'reason', test='gate_canaries.Sample.' + name)
                     self.assertTrue(canaries.host_outcome(case).startswith(outcome))
 
+    def test_receipt_records_every_case_and_marks_the_old_gate_smoke_test_only(self):
+        cases = [Case('check-red', 'gap', 'reason', 'F3', ACCEPTED), Case('batch-red', 'gap', 'reason', 'F3', ACCEPTED),
+                 Case('batch-red', 'bad', 'reason'), Case('batch-red', 'lost', 'reason')]
+        outcomes = {('check-red', 'gap'): ACCEPTED, ('batch-red', 'gap'): ACCEPTED, ('batch-red', 'bad'): ACCEPTED}
+        failures = [('batch-red', 'bad', 'wrong'), ('batch-red', 'lost', canaries.NOT_RUN)]
+        record = canaries.receipt('sha256:' + 'a' * 64, 'option-c', {'check': 'b' * 64}, None, cases, outcomes,
+                                  failures, ('d' * 40, ''))
+        self.assertEqual([(row['gate'], row['case'], row['outcome'], row['ok'], row['smoke_test_only'])
+                          for row in record['cases']],
+                         [('check-red', 'gap', ACCEPTED, True, True), ('batch-red', 'gap', ACCEPTED, True, False),
+                          ('batch-red', 'bad', ACCEPTED, False, False),
+                          ('batch-red', 'lost', canaries.NOT_RUN, False, False)])
+        self.assertEqual((record['total'], record['open'], record['failed'], record['passed']), (4, 2, 2, False))
+        self.assertEqual(record['gate_hashes'], {'check': 'b' * 64})
+
+    def test_receipt_that_cannot_be_written_is_refused_before_any_case_runs(self):
+        with tempfile.NamedTemporaryFile() as existing, mock.patch('sys.stderr', io.StringIO()), \
+                mock.patch.object(canaries, 'run_in_image') as ran, \
+                mock.patch.object(canaries.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            self.assertEqual(canaries.main(['sha256:' + 'a' * 64, existing.name]), 2)
+        ran.assert_not_called()
+
+    def test_receipt_in_a_directory_that_takes_no_file_is_refused_before_any_case_runs(self):
+        if os.geteuid() == 0:
+            self.skipTest('root can write anywhere')
+        with tempfile.TemporaryDirectory() as scratch, mock.patch('sys.stderr', io.StringIO()), \
+                mock.patch.object(canaries, 'run_in_image') as ran, \
+                mock.patch.object(canaries.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+            os.chmod(scratch, 0o500)
+            self.assertEqual(canaries.main(['sha256:' + 'a' * 64, scratch + '/receipt.json']), 2)
+        ran.assert_not_called()
+
+    def test_run_prints_batch_hashes_and_names_the_commit_it_started_on(self):
+        hashes = {'check': 'b' * 64, 'check-batch': 'c' * 64, 'verification.sh': ''}
+        files = {'pilot-workflow/batch-stage': 'd' * 64, 'bead_judge/judge.py': 'e' * 64}
+        real = subprocess.run
+
+        def without_docker(command, **options):
+            return subprocess.CompletedProcess(command, 0) if command[0] == 'docker' else real(command, **options)
+
+        def image(image_id, cases, stubs=None, batch=False):
+            return ({'files': files} if batch else {'layout': 'option-c', 'hashes': hashes}), {}
+
+        for moved in (False, True):
+            with self.subTest(moved=moved), tempfile.TemporaryDirectory() as scratch:
+                tested, other = Path(scratch) / 'tested', Path(scratch) / 'other'
+
+                def git(repository, *args):
+                    env = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+                    env.update({f'GIT_{who}_{key}': value for who in ('AUTHOR', 'COMMITTER')
+                                for key, value in (('NAME', 't'), ('EMAIL', 't@example.invalid'))})
+                    return real(['git', '-C', str(repository), *args], env=env, capture_output=True, text=True,
+                                check=True).stdout.strip()
+
+                for repository in (tested, other):
+                    repository.mkdir()
+                    git(repository, 'init', '-q')
+                    git(repository, 'commit', '-q', '--allow-empty', '-m', repository.name)
+                started = git(tested, 'rev-parse', 'HEAD')
+
+                def host(cases):
+                    if moved:
+                        git(tested, 'commit', '-q', '--allow-empty', '-m', 'moved')
+                    return {}
+
+                output, destination = io.StringIO(), tested / 'receipt.json'
+                with mock.patch.multiple(canaries, ROOT=tested, run_in_image=image, run_host_cases=host,
+                                         report=lambda cases, outcomes: [],
+                                         compare_with_checkout=lambda hashes: ACCEPTED,
+                                         compare_batch_with_checkout=lambda files: ACCEPTED), \
+                        mock.patch.object(canaries.subprocess, 'run', without_docker), \
+                        mock.patch.dict(os.environ, GIT_DIR=str(other / '.git')), redirect_stdout(output):
+                    status = canaries.main(['sha256:' + 'a' * 64, str(destination)])
+                record = json.loads(destination.read_text())
+                self.assertEqual(record['checkout'], {'commit': started, 'clean': True})
+                self.assertEqual((status, record['passed']), (int(moved), not moved))
+                for name, value in files.items():
+                    self.assertIn(f'  /opt/factory/{name} {value}\n', output.getvalue())
+
+    def test_batch_image_that_differs_from_the_checkout_is_named(self):
+        files = {name: sha256((canaries.ROOT / path).read_bytes()).hexdigest()
+                 for name, path in canaries.BATCH_PROGRAMS.items()}
+        outcome = canaries.compare_batch_with_checkout({**files, 'bead_judge/old.sh': 'f' * 64})
+        self.assertTrue(outcome.startswith('differs: '), outcome)
+        for name in ('bead_judge/judge.py', 'bead_judge/old.sh', 'planner/preflight.py'):
+            self.assertIn(name, outcome)
+        self.assertNotIn('batch-stage', outcome)
+
     def test_bad_image_argument_is_refused(self):
-        for argv in ([], ['latest'], ['sha256:abc'], ['sha256:' + 'a' * 64, 'extra']):
+        for argv in ([], ['latest'], ['sha256:abc'], ['sha256:' + 'a' * 64, 'receipt', 'extra']):
             with self.subTest(argv=argv), mock.patch('sys.stderr', io.StringIO()):
                 self.assertEqual(canaries.main(argv), 2)
 
@@ -92,6 +183,7 @@ class TableTests(unittest.TestCase):
     def test_every_written_case_is_listed_once(self):
         listed = [(case.gate, case.name) for case in ALL_CASES if not case.test and case.gate != 'installed-check']
         written = [(gate, name) for gate, cases in image_cases.CASES.items() for name in cases]
+        written += [(gate, name) for gate, cases in batch_cases.CASES.items() for name in cases]
         written += [(gate, name) for gate, (_, cases) in host_cases.CASES.items() for name in cases]
         self.assertEqual(sorted(listed), sorted(written))
         keys = [(case.gate, case.name) for case in ALL_CASES]
@@ -254,6 +346,14 @@ class OfflineStubTests(StubChecks):
                                  ('refuse', "raise ValueError('ready plan requires 1 to 6 beads')"),
                                  ('nonsense', "raise ValueError('always refuses')"))
 
+    def test_publisher_batch(self):
+        for mode, reason, state in (('accept', 'pass', 'checked'),
+                                    ('refuse', 'invalid_plan', 'not_published'),
+                                    ('nonsense', 'always_refuses', 'not_published')):
+            with self.subTest(mode=mode), mock.patch.object(
+                    host_cases.publisher.pub, 'run', return_value={'reason': reason, 'state': state}) as stub:
+                self.check_host_gate('publisher-batch', mode, lambda: stub.call_count)
+
     def test_wrong_preflight_reason_with_the_expected_words_is_caught(self):
         # Contains every substring that test_planner_preflight.py looks for.
         self.check_preflight_stubs(('nonsense', preflight_refusal(
@@ -324,6 +424,60 @@ class HostOutcomeTests(unittest.TestCase):
                     self.assertEqual(case(fixture).split(' ')[0], expected)
 
 
+class BatchOutcomeTests(unittest.TestCase):
+    """The batch canaries credit only an answer that the next stage could use."""
+
+    def batch_run(self):
+        run = object.__new__(batch_cases.BatchRun)
+        run.gates = {'gate': 'gate', 'prepare': 'prepare', 'verify': 'verify'}
+        run.identity = {'run': 'run-canary', 'profile': 'canary', 'config_sha256': 'c' * 64, 'plan_sha256': 'd' * 64}
+        run.beads, run.repo = ['C2'], SimpleNamespace(base='0' * 40, chain={'C2': ('1' * 40, '2' * 40, '3' * 40)})
+        return run
+
+    def test_verdict_or_launch_in_a_damaged_ledger_is_not_accepted(self):
+        run, parent = self.batch_run(), '1' * 40
+        child = mock.Mock(returncode=0, **{'poll.return_value': 0})
+        answer = subprocess.CompletedProcess([], 0, 'run\n', '')
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            (directory / 'C2/red').mkdir(parents=True)
+            path = directory / 'ledger.jsonl'
+            launch = batch_cases.ledger.launch(run.identity, 'C2', 'red', parent)
+            verdict = batch_cases.ledger.judged('c2-red', parent, 'pass', 'red:pass', '')
+            with mock.patch.multiple(batch_cases, RUN=directory, LEDGER=path, GC_STATE=directory / 'gc.json',
+                                     git=lambda *args, **kw: parent if args[0] == 'rev-parse' else '',
+                                     commands_run=lambda: [], incident=lambda: None,
+                                     seat=lambda *args: nullcontext()):
+                for stage, records, call in (('gate', (launch, verdict), lambda: run.gate('C2', 'red')),
+                                             ('prepare', (launch,), lambda: run.prepare('C2', 'red'))):
+                    path.write_text('')
+                    batch_cases.ledger.append(path, *records)
+                    good = path.read_bytes()
+                    digest = json.loads(good.splitlines()[-1])['digest'].encode()
+                    for damage, data in (('none', good), ('torn last record', good[:-1]),
+                                         ('wrong last digest', good.replace(digest, b'0' * 64))):
+                        path.write_bytes(data)
+                        with self.subTest(stage=stage, damage=damage), \
+                                mock.patch.object(batch_cases.subprocess, 'Popen', return_value=child), \
+                                mock.patch.object(batch_cases.subprocess, 'run', return_value=answer):
+                            outcome = call()
+                            self.assertEqual(outcome == ACCEPTED, damage == 'none', outcome)
+
+    def test_verify_must_name_the_run_profile_and_configuration(self):
+        run = self.batch_run()
+        approved = {'schema': 1, 'base': run.repo.base, 'plan_sha256': 'd' * 64, 'profile': 'canary',
+                    'config_sha256': 'c' * 64,
+                    'commits': [{'bead': 'C2', 'stage': 'red', 'commit': '2' * 40},
+                                {'bead': 'C2', 'stage': 'green', 'commit': '3' * 40}]}
+        without = {key: value for key, value in approved.items() if key != 'profile'}
+        for response in (approved, {**approved, 'profile': 'other'}, {**approved, 'config_sha256': 'e' * 64},
+                         without):
+            done = subprocess.CompletedProcess([], 0, json.dumps(response), '')
+            with self.subTest(response=response), \
+                    mock.patch.object(batch_cases.subprocess, 'run', return_value=done):
+                self.assertEqual(run.verify() == ACCEPTED, response == approved)
+
+
 class DiscoveryTests(unittest.TestCase):
     def test_import_does_not_opt_other_tests_in_to_docker(self):
         env = {key: value for key, value in os.environ.items()
@@ -339,7 +493,8 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn('OK (skipped=1)', result.stderr)
 
     def test_docker_cases_are_enabled_only_while_running_canaries(self):
-        fixtures = host_cases.oracle.DockerCanaries, host_cases.publisher.DockerCanaries
+        fixtures = (host_cases.oracle.DockerCanaries, host_cases.publisher.DockerCanaries,
+                    host_cases.publisher.CatalogDockerCanaries)
 
         def state():
             return [getattr(fixture, '__unittest_skip__', False) for fixture in fixtures], dict(os.environ)
@@ -347,7 +502,7 @@ class DiscoveryTests(unittest.TestCase):
         before = state()
         with host_cases.docker_cases_enabled():
             skipped, env = state()
-            self.assertEqual(skipped, [False, False])
+            self.assertEqual(skipped, [False, False, False])
             self.assertEqual((env['CATALOG_ORACLE_DOCKER'], env['CATALOG_PUBLISHER_DOCKER']), ('1', '1'))
         self.assertEqual(state(), before)
 
@@ -369,6 +524,31 @@ class DockerStubTests(StubChecks):
                     _, outcomes = canaries.run_in_image(IMAGE, mine, {gate: mode})
                     self.assert_image_stub_cases(mine, mode, outcomes, stub_answer)
 
+    def test_batch_gates(self):
+        details, _ = canaries.run_in_image(IMAGE, [])
+        if not details['hashes']['check-batch']:
+            self.skipTest('this image has no batch gate')
+        # A stub answers prepare and verify without the state that an acceptance has, so their
+        # false passes show up as these inconsistencies.
+        false_pass = (ACCEPTED, "inconsistent prepare: exit 0, 'run'", 'inconsistent verify: exit 0')
+        for gate in batch_cases.CASES:
+            cases = [case for case in canaries.batch_cases() if case.gate == gate]
+            for mode in ('accept', 'refuse', 'nonsense'):
+                with self.subTest(gate=gate, mode=mode):
+                    _, outcomes = canaries.run_in_image(IMAGE, cases, {gate: mode}, batch=True)
+                    self.assertEqual(outcomes.keys(), {(case.gate, case.name) for case in cases})
+                    caught = failed(cases, outcomes)
+                    expected = [case for case in cases
+                                if mode == 'nonsense' or (case.want == ACCEPTED) == (mode == 'refuse')]
+                    self.assertTrue(expected)
+                    for case in expected:
+                        outcome = outcomes[case.gate, case.name]
+                        self.assertIn(case.name, caught, f'{mode} stub not caught')
+                        if mode == 'accept':
+                            self.assertTrue(outcome.startswith(false_pass), f'{case.name}: {outcome}')
+                        else:
+                            self.assertIn(batch_cases.STUB_REASONS[mode][1], outcome, case.name)
+
     def test_review_without_only_the_green_recheck_is_caught(self):
         details, _ = canaries.run_in_image(IMAGE, [])
         if details['layout'] != 'option-c' or details['hashes']['verification.sh'] == canaries.OLD_VERIFICATION:
@@ -377,6 +557,20 @@ class DockerStubTests(StubChecks):
         _, outcomes = canaries.run_in_image(IMAGE, cases, {'completion': 'no-green-recheck'})
         self.assertEqual(outcomes['completion', 'forged-green-record'], ACCEPTED)
         self.assertEqual(list(failed(cases, outcomes)), ['forged-green-record'])
+
+    def test_repository_hooks_and_config_cases_catch_an_unhardened_gate(self):
+        details, _ = canaries.run_in_image(IMAGE, [])
+        if not details['hashes']['check-batch']:
+            self.skipTest('this image has no batch gate')
+        for gate, names in (('batch-gate', ('good', 'hook-not-run', 'fsmonitor-not-run', 'filter-not-run')),
+                            ('batch-prepare', ('good', 'hook-not-run', 'fsmonitor-not-run'))):
+            cases = [case for case in canaries.batch_cases() if case.gate == gate and case.name in names]
+            with self.subTest(gate=gate):
+                _, outcomes = canaries.run_in_image(IMAGE, cases, {gate: 'unhardened'}, batch=True)
+                # The good case has no hooks or config to run, so it stays a pass.
+                self.assertEqual(outcomes[gate, 'good'], ACCEPTED)
+                for name in names[1:]:
+                    self.assertEqual(outcomes[gate, name], 'accepted, and the repository ran its own commands')
 
     def test_image_without_gates_fails(self):
         with self.assertRaisesRegex(RuntimeError, 'expected one gate directory'):
