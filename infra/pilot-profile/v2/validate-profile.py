@@ -31,18 +31,20 @@ BATCH_COUNTS = range(5, 9)
 # One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
 # list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
 REPLAY_FORMULA = 'catalog-replay'
-# The three approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
+# The four approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
 # Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
 # defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
 # can start a subagent on another model. The "=" keeps the flag from reading the prompt as a tool name.
 ROUTES = {
     'composer-pilot-v2': ('cursor', ['-f', '--trust'], {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
     'auto-pilot-v1': ('cursor', ['-f', '--trust'], {'model': 'auto', 'mcp_approval': 'prompt'}),
+    'luna-pilot-v1': ('cursor', ['-f', '--trust'], {'model': 'gpt-6-luna-medium', 'mcp_approval': 'prompt'}),
     'haiku-pilot-v1': ('claude', ['--disallowedTools=Agent,Task,Workflow,Skill'],
                        {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
 }
 # The model runner.py is told to ask for, by profile. The Claude route plans on Composer too.
-PLANNER_MODELS = {'composer-pilot-v2': 'composer-2.5', 'auto-pilot-v1': 'auto', 'haiku-pilot-v1': 'composer-2.5'}
+PLANNER_MODELS = {'composer-pilot-v2': 'composer-2.5', 'auto-pilot-v1': 'auto', 'luna-pilot-v1': 'gpt-6-luna-medium',
+                  'haiku-pilot-v1': 'composer-2.5'}
 # The flags a provider may turn a permission mode into: none for Cursor, the built-in's for Claude.
 PERMISSION_MODES = {
     'cursor': None,

@@ -21,6 +21,7 @@ UTC = r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z'
 PROFILE_PINS = {'composer-pilot-v1': ('cursor', 'composer-2.5'),
                 'composer-pilot-v2': ('cursor', 'composer-2.5'),
                 'auto-pilot-v1': ('cursor', 'auto'),
+                'luna-pilot-v1': ('cursor', 'gpt-6-luna-medium'),
                 'haiku-pilot-v1': ('claude', 'claude-haiku-5-5')}
 CLI_VERSION_KEYS = {'cursor': 'cursor_agent', 'claude': 'claude_code'}
 # Claude snapshot window name to its key in rate_limit_event unifiedWindows.
