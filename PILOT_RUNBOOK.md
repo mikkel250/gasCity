@@ -96,7 +96,7 @@ Who decides what during a batch:
 
 ### Plan a batch
 
-The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, `auto` on the [Auto image](#auto-batch-image), or `gpt-6-luna-medium` on the [Luna image](#luna-batch-image)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has been tested with a fake CLI only; the first live call belongs to the live batch (queue item 17). Take a quota snapshot before and after it.
+The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, `auto` on the [Auto image](#auto-batch-image), or `gpt-6-luna-medium` on the [Luna image](#luna-batch-image)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has made live calls on Auto, and on Luna on December 29, 2026: twice the Luna CLI exited 1 with `Checkpoint persistence failed`, a fault that comes and goes, and in the one call that finished, preflight refused both answers. Take a quota snapshot before and after it.
 
 The image and the login volume come from the same running Compose `city` container, which must run a [batch image](#batch-image-build-install-and-roll-back): the pinned Option C image has no active profile, so the runner refuses it (`invalid_profile`). The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
 
@@ -288,7 +288,7 @@ The live pilots show that the pinned CLI accepted the interactive worker launch 
 
 ### Luna batch image
 
-**Built and rehearsed offline with a fake Cursor CLI; not installed, no model called.** [`luna-pilot-v1`](profiles/luna-pilot-v1.json) is `composer-pilot-v2` with the model `gpt-6-luna-medium` (GPT-6 Luna, medium effort) for both worker roles and the planner. The owner decided on December 29, 2026 that development runs name the cheapest model directly through Cursor instead of Auto, to control use of the third-party pool. Never change the profile inside a run or batch, and don't pool its results with those of another profile.
+**Installed and qualified with live single-bead pilots on December 29, 2026; no batch has passed on it yet.** [`luna-pilot-v1`](profiles/luna-pilot-v1.json) is `composer-pilot-v2` with the model `gpt-6-luna-medium` (GPT-6 Luna, medium effort) for both worker roles and the planner. The owner decided on December 29, 2026 that development runs name the cheapest model directly through Cursor instead of Auto, to control use of the third-party pool. Never change the profile inside a run or batch, and don't pool its results with those of another profile.
 
 **Quota:** Luna draws on Cursor's third-party model pool. Before and after each Luna run, record both Cursor pools, `primary` and `secondary` under `usageByProvider.cursor` in `~/.pi/agent/provider-failover-state.json`, with its `fetchedAt`: `quota-snapshot` saves only one combined figure. There is no stop limit below 100%: the owner wants the third-party pool used up on Luna. For the order of models (Composer, Luna, Auto, Haiku) see [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch).
 
@@ -305,7 +305,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
 
 The build takes the Auto city files and names Luna in them. The other checks, the install on fresh volumes and the warning against swapping images on existing volumes are as for the [Auto batch image](#auto-batch-image); compare `profile_sha256` with `shasum -a 256 profiles/luna-pilot-v1.json`. A city that a Composer or Auto image created is not migrated.
 
-Unproven until a live run: that the account serves `gpt-6-luna-medium` interactively and with `--print`, that the CLI reports it as `GPT-6 Luna Medium` or the slug (the planner refuses anything else as `model_mismatch`), and how the pool's exhaustion looks to `cursor-guard`.
+Live runs on December 29, 2026 showed that the account serves `gpt-6-luna-medium` to the workers, and that with `--print` the CLI reports it as `GPT-6 Luna 272K Medium`. The planner accepts that name, `GPT-6 Luna Medium` and the slug, and refuses anything else as `model_mismatch`. Still unproven: how the pool's exhaustion looks to `cursor-guard`.
 
 ### Run a batch
 

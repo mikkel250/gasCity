@@ -60,7 +60,7 @@ A test author can edit `test_files`; an implementer can edit `files`. Both packs
 
 ## Planner runner
 
-[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one call to the model named by the factory image's active profile: `composer-2.5`, `auto` for `auto-pilot-v1`, or `gpt-6-luna-medium` for `luna-pilot-v1`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
+[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one call to the model named by the factory image's active profile: `composer-2.5`, `auto` for `auto-pilot-v1`, or `gpt-6-luna-medium` for `luna-pilot-v1`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; an operator runs the live command below by hand.
 
 Use the [runbook's planning command](../../PILOT_RUNBOOK.md#plan-a-batch), which takes `--image` and `--login-volume` from the same Compose container. `--repo` is a local clone that contains the base commit. `--image` must be an image ID (`sha256:...`) that is already local; the runner never pulls. `--login-volume` is the home volume of the factory that runs that image. `--output` must not exist yet. The host needs Docker, Git, the local Go toolchain and the Python environment that preflight uses.
 
@@ -82,7 +82,7 @@ These stop the run with no retry:
 
 | Reason | Meaning |
 |---|---|
-| `model_mismatch` | The CLI's init event didn't report the requested model's display name or slug (`Composer 2.5` or `composer-2.5`; `GPT-6 Luna Medium` or `gpt-6-luna-medium`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused. `GPT-6 Luna Medium` is the name in the CLI's model list; no live call has confirmed what the init event reports for Luna |
+| `model_mismatch` | The CLI's init event didn't report the requested model's display name or slug (`Composer 2.5` or `composer-2.5`; `GPT-6 Luna 272K Medium`, `GPT-6 Luna Medium` or `gpt-6-luna-medium`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused. For Luna, a live init event reports `GPT-6 Luna 272K Medium`, with the context size; `GPT-6 Luna Medium` is the name in the CLI's model list |
 | `invalid_profile` | The image isn't a batch factory image: its active profile can't be read, is not one of the four approved batch profiles, or its `planner.model` is not the one approved for that profile. No model call was made |
 | `api_key_route` | The CLI didn't use the saved subscription login |
 | `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |
