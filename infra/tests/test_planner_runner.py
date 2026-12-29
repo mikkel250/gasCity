@@ -226,6 +226,7 @@ class PlannerRunnerTests(unittest.TestCase):
         for name, model, reported in (('composer-pilot-v2', 'composer-2.5', 'Composer 2.5'),
                                       ('haiku-pilot-v1', 'composer-2.5', 'Composer 2.5'),
                                       ('auto-pilot-v1', 'auto', 'Auto'),
+                                      ('luna-pilot-v1', 'gpt-6-luna-medium', 'GPT-6 Luna 272K Medium'),
                                       ('luna-pilot-v1', 'gpt-6-luna-medium', 'GPT-6 Luna Medium'),
                                       ('luna-pilot-v1', 'gpt-6-luna-medium', 'gpt-6-luna-medium')):
             with self.subTest(name):
@@ -295,8 +296,9 @@ class PlannerRunnerTests(unittest.TestCase):
         good = json.dumps(catalog_plan())
         for profile, others in (
             ('luna-pilot-v1', ('GPT-6 Luna', 'gpt-6-luna', 'GPT-6 Luna High', 'GPT-6 Luna Medium Fast',
+                               'GPT-6 Luna 272K High', 'GPT-6 Luna 272K Medium Fast', 'GPT-6 Luna 1M Medium',
                                'gpt-6-luna-medium-fast', 'Composer 2.5', 'composer-2.5', 'Auto')),
-            ('composer-pilot-v2', ('GPT-6 Luna Medium', 'gpt-6-luna-medium')),
+            ('composer-pilot-v2', ('GPT-6 Luna 272K Medium', 'GPT-6 Luna Medium', 'gpt-6-luna-medium')),
         ):
             self.profile = profile_text(profile)
             for reported in others:
@@ -1088,7 +1090,7 @@ class PlannerRunnerDockerTests(unittest.TestCase):
         self.assertEqual(self.seen()['opt_factory'], [])
 
     def test_luna_profile_image_is_asked_for_luna(self):
-        status, record = self.plan({'model': 'GPT-6 Luna Medium', 'text': json.dumps(catalog_plan())},
+        status, record = self.plan({'model': 'GPT-6 Luna 272K Medium', 'text': json.dumps(catalog_plan())},
                                    image=self.luna_image)
         self.assertEqual((status, record['outcome'], record['profile'], record['requested_model']),
                          (0, 'ready', 'luna-pilot-v1', 'gpt-6-luna-medium'), self.stderr)

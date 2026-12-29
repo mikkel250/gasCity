@@ -82,7 +82,7 @@ These stop the run with no retry:
 
 | Reason | Meaning |
 |---|---|
-| `model_mismatch` | The CLI's init event didn't report the requested model's display name or slug (`Composer 2.5` or `composer-2.5`; `GPT-6 Luna Medium` or `gpt-6-luna-medium`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused. `GPT-6 Luna Medium` is the name in the CLI's model list; no live call has confirmed what the init event reports for Luna |
+| `model_mismatch` | The CLI's init event didn't report the requested model's display name or slug (`Composer 2.5` or `composer-2.5`; `GPT-6 Luna 272K Medium`, `GPT-6 Luna Medium` or `gpt-6-luna-medium`), reported no model, or reported more than one. When the profile asks for `auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused. For Luna, a live init event reports `GPT-6 Luna 272K Medium`, with the context size; `GPT-6 Luna Medium` is the name in the CLI's model list |
 | `invalid_profile` | The image isn't a batch factory image: its active profile can't be read, is not one of the four approved batch profiles, or its `planner.model` is not the one approved for that profile. No model call was made |
 | `api_key_route` | The CLI didn't use the saved subscription login |
 | `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |

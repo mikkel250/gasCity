@@ -36,9 +36,10 @@ LUNA_MODEL = 'gpt-6-luna-medium'
 PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'luna-pilot-v1': LUNA_MODEL,
                   'haiku-pilot-v1': MODEL}
 # The names accepted in the CLI's report, by requested model: the display name its init event gives, or the slug.
-# Luna's display name is the one in the CLI's model list; no live call has confirmed the init event's.
+# For Luna the CLI's model list says 'GPT-6 Luna Medium', and a live init event (December 29, 2026) added the
+# context size: 'GPT-6 Luna 272K Medium'. The CLI's own state gave that name to gpt-6-luna, medium, not fast.
 REPORTED_MODELS = {MODEL: frozenset({'Composer 2.5', MODEL}),
-                   LUNA_MODEL: frozenset({'GPT-6 Luna Medium', LUNA_MODEL})}
+                   LUNA_MODEL: frozenset({'GPT-6 Luna 272K Medium', 'GPT-6 Luna Medium', LUNA_MODEL})}
 CLI = '/opt/cursor-agent/cursor-agent'
 PROFILE = '/opt/factory/profiles/active.json'
 CONTAINER_UID = 10001

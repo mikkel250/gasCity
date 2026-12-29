@@ -305,7 +305,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
 
 The build takes the Auto city files and names Luna in them. The other checks, the install on fresh volumes and the warning against swapping images on existing volumes are as for the [Auto batch image](#auto-batch-image); compare `profile_sha256` with `shasum -a 256 profiles/luna-pilot-v1.json`. A city that a Composer or Auto image created is not migrated.
 
-Unproven until a live run: that the account serves `gpt-6-luna-medium` interactively and with `--print`, that the CLI reports it as `GPT-6 Luna Medium` or the slug (the planner refuses anything else as `model_mismatch`), and how the pool's exhaustion looks to `cursor-guard`.
+Live runs on December 29, 2026 showed that the account serves `gpt-6-luna-medium` to the workers, and that with `--print` the CLI reports it as `GPT-6 Luna 272K Medium`. The planner accepts that name, `GPT-6 Luna Medium` and the slug, and refuses anything else as `model_mismatch`. Still unproven: how the pool's exhaustion looks to `cursor-guard`.
 
 ### Run a batch
 
