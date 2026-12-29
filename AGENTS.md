@@ -44,13 +44,14 @@ Cursor's included allowance has two pools: Cursor's own (`primary` in `provider-
 
 **Which model to use through Cursor for factory development (owner, December 29, 2026):**
 
-1. While either pool has quota left, start runs on the cheapest model by name, currently GPT-6 Luna through Cursor (never a `-fast` variant), so we control how fast the third-party pool is used. Don't use Auto.
-2. Once both pools are at 100%, start runs on Auto.
-3. If Cursor refuses Auto too, start runs on `haiku-pilot-v1`.
+1. Composer (`composer-pilot-v2`) while Cursor's own pool has quota.
+2. GPT-6 Luna by name, never a `-fast` variant, once Cursor's own pool has hit its limit and the third-party pool still has quota. Naming the cheapest model controls how fast that pool is used.
+3. Auto (`auto-pilot-v1`) only once both pools have hit their limits.
+4. `haiku-pilot-v1` if Cursor refuses Auto too.
 
 Check both pools before each new run. Never change the model or provider inside a run or batch. If Cursor stops one partway, record it as blocked and restart the work as a new run on the next model in this order that has quota (`--trial` with the reason, since it repeats a launched plan).
 
-The Luna profile isn't built yet; the owner has approved it. Until it is merged and qualified, use Haiku while either pool has quota left.
+The Luna profile isn't built yet; the owner has approved it. Until it is merged and qualified, use Haiku in its place.
 
 ## Git and pull requests
 
