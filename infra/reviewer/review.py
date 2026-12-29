@@ -235,12 +235,15 @@ def attempt(args, prompt_file, output, number, record):
             raise Failed('provider_error', stop=True)
         models = [event.get('model') for event in events
                   if event.get('type') == 'system' and event.get('subtype') == 'init']
-        named = len(models) == 1 and isinstance(models[0], str) and bool(models[0].strip())
+        reported = [model for model in models if model is not None and str(model).strip()]
+        others = [model for model in reported if model != args.reported_model]
+        if others:
+            # Another model answered. More calls would spend an unapproved route.
+            entry['reported_model'] = str(others[0])
+            raise Failed('model_mismatch', stop=True)
+        named = len(models) == 1 and len(reported) == 1
         if named:
-            entry['reported_model'] = models[0]
-            if models[0] != args.reported_model:
-                # Another model answered. More calls would spend an unapproved route.
-                raise Failed('model_mismatch', stop=True)
+            entry['reported_model'] = args.reported_model
         if any(node.get('type') in TOOL_EVENTS for event in events for node in review_packet.json_nodes(event)
                if isinstance(node, dict)):
             raise Failed('tool_used')

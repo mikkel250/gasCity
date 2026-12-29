@@ -7,7 +7,7 @@ you pass as the base:
 
 | Seed (`base`) | Upstream | Fork | Use |
 | --- | --- | --- | --- |
-| `2aff2b21b6a5fb9d9b192013db169ab83738b9b6` | `mikkel250/gascity-catalog-pilot` (ID `1504823644`) | `mikkel250-alt/gascity-catalog-pilot` (not created yet) | A factory batch |
+| `2aff2b21b6a5fb9d9b192013db169ab83738b9b6` | `mikkel250/gascity-catalog-pilot` (ID `1504823644`) | `mikkel250-alt/gascity-catalog-pilot` (ID `1516844442`) | A factory batch |
 | `4fd72401957fad4bdd7677ab994d378e644ce267` | `mikkel250/gascity-bootstrap-rehearsal-20261220212555-477a79` (ID `1504844954`) | same name under `mikkel250-alt` (ID `1504879255`) | Disposable rehearsal |
 
 Any other base is `wrong_base`. No remote, repository, branch, identity or
@@ -83,7 +83,9 @@ creates commits. Then, in order:
   digits), and any unlabelled run of 32 or more token characters that looks
   random, or holds 32 consecutive characters that do. The only exemptions are
   this run's verified Git IDs: the seed, the approved commits and their trees,
-  each as a whole run. These rules only add refusals. All are `secret_found`.
+  each as a whole run. These rules only add refusals. The run ID, the profile
+  name and the bead IDs go through the same scan before any of them reaches the
+  receipt or a PR; a refusal does not repeat the value. All are `secret_found`.
 - **Tests.** A publisher-owned Go parser reads every `*_test.go` file in a
   separate sandbox without running candidate code. Each file must declare at
   least one top-level test, with 1–256 distinct names in all; `TestMain` is
@@ -124,7 +126,7 @@ Limits of these checks:
   or lines is not detected. Human review covers both.
 - The same rule can refuse ordinary text: any 32 consecutive token characters
   with four or more digits, such as a path that contains a date or a port
-  number. On this repository's rehearsal fixtures it flags no Go file, but
+  number, or a run ID of that length. On this repository's rehearsal fixtures it flags no Go file, but
   three other files for such a path. It flags none of this repository's 260
   ordinary commit messages, and 17 of its 109 merge commits, which name a
   branch path; a batch cannot contain a merge.
@@ -189,18 +191,30 @@ update, delete or retry operation.
 
 For the Catalog target:
 
-- Until the fork exists and its ID is recorded in `catalog.py`, `--publish` is
+- The fork was created on December 29, 2026 (ID `1516844442`, ruleset `30806251`).
+  Without an ID recorded in `catalog.py`, `--publish` is
   refused as `fork_not_provisioned` before any credential is requested.
 - The branch is `catalog-batch-<candidate SHA>`, so one batch has one branch
-  name. If that branch already exists, an earlier run published this batch,
-  and this run pushes nothing and opens nothing. It repeats every check, then
-  reads the branch and the PRs GitHub lists for it, open or closed. With the
-  branch at the candidate and exactly one PR that passes the same read-back as
-  a new one, the receipt is `open_pr` with `existing: true` and that PR's
-  number and URL. Otherwise it is a refusal with `existing: true`:
-  `branch_exists` when GitHub lists no PR for the branch, `head_mismatch`
-  when the branch is another commit, `pr_mismatch` for a closed, merged,
-  changed or second PR. The publisher never opens a PR on a branch it did not
+  name. Before any push the publisher reads every PR GitHub lists for that
+  name, open, closed or merged, whether or not the branch still exists
+  (`pr_history_unverified` if it cannot). A batch with an earlier PR whose
+  branch is gone is `already_published`.
+- If the branch already exists, an earlier run published this batch,
+  and this run pushes nothing and opens nothing. It repeats every check. With
+  the branch at the candidate and exactly one PR that passes the same read-back
+  as a new one and describes this run, the receipt is `open_pr` with
+  `existing: true` and that PR's number and URL. Otherwise it is a refusal with
+  `existing: true`: `branch_exists` when GitHub lists no PR for the branch,
+  `head_mismatch` when the branch is another commit, `pr_mismatch` for a closed,
+  merged, changed or second PR, `provenance_mismatch` when the PR describes
+  another run. A PR describes this run when its title is the one this run would
+  write and its body has the same provenance lines: run ID, profile, config and
+  plan hashes, base, candidate, oracle count, the `--expect-base-pass` notice
+  and one row per bead. Those are recognised however they are spaced, bulleted
+  or backticked, and a second or differing one is refused. Other text in the
+  body may have been edited or added.
+  The body does not name the suite, so this cannot tell two suites with the same
+  case count apart. The publisher never opens a PR on a branch it did not
   create in the same run; the owner reconciles those. The rehearsal target
   keeps a random branch name.
 - Before the push, and again after it and before opening the PR, the publisher
