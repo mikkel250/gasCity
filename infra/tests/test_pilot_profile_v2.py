@@ -1,4 +1,4 @@
-"""The two schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
+"""The three schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
 
     python3 -m unittest infra/tests/test_pilot_profile_v2.py
 """
@@ -21,6 +21,7 @@ import unittest.mock
 ROOT = Path(__file__).resolve().parents[2]
 V2 = ROOT / 'infra/pilot-profile/v2'
 PROFILE = ROOT / 'profiles/composer-pilot-v2.json'
+AUTO_PROFILE = ROOT / 'profiles/auto-pilot-v1.json'
 HAIKU_PROFILE = ROOT / 'profiles/haiku-pilot-v1.json'
 GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
@@ -95,8 +96,7 @@ class ValidatorCase(unittest.TestCase):
         self.daemon = self.agents = ''
         self.config = CONFIG
         self.explained = json.loads(json.dumps(EXPLAINED))
-        self.route = self.profile['provider']['name']
-        self.model = self.profile['provider']['option_defaults']['model']
+        self.follow_the_city()
         self.asked = []
         self.validator.gc_output = self.gc_output
         (self.root / 'city').mkdir()
@@ -119,9 +119,15 @@ class ValidatorCase(unittest.TestCase):
     def reset(self):
         self.profile = json.loads(self.CHECKED_IN.read_text())
         self.explained = json.loads(json.dumps(EXPLAINED))
+        self.follow_the_city()
+        self.agents = ''
+
+    def follow_the_city(self):
+        """The checked-in profile's city routes and models its workers, and its Cursor provider, as it declares."""
         self.route = self.profile['provider']['name']
         self.model = self.profile['provider']['option_defaults']['model']
-        self.agents = ''
+        if self.route == 'cursor':
+            self.explained['cursor']['resolved']['option_defaults']['model'] = self.model
 
     def city_agrees(self):
         """Make the fake city resolve to whatever the profile now declares, so only a pinned rule can refuse it."""
@@ -291,15 +297,17 @@ class Validator(ValidatorCase):
 
 
 class Routes(ValidatorCase):
-    """The validator accepts two profiles, each with one provider and one model, and no other combination.
+    """The validator accepts three profiles, each with one provider, one model and one planner model, and no
+    other combination.
 
-    The controls are test_accepts_the_checked_in_profile above and test_accepts_the_checked_in_profile below.
+    The controls are test_accepts_the_checked_in_profile above and in the Auto and Haiku classes below.
     Each case first makes the city agree with the profile, so only the pinned pair can refuse it.
     """
     PAIR = 'profile/config mismatch: provider and model pair'
 
     def each_profile(self):
-        for path, environment in ((PROFILE, {}), (HAIKU_PROFILE, {'CLAUDE_CODE_EFFORT_LEVEL': 'low'})):
+        for path, environment in ((PROFILE, {}), (AUTO_PROFILE, {}),
+                                  (HAIKU_PROFILE, {'CLAUDE_CODE_EFFORT_LEVEL': 'low'})):
             self.CHECKED_IN = path
             self.validator.ENVIRONMENT = dict(environment)
             self.reset()
@@ -312,34 +320,55 @@ class Routes(ValidatorCase):
                 self.assertEqual(self.validate()['profile'], name)
 
     def test_rejects_a_mixed_pair(self):
-        other = {'composer-pilot-v2': HAIKU_PROFILE, 'haiku-pilot-v1': PROFILE}
+        profiles = [PROFILE, AUTO_PROFILE, HAIKU_PROFILE]
         for name in self.each_profile():
-            theirs = json.loads(other[name].read_text())['provider']
-            with self.subTest(profile=name, mixed='model'):
-                self.profile['provider']['option_defaults']['model'] = theirs['option_defaults']['model']
-                self.city_agrees()
-                self.refused(self.PAIR)
-            with self.subTest(profile=name, mixed='provider'):
+            for path in profiles:
+                if path.stem == name:
+                    continue
+                theirs = json.loads(path.read_text())['provider']
+                with self.subTest(profile=name, other=path.stem, mixed='model'):
+                    self.reset()
+                    self.profile['provider']['option_defaults']['model'] = theirs['option_defaults']['model']
+                    self.city_agrees()
+                    self.refused(self.PAIR)
+                with self.subTest(profile=name, other=path.stem, mixed='whole provider under the other name'):
+                    self.reset()
+                    self.profile['provider'] = json.loads(json.dumps(theirs))
+                    self.city_agrees()
+                    self.validator.ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}
+                    self.refused(self.PAIR)
                 self.reset()
-                mine = self.profile['provider']['option_defaults']['model']
-                self.profile['provider'] = json.loads(json.dumps(theirs))
-                self.profile['provider']['option_defaults']['model'] = mine
-                self.city_agrees()
-                self.refused(self.PAIR)
-            with self.subTest(profile=name, mixed='provider name alone'):
-                self.reset()
-                self.profile['provider']['name'] = theirs['name']
-                self.city_agrees()
-                self.refused(self.PAIR)
-            with self.subTest(profile=name, mixed='whole provider under the other name'):
-                self.reset()
-                self.profile['provider'] = json.loads(json.dumps(theirs))
-                self.city_agrees()
-                self.validator.ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'low'}
-                self.refused(self.PAIR)
+                if theirs['name'] == self.route:  # Composer and Auto differ in the model alone.
+                    continue
+                with self.subTest(profile=name, other=path.stem, mixed='provider'):
+                    mine = self.profile['provider']['option_defaults']['model']
+                    self.profile['provider'] = json.loads(json.dumps(theirs))
+                    self.profile['provider']['option_defaults']['model'] = mine
+                    self.city_agrees()
+                    self.refused(self.PAIR)
+                with self.subTest(profile=name, other=path.stem, mixed='provider name alone'):
+                    self.reset()
+                    self.profile['provider']['name'] = theirs['name']
+                    self.city_agrees()
+                    self.refused(self.PAIR)
+
+    def test_rejects_another_profiles_planner_model(self):
+        for name in self.each_profile():
+            mine = self.profile['planner']['model']
+            for model in {'composer-2.5', 'auto', 'claude-haiku-5-5'} - {mine}:
+                with self.subTest(profile=name, model=model):
+                    self.profile['planner']['model'] = model
+                    self.refused('profile/config mismatch: planner')
+
+    def test_rejects_a_missing_planner(self):
+        for name in self.each_profile():
+            with self.subTest(profile=name):
+                del self.profile['planner']
+                self.refused('invalid profile fields')
 
     def test_rejects_an_altered_model(self):
         models = {'composer-pilot-v2': ('composer-2.5-fast', 'composer-2', 'composer-3', 'auto', '', None),
+                  'auto-pilot-v1': ('auto-fast', 'Auto', 'composer-2.5', 'sonnet-5.6', '', None),
                   'haiku-pilot-v1': ('claude-haiku-5-5-fast', 'claude-haiku-5', 'haiku', 'claude-sonnet-5-5',
                                      'claude-opus-5-6', '', None)}
         for name in self.each_profile():
@@ -353,7 +382,8 @@ class Routes(ValidatorCase):
                     self.refused('unsupported model slug' if speed_or_unnamed else self.PAIR)
 
     def test_rejects_altered_options(self):
-        cases = {'composer-pilot-v2': ({'mcp_approval': 'allow'}, {'effort': 'low'}, {'mcp_approval': None}),
+        cursor = ({'mcp_approval': 'allow'}, {'effort': 'low'}, {'mcp_approval': None})
+        cases = {'composer-pilot-v2': cursor, 'auto-pilot-v1': cursor,
                  'haiku-pilot-v1': ({'effort': 'max'}, {'effort': 'medium'}, {'effort': None},
                                     {'permission_mode': 'plan'}, {'mcp_approval': 'prompt'})}
         for name in self.each_profile():
@@ -368,10 +398,34 @@ class Routes(ValidatorCase):
 
     def test_rejects_another_profile_name(self):
         for name in self.each_profile():
-            for renamed in ('composer-pilot-v1', 'composer-pilot-v3', 'haiku-pilot-v2', 'opus-pilot-v1', '', None, 2):
+            for renamed in ('composer-pilot-v1', 'composer-pilot-v3', 'auto-pilot-v2', 'haiku-pilot-v2', 'opus-pilot-v1', '', None, 2):
                 with self.subTest(profile=name, renamed=renamed):
                     self.profile['name'] = renamed
                     self.refused('invalid profile name')
+
+
+class AutoValidator(ValidatorCase):
+    """auto-pilot-v1: the Composer route with Cursor Auto for both workers and the planner."""
+    CHECKED_IN = AUTO_PROFILE
+
+    def test_accepts_the_checked_in_profile(self):
+        raw = AUTO_PROFILE.read_bytes()
+        self.assertEqual(self.validate(raw), {
+            'profile': 'auto-pilot-v1', 'profile_schema_version': 2, 'profile_sha256': hashlib.sha256(raw).hexdigest(),
+            'provider': 'cursor', 'requested_model': 'auto',
+            'superpowers_revision': self.profile['superpowers_revision']})
+        self.assertEqual(self.asked, [('config', 'show'), ('config', 'explain', '--provider', 'cursor', '--json')])
+
+    def test_equals_the_composer_profile_but_for_its_name_and_model(self):
+        composer = PROFILE.read_text().replace('"composer-pilot-v2"', '"auto-pilot-v1"')
+        self.assertEqual(self.profile, json.loads(composer.replace('"composer-2.5"', '"auto"')))
+
+    def test_rejects_a_city_still_on_composer(self):
+        self.model = 'composer-2.5'
+        self.refused('profile/config mismatch: pilot-test-author options')
+        self.reset()
+        self.explained['cursor']['resolved']['option_defaults']['model'] = 'composer-2.5'
+        self.refused('profile/config mismatch: provider')
 
 
 class HaikuValidator(ValidatorCase):
@@ -496,11 +550,27 @@ class HaikuImageSources(unittest.TestCase):
         self.assertIn(f"CLAUDE_CODE_EFFORT_LEVEL={self.profile['provider']['option_defaults']['effort']}\n", dockerfile)
         self.assertNotIn('CLAUDE_CODE_EFFORT_LEVEL', (V2 / 'Dockerfile').read_text())
 
+    def test_the_auto_city_template_routes_both_workers_as_the_auto_profile_says(self):
+        profile = json.loads(AUTO_PROFILE.read_text())
+        city = tomllib.loads((V2 / 'auto/city.toml').read_text())
+        self.assertEqual(city['providers'], {'cursor': {
+            'base': 'builtin:cursor', 'command': GUARD, 'option_defaults': {'model': 'auto'}}})
+        self.assertEqual(city['workspace']['max_active_sessions'], profile['max_active_sessions'])
+        self.assertEqual(city['orders']['skip'], profile['skipped_orders'])
+        for name, role in profile['roles'].items():
+            agent = tomllib.loads((V2 / 'auto/agents' / name / 'agent.toml').read_text())
+            self.assertEqual({'provider': agent['provider'], 'model': agent['option_defaults']['model'],
+                              'wake_mode': agent['wake_mode'], 'work_dir': agent['work_dir']}, role)
+        probe = tomllib.loads((V2 / 'auto/agents/cursor-smoke/agent.toml').read_text())
+        self.assertEqual((probe['option_defaults'], probe['max_active_sessions']), ({'model': 'auto'}, 0))
+
     def test_the_default_build_installs_the_composer_profile(self):
         script = (V2 / 'build-image.sh').read_text()
         self.assertIn("profile=composer-pilot-v2 claude_image=''\n", script)
         self.assertEqual(script.count('profile=haiku-pilot-v1'), 1)
-        self.assertIn('if [[ ${1:-} == --haiku ]]; then', script)
+        self.assertEqual(script.count('profile=auto-pilot-v1\n'), 1)
+        self.assertIn('if [[ ${1:-} == --auto ]]; then', script)
+        self.assertIn('elif [[ ${1:-} == --haiku ]]; then', script)
 
 
 class RehearsalLaunchCheck(unittest.TestCase):
@@ -536,6 +606,17 @@ class RehearsalLaunchCheck(unittest.TestCase):
         for change in ({'comm': 'claude'}, {'credentials': ['CURSOR_API_KEY']}, {'effort_variable': 'low'}):
             with self.subTest(change=change):
                 self.refused('composer-pilot-v2', argv=flags, **{**good, **change})
+
+    def test_accepts_an_auto_launch_and_refuses_altered_ones(self):
+        flags = ['-f', '--trust', '--model', 'auto']
+        good = {'comm': 'cursor-agent', 'credentials': [], 'effort_variable': None}
+        self.check('auto-pilot-v1', argv=[*flags, '[omitted]'], **good)
+        for argv in (['-f', '--trust', '--model', 'composer-2.5'], ['-f', '--trust'], [*flags, '--model', 'composer-2.5']):
+            with self.subTest(argv=argv):
+                self.refused('auto-pilot-v1', argv=argv, **good)
+        for change in ({'comm': 'claude'}, {'credentials': ['CURSOR_API_KEY']}):
+            with self.subTest(change=change):
+                self.refused('auto-pilot-v1', argv=flags, **{**good, **change})
 
     def test_accepts_the_recorded_haiku_launch_and_refuses_altered_ones(self):
         # As recorded in the Haiku image on December 27.

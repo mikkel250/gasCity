@@ -208,6 +208,53 @@ class PlannerRunnerTests(unittest.TestCase):
                                  capture_output=True, text=True, check=False, timeout=120)
         self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_auto_is_requested_and_any_one_reported_name_is_accepted(self):
+        good = json.dumps(catalog_plan())
+        for reported in ('Auto', 'Composer 2.5', 'A model nobody listed'):
+            with self.subTest(reported):
+                shutil.rmtree(self.output, ignore_errors=True)
+                self.commands.clear()
+                status, record = self.plan([stream(good, model=reported)], '--model', 'auto')
+                self.assertEqual((status, record['outcome'], record['requested_model']), (0, 'ready', 'auto'))
+                self.assertEqual(record['attempts'][0]['reported_model'], reported)
+                call = self.commands[-1]
+                self.assertEqual(call[call.index('--model') + 1], 'auto')
+                self.assertNotIn('composer-2.5', call[:-1])
+        shutil.rmtree(self.output)
+        # The same name twice is still one name.
+        init = stream(good, model='Auto').splitlines(keepends=True)[0]
+        status, record = self.plan([init + stream(good, model='Auto')], '--model', 'auto')
+        self.assertEqual((status, record['outcome']), (0, 'ready'))
+
+    def test_auto_refuses_no_name_several_names_and_an_api_key(self):
+        good = json.dumps(catalog_plan())
+        for name, first, reason in (
+            ('no model', stream(good, model=None), 'model_mismatch'),
+            ('empty name', stream(good, model=''), 'model_mismatch'),
+            ('blank name', stream(good, model='  '), 'model_mismatch'),
+            ('model is not text', stream(good, model={'id': 'auto'}), 'model_mismatch'),
+            ('no init event', b''.join(stream(good).splitlines(keepends=True)[1:]), 'model_mismatch'),
+            ('two names', stream(good, model='Auto') + stream(good, model='Composer 2.5'), 'model_mismatch'),
+            ('API key', stream(good, model='Auto', source='env'), 'api_key_route'),
+        ):
+            with self.subTest(name):
+                shutil.rmtree(self.output, ignore_errors=True)
+                status, record = self.plan([first, stream(good)], '--model', 'auto')
+                self.assertEqual((status, record['reason'], len(record['attempts'])), (2, reason, 1))
+                self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_composer_named_explicitly_stays_strict(self):
+        good = json.dumps(catalog_plan())
+        status, record = self.plan([stream(good, model='Auto')], '--model', 'composer-2.5')
+        self.assertEqual((status, record['reason'], record['requested_model']), (2, 'model_mismatch', 'composer-2.5'))
+
+    def test_no_other_model_can_be_requested(self):
+        for model in ('composer-2.5-fast', 'auto-fast', 'Auto', 'gpt-6.2-sol', ''):
+            with self.subTest(model=model), self.assertRaises(SystemExit) as stopped:
+                self.plan([stream('{}')], '--model', model)
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual(self.commands, [])
+
     def test_container_gets_only_the_export_spec_schema_and_login(self):
         status, _ = self.plan([stream(json.dumps(catalog_plan()))])
         self.assertEqual(status, 0)

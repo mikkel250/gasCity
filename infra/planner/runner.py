@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask the pinned planner model for a schema 2 plan and keep it only if preflight accepts it."""
+"""Ask the chosen planner model for a schema 2 plan and keep it only if preflight accepts it."""
 
 import argparse
 from contextlib import contextmanager
@@ -30,10 +30,11 @@ HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
+# With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
+MODELS = (MODEL, 'auto')
 # The CLI's init event reports the display name, not the requested slug.
 REPORTED_MODELS = frozenset({'Composer 2.5', MODEL})
 CLI = '/opt/cursor-agent/cursor-agent'
-CLI_ARGUMENTS = ('--print', '--mode', 'ask', '--model', MODEL, '--output-format', 'stream-json', '--trust')
 CONTAINER_UID = 10001
 CONTAINER_HOME = '/home/factory'
 LOGIN_FILE = '.config/cursor/auth.json'
@@ -226,6 +227,10 @@ def mount(*fields):
     return row.getvalue()
 
 
+def cli_arguments(model):
+    return ('--print', '--mode', 'ask', '--model', model, '--output-format', 'stream-json', '--trust')
+
+
 def container_command(name, image, network, arguments, staging=None, login_volume=None):
     """Build `docker create` for one CLI call. Without staging, nothing is mounted."""
     command = [
@@ -356,12 +361,14 @@ def read_stream(data):
     return seen
 
 
-def judge_call(stream, status):
+def judge_call(stream, status, model):
     """Return the model's answer, or refuse a call that cannot be trusted. None of these is retried."""
     models = stream['models']
-    if models and (len(set(map(repr, models))) > 1 or not isinstance(models[0], str)
-                   or models[0] not in REPORTED_MODELS):
-        raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {MODEL}')
+    if len(set(map(repr, models))) > 1:
+        raise Refused('model_mismatch', f'the CLI reported several models: {models!r:.200}')
+    if models and (not isinstance(models[0], str) or not models[0].strip()
+                   or (model != 'auto' and models[0] not in REPORTED_MODELS)):
+        raise Refused('model_mismatch', f'the CLI reported model {models[0]!r:.80}, not {model}')
     if status:
         raise Refused('cli_failed', f'the CLI exited with status {status}')
     if not models:
@@ -380,7 +387,7 @@ def ask(args, staging, sealed, number, prompt, attempt):
     """Make one CLI call in a disposable container and return the model's answer."""
     name = f'gascity-planner-{uuid.uuid4().hex}'
     stream_path = args.output / f'attempt-{number}.stream.jsonl'
-    command = container_command(name, args.image, args.network, [*CLI_ARGUMENTS, prompt], staging,
+    command = container_command(name, args.image, args.network, [*cli_arguments(args.model), prompt], staging,
                                 args.login_volume)
     started = time.monotonic()
     try:
@@ -402,7 +409,7 @@ def ask(args, staging, sealed, number, prompt, attempt):
     attempt['exit_status'] = status
     if tree_digest(staging) != sealed:
         raise Refused('checkout_modified', 'the mounted checkout, spec or schema changed during the call')
-    return judge_call(stream, status)
+    return judge_call(stream, status, args.model)
 
 
 def fill_plan(answer, spec_sha256, base_commit):
@@ -517,6 +524,8 @@ def main(argv=None):
                         help='ID of the local factory image that holds the Cursor CLI')
     parser.add_argument('--login-volume', type=pattern(VOLUME, 'a Docker volume name'), required=True,
                         help='home volume of the current factory; only its CLI login file is mounted')
+    parser.add_argument('--model', choices=MODELS, default=MODEL,
+                        help='model to request; with "auto", Cursor picks it and any one reported name is accepted')
     parser.add_argument('--output', type=Path, required=True, help='new directory for the plan and run record')
     parser.add_argument('--timeout-seconds', type=timeout_seconds, default=600, help='limit for each model call')
     parser.add_argument('--network', choices=('bridge', 'none'), default='bridge',
@@ -539,7 +548,7 @@ def main(argv=None):
 def plan_and_record(args):
     """Run the planner, write planner-run.json whatever happened and return the exit status."""
     record = {
-        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'requested_model': MODEL,
+        'schema': 1, 'outcome': 'refused', 'reason': None, 'detail': None, 'requested_model': args.model,
         'image': args.image, 'network': args.network, 'cli_version': None, 'base_commit': args.base_commit,
         'spec_sha256': None, 'limits': None, 'timeout_seconds': args.timeout_seconds, 'plan': None,
         'plan_sha256': None, 'warnings': [], 'attempts': [], 'tokens': None, 'duration_ms': None,

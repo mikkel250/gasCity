@@ -46,6 +46,9 @@ PROFILES = {
     'composer-pilot-v2': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
                           'flags': ['-f', '--trust', '--model', 'composer-2.5'], 'credentials': set(),
                           'effort_variable': None},
+    'auto-pilot-v1': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
+                      'flags': ['-f', '--trust', '--model', 'auto'], 'credentials': set(),
+                      'effort_variable': None},
     'haiku-pilot-v1': {'provider': 'claude', 'cli': '/opt/claude/claude', 'comm': 'claude',
                        'flags': ['--dangerously-skip-permissions', '--effort', 'low', '--model', 'claude-haiku-5-5'],
                        'credentials': {'CLAUDE_CODE_OAUTH_TOKEN'}, 'effort_variable': 'low'},
@@ -399,7 +402,8 @@ class Rehearsal:
         for source, name in ((f'{RUN}/ledger.jsonl', 'ledger.jsonl'), (f'{RUN}/ledger.away', 'ledger.away'),
                              (f'{RUN}/stage.log', 'stage.log'), ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'),
                              ('/tmp/lane-b/judge.jsonl', 'judge.jsonl'), (f'{GUARD_STATE}/.', 'guard'),
-                             ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl')):
+                             ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl'),
+                             ('/tmp/lane-b/cursor-launches.jsonl', 'cursor-launches.jsonl')):
             subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
                            capture_output=True, timeout=60)
         try:
@@ -970,11 +974,10 @@ class Rehearsal:
         status, out, err = self.pilot_run('review', run)
         green = json.loads(self.x('cat', f'{directory}/artifacts/green.json'))
         require(status == 0 and f"Verified commit: {green['commit']}" in out and not self.held(), f'review: {err}')
-        if self.profile == 'haiku-pilot-v1':
-            launches = self.lines('/tmp/lane-b/claude-launches.jsonl')
-            require([row['role'] for row in launches] == ['pilot-test-author', 'pilot-implementer'],
-                    f'expected one Claude launch per role: {launches}')
-            self.launched_by_profile(launches)
+        launches = self.lines(f"/tmp/lane-b/{PROFILES[self.profile]['provider']}-launches.jsonl")
+        require([row['role'] for row in launches] == ['pilot-test-author', 'pilot-implementer'],
+                f'expected one worker launch per role: {launches}')
+        self.launched_by_profile(launches)
         # Workers can write green.json. One that names a commit the green gate refuses is not accepted.
         self.x('sh', '-ec', '''cd "$1/implementation"; cp ../artifacts/green.json ../green.kept
             git commit -q --allow-empty -m Unapproved

@@ -51,7 +51,7 @@ A test author can edit `test_files`; an implementer can edit `files`. Both packs
 
 ## Planner runner
 
-[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one `composer-2.5` call. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
+[`runner.py`](runner.py) turns an approved spec and a base commit into a preflight-checked plan with one `composer-2.5` call, or one `auto` call with `--model auto`. It runs on the host, not as a Gas City worker. No test or check in this repository calls a model; the live command below has not been run.
 
 ```sh
 mkdir -p ~/.local/state/gascity/planner
@@ -72,7 +72,7 @@ A base commit that holds agent configuration is refused too (`agent_configuratio
 
 The container has a read-only root, no capabilities, temporary storage for `/tmp` and `/home/factory`, and empty read-only mounts over `/opt/factory` and `/usr/local/bin`, which hide the factory files and tools baked into the image. It does not get the hand-written plan, the rehearsal fixtures, `city-data`, the rest of the home volume or the Docker socket.
 
-**The call.** `/opt/cursor-agent/cursor-agent --print --mode ask --model composer-2.5 --output-format stream-json --trust PROMPT`, in a new session, with a host-side limit of 600 seconds (`--timeout-seconds`). [`planner-prompt.txt`](planner-prompt.txt) is the prompt in use; edit it there, not by copying from the design. It started as the prompt in the [Phase 2 design](../../docs/plans/frontier/phase-2-design.md#53-prompt) and adds two things: the rule that a bead lists one `cli_changes` argument list, and bead limits that depend on the spec. The runner appends the spec, the file list, the top-level Go declaration names in each file and the limits. For the approved Catalog spec, the prompt states the limits preflight enforces, 5 to 8 beads with one new root-level test file each, and asks for one chain of beads, which preflight does not enforce. Other specs keep the design's limit of 6 beads; `--min-beads` and `--max-beads` are passed to preflight unchanged.
+**The call.** `/opt/cursor-agent/cursor-agent --print --mode ask --model MODEL --output-format stream-json --trust PROMPT`, where `MODEL` is `--model`: `composer-2.5` (the default) or `auto`, in a new session, with a host-side limit of 600 seconds (`--timeout-seconds`). [`planner-prompt.txt`](planner-prompt.txt) is the prompt in use; edit it there, not by copying from the design. It started as the prompt in the [Phase 2 design](../../docs/plans/frontier/phase-2-design.md#53-prompt) and adds two things: the rule that a bead lists one `cli_changes` argument list, and bead limits that depend on the spec. The runner appends the spec, the file list, the top-level Go declaration names in each file and the limits. For the approved Catalog spec, the prompt states the limits preflight enforces, 5 to 8 beads with one new root-level test file each, and asks for one chain of beads, which preflight does not enforce. Other specs keep the design's limit of 6 beads; `--min-beads` and `--max-beads` are passed to preflight unchanged.
 
 **Accepting the answer.** The answer is the last assistant message in the stream. It must be one JSON object with no other text. The runner fills `spec_sha256` and `base_commit` itself, then runs `preflight_schema2` on the export. If the answer isn't valid JSON or preflight refuses it, the runner asks once more in a new session with the exact error attached. A second failure refuses the plan.
 
@@ -82,7 +82,7 @@ These stop the run with no retry:
 
 | Reason | Meaning |
 |---|---|
-| `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one |
+| `model_mismatch` | The CLI's init event didn't report `Composer 2.5` (or the slug `composer-2.5`), reported no model, or reported more than one. With `--model auto`, Cursor picks the model, so any one non-blank name is accepted and recorded; none or several are still refused |
 | `api_key_route` | The CLI didn't use the saved subscription login |
 | `cli_failed` | The CLI exited nonzero. Quota, rate-limit and model errors land here; the runner doesn't classify the message |
 | `timeout`, `output_limit` | No result within the limit, or more output than the runner keeps. The container is removed |

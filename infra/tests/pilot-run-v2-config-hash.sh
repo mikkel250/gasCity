@@ -40,10 +40,10 @@ covered=("$tools"/{batch-stage,pilot-run,pilot-batch,verification.sh,cursor-guar
 while IFS= read -r -d '' file; do
     covered+=("$file")
 done < <(find /opt/factory/bead_judge /opt/factory/planner -type f -print0)
-# The Haiku image launches its workers through the guard's second name; the Composer image has no such file.
+# The Haiku image launches its workers through the guard's second name; the Cursor images have no such file.
 guard=$(jq -er .provider.command /opt/factory/profiles/active.json)
 case "$(jq -er .name /opt/factory/profiles/active.json)" in
-    composer-pilot-v2) [[ $guard == "$tools/cursor-guard" && ! -e $tools/claude-guard ]] || fail "unexpected guard for Composer" ;;
+    composer-pilot-v2|auto-pilot-v1) [[ $guard == "$tools/cursor-guard" && ! -e $tools/claude-guard ]] || fail "unexpected guard for Cursor" ;;
     haiku-pilot-v1)
         [[ $guard == "$tools/claude-guard" ]] || fail "unexpected guard for Haiku"
         cmp -s -- "$guard" "$tools/cursor-guard" || fail "claude-guard is not the guard"
