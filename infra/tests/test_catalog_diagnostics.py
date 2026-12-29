@@ -232,6 +232,50 @@ class Reports(unittest.TestCase):
                       seen['script'])
         self.assertIn('xargs -r -P "$at_once" ', seen['script'])
 
+    def test_total_output_is_capped_whatever_the_number_of_jobs(self):
+        limits = []
+
+        def sandbox(*_args, limit, **_limits):
+            limits.append(limit)
+            raise diagnostics.Refused('stop')
+
+        for count in (1, 10, 400):
+            with mock.patch.object(diagnostics, 'sandbox', sandbox), mock.patch.object(diagnostics.sys, 'stderr'), \
+                    self.assertRaises(diagnostics.Refused):
+                diagnostics.run_jobs({f'job-{index}': {'go.mod': b''} for index in range(count)})
+        # A few jobs may each fill their own allowance; many jobs share the fixed total.
+        self.assertGreater(limits[0], diagnostics.JOB_OUTPUT_LIMIT)
+        self.assertGreater(limits[1], 10 * diagnostics.JOB_OUTPUT_LIMIT)
+        self.assertEqual(limits[2], 64 * 1024 * 1024)
+
+
+    def test_output_limit_counts_stdout_and_stderr_together(self):
+        read = diagnostics.bounded_output
+        limit = 65536
+
+        def writer(out, err):
+            script = f'import sys; sys.stdout.buffer.write(bytes({out})); sys.stderr.buffer.write(bytes({err}))'
+            return [sys.executable, '-I', '-c', script]
+
+        def sandbox(out, err):
+            def run(_docker_start, _stdin, *args, **kwargs):
+                return read(writer(out, err), subprocess.DEVNULL, *args, **kwargs)
+
+            state = json.dumps({'Status': 'exited', 'Error': '', 'OOMKilled': False, 'ExitCode': 0})
+            with mock.patch.object(diagnostics, 'bounded_output', run), \
+                    mock.patch.object(diagnostics.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                    mock.patch.object(diagnostics.subprocess, 'check_output', return_value=state):
+                return diagnostics.sandbox(subprocess.DEVNULL, 'script', [], seconds=30, limit=limit,
+                                           scratch='size=1m', memory='64m', cpus='1')
+
+        self.assertEqual(sandbox(40000, 20000), (0, bytes(40000)))
+        with self.assertRaises(diagnostics.Refused) as refusal:
+            sandbox(40000, 30000)
+        self.assertEqual(refusal.exception.reason, 'sandbox_output_limit')
+        # Other callers of the reader keep a limit on each stream.
+        status, out, err = read(writer(40000, 30000), subprocess.DEVNULL, 30, limit, ('late',), ('large',))
+        self.assertEqual((status, len(out), len(err)), (0, 40000, 30000))
+
 
 class Stubbed(unittest.TestCase):
     """What the reports say for given `go test` results. No sandbox runs."""
@@ -256,7 +300,7 @@ class Stubbed(unittest.TestCase):
                 'fault:batch-unquoted': ('fail', {'TestGood': 'unfinished'}),
                 'fault:help-reads-stdin': ('fail', {}),
                 'fault:help-exits-1': ('timeout', {'TestGood': 'pass'}),
-                'fault:help-on-stderr': ('fail', {'TestGood': 'skip', 'TestHangs': 'fail'}),
+                'fault:help-on-stderr': ('fail', {'TestGood': 'skip', 'TestGood/case': 'pass', 'TestHangs': 'fail'}),
             }.get(job, ('fail', {'TestGood': 'pass', 'TestGood/case': 'pass', 'TestHangs': 'unfinished'}))
 
         report = self.run_check(diagnostics.test_quality, implementations.reference() | self.TESTS, results)
@@ -270,6 +314,39 @@ class Stubbed(unittest.TestCase):
         self.assertEqual((faults['total'], faults['caught']), (len(implementations.FAULTS), 1))
         self.assertEqual(len(faults['uncaught']), faults['total'] - 4)
         self.assertIn('help-on-stderr', faults['uncaught'])
+
+    def test_a_subtest_that_did_not_run_on_a_fault_makes_it_inconclusive(self):
+        ran = {'TestGood': 'pass', 'TestGood/case': 'pass'}
+
+        def results(job):
+            return {
+                'fault:batch-unquoted': ('pass', {'TestGood': 'pass'}),
+                'fault:help-exits-1': ('fail', {'TestGood': 'pass', 'TestGood/case': 'unfinished'}),
+                'fault:help-on-stderr': ('fail', {'TestGood': 'fail'}),  # Caught, whatever else is missing.
+            }.get(job, ('pass', ran))
+
+        faults = self.run_check(diagnostics.test_quality, implementations.reference() | self.TESTS, results)['faults']
+        self.assertEqual(faults['inconclusive'], ['batch-unquoted', 'help-exits-1'])
+        self.assertEqual((faults['caught'], len(faults['uncaught'])), (1, faults['total'] - 3))
+
+    def test_too_many_changed_test_files_are_refused_before_any_package_is_built(self):
+        def candidate(count):
+            return implementations.reference() | {
+                f'catalog_n{index}_test.go': b'package main\n\nfunc TestN%d(t *testing.T) {}\n' % index
+                for index in range(count)}
+
+        def results(_job):
+            return 'pass', {'TestN0': 'pass'}
+
+        # An 8-bead plan writes eight test files and may edit the seed's own.
+        for count in (9, diagnostics.MAX_TEST_FILES):
+            report = self.run_check(diagnostics.test_quality, candidate(count), results)
+            self.assertEqual((report['reason'], len(report['test_files'])), ('completed', count))
+        with mock.patch.object(implementations, 'faulty') as faulty, \
+                self.assertRaises(diagnostics.Refused) as refusal:
+            self.run_check(diagnostics.test_quality, candidate(diagnostics.MAX_TEST_FILES + 1), results)
+        self.assertEqual(refusal.exception.reason, 'too_many_test_files')
+        faulty.assert_not_called()
 
     def test_public_checks_tell_a_crash_from_a_build_failure(self):
         for outcome, reason in (('no_test_results', 'fixture_tests_did_not_run'),

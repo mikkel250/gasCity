@@ -221,7 +221,8 @@ one, including faults only a failing stream or an open pipe can show. It reports
 - `faults.uncaught`: faulty implementations no test caught. Only a test that
   passes on the known-good implementation counts, and each of those ran to an end.
 - `faults.inconclusive`: runs that timed out or broke, and runs where no such
-  test failed but one hung or never started. That test may have caught the fault.
+  test failed but one, or one of its subtests, hung or never started. It may have
+  caught the fault.
 
 A hanging test costs a minute per run it hangs in, so a report can take about
 ten minutes instead of one.
@@ -229,7 +230,9 @@ ten minutes instead of one.
 Reason `tests_do_not_run_with_reference` means the tests don't compile or start
 against the known-good implementation; `files_not_running_alone` names the files
 responsible. `no_worker_tests` (exit 3) means the candidate changed no root-level
-test file.
+test file. `too_many_test_files` (exit 3) means it changed more than 16; an
+8-bead plan needs eight or nine. `sandbox_output_limit` (exit 3) means the test
+runs wrote more than 64 MiB in all.
 
 `public-checks` covers reader and writer failures, which the evaluator can't see
 because it only passes arguments and finite input. It removes every test file

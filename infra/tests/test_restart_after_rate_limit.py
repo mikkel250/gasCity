@@ -191,6 +191,31 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'stderr', stderr or StringIO()):
             return module.main(argv, now=now)
 
+    def slow_pass(self, now, provider, seconds, injected=True):
+        """One in-process pass whose quota read takes `seconds`, on a clock that only the read moves.
+
+        `injected` hands main() that clock; otherwise main() runs as installed, on time.time().
+        """
+        module = load_script()
+        elapsed = [0]
+        read = module.QUOTA_READERS[provider]
+
+        def quota():
+            windows = read()
+            elapsed[0] = seconds
+            return windows
+
+        def clock():
+            return now + elapsed[0]
+
+        argv = ['--provider', provider, '--state-dir', str(self.state_dir),
+                '--project-directory', str(self.root / 'checkout')]
+        with patch.dict(module.QUOTA_READERS, {provider: quota}), patch.dict(os.environ, self.env, clear=True), \
+                patch.object(sys, 'stderr', StringIO()), \
+                patch.object(module.time, 'time', clock if not injected else time.time):
+            result = module.main(argv, now=now, clock=clock) if injected else module.main(argv)
+        self.assertEqual((result, elapsed[0]), (0, seconds))  # The pass did read quota.
+
     def calls(self, start=0):
         path = self.root / 'calls.jsonl'
         lines = path.read_text().splitlines() if path.exists() else []
@@ -368,6 +393,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         cases = (
             (lambda: self.cursor(100, NOW + HOUR + 60 + 7 * HOUR), 'more than 6 hours away'),
             (lambda: self.cursor(100, NOW + HOUR), 'no future reset time'),
+            (lambda: self.cursor(5, NOW + HOUR), 'no future reset time'),  # Low usage from an expired window.
             (lambda: self.cursor(5, NOW + 9 * HOUR, exit_code=7), 'unreadable at the reset time'),
             (lambda: self.cursor(5, NOW + 9 * HOUR, payAsYouGo={'mode': 'enabled'}), 'pay-as-you-go is not disabled'),
             (lambda: self.marker('inflight', kind='reservation', incarnation='old'), 'other markers'),
@@ -434,6 +460,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
             (dict(five=(1.0, 0)), 'five_hour rate limit window'),
             (dict(week=(1.0, 10 ** 12)), 'seven_day rate limit window'),
             (dict(five=(1.0, NOW - 5)), 'no future reset time'),
+            (dict(week=(0.3, NOW - 5), **exhausted), 'no future reset time'),  # The other window is out of date.
         )
         for changes, text in cases:
             with self.subTest(changes=changes):
@@ -483,6 +510,67 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertFalse(self.suspended())
                 clear = next(call for call in self.calls() if call['command'] == 'clear')
                 self.assertIn('confirmed claude rate limit', clear['argv'][-1])
+
+    def test_expired_claude_window_is_not_available_quota_after_the_reset(self):
+        now = NOW + 2 * HOUR + 60
+        for windows in (dict(five=(0.01, now)), dict(five=(0.01, now + 5 * HOUR), week=(0.3, now - 5))):
+            with self.subTest(windows=windows):
+                self.setUp()
+                incident = self.marker(cli='claude')
+                self.claude(five=(1.0, NOW + 2 * HOUR))
+                self.run_pass(NOW, 'claude')
+                self.claude(**windows)
+                self.run_pass(now, 'claude')
+                self.assert_owner(incident, 'a quota window has no future reset time')
+                self.assertEqual(self.state()['resume_counts'], {})
+
+    def test_window_that_expires_while_quota_is_read_is_not_available_quota(self):
+        now = NOW + 2 * HOUR + 60
+        for injected in (True, False):
+            for seconds, stage in ((20, 'owner'), (10, 'owner'), (9, 'resumed')):
+                with self.subTest(injected=injected, seconds=seconds):
+                    self.setUp()
+                    incident = self.marker(cli='claude')
+                    self.claude(five=(1.0, NOW + 2 * HOUR))
+                    self.run_pass(NOW, 'claude')
+                    self.claude(five=(0.01, now + 10))
+                    self.slow_pass(now, 'claude', seconds, injected)
+                    if stage == 'owner':
+                        self.assert_owner(incident, 'a quota window has no future reset time')
+                        self.assertEqual(self.state()['resume_counts'], {})
+                    else:
+                        self.assertEqual(self.stage(incident), stage)
+
+    def test_window_that_expires_during_the_first_read_is_never_a_confirmation(self):
+        for injected in (True, False):
+            with self.subTest(injected=injected):
+                self.setUp()
+                incident = self.marker(cli='claude')
+                self.claude(five=(1.0, NOW + HOUR), week=(0.3, NOW + 10))
+                self.slow_pass(NOW, 'claude', 20, injected)
+                self.assert_owner(incident, 'a quota window has no future reset time')
+
+    def test_stop_is_stale_if_the_first_read_arrives_long_after_it(self):
+        for seconds, stage in ((HOUR, 'owner'), (14 * 60, 'waiting')):  # The stop was 60 s before the pass.
+            with self.subTest(seconds=seconds):
+                self.setUp()
+                incident = self.marker()
+                self.cursor(100, NOW + 2 * HOUR)
+                self.slow_pass(NOW, 'cursor', seconds)
+                if stage == 'owner':
+                    self.assert_owner(incident, 'more than 15 minutes before this check')
+                else:
+                    self.assertEqual(self.stage(incident), stage)
+
+    def test_distance_to_the_reset_is_measured_from_when_quota_arrived(self):
+        incident = self.marker()
+        self.cursor(100, NOW + 6 * HOUR + 30)  # More than 6 hours from the start of the pass, less from the read.
+        self.slow_pass(NOW, 'cursor', 40)
+        self.assertEqual(self.stage(incident), 'waiting')
+        self.cursor(100, NOW + 13 * HOUR + 30)
+        self.slow_pass(NOW + 7 * HOUR, 'cursor', HOUR)  # Again more than 6 hours from the start, less from the read.
+        self.assertEqual((self.stage(incident), self.state()['incidents'][incident]['reset_at']),
+                         ('waiting', utc(NOW + 13 * HOUR + 30)))
 
     def test_claude_weekly_usage_at_the_dispatch_pause_goes_to_the_owner(self):
         incident = self.marker(cli='claude')
@@ -786,8 +874,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual(self.commands(before), ['status'])
 
     def test_stop_first_seen_long_after_it_happened_is_never_confirmed(self):
-        cases = ((NOW - 15 * 60 - 1, 'more than 15 minutes before it was first seen'),
-                 (NOW - 30 * 24 * HOUR, 'more than 15 minutes before it was first seen'),
+        cases = ((NOW - 15 * 60 - 1, 'more than 15 minutes before this check'),
+                 (NOW - 30 * 24 * HOUR, 'more than 15 minutes before this check'),
                  (NOW + 61, 'a stop time in the future'),
                  (None, 'no valid stop time'),
                  ('yesterday', 'no valid stop time'),
@@ -1209,8 +1297,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
     # Crash and rerun
 
     def test_crash_before_the_resume_is_charged_reruns_cleanly(self):
-        for point, command, skip in (('before', 'status', 0), ('after', 'quota', 0),
-                                     ('before', 'status', 1), ('after', 'quota', 1)):
+        for point, command, skip in (('before', 'status', 0), ('before', 'status', 1), ('after', 'quota', 1)):
             with self.subTest(point=point, command=command, skip=skip):
                 self.setUp()
                 incident = self.marker()
@@ -1219,8 +1306,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 first = self.run_pass(NOW, check=False)
                 if first.returncode:
                     self.assertEqual(first.returncode, -signal.SIGKILL)
-                    if (self.state_dir / 'state.json').exists():  # Written before the quota read, still empty.
-                        self.assertEqual(self.state()['incidents'], {})
+                    self.assertFalse((self.state_dir / 'state.json').exists())  # The hold was not seen yet.
                     self.run_pass(NOW)
                 self.assertEqual(self.stage(incident), 'waiting')
                 self.cursor(3, NOW + 30 * 24 * HOUR)
@@ -1231,6 +1317,30 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 self.assertEqual(self.stage(incident), 'resumed')
                 self.assertEqual((self.state()['resume_counts'], self.resumes()), ({'C1': 1}, 1))
                 self.assertEqual(self.notices(), [])
+
+    def test_first_look_cut_short_goes_to_the_owner_without_a_second_quota_read(self):
+        for point in ('before', 'after'):
+            with self.subTest(point=point):
+                self.setUp()
+                incident = self.marker()
+                self.cursor(40, NOW + 2 * HOUR)  # Quota was available, so this stop was something else.
+                self.faults(**{'kill_' + point: 'quota'})
+                self.assertEqual(self.run_pass(NOW, check=False).returncode, -signal.SIGKILL)
+                self.assertEqual(self.stage(incident), 'observing')
+                self.cursor(100, NOW + 2 * HOUR)  # It ran out before the next pass.
+                for later in (300, 600, 2 * HOUR + 60):
+                    self.run_pass(NOW + later)
+                self.assert_owner(incident, 'the pass that first saw this stop ended before it saved')
+                self.assertEqual(self.commands().count('quota'), 1)
+                self.assertTrue(self.held())
+
+    def test_first_look_cut_short_on_a_hold_the_owner_then_cleared_is_closed(self):
+        incident = self.marker()
+        self.faults(kill_after='quota')
+        self.assertEqual(self.run_pass(NOW, check=False).returncode, -signal.SIGKILL)
+        (self.guard / 'hold').rename(self.guard / 'owner-cleared')
+        self.run_pass(NOW + 300)
+        self.assertEqual((self.stage(incident), self.notices(), self.actions()), ('closed', [], []))
 
     def test_crash_after_the_resume_is_charged_never_resumes_twice_or_loses_the_count(self):
         cases = (
@@ -1615,6 +1725,8 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                      'is left to the next pass',
                      'first seen more than 15 minutes after the guard recorded it',
                      '`STATE_DIR/same-account-PROVIDER`',
+                     'The first look at a stop is saved before quota is read',
+                     'Every quota window must have a reset still to come',
                      'a time overrun of another provider\'s CLI goes to the owner on `cli`',
                      'A run under another `--provider` hands it to the owner',
                      'share one budget of two resumes',

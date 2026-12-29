@@ -202,8 +202,9 @@ def suite_cases(path, approved_sha256):
     return cases
 
 
-def bounded_output(command, stdin, seconds, limit, timeout_reason, limit_reason):
+def bounded_output(command, stdin, seconds, limit, timeout_reason, limit_reason, shared_limit=False):
     # Read both streams concurrently; communicate() would buffer without a bound.
+    # `limit` applies to each stream, or with `shared_limit` to the two together.
     with subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
             deadline = time.monotonic() + seconds
@@ -222,7 +223,8 @@ def bounded_output(command, stdin, seconds, limit, timeout_reason, limit_reason)
                             selector.unregister(stream)
                             continue
                         data = buffers[stream]
-                        if len(data) + len(chunk) > limit:
+                        held = sum(map(len, buffers.values())) if shared_limit else len(data)
+                        if held + len(chunk) > limit:
                             raise Refused(*limit_reason)
                         data.extend(chunk)
             try:
