@@ -13,7 +13,7 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 26, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 29, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
@@ -22,22 +22,25 @@ Updated December 26, 2026. Update this section in the PR that changes an item's 
 | 2 (Lane B slice 0) | Probes run; see the [results](../../evidence/2026-12-23-lane-b-slice-0.md). P1 to P5 and P6 decline passed, so P1 and P2 no longer hold slice 2. P6 refusal now [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) with `gc resume`, then `gc reload`; slice 2 still needs the end-to-end check |
 | 4 (W1) | Merged in [PR #58](https://github.com/mikkel250/gasCity/pull/58): [Catalog spec v1](../../../infra/planner/specs/catalog-batch-v1.md), schema 2 preflight and context packs. |
 | 7 (W5 part 1) | Canary command for today's gates implemented; see the [results, open cases and gaps](../../evidence/2026-12-23-gate-canaries.md) |
-| 6 (W2) | Built: [bead judge](../../../infra/bead_judge/README.md). Not installed; slice 2 calls it. Host merge under the temporary exception |
-| 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Not installed in the live factory until slice 3. It [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) after a refused launch (P6) |
+| 6 (W2) | Merged in [PR #69](https://github.com/mikkel250/gasCity/pull/69): [bead judge](../../../infra/bead_judge/README.md). Installed with W9 |
+| 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Installed with W9. It [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) after a refused launch (P6) |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
 | 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. The live call is documented and not yet run |
 | 13 (W8) | Merged in [PR #74](https://github.com/mikkel250/gasCity/pull/74): suite generator, qualification, `test-quality` and `public-checks`. The real held-out suite was generated and qualified on December 26; its [digest and result](../../evidence/2026-12-26-held-out-suite.md) go into the approved plan record when a plan is accepted |
-| 6 (W2) | Bead judge open in [PR #69](https://github.com/mikkel250/gasCity/pull/69). Five fix rounds done. The final cross-family review found 2 P1 and 9 P2, so fixing stopped under the agreed stop rule until the owner decides how to proceed |
-| 8 (Lane B slice 2) | Finished on `feat/lane-b-slice-2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
+| 8 (Lane B slice 2) | Merged in [PR #88](https://github.com/mikkel250/gasCity/pull/88) |
 | 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). Catalog publishing stays refused until the owner creates the fork and a further PR records its ID |
-| 11 (A2) | Host lineage verifier finished on `feat/gate-audit-a2`; waits for [PR #69](https://github.com/mikkel250/gasCity/pull/69) |
+| 11 (A2) | Host lineage verifier merged in [PR #89](https://github.com/mikkel250/gasCity/pull/89) |
 | 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
 | 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |
 | G8 (Restart script) | Merged in [PR #73](https://github.com/mikkel250/gasCity/pull/73). It resumes nothing until the operator writes `STATE_DIR/same-account-PROVIDER` |
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
 | H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
 | H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
-| All others | Not started |
+| 16 (W9) | Installed December 29: `gascity-factory-auto-v1` runs the batch image with `auto-pilot-v1`, so its results name no model. One live single-bead pilot passed; no batch has run ([record](../../evidence/2026-12-29-auto-factory-install.md)). The Compose and docs PR is the owner's to merge |
+| 14 (Lane B slice 3) | Merged in [PR #93](https://github.com/mikkel250/gasCity/pull/93) |
+| 15 (W5 part 2) | Merged in [PR #97](https://github.com/mikkel250/gasCity/pull/97) |
+| 18 (W11) | Merged in [PR #98](https://github.com/mikkel250/gasCity/pull/98) |
+| All others | Not listed here |
 
 - **Keeper code:** the commits are in PR #54's history and in `~/.local/state/gascity/archive/pr54-worker-deadline-guard.bundle`. Slice 0 reads the originals in `gasCity-lane-b`.
 - **Don't commit that harness's fixed session UUIDs.** Gitleaks reads them as keys, and its job scans every pushed branch, so one bad branch fails the check on every open PR. Generate IDs at run time.
@@ -104,7 +107,7 @@ My answers to the owner decisions in that file: 1 yes (I approve Catalog spec R1
 
 Start here:
 1. Read AGENTS.md, then docs/plans/frontier/README.md on up-to-date main. Its Status section replaces all older handoffs, including the Lane B ones.
-2. Check Status before starting anything. Items marked done or merged there are finished; don't redo them. The slice 1 guard is not installed in the live factory until slice 3.
+2. Check Status before starting anything. Items marked done or merged there are finished; don't redo them. The slice 1 guard is installed in the current factory.
 3. Start the first unblocked queue items in parallel, at most three, each in its own clean worktree from origin/main.
 
 How to run it:

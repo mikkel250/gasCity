@@ -13,18 +13,33 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 ## Current factory
 
-On the `desktop-linux` Docker context, project `gascity-factory-clean-v1` runs service `city` with Option C and [`composer-pilot-v1`](profiles/composer-pilot-v1.json) on a normal Compose network. It uses fresh pilot state; only Cursor's login file was copied from the original factory, volume to volume.
+On the `desktop-linux` Docker context, project `gascity-factory-auto-v1` runs service `city` with the batch image and [`auto-pilot-v1`](profiles/auto-pilot-v1.json) on a normal Compose network. It was installed on December 29, 2026 on fresh volumes; only Cursor's `auth.json` was copied from the previous factory, volume to volume. It has passed one live single-bead pilot, `run-GUXQrJkQ`, and no batch ([install record](docs/evidence/2026-12-29-auto-factory-install.md)).
 
-Compose defaults to the qualified local image `gascity-factory-option-c:composer-pilot-v1` by ID `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`. It never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
+Both worker roles and the planner ask for `auto`. **Results name no model:** don't pool them with Composer or Haiku results, or cite them as evidence about any model ([Auto batch image](PILOT_RUNBOOK.md#auto-batch-image)).
+
+Compose defaults to the local image `gascity-factory-batch:auto-pilot-v1` by ID `sha256:f159efd8cd9a6fe94a0c96ba9f083ddbc3d8cf10ba3d2b341850840cab925510`. It was built offline from commit `314238c` (same tree as `main` at `117ee32`) on the pinned Option C image. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
+
+SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `117ee32`:
+
+| File | Source | SHA-256 |
+| --- | --- | --- |
+| `pilot-workflow/check` | [`infra/pilot-workflow/check`](infra/pilot-workflow/check) | `3ece0953c8f8827a29b8651c0d530625d891c87e7e48b571e5a827cde1a9a6de` |
+| `bead_judge/judge.py` | [`infra/bead_judge/judge.py`](infra/bead_judge/judge.py) | `6e7bcc4c9b396496626ee92fa931d538b2dbdf10e91bae59aacd9686c797cb8f` |
+| `pilot-workflow/batch-stage` | [`infra/pilot-workflow/batch-stage`](infra/pilot-workflow/batch-stage) | `58d7c5ac94ec58cff417cede9d1b43d7032fab5e3094c3f1e3d77d2ce1278846` |
+
+### Previous factory
+
+`gascity-factory-clean-v1` (Option C, [`composer-pilot-v1`](profiles/composer-pilot-v1.json), image `gascity-factory-option-c:composer-pilot-v1`, ID `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9`) is stopped. Keep it and its volumes until the first batch on the current factory is accepted. To go back, follow [the batch image roll back order](PILOT_RUNBOOK.md#batch-image-build-install-and-roll-back). Never start one factory's image on the other's volumes.
 
 ### Load the image on a new host
 
 Export from the factory host. `docker save` does not include live volumes or Cursor login:
 
 ```sh
-image=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
-docker image tag "$image" gascity-factory-option-c:composer-pilot-v1
-docker image save -o gascity-option-c-image.tar gascity-factory-option-c:composer-pilot-v1
+unset GASCITY_FACTORY_IMAGE
+image=$(docker compose config --images)
+docker image tag "$image" gascity-factory-batch:auto-pilot-v1
+docker image save -o gascity-auto-image.tar gascity-factory-batch:auto-pilot-v1
 ```
 
 Transfer the archive privately to the new Linux ARM64 Docker host. From the checkout there, load it and verify that its ID matches the Compose default:
@@ -32,16 +47,16 @@ Transfer the archive privately to the new Linux ARM64 Docker host. From the chec
 ```sh
 set -e
 unset GASCITY_FACTORY_IMAGE
-docker image load -i gascity-option-c-image.tar
+docker image load -i gascity-auto-image.tar
 image=$(docker compose config --images)
-test "$(docker image inspect --format '{{.Id}}' gascity-factory-option-c:composer-pilot-v1)" = "$image"
+test "$(docker image inspect --format '{{.Id}}' gascity-factory-batch:auto-pilot-v1)" = "$image"
 ```
 
-A checkout alone cannot reproduce the qualified image. If no export is available, use the [Option C/profile build evidence](docs/evidence/suspended-profile-rollout/README.md) to build and qualify a new candidate; the recorded builder requires pinned local parent images. A stock build or a passing stock rehearsal does not qualify a live image.
+A checkout alone cannot reproduce the qualified image. [`build-image.sh --auto`](PILOT_RUNBOOK.md#auto-batch-image) needs the pinned local Option C image as its parent ([build evidence](docs/evidence/suspended-profile-rollout/README.md)), and a rebuild from the same tree gets a different image ID, so it is a new candidate to qualify. A stock build or a passing stock rehearsal does not qualify a live image.
 
 ### Start and verify
 
-On the existing factory, the first `up` with this default recreates the controller. Follow the [restart precautions](PILOT_RUNBOOK.md#restart-or-rehearse) first.
+On the existing factory, follow the [restart precautions](PILOT_RUNBOOK.md#restart-or-rehearse) before `up`.
 
 From the repo root, after the pinned image is available:
 
@@ -63,10 +78,9 @@ Use an interactive terminal (Cursor or iTerm on the Mac; an SSH session with a T
 ```sh
 docker compose exec -e NO_OPEN_BROWSER=1 city cursor-agent login
 docker compose exec city cursor-agent status
-docker compose exec city cursor-agent models | awk '$1 == "composer-2.5" { print; found=1 } END { exit !found }'
 ```
 
-Open the login URL printed by the CLI in your browser. The login lives in the container’s `city-home` volume; do not copy it from another host. Use included Cursor allowance only, per `AGENTS.md`. If the exact model is unavailable, stop there; don’t substitute Auto. The [README](README.md#connect-composer) has the direct CLI probe and the Gas City-managed probe. Each probe sends a real model request; neither is needed for infrastructure verification.
+Open the login URL printed by the CLI in your browser. The login lives in the container’s `city-home` volume; do not copy it from another host. Use included Cursor allowance only, per `AGENTS.md`. The current factory's profile asks for `auto`; never change the profile inside a run or batch. The [README](README.md#connect-composer) has the Composer CLI probe and the Gas City-managed probe (which asks for `auto` on this image). Each probe sends a real model request; neither is needed for infrastructure verification.
 
 ## Phase 1a acceptance
 
@@ -118,6 +132,6 @@ Planner/classifier/context-pack integration, broader batch acceptance, per-role 
 
 The shadow reviewer is not a factory role or an acceptance gate. Build a static packet from the task, the base-to-candidate `git diff`, and the source and tests at the recorded candidate commit. Leave out gate results, oracle cases, and author conversations.
 
-Use the running city's image in a disposable `docker run --rm --read-only` container on Docker's default bridge, **not** `docker compose exec` inside the city. Start in an empty `/review` directory; give the CLI temporary storage for `/tmp` and `/home/factory`, and cover `/opt/factory` and `/usr/local/bin` with empty read-only tmpfs mounts to hide the baked-in factory files and tools. Mount only the packet and the existing CLI login file read-only. For the default Compose project, the login mount is `type=volume,source=gascity-factory-clean-v1_city-home,volume-subpath=.config/cursor/auth.json,target=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy`. Do not mount `city-data`, the whole home volume, or the Docker socket.
+Use the running city's image in a disposable `docker run --rm --read-only` container on Docker's default bridge, **not** `docker compose exec` inside the city. Start in an empty `/review` directory; give the CLI temporary storage for `/tmp` and `/home/factory`, and cover `/opt/factory` and `/usr/local/bin` with empty read-only tmpfs mounts to hide the baked-in factory files and tools. Mount only the packet and the existing CLI login file read-only. For the default Compose project, the login mount is `type=volume,source=gascity-factory-auto-v1_city-home,volume-subpath=.config/cursor/auth.json,target=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy`. Do not mount `city-data`, the whole home volume, or the Docker socket.
 
 Bypass the city's startup command and invoke `/opt/cursor-agent/cursor-agent --print --mode ask --model composer-2.5 --output-format stream-json --trust` with the packet text as the prompt, without resuming a session. Keep the result separate from the gates. The first review of `326331e` reported no findings and emitted no tool-call events; the CLI reported Composer 2.5 and token usage, not a billed cost.
