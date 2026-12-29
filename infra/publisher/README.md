@@ -209,7 +209,9 @@ For the Catalog target:
   another run. A PR describes this run when its title is the one this run would
   write and its body has the same provenance lines: run ID, profile, config and
   plan hashes, base, candidate, oracle count, the `--expect-base-pass` notice
-  and one row per bead. Other text in the body may have been edited or added.
+  and one row per bead. Those are recognised however they are spaced, bulleted
+  or backticked, and a second or differing one is refused. Other text in the
+  body may have been edited or added.
   The body does not name the suite, so this cannot tell two suites with the same
   case count apart. The publisher never opens a PR on a branch it did not
   create in the same run; the owner reconciles those. The rehearsal target

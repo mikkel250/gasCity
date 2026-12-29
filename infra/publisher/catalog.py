@@ -88,8 +88,9 @@ RUN_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 PROFILE = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 DIGEST = re.compile(r'[0-9a-f]{64}')
 # The lines of a PR body that say which run and inputs it came from. A rerun must find exactly its own.
-PROVENANCE = re.compile(r'- (?:Run|Profile|Config SHA-256|Plan SHA-256|Base|Candidate|Held-out oracle): '
-                        r'|\| [^|]+ \| `[0-9a-f]{40}` \| |- The oracle ran with `--expect-base-pass`')
+PROVENANCE = re.compile(r'(?:Run|Profile|Config SHA-256|Plan SHA-256|Base|Candidate|Held-out oracle) ?:'
+                        r'|The oracle ran with --expect-base-pass')
+LIST_MARKERS = re.compile(r'(?:(?:[-*+>]|[0-9]+[.)]|\[[ xX]\]) ?)*')  # Bullets, numbers, quotes and task boxes.
 CONTROL_TEST = 'publisher_control_test.go'  # Added by the publisher's control run; no plan may use it.
 Plan = namedtuple('Plan', 'beads scope risks')  # Bead IDs in plan order, the tree scope and each bead's risk.
 SCANNER = 'zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f'
@@ -767,8 +768,21 @@ def pull_request(target, result):
 
 
 def provenance(body):
-    """The provenance lines of a PR body. GitHub may return CRLF, and other text may be edited or added."""
-    return [line.rstrip() for line in body.splitlines() if PROVENANCE.match(line)]
+    """The provenance lines and bead rows of a PR body, without spacing, list markers, outer pipes or backticks.
+
+    GitHub may return CRLF, and other text may be edited or added. A second or reformatted line that
+    renders as provenance must not be skipped.
+    """
+    found = []
+    for line in body.splitlines():
+        text = ' '.join(line.replace('`', '').split())
+        item = text[LIST_MARKERS.match(text).end():]
+        cells = [cell.strip() for cell in text.strip('| ').split('|')]
+        if PROVENANCE.match(item):
+            found.append(item)
+        elif len(cells) > 1 and any(SHA.fullmatch(cell) for cell in cells):
+            found.append('|'.join(cells))
+    return found
 
 
 def run_push(repo, command, *, env, timeout=45):

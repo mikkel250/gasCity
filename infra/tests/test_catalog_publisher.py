@@ -849,6 +849,7 @@ class CatalogTests(CatalogFixture):
         self.assertEqual((first['reason'], first['state']), ('pass', 'open_pr'), first)
         body = self.posts[0]['body']
         same, other = ('pass', 'open_pr'), ('provenance_mismatch', 'not_published')
+        red, green = self.commits[0]['commit'], self.commits[1]['commit']
         for name, options, readback, expected in (
                 ('CRLF newlines', {}, dict(body=body.replace('\n', '\r\n')), same),
                 ('final newline dropped', {}, dict(body=body.strip()), same),
@@ -861,7 +862,15 @@ class CatalogTests(CatalogFixture):
                 ('title names another run', {}, dict(title='Catalog batch run-2'), other),
                 ('a provenance line removed', {}, dict(body=body.replace('- Run: `run-1`\n', '')), other),
                 ('a second run line', {}, dict(body=body + '- Run: `run-2`\n'), other),
-                ('a bead row changed', {}, dict(body=body.replace(self.commits[0]['commit'], '1' * 40)), other),
+                ('a bead row changed', {}, dict(body=body.replace(red, '1' * 40)), other),
+                ('reformatted', {}, dict(body=body.replace('`', '').replace('- ', '*   ').replace(' | ', '  |')), same),
+                *((f'{label} changed', {}, dict(body=re.sub(rf'(?m)^- {label}: .*$', f'- {label}: changed', body)),
+                   other) for label in ('Plan SHA-256', 'Base', 'Candidate', 'Held-out oracle')),
+                *((f'added {line!r}', {}, dict(body=f'{body}\n{line}\n'), other) for line in (
+                    '-  Run: `run-2`', '* Run: run-2', '+ Run : run-2', '1. Run: run-2', '> - Run: run-2',
+                    '- [x] Run: run-2', '  Run:run-2', '- `Run`: run-2', '- Run: run-2 | checked',
+                    '- Run: `run-1`',  # The same line twice.
+                    f'| B1 | {red} | {green} | routine | none |', f'B9|`{red}`|{green}|routine|none')),
                 ('no body', {}, dict(body=None), other)):
             with self.subTest(name=name), mock.patch.object(self, 'pr_readback', readback), \
                     mock.patch.object(pub, 'run_push') as push:
