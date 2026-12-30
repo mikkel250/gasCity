@@ -44,7 +44,7 @@ Three things lined up, and all three runs shared them:
 2. **Nobody said to call `readRecords`.** The plan lists it under `consumes`, and the pack shows it under `interfaces.available`. The implementer's prompt never mentions that field. In all three runs `runBatch` split the input again itself.
 3. **The plan made calling it awkward.** Each run's `readRecords` returned no records after a read error, but C3.3 and B3.3 demanded the records before the error. I infer that this pushed the workers to write a second splitter; I can't prove it.
 
-The hand-written v3 plan now fixes points 1 and 3 for this one case. The planner prompt, the pack and the worker prompts are unchanged, so the next specification can hit the same problem.
+The hand-written v3 plan now covers all three points for this one case. U2 and U3 change the planner and implementer prompts so that other specifications benefit too. The pack is unchanged.
 
 ### 1.3 What generic mutants show
 
@@ -62,7 +62,7 @@ There were 274 mutants. 19 did not build, 218 were caught (5 of those by a crash
 | C B3 | 43 | 7 | 84% | 16 |
 
 - **It points at the fault.** Seven of run B's ten C3 survivors sit on the two lines that wrongly strip the CR.
-- **A pass mark can't work here.** The faulty bead scores 82%. Correct beads score from 55% to 93%.
+- **A pass mark can't work here.** The faulty bead scores 82%. Correct beads score from 55% to 100%.
 - **Survivors are mostly real.** By my own reading, 8 of 37 are noise: nil against an empty slice, or a short write without an error. The other 29 reduce to about six untested cases, such as input that ends in LF.
 - **Mutants can take down the sandbox.** My first attempt used the diagnostic's shared runner and ended in `infra_error` partway through run A's C3, probably because a mutant used up the memory. With memory and time limits per mutant, the run finished.
 

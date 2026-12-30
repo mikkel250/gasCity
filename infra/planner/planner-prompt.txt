@@ -43,9 +43,10 @@ Rules for beads:
 - When new behavior depends on a rule that an earlier bead's code follows, list
   that requirement ID again and give one telling case through the new function.
   Do not repeat the earlier bead's other cases.
-- Assert exactly what the requirement guarantees, and no more. If it leaves a
-  result open, say that the result is not checked. List alternatives only when
-  the list is complete.
+- Assert exactly what the requirement guarantees, and no more. If the
+  specification accepts more than one result, say that the result is not
+  checked, or list every accepted result. If it is missing a choice the owner
+  must make, return "blocked" as above.
 - A limit on the implementation, such as "standard library only", is not a
   result. State it under "keep", and list its requirement ID on a related criterion.
 - Do not give a bead only behavior that an earlier bead may already implement,
