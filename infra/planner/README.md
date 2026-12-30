@@ -113,6 +113,85 @@ After `cli_failed`, `timeout`, `model_mismatch` or `api_key_route`, keep the out
 
 The event fields the runner reads (`system`/`init` with `model` and `apiKeySource`, `assistant`, and `result` with `subtype`, `is_error`, `duration_ms` and `usage`) were checked against the CLI code in image `fa60fe64f773` without a login or network. That image's CLI also starts under the runner's container settings: `--version` printed `2026.11.11-043ef28`.
 
+## Scoring the planner
+
+[`score.py`](score.py) scores saved runs of the [dev specs](../../benchmark/README.md) by [section 5.7](../../docs/plans/frontier/phase-2-design.md#57-judging-the-planner). It calls no model and needs only the standard library and Git. The dev specs take the runner's default limits of 1 to 6 beads (`--min-beads` and `--max-beads` change them, but the script doesn't count such a run).
+
+### The live section 5.7 run
+
+This is 30 planner calls, up to 60 with retries, on the included Cursor allowance, and only an operator starts it. Take a quota snapshot before and after. Run both blocks in zsh or bash from the root of a clean checkout of the commit to be judged, in one shell, with preflight's Python environment active. First make one seed repository for each task: the [`stockroom` seed](../../benchmark/README.md#layout) plus the task's `seed.patch` if it has one. The seeds must use SHA-1 objects, which is what `base_tree` in `task.json` and the runner's commit IDs are.
+
+```sh
+WORK=~/.local/state/gascity/planner-5.7/"$(date -u +%Y%m%dT%H%M%SZ)"
+(
+set -eu
+mkdir -p "$WORK/seeds" "$WORK/runs"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+for id in D1 D2 D3 D4 D5 D6 D7 D8 D9 D10; do
+  repo="$WORK/seeds/$id"
+  mkdir "$repo"
+  git archive HEAD:benchmark/stockroom | tar -x -C "$repo"
+  git -C "$repo" init -q --object-format=sha1
+  [ ! -f "benchmark/dev/$id/seed.patch" ] || git -C "$repo" apply "$PWD/benchmark/dev/$id/seed.patch"
+  git -C "$repo" add -A
+  git -C "$repo" -c user.name=seed -c user.email=seed@example.invalid commit -q -m seed
+  [ "$(git -C "$repo" rev-parse 'HEAD^{tree}')" = "$(jq -r .base_tree "benchmark/dev/$id/task.json")" ] ||
+    { echo "$id: the seed does not have the task's base tree" >&2; exit 1; }
+done
+)
+```
+
+Then plan every spec three times, on one image. Two refused answers (`invalid_plan`) are a result; any other refusal stops the batch. The last lines score it. `--image` and `--login-volume` come from the running `city` container, as in the [runbook](../../PILOT_RUNBOOK.md#plan-a-batch):
+
+```sh
+(
+set -eu
+CITY=$(docker compose ps -q city)
+[ "$(printf '%s' "$CITY" | grep -c .)" = 1 ] || { echo 'need exactly one city container' >&2; exit 1; }
+IMAGE=$(docker inspect --format '{{.Image}}' "$CITY")
+LOGIN=$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "volume") (eq .Destination "/home/factory")}}{{println .Name}}{{end}}{{end}}' "$CITY")
+[ "$(printf '%s' "$LOGIN" | grep -c .)" = 1 ] || { echo 'need exactly one volume at /home/factory' >&2; exit 1; }
+for id in D1 D2 D3 D4 D5 D6 D7 D8 D9 D10; do
+  for number in 1 2 3; do
+    out="$WORK/runs/$id-$number"
+    rc=0
+    python3 infra/planner/runner.py --repo "$WORK/seeds/$id" \
+      --base-commit "$(git -C "$WORK/seeds/$id" rev-parse HEAD)" --spec "benchmark/dev/$id/spec.md" \
+      --image "$IMAGE" --login-volume "$LOGIN" --output "$out" >/dev/null || rc=$?
+    case $rc in
+      0|3) ;;
+      *) jq -e '.reason == "invalid_plan"' "$out/planner-run.json" >/dev/null ||
+           { echo "stopped at $out" >&2; exit 1; } ;;
+    esac
+  done
+done
+REPOS=()
+for id in D1 D2 D3 D4 D5 D6 D7 D8 D9 D10; do REPOS+=(--repo "$WORK/seeds/$id"); done
+rc=0
+python3 infra/planner/score.py "${REPOS[@]}" "$WORK"/runs/* >"$WORK/score.json" || rc=$?
+jq '{verdict, rules, problems}' "$WORK/score.json"
+exit "$rc"
+)
+```
+
+A batch that stops is incomplete: keep it, and treat the stop as the [runner section](#planner-runner) says. Don't rerun single runs into it or mix in runs from another profile. A later batch starts again with a new `WORK` and all 30 calls.
+
+### What the script reports
+
+`python3 infra/planner/score.py --repo SEED [--repo SEED ...] RUN_DIRECTORY [...]` prints JSON that is the same for the same inputs in any order. A run belongs to the spec whose bytes match `spec_sha256` in its `planner-run.json`, and its `base_commit` must be in one of the `--repo` repositories with the task's `base_tree`. Directory names mean nothing.
+
+- Per run: `outcome`; `preflight` (`first_try`, `retry` or `failed`); `requirement_coverage` of the plan's criteria; `bead_count`; `tokens`, null if any attempt reported none. A blocked plan has no coverage. A failed run is measured by its second answer, if that was a JSON plan.
+- D10 runs also: `blocked`, and `names_conflict`, true when one question lists both requirement IDs in `task.json`'s `conflict`.
+- `rules` gives each section 5.7 threshold, and `verdict` is `ready` (exit 0), `not_ready` (exit 3) or `not_enough_evidence` (exit 4). Exit 2 is a bad command line.
+
+Section 5.7 leaves these open, and the script reads them this way:
+
+- **A blocked plan passes preflight**, D10's included: preflight accepted it. Whether blocking was right is judged by the two block rules.
+- **A spec passes preflight when at least two of its three runs do**, on the first answer or the retry.
+- **The D10 rule counts blocked runs, whatever they name**, as section 5.7 words it. Read `runs_naming_conflict` beside it: a planner that blocks D10 for another reason meets the rule.
+
+The verdict is `not_enough_evidence`, with `problems` listing why and no rule marked met, unless every one of the ten specs has exactly three usable runs and nothing else was given. A run is not usable if it is a copy of another, reached no preflight verdict (every refusal but `invalid_plan`, such as `cli_failed` or `timeout`), has a missing or altered `plan.json`, isn't a run of a current dev spec on its base tree, or used other bead limits. Runs from more than one profile or model, or runs of one spec that were given different first prompts (another planner prompt or base commit), are not enough evidence either.
+
 ## Schema 1 rehearsal
 
 ```sh
