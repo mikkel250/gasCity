@@ -11,6 +11,8 @@ file path, function name or type. If you name something that exists, you must
 have seen it.
 
 Decide first whether the specification can be built:
+- Compare the requirements in pairs. Look for one input, often a zero or a
+  limit, where following one breaks the other, unless one says it overrides.
 - If two requirements contradict each other, or a requirement needs a choice
   that changes visible behavior and the specification does not make it, return
   status "blocked". List each question, the requirement IDs involved, and the
@@ -34,6 +36,25 @@ Rules for beads:
 - Write the input as a concrete call to a Go function in the package, such as
   run([]string{"X"}, &out, &errOut), and the result as exact return values and
   output. No test may start a process or inspect source, imports or go.mod.
+- Ask only for inputs a test can create. os.Stdin and os.Stdout are files: a
+  test can give os.Stdin content or close it, but cannot make it fail partway.
+  Test failures partway on a function that takes an io.Reader or io.Writer.
+- Choose criteria that tell right code from nearly right code. For each
+  requirement, consider empty input, the smallest and largest allowed values,
+  one past each limit, repeated or equal keys, and an error halfway through.
+  Pick the most telling cases that apply, and combine related inputs to stay
+  within the limits. Existing behavior that must not change goes under "keep"
+  or beside new behavior in a criterion, never in a red test of its own.
+- When new behavior depends on a rule that an earlier bead's code follows, list
+  that requirement ID again and give one telling case through the new function.
+  Do not repeat the earlier bead's other cases.
+- Assert exactly what the requirement guarantees, and no more. If the
+  specification accepts more than one result, list them all, or state exactly
+  what every accepted result has in common and which part is not checked. Never
+  leave out a part the requirement fixes. A detail the specification does not
+  settle, such as what was already written when an error stops the work, is an
+  open result: do not block on it. Two requirements that demand different
+  results for the same input are a contradiction, not an open result.
 - A limit on the implementation, such as "standard library only", is not a
   result. State it under "keep", and list its requirement ID on a related criterion.
 - Do not give a bead only behavior that an earlier bead may already implement,

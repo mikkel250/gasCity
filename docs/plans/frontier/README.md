@@ -8,6 +8,7 @@ December 22, 2026. Four designs take the factory from its current state to Phase
 | [roadmap-phase-1b.md](roadmap-phase-1b.md) | Path to Phase 1b acceptance. Prompts W1, W2 and W4 to W12 | Shared contracts, workload spec |
 | [gate-audit.md](gate-audit.md) | Reproduced false passes F1 to F14. Prompts S3 and A2 | What a gate must refuse |
 | [phase-2-design.md](phase-2-design.md) | Benchmark, experiments, reviewer, planner. Prompts P1 to P9 | Plan schema and Phase 2 |
+| [worker-test-strength.md](worker-test-strength.md) | Why worker tests miss faults, and units U1 to U4 | Rules for choosing test cases |
 
 This file wins on order, dependencies and merge class. The [Haiku contingency plan](../2026-12-25-haiku-contingency.md) adds side work H1 to H6 and the restart script. The temporary host-merge exception ended with Phase 1b acceptance on December 30, 2026, so "Owner" merge class means the owner again.
 
@@ -32,6 +33,7 @@ Updated December 30, 2026. Update this section in the PR that changes an item's 
 | 11 (A2) | Host lineage verifier merged in [PR #89](https://github.com/mikkel250/gasCity/pull/89) |
 | 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
 | 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |
+| 20 (U1 to U4) | [Stronger worker tests](worker-test-strength.md). U2 and U3, the planner and implementer rules, are in [PR #127](https://github.com/mikkel250/gasCity/pull/127). U1, the mutant report, is being built. U4 needs a rebuilt image |
 | G8 (Restart script) | Merged in [PR #73](https://github.com/mikkel250/gasCity/pull/73). It resumes nothing until the operator writes `STATE_DIR/same-account-PROVIDER` |
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
 | H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
@@ -73,7 +75,7 @@ Take the first item whose dependencies are met. Run at most three writers at onc
 | 17 | W10: live batch, Catalog PR, A/A run | `roadmap-phase-1b.md`, W10 | Sol session | Ordinary for the evidence; the Catalog PR is the owner's | 3, 9, 11, 12, 13 **merged**; 16 installed; decisions 2 to 4 |
 | 18 | W11: replay from a test commit | `roadmap-phase-1b.md`, W11 | Sol | **Owner** (new gate formula) | 14 |
 | 19 | W12: record acceptance | `roadmap-phase-1b.md`, W12 | Sol session | Ordinary | 17, 18 |
-| 20 | Phase 2, P1 to P9 | `phase-2-design.md`, section 6 | Sol | Per prompt | P1 and P6 can fill spare lanes from now; live runs need 19 |
+| 20 | Phase 2, P1 to P9 | `phase-2-design.md`, section 6 | Sol | Per prompt | P1 and P6 can fill spare lanes from now; live runs need 19. [U2](worker-test-strength.md#3-work-as-prs) before P5, U4 before E0 |
 
 **Critical path:** 4, 6, 8, 14, 15, 16, 17, 19.
 
