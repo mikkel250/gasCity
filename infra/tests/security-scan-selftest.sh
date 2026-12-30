@@ -17,7 +17,8 @@ git config gc.auto 0; git config maintenance.auto false
 # CI checks out a detached HEAD; work on a branch so the merge below has one.
 git switch -q -c zz-selftest
 
-rand() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1" || true; }
+# rand <length> [alphabet]
+rand() { LC_ALL=C tr -dc "${2:-A-Za-z0-9}" </dev/urandom | head -c "$1" || true; }
 
 # Gitleaks: a token added only while resolving a merge conflict.
 git switch -q -c zz-side
@@ -38,8 +39,10 @@ for f in "${pinned[@]}"; do
   printf 'zz_selftest() { local d=$1; rm -rf $d/*; }\n' >> "$f"
 done
 # Gitleaks: a GitHub token, and a non-UUID session_key the allowlist must not hide.
+# Gitleaks' generic rule skips a value that contains a common short word, which
+# about 1% of random alphanumeric keys do. This alphabet spells almost none.
 printf 'GITHUB_TOKEN=ghp_%s\n' "$(rand 36)" > infra/zz-selftest.env
-printf '{"session_key": "%s"}\n' "$(rand 40)" > infra/tests/zz-selftest.json
+printf '{"session_key": "%s"}\n' "$(rand 40 BCFGHJKQVWXZ0-9)" > infra/tests/zz-selftest.json
 # Trivy: Dockerfile running as root (DS-0002, HIGH).
 printf 'FROM alpine:3.20\nUSER root\n' > infra/zz-selftest.Dockerfile
 # Semgrep: exec() under infra/tests, which default ignores would skip.
