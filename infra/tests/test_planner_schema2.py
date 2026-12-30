@@ -857,6 +857,12 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.spec = PLANNER / 'specs' / 'catalog-batch-v1.md'
         return json.loads((PLANNER / 'catalog-batch-v2.json').read_text(encoding='utf-8'))
 
+    def test_the_live_hand_written_plan_is_accepted(self):
+        self.spec = PLANNER / 'specs' / 'catalog-batch-v1.md'
+        draft = json.loads((PLANNER / 'catalog-batch-v3.json').read_text(encoding='utf-8'))
+        self.assertEqual([bead['id'] for bead in draft['beads']], ['C1', 'C2', 'C3', 'C4', 'C5'])
+        self.accept(draft, checkout=ROOT / 'pilot')
+
     def test_catalog_requires_approved_spec_bytes(self):
         draft = self.catalog_draft()
         spec = self.spec.read_bytes()

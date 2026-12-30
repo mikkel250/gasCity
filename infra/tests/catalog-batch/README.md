@@ -110,7 +110,7 @@ This mode does not use live dispatch or the held-out oracle.
 
 ## Fixture implementations for host checks
 
-`implementations.py` assembles the known-good implementation by applying the C1 to C6 reference edits above to the seed, and derives a set of faulty ones from it, one named fault each. The host uses them to [qualify a held-out suite and to check the tests workers wrote](../../oracle/README.md#held-out-suite). They are answers: keep them, and any report that names them, out of the factory image, worker prompts, beads and retry packs.
+`implementations.py` assembles the known-good implementation by applying the C1 to C4 reference edits above to the seed and adding the C5 and C6 `--batch` and `--help` dispatch inside `run`, so tests that call `run` see it. It derives a set of faulty ones from it, one named fault each. The host uses them to [qualify a held-out suite and to check the tests workers wrote](../../oracle/README.md#held-out-suite). They are answers: keep them, and any report that names them, out of the factory image, worker prompts, beads and retry packs.
 
 ## Earlier marker rehearsal evidence
 
