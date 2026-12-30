@@ -224,10 +224,33 @@ class Validator(ValidatorCase):
         self.profile['formulas']['catalog-replay'] = {'max_attempts_per_step': 2, 'gate_timeout': '168h'}
         self.refused('profile/config mismatch: formulas')
 
+    def test_the_short_formulas_are_installed_and_not_in_the_profile(self):
+        """1 to 4 beads have the batch's limits and none of their own, like the replay formula."""
+        for count in range(1, 5):
+            name = f'catalog-batch-{count}'
+            with self.subTest(name=name):
+                self.profile = json.loads(PROFILE.read_text())
+                self.assertNotIn(name, self.profile['formulas'])
+                self.validate(PROFILE.read_bytes())
+                self.profile['formulas'][name] = {'max_attempts_per_step': 2, 'gate_timeout': '168h'}
+                self.refused('profile/config mismatch: formulas')
+
+    def test_rejects_a_missing_short_formula(self):
+        for count in range(1, 9):
+            with self.subTest(count=count):
+                path = self.root / f'pack/formulas/catalog-batch-{count}.formula.toml'
+                text = path.read_text()
+                path.unlink()
+                self.profile = json.loads(PROFILE.read_text())
+                self.refused('profile/config mismatch: installed formulas')
+                path.write_text(text)
+                self.validate(PROFILE.read_bytes())
+
     def test_rejects_an_installed_formula_the_validator_does_not_name(self):
         formulas = self.root / 'pack/formulas'
         replay = formulas / 'catalog-replay.formula.toml'
-        for name in ('catalog-replay-2.formula.toml', 'catalog-batch-9.formula.toml', 'other.formula.toml', 'notes'):
+        for name in ('catalog-replay-2.formula.toml', 'catalog-batch-0.formula.toml', 'catalog-batch-9.formula.toml',
+                     'other.formula.toml', 'notes'):
             with self.subTest(name=name):
                 (formulas / name).write_text(replay.read_text())
                 self.refused('profile/config mismatch: installed formulas')
@@ -247,6 +270,17 @@ class Validator(ValidatorCase):
             ('catalog-batch-6', 'needs = ["b2-green"]', 'needs = []', 'catalog-batch-6/b3-red routing'),
             ('catalog-batch-6', 'check-batch', 'check-red', 'catalog-batch-6/b1-red gate'),
             ('catalog-batch-6', '[vars.plan_sha256]\nrequired = true\n', '', 'catalog-batch-6 variables'),
+            # A short formula is held to the same gate, limits, routing and shape as a longer one.
+            ('catalog-batch-1', 'max_attempts = 2', 'max_attempts = 3', 'catalog-batch-1/b1-red gate'),
+            ('catalog-batch-1', 'timeout = "168h"', 'timeout = "2m"', 'catalog-batch-1/b1-red gate'),
+            ('catalog-batch-1', 'check-batch', 'check-green', 'catalog-batch-1/b1-red gate'),
+            ('catalog-batch-1', 'needs = ["b1-red"]', 'needs = []', 'catalog-batch-1/b1-green routing'),
+            ('catalog-batch-1', 'needs = ["b1-red", "b1-green"]', 'needs = ["b1-green"]', 'catalog-batch-1 scope'),
+            ('catalog-batch-1', '[vars.bead_1]\nrequired = true\n', '', 'catalog-batch-1 variables'),
+            ('catalog-batch-2', '"gc.on_fail" = "abort_scope"', '"gc.on_fail" = "continue"',
+             'catalog-batch-2/b1-red routing'),
+            ('catalog-batch-3', 'needs = ["b2-green"]', 'needs = []', 'catalog-batch-3/b3-red routing'),
+            ('catalog-batch-4', 'max_attempts = 2', 'max_attempts = 3', 'catalog-batch-4/b1-red gate'),
             # The replay formula is one batch green step: any other gate, limit, role, tree or shape is refused.
             ('catalog-replay', 'max_attempts = 2', 'max_attempts = 3', 'catalog-replay/green gate'),
             ('catalog-replay', 'timeout = "168h"', 'timeout = "2m"', 'catalog-replay/green gate'),
@@ -1215,11 +1249,11 @@ class ComposerCityWithClaude(ValidatorCase):
 class BatchFormulas(unittest.TestCase):
     def setUp(self):
         self.formulas = {count: tomllib.loads((V2 / f'formulas/catalog-batch-{count}.formula.toml').read_text())
-                         for count in range(5, 9)}
+                         for count in range(1, 9)}
 
     def test_one_formula_per_bead_count(self):
         self.assertEqual(sorted(path.name for path in (V2 / 'formulas').glob('catalog-batch-*')),
-                         [f'catalog-batch-{count}.formula.toml' for count in range(5, 9)])
+                         [f'catalog-batch-{count}.formula.toml' for count in range(1, 9)])
 
     def test_beads_run_one_at_a_time_red_then_green(self):
         for count, document in self.formulas.items():
@@ -1241,6 +1275,14 @@ class BatchFormulas(unittest.TestCase):
                         'mode': 'exec', 'path': '/opt/factory/pilot-gates/assets/pilot/check-batch',
                         'timeout': '168h'}})
                     self.assertEqual(step['metadata']['gc.on_fail'], 'abort_scope')
+
+    def test_a_bead_has_the_same_steps_however_many_beads_the_batch_has(self):
+        """Same gates, attempts, timeouts, routing and worker instructions, from 1 bead to 8."""
+        scope, *steps = self.formulas[8]['steps']
+        for count, document in self.formulas.items():
+            with self.subTest(count=count):
+                self.assertEqual(document['steps'][1:], steps[:2 * count])
+                self.assertEqual(document['steps'][0], {**scope, 'needs': scope['needs'][:2 * count]})
 
     def test_bead_ids_and_the_plan_hash_are_variables(self):
         for count, document in self.formulas.items():
@@ -1309,7 +1351,7 @@ class Generator(unittest.TestCase):
                              'catalog-batch-6.formula.toml, catalog-batch-8.formula.toml, '
                              'catalog-batch-9.formula.toml, catalog-replay.formula.toml\n')
             self.assertEqual(subprocess.run([sys.executable, str(generator)]).returncode, 0)
-            # Rewriting restores 5 to 8 and the replay; the stray file is left for a person to remove.
+            # Rewriting restores 1 to 8 and the replay; the stray file is left for a person to remove.
             (copy / 'formulas/catalog-batch-9.formula.toml').unlink()
             self.assertEqual(self.run_check(generator).returncode, 0)
             replay.unlink()

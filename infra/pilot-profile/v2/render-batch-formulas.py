@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the protected Catalog batch formulas: one per bead count, 5 to 8, and the replay formula.
+"""Write the protected batch formulas: one per bead count, 1 to 8, and the replay formula.
 
     render-batch-formulas.py            rewrite formulas/catalog-batch-N.formula.toml and catalog-replay.formula.toml
     render-batch-formulas.py --check    exit 1 if a checked-in file differs
@@ -17,7 +17,7 @@ from pathlib import Path
 import sys
 
 FORMULAS = Path(__file__).resolve().parent / 'formulas'
-COUNTS = range(5, 9)
+COUNTS = range(1, 9)
 GATE = '/opt/factory/pilot-gates/assets/pilot/check-batch'
 MAX_ATTEMPTS = 2
 # A backstop only: every real limit is inside batch-stage gate.
@@ -75,7 +75,7 @@ def worker_step(step, bead, stage, needs, scope_step):
         f'title = "{bead} {stage}"',
         f'needs = {quote(needs)}',
         'description = """',
-        f'Bead {bead}, {stage} stage, of Catalog batch {{{{run}}}}.',
+        f'Bead {bead}, {stage} stage, of batch {{{{run}}}}.',
         f'Your task is the context pack /factory/pilot-runs/{{{{run}}}}/packs/{bead}.{pack}.json.',
         f'Work only in {tree}.',
         '"""',
@@ -90,10 +90,10 @@ def worker_step(step, bead, stage, needs, scope_step):
 
 
 def render(count):
-    lines = header(name(count), f'Catalog batch of {count} beads, one at a time, red then green.',
+    lines = header(name(count), f'Catalog batch of {count} bead{"s" if count > 1 else ""}, one at a time, red then green.',
                    ('run', 'plan_sha256', *(f'bead_{index}' for index in range(1, count + 1))))
     steps = [f'b{index}-{stage}' for index in range(1, count + 1) for stage, _, _ in STAGES]
-    lines += scope('batch', 'Catalog batch {{run}}', steps)
+    lines += scope('batch', 'Batch {{run}}', steps)
     for index in range(1, count + 1):
         for stage, _, _ in STAGES:
             needs = [f'b{index}-red'] if stage == 'green' else [f'b{index - 1}-green'] if index > 1 else []

@@ -28,7 +28,7 @@ required = true
 
 [[steps]]
 id = "batch"
-title = "Catalog batch {{run}}"
+title = "Batch {{run}}"
 needs = ["b1-red", "b1-green", "b2-red", "b2-green", "b3-red", "b3-green", "b4-red", "b4-green", "b5-red", "b5-green", "b6-red", "b6-green", "b7-red", "b7-green", "b8-red", "b8-green"]
 metadata = { "gc.kind" = "scope", "gc.scope_name" = "catalog-batch", "gc.scope_role" = "body", "factory.plan_sha256" = "{{plan_sha256}}" }
 
@@ -37,7 +37,7 @@ id = "b1-red"
 title = "{{bead_1}} red"
 needs = []
 description = """
-Bead {{bead_1}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_1}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_1}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_1}}/red.
 """
@@ -54,7 +54,7 @@ id = "b1-green"
 title = "{{bead_1}} green"
 needs = ["b1-red"]
 description = """
-Bead {{bead_1}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_1}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_1}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_1}}/green.
 """
@@ -71,7 +71,7 @@ id = "b2-red"
 title = "{{bead_2}} red"
 needs = ["b1-green"]
 description = """
-Bead {{bead_2}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_2}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_2}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_2}}/red.
 """
@@ -88,7 +88,7 @@ id = "b2-green"
 title = "{{bead_2}} green"
 needs = ["b2-red"]
 description = """
-Bead {{bead_2}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_2}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_2}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_2}}/green.
 """
@@ -105,7 +105,7 @@ id = "b3-red"
 title = "{{bead_3}} red"
 needs = ["b2-green"]
 description = """
-Bead {{bead_3}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_3}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_3}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_3}}/red.
 """
@@ -122,7 +122,7 @@ id = "b3-green"
 title = "{{bead_3}} green"
 needs = ["b3-red"]
 description = """
-Bead {{bead_3}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_3}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_3}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_3}}/green.
 """
@@ -139,7 +139,7 @@ id = "b4-red"
 title = "{{bead_4}} red"
 needs = ["b3-green"]
 description = """
-Bead {{bead_4}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_4}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_4}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_4}}/red.
 """
@@ -156,7 +156,7 @@ id = "b4-green"
 title = "{{bead_4}} green"
 needs = ["b4-red"]
 description = """
-Bead {{bead_4}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_4}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_4}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_4}}/green.
 """
@@ -173,7 +173,7 @@ id = "b5-red"
 title = "{{bead_5}} red"
 needs = ["b4-green"]
 description = """
-Bead {{bead_5}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_5}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_5}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_5}}/red.
 """
@@ -190,7 +190,7 @@ id = "b5-green"
 title = "{{bead_5}} green"
 needs = ["b5-red"]
 description = """
-Bead {{bead_5}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_5}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_5}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_5}}/green.
 """
@@ -207,7 +207,7 @@ id = "b6-red"
 title = "{{bead_6}} red"
 needs = ["b5-green"]
 description = """
-Bead {{bead_6}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_6}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_6}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_6}}/red.
 """
@@ -224,7 +224,7 @@ id = "b6-green"
 title = "{{bead_6}} green"
 needs = ["b6-red"]
 description = """
-Bead {{bead_6}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_6}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_6}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_6}}/green.
 """
@@ -241,7 +241,7 @@ id = "b7-red"
 title = "{{bead_7}} red"
 needs = ["b6-green"]
 description = """
-Bead {{bead_7}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_7}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_7}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_7}}/red.
 """
@@ -258,7 +258,7 @@ id = "b7-green"
 title = "{{bead_7}} green"
 needs = ["b7-red"]
 description = """
-Bead {{bead_7}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_7}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_7}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_7}}/green.
 """
@@ -275,7 +275,7 @@ id = "b8-red"
 title = "{{bead_8}} red"
 needs = ["b7-green"]
 description = """
-Bead {{bead_8}}, red stage, of Catalog batch {{run}}.
+Bead {{bead_8}}, red stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_8}}.test-author.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_8}}/red.
 """
@@ -292,7 +292,7 @@ id = "b8-green"
 title = "{{bead_8}} green"
 needs = ["b8-red"]
 description = """
-Bead {{bead_8}}, green stage, of Catalog batch {{run}}.
+Bead {{bead_8}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead_8}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead_8}}/green.
 """

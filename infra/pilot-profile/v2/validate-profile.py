@@ -27,7 +27,10 @@ SINGLE_BEAD_STEPS = {
     'write-test': ('tests', 'red', []),
     'implement': ('implementation', 'green', ['write-test']),
 }
-BATCH_COUNTS = range(5, 9)
+# The bead counts a profile declares a formula for, and the counts installed. The formulas for 1 to 4 beads
+# have no limits of their own, only the batch's, like the replay formula, so no profile changes to allow them.
+DECLARED_BATCH_COUNTS = range(5, 9)
+INSTALLED_BATCH_COUNTS = range(1, 9)
 # One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
 # list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
 REPLAY_FORMULA = 'catalog-replay'
@@ -173,7 +176,7 @@ def validate():
         'mode': 'one-shot', 'provider': 'cursor', 'model': PLANNER_MODELS[profile['name']], 'timeout': '10m'})
     batch = {key: profile[key] for key in SINGLE_BEAD}
     require_equal('formulas', profile['formulas'], {
-        **{f'catalog-batch-{count}': batch for count in BATCH_COUNTS},
+        **{f'catalog-batch-{count}': batch for count in DECLARED_BATCH_COUNTS},
         **dict.fromkeys(SINGLE_BEAD_FORMULAS, SINGLE_BEAD),
     })
 
@@ -257,8 +260,10 @@ def validate():
                            'max_active_sessions'} for a in dispatchers):
         raise ValueError('profile/config mismatch: an agent has its own start_command')
 
-    # The installed formulas are the profile's and the replay formula, which takes the batch limits.
-    installed = {**profile['formulas'], REPLAY_FORMULA: batch}
+    # The installed formulas are the profile's, the other bead counts and the replay formula. Those the profile
+    # does not declare take the batch limits.
+    installed = {**profile['formulas'], **{f'catalog-batch-{count}': batch for count in INSTALLED_BATCH_COUNTS},
+                 REPLAY_FORMULA: batch}
     require_equal('installed formulas', sorted(formula + '.formula.toml' for formula in installed),
                   sorted(path.name for path in FORMULAS.iterdir()))
     for formula, limits in installed.items():
