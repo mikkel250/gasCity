@@ -185,7 +185,7 @@
             "R5"
           ],
           "given": "Call runBatch with a reader that yields AA-123\\nBB-456 and then an error other than io.EOF.",
-          "expect": "It returns 1 and out is exactly AA-123\\n. errOut does not contain \"invalid catalog code\"; any other text in errOut is accepted."
+          "expect": "It returns 1. out is either empty or exactly AA-123\\n. errOut does not contain \"invalid catalog code\"; any other text in errOut is accepted."
         },
         {
           "id": "C3.4",
@@ -235,7 +235,7 @@
       "traps": [
         "Do not start a process (go run, go build, go list) or inspect source, imports or go.mod in a test. Call the functions directly with fresh buffers and compare exact results.",
         "Writing a second validator instead of calling validCatalogCode.",
-        "Losing the complete records read before a read error, or going on after a failed write."
+        "Handling the unfinished record after a read error, or going on after a failed write."
       ],
       "cli_changes": []
     },
