@@ -87,6 +87,74 @@ Removing a container has a time limit of its own, which the deadline does not cu
 meanwhile, so a slow removal can make the task run out of time. A container that the oracle could not remove is
 reported as `cleanup_failed` whether or not the time has run out.
 
+## Factory runs
+
+[`infra/operator/benchmark-run`](../infra/operator/benchmark-run) prepares a task for the factory, records how a run
+ended and scores its candidate. It decides whether a run counts as verified. **What a run is compared with is written
+on the host before the launch**, because workers can write every record inside the container. If evidence is missing or
+contradicts the approval, the command refuses.
+
+**Not usable end to end yet.** `pilot-run prepare` takes a spec and a seed, and lineage takes `--spec`, only once units
+S2 and S5 of the [plan](../docs/plans/frontier/stockroom-dispatch.md) are merged. `approve TASK_DIR` works today.
+
+It needs a Python with [`infra/planner/requirements.txt`](../infra/planner/requirements.txt), Git, Go and Docker. Its
+files are in `~/.local/state/gascity/benchmark` (`--state` picks another private directory outside the checkout).
+
+```sh
+run() { python3 -I infra/operator/benchmark-run "$@"; }
+city() { docker --context desktop-linux exec -i "$PROJECT-city-1" "$@"; }
+
+run approve benchmark/dev/D1                       # prints `directory`: seed.bundle, spec.md, plan.json, approval.json
+for file in seed.bundle spec.md plan.json; do city sh -c "cat > /tmp/$file" < "$directory/$file"; done
+RUN=$(city pilot-run prepare --plan /tmp/plan.json --spec /tmp/spec.md --seed /tmp/seed.bundle)
+
+run approve benchmark/dev/D1 --project "$PROJECT" --run "$RUN" --wall-limit 3300   # before the launch
+city pilot-run launch "$RUN" | tee ~/.local/state/gascity/benchmark/runs/"$RUN"/launch.txt
+city pilot-run wait "$RUN" --timeout 55m
+
+run collect "$RUN" --end gates_passed
+run score "$RUN"                                   # straight after collect
+```
+
+**`approve TASK_DIR`** makes the seed commit described above, checks it against `task.json` and the plan, runs the
+planner's whole preflight and writes the approval. Nothing private to the task is in the bundle.
+
+**`approve` with `--run`** ties a prepared run to its task. Do it after `prepare` and before `launch`; a launched run
+is refused. The first time on a data volume it also records `config_sha256`, the profile, the tool versions and `main`.
+It does that only if no workflow has ever run there, single-bead runs included, and later runs on that volume are held
+to the same values. `--wall-limit` is the most seconds the workflow may take. `--experiment ID` names the
+[registration](../docs/experiments/README.md) the run belongs to, and a task outside `benchmark/dev` needs one.
+
+**`collect RUN --end END`** checks the evidence and writes `receipt.json` in the run's directory: the end, its reason,
+the times, every attempt, and the hash of each file kept, the whole ledger among them.
+
+| END | What it needs |
+|---|---|
+| `gates_passed` | A workflow that passed. `verify` passes, and its chain matches the approval, the ledger and `main`. Then the snapshot, the export and lineage agree on one candidate and one bundle |
+| `blocked` | A workflow that failed, whose last step used all its attempts. The last one was reported blocked by its worker |
+| `capped` | The same, and the last attempt failed a check or ended without a verdict |
+| `timeout` | A workflow cancelled with `gc convoy delete WORKFLOW --force` after it had run for the wall-time limit |
+| `infra`, `contaminated` | `--reason TEXT`. What else is missing or doesn't match is listed under `problems` |
+
+- **`gates_passed` stops the factory** for the [snapshot](../docs/OPERATOR_POLICY.md) and starts it again. It refuses
+  while another workflow is open. No other end stops or exports anything.
+- `receipt_sha256` in the output is the hash that [`experiment.py`](../infra/pilot-telemetry/README.md#phase-2-experiments)
+  asks for.
+- **Every command can be repeated.** `collect` goes on from the last step it finished. If it was killed while the
+  factory was stopped, repeat it: that starts the factory. A snapshot it could not finish stays in the backups
+  directory, and the next one gets another number.
+- A receipt is final. A repeat prints it again, and refuses if a kept file has changed.
+
+**`score RUN`** runs the [benchmark oracle](../infra/oracle/README.md#benchmark-oracle) on a `gates_passed` candidate.
+
+- A dev task outside an experiment: it prints the whole verdict.
+- **In an experiment: it prints only that the oracle ran.** The verdict goes to `sealed/`; don't open it. Once the
+  round's runs and quota are recorded, `score RUN --ledger LEDGER` shows it, if `experiment.py` asks for that
+  candidate's verdict next.
+- `infra` is reported at once, with a receipt, and can be run again. A pass or a fail is never run again.
+
+It exits 0 when done, 1 if the verdict it shows is `fail`, and 3 if it refused or the oracle gave no answer.
+
 ## Admission rules
 
 For each scored task, and for D1:
