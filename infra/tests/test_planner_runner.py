@@ -408,6 +408,8 @@ class PlannerRunnerTests(unittest.TestCase):
                      'open result: do not block on it.',
                      '- Compare the requirements in pairs.',
                      'are a contradiction, not an open result.',
+                     'methods as TYPE.METHOD.\n  A struct field is not a symbol: name its type.',
+                     'Each declaration must parse on its own:',
                      '- Assert exactly what the requirement guarantees, and no more.',
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',

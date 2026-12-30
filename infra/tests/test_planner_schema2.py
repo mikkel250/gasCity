@@ -551,6 +551,15 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(first, {**second, 'reads': [{'path': 'base.go', 'symbols': ['Read']}]}),
                     "B2: unknown reads symbol 'Read' in 'base.go'")
 
+    def test_every_unknown_reads_symbol_is_reported_at_once(self):
+        (self.checkout / 'base.go').write_text('package p\ntype Entry struct{ Field int }\nfunc (Entry) Show() {}\n',
+                                               encoding='utf-8')
+        first = bead(reads=[{'path': 'base.go', 'symbols': ['Entry.Field', 'Entry', 'Show']}])
+        second = bead('B2', 'other.go', needs=['B1'], reads=[{'path': 'base.go', 'symbols': ['Gone']}])
+        self.reject(self.draft(first, second),
+                    "B1: unknown reads symbol 'Entry.Field' in 'base.go'; B1: unknown reads symbol 'Show' in 'base.go'; "
+                    "B2: unknown reads symbol 'Gone' in 'base.go'")
+
     def test_catalog_refuses_redeclaring_a_seed_symbol(self):
         draft = self.catalog_draft()
         self.accept(draft, checkout=ROOT / 'pilot')

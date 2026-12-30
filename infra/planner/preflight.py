@@ -714,6 +714,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             elif created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: reads path does not exist in base or an ancestor: {path!r}')
     parsed = (parse or parse_go)(requests)
+    unknown_reads = []
     existing_tests = defaultdict(set)
     for path in base_tests:
         if parsed[path].get('error'):
@@ -800,7 +801,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                             ancestor_symbols[symbol].add(ancestor)
             for symbol in read['symbols']:
                 if symbol not in base_symbols and symbol not in ancestor_symbols:
-                    raise ValueError(f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}')
+                    unknown_reads.append(f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}')
                 # An ancestor may produce a new version of a base symbol.
                 producers.update(ancestor_symbols.get(symbol, ()))
         for directory in sorted({directory_parts(path) for path in bead['test_files']}):
@@ -811,6 +812,8 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                 if name in existing_tests[directory]:
                     raise ValueError(f'{bead_id}: red test name already exists in base: {name}')
                 planned.add(name)
+    if unknown_reads:  # All of them, because the planner gets only one retry.
+        raise ValueError('; '.join(unknown_reads))
     return producers
 
 
