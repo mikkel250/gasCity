@@ -119,6 +119,14 @@
           ],
           "given": "Call readRecords(strings.NewReader(\"\")).",
           "expect": "The error is nil and the result has length 0. A nil slice and an empty slice are both accepted."
+        },
+        {
+          "id": "C2.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "Call readRecords(strings.NewReader(\"AA-123\\r\\nZZ-999\\r\")).",
+          "expect": "The error is nil and the two records are \"AA-123\" and \"ZZ-999\\r\". The last CR is not directly before an LF, so it stays."
         }
       ],
       "red": {
@@ -202,6 +210,15 @@
           ],
           "given": "Call runBatch on \"bad\\nZZ-999\\n\" with a working out and an errOut whose every Write fails. Use a test type that has only a Write method.",
           "expect": "It returns 1 and out is empty."
+        },
+        {
+          "id": "C3.6",
+          "requirements": [
+            "R3",
+            "R4"
+          ],
+          "given": "Call runBatch(strings.NewReader(\"AA-123\\r\\nZZ-999\\r\"), &out, &errOut).",
+          "expect": "It returns 1 and out is AA-123\\n. errOut equals fmt.Sprintf(\"line 2: invalid catalog code %q\\n\", \"ZZ-999\\r\"). %q prints the CR as two characters, a backslash and r, so errOut contains no CR byte."
         }
       ],
       "red": {
@@ -234,7 +251,7 @@
       "keep": [],
       "traps": [
         "Do not start a process (go run, go build, go list) or inspect source, imports or go.mod in a test. Call the functions directly with fresh buffers and compare exact results.",
-        "Writing a second validator instead of calling validCatalogCode.",
+        "Writing a second validator or splitting lines again, instead of calling validCatalogCode and readRecords.",
         "Handling the unfinished record after a read error, or going on after a failed write."
       ],
       "cli_changes": []

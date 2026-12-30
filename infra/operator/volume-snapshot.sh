@@ -83,7 +83,8 @@ check_destination() {
     local target=$1 role=$2 names
     [[ $target =~ ^[a-z0-9][a-z0-9_-]*_city-${role}$ &&
         $target != "${project}_city-$role" && $target != "gascity-factory_city-$role" &&
-        $target != "gascity-factory-clean-v1_city-$role" && $target != "gascity-factory-auto-v1_city-$role" ]] ||
+        $target != "gascity-factory-clean-v1_city-$role" && $target != "gascity-factory-auto-v1_city-$role" &&
+        $target != "gascity-factory-luna-v2_city-$role" ]] ||
         die "invalid clone destination: $target (expected a distinct non-live Compose project)"
     names=$(job_control volume ls --format '{{.Name}}') || die 'cannot list volumes to check clone destination'
     [[ $'\n'$names$'\n' != *$'\n'"$target"$'\n'* ]] || die "clone destination $target already exists"
