@@ -324,6 +324,44 @@ class CommitPacks(Case):
                          [('store/count.go', 'Store.Count'), ('store/store.go', 'Store'), ('go.mod', ''),
                           ('store/store_test.go', 'newStore')])
 
+    def test_preflight_lets_no_file_stand_in_that_the_renderer_refuses(self):
+        named, moved = 'package q\n', 'package q\n\nfunc Moved() {}\n'
+        for name, files, renders in (
+            ('ordinary', {}, True),
+            ('comment that is no constraint', {'q/moved.go': '// go:build is not set here.\n\n' + moved}, True),
+            ('constraint after the package clause', {'q/moved.go': moved + '\n//go:build windows\n'}, True),
+            ('ignored', {'q/moved.go': '//go:build ignore\n\n' + moved}, False),
+            ('after a comment', {'q/moved.go': '/* License. */\n\n// More.\n\n//go:build windows\n\n' + moved}, False),
+            ('old constraint', {'q/moved.go': '// +build windows\n\n' + moved}, False),
+            ('cgo', {'q/moved.go': 'package q\n\nimport "C"\n\nfunc Moved() {}\n'}, False),
+            ('cgo in a raw string', {'q/moved.go': 'package q\n\nimport `C`\n\nfunc Moved() {}\n'}, False),
+            ('documentation', {path: text.replace('package q', 'package documentation')
+                               for path, text in (('q/named.go', named), ('q/moved.go', moved))}, False),
+            ('another package', {'q/moved.go': moved.replace('package q', 'package main')}, False),
+            ('a third file of another package', {'q/tool.go': 'package main\n'}, False),
+            ('a third file that does not parse', {'q/broken.go': 'package q\nfunc (\n'}, False),
+            ('nested module', {'q/go.mod': 'module example.invalid/q\n'}, False),
+        ):
+            for prefix in ('', 'testdata/') if name == 'ordinary' else ('',):
+                with self.subTest(name, prefix=prefix):
+                    git(self.repo, 'rm', '-r', '--quiet', '--ignore-unmatch', 'q')
+                    tree = {'q/named.go': named, 'q/moved.go': moved, **files}
+                    self.base = commit(self.repo, {prefix + path: text for path, text in tree.items()})
+                    beads = two_beads()
+                    beads[0]['reads'] = [{'path': f'{prefix}q/named.go', 'symbols': ['Moved']}]
+                    self.save(beads)
+                    if renders and not prefix:
+                        _, pack = self.render('B1', 'test-author', self.base)
+                        self.assertEqual([item['path'] for item in pack['excerpts']], ['q/moved.go'])
+                        continue
+                    self.refused(2, f"B1: unknown reads symbol 'Moved' in '{prefix}q/named.go'", 'B1', 'test-author', self.base)
+                    # The refusal is needed: the renderer refuses the same reads of the same tree.
+                    export = self.work / f'export-{self.renders}'
+                    commit_packs.export_commit(self.repo, self.base, export)
+                    source = commit_packs.CommitSource(export, commit_packs.commit_blobs(self.repo, self.base))
+                    with self.assertRaises((commit_packs.InterfaceDrift, ValueError)):
+                        commit_packs.read_excerpts(beads[0], source)
+
     def test_identical_inputs_give_identical_bytes(self):
         _, green = self.finish_first_bead()
         data, _ = self.render('B2', 'test-author', green)
