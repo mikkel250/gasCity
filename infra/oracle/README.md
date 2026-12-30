@@ -234,6 +234,12 @@ test file. `too_many_test_files` (exit 3) means it changed more than 16; an
 8-bead plan needs eight or nine. `sandbox_output_limit` (exit 3) means the test
 runs wrote more than 64 MiB in all.
 
+**A nonempty `tests_rejecting_reference` makes the score a lower bound.** A test
+that rejects the known-good implementation is left out of the count, so a fault
+that only that test notices is listed as uncaught. It also means that the test,
+or the criterion behind it, demands more than the spec promises, or something
+wrong. Fix that before reading anything into `faults`.
+
 `public-checks` covers reader and writer failures, which the evaluator can't see
 because it only passes arguments and finite input. It removes every test file
 from the candidate, adds the public C2 to C6 fixture tests, and reports
@@ -246,6 +252,119 @@ fixture test that hung is listed under `tests.not_run`.
 
 Both refuse the same bundle problems as the evaluator (`invalid_bundle`,
 `sha_mismatch`, `not_descendant`, `no_change`, `unsupported_tree`).
+
+## Mutant report
+
+`mutants.py` shows which lines of accepted code no test constrains. It makes one
+small change at a time to the lines each green commit changed, and runs
+`go test ./...` as the suite stood at that commit. If everything still passes, the
+mutant survived. It works on any Go module whose root is the root of the
+repository and whose tests pass offline.
+
+```sh
+python3 -I infra/oracle/mutants.py "$bundle" "$approved_chain" > report.json
+```
+
+The bundle is the exported one. The chain is the approved chain that
+`pilot-run verify` printed. Each green commit is compared with the commit before
+it in that file. Take the file from the run's record, not from the bundle.
+
+**It is a diagnostic, never a gate.** The report has `"gate": false`. It is not a
+verdict and publishing does not depend on it. Exit 0 means every mutant was
+tried, whatever came of it. Exit 3 means the report did not run, or is incomplete
+and `beads` holds what was finished. As with the other diagnostics, keep it out of
+the factory, its prompts and its beads.
+
+**Survivors are leads, not findings.** Some are harmless: the change may make no
+difference to what the program does, or only to something the specification leaves
+open. For each one, write an input and the result the specification requires, and
+run it on the unmodified candidate. Only a violation of the specification
+reproduced there is a finding. Don't compare survivor counts or percentages with
+a pass mark: in the first live batches a wrong bead scored better than some
+correct ones.
+
+| Operator | Change |
+|---|---|
+| `comparison` | `<` and `<=`, `>` and `>=`, `==` and `!=`, each to the other |
+| `logical` | `&&` and `\|\|`, each to the other |
+| `arithmetic` | binary `+` and `-`, each to the other |
+| `condition` | an `if`, a `for` or a case of a `switch` without a value is always true, or always false |
+| `integer` | an integer literal plus one |
+| `delete statement` | a call, assignment, `++`, `--`, send, `return`, `break`, `continue`, `goto`, `fallthrough`, `defer` or `go` is left out |
+
+A change is made if the operator, condition, literal or statement starts on a
+changed line. Test files are never changed. `files` lists the changed files that
+`go test ./...` compiles in the sandbox, as `go list` reports them. The other
+changed Go files are in `files_not_mutated`: under `testdata`, `vendor` or another
+module, excluded by a build constraint, or using cgo, which is off there.
+
+Each mutant has one outcome:
+
+| Field | Meaning |
+|---|---|
+| `not_built` | The changed code does not compile, so it says nothing about the tests |
+| `caught` | A test failed, and every test binary ran to its end |
+| `survived` | At least one test ran and none failed. `survivors` gives file, line, column, function, the change and the source line |
+| `abnormal` | The run ended some other way, so no assertion is known to have noticed, even if one failed before. `abnormal_mutants` lists them |
+| `infrastructure_failed` | Docker or the tool itself gave no answer. `infrastructure_failures` lists them: run the report again |
+| `not_tried` | The run ended first, or the mutant is beyond the first 3000 |
+
+`abnormal` counts these apart. The first that applies is the one reported:
+
+| Outcome | Meaning |
+|---|---|
+| `out_of_memory` | 1 GiB, which includes the files it writes |
+| `scratch_full` | A file system was full at the end: 256 MiB for the tests' temporary files, 768 MiB for the rest. A test that reports the error and removes its files counts as `caught` |
+| `timeout` | 30 seconds for a package's test binary, from its start, or 120 for the build and all packages |
+| `output_limit` | 2 MiB |
+| `crash` | A panic, a signal or an exit from the code itself, in any package |
+| `no_tests` | Everything passed, but no test ran |
+
+**No survivors does not mean that the tests are strong.** Look at these first:
+
+- `unmodified_suite` is `passed`, or says how the suite ended on the accepted
+  commit itself: `failed`, `not_built`, an outcome from the table above,
+  `infrastructure_failed`, or `not_run` if the report ended first. Unless it passed,
+  the bead has no mutants and all its changed files are in `files_not_mutated`.
+- `judged` is false if no mutant of the bead was caught or survived. The report then
+  says nothing about the bead's tests.
+- `functions_not_judged` lists the functions with a changed line of code of which
+  the same is true. No operator changes a `:=`, a `*` or a string, for example, and
+  a function's last `return` can't be left out, so `total := price * count; return
+  total` has no mutant that compiles, tested or not. The name is empty for a function
+  literal outside a function; `line` is that of the declaration.
+
+| Reason | Exit | Meaning |
+|---|---|---|
+| `completed` | 0 | Every bead's suite passed unmodified and every mutant was tried |
+| `incomplete` | 3 | A bead's suite did not pass, or a mutant has no answer. After the sixth infrastructure failure no more mutants are tried |
+| `infra_error`, `cleanup_failed`, `interrupted` | 3 | The run ended early, or left something behind |
+| `no_go_module` | 3 | An accepted commit has no `go.mod` in the root |
+| `invalid_chain` | 3 | The file is not an approved chain |
+
+The bundle problems keep the reasons of the other diagnostics. The suite runs once
+unmodified, so a test that fails now and then can hide a survivor.
+
+Nothing from the bundle is built or run on the host. The commits are checked and
+unpacked as for the other diagnostics, and `mutate.go`, which only reads source,
+runs in a container too. Each mutant gets its own networkless, unprivileged
+container with a read-only root, two CPUs, 512 processes and 1 GiB of memory,
+which includes the files it writes. Files keep the mode they have in the commit.
+Four containers run at once. All they share is the compiled standard library, on a
+volume they can only read, which is filled before any code from the bundle runs.
+Hostile code can forge the result of every run it is part of: its own bead's
+mutants and those of every later bead, whose tree still holds it.
+
+Four containers may use 4 GiB between them. A run of the Catalog batch took about a
+minute. A mutant that hangs costs 30 seconds. On a busy host a test close to a
+limit can miss it, and that mutant counts as abnormal. A stop signal removes the
+containers and the volume. After a `kill -9` or `cleanup_failed`, list what is left
+and remove what belongs to no running process:
+
+```sh
+docker ps -a --filter label=org.gascity.diagnostic.pid --format '{{.Names}} {{.Label "org.gascity.diagnostic.pid"}}'
+docker volume ls --filter label=org.gascity.diagnostic.pid --format '{{.Name}} {{.Label "org.gascity.diagnostic.pid"}}'
+```
 
 ## Benchmark oracle
 
@@ -595,6 +714,7 @@ CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_c
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_export.py -v
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_suite.py -v
 CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_catalog_diagnostics.py -v
+CATALOG_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_mutants.py -v
 BENCH_ORACLE_DOCKER=1 python3 -B -m unittest discover -s infra/tests -p test_bench_oracle.py -v
 ```
 
