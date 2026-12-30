@@ -453,6 +453,62 @@ class PlannerRunnerTests(unittest.TestCase):
         self.assertIn('must fail before its bead is implemented', prompt)
         self.assertNotIn('exactly one test function', prompt)
 
+    def plan_other_spec(self, beads, *extra):
+        """Answer every call with a ready plan of this many beads for a spec that is not the Catalog's."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
+        spec, self.output = work / 'spec.md', work / 'output'
+        spec.write_text('# Other\n\n- **R1.** Print `record`.\n', encoding='utf-8')
+        plan = catalog_plan(1)
+        plan['beads'] = [{**plan['beads'][0], 'id': f'B{number}', 'needs': [f'B{number - 1}'] if number > 1 else [],
+                          'files': [{'path': 'main.go', 'action': 'modify'}], 'test_files': [f'part{number}_test.go'],
+                          'red': {'tests': [f'TestPart{number}'], 'missing_symbols': []},
+                          'criteria': [{**plan['beads'][0]['criteria'][0], 'id': f'B{number}.1', 'requirements': ['R1']}]}
+                         for number in range(1, beads + 1)]
+        status, record = self.plan([stream(json.dumps(plan))] * 2, *extra, spec=spec, repo=work / 'repo',
+                                   head=other_repo(work / 'repo'))
+        return status, record, (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8')
+
+    def test_other_specs_take_the_phase_2_limits_or_the_operators(self):
+        for extra, minimum, maximum, rule in (
+                ((), 1, 6, '- At most 6 beads. Prefer fewer.'),
+                (('--min-beads', '2', '--max-beads', '3'), 2, 3, '- Between 2 and 3 beads. Prefer fewer.')):
+            for beads in (minimum - 1, minimum, maximum, maximum + 1):
+                if beads == 0:
+                    continue
+                with self.subTest(extra=extra, beads=beads):
+                    status, record, prompt = self.plan_other_spec(beads, *extra)
+                    self.assertIn(rule, prompt)
+                    self.assertIn(f'- {minimum} to {maximum} beads.', prompt)
+                    self.assertEqual(record['limits'], {'min_beads': minimum, 'max_beads': maximum})
+                    if minimum <= beads <= maximum:
+                        self.assertEqual((status, record['outcome']), (0, 'ready'))
+                    else:
+                        self.assertEqual((status, record['reason'], record['attempts'][-1]['error']),
+                                         (2, 'invalid_plan', f'ready plan requires {minimum} to {maximum} beads'))
+
+    def test_catalog_takes_narrower_limits_from_the_operator(self):
+        for extra, minimum, maximum, accepted in ((('--min-beads', '6'), 6, 8, False),
+                                                  (('--max-beads', '5'), 5, 5, True)):
+            with self.subTest(extra):
+                self.output = self.work / f'output-{maximum}'
+                status, record = self.plan([stream(json.dumps(catalog_plan()))] * 2, *extra)
+                expected = ((0, 'ready', None, None) if accepted else
+                            (2, 'refused', 'invalid_plan', f'ready plan requires {minimum} to {maximum} beads'))
+                self.assertEqual((status, record['outcome'], record['reason'], record['attempts'][-1].get('error')),
+                                 expected)
+                self.assertEqual(record['limits'], {'min_beads': minimum, 'max_beads': maximum})
+                self.assertIn(f'- Between {minimum} and {maximum} beads. Prefer fewer.',
+                              (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8'))
+
+    def test_limits_the_spec_cannot_take_are_refused_before_any_call(self):
+        for number, extra in enumerate((('--min-beads', '4'), ('--max-beads', '9'), ('--max-beads', '4'))):
+            with self.subTest(extra):
+                self.output = self.work / f'output-{number}'
+                status, record = self.plan([], *extra)
+                self.assertEqual((status, record['reason'], record['attempts'], self.commands),
+                                 (2, 'setup_failed', [], []))
+                self.assertIn('invalid bead limits', record['detail'])
+
     def test_schema_file_names_the_fields_preflight_accepts(self):
         schema = json.loads(runner.PLAN_SCHEMA.read_text(encoding='utf-8'))
         approved = json.loads((ROOT / 'infra/planner/catalog-batch-v2.json').read_text(encoding='utf-8'))
