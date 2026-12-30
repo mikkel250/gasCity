@@ -551,6 +551,24 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(first, {**second, 'reads': [{'path': 'base.go', 'symbols': ['Read']}]}),
                     "B2: unknown reads symbol 'Read' in 'base.go'")
 
+    def test_reads_may_name_another_file_of_the_same_package(self):
+        files = {'base.go': 'package p\ntype Entry int\n', 'other.go': 'package p\nfunc Moved() {}\n',
+                 'tool.go': 'package main\nfunc Tool() {}\n', 'other_windows.go': 'package p\nfunc Windows() {}\n',
+                 'base_test.go': 'package p\nfunc helper() {}\n', 'pkg/far.go': 'package p\nfunc Far() {}\n'}
+        (self.checkout / 'pkg').mkdir()
+        for path, text in files.items():
+            (self.checkout / path).write_text(text, encoding='utf-8')
+
+        def plan(path, symbol):
+            return self.draft(bead(reads=[{'path': path, 'symbols': [symbol]}]))
+        for path, symbol in (('base.go', 'Entry'), ('base.go', 'Moved'), ('base_test.go', 'helper')):
+            self.accept(plan(path, symbol))
+        # Another program, platform, test file or directory can't stand in, and a test symbol must be in its file.
+        for path, symbol in (('base.go', 'Tool'), ('base.go', 'Windows'), ('base.go', 'helper'), ('base.go', 'Far'),
+                             ('base_test.go', 'Moved')):
+            with self.subTest(path=path, symbol=symbol):
+                self.reject(plan(path, symbol), f"B1: unknown reads symbol '{symbol}' in '{path}'")
+
     def test_every_unknown_reads_symbol_is_reported_at_once(self):
         (self.checkout / 'base.go').write_text('package p\ntype Entry struct{ Field int }\nfunc (Entry) Show() {}\n',
                                                encoding='utf-8')

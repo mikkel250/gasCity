@@ -739,6 +739,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
     test_directories = {Path(path).parent for bead in beads.values() for path in bead['test_files']}
     base_tests = list(base_test_files(checkout, test_directories | produced_packages))
     base_sources = list(base_package_files(checkout, produced_packages))
+    read_packages = set()
     requests = {path: {'Path': str(checkout / path)} for path in base_tests + base_sources}
     for bead in beads.values():
         bead_id = bead['id']
@@ -752,9 +753,13 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                 raise ValueError(f'{bead_id}: reads symbols require a .go path: {path!r}')
             if path_in_base(checkout, bead_id, path):
                 if read['symbols']:
+                    read_packages.add(Path(path).parent)
                     requests[path] = {'Path': str(checkout / path)}
             elif created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: reads path does not exist in base or an ancestor: {path!r}')
+    read_sources = [path for path in base_package_files(checkout, read_packages)
+                    if go_filename_is_portable(Path(path).name)]
+    requests.update({path: {'Path': str(checkout / path)} for path in read_sources})
     parsed = (parse or parse_go)(requests)
     unknown_reads = []
     existing_tests = defaultdict(set)
@@ -833,11 +838,21 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             if path in parsed and parsed[path].get('error'):
                 raise ValueError(f'{bead_id}: cannot parse reads path {path!r}: {parsed[path]["error"]}')
             base_symbols = set(parsed[path]['symbols']) if path in parsed else set()
+            places = {path}
+            if path in parsed and not path.endswith('_test.go'):
+                # commit_packs.py also finds a symbol in the package's other files, so naming the wrong one is harmless.
+                for other in read_sources:
+                    if (Path(other).parent != Path(path).parent or parsed[other].get('error')
+                            or parsed[other]['package'] != parsed[path]['package']):
+                        continue
+                    if moved := (set(read['symbols']) - base_symbols) & set(parsed[other]['symbols']):
+                        places.add(other)
+                        base_symbols |= moved
             directory = str(Path(path).parent)
             ancestor_symbols = defaultdict(set)
             for ancestor in ancestors[bead_id]:
-                # A declaration is package-level; only an owner could put it in this file.
-                if not any(entry['path'] == path for entry in beads[ancestor]['files']):
+                # A declaration is package-level; only an owner could put it in these files.
+                if not any(entry['path'] in places for entry in beads[ancestor]['files']):
                     continue
                 for item in beads[ancestor]['produces']:
                     if item['package'] == directory:

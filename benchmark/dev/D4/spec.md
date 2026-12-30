@@ -14,18 +14,21 @@ parentheses and quoted values, and puts a column number in every query error.
   as a bare value with that text would be, for every field.
 - **R5.** The query is read as words and parentheses. Outside quotes, words are separated by the same whitespace
   that separates terms today (`strings.Fields`). A parenthesis ends a word and needs no whitespace around it. A
-  word that is exactly `and`, `or` or `not`, in lower case, is that keyword. Every other word is a term.
+  word that is exactly `and`, `or` or `not`, in lower case, is that keyword. Every other word is a term. A double
+  quote anywhere in a word opens quoted text, which runs to the next double quote that no backslash escapes.
 - **R6.** Every query error is `stockroom: query: column C: MESSAGE`, followed by the usage line, with exit status 2
   as today. `C` counts bytes of the query from 1. The errors of the grammar are: `empty query` at column 1 when the
   query has no word and no parenthesis; `expected a term` at a `)`, `and` or `or` that stands where a term, `not` or
   `(` must come, or one column past the end when the query ends there; `unbalanced ")"` at a `)` that closes
-  nothing; and `missing ")"` one column past the end when a `(` is never closed.
+  nothing; and `missing ")"` one column past the end when a `(` is never closed. Where `expected a term` and another
+  of these fit the same place, `expected a term` is reported: at column 1 for `)`, and at column 2 for `(`.
 - **R7.** A term is checked in this order and reports the first fault found: `unterminated quote`, at the quote that
   never closes; `bad term "WORD"`, at the first column of the term, when the word is not a field, an operator and a
   value in one of the two forms of R4; `unknown field "FIELD"`, at the first column of the term; `operator "OP" not
   allowed for FIELD`, at the operator; `bad escape`, at the backslash; then `bad number "TEXT"` or
-  `unknown kind "TEXT"`, at the first column of the value, with the decoded text. Fields, operators and the texts in
-  quotes are as today.
-- **R8.** Only one error is reported: the first one met reading the query from left to right.
+  `unknown kind "TEXT"`, at the first column of the value, with the decoded text. The first column of a quoted value
+  is its opening quote. Fields, operators and the texts in quotes are as today.
+- **R8.** Only one error is reported: the first one met reading the query from left to right. Within one term, the
+  order of R7 decides.
 - **R9.** A query that has no parenthesis, double quote, backslash or keyword selects the events it selects today.
   `--count`, the output format and everything outside query parsing stay as they are.
