@@ -555,10 +555,15 @@ class PlannerSchema2Tests(unittest.TestCase):
         (self.checkout / 'base.go').write_text('package p\ntype Entry struct{ Field int }\nfunc (Entry) Show() {}\n',
                                                encoding='utf-8')
         first = bead(reads=[{'path': 'base.go', 'symbols': ['Entry.Field', 'Entry', 'Show']}])
-        second = bead('B2', 'other.go', needs=['B1'], reads=[{'path': 'base.go', 'symbols': ['Gone']}])
+        (self.checkout / 'pkg').mkdir()
+        (self.checkout / 'pkg' / 'moved.go').write_text('package pkg\nfunc Moved() {}\nfunc (T) Moved() {}\ntype T int\n',
+                                                        encoding='utf-8')
+        second = bead('B2', 'other.go', needs=['B1'], reads=[{'path': 'base.go', 'symbols': ['Moved']}])
         self.reject(self.draft(first, second),
-                    "B1: unknown reads symbol 'Entry.Field' in 'base.go'; B1: unknown reads symbol 'Show' in 'base.go'; "
-                    "B2: unknown reads symbol 'Gone' in 'base.go'")
+                    "B1: unknown reads symbol 'Entry.Field' in 'base.go' "
+                    "(no base file declares it; for a struct field, name its type); "
+                    "B1: unknown reads symbol 'Show' in 'base.go' (the base declares 'Entry.Show' in 'base.go'); "
+                    "B2: unknown reads symbol 'Moved' in 'base.go' (the base declares 'Moved' in 'pkg/moved.go')")
 
     def test_catalog_refuses_redeclaring_a_seed_symbol(self):
         draft = self.catalog_draft()

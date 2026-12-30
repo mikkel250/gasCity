@@ -692,6 +692,27 @@ def directory_parts(path):
     return normalized_parts(Path(path).parent.as_posix())
 
 
+def symbol_places(checkout, parse=None):
+    """Return {last part of a symbol's name: [(symbol, path)]} for every Go file of the base."""
+    paths = sorted(entry.relative_to(checkout).as_posix() for entry in checkout.rglob('*.go')
+                   if entry.is_file() and not entry.is_symlink())
+    paths = [path for path in paths if not go_ignores_path(path)]
+    places = defaultdict(list)
+    for path, found in (parse or parse_go)({path: {'Path': str(checkout / path)} for path in paths}).items():
+        for symbol in found.get('symbols') or ():
+            places[symbol.rpartition('.')[2]].append((symbol, path))
+    return places
+
+
+def symbol_hint(symbol, places):
+    found = places.get(symbol.rpartition('.')[2], [])
+    # The exact name in another file is a better answer than a method that shares its last part.
+    found = [place for place in found if place[0] == symbol] or found
+    if not found:
+        return 'no base file declares it; for a struct field, name its type'
+    return 'the base declares ' + ', '.join(f'{name!r} in {path!r}' for name, path in found[:3])
+
+
 def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=False):
     produced_packages = {Path(item['package']) for bead in beads.values() for item in bead['produces']}
     test_directories = {Path(path).parent for bead in beads.values() for path in bead['test_files']}
@@ -801,7 +822,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                             ancestor_symbols[symbol].add(ancestor)
             for symbol in read['symbols']:
                 if symbol not in base_symbols and symbol not in ancestor_symbols:
-                    unknown_reads.append(f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}')
+                    unknown_reads.append((f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}', symbol))
                 # An ancestor may produce a new version of a base symbol.
                 producers.update(ancestor_symbols.get(symbol, ()))
         for directory in sorted({directory_parts(path) for path in bead['test_files']}):
@@ -813,7 +834,8 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                     raise ValueError(f'{bead_id}: red test name already exists in base: {name}')
                 planned.add(name)
     if unknown_reads:  # All of them, because the planner gets only one retry.
-        raise ValueError('; '.join(unknown_reads))
+        places = symbol_places(checkout, parse)
+        raise ValueError('; '.join(f'{problem} ({symbol_hint(symbol, places)})' for problem, symbol in unknown_reads))
     return producers
 
 

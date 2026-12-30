@@ -86,7 +86,11 @@ Rules for beads:
 - Under "cli_changes", give the one exact argument list, without the program
   name, whose behavior the bead changes. A bead may change at most one; put each
   further changed invocation in its own bead. Every other invocation must behave
-  as before. Use [] when the bead changes no command-line behavior.
+  as before. Use [] when the bead changes no command-line behavior. Use [] too
+  when one list cannot describe the change, because it affects many invocations
+  or only some input; then state changed and unchanged cases in the criteria.
+- A bead with "cli_changes" must leave "missing_symbols" under "red" empty. Put
+  the functions and types it needs in an earlier bead, with tests of their own.
 - Under "keep", list existing behavior near this change that must not change,
   in this bead or in a later one.
 - Under "reads", name only files and symbols the workers need. Do not paste

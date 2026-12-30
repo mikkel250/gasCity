@@ -410,6 +410,8 @@ class PlannerRunnerTests(unittest.TestCase):
                      'are a contradiction, not an open result.',
                      'methods as TYPE.METHOD.\n  A struct field is not a symbol: name its type.',
                      'Each declaration must parse on its own:',
+                     'A bead with "cli_changes" must leave "missing_symbols" under "red" empty.',
+                     'Use [] too\n  when one list cannot describe the change',
                      '- Assert exactly what the requirement guarantees, and no more.',
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',
