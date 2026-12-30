@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -20,15 +19,17 @@ WRONG_QUESTION = [['R3', 'R4']]
 
 def seed_repos(directory):
     """Commit each distinct dev base tree to its own repository; return the repository and commit of each spec."""
-    seed = subprocess.check_output(['git', '-C', str(ROOT), 'archive', 'HEAD:benchmark/stockroom'], timeout=60)
+    seed = ROOT / 'benchmark' / 'stockroom'
+    listed = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z', '--', str(seed)], timeout=60)
+    tracked = [(ROOT / path.decode()).relative_to(seed) for path in listed.split(b'\0') if path]
     env = {'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
     built, bases = {}, {}
     for name, spec in SPECS.items():
         if spec['base_tree'] not in built:
             repo = directory / f'seed-{name}'
-            repo.mkdir()
-            with tarfile.open(fileobj=io.BytesIO(seed)) as archive:
-                archive.extractall(repo, filter='data')
+            for path in tracked:
+                (repo / path).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(seed / path, repo / path)
 
             def git(*args):
                 return subprocess.check_output(['git', '-C', str(repo), *args], env=env, text=True, timeout=60)
