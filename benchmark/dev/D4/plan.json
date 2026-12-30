@@ -1,0 +1,260 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "39bb35a4595aaa4feca1b8c6a6b70ded7f3cdb0696feb5a1cabfc1eb341ab34b",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "Parse returns the error text after \"query: \", which starts with \"column C: \".",
+    "B1 adds quoted values and columns to a list of terms. B2 adds keywords and parentheses."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "Query terms take quoted values, and errors name a column",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/query/find.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/quoted_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R4"
+          ],
+          "given": "an event whose note is: a (b) \"c\" \\d; the queries note=\"a (b) \\\"c\\\" \\\\d\", note~\"(b) \" and note~\"\\\\\"",
+          "expect": "each matches the event"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R4"
+          ],
+          "given": "an event RECV AB-123 5 W1 without a ref; the queries sku=\"AB-123\", qty>=\"+05\", kind=\"RECV\", ref=\"\", note~\"\", sku~\"\", kind=\"\" and qty=\"\"",
+          "expect": "the first three and sku~\"\" match; ref=\"\" and note~\"\" parse and do not match; the last two give column 6: unknown kind \"\" and column 5: bad number \"\""
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R5",
+            "R6"
+          ],
+          "given": "Parse of the empty string, of three spaces, and of two terms with U+00A0 (Go escape \\u00a0), a tab or a line feed between them",
+          "expect": "column 1: empty query for the first two; two terms, which must both match, for the others"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4",
+            "R7"
+          ],
+          "given": "Parse of sku=\"AB-123, sku=AB\"x, note=\"\\\", sku=AB\"x\", note=\"a\"b, sku=a\\b, sku=, =x and kind",
+          "expect": "column 5: unterminated quote, column 7: unterminated quote, column 6: unterminated quote; then column 1: bad term Q for each of the rest, where Q is the word in %q form"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R7"
+          ],
+          "given": "Parse of foo=\"x\\q\", qty~\"x\\q\", sku<\"a\", kind~RECV, qty=\"4\\5\", sku=\"a\\b\" and note=\"a\\\\\\n\"",
+          "expect": "column 1: unknown field \"foo\"; column 4: operator \"~\" not allowed for qty; column 4: operator \"<\" not allowed for sku; column 5: operator \"~\" not allowed for kind; column 7: bad escape, for the next two; column 10: bad escape"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R7"
+          ],
+          "given": "Parse of qty<=\"4x\", kind=\"re\\\"cv\", kind=recv and qty=9223372036854775808",
+          "expect": "column 6: bad number \"4x\"; column 6: unknown kind \"re\\\"cv\"; column 6: unknown kind \"recv\"; column 5: bad number \"9223372036854775808\""
+        },
+        {
+          "id": "B1.7",
+          "requirements": [
+            "R6",
+            "R8"
+          ],
+          "given": "Parse of sku=\"\\u00e9\" qty=x, where \\u00e9 is the Go escape for a character of two bytes; of two spaces and then kind; of qty=x colour=red; and of qty=x sku=\"a",
+          "expect": "column 14: bad number \"x\"; column 3: bad term \"kind\"; and column 5: bad number \"x\" for the last two"
+        },
+        {
+          "id": "B1.8",
+          "requirements": [
+            "R9"
+          ],
+          "given": "the sample events of query_test.go; the queries kind=RECV  wh=W1 qty>5, qty<=1, note=a=b, wh=W2 and qty>=+010",
+          "expect": "they select line 1; lines 5 and 8; nothing; lines 2, 3 and 4; and lines 1, 2 and 6"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestParseQuotedValuesAndColumns"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "Query",
+            "term",
+            "operators",
+            "textFields",
+            "Parse",
+            "parseTerm",
+            "Query.Match",
+            "term.match"
+          ]
+        },
+        {
+          "path": "internal/query/query_test.go",
+          "symbols": [
+            "sample",
+            "sampleLedger"
+          ]
+        }
+      ],
+      "keep": [
+        "An unquoted value may contain an operator character, as in note=a=b",
+        "Words are separated by the whitespace strings.Fields uses"
+      ],
+      "traps": [
+        "Columns count bytes of the whole query, not characters or terms"
+      ]
+    },
+    {
+      "id": "B2",
+      "title": "Queries combine terms with and, or, not and parentheses",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/query/find.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/grammar_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: line 1 RECV AB-123 40 W1, line 2 RECV CD-456 5 W2, line 3 SHIP AB-123 1 W1; find with `sku=CD-456 or kind=RECV sku=AB-123`, with `sku=CD-456 or kind=RECV and sku=AB-123`, and with `kind=SHIP or sku=CD-456 or qty=40`",
+          "expect": "lines 1 and 2; lines 1 and 2; and all three lines, each printed as today, with status 0"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the log of B2.1; find with `not sku=CD-456 kind=RECV`, `not not kind=RECV`, `not (kind=RECV or qty=1)`, `not kind=RECV or qty=40`, and `kind=RECV not qty=5`",
+          "expect": "line 1; lines 1 and 2; nothing; lines 1 and 3; and line 1"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R3",
+            "R5"
+          ],
+          "given": "the log of B2.1; find with `(kind=RECV)and(sku=AB-123)`, `kind=RECV(sku=CD-456)`, `(sku=CD-456 or sku=AB-123) kind=SHIP`, `not(kind=RECV)`, and `kind=SHIP` inside 10,000 pairs of parentheses",
+          "expect": "line 1; line 2; line 3; line 3; and line 3"
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R4",
+            "R5"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 1 W1 note=\"x and (y)\" ref=and; find with `note=\"x and (y)\"`, `ref=and` and `ref=\"and\"`; Parse errors for `AND`, `\"and\"` with its quotes, `and=1` and `kind=RECV OR kind=SHIP`",
+          "expect": "each of the three selects the line; then column 1: bad term \"AND\", column 1: bad term \"\\\"and\\\"\", column 1: unknown field \"and\" and column 11: bad term \"OR\""
+        },
+        {
+          "id": "B2.5",
+          "requirements": [
+            "R6"
+          ],
+          "given": "find with each of: `and`; `()`; `(`; `not`; `) sku=x`; `sku=x and or sku=y`; `sku=x or`; `(sku=x and`; `not )`; and `sku=x or` followed by three spaces",
+          "expect": "expected a term at columns 1, 2, 2, 4, 1, 11, 9, 11, 5 and 12; each is stockroom: query: column C: MESSAGE, then the usage line, with empty stdout and status 2"
+        },
+        {
+          "id": "B2.6",
+          "requirements": [
+            "R6"
+          ],
+          "given": "find with `sku=x )`, `(sku=x))(`, `(sku=x`, and `((sku=x)`",
+          "expect": "column 7: unbalanced \")\"; column 8: unbalanced \")\"; column 7: missing \")\"; and column 9: missing \")\""
+        },
+        {
+          "id": "B2.7",
+          "requirements": [
+            "R7",
+            "R8"
+          ],
+          "given": "find with `sku=x ) qty~5`, `(qty~5`, `(sku=\"a\\b\")`, `not (kind=recv or`, and `sku=x and note=\"(a and sku=x or`",
+          "expect": "column 7: unbalanced \")\"; column 5: operator \"~\" not allowed for qty; column 8: bad escape; column 11: unknown kind \"recv\"; and column 16: unterminated quote for the last query"
+        },
+        {
+          "id": "B2.8",
+          "requirements": [
+            "R1",
+            "R9"
+          ],
+          "given": "the log of B2.1; the separate arguments `find`, `sku=AB-123`, `or`, `(qty=x`; then `find --count kind=RECV`; then `find ref=zz`",
+          "expect": "stockroom: query: column 20: bad number \"x\" then the usage line and status 2; 2; and no output with status 0"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestFindGrammar"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/query/find.go",
+          "symbols": []
+        },
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "parseFind"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
+          ]
+        }
+      ],
+      "keep": [
+        "Find returns events in log order",
+        "Terms with nothing between them must all match, as today"
+      ],
+      "traps": [
+        "Terms with nothing between them bind as tightly as a written and",
+        "Only the first error from left to right is reported"
+      ]
+    }
+  ]
+}

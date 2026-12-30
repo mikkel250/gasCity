@@ -563,9 +563,11 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, tes
 
 
 def go_ignores_path(path):
-    # Go package patterns skip testdata, and names beginning with a dot or underscore.
+    # Go package patterns skip testdata, names beginning with a dot or underscore, and packages below a vendor
+    # directory, though not a package in that directory itself.
     parts = path.split('/')
-    return 'testdata' in parts[:-1] or any(part.startswith(('.', '_')) for part in parts)
+    return ('testdata' in parts[:-1] or 'vendor' in parts[:-2]
+            or any(part.startswith(('.', '_')) for part in parts))
 
 
 def go_filename_is_portable(name):
@@ -628,6 +630,26 @@ def check_bead_fields(bead, bead_id, requirements, warnings):
     return bead_requirements
 
 
+def go_tool():
+    """Return the absolute path of the host's go command and the environment to run it with.
+
+    Neither depends on the directory it runs in, which may hold a commit's files, nor on the host's Go settings.
+    """
+    # Try one directory at a time, by its real path: a link such as /proc/self/cwd would name another
+    # directory once the command runs elsewhere, and a joined PATH would split at a colon in a name.
+    tools = (os.path.realpath(os.path.join(entry, 'go')) for entry in os.environ.get('PATH', os.defpath).split(os.pathsep)
+             if os.path.isabs(entry))
+    go = next((tool for tool in tools if os.path.isfile(tool) and os.access(tool, os.X_OK)), None)
+    if not go:
+        raise CheckUnavailable('Go syntax checker unavailable: no go command in an absolute PATH directory')
+    # Go needs only the places of its cache and temporary files.
+    places = {name: os.environ[name] for name in ('HOME', 'XDG_CACHE_HOME', 'GOCACHE', 'TMPDIR')
+              if os.path.isabs(os.environ.get(name, ''))}
+    # An empty value is Go's default.
+    return go, {**places, 'PATH': '/usr/bin:/bin', 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
+                'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOEXPERIMENT': '', 'GOFIPS140': 'off'}
+
+
 def parse_go(requests, run=None):
     """Return the Go parser's findings for each request.
 
@@ -637,14 +659,13 @@ def parse_go(requests, run=None):
     if not requests:
         return {}
     helper = Path(__file__).resolve().with_name('go_symbols.go')
-    command, stdin = ['go', 'run', str(helper)], json.dumps(list(requests.values()))
+    arguments, stdin = ['run', str(helper)], json.dumps(list(requests.values()))
     if run:
-        return dict(zip(requests, json.loads(run(command, stdin)), strict=True))
+        return dict(zip(requests, json.loads(run(['go', *arguments], stdin)), strict=True))
     # Run only the trusted standard-library parser, never `go` on the target checkout.
-    env = {**os.environ, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
-           'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOTELEMETRY': 'off'}
+    go, env = go_tool()
     try:
-        result = subprocess.run(command, input=stdin, cwd=helper.parent, capture_output=True, text=True, check=True,
+        result = subprocess.run([go, *arguments], input=stdin, cwd=helper.parent, capture_output=True, text=True, check=True,
                                 timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
@@ -782,6 +803,8 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             if not any(item['package'] == consumed['package'] and item['declaration'] == consumed['declaration']
                        for item in beads[parent]['produces']):
                 raise ValueError(f'{bead_id}: consumes from {parent} does not match produces: {consumed["declaration"]!r}')
+            if all(map(is_repeatable_go_name, parsed['declaration', consumed['declaration']]['symbols'])):
+                raise ValueError(f'{bead_id}: consumes a declaration that no other code can name: {consumed["declaration"]!r}')
             producers.add(parent)
         for read in bead['reads']:
             path = read['path']
@@ -981,8 +1004,9 @@ def read_plan(path):
     return json.loads(data.decode('utf-8'), object_pairs_hook=unique_json_object), hashlib.sha256(data).hexdigest()
 
 
-def plan_arguments(parser):
-    parser.add_argument('--checkout', type=Path, required=True, help='root of the target checkout')
+def plan_arguments(parser, checkout=True):
+    if checkout:
+        parser.add_argument('--checkout', type=Path, required=True, help='root of the target checkout')
     parser.add_argument('--spec', type=Path, help='approved spec Markdown (required for schema 2)')
     parser.add_argument('--approvals', type=Path,
                         help='trusted JSON with plan_sha256 and bead IDs mapped to granted flags')
