@@ -11,11 +11,13 @@ import time
 import unittest
 from unittest.mock import patch
 
+from benchmark import admit
 from infra.planner import preflight, render_packs, runner, scope
 
 ROOT = Path(__file__).resolve().parents[2]
 PLANNER = ROOT / 'infra' / 'planner'
 BASE = 'a' * 40
+DEV = ROOT / 'benchmark' / 'dev'
 
 
 def bead(id_='B1', path='new.go', **fields):
@@ -1425,6 +1427,193 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.assertIn('which later bead CCC', sent)
         self.assertIn(' criterion \\ud800', sent)
         self.assertLess(len(str(caught.exception)), 2000)
+
+    # Run mode: a Catalog plan as before, or a stockroom plan that keeps to Catalog's bead rules.
+
+    def make_stockroom(self):
+        self.stockroom = self.work / 'stockroom'
+        admit.make_tree(self.stockroom, [])
+
+    def stockroom_draft(self, **fields):
+        """A copy of D1's plan and spec, whose first bead has the given fields."""
+        self.spec.write_bytes((DEV / 'D1' / 'spec.md').read_bytes())
+        draft = json.loads((DEV / 'D1' / 'plan.json').read_text(encoding='utf-8'))
+        draft['beads'][0].update(fields)
+        return draft
+
+    def test_run_mode_accepts_every_dev_plan_without_the_markdown_parser(self):
+        for number in range(1, 10):
+            task = DEV / f'D{number}'
+            with self.subTest(task.name), patch.dict(sys.modules, {'markdown_it': None}):
+                checkout = self.work / task.name
+                admit.make_tree(checkout, [path for path in [task / 'seed.patch'] if path.exists()])
+                draft, digest = preflight.read_plan(task / 'plan.json')
+                spec = (task / 'spec.md').read_bytes()
+                plan, packs, warnings = preflight.preflight_schema2(draft, checkout, spec, plan_sha256=digest, run_mode=True)
+                self.assertEqual((len(packs), warnings), (2 * len(draft['beads']), []))
+                with self.assertRaises(preflight.CheckUnavailable):
+                    preflight.preflight_schema2(draft, checkout, spec, plan_sha256=digest)
+
+    def test_run_mode_checks_catalog_plans_as_before(self):
+        draft, checkout = self.catalog_draft(), ROOT / 'pilot'
+        self.assertEqual(self.accept(draft, '--run-mode', checkout=checkout), self.accept(draft, checkout=checkout))
+        self.reject({**draft, 'beads': draft['beads'][:4]}, 'requires 5 to 8 beads', args=('--run-mode',), checkout=checkout)
+        draft['beads'][0]['red']['tests'].append('TestMore')
+        self.reject(draft, 'exactly one test function in a Catalog bead', args=('--run-mode',), checkout=checkout)
+
+    def test_run_mode_refuses_every_other_program(self):
+        self.make_stockroom()
+
+        def refused(reason, checkout, spec, **fields):
+            self.spec.write_bytes(spec)
+            self.reject(self.draft(bead(path='internal/cli/more.go'), **fields), reason, args=('--run-mode',), checkout=checkout)
+        plain, titled = b'- **R1.** Print.\n', b'# Catalog CLI batch v1\n\n- **R1.** Print.\n'
+        approved = 'Catalog spec does not match the approved version'
+        other = "a run may change only Catalog or stockroom, and the base's go.mod is not stockroom's"
+        for spec in (plain, titled):
+            refused(approved, ROOT / 'pilot', spec)
+            refused(approved, self.stockroom, spec, base_commit=preflight.CATALOG_BASE)
+        # One changed seed file makes it another program.
+        changed = self.work / 'changed'
+        shutil.copytree(ROOT / 'pilot', changed)
+        with (changed / 'main.go').open('a', encoding='utf-8') as source:
+            source.write('// Changed.\n')
+        refused(other, changed, titled)
+        refused(other, changed, plain)
+        refused(other, self.checkout, plain)  # There is no go.mod.
+        module = self.stockroom / 'go.mod'
+        content = module.read_bytes()
+        module.write_bytes(content + b'\n')
+        refused(other, self.stockroom, plain)
+        module.unlink()
+        outside = self.work / 'go.mod'
+        outside.write_bytes(content)
+        module.symlink_to(outside)
+        refused(other, self.stockroom, plain)
+        module.unlink()
+        module.write_bytes(content)
+        refused('a stockroom spec must not say "catalog"', self.stockroom, titled)
+        # Outside run mode such a plan keeps the checks it had.
+        self.spec.write_bytes(plain)
+        self.accept(self.draft(bead(path='internal/cli/more.go')), checkout=changed)
+
+    def test_catalog_is_found_in_any_disguise(self):
+        for text in ('Catalog', 'the CATALOG program', 'pre-catalogue', '**Cata**log', 'Cat_a_log', 'cat a log', 'Cata\nlog',
+                     '&#67;atalog', '&#x63;atalog', '\uff23atalog', 'Cat\u200balog', 'Cat\u00adalog', 'C\u00e1talog', 'Ca\u0301talog',
+                     'Cat<b>al</b>og', 'Cat<br>alog', 'Cat<!-- x -->alog', '&lt;b&gt;Cat&lt;/b&gt;alog', '[Catalog](x)',
+                     '1 < 2, Catalog and 3 > 2', '<catalog>', '```\ncatalog\n```', '<!-- catalog -->'):
+            with self.subTest(text):
+                self.assertTrue(preflight.mentions_catalog(text.encode('utf-8')))
+        for text in ('', 'Catalyst log', 'cat the log', 'catlog', 'A log of cats', 'Data < log > file'):
+            with self.subTest(text):
+                self.assertFalse(preflight.mentions_catalog(text.encode('utf-8')))
+        for number in range(1, 11):
+            self.assertFalse(preflight.mentions_catalog((DEV / f'D{number}' / 'spec.md').read_bytes()))
+        with self.assertRaises(ValueError):
+            preflight.mentions_catalog('Catalog'.encode('utf-16'))
+
+    def test_stockroom_beads_keep_to_what_the_judge_can_judge(self):
+        self.make_stockroom()
+
+        def files(*paths):
+            return [{'path': path, 'action': 'modify' if (self.stockroom / path).exists() else 'create'} for path in paths]
+
+        def produce(path, declaration, missing=()):
+            return {'files': files(path), 'reads': [], 'produces': [{'package': str(Path(path).parent), 'declaration': declaration}],
+                    'red': {'tests': ['TestBalanceNonzero'], 'missing_symbols': list(missing)}}
+        red = {'tests': ['TestBalanceNonzero'], 'missing_symbols': []}
+        outside = 'B1: stockroom code stays in the packages it has, so the plan cannot have '
+        for directory, source in (('tools', '//go:build ignore\n\npackage tools\n'), ('mixed', 'package mixed\n')):
+            (self.stockroom / directory).mkdir()
+            (self.stockroom / directory / 'a.go').write_text(source, encoding='utf-8')
+        (self.stockroom / 'mixed' / 'b.go').write_text('package other\n', encoding='utf-8')
+        for name, fields, reason in (
+            ('no-test-file', {'test_files': []}, 'B1: stockroom requires exactly one new test file'),
+            ('two-test-files', {'test_files': ['internal/cli/a_test.go', 'internal/cli/b_test.go']},
+             'B1: stockroom requires exactly one new test file'),
+            ('existing-test-file', {'test_files': ['internal/cli/cli_test.go']}, 'B1: test file exists in base'),
+            ('test-file-go-ignores', {'test_files': ['internal/cli/_a_test.go']}, 'B1: Go ignores test path'),
+            ('test-file-for-one-platform', {'test_files': ['internal/cli/a_windows_test.go']},
+             'B1: stockroom test filename must be portable'),
+            ('two-red-tests', {'red': {**red, 'tests': ['TestBalanceNonzero', 'TestMore']}},
+             'B1: red.tests must name exactly one test function in a stockroom bead, not 2'),
+            ('changed-command', {'cli_changes': [['balance', '--nonzero']]}, 'B1: cli_changes must be empty in a stockroom plan'),
+            ('new-package', {'files': files('internal/more/more.go')}, f"{outside}'internal/more/more.go'"),
+            ('test-in-a-new-package', {'test_files': ['internal/more/more_test.go']}, f"{outside}'internal/more/more_test.go'"),
+            ('directory-without-go-code', {'files': files('internal/more.go')}, f"{outside}'internal/more.go'"),
+            ('package-no-build-includes', {'files': files('tools/more.go')}, f"{outside}'tools/more.go'"),
+            ('directory-with-two-packages', {'files': files('mixed/more.go')}, f"{outside}'mixed/more.go'"),
+            ('missing-symbol-in-a-new-package', produce('internal/more/more.go', 'func More() int', ['More']),
+             "B1: red.missing_symbols names a symbol of package 'internal/more', which has no Go file before this bead"),
+            ('file-go-ignores', {'files': files('internal/cli/_more.go')}, 'B1: Go ignores a file whose name begins with'),
+            ('accent-in-a-path', {'files': files('internal/cli/caf\u00e9.go')},
+             'is not printable ASCII without spaces, as a stockroom path, test name or produced name must be'),
+            ('symbol-of-the-base', produce('internal/cli/cli.go', 'func Run(args []string) int'),
+             "produced symbol 'Run' is already declared in 'internal/cli/cli.go'; a stockroom bead cannot declare it again"),
+            ('unlisted-symbol', {**produce('internal/cli/cli.go', 'type More struct{ Count int }'), 'files': files('internal/cli/more.go'),
+                                 'produces': [{'package': 'internal/cli', 'declaration': item} for item in ('func More() int', 'func Less() int')],
+                                 'red': {**red, 'missing_symbols': ['More']}},
+             "B1: red.missing_symbols must list every new produced symbol or none, and it omits 'Less'"),
+            ('typed-constant', produce('internal/cli/more.go', 'const Width int = 4', ['Width']), 'cannot tell the typed constant'),
+            ('computed-constant', produce('internal/cli/more.go', 'const Width = 1 << 4', ['Width']), 'can write no zero value'),
+        ):
+            with self.subTest(name):
+                self.reject(self.stockroom_draft(**fields), reason, args=('--run-mode',), checkout=self.stockroom)
+        shared = self.stockroom_draft()
+        second = copy.deepcopy(shared['beads'][0])
+        second.update(id='B2', needs=['B1'], red={**red, 'tests': ['TestMore']})
+        shared['beads'].append(second)
+        self.reject(shared, 'B2: test file is shared with B1', args=('--run-mode',), checkout=self.stockroom)
+        second['test_files'] = ['internal/render/more_test.go']
+        self.accept(shared, '--run-mode', checkout=self.stockroom)
+        for name, fields in (
+            ('new-file-in-a-package-of-the-base', produce('internal/render/more.go', 'func More() int', ['More'])),
+            ('root-package', {'files': files('main.go'), 'test_files': ['main_test.go']}),
+            ('file-that-is-not-go', {'files': files('internal/cli/args.go', 'internal/cli/cli.go', 'docs/notes.md')}),
+        ):
+            with self.subTest(name):
+                self.accept(self.stockroom_draft(**fields), '--run-mode', checkout=self.stockroom)
+
+    def test_stockroom_gets_no_protected_path_grant(self):
+        self.make_stockroom()
+        draft = self.stockroom_draft(protected_path_flags=['ci-infra'])
+        draft['beads'][0]['files'].append({'path': 'Dockerfile', 'action': 'create'})
+        approvals = str(self.approvals_path({'B1': ['ci-infra']}, draft))
+        self.reject(draft, 'stockroom does not allow protected path approvals', args=('--run-mode', '--approvals', approvals),
+                    checkout=self.stockroom)
+        self.accept(draft, '--approvals', approvals, checkout=self.stockroom)
+
+    def test_run_mode_reads_the_spec_once_as_a_regular_file(self):
+        self.make_stockroom()
+        draft, output = self.stockroom_draft(), self.work / 'packs'
+        content = self.spec.read_bytes()
+        self.accept(draft, '--run-mode', checkout=self.stockroom)
+        copied = copy.deepcopy(draft)
+        copied['beads'][0]['files'].append({'path': 'task.md', 'action': 'modify'})
+        (self.stockroom / 'task.md').write_bytes(content)
+        self.reject(copied, "file is an input to this check (spec, plan or approvals): 'task.md'", args=('--run-mode',),
+                    checkout=self.stockroom)
+        self.spec.write_bytes(content + b'\n')
+        self.reject(draft, 'spec_sha256 does not match the spec', args=('--run-mode',), checkout=self.stockroom)
+        self.spec.unlink()
+        os.mkfifo(self.spec)
+        for script, args in (('preflight.py', ()), ('render_packs.py', ('--output', str(output)))):
+            self.reject(draft, 'the spec is not a regular file', args=('--run-mode', *args), script=script, checkout=self.stockroom)
+        self.spec.unlink()
+        target = self.work / 'target.md'
+        target.write_bytes(content)
+        self.spec.symlink_to(target)
+        self.reject(draft, 'symbolic links', args=('--run-mode',), checkout=self.stockroom)
+        self.spec.unlink()
+        self.spec.write_bytes(content + b' ' * preflight.SPEC_LIMIT)
+        self.reject(draft, 'the spec is over 65536 bytes', args=('--run-mode',), checkout=self.stockroom)
+        self.spec.write_bytes(content)
+        self.reject(self.stockroom_draft(red={'tests': ['TestA', 'TestB'], 'missing_symbols': []}), 'exactly one test function',
+                    args=('--run-mode', '--output', str(output)), script='render_packs.py', checkout=self.stockroom)
+        self.assertFalse(output.exists())
+
+    def test_run_mode_applies_only_to_schema_2(self):
+        self.reject([], 'run mode, spec, approvals and bead limits apply only to schema 2', args=('--run-mode',), include_spec=False)
 
 
 if __name__ == '__main__':

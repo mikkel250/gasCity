@@ -6,6 +6,7 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import heapq
+import html
 import itertools
 import json
 import os
@@ -30,6 +31,8 @@ else:
 
 # Per-bead limits and the length limit of every string. The planner prompt states them from here.
 MAX_FILES, MAX_CRITERIA, MAX_TRAPS, MAX_TEXT = 3, 8, 3, 600
+# The programs a run may change, as refusals name them. The approved Catalog spec makes a plan a Catalog plan everywhere.
+CATALOG, STOCKROOM = 'Catalog', 'stockroom'
 CATALOG_SPEC = Path(__file__).with_name('specs') / 'catalog-batch-v1.md'
 CATALOG_BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
 # SHA-256 of every file in the CATALOG_BASE commit.
@@ -38,6 +41,10 @@ CATALOG_SEED_FILES = {
     'main.go': '212d60c5c1d74902fe78565d6cc2df87cd97a9a56c1aea7662358c9c1c22be4c',
     'main_test.go': 'be6c0483d94b7c66bff5840331dbacea6b3d1ccefa591b753422d0d99ac824a3',
 }
+# SHA-256 of the go.mod in benchmark/stockroom, which every task there shares.
+STOCKROOM_GO_MOD = '85ccad435bd4025e9e89a78498ba1b8c22721180d2725617a0a82d62ba433ff5'
+# More than any spec needs, and as much as the publisher allows one file.
+SPEC_LIMIT = 64 * 1024
 # Nested HTML blocks are rescanned once per level, so bound the total characters parsed.
 HEADING_SCAN_BUDGET = 2_000_000
 # Matches the start of NFKC-normalized, case-folded heading text.
@@ -410,6 +417,48 @@ def check_spec(spec, base_commit, checkout):
     return catalog, spec_requirements(spec)
 
 
+def mentions_catalog(spec):
+    """Return whether the spec says "catalog", ignoring case, markup and every character but letters and digits.
+
+    This needs no Markdown parser, which the image that judges commits lacks. It also refuses the word split by
+    spaces, or across two words. It misses a word that a link target, an image or a letter of another alphabet splits.
+    """
+    source = unicodedata.normalize('NFKD', unicodedata.normalize('NFKD', html.unescape(spec.decode('utf-8'))).casefold())
+    # With the tags as well, because text between two unrelated angle brackets looks like one.
+    return any('catalog' in ''.join(filter(str.isalnum, text)) for text in (source, re.sub(r'<[^<>]*>', '', source)))
+
+
+def run_target(spec, base_commit, checkout):
+    """Return the program that a run with this spec and base may change, CATALOG or STOCKROOM, or refuse the run.
+
+    No plan can change the result. The checks guard against an operator's mistake, not against a program that copies
+    stockroom's go.mod: the approval that counts is kept on the host.
+    """
+    if spec == CATALOG_SPEC.read_bytes():
+        return CATALOG
+    if base_commit == CATALOG_BASE or is_catalog_seed(checkout):
+        raise ValueError('Catalog spec does not match the approved version')
+    module = checkout / 'go.mod'
+    if (module.is_symlink() or not module.is_file()
+            or hashlib.sha256(module.read_bytes()).hexdigest() != STOCKROOM_GO_MOD):
+        raise ValueError("a run may change only Catalog or stockroom, and the base's go.mod is not stockroom's")
+    if mentions_catalog(spec):
+        raise ValueError('a stockroom spec must not say "catalog", in any spelling or markup')
+    return STOCKROOM
+
+
+def read_spec(path):
+    """Return the bytes of a spec that a worker may have replaced: one read of a regular file, never through a link."""
+    # Without O_NONBLOCK, opening a FIFO waits for a writer.
+    with open(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC), 'rb') as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError('the spec is not a regular file')
+        data = file.read(SPEC_LIMIT + 1)
+    if len(data) > SPEC_LIMIT:
+        raise ValueError(f'the spec is over {SPEC_LIMIT} bytes')
+    return data
+
+
 def requirement_ids(value, label, requirements):
     ids = texts(value, f'{label} requirements', minimum=1)
     for id_ in ids:
@@ -487,16 +536,17 @@ def check_later_options(ordered):
             f'outside a longer quoted list such as ["--flag", "X"]. {detail}')
 
 
-def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, test_names):
+def judge_refusal(bead, target, in_base, sourceless, produced, new_symbols, test_names, built):
     """Return why the bead judge could not judge this bead fairly, or None.
 
     Every plan shape the judge refuses is listed here and nowhere else. The judge reads the list
-    through preflight_schema2, so it refuses no shape that preflight accepts. It judges only
-    Catalog plans, whose tests are in the root package, and every rule after the first two is for those.
+    through preflight_schema2, so it refuses no shape that preflight accepts. It judges only Catalog and
+    stockroom plans, and every rule after the first two is for those. target is CATALOG, STOCKROOM or None.
     in_base holds (symbol, path) for each produced symbol the base declares, and sourceless the
     packages of this bead's missing symbols that have no Go file before the bead. produced holds
     the parser's finding for each item of produces, and new_symbols the produced names the base lacks.
-    test_names holds the planned test names of every bead.
+    test_names holds the planned test names of every bead, and built the base directories whose Go code
+    every build includes.
     """
     if len(bead['cli_changes']) > 1:
         # At red every declared list is still unimplemented, so a test of one list hides a
@@ -506,8 +556,11 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, tes
         # At red the judge stubs the missing symbol, so the planned test fails whatever the command
         # answers, and a test that runs the command and ignores its answer would pass.
         return 'a bead with cli_changes cannot have red.missing_symbols; put the command change in its own bead'
-    if not catalog:
+    if target is None:
         return None
+    if target == STOCKROOM and bead['cli_changes']:
+        # The judge compares a fixed set of commands, which no plan may shorten, so it could not check the change.
+        return 'cli_changes must be empty in a stockroom plan; state the changed commands in the criteria'
     if sourceless:
         # The test must import a package that does not exist yet. Go reports the import and never
         # the missing name, so no test could pass red.
@@ -517,12 +570,12 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, tes
         # The accepted tests call it as declared and no worker may change them, so a new shape
         # can never build. Red has nothing to stub either way.
         symbol, path = min(in_base)
-        return (f'produced symbol {symbol!r} is already declared in {path!r}; a Catalog bead cannot declare '
+        return (f'produced symbol {symbol!r} is already declared in {path!r}; a {target} bead cannot declare '
                 'it again, so name it under reads')
     if (count := len(bead['red']['tests'])) != 1:
         # Red passes only when every planned test fails, so a second test that covers only behavior the code
         # already has refuses every commit. As a subtest it cannot: one new behavior missing fails the whole test.
-        return (f'red.tests must name exactly one test function in a Catalog bead, not {count}. Name one test, and make '
+        return (f'red.tests must name exactly one test function in a {target} bead, not {count}. Name one test, and make '
                 'every criterion a subtest of it, unchanged behavior included, so that it fails while any new behavior '
                 'is missing')
     paths = [entry['path'] for entry in bead['files']] + bead['test_files']
@@ -530,13 +583,18 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, tes
     for value in paths + bead['red']['tests'] + names:
         if not PRINTABLE.fullmatch(value):
             # The judge refuses such a path, and any file that holds such a name, whoever commits it.
-            return f'{value!r} is not printable ASCII without spaces, as a Catalog path, test name or produced name must be'
-    if outside := [path for path in paths if path.endswith('.go') and '/' in path]:
+            return f'{value!r} is not printable ASCII without spaces, as a {target} path, test name or produced name must be'
+    go_paths = [path for path in paths if path.endswith('.go')]
+    if target == CATALOG and (outside := [path for path in go_paths if '/' in path]):
         # The judge checks planned declarations in the package it tests. Elsewhere Go may skip the directory,
         # exclude its files or refuse its name as a package, and a test must import what is not there yet.
         # A bead that produces in a package has a Go file there, so this refuses every other package too.
         return f'Catalog code stays in the root package, so the plan cannot have {outside[0]!r}'
-    if ignored := [path for path in paths if path.endswith('.go') and path.startswith(('_', '.'))]:
+    if target == STOCKROOM and (outside := [path for path in go_paths if Path(path).parent not in built]):
+        # For the same reasons. In these directories the base shows that Go builds what is there.
+        return (f'stockroom code stays in the packages it has, so the plan cannot have {outside[0]!r}: the base has no '
+                'Go file in that directory that every build includes')
+    if ignored := [path for path in go_paths if Path(path).name.startswith(('_', '.'))]:
         # Go builds no such file, and the judge may write its stubs in a Go file that the bead creates.
         return f'Go ignores a file whose name begins with "_" or ".", so the plan cannot have {ignored[0]!r}'
     for name in names:
@@ -716,7 +774,9 @@ def directory_parts(path):
 
 
 def stand_in_files(checkout, directory, sources, parsed):
-    """Return which of a base directory's Go files may hold a `reads` symbol that the named one of them lacks.
+    """Return which of a base directory's Go files every build of its package includes.
+
+    One of them may hold a `reads` symbol that the named file lacks.
 
     commit_packs.py asks `go list` which files workers build. The bead judge gives this check only a Go parser, so
     it takes a narrower form, which must stay within what that script accepts: files with no build constraint, cgo or
@@ -777,7 +837,7 @@ def unknown_reads_error(unknown, declared):
     return message
 
 
-def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=False):
+def check_interfaces(beads, ancestors, checkout, created, parse=None, target=None):
     produced_packages = {Path(item['package']) for bead in beads.values() for item in bead['produces']}
     test_directories = {Path(path).parent for bead in beads.values() for path in bead['test_files']}
     base_tests = list(base_test_files(checkout, test_directories | produced_packages))
@@ -802,7 +862,12 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                 raise ValueError(f'{bead_id}: reads path does not exist in base or an ancestor: {path!r}')
     read_sources = {directory: list(base_package_files(checkout, [directory])) for directory in sorted(read_packages)}
     requests.update({path: {'Path': str(checkout / path)} for paths in read_sources.values() for path in paths})
+    code_directories = {Path(path).parent for bead in beads.values() if target == STOCKROOM
+                        for path in [entry['path'] for entry in bead['files']] + bead['test_files'] if path.endswith('.go')}
+    code_sources = {directory: list(base_package_files(checkout, [directory])) for directory in sorted(code_directories)}
+    requests.update({path: {'Path': str(checkout / path)} for paths in code_sources.values() for path in paths})
     parsed = (parse or parse_go)(requests)
+    built = {directory for directory, paths in code_sources.items() if stand_in_files(checkout, directory, paths, parsed)}
     stand_ins = {directory: stand_in_files(checkout, directory, paths, parsed) for directory, paths in read_sources.items()}
     unknown_reads = defaultdict(dict)
     existing_tests = defaultdict(set)
@@ -864,7 +929,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             if symbol not in new_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
         produced = [parsed['declaration', item['declaration']] for item in bead['produces']]
-        if reason := judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, test_names):
+        if reason := judge_refusal(bead, target, in_base, sourceless, produced, new_symbols, test_names, built):
             raise ValueError(f'{bead_id}: {reason}')
         for consumed in bead['consumes']:
             parent = consumed['from']
@@ -919,10 +984,10 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
     return producers
 
 
-def is_operator_input(path, input_paths):
+def is_operator_input(path, input_paths, input_contents=()):
     # Compare bytes too, because the checkout may be an export with its own copy.
-    return path.exists() and any(path.samefile(input_path) or path.read_bytes() == input_path.read_bytes()
-                                 for input_path in input_paths)
+    return path.exists() and (path.read_bytes() in input_contents or any(
+        path.samefile(input_path) or path.read_bytes() == input_path.read_bytes() for input_path in input_paths))
 
 
 def bead_limits(catalog, min_beads=None, max_beads=None):
@@ -937,8 +1002,12 @@ def bead_limits(catalog, min_beads=None, max_beads=None):
 
 
 def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max_beads=None, approvals=None,
-                      input_paths=(), parse=None):
-    """Return the checked plan, serialized context packs and warnings. parse, if given, stands in for parse_go."""
+                      input_paths=(), parse=None, run_mode=False):
+    """Return the checked plan, serialized context packs and warnings. parse, if given, stands in for parse_go.
+
+    run_mode accepts only what a run may build: a Catalog or stockroom plan that the bead judge can judge. It needs no
+    Markdown parser. In it the caller must not name the spec in input_paths, so that the spec is read only once.
+    """
     shape(draft, 'plan', ('schema', 'status', 'spec_sha256', 'base_commit', 'questions', 'decisions', 'beads'))
     if type(draft['schema']) is not int or draft['schema'] != 2:
         raise ValueError('schema must be 2')
@@ -948,11 +1017,16 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         raise ValueError('spec_sha256 does not match the spec')
     if not isinstance(draft['base_commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', draft['base_commit']):
         raise ValueError('base_commit must be a full Git commit ID')
-    catalog, requirements = check_spec(spec, draft['base_commit'], checkout)
+    if run_mode:
+        target, requirements = run_target(spec, draft['base_commit'], checkout), spec_requirements(spec)
+    else:
+        catalog, requirements = check_spec(spec, draft['base_commit'], checkout)
+        target = CATALOG if catalog else None
+    catalog = target == CATALOG
     min_beads, max_beads = bead_limits(catalog, min_beads, max_beads)
     grants_body = parse_approvals(approvals, plan_sha256)
-    if catalog and grants_body:
-        raise ValueError('Catalog does not allow protected path approvals')
+    if target and grants_body:
+        raise ValueError(f'{target} does not allow protected path approvals')
     grants = {key: path_flags(value, f'{key}: approvals') for key, value in grants_body.items()}
     questions = array(draft['questions'], 'questions')
     items = array(draft['beads'], 'beads')
@@ -1002,7 +1076,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
             path = field_text(entry['path'], f'{bead_id}: files.path')
             parts = file_parts(checkout, bead_id, path)
             path_policy(bead_id, path, approved)
-            if is_operator_input(checkout / path, input_paths):
+            if is_operator_input(checkout / path, input_paths, (spec,) if run_mode else ()):
                 raise ValueError(f'{bead_id}: file is an input to this check (spec, plan or approvals): {path!r}')
             if entry['action'] not in ('create', 'modify'):
                 raise ValueError(f'{bead_id}: action must be create or modify for {path!r}')
@@ -1011,25 +1085,25 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 raise ValueError(f'{bead_id}: file path spelling differs from another bead: {path!r}')
         if requested - approved:
             raise ValueError(f'{bead_id}: unapproved protected_path_flags: {", ".join(sorted(requested - approved))}')
-        test_files = texts(bead['test_files'], f'{bead_id}: test_files', minimum=0 if catalog else 1)
+        test_files = texts(bead['test_files'], f'{bead_id}: test_files', minimum=0 if target else 1)
         if catalog and (len(test_files) != 1 or '/' in test_files[0]):
             raise ValueError(f'{bead_id}: Catalog requires exactly one new root-level test file')
+        if target and len(test_files) != 1:
+            raise ValueError(f'{bead_id}: {target} requires exactly one new test file')
         for path in test_files:
             if not path.endswith('_test.go'):
                 raise ValueError(f'{bead_id}: test_files must end in _test.go: {path!r}')
             parts = file_parts(checkout, bead_id, path)
-            if catalog:
-                if not go_filename_is_portable(path):
-                    raise ValueError(f'{bead_id}: Catalog test filename must be portable: {path!r}')
+            if not catalog and go_ignores_path(path):
+                raise ValueError(f'{bead_id}: Go ignores test path {path!r}')
+            if not go_filename_is_portable(Path(path).name):
+                raise ValueError(f'{bead_id}: {f"{target} " if target else ""}test filename must be portable: {path!r}')
+            if target:
                 if path_in_base(checkout, bead_id, path):
                     raise ValueError(f'{bead_id}: test file exists in base: {path!r}')
                 if parts in tests:
                     raise ValueError(f'{bead_id}: test file is shared with {tests[parts]}: {path!r}')
                 tests[parts] = bead_id
-            elif go_ignores_path(path):
-                raise ValueError(f'{bead_id}: Go ignores test path {path!r}')
-            elif not go_filename_is_portable(Path(path).name):
-                raise ValueError(f'{bead_id}: test filename must be portable: {path!r}')
             if reason := protected_test_path_reason(path):
                 raise ValueError(f'{bead_id}: {reason}: {path!r}')
             path_in_base(checkout, bead_id, path)  # Refuse aliases of base entries.
@@ -1060,7 +1134,7 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
                 created[path] = bead_id
             elif not in_base and created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: modify path does not exist in base or an ancestor: {path!r}')
-    producers = check_interfaces(beads, ancestors, checkout, created, parse, catalog)
+    producers = check_interfaces(beads, ancestors, checkout, created, parse, target)
     ordered = [beads[id_] for id_ in ancestors]
     risks = {id_: risk([item['path'] for item in beads[id_]['files']], id_ in shared, id_ in producers)
              for id_ in ancestors}
@@ -1094,6 +1168,8 @@ def plan_arguments(parser, checkout=True):
                         help='trusted JSON with plan_sha256 and bead IDs mapped to granted flags')
     parser.add_argument('--min-beads', type=int, help='minimum beads in a ready schema 2 plan')
     parser.add_argument('--max-beads', type=int, help='maximum beads in a ready schema 2 plan')
+    parser.add_argument('--run-mode', action='store_true',
+                        help='accept only what a run may build: a Catalog or stockroom plan the bead judge can judge')
     parser.add_argument('plan', type=Path, help='JSON bead draft')
 
 
@@ -1107,11 +1183,13 @@ def target_checkout(args):
 def validate_schema2(args, draft, checkout, plan_sha256):
     if args.spec is None:
         raise ValueError('schema 2 requires --spec')
+    spec = read_spec(args.spec) if args.run_mode else args.spec.read_bytes()
     return preflight_schema2(
-        draft, checkout, args.spec.read_bytes(), plan_sha256=plan_sha256,
+        draft, checkout, spec, plan_sha256=plan_sha256, run_mode=args.run_mode,
         min_beads=args.min_beads, max_beads=args.max_beads,
         approvals=read_json(args.approvals) if args.approvals is not None else None,
-        input_paths=[path for path in (args.spec, args.plan, args.approvals) if path is not None],
+        input_paths=[path for path in (None if args.run_mode else args.spec, args.plan, args.approvals)
+                     if path is not None],
     )
 
 
@@ -1126,8 +1204,8 @@ def main():
         if isinstance(draft, dict):
             result, _, warnings = validate_schema2(args, draft, checkout, plan_sha256)
         else:
-            if any(value is not None for value in (args.spec, args.approvals, args.min_beads, args.max_beads)):
-                raise ValueError('spec, approvals and bead limits apply only to schema 2')
+            if args.run_mode or any(value is not None for value in (args.spec, args.approvals, args.min_beads, args.max_beads)):
+                raise ValueError('run mode, spec, approvals and bead limits apply only to schema 2')
             result = preflight(draft, checkout)
     except (OSError, ValueError, RecursionError) as exc:
         parser.exit(2, f'preflight: {exc}\n')
