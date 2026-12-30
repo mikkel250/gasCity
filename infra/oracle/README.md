@@ -271,9 +271,9 @@ it in that file. Take the file from the run's record, not from the bundle.
 
 **It is a diagnostic, never a gate.** The report has `"gate": false`. It is not a
 verdict and publishing does not depend on it. Exit 0 means every mutant was
-tried, whatever came of it; exit 3 means the report did not run or is incomplete.
-As with the other diagnostics, keep it out of the factory, its prompts and its
-beads.
+tried, whatever came of it. Exit 3 means the report did not run, or is incomplete
+and `beads` holds what was finished. As with the other diagnostics, keep it out of
+the factory, its prompts and its beads.
 
 **Survivors are leads, not findings.** Some are harmless: the change may make no
 difference to what the program does, or only to something the specification leaves
@@ -293,29 +293,54 @@ correct ones.
 | `delete statement` | a call, assignment, `++`, `--`, send, `return`, `break`, `continue`, `goto`, `fallthrough`, `defer` or `go` is left out |
 
 A change is made if the operator, condition, literal or statement starts on a
-changed line. Test files are never changed. `files_not_mutated` lists the changed
-Go files that `go test ./...` does not compile there: under `testdata`, `vendor`
-or another module, or excluded by a build constraint.
+changed line. Test files are never changed. `files` lists the changed files that
+`go test ./...` compiles in the sandbox, as `go list` reports them. The other
+changed Go files are in `files_not_mutated`: under `testdata`, `vendor` or another
+module, excluded by a build constraint, or using cgo, which is off there.
 
-For each bead the report gives the number of `mutants` and what came of them:
+Each mutant has one outcome:
 
 | Field | Meaning |
 |---|---|
 | `not_built` | The changed code does not compile, so it says nothing about the tests |
-| `caught` | A test failed and its test binary ran to an end |
-| `abnormal` | The run ended some other way: `timeout` (30 seconds a package, 120 in all), `out_of_memory` (1 GiB), `crash` (a panic, a signal or an exit from the code itself) or `output_limit` (2 MiB). `abnormal_mutants` lists them. The tests did not pass, but no assertion is known to have noticed |
-| `survived` | Every test passed. `survivors` gives file, line, column, function, the change and the source line |
-| `infrastructure_failed` | Docker gave no answer. Never counted as caught or survived. `infrastructure_failures` lists them, and the reason is `incomplete`: run it again |
+| `caught` | A test failed, and every test binary ran to its end |
+| `survived` | At least one test ran and none failed. `survivors` gives file, line, column, function, the change and the source line |
+| `abnormal` | The run ended some other way, so no assertion is known to have noticed, even if one failed before. `abnormal_mutants` lists them |
+| `infrastructure_failed` | Docker or the tool itself gave no answer. `infrastructure_failures` lists them: run the report again |
+| `not_tried` | The run ended first, or the mutant is beyond the first 3000 |
+
+`abnormal` counts these apart. The first that applies is the one reported:
+
+| Outcome | Meaning |
+|---|---|
+| `out_of_memory` | 1 GiB, which includes the files it writes |
+| `scratch_full` | A file system was full at the end: 256 MiB for the tests' temporary files, 768 MiB for the rest. A test that reports the error and removes its files counts as `caught` |
+| `timeout` | 30 seconds for a package's test binary, from its start, or 120 for the build and all packages |
+| `output_limit` | 2 MiB |
+| `crash` | A panic, a signal or an exit from the code itself, in any package |
+| `no_tests` | Everything passed, but no test ran |
+
+**No survivors does not mean that the tests are strong.** Look at these first:
+
+- `unmodified_suite` is `passed`, or says how the suite ended on the accepted
+  commit itself: `failed`, `not_built`, an outcome from the table above,
+  `infrastructure_failed`, or `not_run` if the report ended first. Unless it passed,
+  the bead has no mutants and all its changed files are in `files_not_mutated`.
+- `judged` is false if no mutant of the bead was caught or survived. The report then
+  says nothing about the bead's tests.
+- `functions_not_judged` lists the functions with a changed line of code of which
+  the same is true. No operator changes a `:=`, a `*` or a string, for example, and
+  a function's last `return` can't be left out, so `total := price * count; return
+  total` has no mutant that compiles, tested or not. The name is empty for a function
+  literal outside a function; `line` is that of the declaration.
 
 | Reason | Exit | Meaning |
 |---|---|---|
-| `completed` | 0 | Every mutant was tried |
-| `incomplete` | 3 | Up to five mutants have no answer. The rest of the report stands |
-| `unmodified_suite_fails` | 3 | The suite does not pass on the accepted commit itself. `bead` names it and `unmodified_suite` says how it ended |
-| `no_tests`, `no_go_module` | 3 | There is no test to run, or no `go.mod` in the root |
-| `too_many_mutants` | 3 | More than 3000 |
-| `invalid_chain` | 3 | The file is not an approved chain |
+| `completed` | 0 | Every bead's suite passed unmodified and every mutant was tried |
+| `incomplete` | 3 | A bead's suite did not pass, or a mutant has no answer. After the sixth infrastructure failure no more mutants are tried |
 | `infra_error`, `cleanup_failed`, `interrupted` | 3 | The run ended early, or left something behind |
+| `no_go_module` | 3 | An accepted commit has no `go.mod` in the root |
+| `invalid_chain` | 3 | The file is not an approved chain |
 
 The bundle problems keep the reasons of the other diagnostics. The suite runs once
 unmodified, so a test that fails now and then can hide a survivor.
@@ -324,12 +349,15 @@ Nothing from the bundle is built or run on the host. The commits are checked and
 unpacked as for the other diagnostics, and `mutate.go`, which only reads source,
 runs in a container too. Each mutant gets its own networkless, unprivileged
 container with a read-only root, two CPUs, 512 processes and 1 GiB of memory,
-which includes the files it writes. Four run at once. All they share is the
-compiled standard library, on a volume they can only read, which is filled before
-any code from the bundle runs. As above, hostile code can forge its own result.
+which includes the files it writes. Files keep the mode they have in the commit.
+Four containers run at once. All they share is the compiled standard library, on a
+volume they can only read, which is filled before any code from the bundle runs.
+Hostile code can forge the result of every run it is part of: its own bead's
+mutants and those of every later bead, whose tree still holds it.
 
 Four containers may use 4 GiB between them. A run of the Catalog batch took one to
-two minutes. A mutant that hangs costs 30 seconds. A stop signal removes the
+two minutes. A mutant that hangs costs 30 seconds. On a busy host a test close to a
+limit can miss it, and that mutant counts as abnormal. A stop signal removes the
 containers and the volume. After a `kill -9` or `cleanup_failed`, list what is left
 and remove what belongs to no running process:
 

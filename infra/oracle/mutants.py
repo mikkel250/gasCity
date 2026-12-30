@@ -22,7 +22,7 @@ from catalog import (  # noqa: E402
     IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
     bounded_output, defer_interrupts, open_regular, unique_object,
 )
-from catalog_diagnostics import extract, is_test  # noqa: E402
+from catalog_diagnostics import extract_files, is_test  # noqa: E402
 
 NOTE = 'Diagnostic only. Not a gate: a survivor is a lead to check, not a fault in the candidate.'
 MUTATOR = Path(__file__).resolve().with_name('mutate.go')
@@ -31,22 +31,26 @@ BEAD = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 MAX_MUTANTS = 3000
 MUTANT_LIST_LIMIT = 16 * 1024 * 1024
 MUTANTS_AT_ONCE = 4
-# go test's own limit ends a hanging package first, so its output says that it hung.
-GO_TEST_SECONDS = 30
+# For each package's test binary, from its start, so it also ends one that hangs before its first test.
+TEST_SECONDS = 30
 # For the build and every package. timeout(1) kills the run 5 s after this.
 SUITE_SECONDS = 120
 SUITE_OUTPUT_LIMIT = 2 * 1024 * 1024
 # The files a container writes are held in memory and count towards this.
 SUITE_MEMORY = '1g'
-# With this many mutants without an answer, Docker is the problem.
+# With more mutants than this without an answer, Docker is the problem and no more are tried.
 MAX_INFRASTRUCTURE_FAILURES = 5
-ABNORMAL = ('timeout', 'out_of_memory', 'crash', 'output_limit')
-OUTCOMES = ('not_built', 'caught', 'survived', *ABNORMAL)
+# Only these say something about the tests.
+VERDICTS = ('caught', 'survived')
+ABNORMAL = ('out_of_memory', 'scratch_full', 'timeout', 'output_limit', 'crash', 'no_tests')
+OUTCOMES = ('not_built', *VERDICTS, *ABNORMAL)
+EXITED = re.compile(r'mutants: exit ([0-9]{1,3})\n')
 
+# Tests get a temporary directory of their own: one that they fill must not end a build.
 GO = r'''
-export HOME=/tmp/home GOCACHE=/tmp/cache GOPATH=/tmp/gopath TMPDIR=/tmp/scratch
+export HOME=/tmp/home GOCACHE=/tmp/cache GOPATH=/tmp/gopath GOTMPDIR=/tmp/build TMPDIR=/scratch
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOFLAGS=
-mkdir -p "$HOME" "$GOCACHE" "$TMPDIR" /tmp/work
+mkdir -p "$HOME" "$GOCACHE" "$GOTMPDIR" /tmp/work
 '''
 # The standard library, compiled once. No code from the bundle has run by then.
 # The image's /var/tmp is writable for every user, and so is a new volume there.
@@ -60,36 +64,44 @@ USE_CACHE = 'set -eu' + GO + r'''
 cp -rs /var/tmp/cache/. "$GOCACHE/"
 tar -xf - -C /tmp/work
 '''
+# go list names the files that go test compiles here.
 LIST_MUTANTS = USE_CACHE + r'''
 cd /tmp/work
 go build -o /tmp/mutate mutate.go
-cd changes
-exec /tmp/mutate "$@"
+cd new
+go list -e -json=Dir,GoFiles ./... > /tmp/packages
+exec /tmp/mutate /tmp/work/new /tmp/work/old < /tmp/packages
 '''
+# The results have a file system of their own, which a test that fills its own does not touch.
+# Each test binary's exit status goes into its package's output, so the events tell whose it is.
 # Vet is off: it would reject a mutant such as x != 1 || x != 2 that no test noticed.
 RUN_SUITE = USE_CACHE + r'''
-limit=$1 go_seconds=$2 suite_seconds=$3
-: > /tmp/statuses
-cat > /tmp/run-test <<'END'
-#!/bin/bash
-"$@"
+limit=$1 test_seconds=$2 suite_seconds=$3
+cat > /run/mutants/test <<'END'
+limit=$1
+shift
+timeout --kill-after=1s "${limit}s" "$@"
 status=$?
-echo "$status" >> /tmp/statuses
+# timeout(1) gives 137, not 124, for a binary that ignored its first signal.
+if [ "$status" = 137 ] && [ "$SECONDS" -ge "$limit" ]; then status=124; fi
+printf '\nmutants: exit %s\n' "$status"
 exit "$status"
 END
-chmod +x /tmp/run-test
 cd /tmp/work
 set +e
-timeout --kill-after=5s "${suite_seconds}s" go test -json -count=1 -vet=off -failfast \
-    -timeout "${go_seconds}s" -exec /tmp/run-test ./... 2> /dev/null | head -c "$limit" > /tmp/events
+timeout --kill-after=5s "${suite_seconds}s" go test -json -count=1 -vet=off \
+    -exec "bash /run/mutants/test $test_seconds" ./... 2> /dev/null | head -c "$limit" > /run/mutants/events
 status=${PIPESTATUS[0]}
+# Not every kernel counts these. Docker's own OOMKilled then has to do.
+kills=$(sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events 2> /dev/null)
+full=$(df --output=avail /tmp /scratch | awk 'NR > 1 && $1 < 1024 { full = 1 } END { print full + 0 }')
 set -e
 {
-    echo "$status" $(sed -n 's/^oom_kill //p' /sys/fs/cgroup/memory.events) $(cat /tmp/statuses)
-    cat /tmp/events
-} > /tmp/result
-sha256sum < /tmp/result | head -c 64
-exec cat /tmp/result
+    echo "$status ${kills:-0} $full"
+    cat /run/mutants/events
+} > /run/mutants/result
+sha256sum < /run/mutants/result | head -c 64
+exec cat /run/mutants/result
 '''
 
 
@@ -106,13 +118,18 @@ class Sandboxes:
         return self
 
     def __exit__(self, *_exc):
-        with defer_interrupts():
-            self.stop()
-            try:
-                removed = docker('volume', 'rm', '-f', self.cache).returncode == 0
-            except subprocess.TimeoutExpired:
-                removed = False
-            if self.names or not removed:
+        left = True
+        try:
+            with defer_interrupts():
+                self.stop()
+                try:
+                    removed = docker('volume', 'rm', '-f', self.cache).returncode == 0
+                except subprocess.TimeoutExpired:
+                    removed = False
+                left = bool(self.names) or not removed
+        finally:
+            # That something may remain is the answer, also when a stop signal waited for the cleanup.
+            if left:
                 raise Refused('cleanup_failed')
 
     def stop(self):
@@ -137,7 +154,7 @@ class Sandboxes:
             docker('volume', 'create', '--label', f'org.gascity.diagnostic.pid={os.getpid()}',
                    self.cache).check_returncode()
         if self.run(subprocess.DEVNULL, FILL_CACHE, [], seconds=300, limit=65536,
-                    memory='4g', cpus='4', fill=True)[0]:
+                    memory='4g', cpus='4', fill=True)[0] != 0:
             raise Refused('infra_error')
 
     def run(self, stdin, script, args, *, seconds, limit, memory, cpus, fill=False):
@@ -152,7 +169,9 @@ class Sandboxes:
             '--network', 'none', '--read-only', '--cap-drop', 'ALL',
             '--security-opt', 'no-new-privileges', '--user', '65534:65534',
             '--pids-limit', '512', '--memory', memory, '--memory-swap', memory, '--cpus', cpus,
-            '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=768m,mode=1777', '--log-driver', 'none',
+            '--tmpfs', '/tmp:rw,nosuid,nodev,exec,size=768m,mode=1777',
+            '--tmpfs', '/scratch:rw,nosuid,nodev,exec,size=256m,mode=1777',
+            '--tmpfs', '/run/mutants:rw,nosuid,nodev,noexec,size=8m,mode=1777', '--log-driver', 'none',
             '--mount', f'type=volume,src={self.cache},dst=/var/tmp' + ('' if fill else ',readonly'),
             '--entrypoint', '/bin/bash',
         ]
@@ -197,13 +216,13 @@ def docker(*args):
                           timeout=60, start_new_session=True)
 
 
-def archive(files):
-    """Pack {path: bytes} as an open temporary file."""
+def archive(files, executable=()):
+    """Pack {path: bytes} as an open temporary file. The paths in `executable` get that mode."""
     packed = tempfile.TemporaryFile()
     with tarfile.open(fileobj=packed, mode='w') as tar:
         for path, body in files.items():
             entry = tarfile.TarInfo(path)
-            entry.size, entry.mode = len(body), 0o644
+            entry.size, entry.mode = len(body), 0o755 if path in executable else 0o644
             tar.addfile(entry, io.BytesIO(body))
     packed.seek(0)
     return packed
@@ -238,54 +257,28 @@ def accepted_beads(path):
     return beads
 
 
-def in_module(path, tree):
-    """Whether `go test ./...` at the root looks at the file's directory."""
-    directories = path.split('/')[:-1]
-    return not any(
-        name in ('testdata', 'vendor') or name.startswith(('.', '_'))
-        or '/'.join([*directories[:depth], 'go.mod']) in tree
-        for depth, name in enumerate(directories, 1))
-
-
-def list_mutants(sandboxes, beads):
-    """Add to each bead its mutants, the files they are in and the changed files that have none."""
+def list_mutants(sandboxes, bead):
+    """Add to a bead its mutants, the changed files they are in and the functions with a changed line."""
+    before, after = bead['trees']
     files = {'mutate.go': MUTATOR.read_bytes()}
-    for index, bead in enumerate(beads):
-        before, after = bead['trees']
-        changed = [path for path, body in sorted(after.items())
-                   if path.endswith('.go') and not is_test(path) and before.get(path) != body]
-        bead['files'] = [path for path in changed if in_module(path, after)]
-        bead['files_not_mutated'] = [path for path in changed if path not in bead['files']]
-        # The marker keeps the directory there for a bead without changed files.
-        files[f'changes/{index}/new/none'] = b''
-        for path in bead['files']:
-            files[f'changes/{index}/new/{path}'] = after[path]
-            if path in before:
-                files[f'changes/{index}/old/{path}'] = before[path]
+    files.update((f'new/{path}', body) for path, body in after.items())
+    files.update((f'old/{path}', body) for path, body in before.items() if path.endswith('.go'))
     with archive(files) as stdin:
-        status, stdout, _ = sandboxes.run(stdin, LIST_MUTANTS, list(map(str, range(len(beads)))), seconds=120,
+        status, stdout, _ = sandboxes.run(stdin, LIST_MUTANTS, [], seconds=120,
                                           limit=MUTANT_LIST_LIMIT, memory='1g', cpus='2')
-    if status:
+    if status != 0:
         raise Refused('infra_error')
     found = json.loads(stdout)
-    if len(found) != len(beads):
+    if not {entry['file'] for entry in found['mutants']} <= set(found['files']) <= set(bead['files_not_mutated']):
         raise Refused('infra_error')
-    for bead, listed in zip(beads, found):
-        skipped = set(listed['not_mutated']) - {'none'}
-        bead['files'] = [path for path in bead['files'] if path not in skipped]
-        bead['files_not_mutated'] = sorted([*bead['files_not_mutated'], *skipped])
-        bead['mutants'] = listed['mutants']
-        if any(mutant['file'] not in bead['files'] for mutant in bead['mutants']):
-            raise Refused('infra_error')
-    if sum(len(bead['mutants']) for bead in beads) > MAX_MUTANTS:
-        raise Refused('too_many_mutants')
+    bead.update(found, files_not_mutated=[path for path in bead['files_not_mutated'] if path not in found['files']])
 
 
-def run_suite(sandboxes, tree):
+def run_suite(sandboxes, tree, executable=()):
     """Run `go test ./...` on {path: bytes} in a container of its own; return one of OUTCOMES."""
-    with archive(tree) as stdin:
+    with archive(tree, executable) as stdin:
         status, stdout, out_of_memory = sandboxes.run(
-            stdin, RUN_SUITE, list(map(str, (SUITE_OUTPUT_LIMIT, GO_TEST_SECONDS, SUITE_SECONDS))),
+            stdin, RUN_SUITE, list(map(str, (SUITE_OUTPUT_LIMIT, TEST_SECONDS, SUITE_SECONDS))),
             seconds=SUITE_SECONDS + 60, limit=SUITE_OUTPUT_LIMIT + 65536, memory=SUITE_MEMORY, cpus='2')
     if status is None:
         # Everything in the container has a limit that ends sooner, so the suite kept it from ending.
@@ -297,20 +290,22 @@ def run_suite(sandboxes, tree):
     if status or hashlib.sha256(body).hexdigest().encode() != digest:
         raise Refused('infra_error')
     header, _, events = body.partition(b'\n')
-    go_status, kills, *binaries = map(int, header.split())
-    return suite_outcome(go_status, bool(kills or out_of_memory), binaries, events)
+    go_status, kills, scratch_full = map(int, header.split())
+    return suite_outcome(go_status, bool(kills or out_of_memory), bool(scratch_full), events)
 
 
-def suite_outcome(go_status, out_of_memory, binaries, raw):
-    """Classify a run by go test's status, the status of each test binary, and the events."""
+def suite_outcome(go_status, out_of_memory, scratch_full, raw):
+    """Give a run that Docker completed its one outcome. Whatever is not plainly caught or survived is neither."""
+    # With one of these, whatever else failed may have failed because of it.
     if out_of_memory:
-        # Whatever else failed may have failed because of it.
         return 'out_of_memory'
+    if scratch_full:
+        return 'scratch_full'
     if go_status in (124, 137):
         return 'timeout'
     if len(raw) >= SUITE_OUTPUT_LIMIT:
         return 'output_limit'
-    built, failed, timed_out = True, False, False
+    packages = {}
     for line in raw.splitlines():
         try:
             event = json.loads(line)
@@ -318,25 +313,34 @@ def suite_outcome(go_status, out_of_memory, binaries, raw):
             continue
         if not isinstance(event, dict):
             continue
-        action = event.get('Action')
-        built &= action != 'build-fail'
-        failed |= action == 'fail' and isinstance(event.get('Test'), str)
-        timed_out |= action == 'output' and str(event.get('Output')).startswith('panic: test timed out after ')
-    if not built:
-        return 'not_built'
-    if go_status == 0 and not binaries:
-        raise Refused('no_tests')
-    if go_status == 0 and not any(binaries):
-        return 'survived'
-    # A test binary exits 1 if its tests ran to an end and one failed. A panic
-    # also counts as a failed test, but exits 2, and a signal gives more than 128.
-    # Code under test that calls os.Exit(1) fails no test.
-    if failed and 1 in binaries:
+        action, package, test, output = map(event.get, ('Action', 'Package', 'Test', 'Output'))
+        if action == 'build-fail':
+            return 'not_built'
+        if not isinstance(package, str):
+            continue
+        seen = packages.setdefault(package, {'exit': None, 'running': set(), 'pass': 0, 'fail': 0})
+        if isinstance(output, str) and (exited := EXITED.fullmatch(output)):
+            seen['exit'] = int(exited[1])
+        if isinstance(test, str):
+            if action == 'run':
+                seen['running'].add(test)
+            elif action in ('pass', 'fail', 'skip'):
+                seen['running'].discard(test)
+                if action != 'skip':
+                    seen[action] += 1
+    ended = [seen for seen in packages.values() if seen['exit'] is not None]
+    if any(seen['exit'] == 124 for seen in ended):
+        return 'timeout'
+    # A test binary exits 1 if its tests ran to an end and one failed. A panic also counts as a failed
+    # test, but exits 2. Code that calls os.Exit(1) fails no test or leaves one running.
+    failed = [seen for seen in ended if seen['exit']]
+    if any(seen['exit'] != 1 or not seen['fail'] or seen['running'] for seen in failed):
+        return 'crash'
+    if failed:
         return 'caught'
-    if any(binaries):
-        return 'timeout' if timed_out else 'crash'
-    # go test failed without a test binary that did.
-    raise Refused('infra_error')
+    if go_status:
+        return 'crash' if ended else 'not_built'
+    return 'survived' if any(seen['pass'] for seen in ended) else 'no_tests'
 
 
 def mutated(tree, mutant):
@@ -344,10 +348,11 @@ def mutated(tree, mutant):
     return tree | {mutant['file']: body[:mutant['start']] + mutant['replacement'].encode() + body[mutant['end']:]}
 
 
-def answer(sandboxes, tree, mutant):
-    """Return (outcome, None), or (None, reason) if the infrastructure gave none."""
+def answer(sandboxes, bead, mutant=None):
+    """Run a mutant or the unmodified suite; return (outcome, None), or (None, reason) if Docker gave none."""
     try:
-        return run_suite(sandboxes, mutated(tree, mutant)), None
+        tree = bead['trees'][1]
+        return run_suite(sandboxes, mutated(tree, mutant) if mutant else tree, bead['executable']), None
     except Refused as exc:
         return None, exc.reason
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -355,42 +360,53 @@ def answer(sandboxes, tree, mutant):
 
 
 def run_mutants(sandboxes, beads):
-    """Give every mutant its outcome, a few at a time."""
+    """Give mutants their outcome, a few at a time. Those it does not get to stay without one."""
     # Only the main thread may take a stop signal: it ends the others.
     workers = ThreadPoolExecutor(MUTANTS_AT_ONCE, initializer=signal.pthread_sigmask,
                                  initargs=(signal.SIG_BLOCK, STOP_SIGNALS))
-    failures = 0
+    failures, finished = 0, False
     try:
-        futures = {workers.submit(answer, sandboxes, bead['trees'][1], mutant): mutant
-                   for bead in beads for mutant in bead['mutants']}
+        listed = [(bead, mutant) for bead in beads for mutant in bead['mutants']]
+        futures = {workers.submit(answer, sandboxes, bead, mutant): mutant for bead, mutant in listed[:MAX_MUTANTS]}
         for done, future in enumerate(as_completed(futures), 1):
             mutant = futures[future]
             mutant['outcome'], mutant['reason'] = future.result()
             failures += mutant['outcome'] is None
             if failures > MAX_INFRASTRUCTURE_FAILURES:
-                raise Refused('infra_error')
+                break
             if done % 25 == 0 or done == len(futures):
                 print(f'{done} of {len(futures)} mutants done', file=sys.stderr, flush=True)
+        else:
+            finished = True
     finally:
         with defer_interrupts():
-            if sys.exc_info()[0]:
+            if not finished:
                 sandboxes.stop()
             workers.shutdown(wait=True, cancel_futures=True)
-    return failures
+
+
+def complete(bead):
+    """Whether the bead's suite passed unmodified and every mutant was tried."""
+    return bead['unmodified_suite'] == 'passed' and all(mutant.get('outcome') for mutant in bead['mutants'])
 
 
 def bead_report(bead):
     def listed(wanted, *extra):
         fields = ('file', 'line', 'column', 'function', 'operator', 'before', 'after', 'source', *extra)
-        return [{field: mutant[field] for field in fields} for mutant in bead['mutants'] if wanted(mutant['outcome'])]
+        return [{field: mutant[field] for field in fields} for mutant in tried if wanted(mutant['outcome'])]
 
-    counts = {outcome: sum(mutant['outcome'] == outcome for mutant in bead['mutants']) for outcome in OUTCOMES}
+    tried = [mutant for mutant in bead['mutants'] if 'outcome' in mutant]
+    counts = {outcome: sum(mutant['outcome'] == outcome for mutant in tried) for outcome in OUTCOMES}
+    judged = {(mutant['file'], mutant['declaration']) for mutant in tried if mutant['outcome'] in VERDICTS}
     return {
-        **{key: bead[key] for key in ('bead', 'parent', 'commit', 'files', 'files_not_mutated')},
+        **{key: bead[key] for key in ('bead', 'parent', 'commit', 'unmodified_suite', 'files', 'files_not_mutated')},
+        'judged': bool(judged),
+        'functions_not_judged': [entry for entry in bead['functions'] if (entry['file'], entry['line']) not in judged],
         'mutants': len(bead['mutants']),
-        **{outcome: counts[outcome] for outcome in ('not_built', 'caught', 'survived')},
+        **{outcome: counts[outcome] for outcome in ('not_built', *VERDICTS)},
         'abnormal': {outcome: counts[outcome] for outcome in ABNORMAL},
-        'infrastructure_failed': sum(mutant['outcome'] is None for mutant in bead['mutants']),
+        'infrastructure_failed': sum(mutant['outcome'] is None for mutant in tried),
+        'not_tried': len(bead['mutants']) - len(tried),
         'survivors': listed(lambda outcome: outcome == 'survived'),
         'abnormal_mutants': listed(lambda outcome: outcome in ABNORMAL, 'outcome'),
         'infrastructure_failures': listed(lambda outcome: outcome is None, 'reason'),
@@ -401,21 +417,30 @@ def report(args, result):
     beads = accepted_beads(args.chain)
     for bead in beads:
         # The parent and the green commit, checked as the oracle checks a base and its candidate.
-        bead['trees'] = extract(argparse.Namespace(bundle=args.bundle, base=bead['parent'], candidate=bead['commit']))
-        if 'go.mod' not in bead['trees'][1]:
+        (before, _), (after, executable) = extract_files(
+            argparse.Namespace(bundle=args.bundle, base=bead['parent'], candidate=bead['commit']))
+        if 'go.mod' not in after:
             raise Refused('no_go_module')
+        changed = sorted(path for path, body in after.items()
+                         if path.endswith('.go') and not is_test(path) and before.get(path) != body)
+        bead.update(trees=(before, after), executable=executable, unmodified_suite='not_run',
+                    files=[], files_not_mutated=changed, functions=[], mutants=[])
     with Sandboxes() as sandboxes:
-        sandboxes.fill_cache()
-        list_mutants(sandboxes, beads)
-        for bead in beads:
-            outcome = run_suite(sandboxes, bead['trees'][1])
-            if outcome != 'survived':
-                # Without a passing suite, a failure says nothing about the mutant.
-                result.update(bead=bead['bead'], unmodified_suite='failed' if outcome == 'caught' else outcome)
-                raise Refused('unmodified_suite_fails')
-        failures = run_mutants(sandboxes, beads)
-    result['beads'] = [bead_report(bead) for bead in beads]
-    return 'incomplete' if failures else 'completed'
+        try:
+            sandboxes.fill_cache()
+            for bead in beads:
+                outcome, _ = answer(sandboxes, bead)
+                # Without a passing suite, a failure says nothing about a mutant, so the bead gets none.
+                bead['unmodified_suite'] = {'survived': 'passed', 'caught': 'failed',
+                                            None: 'infrastructure_failed'}.get(outcome, outcome)
+                if outcome == 'survived':
+                    list_mutants(sandboxes, bead)
+            run_mutants(sandboxes, beads)
+        finally:
+            # Whatever ends the run, what is finished stands.
+            with defer_interrupts():
+                result['beads'] = [bead_report(bead) for bead in beads]
+    return 'completed' if all(map(complete, beads)) else 'incomplete'
 
 
 def interrupted(_signum, _frame):
@@ -439,7 +464,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         reason = 'infra_error'
     print(json.dumps(dict(result, reason=reason), sort_keys=True))
-    # Whether every mutant was tried. What came of it is in the report, never in the exit status.
+    # Whether every bead's mutants were all tried. What came of it is in the report, never in the exit status.
     return 0 if reason == 'completed' else 3
 
 

@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -32,60 +32,77 @@ type mutant struct {
 	Before   string `json:"before"`
 	After    string `json:"after"` // empty for a deleted statement
 	Source   string `json:"source"`
+	// The line of the declaration it is in, which tells apart functions of the same name.
+	Declaration int `json:"declaration"`
 	// The edit itself: these bytes of the file are replaced.
 	Start       int    `json:"start"`
 	End         int    `json:"end"`
 	Replacement string `json:"replacement"`
 }
 
-type result struct {
-	NotMutated []string `json:"not_mutated"` // files that go test does not compile here
-	Mutants    []mutant `json:"mutants"`
+type function struct {
+	File string `json:"file"`
+	Line int    `json:"line"` // of the declaration
+	Name string `json:"function"`
 }
 
-// Each argument is a directory with the changed files: `new` holds them as they
-// are, `old` as they were, without those that are new.
+type result struct {
+	Files     []string   `json:"files"`     // changed files that go test compiles here
+	Functions []function `json:"functions"` // those with a changed line in their code
+	Mutants   []mutant   `json:"mutants"`
+}
+
+// The arguments are the directories with the new tree and with the Go files of
+// the old one. Standard input is what `go list -json` says about the new tree.
 func main() {
-	results := []result{}
-	for _, directory := range os.Args[1:] {
-		found, err := mutateDirectory(directory)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "mutate:", err)
-			os.Exit(1)
-		}
-		results = append(results, found)
+	found := result{Files: []string{}, Functions: []function{}, Mutants: []mutant{}}
+	if err := found.add(os.Args[1], os.Args[2]); err != nil {
+		fmt.Fprintln(os.Stderr, "mutate:", err)
+		os.Exit(1)
 	}
-	if err := json.NewEncoder(os.Stdout).Encode(results); err != nil {
+	if err := json.NewEncoder(os.Stdout).Encode(found); err != nil {
 		os.Exit(1)
 	}
 }
 
-func mutateDirectory(directory string) (result, error) {
-	found := result{NotMutated: []string{}, Mutants: []mutant{}}
-	root := filepath.Join(directory, "new")
-	// WalkDir goes in lexical order, so the same input gives the same list.
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
+func (found *result) add(after, before string) error {
+	names := []string{}
+	for packages := json.NewDecoder(os.Stdin); ; {
+		var listed struct {
+			Dir     string
+			GoFiles []string
+		}
+		if err := packages.Decode(&listed); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
 			return err
 		}
-		name, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
+		for _, name := range listed.GoFiles {
+			name, err := filepath.Rel(after, filepath.Join(listed.Dir, name))
+			if err != nil {
+				return err
+			}
+			names = append(names, name)
 		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path := filepath.Join(after, name)
 		source, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		fset := token.NewFileSet()
-		file, parseErr := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
-		compiled, matchErr := build.Default.MatchFile(filepath.Split(path))
-		if parseErr != nil || matchErr != nil || !compiled {
-			found.NotMutated = append(found.NotMutated, name)
-			return nil
+		if old, err := os.ReadFile(filepath.Join(before, name)); err == nil && bytes.Equal(old, source) {
+			continue
 		}
-		changed, err := changedLines(filepath.Join(directory, "old", name), path)
+		changed, err := changedLines(filepath.Join(before, name), path)
 		if err != nil {
 			return err
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)
+		if err != nil {
+			return err // the suite passed, so it compiles
 		}
 		m := &mutator{fset: fset, name: name, source: source, changed: changed}
 		m.file(file)
@@ -96,10 +113,11 @@ func mutateDirectory(directory string) (result, error) {
 			}
 			return a.Column < b.Column
 		})
+		found.Files = append(found.Files, name)
+		found.Functions = append(found.Functions, m.functions...)
 		found.Mutants = append(found.Mutants, m.mutants...)
-		return nil
-	})
-	return found, err
+	}
+	return nil
 }
 
 // changedLines returns the numbers of the lines of after that diff calls new.
@@ -126,12 +144,13 @@ func changedLines(before, after string) (map[int]bool, error) {
 }
 
 type mutator struct {
-	fset     *token.FileSet
-	name     string
-	source   []byte
-	changed  map[int]bool
-	function string
-	mutants  []mutant
+	fset      *token.FileSet
+	name      string
+	source    []byte
+	changed   map[int]bool
+	function  function // the declaration being read
+	functions []function
+	mutants   []mutant
 }
 
 func (m *mutator) offset(pos token.Pos) int {
@@ -153,9 +172,9 @@ func (m *mutator) add(operator string, at, start, end token.Pos, replacement, be
 		line = line[:end]
 	}
 	m.mutants = append(m.mutants, mutant{
-		File: m.name, Line: position.Line, Column: position.Column, Function: m.function, Operator: operator,
+		File: m.name, Line: position.Line, Column: position.Column, Function: m.function.Name, Operator: operator,
 		Before: quote(before), After: quote(after), Source: quote(strings.TrimSpace(string(line))),
-		Start: m.offset(start), End: m.offset(end), Replacement: replacement,
+		Declaration: m.function.Line, Start: m.offset(start), End: m.offset(end), Replacement: replacement,
 	})
 }
 
@@ -168,18 +187,45 @@ func quote(text string) string {
 
 func (m *mutator) file(file *ast.File) {
 	for _, declaration := range file.Decls {
-		m.function = ""
-		if function, ok := declaration.(*ast.FuncDecl); ok {
-			m.function = function.Name.Name
-			if function.Recv != nil && len(function.Recv.List) == 1 {
-				m.function = "(" + m.text(function.Recv.List[0].Type) + ")." + m.function
+		m.function = function{File: m.name, Line: m.line(declaration)}
+		if declared, ok := declaration.(*ast.FuncDecl); ok {
+			m.function.Name = declared.Name.Name
+			if declared.Recv != nil && len(declared.Recv.List) == 1 {
+				m.function.Name = "(" + m.text(declared.Recv.List[0].Type) + ")." + m.function.Name
 			}
+		}
+		if m.codeChanged(declaration) {
+			m.functions = append(m.functions, m.function)
 		}
 		ast.Inspect(declaration, func(node ast.Node) bool {
 			m.node(node)
 			return true
 		})
 	}
+}
+
+func (m *mutator) line(node ast.Node) int {
+	return m.fset.PositionFor(node.Pos(), false).Line
+}
+
+// codeChanged tells whether a part of a statement starts on a changed line: in
+// a function, or in a function literal that a variable holds.
+func (m *mutator) codeChanged(declaration ast.Node) bool {
+	found := false
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		block, ok := node.(*ast.BlockStmt)
+		if !ok {
+			return !found
+		}
+		for _, statement := range block.List {
+			ast.Inspect(statement, func(part ast.Node) bool {
+				found = found || part != nil && m.changed[m.line(part)]
+				return !found
+			})
+		}
+		return false
+	})
+	return found
 }
 
 var swaps = map[token.Token]struct {

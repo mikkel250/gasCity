@@ -147,7 +147,13 @@ def sandbox(stdin, script, args, *, seconds, limit, scratch, memory, cpus):
 
 
 def tar_members(data):
-    """Yield (name, bytes) for the regular files of a tar the sandbox produced.
+    """Yield (name, bytes) for the regular files of a tar the sandbox produced."""
+    for name, body, _ in tar_files(data):
+        yield name, body
+
+
+def tar_files(data):
+    """Yield (name, bytes, whether it is executable) for the regular files of a tar the sandbox produced.
 
     Nothing is written to the host: the contents stay in memory.
     """
@@ -162,13 +168,19 @@ def tar_members(data):
                 # member may declare far more data than the archive holds.
                 if not plain or member.size > len(data) or any(part in ('', '.', '..') for part in parts):
                     raise Refused('unsupported_tree')
-                yield '/'.join(parts), archive.extractfile(member).read()
+                yield '/'.join(parts), archive.extractfile(member).read(), bool(member.mode & 0o100)
     except tarfile.TarError:
         raise Refused('infra_error') from None
 
 
 def extract(args):
     """Return the base and candidate trees as {path: bytes}, checked as the oracle checks them."""
+    (base, _), (candidate, _) = extract_files(args)
+    return base, candidate
+
+
+def extract_files(args):
+    """Return for the base and the candidate ({path: bytes}, the executable paths), checked as for `extract`."""
     try:
         bundle = open_regular(args.bundle)
     except (OSError, ValueError):
@@ -180,12 +192,15 @@ def extract(args):
         raise Refused(EXTRACT_FAILURES[status])
     if status:
         raise Refused('infra_error')
-    trees = {'base': {}, 'candidate': {}}
-    for name, body in tar_members(output):
+    trees = {'base': ({}, set()), 'candidate': ({}, set())}
+    for name, body, executable in tar_files(output):
         side, _, path = name.partition('/')
         if side not in trees or not path:
             raise Refused('infra_error')
-        trees[side][path] = body
+        files, executables = trees[side]
+        files[path] = body
+        if executable:
+            executables.add(path)
     return trees['base'], trees['candidate']
 
 
