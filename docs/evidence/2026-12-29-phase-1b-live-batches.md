@@ -31,7 +31,7 @@ The publisher's secret scan and integration run passed for run A. It wasn't run 
 
 ### Why run B failed
 
-Its `runBatch` splits the input itself instead of calling `readRecords`, and removes a CR from a final line that has no LF. R3 allows that only directly before an LF. I found this by reading the candidate against the public spec; nobody read the suite. Every worker test passed, because the plan tested R3 only through `readRecords`. The public fixture tests missed it too. The plan now has a `runBatch` case for it (C3.6) and says to call `readRecords`.
+Its `runBatch` splits the input itself instead of calling `readRecords`, and removes a CR from a final line that has no LF. R3 allows that only directly before an LF. I found this by reading the candidate against the public spec; nobody read the suite. Every worker test passed, because the plan tested R3 only through `readRecords`, and not with a CR on a final line without an LF. The public fixture tests missed it too. The plan now has a case for it in both beads (C2.3 and C3.6) and says to call `readRecords`. That version has not run live.
 
 So the factory's gates accept some wrong code when the tests are thin, and the external oracle caught it before publishing. One refusal in three runs is far too small a sample for a rate.
 
@@ -45,11 +45,11 @@ Luna draws on Cursor's third-party pool. Cursor's own pool was at 100% throughou
 | B | 99.44 (23:56) | 99.60 (00:20) | about 0.03 |
 | C, with its planner calls | 99.60 (00:20) | 99.78 (00:37) | at most 0.04 |
 
-The first reading for A was taken after its C1 red stage. For comparison, four worker launches on Auto had used about 7.7 points of the same pool earlier that day. `batch.py quota-snapshot` figures were not taken, so the two manifests (`batch.json`) hold `null` for quota and `compare` reports it as unavailable. No Cursor refusal happened, so behavior at an exhausted pool is still unobserved.
+The first reading for A was taken after its C1 red stage. For comparison, four worker launches on Auto had used about 7.7 points of the same pool earlier that day. `batch.py quota-snapshot` figures were not taken, so the manifests for A and B (`batch.json`) hold `null` for quota and `compare` reports it as unavailable. No Cursor refusal happened, so behavior at an exhausted pool is still unobserved.
 
 ## Comparison of A and B
 
-`batch.py compare`: no failed stage in either run and two attempts per bead (one red, one green), so stage pass rates show no variance. Its "5 wins" for A come from comparing wall time and mean nothing here. The only difference in outcome is the oracle's. These figures are provisional: one dependent chain, run twice.
+`batch.py compare`: no failed stage in either run and two attempts per bead (one red, one green), so stage pass rates show no variance. It also prints "5 wins" for A. That is one fact counted five times: there are no per-bead oracle verdicts, so B's failed batch oracle takes the credit from all five of its beads. Wall time is listed but never scored. These figures are provisional: one dependent chain, run twice.
 
 ## The runs that stopped first
 
@@ -60,7 +60,7 @@ The first reading for A was taken after its C1 red stage. For comparison, four w
 | `run-Chvg6KVZ` | `luna-pilot-v1` | C1 green | "Compare imports" became a `go list` test that no correct code could pass | [#121](https://github.com/mikkel250/gasCity/pull/121) |
 | `run-YacDm21b` | `luna-pilot-v1` | C1 green | "Invoke the CLI" became a `go run` test, and `go run` always exits 1 | [#121](https://github.com/mikkel250/gasCity/pull/121) |
 
-Every stop came from the plan, or from a test the plan led to, plus one missing tool. Red can't tell an impossible test from a good one, since both fail. What helped was criteria written as function calls with exact results. The gates, guard and formulas were unchanged between the stopped and the accepted Luna runs. Counting all seven batches, two failed attempts were spent at the stage where each stopped batch ended, and none anywhere else.
+Every stop came from the plan, or from a test the plan led to, plus one missing tool. Red can't tell an impossible test from a good one, since both fail. What helped was criteria written as function calls with exact results. Runs A to C used #121's plan or planner prompt. Its change to the test author's prompt is not in the installed image, so these runs say nothing about it. The gates, guard and formulas were unchanged between the stopped and the accepted Luna runs. Counting all seven batches, two failed attempts were spent at the stage where each stopped batch ended, and none anywhere else.
 
 ## The live planner
 

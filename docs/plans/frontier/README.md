@@ -9,7 +9,7 @@ December 22, 2026. Four designs take the factory from its current state to Phase
 | [gate-audit.md](gate-audit.md) | Reproduced false passes F1 to F14. Prompts S3 and A2 | What a gate must refuse |
 | [phase-2-design.md](phase-2-design.md) | Benchmark, experiments, reviewer, planner. Prompts P1 to P9 | Plan schema and Phase 2 |
 
-This file wins on order, dependencies and merge class. The [Haiku contingency plan](../2026-12-25-haiku-contingency.md) adds side work H1 to H6 and the restart script. Until Phase 1b acceptance, "Owner" merge class means host merge for the kinds of PR named in the [`AGENTS.md`](../../../AGENTS.md) temporary exception; W7, A2, S3 and the Compose snapshot change in W9 stay with the owner.
+This file wins on order, dependencies and merge class. The [Haiku contingency plan](../2026-12-25-haiku-contingency.md) adds side work H1 to H6 and the restart script. The temporary host-merge exception ended with Phase 1b acceptance on December 30, 2026, so "Owner" merge class means the owner again.
 
 ## Status
 
@@ -28,7 +28,7 @@ Updated December 30, 2026. Update this section in the PR that changes an item's 
 | 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. It has since [run live](../../evidence/2026-12-29-phase-1b-live-batches.md#the-live-planner) |
 | 13 (W8) | Merged in [PR #74](https://github.com/mikkel250/gasCity/pull/74): suite generator, qualification, `test-quality` and `public-checks`. The real held-out suite was generated and qualified on December 26; its [digest and result](../../evidence/2026-12-26-held-out-suite.md) go into the approved plan record when a plan is accepted |
 | 8 (Lane B slice 2) | Merged in [PR #88](https://github.com/mikkel250/gasCity/pull/88) |
-| 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). Catalog publishing stays refused until the owner creates the fork and a further PR records its ID |
+| 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). The Catalog fork is recorded in `infra/publisher/catalog.py`, and the publisher opened run A's PR (item 17) |
 | 11 (A2) | Host lineage verifier merged in [PR #89](https://github.com/mikkel250/gasCity/pull/89) |
 | 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
 | 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |

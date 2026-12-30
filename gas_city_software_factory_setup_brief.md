@@ -76,7 +76,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - **Installed:** [independent review](docs/evidence/2026-12-07-worker-guard/review.md) accepted the `command` + `formula cook` candidate. The [installation](docs/evidence/2026-12-08-worker-guard-package/suspended-installation.md) was verified while suspended on December 8. The runbook covers `gc session suspend`, abandoned `inflight`, and rollback. Agents may release dispatch within included allowance (`AGENTS.md`).
 
 ### 2.5 Not yet built or verified
-- Live multi-bead planner and dispatch, deterministic risk classifier, context packs, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
+- The Phase 2 reviewer has an offline runner and has never run on a real model. Replay of one step works offline and has not run live. Behavior when quota runs out mid-session is unobserved. The Phase 1b items are built ([results](#13-phases-and-exit-gates)).
 
 ### 2.6 Next action
 Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). The [current factory](FACTORY_SETUP.md) runs the batch image with `luna-pilot-v1`, installed on December 29, 2026. Phase 1b [closed](#13-phases-and-exit-gates) on December 30, 2026: a live batch passed every gate and the held-out oracle and ended at an open Catalog PR ([evidence](docs/evidence/2026-12-29-phase-1b-live-batches.md)). Phase 2 is next (§13). [Parallel work lanes](docs/plans/parallel-lanes.md) lists which ones can run at the same time and which must stay serial.
@@ -111,7 +111,7 @@ No profile may change these. Only the owner can, by explicit instruction.
 5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
 6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
 7. **The factory stops at an open PR.** No merge or push to `main`, no auto-merge. PR publishing runs outside the worker container so workers never hold push credentials. Low-risk auto-merge is Future and requires explicit owner approval of a documented policy based on measured escape/revert rates.
-8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms. *Temporary exception (owner, December 25, 2026): until Phase 1b acceptance, the host may merge gate, planner-check, guard, restart-script and factory-profile PRs under the conditions in `AGENTS.md`. Credentials, worker isolation, oracle access, the publisher and security scans are not covered.* *Standing exception (owner, December 28, 2026): the host may merge oracle runner and benchmark admission PRs under the oracle rule in `AGENTS.md`.*
+8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms. *Temporary exception (owner, December 25, 2026; ended with Phase 1b acceptance on December 30, 2026): until Phase 1b acceptance, the host may merge gate, planner-check, guard, restart-script and factory-profile PRs under the conditions in `AGENTS.md`. Credentials, worker isolation, oracle access, the publisher and security scans are not covered.* *Standing exception (owner, December 28, 2026): the host may merge oracle runner and benchmark admission PRs under the oracle rule in `AGENTS.md`.*
 9. **Hidden/held-out oracles live outside the worker container.** Workers must never have filesystem access to evaluation holdout tests.
 10. **No unapproved spend, provider, key, or subscription.** No silent model, harness, or skill-pack substitution. No model tier-up or fallback on quota, rate-limit, or unavailable-model errors. No `*-fast` or floating aliases. *Approved second profile (owner, December 25, 2026): `haiku-pilot-v1`, `claude-haiku-5-5` on the Claude subscription. The host may select it for new runs or batches under its [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules). Nothing switches inside a run, and nothing switches without a recorded profile name.*
 11. **Every run must record its profile name and config hash** read from versioned profile configuration (never hardcoded literals), with verification required at both launch and completion. Versioned profiles and completion verification are Phase 1a exit gates (§13).
@@ -149,7 +149,7 @@ Write this profile on paper during Phase 1b (do not run it) to confirm the schem
 |---|---|---|
 | Harness/model per role | `composer-2.5` everywhere | Strongest explicit slugs per role, other harnesses allowed |
 | Concurrency | 1 worker seat | Multi-worker up to conflict/rate limits (requires multi-seat guard) |
-| Attempts / escalation | Up to 3 attempts, no escalation | More attempts, escalate to stronger explicit slug on repeated failure |
+| Attempts / escalation | 2 attempts per batch stage, no escalation | More attempts, escalate to stronger explicit slug on repeated failure |
 | Review | One Composer reviewer (Phase 2) | Multi-persona/adversarial, async |
 | PRs | One per plan | Smaller, for faster human turnaround |
 | Stage implementations | Superpowers | Whatever wins comparisons |
@@ -310,7 +310,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
   4. Second profile (§4.4) written on paper and validated against the profile schema.
   5. Each gate passes its control, fails each critical-contract canary with the expected reason, and fails closed when it inspects nothing (§8).
 
-- **Result:** all five exit gates are met.
+- **Result:** the exit gates are met for the batch path. The old single-bead gate, which a batch does not use, still has known holes (gate 5).
 
   | Gate | Result | Evidence |
   | --- | --- | --- |
@@ -318,7 +318,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
   | 2. Stops at an open PR | Met. [gascity-catalog-pilot #1](https://github.com/mikkel250/gascity-catalog-pilot/pull/1), opened by the host publisher; `main` unchanged | [Live batches](docs/evidence/2026-12-29-phase-1b-live-batches.md) |
   | 3. Quota and variance | Met, provisionally. About 0.03% of Cursor's third-party pool per bead on `luna-pilot-v1`. A repeat of the same plan passed every gate but failed 1 of 24 oracle cases | [Quota](docs/evidence/2026-12-29-phase-1b-live-batches.md#quota) |
   | 4. Second profile on paper | Met. Rechecked against schema 2 | [Paper profile](docs/plans/phase-1b-paper-profile.md) |
-  | 5. Gate canaries | Met for the critical contracts: 184 closed cases pass on the installed image. 19 known gaps stay listed as open cases | [Canaries](docs/evidence/2026-12-23-gate-canaries.md) |
+  | 5. Gate canaries | Met for the gates a batch uses, which have no open case. **Not met for the single-bead `check-red` and `check-green`:** 14 known false passes stay open there, including a test that skips after red and a run that executes no test, so a single-bead pilot is only a smoke test of an installation. Five more open cases are in the batch rehearsal (4) and the secret scan (1) | [Installed image](docs/evidence/2026-12-29-phase-1b-live-batches.md#factory), [open cases](docs/evidence/2026-12-23-gate-canaries.md) |
 
   Every build-only item is built, and the live planner's own plan passed a batch (`run-vG1TiUCz`). Two weaknesses go into Phase 2: worker tests can miss a requirement that every gate then misses too, as the repeat run showed, and no gate can tell an impossible test from a good one.
 

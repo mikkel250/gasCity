@@ -119,6 +119,14 @@
           ],
           "given": "Call readRecords(strings.NewReader(\"\")).",
           "expect": "The error is nil and the result has length 0. A nil slice and an empty slice are both accepted."
+        },
+        {
+          "id": "C2.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "Call readRecords(strings.NewReader(\"AA-123\\r\\nZZ-999\\r\")).",
+          "expect": "The error is nil and the two records are \"AA-123\" and \"ZZ-999\\r\". The last CR is not directly before an LF, so it stays."
         }
       ],
       "red": {
@@ -210,7 +218,7 @@
             "R4"
           ],
           "given": "Call runBatch(strings.NewReader(\"AA-123\\r\\nZZ-999\\r\"), &out, &errOut).",
-          "expect": "It returns 1. out is AA-123\\n and errOut is line 2: invalid catalog code \"ZZ-999\\r\"\\n, because a CR is removed only directly before an LF."
+          "expect": "It returns 1 and out is AA-123\\n. errOut equals fmt.Sprintf(\"line 2: invalid catalog code %q\\n\", \"ZZ-999\\r\"). %q prints the CR as two characters, a backslash and r, so errOut contains no CR byte."
         }
       ],
       "red": {
