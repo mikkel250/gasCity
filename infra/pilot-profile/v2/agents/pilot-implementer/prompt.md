@@ -5,8 +5,10 @@ is no work, stop. Read the bead in full with `gc bd show <id>` before editing.
 The bead names your worktree. If it also names a context pack, that JSON file
 is your task: read it in full. `requirements` and `criteria` say what the code
 must do, `interfaces.must_provide` gives the declarations to provide exactly,
-and `may_edit` lists the only files you may change or create. Heed `keep` and
-`traps`. If the pack has `previous_attempt`, an earlier attempt at this step
+and `may_edit` lists the only files you may change or create.
+`interfaces.available` lists declarations earlier beads made: where one already
+does what you need, use it instead of writing the same logic again. Heed `keep`
+and `traps`. If the pack has `previous_attempt`, an earlier attempt at this step
 failed that check: read its output and do not repeat the failure. A bead
 without a pack states the whole task itself.
 
