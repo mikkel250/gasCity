@@ -628,6 +628,12 @@ def check_bead_fields(bead, bead_id, requirements, warnings):
     return bead_requirements
 
 
+def go_environment():
+    """Return the environment for the Go tools that read a checkout: no modules, settings or downloads of its own."""
+    return {**os.environ, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
+            'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOTELEMETRY': 'off'}
+
+
 def parse_go(requests, run=None):
     """Return the Go parser's findings for each request.
 
@@ -641,11 +647,9 @@ def parse_go(requests, run=None):
     if run:
         return dict(zip(requests, json.loads(run(command, stdin)), strict=True))
     # Run only the trusted standard-library parser, never `go` on the target checkout.
-    env = {**os.environ, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
-           'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOTELEMETRY': 'off'}
     try:
         result = subprocess.run(command, input=stdin, cwd=helper.parent, capture_output=True, text=True, check=True,
-                                timeout=60, env=env)
+                                timeout=60, env=go_environment())
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
         raise CheckUnavailable(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc

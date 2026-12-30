@@ -603,7 +603,7 @@ Risk flags stay informational. Path words alone will miss most `stockroom` risk,
 
 - **Role split.** The test author's `may_edit` holds `test_files`; the implementer's holds `files`. Both see the same criteria. The implementer also gets the accepted test files as excerpts.
 - **Whole requirements.** Include the exact text of each referenced requirement, not the planner's paraphrase.
-- **Interface check.** Before rendering, confirm that each consumed declaration exists at `parent_commit`. If not, stop with `interface_drift` and return to the planner. It is not a worker failure and does not use an attempt.
+- **Interface check.** Before rendering, confirm that each consumed name is declared at `parent_commit`, as the same kind, in a file that workers build. If not, stop with `interface_drift` and return to the planner. It is not a worker failure and does not use an attempt.
 - **Size.** At most 32 KiB. Drop `reads` excerpts last-listed first and name them in `omitted`. Never drop requirements, criteria, `keep` or interfaces. If those alone exceed the limit, the bead is too big and preflight fails.
 - **Retry.** Attempts after the first add the failed check identifier and at most 4 KiB of gate output. They never include the previous diff.
 - **Hash.** Record the pack hash in the bead and run manifest. The gate uses its own trusted copy of `may_edit`, not the bead text.
@@ -655,7 +655,8 @@ P1, P2 and P4–P8 are each one lane, one worktree and one PR. P3 produces priva
 **P4. Plan schema, preflight and pack renderer** (§5.4–5.6)
 
 > W1 already added schema 2 checks and a plain pack. Add what §5.4–5.6 still needs for multi-package work: Phase 2 bead limits, `reads` symbol checks, and pack rendering with code excerpts and interfaces from a Git commit. Outcome: identical inputs give identical bytes, and every excerpt and declaration is copied from that commit.
-> Accept when: each §5.5 rule has a passing control and a failing case with its expected reason; the renderer reports `interface_drift` when a dependency's declaration differs; size limits drop only excerpts and list them; and frozen plans for D1–D9 are written and pass preflight.
+> Accept when: each §5.5 rule has a passing control and a failing case with its expected reason; the renderer reports `interface_drift` when a consumed name is not declared, as the same kind, in a non-test file of its package that workers build, and otherwise copies the actual declaration, with the plan's text beside it if the two differ; size limits drop only excerpts and list them; and frozen plans for D1–D9 are written and pass preflight.
+> The renderer does not compare types. The bead judge decides them (`green:produces`), except for generic functions, types and methods, planned receivers in parentheses, generic embedded fields, the types of constants and variables planned without one, and structs planned without fields. For those the renderer only shows the difference.
 > Use Go's own parser for declarations, not regular expressions. Do not dispatch or write native beads. Do not change the W2 judging module; list any change it needs for `stockroom` plans in the PR for the owner.
 > Catalog plans and packs must stay byte-identical unless they use the new fields.
 > Scope: `infra/planner/`, `benchmark/dev/*/plan.json`, tests. Owner-merge PR, because the live gate already reads this format.

@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 
 from infra.planner import commit_packs, preflight
 
@@ -345,39 +346,111 @@ class CommitPacks(Case):
         self.assertEqual({key: pack[key] for key in plain}, plain)
         self.assertEqual(pack.keys() - plain.keys(), {'run_id', 'parent_commit', 'commands', 'excerpts', 'omitted'})
 
-    def test_interface_drift(self):
-        """Code that callers can use as planned is not drift. Declarations.CASES has the rule for each form."""
-        accepted = {
-            'other parameter names': COUNT.replace('(kind Kind, since int) (total int, err error)', '(k Kind, _ int) (int, error)'),
-            'another receiver name': COUNT.replace('(s *Store)', '(st *Store)').replace('s.seen', 'st.seen'),
-            'a value receiver': COUNT.replace('(s *Store)', '(s Store)'),
-            'more struct fields': COUNT.replace('\tKinds  int\n', '\tExtra  bool\n\tKinds  int\n'),
-            'fields that share a type': COUNT.replace('\tEvents int // all kinds\n\tKinds  int\n', '\tEvents, Kinds int\n'),
-        }
-        drifted = {
-            'a parameter type': (COUNT.replace('since int)', 'since int64)'), 'Count'),
-            'a result': (COUNT.replace('(total int, err error)', 'int').replace(', nil', ''), 'Count'),
-            'one more parameter': (COUNT.replace('since int)', 'since int, more ...int)'), 'Count'),
-            'a function, not a method': (COUNT.replace('(s *Store) Count', 'Count').replace('len(s.seen)', '0'),
-                                         "does not declare 'Store.Count'"),
-            'a missing field': (COUNT.replace('\tKinds  int\n', ''), 'Totals'),
-            'another field type': (COUNT.replace('\tKinds  int\n', '\tKinds  int64\n'), 'Totals'),
-            'another kind of type': (COUNT[:COUNT.index('type Totals')] + 'type Totals map[string]int\n', 'Totals'),
-            'a missing type': (COUNT[:COUNT.index('// Totals')], "does not declare 'Totals'"),
-        }
-        red, green = self.finish_first_bead()
-        for name, code in accepted.items():
-            with self.subTest(accepted=name):
+    def available(self, code, at=None):
+        """Return B2's interfaces when the package's new file holds this code."""
+        at = at or commit(self.repo, {'store/count.go': 'package store\n' + code})
+        return self.render('B2', 'test-author', at)[1]['interfaces']['available']
+
+    def test_a_consumed_name_that_is_not_declared_is_drift(self):
+        without_totals = COUNT[:COUNT.index('// Totals')]
+        red, _ = self.finish_first_bead()
+        for case, code, reason in (
+            ('no type', without_totals, "type 'Totals'"),
+            ('a function, not a type', without_totals + 'func Totals() {}\n', "type 'Totals'"),
+            ('a variable, not a type', without_totals + 'var Totals struct{ Events, Kinds int }\n', "type 'Totals'"),
+            ('a function, not a method', COUNT.replace('(s *Store) Count', 'Count'), "func 'Store.Count'"),
+            ('a method of another type', COUNT.replace('(s *Store)', '(s *Totals)'), "func 'Store.Count'"),
+            ('a variable of that name', COUNT.replace('func (s *Store) Count', 'var Count = func'), "func 'Store.Count'"),
+        ):
+            with self.subTest(case=case):
                 self.assertNotEqual(code, COUNT)
-                self.render('B2', 'test-author', commit(self.repo, {'store/count.go': 'package store\n' + code}))
-        for name, (code, reason) in drifted.items():
-            with self.subTest(drifted=name):
-                self.assertNotEqual(code, COUNT)
-                at = commit(self.repo, {'store/count.go': 'package store\n' + code})
-                self.refused(3, 'commit packs: interface_drift: B2: ', 'B2', 'test-author', at)
-                self.refused(3, reason, 'B2', 'test-author', at)
-        self.refused(3, "does not declare 'Store.Count' in a file that workers build, but B1 was to produce", 'B2',
-                     'test-author', red)
+                self.refused(3, f"commit packs: interface_drift: B2: package 'store' does not declare {reason} in a file that "
+                             'workers build, but B1 was to produce', 'B2', 'test-author',
+                             commit(self.repo, {'store/count.go': 'package store\n' + code}))
+        self.refused(3, "does not declare func 'Store.Count'", 'B2', 'test-author', red)
+
+    def consume(self, *declarations):
+        """Save a plan in which B2 consumes these declarations of B1, and return to the plan's base."""
+        items = [{'package': 'store', 'declaration': text} for text in declarations]
+        beads = two_beads()
+        beads[0].update(produces=items, red={'tests': ['TestCount'], 'missing_symbols': []})
+        beads[1].update(consumes=[{'from': 'B1', **item} for item in items], reads=[])
+        self.save(beads)
+        git(self.repo, 'checkout', '--quiet', self.base)
+
+    def test_constants_and_variables_are_not_interchangeable(self):
+        self.consume('const (\n\tOne = 1\n\tTwo = 2\n)', 'var Limit int')
+        found = self.available('const One = 1\n\nvar Limit int\n\nconst Two = 2\n')
+        self.assertEqual([(item['declaration'], item.get('planned_declaration')) for item in found], [
+            ('const One = 1', 'const (\n\tOne = 1\n\tTwo = 2\n)'), ('const Two = 2', 'const (\n\tOne = 1\n\tTwo = 2\n)'),
+            ('var Limit int', None)])
+        for code, reason in (('const One = 1\nvar Two = 2\nvar Limit int\n', "const 'Two'"),
+                             ('const One, Two, Limit = 1, 2, 3\n', "var 'Limit'")):
+            with self.subTest(code=code):
+                self.refused(3, f'does not declare {reason}', 'B2', 'test-author',
+                             commit(self.repo, {'store/count.go': 'package store\n' + code}))
+
+    def test_a_blank_name_in_a_consumed_group_need_not_be_declared(self):
+        self.consume('const (\n\t_ = 0\n\tOne = 1\n)')
+        item, = self.available('const One = 1\n')
+        self.assertEqual(item['declaration'], 'const One = 1')
+
+    def test_a_declaration_that_differs_is_shown_beside_the_plan(self):
+        """The bead judge decides types. The pack always copies the commit, and adds the plan's text if it differs."""
+        self.finish_first_bead()
+        for case, code, differs in (
+            ('as planned', COUNT, []),
+            ('comments and layout', COUNT.replace('\tEvents int // all kinds\n', '\t/* n */ Events   int\n\n\t// Kinds counts.\n')
+             .replace('(kind Kind, since int)', '(\n\tkind Kind, // one\n\n\tsince int,\n)'), []),
+            ('another body', COUNT.replace('len(s.seen)', 'func() int { return 0 }()'), []),
+            ('another parameter type', COUNT.replace('since int)', 'since int64)'), [COUNT_DECLARATION]),
+            ('another parameter name', COUNT.replace('since int)', 'after int)'), [COUNT_DECLARATION]),
+            ('a value receiver', COUNT.replace('(s *Store)', '(s Store)'), [COUNT_DECLARATION]),
+            ('one more field', COUNT.replace('\tKinds  int\n', '\tKinds  int\n\tMore   bool\n'), [TOTALS_DECLARATION]),
+            ('another kind of type', COUNT[:COUNT.index('type Totals')] + 'type Totals map[string]int\n', [TOTALS_DECLARATION]),
+            ('both', COUNT.replace('since int)', 'since int64)').replace('Kinds  int\n', 'Kinds  int8\n'),
+             [COUNT_DECLARATION, TOTALS_DECLARATION]),
+        ):
+            with self.subTest(case=case):
+                found = self.available(code)
+                self.assertEqual([item['planned_declaration'] for item in found if 'planned_declaration' in item], differs)
+                for item, start in zip(found, ('func ', 'type '), strict=True):
+                    self.assertTrue(item['declaration'].startswith(start))
+                    self.assertIn(item['declaration'], code)
+
+    def test_types_that_syntax_cannot_compare_are_shown_not_judged(self):
+        for planned, code in (
+            ('func F(x struct{ byte })', 'func F(x struct{ uint8 }) {}\n'),
+            ('type T struct {\n\tatomic.Pointer[int]\n\tsql.Null[int]\n}', 'type T struct {\n\tsql.Null[int]\n}\n'),
+            ('type T struct {\n\tPointer atomic.Pointer[int]\n}', 'type T struct {\n\tatomic.Pointer[int]\n}\n'),
+            ('var W error', 'import errors "container/list"\n\nvar W = errors.New()\n'),
+            ('func F[T any](x T) T', 'func F(x int) int { return x }\n'),
+        ):
+            with self.subTest(planned=planned):
+                self.consume(planned)
+                item, = self.available(code)
+                self.assertEqual(item['planned_declaration'], planned)
+                self.assertIn(item['declaration'], code)
+
+    def test_nested_code_takes_little_time(self):
+        """Without a limit, Go's printer needs from 20 seconds to minutes for each of these, and comparing types took as long."""
+        self.consume('var W = false', 'type T struct{ A int }')
+        for case, code in (
+            ('operators', 'var W = ' + '!' * 30000 + 'false\n\ntype T struct{ A int }\n'),
+            ('calls', 'var W = ' + 'f(' * 10000 + '1' + ')' * 10000 + '\n\ntype T struct{ A int }\n'),
+            ('literals', 'var W = ' + 'func() { _ = ' * 1200 + '1' + ' }' * 1200 + '\n\ntype T struct{ A int }\n'),
+            ('structs', 'var W = false\n\ntype T ' + 'struct{ A ' * 2000 + 'int' + ' }' * 2000 + '\n'),
+            ('below the limit', 'var W = ' + 'func() { _ = ' * 250 + '1' + ' }' * 250 + '\n\ntype T struct{ A int }\n'),
+        ):
+            with self.subTest(case=case):
+                source = commit_packs.CommitSource(self.repo, commit_packs.commit_blobs(self.repo, commit(
+                    self.repo, {'store/count.go': 'package store\n\n' + code})))
+                started = time.monotonic()
+                found = commit_packs.available_interfaces(json.loads(self.plan.read_text())['beads'][1], source)
+                self.assertLess(time.monotonic() - started, 10)
+                self.assertEqual([len(item['declaration']) > 1000 for item in found],
+                                 ['planned_declaration' in item for item in found])
+                self.assertTrue(any('planned_declaration' in item for item in found))
 
     def test_only_files_that_workers_build_provide_a_declaration(self):
         for path, header in (
@@ -385,50 +458,56 @@ class CommitPacks(Case):
             ('store/_count.go', 'package store\n'),
             ('store/count_windows.go', 'package store\n'),
             ('store/count_arm64.go', 'package store\n'),
+            ('store/count_amd64.go', 'package store\n'),
             ('store/count.go', '//go:build ignore\n\npackage store\n'),
             ('store/count.go', '//go:build cgo\n\npackage store\n'),
+            ('store/count.go', '//go:build !linux\n\npackage store\n'),
+            ('store/count.go', 'package store\n\nimport "C"\n'),
+            ('store/count.go', '//go:build !amd64.v1 && !arm64.v8.0\n\npackage store\n'),
+            ('store/count.go', '//go:build amd64.v2 || arm64.v8.1\n\npackage store\n'),
+            ('store/count.go', 'package documentation\n'),
             ('other/count.go', 'package store\n'),
         ):
             with self.subTest(path=path, header=header):
                 git(self.repo, 'checkout', '--quiet', self.base)
-                self.refused(3, "does not declare 'Store.Count' in a file that workers build", 'B2', 'test-author',
+                self.refused(3, "does not declare func 'Store.Count' in a file that workers build", 'B2', 'test-author',
                              commit(self.repo, {path: header + COUNT}))
+        for header in ('//go:build linux && !cgo && go1.27', '//go:build amd64.v1 || arm64.v8.0', '//go:build !windows'):
+            with self.subTest(header=header):
+                git(self.repo, 'checkout', '--quiet', self.base)
+                self.assertEqual(len(self.available('', commit(self.repo, {
+                    'store/count.go': f'{header}\n\npackage store\n{COUNT}'}))), 2)
         _, green = self.finish_first_bead()
-        # Go never compiles the first file, and the second, a generator, belongs to another package.
-        _, pack = self.render('B2', 'test-author', commit(self.repo, {
+        # Go never compiles the first file here, the second, a generator, belongs to another package, and the third
+        # is for another platform, whatever it declares.
+        found = self.available('', commit(self.repo, {
             'store/_old.go': 'package store\n\ntype Totals int\n',
-            'store/gen.go': '//go:build ignore\n\npackage main\n\ntype Totals int\n\nfunc main() {}\n'}))
-        self.assertEqual([item['path'] for item in pack['interfaces']['available']], ['store/count.go'] * 2)
+            'store/gen.go': '//go:build ignore\n\npackage main\n\ntype Totals int\n\nfunc main() {}\n',
+            'store/count_windows.go': 'package store\n\ntype Totals int\n'}))
+        self.assertEqual([item['path'] for item in found], ['store/count.go'] * 2)
         git(self.repo, 'checkout', '--quiet', green)
         self.refused(2, "directory 'store' has files of several packages: other, store", 'B2', 'test-author',
                      commit(self.repo, {'store/other.go': 'package other\n'}))
-        git(self.repo, 'checkout', '--quiet', green)
-        self.refused(2, "cannot parse 'store/broken.go'", 'B2', 'test-author',
-                     commit(self.repo, {'store/broken.go': 'package store\n\nfunc (\n'}))
+        for broken in ('package store\n\nfunc (\n', 'not Go\n'):
+            with self.subTest(broken=broken):
+                git(self.repo, 'checkout', '--quiet', green)
+                self.refused(2, "cannot parse 'store/broken.go'", 'B2', 'test-author',
+                             commit(self.repo, {'store/broken.go': broken}))
 
-    def test_a_declaration_that_depends_on_the_platform_is_drift(self):
-        def on(platform, code):
-            return f'//go:build {platform}\n\npackage store\n{code}'
-        same = commit(self.repo, {'store/count.go': on('linux', COUNT), 'store/count_other.go': on('!linux', COUNT)})
-        _, pack = self.render('B2', 'test-author', same)
-        self.assertEqual([item['path'] for item in pack['interfaces']['available']], ['store/count.go'] * 2)
-        self.refused(3, 'Workers do not build that file, so the answer depends on the platform', 'B2', 'test-author',
-                     commit(self.repo, {'store/count_other.go': on('!linux', COUNT.replace('since int', 'since int8'))}))
-        # Each declaration counts, however the files group the names.
-        git(self.repo, 'checkout', '--quiet', self.base)
-        beads = two_beads()
-        item = {'package': 'store', 'declaration': 'const (\n\tOne = 1\n\tTwo = 2\n)'}
-        beads[0].update(produces=[item], red={'tests': ['TestCount'], 'missing_symbols': ['One']})
-        beads[1].update(consumes=[{'from': 'B1', **item}], reads=[])
-        self.save(beads)
-        for one, status in (('1', 0), ('0', 3)):
-            for split, grouped in (('linux', 'windows'), ('windows', 'linux')):
-                with self.subTest(one=one, split=split):
-                    at = commit(self.repo, {
-                        'store/a.go': on(split, f'const One = {one}\n'), 'store/c.go': on(split, 'const Two = 2\n'),
-                        'store/b.go': on(grouped, 'const (\n\tOne = 1\n\tTwo = 2\n)\n')})
-                    done, _ = self.run_render('B2', 'test-author', at)
-                    self.assertEqual(done.returncode, status, done.stderr)
+    def test_neither_the_module_nor_the_environment_picks_the_files(self):
+        _, green = self.finish_first_bead()
+        data, _ = self.render('B2', 'test-author', green)
+        # Each of these files is built only if one of the settings below gets through.
+        write(self.repo, {f'store/{name}.go': f'//go:build {tag}\n\npackage store\n' for name, tag in (
+            ('foreign', 'cgo'), ('feature', 'amd64.v2 || arm64.v8.1'), ('tagged', 'mine'), ('system', 'windows'))})
+        settings = {'GOOS': 'windows', 'GOARCH': 'arm', 'CGO_ENABLED': '1', 'GOFLAGS': '-tags=mine', 'GOARM64': 'v9.0',
+                    'GOAMD64': 'v3', 'GOEXPERIMENT': 'nosuch'}
+        with unittest.mock.patch.dict(os.environ, settings):
+            self.assertEqual(commit_packs.worker_files(self.repo / 'store'), {'store.go', 'count.go'})
+        git(self.repo, 'clean', '--quiet', '--force')
+        # Go would refuse to work in a module for a later version.
+        self.assertEqual(self.render('B2', 'test-author', commit(self.repo, {
+            'go.mod': FILES['go.mod'].replace('go 1.27.3', 'go 1.999')}))[1]['interfaces'], json.loads(data)['interfaces'])
 
     def test_a_read_that_left_the_commit_is_drift(self):
         _, green = self.finish_first_bead()
@@ -473,7 +552,7 @@ class CommitPacks(Case):
         git(self.repo, 'checkout', '--quiet', green)
         git(self.repo, 'mv', 'store', 'moved')
         git(self.repo, 'mv', 'moved', 'Store')
-        self.refused(3, "package 'store' does not declare 'Store.Count'", 'B2', 'test-author', commit(self.repo, {}))
+        self.refused(3, "package 'store' does not declare func 'Store.Count'", 'B2', 'test-author', commit(self.repo, {}))
 
     def test_go_syntax_that_a_text_search_would_misread(self):
         tricky = STORE.replace('// Store is the state.\n', '''\
@@ -580,99 +659,7 @@ func (s *Store) Add() {}
         self.assertEqual((done.returncode, output.read_text()), (2, 'mine'))
 
 
-class Declarations(Case):
-    # The planned declaration, what the commit declares, whether that matches, and whether it passes the check of
-    # produced declarations in the bead judge.
-    CASES = (
-        ('func A(f func(a, b int) error)', 'func A(g func(int, int) error)', True, True),
-        ('func A(f func(a, b int) error)', 'func A(g func(int) error)', False, False),
-        ('func A(x any, b []byte)', 'func A(x interface{}, b []uint8)', True, True),
-        ('func A(xs ...int)', 'func A(xs []int)', False, False),
-        ('func A(c chan<- int)', 'func A(c chan int)', False, False),
-        ('func A() int', 'func A() (n int)', True, True),
-        ('func (e *E) Get() int', 'func (x E) Get() int', True, True),
-        ('func (e E) Get() int', 'func (e *E) Get() int', False, False),
-        ('type T interface { M(a int); N() }', 'type T interface {\n\tN()\n\tM(int) // m\n}', True, True),
-        ('type T interface { M(a int) }', 'type T interface { M(int); N() }', False, False),
-        ('type T struct { A, B int }', 'type T struct { B int; c bool; A int }', True, True),
-        ('type T struct { A int }', 'type T struct { A int64 }', False, False),
-        ('type T struct { A int }', 'type T struct { A int `json:"a"` }', True, True),
-        ('type T struct { E E }', 'type T struct { E }', True, True),
-        ('type T struct { *E }', 'type T struct { E }', False, False),
-        ('type T struct { _ int; A int }', 'type T struct { A int }', True, True),
-        ('const (A K = iota; B; C)', 'const (\n\tA K = iota\n\tB\n\tC\n)', True, True),
-        ('const W = 4', 'const (\n\tZ = iota\n\tW = 4\n)', True, True),
-        ('const W = 4', 'var W = 4', False, False),
-        ('var W int', 'var W int = 3', True, True),
-        ('var W int', 'var W = -3', True, True),
-        ('var W int', 'var W int64', False, False),
-        ('var W rune', "var W = 'x'", True, True),
-        ('var W = 4', 'var W = 5', True, True),
-        ('var W error', 'var W = errors.New("w")', True, True),
-        ('var W = first(xs...)', 'var W = first(xs...)', True, True),
-        ('func F[T any](x T) T', 'func F[T any](y T) T', True, True),
-        # The judge doesn't compare these, but a caller can see the difference.
-        ('func F[T any](x T) T', 'func F[T comparable](y T) T', False, True),
-        ('const (A K = iota; B; C)', 'const (\n\tA K = iota\n\tC\n\tB\n)', False, True),
-        ('const W = 4', 'const W = 5', False, True),
-        ('type T = int', 'type T int', False, True),
-        ('type T struct { A int `json:"a"` }', 'type T struct { A int }', False, True),
-        ('type T struct { E }', 'type T struct { E E }', False, True),
-        ('var W = 4', 'var W = "x"', False, True),
-        ('var W = first(xs...)', 'var W = first(xs)', False, True),
-        # Only a type checker could show that these are as planned.
-        ('var W int', 'var W = first(xs...)', False, True),
-        ('type T [4]int', 'type T [1 + 3]int', False, True),
-        ('type T struct { A int }', 'type T S', False, True),
-    )
-    SUPPORT = '''package p
-
-type (
-	E struct{ V int }
-	K int
-	S struct{ A int }
-)
-
-var xs []int
-
-func first[T any](xs ...T) T { return xs[0] }
-'''
-
-    def test_matches(self):
-        results = preflight.parse_go({number: {'Declaration': plan, 'Found': found}
-                                      for number, (plan, found, *_) in enumerate(self.CASES)})
-        for number, (plan, found, expected, _) in enumerate(self.CASES):
-            with self.subTest(plan=plan, found=found):
-                self.assertNotIn('error', results[number])
-                self.assertEqual(set(results[number]['symbols']) - {'_'} <= set(results[number].get('matches', ())), expected)
-
-    def test_nothing_matches_that_the_bead_judge_refuses(self):
-        """Compile the judge's own check of each planned declaration beside what the commit declares."""
-        write(self.work, {'go.mod': 'module example.invalid/m\n\ngo 1.27\n'})
-        environment = {**os.environ, 'GOENV': 'off', 'GOWORK': 'off', 'GOFLAGS': '', 'GOPROXY': 'off', 'GOTOOLCHAIN': 'local'}
-        for number, (plan, found, *_) in enumerate(self.CASES):
-            code = 'package p\n' + 'import "errors"\n' * ('errors.' in found) + found + ' { panic(0) }' * found.startswith('func')
-            check = subprocess.run(['go', 'run', str(ROOT / 'infra/bead_judge/gosource.go'), 'contract'], check=True, text=True,
-                                   capture_output=True, input=json.dumps({'package': 'p', 'declarations': [plan], 'sources': [code]}))
-            write(self.work, {f'c{number}/support.go': self.SUPPORT, f'c{number}/code.go': code + '\n',
-                              f'c{number}/contract.go': json.loads(check.stdout)})
-        built = subprocess.run(['go', 'build', './...'], cwd=self.work, env=environment, capture_output=True, text=True)
-        refused = {line.rpartition('/')[2] for line in built.stderr.splitlines() if line.startswith('# ')}
-        for number, (plan, found, matches, accepted) in enumerate(self.CASES):
-            with self.subTest(plan=plan, found=found):
-                self.assertEqual(f'c{number}' not in refused, accepted, built.stderr)
-                self.assertTrue(accepted or not matches)
-
-    def test_nested_types_take_little_work(self):
-        nested = 'int'
-        for _ in range(60):
-            nested = f'func(a, b {nested})'
-        started = time.monotonic()
-        result = preflight.parse_go({0: {'Declaration': 'type T struct { A int }',
-                                         'Found': f'type T struct {{ A int; f {nested} }}'}})[0]
-        self.assertEqual(result['matches'], ['T'])
-        self.assertLess(time.monotonic() - started, 30)
-
+class Parser(Case):
     def test_the_parser_stops_with_the_process_that_started_it(self):
         binary = self.work / 'go_symbols'
         subprocess.run(['go', 'build', '-o', str(binary), 'go_symbols.go'], cwd=PLANNER, check=True,

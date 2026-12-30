@@ -5,10 +5,12 @@ Run it just before the role starts, because a later bead must see the code its d
 """
 
 import argparse
+from bisect import bisect_right
 import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
@@ -25,10 +27,15 @@ else:
 ROLES = ('test-author', 'implementer')
 COMMANDS = ['go test ./...']
 INTERFACE_DRIFT_STATUS = 3
+# Go's printer can take minutes on nested code of the size a worker may commit, and well under a second on this much.
+PRINT_LIMIT_BYTES = 4096
+# Workers build for Linux without cgo, on either processor. An empty value is Go's default.
+WORKER_BUILDS = [{'GOOS': 'linux', 'GOARCH': processor, 'CGO_ENABLED': '0', 'GOAMD64': '', 'GOARM64': '', 'GOEXPERIMENT': ''}
+                 for processor in ('amd64', 'arm64')]
 
 
 class InterfaceDrift(Exception):
-    """The commit lacks a declaration the plan relies on, or declares it differently.
+    """The commit lacks something the plan relies on, in the files that workers build.
 
     The plan no longer fits the code, so the bead goes back to the planner. No worker failed.
     """
@@ -40,6 +47,22 @@ def commit_blobs(repo, commit):
     return {path: meta.split(' ')[2] for meta, _, path in (entry.partition('\t') for entry in entries if entry)}
 
 
+def worker_files(directory):
+    """Return the names of the directory's non-test Go files that Go includes in all of WORKER_BUILDS."""
+    # -find only reads the files in the directory, and no go.mod. It compiles nothing and looks up no import.
+    command = ['go', 'list', '-find', '-e', '-json=GoFiles', '.']
+    included = []
+    for build in WORKER_BUILDS:
+        try:
+            done = subprocess.run(command, cwd=directory, env={**preflight.go_environment(), **build}, capture_output=True,
+                                  check=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            detail = exc.stderr.decode('utf-8', 'replace').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
+            raise preflight.CheckUnavailable(f'go list unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
+        included.append(set(json.loads(done.stdout).get('GoFiles', ())))
+    return set.intersection(*included)
+
+
 class CommitSource:
     """The files of one exported commit. Every text it returns is a copy of a file's own bytes."""
 
@@ -47,6 +70,7 @@ class CommitSource:
         self.export = export
         self.blobs = blobs
         self.parsed = {}
+        self.packages = {}
 
     def exists(self, path):
         # The host's file system may ignore case, but the commit doesn't.
@@ -62,18 +86,18 @@ class CommitSource:
             raise ValueError(f'cannot copy {path!r} into a pack: it is not UTF-8 text') from None
 
     def package_files(self, directory):
-        """Return the non-test files of the directory's Go package: those that workers build, and the others.
-
-        The others are for another platform or have a build tag that nobody sets.
-        """
-        paths = sorted(path for path in self.blobs if Path(path).parent.as_posix() == directory and path.endswith('.go')
-                       and not path.endswith('_test.go') and not preflight.go_ignores_path(path))
-        self.parse(paths)
-        built = [path for path in paths if self.parsed[path].get('built')]
-        names = {self.parsed[path]['package'] for path in built}
-        if len(names) > 1:
-            raise ValueError(f'directory {directory!r} has files of several packages: {", ".join(sorted(names))}')
-        return built, [path for path in paths if path not in built and self.parsed[path]['package'] in names]
+        """Return the paths of the non-test files that workers build of the directory's Go package."""
+        if directory not in self.packages:
+            # Look for the directory in the commit first, because the host may find it under another spelling.
+            exists = any(Path(path).parent.as_posix() == directory for path in self.blobs)
+            names = sorted(worker_files(self.export / directory)) if exists else []
+            paths = [(Path(directory) / name).as_posix() for name in names]
+            self.parse(paths)
+            packages = {self.parsed[path]['package'] for path in paths}
+            if len(packages) > 1:
+                raise ValueError(f'directory {directory!r} has files of several packages: {", ".join(sorted(packages))}')
+            self.packages[directory] = paths
+        return self.packages[directory]
 
     def parse(self, paths):
         requests = {path: {'Path': str(self.export / path), 'Sources': True}
@@ -100,39 +124,36 @@ class CommitSource:
 
 
 def available_interfaces(bead, source):
-    """Return what the commit declares for each consumed declaration, or raise InterfaceDrift."""
+    """Return what the commit declares for each consumed name, or raise InterfaceDrift if it declares no such name.
+
+    Whether a type is as planned is not decided here: the bead judge did that when it accepted the producing
+    commit (green:produces), apart from the forms the README lists. Where the text differs from the plan's, the
+    pack shows both.
+    """
     consumed = bead['consumes']
-    names = preflight.parse_go({item['declaration']: {'Declaration': item['declaration']} for item in consumed})
-    checks, places = {}, {}
+    plans = preflight.parse_go({number: {'Declaration': item['declaration'], 'Print': True}
+                                for number, item in enumerate(consumed)})
+    available, copies = [], {}
     for number, item in enumerate(consumed):
-        symbols = [name for name in names[item['declaration']]['symbols'] if not preflight.is_repeatable_go_name(name)]
-        for built, paths in zip((True, False), source.package_files(item['package'])):
-            found = [place for path in paths for place in source.declarations(path)
-                     if not set(symbols).isdisjoint(place[1]['symbols'])]
-            declared = {name for _, place in found for name in place['symbols']}
-            if built and (missing := [name for name in symbols if name not in declared]):
-                raise InterfaceDrift(f'{bead["id"]}: package {item["package"]!r} does not declare {missing[0]!r} in a file that '
-                                     f'workers build, but {item["from"]} was to produce {item["declaration"]!r}')
-            for path, place in found:
-                key = number, built, path, place['start']
-                places[key] = place, {name for name in symbols if name in place['symbols']}
-                checks[key] = {'Declaration': item['declaration'], 'Found': source.declaration(path, place)}
-    available = []
-    for key, result in preflight.parse_go(checks).items():
-        (number, built, path, _), (place, symbols), item = key, places[key], consumed[key[0]]
-        declaration = source.declaration(path, place)
-        if error := result.get('error'):
-            raise ValueError(f'{bead["id"]}: cannot compare {declaration!r} in {path!r} with the plan: {error}')
-        if not symbols <= set(result.get('matches', ())):
-            raise InterfaceDrift(
-                f'{bead["id"]}: {path!r} declares {declaration!r}, which its syntax does not show to be as planned: '
-                f'{item["from"]} was to produce {item["declaration"]!r}'
-                + ('' if built else '. Workers do not build that file, so the answer depends on the platform'))
-        if built:
+        kind = plans[number]['kind']
+        names = {name for name in plans[number]['symbols'] if not preflight.is_repeatable_go_name(name)}
+        found = [(path, place) for built in source.package_files(item['package']) for path, place in source.declarations(built)
+                 if place['kind'] == kind and not names.isdisjoint(place['symbols'])]
+        if missing := names.difference(*(place['symbols'] for _, place in found)):
+            raise InterfaceDrift(f'{bead["id"]}: package {item["package"]!r} does not declare {kind} {min(missing)!r} in a file '
+                                 f'that workers build, but {item["from"]} was to produce {item["declaration"]!r}')
+        for path, place in found:
+            declaration = source.declaration(path, place)
+            if len(declaration.encode('utf-8')) <= PRINT_LIMIT_BYTES:
+                copies[len(available), number] = {'Declaration': declaration, 'Print': True}
             available.append({
                 'from': item['from'], 'package': item['package'], 'path': path,
                 'lines': f'{source.line(path, place["start"])}-{source.line(path, place["end"] - 1)}',
-                'blob': source.blobs[path], 'declaration': declaration})
+                'blob': source.blobs[path], 'declaration': declaration,
+                'planned_declaration': item['declaration']})
+    for (index, number), copy in preflight.parse_go(copies).items():
+        if copy.get('printed') == plans[number]['printed']:
+            del available[index]['planned_declaration']
     return available
 
 
@@ -160,8 +181,8 @@ def read_excerpts(bead, source):
         if not path.endswith('_test.go'):
             # The plan can't know which file of the package an earlier bead's declaration went to. Its tests
             # do go to the files that the plan names.
-            built, others = source.package_files(Path(path).parent.as_posix())
-            if not candidates or path in built + others:
+            built = source.package_files(Path(path).parent.as_posix())
+            if not candidates or path in built:
                 candidates += [other for other in built if other != path]
         for symbol in read['symbols']:
             for candidate in candidates:
@@ -190,14 +211,16 @@ def test_excerpts(bead, source):
 
 def fit_pack(pack, excerpts):
     """Return the pack's bytes with as many leading excerpts as fit, naming the others in `omitted`."""
-    for count in range(len(excerpts), -1, -1):
+    def fill(count):
         omitted = [f'{item["path"]}: {item["symbol"] or "whole file"}' for item in excerpts[count:]]
-        data = (json.dumps({**pack, 'excerpts': excerpts[:count], 'omitted': omitted}, indent=2, sort_keys=True)
-                + '\n').encode('utf-8')
-        if len(data) <= PACK_LIMIT_BYTES:
-            return data, omitted
-    raise ValueError(f'{pack["bead_id"]}: {pack["role"]} context pack exceeds 32 KiB without excerpts '
-                     f'({len(data)} bytes); the bead is too big')
+        return (json.dumps({**pack, 'excerpts': excerpts[:count], 'omitted': omitted}, indent=2, sort_keys=True)
+                + '\n').encode('utf-8'), omitted
+    # An excerpt always takes more room than its name, so the size only grows with the count.
+    fitting = bisect_right(range(len(excerpts) + 1), PACK_LIMIT_BYTES, key=lambda count: len(fill(count)[0]))
+    if not fitting:
+        raise ValueError(f'{pack["bead_id"]}: {pack["role"]} context pack exceeds 32 KiB without excerpts '
+                         f'({len(fill(0)[0])} bytes); the bead is too big')
+    return fill(fitting - 1)
 
 
 def commit_pack(plan, plain_packs, bead_id, role, run_id, commit, source):
