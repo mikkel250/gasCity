@@ -544,14 +544,15 @@ class CommitPacks(Case):
 
     def test_go_is_named_without_links(self):
         # A link such as /proc/self/cwd names another directory once the command runs elsewhere.
-        real, link = self.work / 'real', self.work / 'link'
+        # Go gets a fixed PATH, so nothing in the host's PATH can lead back into the commit.
+        real, link = self.work / 'real:bin', self.work / 'link'
         real.mkdir()
         (real / 'go').write_text('#!/bin/sh\n', encoding='utf-8')
         (real / 'go').chmod(0o755)
         link.symlink_to(real)
         with unittest.mock.patch.dict(os.environ, PATH=str(link)):
             go, env = preflight.go_tool()
-        self.assertEqual((go, env['PATH']), (os.path.realpath(real / 'go'), os.path.realpath(real)))
+        self.assertEqual((go, env['PATH']), (os.path.realpath(real / 'go'), '/usr/bin:/bin'))
 
     def test_a_directory_that_go_test_skips_provides_nothing(self):
         directories = ('.', 'store', 'a/deep/er', '_a', '.a', 'a/_b/c', 'a/.b', 'testdata', 'a/testdata/b', 'vendor', 'vendor/b',

@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -636,18 +635,18 @@ def go_tool():
 
     Neither depends on the directory it runs in, which may hold a commit's files, nor on the host's Go settings.
     """
-    # Resolve links now: one such as /proc/self/cwd would name another directory once the command runs elsewhere.
-    search = os.pathsep.join(os.path.realpath(entry) for entry in os.environ.get('PATH', os.defpath).split(os.pathsep)
-                             if os.path.isabs(entry))
-    go = shutil.which('go', path=search)
+    # Try one directory at a time, by its real path: a link such as /proc/self/cwd would name another
+    # directory once the command runs elsewhere, and a joined PATH would split at a colon in a name.
+    tools = (os.path.realpath(os.path.join(entry, 'go')) for entry in os.environ.get('PATH', os.defpath).split(os.pathsep)
+             if os.path.isabs(entry))
+    go = next((tool for tool in tools if os.path.isfile(tool) and os.access(tool, os.X_OK)), None)
     if not go:
         raise CheckUnavailable('Go syntax checker unavailable: no go command in an absolute PATH directory')
-    go = os.path.realpath(go)
     # Go needs only the places of its cache and temporary files.
     places = {name: os.environ[name] for name in ('HOME', 'XDG_CACHE_HOME', 'GOCACHE', 'TMPDIR')
               if os.path.isabs(os.environ.get(name, ''))}
     # An empty value is Go's default.
-    return go, {**places, 'PATH': search, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
+    return go, {**places, 'PATH': '/usr/bin:/bin', 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
                 'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOEXPERIMENT': '', 'GOFIPS140': 'off'}
 
 
