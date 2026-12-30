@@ -14,7 +14,12 @@ SEED_FILES = ('go.mod', 'main.go', 'main_test.go')
 FIXTURE_TESTS = {f'catalog_c{n}_test.go': HERE / f'c{n}' / f'catalog_c{n}_test.go.fixture'
                  for n in range(2, 7)}
 
-HELP_CALL = r'os.Stdout.WriteString("usage: catalog-check CODE\n       catalog-check --batch\n")'
+# The C5 and C6 fixtures dispatch in main() through os.Args, but plans ask tests to call run(),
+# so the reference dispatches there. As a program it behaves as the fixtures do.
+RUN = 'func run(args []string, out, errOut io.Writer) int {\n'
+HELP_CALL = r'io.WriteString(out, "usage: catalog-check CODE\n       catalog-check --batch\n")'
+DISPATCH = ('\tif len(args) == 1 && args[0] == "--help" {\n\t\t' + HELP_CALL + '\n\t\treturn 0\n\t}\n'
+            '\tif len(args) == 1 && args[0] == "--batch" {\n\t\treturn runBatch(os.Stdin, out, errOut)\n\t}\n')
 STDOUT_WRITE = 'if _, err := fmt.Fprintln(stdout, record); err != nil {\n\t\t\t\treturn 1\n\t\t\t}'
 STDERR_WRITE = ('if _, err := fmt.Fprintf(stderr, "line %d: invalid catalog code %q\\n", i+1, record); '
                 'err != nil {\n\t\t\treturn 1\n\t\t}')
@@ -45,26 +50,26 @@ FAULTS = {
                                ('batch.go', '\treturn status\n', '\tfmt.Fprint(stdout, output)\n\treturn status\n')), True),
     'batch-empty-is-error': ((('batch.go', 'status := 0',
                                'if len(records) == 0 {\n\t\treturn 1\n\t}\n\tstatus := 0'),), True),
-    'batch-exit-ignored': ((('main.go', 'os.Exit(runBatch(os.Stdin, os.Stdout, os.Stderr))',
-                             'runBatch(os.Stdin, os.Stdout, os.Stderr)\n\t\treturn'),), True),
-    'batch-accepts-extra-args': ((('main.go', 'len(os.Args) == 2 && os.Args[1] == "--batch"',
-                                   'len(os.Args) > 1 && os.Args[1] == "--batch"'),), True),
-    'batch-flag-ignores-case': ((STRINGS_IMPORT, ('main.go', 'os.Args[1] == "--batch"',
-                                                  'strings.EqualFold(os.Args[1], "--batch")')), True),
-    'batch-flag-prefix': ((STRINGS_IMPORT, ('main.go', 'os.Args[1] == "--batch"',
-                                            'strings.HasPrefix(os.Args[1], "--batch")')), True),
-    'help-accepts-extra-args': ((('main.go', 'len(os.Args) == 2 && os.Args[1] == "--help"',
-                                  'len(os.Args) > 1 && os.Args[1] == "--help"'),), True),
-    'help-flag-ignores-case': ((STRINGS_IMPORT, ('main.go', 'os.Args[1] == "--help"',
-                                                 'strings.EqualFold(os.Args[1], "--help")')), True),
-    'help-aliases': ((('main.go', 'os.Args[1] == "--help"',
-                       '(os.Args[1] == "--help" || os.Args[1] == "-h" || os.Args[1] == "-help" || os.Args[1] == "help")'),),
+    'batch-exit-ignored': ((('main.go', 'return runBatch(os.Stdin, out, errOut)',
+                             'runBatch(os.Stdin, out, errOut)\n\t\treturn 0'),), True),
+    'batch-accepts-extra-args': ((('main.go', 'len(args) == 1 && args[0] == "--batch"',
+                                   'len(args) > 0 && args[0] == "--batch"'),), True),
+    'batch-flag-ignores-case': ((STRINGS_IMPORT, ('main.go', 'args[0] == "--batch"',
+                                                  'strings.EqualFold(args[0], "--batch")')), True),
+    'batch-flag-prefix': ((STRINGS_IMPORT, ('main.go', 'args[0] == "--batch"',
+                                            'strings.HasPrefix(args[0], "--batch")')), True),
+    'help-accepts-extra-args': ((('main.go', 'len(args) == 1 && args[0] == "--help"',
+                                  'len(args) > 0 && args[0] == "--help"'),), True),
+    'help-flag-ignores-case': ((STRINGS_IMPORT, ('main.go', 'args[0] == "--help"',
+                                                 'strings.EqualFold(args[0], "--help")')), True),
+    'help-aliases': ((('main.go', 'args[0] == "--help"',
+                       '(args[0] == "--help" || args[0] == "-h" || args[0] == "-help" || args[0] == "help")'),),
                      True),
-    'help-omits-batch': ((('main.go', HELP_CALL, r'os.Stdout.WriteString("usage: catalog-check CODE\n")'),), True),
+    'help-omits-batch': ((('main.go', HELP_CALL, r'io.WriteString(out, "usage: catalog-check CODE\n")'),), True),
     'help-wrong-indent': ((('main.go', HELP_CALL,
-                            r'os.Stdout.WriteString("usage: catalog-check CODE\n  catalog-check --batch\n")'),), True),
-    'help-on-stderr': ((('main.go', HELP_CALL, HELP_CALL.replace('os.Stdout', 'os.Stderr')),), True),
-    'help-exits-1': ((('main.go', HELP_CALL + '\n\t\treturn', HELP_CALL + '\n\t\tos.Exit(1)'),), True),
+                            r'io.WriteString(out, "usage: catalog-check CODE\n  catalog-check --batch\n")'),), True),
+    'help-on-stderr': ((('main.go', HELP_CALL, HELP_CALL.replace('(out,', '(errOut,')),), True),
+    'help-exits-1': ((('main.go', HELP_CALL + '\n\t\treturn 0', HELP_CALL + '\n\t\treturn 1'),), True),
     'usage-on-stdout': ((('main.go', 'fmt.Fprintln(errOut, "usage: catalog-check CODE")',
                           'fmt.Fprintln(out, "usage: catalog-check CODE")'),), True),
     'reader-error-ignored': ((('batch.go', READ_CHECK, 'records, _ := readRecords(input)'),), False),
@@ -94,9 +99,7 @@ def fixture_modules():
         from c2 import native as c2
         from c3 import native as c3
         from c4 import native as c4
-        from c5 import native as c5
-        from c6 import native as c6
-        yield replay, c2, c3, c4, c5, c6
+        yield replay, c2, c3, c4
     finally:
         sys.path[:], sys.dont_write_bytecode = previous, bytecode
 
@@ -106,9 +109,9 @@ def seed():
 
 
 def reference():
-    """The seed with the reference change of every bead, C1 to C6, applied in order."""
+    """The seed with the reference changes of C1 to C4 applied in order, then the C5 and C6 dispatch."""
     with tempfile.TemporaryDirectory(prefix='catalog-reference-') as temp, fixture_modules() as (
-            replay, c2, c3, c4, c5, c6):
+            replay, c2, c3, c4):
         source = Path(temp)
         for name, body in seed().items():
             (source / name).write_bytes(body)
@@ -117,8 +120,10 @@ def reference():
         c3.put_batch(source, 'reference')
         c4.install(source)
         main = source / 'main.go'
-        c5.install(main, main.read_text())
-        c6.install(main, main.read_text())
+        code = main.read_text()
+        if code.count(RUN) != 1:
+            raise ValueError(f'reference: expected one anchor in main.go: {RUN!r}')
+        main.write_text(code.replace(RUN, RUN + DISPATCH))
         return {path.name: path.read_bytes() for path in sorted(source.iterdir())}
 
 

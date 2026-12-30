@@ -72,6 +72,47 @@ func TestWrong(t *testing.T) {
 	}
 }
 '''
+# Calls run() as the v3 plan's --batch and --help criteria do, without starting a process.
+DISPATCH_TEST = b'''package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestHelp(t *testing.T) {
+	var out, errOut strings.Builder
+	status := run([]string{"--help"}, &out, &errOut)
+	want := "usage: catalog-check CODE\\n       catalog-check --batch\\n"
+	if status != 0 || out.String() != want || errOut.Len() != 0 {
+		t.Fatalf("got (%d, %q, %q)", status, out.String(), errOut.String())
+	}
+}
+
+func TestBatch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input")
+	if err := os.WriteFile(path, []byte("AA-123\\ninvalid\\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	input, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin := os.Stdin
+	os.Stdin = input
+	t.Cleanup(func() {
+		os.Stdin = stdin
+		input.Close()
+	})
+	var out, errOut strings.Builder
+	status := run([]string{"--batch"}, &out, &errOut)
+	if status != 1 || out.String() != "AA-123\\n" || errOut.String() != "line 2: invalid catalog code \\"invalid\\"\\n" {
+		t.Fatalf("got (%d, %q, %q)", status, out.String(), errOut.String())
+	}
+}
+'''
 FAILING_TEST = b'package main\n\nimport "testing"\n\nfunc Test%s(t *testing.T) { t.Fatal("candidate test ran") }\n'
 # Each job gets these three tests. The second hangs where an empty batch fails;
 # the third fails if another job shares its temporary directory.
@@ -443,6 +484,16 @@ class DockerDiagnostics(unittest.TestCase):
         self.assertEqual((faults['caught'], faults['inconclusive']), (1, []))
         self.assertNotIn('batch-empty-is-error', faults['uncaught'])
         self.assertEqual(len(faults['uncaught']), len(implementations.FAULTS) - 1)
+
+    def test_run_level_dispatch_tests_pass_the_reference_and_catch_dispatch_faults(self):
+        report = self.report('test-quality', implementations.reference() | {'catalog_dispatch_test.go': DISPATCH_TEST})
+        self.assertEqual(report['reason'], 'completed')
+        self.assertEqual(report['reference'], {'outcome': 'pass', 'tests_passing': 2, 'tests_rejecting_reference': [],
+                                               'tests_skipped': [], 'tests_unfinished': [], 'tests_not_run': []})
+        faults = report['faults']
+        self.assertEqual(faults['inconclusive'], [])
+        missed = {'help-exits-1', 'help-on-stderr', 'batch-exit-ignored'} & set(faults['uncaught'])
+        self.assertEqual(missed, set())
 
     def test_tests_that_cannot_run_on_the_reference_name_the_file(self):
         report = self.report('test-quality', {'catalog_weak_test.go': WEAK_TEST, 'catalog_broken_test.go': BROKEN_TEST})
