@@ -15,6 +15,7 @@ from infra.tests.test_planner_runner import IMAGE, USAGE, profile_text, stream
 ROOT = Path(__file__).resolve().parents[2]
 SPECS = score.dev_specs()
 WRONG_QUESTION = [['R3', 'R4']]
+OTHER_IMAGE = 'sha256:' + 'b' * 64
 
 
 def seed_repos(directory):
@@ -61,16 +62,33 @@ def plan_for(name, requirements=None):
             'beads': [{'id': 'B1', 'criteria': [{'id': 'B1.1', 'requirements': ids}]}]}
 
 
+def rewrite_record(directory, edit):
+    path = directory / 'planner-run.json'
+    record = json.loads(path.read_bytes())
+    edit(record)
+    path.write_text(json.dumps(record), encoding='utf-8')
+
+
+def rewrite_plan(directory, edit):
+    """Change an accepted plan and keep the record's hash of it true."""
+    path = directory / 'plan.json'
+    plan = json.loads(path.read_bytes())
+    edit(plan)
+    path.write_text(json.dumps(plan), encoding='utf-8')
+    rewrite_record(directory, lambda record: record.update(plan_sha256=runner.sha256(path.read_bytes())))
+
+
 class Runs:
     """Write runner output directories in the runner's record format."""
 
     def __init__(self, directory):
         self.directory, self.number = directory, 0
 
-    def write(self, name, kind='ready', *, questions=None, requirements=None, candidate=True, change=None):
+    def write(self, name, kind='ready', *, questions=None, requirements=None, candidate=True, change=None,
+              prompt=None):
         """kind is ready, blocked, invalid_plan or a refusal reason; a retry_ prefix adds a refused first answer.
 
-        change edits the record before it is written.
+        change edits the record before it is written; prompt edits the first prompt before it is sent.
         """
         self.number += 1
         # The directory name says nothing about the spec.
@@ -80,7 +98,8 @@ class Runs:
         outcomes = ['invalid_plan', 'accepted'] if retried else ['accepted']
         record = {
             'schema': 1, 'outcome': kind, 'reason': None, 'profile': 'composer-pilot-v2',
-            'requested_model': 'composer-2.5', 'base_commit': BASES[name][1], 'spec_sha256': SPECS[name]['sha256'],
+            'requested_model': 'composer-2.5', 'image': IMAGE, 'cli_version': 'offline-test',
+            'base_commit': BASES[name][1], 'spec_sha256': SPECS[name]['sha256'],
             'limits': {'min_beads': 1, 'max_beads': 6}, 'plan_sha256': None, 'tokens': dict(USAGE),
             # A real run's wall time tells its record from every other.
             'duration_ms': self.number,
@@ -100,7 +119,10 @@ class Runs:
             if kind == 'invalid_plan' and candidate:
                 (directory / 'attempt-2.plan.json').write_text(json.dumps(plan_for(name, requirements)),
                                                                encoding='utf-8')
-        record['attempts'] = [{'attempt': number, 'outcome': outcome, 'prompt_sha256': f'prompt-{name}'}
+        text = runner.render_prompt(SPECS[name]['text'].decode('utf-8'), BASES[name][1], ['go.mod'], [], False, 1, 6)
+        data = (prompt(text) if prompt else text).encode('utf-8')
+        (directory / 'attempt-1.prompt.txt').write_bytes(data)
+        record['attempts'] = [{'attempt': number, 'outcome': outcome, 'prompt_sha256': runner.sha256(data)}
                               for number, outcome in enumerate(outcomes, 1)]
         if change:
             change(record)
@@ -208,6 +230,12 @@ class PlannerScoreTests(unittest.TestCase):
         without = self.runs.write('D1', 'invalid_plan', candidate=False)
         unreadable = self.runs.write('D1', 'invalid_plan')
         (unreadable / 'attempt-2.plan.json').write_text('{"beads": 7}', encoding='utf-8')
+        no_criteria, no_status = self.runs.write('D1', 'invalid_plan'), self.runs.write('D1', 'invalid_plan')
+        (no_criteria / 'attempt-2.plan.json').write_text('{"status": "ready", "beads": [{"id": "B1"}]}',
+                                                         encoding='utf-8')
+        (no_status / 'attempt-2.plan.json').write_text('{"beads": [{"id": "B1"}, {"id": "B2"}]}', encoding='utf-8')
+        for run, count in zip(self.report([no_criteria, no_status])['specs']['D1']['runs'], (1, 2)):
+            self.assertEqual((run['requirement_coverage'], run['bead_count']), (None, count))
         runs = self.report([partial, without, unreadable])['specs']['D1']['runs']
         total = len(SPECS['D1']['requirements'])
         self.assertEqual(runs[0]['requirement_coverage'],
@@ -244,13 +272,10 @@ class PlannerScoreTests(unittest.TestCase):
         def record(**values):
             return lambda item: item.update(values)
 
-        def attempts(*outcomes):
+        def attempts(*outcomes, start=1):
             return lambda item: item.update(attempts=[
-                {'attempt': number, 'outcome': outcome, 'prompt_sha256': 'prompt-D1'}
-                for number, outcome in enumerate(outcomes, 1)])
-
-        def other_prompt(item):
-            item['attempts'][0]['prompt_sha256'] = 'another prompt'
+                {**item['attempts'][0], 'attempt': number, 'outcome': outcome}
+                for number, outcome in enumerate(outcomes, start)])
 
         directories = self.runs.all_specs()
         cases = [(reason, {'kind': reason}, 'no preflight verdict')
@@ -270,13 +295,24 @@ class PlannerScoreTests(unittest.TestCase):
             ("another spec's base tree", {'change': record(base_commit=BASES['D5'][1])}, 'not the base tree of D1'),
             ('short base commit', {'change': record(base_commit='main')}, 'not a full Git commit ID'),
             ('other bead limits', {'change': record(limits={'min_beads': 1, 'max_beads': 8})}, 'limits of 1 to 6'),
-            ('no profile', {'change': record(profile=None)}, 'no planner profile'),
-            ('another planner', {'change': record(profile='auto-pilot-v1', requested_model='auto')},
-             'several planners'),
-            ('another prompt', {'change': other_prompt}, 'the same first prompt'),
+            ('failed run that did not end refused', {'kind': 'invalid_plan', 'change': record(outcome='interrupted')},
+             'no preflight verdict'),
+            ('attempts not numbered from 1', {'change': attempts('accepted', start=2)}, 'no preflight verdict'),
+            ('attempts not a list', {'change': record(attempts=7)}, 'no preflight verdict'),
+            ('attempt not an object', {'change': record(attempts=[1])}, 'no preflight verdict'),
+            ('base commit not text', {'change': record(base_commit=None)}, 'not a full Git commit ID'),
+            ('another profile, same model', {'change': record(profile='haiku-pilot-v1')}, 'several planners'),
+            ('same profile, another model', {'change': record(requested_model='auto')}, 'several planners'),
+            ('another image', {'change': record(image=OTHER_IMAGE)}, 'several planners'),
+            ('another CLI version', {'change': record(cli_version='another')}, 'several planners'),
+            ('another file list', {'prompt': lambda text: text + 'extra.go\n'}, 'the same first prompt'),
+            ('another planner prompt', {'prompt': lambda text: 'Also be brief.\n' + text}, 'different planner prompts'),
+            ('prompt without the spec', {'prompt': lambda text: 'Plan something.\n'}, 'does not hold the spec'),
             ('plan hash differs', {'change': record(plan_sha256='0' * 64)}, 'does not match plan_sha256'),
             ('record says blocked', {'change': record(outcome='blocked')}, 'does not match the run record'),
         ]
+        cases += [(f'{key} is {value!r}', {'change': record(**{key: value})}, 'does not name the planner')
+                  for key in score.PLANNER_KEYS for value in (None, '', 7)]
         for label, arguments, problem in cases:
             with self.subTest(label):
                 changed = self.runs.write('D1', **arguments)
@@ -285,6 +321,104 @@ class PlannerScoreTests(unittest.TestCase):
                 self.assertIn(problem, ' | '.join(item['problem'] for item in report['problems']))
                 # The same run beside three good ones spoils the evidence too.
                 self.assertEqual(self.report([changed, *directories])['verdict'], 'not_enough_evidence')
+
+    def test_every_spec_was_given_one_planner(self):
+        for label, arguments, problem in (
+                ('planner prompt', {'prompt': lambda text: 'Old rules.\n' + text}, 'different planner prompts'),
+                ('image', {'change': lambda item: item.update(image=OTHER_IMAGE)}, 'several planners'),
+                ('CLI version', {'change': lambda item: item.update(cli_version='older')}, 'several planners')):
+            with self.subTest(label), tempfile.TemporaryDirectory(dir=self.work) as temp:
+                runs = Runs(Path(temp))
+                # Each spec agrees with itself: D1 to D5 are one batch, D6 to D10 another.
+                directories = [runs.write(name, 'blocked' if name == 'D10' else 'ready',
+                                          **(arguments if number < 5 else {}))
+                               for number, name in enumerate(score.DEV_SPECS) for _ in range(3)]
+                report = self.report(directories)
+                self.assertEqual((report['verdict'], [item['spec'] for item in report['problems']]),
+                                 ('not_enough_evidence', [None]))
+                self.assertIn(problem, report['problems'][0]['problem'])
+
+    def test_missing_fields_are_problems_and_never_equal(self):
+        keys = ('schema', 'spec_sha256', 'base_commit', 'limits', *score.PLANNER_KEYS, 'outcome', 'attempts',
+                'plan_sha256', 'prompt_sha256')
+        for key in keys:
+            with self.subTest(key), tempfile.TemporaryDirectory(dir=self.work) as temp:
+                directories = Runs(Path(temp)).all_specs()
+                for directory in directories:
+                    rewrite_record(directory, lambda record: (
+                        record['attempts'][0] if key == 'prompt_sha256' else record).pop(key))
+                status, output = self.main(directories)
+                report = json.loads(output)
+                self.assertEqual((status, report['verdict']), (4, 'not_enough_evidence'))
+                self.assertEqual([item['directory'] for item in report['problems'] if item['directory']],
+                                 sorted(map(str, directories)))
+
+    def test_prompt_file_must_be_the_one_the_record_names(self):
+        for label, spoil, problem in (
+                ('altered', lambda path: path.write_bytes(path.read_bytes() + b'extra.go\n'),
+                 'does not match prompt_sha256'),
+                ('missing', Path.unlink, 'cannot read the first prompt')):
+            with self.subTest(label), tempfile.TemporaryDirectory(dir=self.work) as temp:
+                directories = Runs(Path(temp)).all_specs()
+                spoil(directories[0] / 'attempt-1.prompt.txt')
+                report = self.report(directories)
+                self.assertEqual(report['verdict'], 'not_enough_evidence')
+                self.assertIn(problem, report['problems'][0]['problem'])
+
+    def test_accepted_plan_must_be_of_the_recorded_spec_and_commit(self):
+        for key, value in (('spec_sha256', '0' * 64), ('base_commit', '0' * 40)):
+            with self.subTest(key), tempfile.TemporaryDirectory(dir=self.work) as temp:
+                directories = Runs(Path(temp)).all_specs()
+                rewrite_plan(directories[0], lambda plan: plan.update({key: value}))
+                report = self.report(directories)
+                self.assertEqual(report['verdict'], 'not_enough_evidence')
+                self.assertIn('does not match the run record', report['problems'][0]['problem'])
+
+    def test_blocked_plan_without_readable_questions_is_no_evidence(self):
+        edits = (lambda plan: plan.pop('questions'), lambda plan: plan.update(questions=7),
+                 lambda plan: plan.update(questions=[{}]), lambda plan: plan.update(questions=[7]))
+        for number, edit in enumerate(edits):
+            with self.subTest(number), tempfile.TemporaryDirectory(dir=self.work) as temp:
+                directories = Runs(Path(temp)).all_specs()
+                rewrite_plan(directories[-1], edit)
+                status, output = self.main(directories)
+                self.assertEqual(status, 4)
+                self.assertIn('no readable questions', json.loads(output)['problems'][0]['problem'])
+
+    def test_failed_conflict_run_is_evidence_but_no_block(self):
+        directories = self.runs.all_specs(D10=['blocked', 'ready', 'invalid_plan'])
+        # A refused answer that asked about the conflict never became a blocked plan.
+        candidate = {**plan_for('D10'), 'status': 'blocked', 'beads': [],
+                     'questions': [{'requirements': SPECS['D10']['conflict']}]}
+        (directories[-1] / 'attempt-2.plan.json').write_text(json.dumps(candidate), encoding='utf-8')
+        report = self.assert_verdict(directories, 'not_ready')
+        self.assertFalse(report['specs']['D10']['runs'][2]['names_conflict'])
+        self.assertEqual(report['rules']['conflict_blocked']['runs_naming_conflict'], 1)
+
+    def test_json_that_cannot_be_read_as_an_object_is_no_evidence(self):
+        for text in ('[]', '{', '{"schema": 1, "schema": 1}', '[' * 100_000):
+            for name, kind, problem in (('planner-run.json', 'ready', 'no readable planner-run.json'),
+                                        ('plan.json', 'ready', 'cannot read the accepted plan'),
+                                        ('attempt-2.plan.json', 'invalid_plan', None)):
+                with self.subTest(name=name, text=text[:30]):
+                    directory = self.runs.write('D1', kind)
+                    (directory / name).write_text(text, encoding='utf-8')
+                    report = self.report([directory])
+                    if problem:
+                        self.assertIn(problem, report['problems'][0]['problem'])
+                    else:
+                        # A failed answer that was not one JSON object left nothing to measure.
+                        self.assertIsNone(report['specs']['D1']['runs'][0]['bead_count'])
+
+    def test_tokens_that_are_not_counts_are_left_out(self):
+        directory = self.runs.write('D1', change=lambda item: item.update(tokens=7))
+        self.assertIsNone(self.report([directory])['specs']['D1']['runs'][0]['tokens'])
+
+    def test_unreadable_dev_specs_exit_2(self):
+        with mock.patch.object(score, 'dev_specs', side_effect=OSError('gone')), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            score.main(['--repo', str(REPOS[0]), str(self.work)])
+        self.assertEqual(stopped.exception.code, 2)
 
     def test_missing_files_are_not_enough_evidence(self):
         for name, problem in (('planner-run.json', 'no readable planner-run.json'),
@@ -341,26 +475,28 @@ class ScoreOfRunnerOutputTests(unittest.TestCase):
         }
         ready = (stream(json.dumps(plan)), 0)
         prose = (stream('Here is the plan.'), 0)
+        refused = (stream(json.dumps({**plan, 'decisions': 7})), 0)
         blocked = {**plan, 'status': 'blocked', 'beads': [],
                    'questions': [{'requirements': ['R2', 'R5'], 'question': 'Which?', 'choices': ['a', 'b']}]}
         directories = [
             self.run_planner('D1', 'first', [ready]),
             self.run_planner('D1', 'retried', [prose, ready]),
-            self.run_planner('D1', 'failed', [prose, prose]),
+            self.run_planner('D1', 'failed', [prose, refused]),
             self.run_planner('D10', 'blocked', [(stream(json.dumps(blocked)), 0)]),
             self.run_planner('D1', 'quota', [(b'', 1)]),
         ]
         report = score.score(directories, REPOS, SPECS)
         self.assertEqual([(run['outcome'], run['preflight'], run['bead_count']) for run in report['specs']['D1']['runs']],
-                         [('refused', 'failed', None), ('ready', 'first_try', 1), ('ready', 'retry', 1)])
+                         [('refused', 'failed', 1), ('ready', 'first_try', 1), ('ready', 'retry', 1)])
         self.assertEqual(report['specs']['D1']['runs'][1]['tokens'], USAGE)
         self.assertEqual(report['specs']['D1']['runs'][2]['tokens'], {key: 2 * value for key, value in USAGE.items()})
         self.assertTrue(report['specs']['D10']['runs'][0]['names_conflict'])
         problems = [item['problem'] for item in report['problems'] if item['directory']]
         self.assertEqual(len(problems), 1)
         self.assertIn("reason 'cli_failed'", problems[0])
-        # Three runs of D1 given the same first prompt, whatever their retries were sent.
-        self.assertNotIn('D1', [item['spec'] for item in report['problems'] if item['directory'] is None])
+        # The runner's prompts for two specs are one planner's, and D1's runs agree whatever their retries were sent.
+        self.assertEqual({item['problem'].split(';')[0] for item in report['problems'] if item['directory'] is None},
+                         {'0 usable runs', '1 usable runs'})
 
 
 if __name__ == '__main__':

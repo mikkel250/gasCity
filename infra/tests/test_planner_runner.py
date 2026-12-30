@@ -492,8 +492,11 @@ class PlannerRunnerTests(unittest.TestCase):
             with self.subTest(extra):
                 self.output = self.work / f'output-{maximum}'
                 status, record = self.plan([stream(json.dumps(catalog_plan()))] * 2, *extra)
-                self.assertEqual((status == 0, record['limits']),
-                                 (accepted, {'min_beads': minimum, 'max_beads': maximum}))
+                expected = ((0, 'ready', None, None) if accepted else
+                            (2, 'refused', 'invalid_plan', f'ready plan requires {minimum} to {maximum} beads'))
+                self.assertEqual((status, record['outcome'], record['reason'], record['attempts'][-1].get('error')),
+                                 expected)
+                self.assertEqual(record['limits'], {'min_beads': minimum, 'max_beads': maximum})
                 self.assertIn(f'- Between {minimum} and {maximum} beads. Prefer fewer.',
                               (self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8'))
 

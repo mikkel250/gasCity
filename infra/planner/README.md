@@ -190,7 +190,9 @@ Section 5.7 leaves these open, and the script reads them this way:
 - **A spec passes preflight when at least two of its three runs do**, on the first answer or the retry.
 - **The D10 rule counts only blocks that name the conflict** (`runs_naming_conflict`), since section 5.7 scores blocking "with the right requirement IDs". Blocking D10 for another reason doesn't count.
 
-The verdict is `not_enough_evidence`, with `problems` listing why and no rule marked met, unless every one of the ten specs has exactly three usable runs and nothing else was given. A run is not usable if it is a copy of another, reached no preflight verdict (every refusal but `invalid_plan`, such as `cli_failed` or `timeout`), has a missing or altered `plan.json`, isn't a run of a current dev spec on its base tree, or used other bead limits. Runs from more than one profile or model, or runs of one spec that were given different first prompts (another planner prompt or base commit), are not enough evidence either.
+The verdict is `not_enough_evidence`, with `problems` listing why and no rule marked met, unless every one of the ten specs has exactly three usable runs and nothing else was given. A run is not usable if it is a copy of another, reached no preflight verdict (every refusal but `invalid_plan`, such as `cli_failed` or `timeout`), has a missing or altered `plan.json`, isn't a run of a current dev spec on its base tree, or used other bead limits.
+
+All the runs must also be one planner's. Each record must name its `profile`, `requested_model`, `image` and `cli_version`, and these must be the same in every run. Each run directory must keep the `attempt-1.prompt.txt` that matches its first `prompt_sha256` and holds its spec; the text before the spec, apart from the base commit, must be the same in every run, so one planner prompt was judged. Runs of one spec must also have the same whole first prompt. Otherwise the verdict is `not_enough_evidence`. The script compares the runs with each other, not with the planner prompt in your checkout, and doesn't compare the retry wording.
 
 ## Schema 1 rehearsal
 

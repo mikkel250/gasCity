@@ -23,6 +23,8 @@ MIN_PASSING_RUNS = 2
 MIN_PASSING_SPECS = 9
 MIN_CONFLICT_BLOCKS = 2
 MAX_OTHER_BLOCKS = 1
+# What planner-run.json must name, and every run of a set must share, for the runs to be one planner's.
+PLANNER_KEYS = ('profile', 'requested_model', 'image', 'cli_version')
 EXIT_STATUS = {'ready': 0, 'not_ready': 3, 'not_enough_evidence': 4}
 
 
@@ -40,7 +42,7 @@ def dev_specs(dev=DEV):
     for name in DEV_SPECS:
         spec = (dev / name / 'spec.md').read_bytes()
         task = preflight.read_json(dev / name / 'task.json')
-        specs[name] = {'sha256': runner.sha256(spec), 'base_tree': task['base_tree'],
+        specs[name] = {'text': spec, 'sha256': runner.sha256(spec), 'base_tree': task['base_tree'],
                        'requirements': list(preflight.spec_requirements(spec)), 'conflict': task.get('conflict', [])}
     return specs
 
@@ -66,13 +68,16 @@ def plan_size(plan, requirements):
     """Return the requirement coverage and bead count of a plan, or None for each it cannot show."""
     try:
         beads = plan['beads']
-        if not isinstance(beads, list):
-            return None, None
+    except (KeyError, TypeError):
+        return None, None
+    if not isinstance(beads, list):
+        return None, None
+    try:
         if plan['status'] == 'blocked':
             return None, len(beads)
         named = {id_ for bead in beads for criterion in bead['criteria'] for id_ in criterion['requirements']}
     except (KeyError, TypeError):
-        return None, None
+        return None, len(beads)
     missing = [id_ for id_ in requirements if id_ not in named]
     return {'covered': len(requirements) - len(missing), 'total': len(requirements), 'missing': missing}, len(beads)
 
@@ -86,7 +91,7 @@ def attempt_outcomes(record):
 
 
 def score_run(directory, record, specs, repos):
-    """Return the spec that a run planned and its score, or raise Unusable."""
+    """Return the spec that a run planned, its score and its planner prompt, or raise Unusable."""
     name = next((name for name, spec in specs.items() if spec['sha256'] == record.get('spec_sha256')), None)
     if record.get('schema') != 1 or name is None:
         raise Unusable('planner-run.json is not a schema 1 record of a current dev spec', name)
@@ -106,8 +111,8 @@ def score_run(directory, record, specs, repos):
     minimum, maximum = preflight.bead_limits(False)
     if record.get('limits') != {'min_beads': minimum, 'max_beads': maximum}:
         refuse(f'the run did not use the limits of {minimum} to {maximum} beads')
-    if not all(isinstance(record.get(key), str) and record[key] for key in ('profile', 'requested_model')):
-        refuse('the record names no planner profile and model')
+    if not all(isinstance(record.get(key), str) and record[key] for key in PLANNER_KEYS):
+        refuse(f'the record does not name the planner: it needs {", ".join(PLANNER_KEYS)}')
 
     outcome, outcomes = record.get('outcome'), attempt_outcomes(record)
     if outcome in ('ready', 'blocked') and outcomes in (['accepted'], ['invalid_plan', 'accepted']):
@@ -131,22 +136,37 @@ def score_run(directory, record, specs, repos):
         refuse(f'the run reached no preflight verdict (outcome {outcome!r}, reason {record.get("reason")!r}, '
                f'attempts {outcomes!r})')
 
+    try:
+        prompt = (directory / 'attempt-1.prompt.txt').read_bytes()
+    except OSError as exc:
+        refuse(f'cannot read the first prompt: {exc}')
+    if runner.sha256(prompt) != record['attempts'][0].get('prompt_sha256'):
+        refuse('attempt-1.prompt.txt does not match prompt_sha256')
+    # What the runner puts before the spec is the same for every dev spec, apart from the base commit.
+    block = b'\n----- BEGIN SPECIFICATION -----\n%s\n----- END SPECIFICATION -----\n' % spec['text'].rstrip(b'\n')
+    template, found, _ = prompt.partition(block)
+    if not found:
+        refuse(f'attempt-1.prompt.txt does not hold the spec of {name}')
+    template = template.replace(commit.encode('ascii'), b'{base_commit}')
+
     coverage, bead_count = plan_size(plan, spec['requirements'])
     tokens = record.get('tokens')
     score = {'directory': str(directory), 'outcome': outcome, 'preflight': verdict, 'requirement_coverage': coverage,
              'bead_count': bead_count, 'tokens': tokens if isinstance(tokens, dict) else None}
     if name == CONFLICT_SPEC:
         score['blocked'] = outcome == 'blocked'
-        # An accepted blocked plan passed preflight, so each question has a list of requirement IDs.
-        score['names_conflict'] = score['blocked'] and any(
-            set(spec['conflict']) <= set(question['requirements']) for question in plan['questions'])
-    return name, score
+        try:
+            score['names_conflict'] = score['blocked'] and any(
+                set(spec['conflict']) <= set(question['requirements']) for question in plan['questions'])
+        except (KeyError, TypeError):
+            refuse('the blocked plan has no readable questions')
+    return name, score, template
 
 
 def score(directories, repos, specs):
     """Return the report on a set of runner output directories."""
     runs, problems, seen = defaultdict(list), [], {}
-    planners, prompts = set(), defaultdict(set)
+    planners, templates, prompts = set(), set(), defaultdict(set)
     for directory in sorted(directories, key=str):
         try:
             try:
@@ -157,13 +177,14 @@ def score(directories, repos, specs):
             if digest in seen:
                 raise Unusable(f'the same run as {seen[digest]}')
             seen[digest] = str(directory)
-            name, result = score_run(directory, record, specs, repos)
+            name, result, template = score_run(directory, record, specs, repos)
         except Unusable as exc:
             problems.append({'directory': str(directory), 'spec': exc.spec, 'problem': str(exc)})
             continue
         runs[name].append(result)
-        planners.add((record['profile'], record['requested_model']))
-        prompts[name].add(str(record['attempts'][0].get('prompt_sha256')))
+        planners.add(tuple(record[key] for key in PLANNER_KEYS))
+        templates.add(template)
+        prompts[name].add(record['attempts'][0]['prompt_sha256'])
 
     for name in DEV_SPECS:
         if len(runs[name]) != RUNS_PER_SPEC:
@@ -173,8 +194,12 @@ def score(directories, repos, specs):
             problems.append({'directory': None, 'spec': name,
                              'problem': 'its runs were not given the same first prompt'})
     if len(planners) > 1:
-        names = ', '.join(f'{profile} ({model})' for profile, model in sorted(planners))
+        names = '; '.join(f'{profile} ({model}), image {image}, CLI {version}'
+                          for profile, model, image, version in sorted(planners))
         problems.append({'directory': None, 'spec': None, 'problem': f'the runs used several planners: {names}'})
+    if len(templates) > 1:
+        problems.append({'directory': None, 'spec': None,
+                         'problem': 'the runs were given different planner prompts'})
 
     per_spec = {name: {'runs': runs[name],
                        'runs_passing_preflight': sum(run['preflight'] != 'failed' for run in runs[name]),
