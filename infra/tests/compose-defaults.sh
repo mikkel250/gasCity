@@ -4,15 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE GASCITY_FACTORY_IMAGE CLAUDE_CODE_OAUTH_TOKEN
 compose=(docker compose --env-file /dev/null -f compose.yaml)
-live=gascity-factory-auto-v1
+live=gascity-factory-luna-v2
 root=$(pwd -P)
-qualified=sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0
+qualified=sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb
 
 "${compose[@]}" config --format json | jq -e --arg id "$qualified" '
-    .name == "gascity-factory-auto-v1" and .services.city.image == $id and
+    .name == "gascity-factory-luna-v2" and .services.city.image == $id and
     .services.city.pull_policy == "never" and (.services.city | has("build") | not) and
-    .volumes["city-data"].name == "gascity-factory-auto-v1_city-data" and
-    .volumes["city-home"].name == "gascity-factory-auto-v1_city-home"
+    .volumes["city-data"].name == "gascity-factory-luna-v2_city-data" and
+    .volumes["city-home"].name == "gascity-factory-luna-v2_city-home"
 ' >/dev/null
 [[ $(GASCITY_FACTORY_IMAGE=local-review:fixture "${compose[@]}" config --images) == local-review:fixture ]]
 

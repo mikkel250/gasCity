@@ -6,7 +6,7 @@ For the build decisions, clean-host reproduction steps, and verification history
 
 ## Start and inspect
 
-The Compose default is the [current factory](FACTORY_SETUP.md#current-factory), `gascity-factory-auto-v1`, running the batch image with `auto-pilot-v1` (Cursor Auto, so its results name no model). On a new Linux ARM64 Docker host, [load and verify the qualified image](FACTORY_SETUP.md#load-the-image-on-a-new-host) before running these commands. Compose does not build or pull it. Do not run the stock build against existing factory volumes. To replace the factory, follow the [fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) and the [backup policy](docs/OPERATOR_POLICY.md).
+The Compose default is the [current factory](FACTORY_SETUP.md#current-factory), `gascity-factory-luna-v2`, running the batch image with `luna-pilot-v1` (GPT-6 Luna through Cursor). On a new Linux ARM64 Docker host, [load and verify the qualified image](FACTORY_SETUP.md#load-the-image-on-a-new-host) before running these commands. Compose does not build or pull it. Do not run the stock build against existing factory volumes. To replace the factory, follow the [fresh-volume procedure](PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes) and the [backup policy](docs/OPERATOR_POLICY.md).
 
 On the existing factory, read the [restart precautions](PILOT_RUNBOOK.md#restart-or-rehearse) before `up`; Compose may recreate the controller.
 
@@ -50,7 +50,7 @@ To try the same probe through Gas City, run this from a terminal in the repo:
 docker compose exec -w /factory/city city gc session new cursor-smoke --alias composer-smoke --title "Composer smoke test"
 ```
 
-The current factory's template asks for `auto`, not `composer-2.5`. It submits the read-only prompt on startup; look for `FACTORY_SMOKE_OK`. On Gas City 1.5.1, the template's `max_active_sessions = 0` disables automatic pool workers but still allows this manual chat. The city-wide cap is unchanged. To end the smoke test, close the session from another terminal:
+The current factory's template asks for `gpt-6-luna-medium`, not `composer-2.5`. It submits the read-only prompt on startup; look for `FACTORY_SMOKE_OK`. On Gas City 1.5.1, the template's `max_active_sessions = 0` disables automatic pool workers but still allows this manual chat. The city-wide cap is unchanged. To end the smoke test, close the session from another terminal:
 
 ```sh
 docker compose exec -w /factory/city city gc session close composer-smoke
