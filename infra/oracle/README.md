@@ -355,8 +355,8 @@ volume they can only read, which is filled before any code from the bundle runs.
 Hostile code can forge the result of every run it is part of: its own bead's
 mutants and those of every later bead, whose tree still holds it.
 
-Four containers may use 4 GiB between them. A run of the Catalog batch took one to
-two minutes. A mutant that hangs costs 30 seconds. On a busy host a test close to a
+Four containers may use 4 GiB between them. A run of the Catalog batch took about a
+minute. A mutant that hangs costs 30 seconds. On a busy host a test close to a
 limit can miss it, and that mutant counts as abnormal. A stop signal removes the
 containers and the volume. After a `kill -9` or `cleanup_failed`, list what is left
 and remove what belongs to no running process:
