@@ -58,7 +58,48 @@ python3 infra/planner/render_packs.py --checkout pilot \
   infra/planner/catalog-batch-v2.json
 ```
 
-A test author can edit `test_files`; an implementer can edit `files`. Both packs include verbatim requirement text, criteria, expected tests and missing symbols, planned interfaces, CLI changes and risk flags. Preflight limits bead IDs to 128 characters so filenames fit, and refuses a plan if either role's serialized pack exceeds 32 KiB. Rendering stages every pack before publishing the directory; a failed write leaves no partial output. These offline packs contain no code excerpts and do not verify interface drift at a later dispatch commit.
+A test author can edit `test_files`; an implementer can edit `files`. Both packs include verbatim requirement text, criteria, expected tests and missing symbols, planned interfaces, CLI changes and risk flags. Preflight limits bead IDs to 128 characters so filenames fit, and refuses a plan if either role's serialized pack exceeds 32 KiB. Rendering stages every pack before publishing the directory; a failed write leaves no partial output. These packs are rendered once, from the plan and spec alone. They contain no code excerpts and do not check what earlier beads produced; a pack from a commit does both.
+
+### Packs from a commit
+
+[`commit_packs.py`](commit_packs.py) renders one bead's pack for one role, just before that role starts, because a later bead must see the code its dependencies produced:
+
+```sh
+python3 infra/planner/commit_packs.py --repo /path/to/clone --commit SHA --bead B2 --role implementer \
+  --run-id run-Ab12Cd34 --spec spec.md --output B2.implementer.json plan.json
+```
+
+`--commit` is the full ID of the commit the role starts from: the parent for a test author, and the commit of the accepted tests for an implementer. It must be the plan's `base_commit` or descend from it. The script exports both commits from Git objects, as the planner runner does and with its refusals (links, submodules, agent configuration), runs preflight on the base, and reads code only from the named commit. The same inputs always give the same bytes. It prints one JSON line with the pack's SHA-256 and what was left out, for the run manifest. Nothing calls it yet: `pilot-run prepare` still renders the packs above for Catalog batches.
+
+The pack is the one above plus these fields:
+
+| Field | Content |
+|---|---|
+| `run_id`, `parent_commit` | the two arguments |
+| `commands` | `go test ./...` |
+| `interfaces.available` | what the commit declares for each `consumes` entry: `from`, `package`, `path`, `lines`, `blob` and `declaration`. A function's declaration is its signature; doc comments are left out. If the text differs from the plan's, `planned_declaration` holds the plan's text too |
+| `excerpts` | `path`, `symbol`, `lines`, `blob` and `text`, which is exactly those lines of the file. First, for an implementer, the accepted test files, then each `reads` symbol in the plan's order with its doc comment and body. `symbol` is empty for a whole file, and a group in parentheses is one excerpt that names all its symbols |
+| `omitted` | the excerpts left out for size, as `path: symbol` |
+
+- **Size.** A pack holds at most 32 KiB. Excerpts are dropped from the end of the list until it fits, so an implementer loses `reads` before the accepted tests. Nothing else is dropped: if the pack is too big without excerpts, the script refuses it, and the bead must be split. Preflight can't see that in every case, because it checks the smaller pack above.
+- **Interface drift.** Exit status 3 and `interface_drift` on stderr mean that the plan no longer fits the code: a consumed name is not declared, or a `reads` file or symbol is gone. The bead goes back to the planner; no worker failed and no attempt is used. Every other refusal exits 2.
+- **What counts as declared.** Each name of a consumed declaration must be declared as the same kind (function, method of the same type, type, variable or constant) in a non-test file of that package that workers build. `go list` picks the files, for Linux without cgo, on both amd64 and arm64, with Go's default settings and no extra build tags. A name that only other files declare, such as `count_windows.go` or a file that imports `"C"`, is drift. So is a name in a directory that `go test ./...` skips: one with `testdata` or a name starting with `_` or `.` in its path, one below `vendor`, or one in a nested module. An `ignore` line in `go.mod` is not taken into account.
+- **The host doesn't matter.** Go is the first `go` in an absolute `PATH` directory, so nothing in the commit can run in its place, and none of the host's Go settings reach it. Paths that differ only in case stay separate. If the host's file system can't hold two such paths side by side, the script refuses the commit (exit 2).
+- **Types are not compared.** The pack always shows the declaration that the commit has. It adds the plan's text (`planned_declaration`) if the two differ after Go's own printer has laid them out without comments. That is information for the worker and the reader, never a refusal, and it can also mark a harmless difference, such as another parameter name. A declaration over 4 KiB always gets the plan's text, because printing nested code can take minutes.
+- **Who decides types.** The [bead judge](../bead_judge/README.md#what-it-checks) compiles a check of the planned types before it accepts a green commit (`green:produces`), for the bead's own declarations and for those of other beads that the parent already has. A few forms get no check or a partial one, and for these the pack only shows the difference:
+  - generic functions, generic types and methods of generic types: not checked at all, not even that they exist;
+  - a method that the plan writes with a receiver in parentheses, `func (s (*Store)) Count() int`: not checked at all;
+  - an embedded field of a generic type, such as `atomic.Pointer[int]`: the field is not checked;
+  - a constant or variable that the plan gives no type: it must exist, but may have any type;
+  - a struct planned without fields: any type that takes `T{}` passes, such as a slice or a map.
+- **Where a symbol is.** The plan can't know which of its files an earlier bead used. A `reads` symbol of a non-test file that isn't in the named file is looked up in the other files of that package that workers build, and the excerpt gives the real path. This also works if workers no longer build the named file, as long as its `package` line still names that package; a generator with `package main` beside a library is a separate program. A symbol of a test file must be in the named file.
+- **Reading what an earlier bead may rewrite.** That bead may rename or remove any helper its plan entry doesn't mention, and a `reads` symbol that is gone is drift. So for a file that an ancestor changes, read the whole file (`"symbols": []`), or name only symbols that the ancestor's `produces` or `keep` holds in place. Preflight doesn't check this; the tests do for the benchmark plans.
+
+### Plans outside Catalog
+
+The frozen plans of the benchmark ([`benchmark/dev/D1` to `D9`](../../benchmark/README.md)) are the examples. Preflight allows them 6 beads, code in any package and several red tests. They still keep one new test file and one red test per bead, and one chain of beads.
+
+`cli_changes` is `[]` in all of them, because the field can't describe these tasks. It lists one exact argument list, and `stockroom` tasks change whole families of invocations (`balance --nonzero` with any filters, every `find` query) or change output through the log on standard input with no new argument at all. One listed invocation would wrongly say that the others stay the same. Until the schema has a way to say this, an empty list in a plan outside Catalog doesn't mean that the command line is unchanged; the criteria and `keep` say what changes.
 
 ## Planner runner
 

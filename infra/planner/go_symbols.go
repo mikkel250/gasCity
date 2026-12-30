@@ -2,17 +2,37 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"go/ast"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
 	"slices"
+	"time"
 )
 
 type request struct {
 	Path        string
 	Declaration string
+	// Sources asks for the place in Path of every declaration, imports aside.
+	Sources bool
+	// Print asks for the kind of Declaration and for its text in the layout of Go's own printer. Printing
+	// nested code can take far longer than parsing it, so the caller limits the length.
+	Print bool
+}
+
+// source is where one declaration stands in its file. Lines count from 1 and include the last, and
+// Start and End are byte offsets. The lines include the doc comment and body. The offsets include
+// neither, so a function's offsets hold its signature. A group in parentheses is one declaration.
+type source struct {
+	Kind      string   `json:"kind"`
+	Symbols   []string `json:"symbols"`
+	FirstLine int      `json:"first_line"`
+	LastLine  int      `json:"last_line"`
+	Start     int      `json:"start"`
+	End       int      `json:"end"`
 }
 
 type result struct {
@@ -21,8 +41,11 @@ type result struct {
 	// Unstubbable marks a declaration that the bead judge could write no zero-value stub of.
 	Unstubbable bool `json:"unstubbable,omitempty"`
 	// TypedConstant marks a constant declaration that states a type, which the bead judge cannot check.
-	TypedConstant bool   `json:"typed_constant,omitempty"`
-	Error         string `json:"error,omitempty"`
+	TypedConstant bool     `json:"typed_constant,omitempty"`
+	Sources       []source `json:"sources,omitempty"`
+	Kind          string   `json:"kind,omitempty"`
+	Printed       string   `json:"printed,omitempty"`
+	Error         string   `json:"error,omitempty"`
 }
 
 func receiverName(expr ast.Expr) string {
@@ -107,12 +130,64 @@ func typedConstant(decl ast.Decl) bool {
 	})
 }
 
+// declarationKind returns the keyword that decl starts with.
+func declarationKind(decl ast.Decl) string {
+	if group, ok := decl.(*ast.GenDecl); ok {
+		return group.Tok.String()
+	}
+	return token.FUNC.String()
+}
+
+// sources places every declaration that declares a name. //line comments don't change the lines.
+func sources(files *token.FileSet, file *ast.File) []source {
+	var found []source
+	for _, decl := range file.Decls {
+		names := declarationNames(decl)
+		if len(names) == 0 {
+			continue
+		}
+		first, end := decl.Pos(), decl.End()
+		switch decl := decl.(type) {
+		case *ast.FuncDecl:
+			end = decl.Type.End()
+			if decl.Doc != nil {
+				first = decl.Doc.Pos()
+			}
+		case *ast.GenDecl:
+			if decl.Doc != nil {
+				first = decl.Doc.Pos()
+			}
+		}
+		found = append(found, source{
+			Kind:      declarationKind(decl),
+			Symbols:   names,
+			FirstLine: files.PositionFor(first, false).Line,
+			LastLine:  files.PositionFor(decl.End()-1, false).Line,
+			Start:     files.PositionFor(decl.Pos(), false).Offset,
+			End:       files.PositionFor(end, false).Offset,
+		})
+	}
+	return found
+}
+
+// printed returns a declaration without its comments. The empty file set hides the source's line breaks,
+// so the same code always gets the same layout.
+func printed(decl ast.Decl) (string, error) {
+	var text bytes.Buffer
+	err := format.Node(&text, token.NewFileSet(), decl)
+	return text.String(), err
+}
+
 func inspect(req request) result {
 	var input any
 	if req.Path == "" {
 		input = "package p\n" + req.Declaration + "\n"
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), req.Path, input, parser.SkipObjectResolution)
+	files, mode := token.NewFileSet(), parser.SkipObjectResolution
+	if req.Sources {
+		mode |= parser.ParseComments // For the doc comments.
+	}
+	file, err := parser.ParseFile(files, req.Path, input, mode)
 	if err != nil {
 		return result{Error: err.Error()}
 	}
@@ -128,11 +203,31 @@ func inspect(req request) result {
 			return result{Error: "function and method declarations must not have a body"}
 		}
 	}
-	return result{Package: file.Name.Name, Symbols: names, Unstubbable: req.Path == "" && unstubbable(file.Decls[0]),
+	found := result{Package: file.Name.Name, Symbols: names, Unstubbable: req.Path == "" && unstubbable(file.Decls[0]),
 		TypedConstant: req.Path == "" && typedConstant(file.Decls[0])}
+	if req.Sources {
+		found.Sources = sources(files, file)
+	}
+	if req.Print {
+		found.Kind = declarationKind(file.Decls[0])
+		if found.Printed, err = printed(file.Decls[0]); err != nil {
+			return result{Error: err.Error()}
+		}
+	}
+	return found
+}
+
+// stopWithParent ends this program when `go run` does. A caller that gives up kills only `go run`.
+func stopWithParent() {
+	parent := os.Getppid()
+	for os.Getppid() == parent {
+		time.Sleep(100 * time.Millisecond)
+	}
+	os.Exit(1)
 }
 
 func main() {
+	go stopWithParent()
 	var requests []request
 	if json.NewDecoder(os.Stdin).Decode(&requests) != nil {
 		os.Exit(1)

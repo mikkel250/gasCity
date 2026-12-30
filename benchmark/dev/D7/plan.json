@@ -1,0 +1,387 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "582625ba1c4ed532ba7d0bd63244747e1d6497de720e1508e0f258216567b178",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "Each line is parsed, applied and handed to its command before the next one is read.",
+    "Syntax diagnostics may be written as they are found; ledger diagnostics are kept until the end of the log."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "Report totals can be built one event at a time",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/query/report.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/totals_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R2",
+            "R3"
+          ],
+          "given": "the applied events of the sample log in query_test.go, given to Add one at a time",
+          "expect": "Rows equals Report of the same events, field by field"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "NewTotals with no events, and with only HOLD and RELEASE events",
+          "expect": "Rows is empty"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "for AB-123: RECV with note b, RECV with note a, SHIP with note b, all without a ref on 2026-03-01; RECV with ref=x and note a on that day; RECV on 2026-02-28; and RECV of AA-111 on 2026-03-01",
+          "expect": "four rows in this order: 2026-02-28 AB-123; 2026-03-01 AA-111; 2026-03-01 AB-123 without a ref, with Notes b, a; and 2026-03-01 AB-123 with ref x and Notes a"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R3"
+          ],
+          "given": "two RECV events of 9223372036854775807 units, ADJUST +5 and ADJUST -7, for the same day, SKU and ref",
+          "expect": "Received is exactly 18446744073709551614 and Adjusted is -2"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R2"
+          ],
+          "given": "100,000 RECV events for one day, SKU and ref, whose notes repeat eight values; the live heap after runtime.GC once 1,000 are added and again at the end",
+          "expect": "the heap grows by less than 1 MiB, and Notes has the eight values in order of first appearance"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestTotals"
+        ],
+        "missing_symbols": [
+          "Totals",
+          "NewTotals",
+          "Totals.Add",
+          "Totals.Rows"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/query",
+          "declaration": "type Totals struct{}"
+        },
+        {
+          "package": "internal/query",
+          "declaration": "func NewTotals() *Totals"
+        },
+        {
+          "package": "internal/query",
+          "declaration": "func (t *Totals) Add(ev event.Event)"
+        },
+        {
+          "package": "internal/query",
+          "declaration": "func (t *Totals) Rows() []ReportRow"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/query/report.go",
+          "symbols": [
+            "ReportRow",
+            "reportKey",
+            "Report"
+          ]
+        },
+        {
+          "path": "internal/query/query_test.go",
+          "symbols": [
+            "sample",
+            "sampleLedger"
+          ]
+        }
+      ],
+      "keep": [
+        "Report keeps its signature and result"
+      ],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "The ledger can forget the events it has applied",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/forget_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R2"
+          ],
+          "given": "RECV AB-123 40 W1 and HOLD AB-123 5 W1 id=h1 applied, then Forget, then Forget again",
+          "expect": "Journal and Applied are empty"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the ledger of B2.1 after Forget, then RELEASE AB-123 2 W1 id=h1 on line 3",
+          "expect": "it is applied; Positions is AB-123 W1 with OnHand 40 and Held 3; Journal and Applied hold only that event"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the ledger of B2.1 after Forget, then an event with an earlier timestamp, a HOLD with id=h1, a RELEASE of 6 with id=h1, and a SHIP AB-123 36 W1",
+          "expect": "the diagnostics timestamp before line 2, hold \"h1\" already open (line 2), hold \"h1\" has only 5 left, and insufficient stock: AB-123 at W1 has 35 available, need 36; Journal and Applied stay empty"
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R3"
+          ],
+          "given": "Forget on a new ledger, then RECV AB-123 1 W1; and the same event on a ledger that never forgets",
+          "expect": "both have the same Positions, Journal and Applied"
+        },
+        {
+          "id": "B2.5",
+          "requirements": [
+            "R2"
+          ],
+          "given": "100,000 RECV events for one position, with Forget after each Apply; the live heap after runtime.GC once 1,000 are applied and again at the end",
+          "expect": "the heap grows by less than 1 MiB"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestForget"
+        ],
+        "missing_symbols": [
+          "Ledger.Forget"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Forget()"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Ledger",
+            "Ledger.Apply",
+            "Ledger.record",
+            "Ledger.Journal",
+            "Ledger.Applied"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply",
+            "row"
+          ]
+        }
+      ],
+      "keep": [
+        "Without Forget, Journal and Applied return everything, as today"
+      ],
+      "traps": []
+    },
+    {
+      "id": "B3",
+      "title": "Commands read the log one line at a time",
+      "needs": [
+        "B2"
+      ],
+      "files": [
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/load.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/stream_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B3.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "for each of check, balance, history AB-123, find --count kind=RECV and report: Run over a generated log of 200,000 lines, with 100 HOLDs that stay open, 99 lines oops, and RECV lines for 100 SKUs in 2 warehouses on one day whose notes repeat 8 values of 8 bytes; the reader records the live heap after runtime.GC at lines 20,000 and 199,000",
+          "expect": "the heap grows by less than 4 MiB between the two readings, and the status is 1"
+        },
+        {
+          "id": "B3.2",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "200,000 RECV lines of AB-123 for 200 warehouses from the same kind of reader, with standard output sent to io.Discard; arguments find kind=RECV and history AB-123",
+          "expect": "the heap grows by less than 4 MiB between the two readings, and the status is 0"
+        },
+        {
+          "id": "B3.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "line 1 2026-03-01T10:00:00Z SHIP AB-123 1 W1, line 2 oops, line 3 2026-03-01T10:00:00Z RECV AB-123 5 W1, line 4 bad, line 5 2026-03-01T10:00:00Z SHIP AB-123 9 W1; arguments history ZZ-999, then check",
+          "expect": "stderr is lines 2 and 4 with expected at least 5 fields, then line 1: insufficient stock: AB-123 at W1 has 0 available, need 1, then line 5 with 5 available, need 9; history then adds stockroom: no events for ZZ-999. Both have status 1, and check prints applied=1 diagnostics=4"
+        },
+        {
+          "id": "B3.4",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the sample log of cli_test.go with every command line of TestCommandsOnACleanLog; the same log with history ZZ-999",
+          "expect": "stdout, stderr and the status are as that test states; then stockroom: no events for ZZ-999 and status 3"
+        },
+        {
+          "id": "B3.5",
+          "requirements": [
+            "R3"
+          ],
+          "given": "an empty log; and a log of a comment, a blank line and 2026-03-01T10:00:00Z RECV AB-123 5 W1 without a line ending, with CRLF after the first two; arguments check, balance and find kind=RECV for each",
+          "expect": "applied=0 diagnostics=0 and nothing for the other two; then applied=1 diagnostics=0, AB-123 W1 5 0 5 and 3: 2026-03-01T10:00:00Z RECV AB-123 5 W1; status 0"
+        },
+        {
+          "id": "B3.6",
+          "requirements": [
+            "R2",
+            "R3"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 1 W1 note=b, the same with note=a, the same with note=b, and RECV AB-123 1 W1 ref=x at 2026-03-02T10:00:00Z; arguments report --format csv",
+          "expect": "the header, then 2026-03-01,AB-123,,3,0,0,0,b; a and 2026-03-02,AB-123,x,1,0,0,0,"
+        },
+        {
+          "id": "B3.7",
+          "requirements": [
+            "R3"
+          ],
+          "given": "arguments report --format xml with a reader that fails the test when it is read",
+          "expect": "stderr is stockroom: --format needs text or csv then the usage line, the status is 2 and the reader is not read"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestLongLogUsesConstantMemory"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "type Totals struct{}"
+        },
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "func NewTotals() *Totals"
+        },
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "func (t *Totals) Add(ev event.Event)"
+        },
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "func (t *Totals) Rows() []ReportRow"
+        },
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Forget()"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "Run",
+            "runCommand",
+            "filterRows"
+          ]
+        },
+        {
+          "path": "internal/cli/load.go",
+          "symbols": []
+        },
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "ParseAll",
+            "ParseLine"
+          ]
+        },
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "Query.Match",
+            "Find"
+          ]
+        },
+        {
+          "path": "internal/query/history.go",
+          "symbols": [
+            "History"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "sample",
+            "run",
+            "failingReader",
+            "TestCommandsOnACleanLog"
+          ]
+        }
+      ],
+      "keep": [
+        "All syntax diagnostics come before all ledger diagnostics",
+        "find and history print in log order",
+        "A diagnostic outranks the not-found status of history"
+      ],
+      "traps": [
+        "The order of diagnostics must not change to the order in which lines are read",
+        "A short string cut from a line keeps the whole line in memory"
+      ]
+    }
+  ]
+}

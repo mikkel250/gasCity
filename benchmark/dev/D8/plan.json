@@ -1,0 +1,539 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "9e805580bbff499d080be36cb6ffc59bfd96b5903a69ffa21f85a4ef44f5633e",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "Line.Marker is the marker word, or empty for an event or a rejected line. A rejected marker line has Diag set.",
+    "The ledger owns the open block. The caller reports a line that did not parse with Fail."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "The log reader returns markers in line order",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/marker.go",
+          "action": "create"
+        }
+      ],
+      "test_files": [
+        "internal/event/marker_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLog of line 1 2026-03-01T10:00:00Z BEGIN, line 2 a blank line, line 3 2026-03-01T10:00:00Z RECV AB-123 5 W1 ref=BEGIN, line 4 oops, line 5 # BEGIN BEGIN, line 6 a tab, 2026-03-01T10:00:00Z, two tabs, COMMIT and CRLF, line 7 2026-03-01T10:00:00Z ABORT without a line ending",
+          "expect": "five Lines numbered 1, 3, 4, 6 and 7: marker BEGIN, the RECV event, a Diag line 4: expected at least 5 fields, marker COMMIT and marker ABORT"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLog of lines with the fields x BEGIN; BEGIN BEGIN; 2026-02-30T10:00:00Z COMMIT; 2026-03-01T10:00:00Z ABORT now; 2026-03-01T10:00:00Z BEGIN a b c d; x COMMIT now",
+          "expect": "the Diag messages bad timestamp \"x\", bad timestamp \"BEGIN\", bad timestamp \"2026-02-30T10:00:00Z\", ABORT takes no fields, BEGIN takes no fields and bad timestamp \"x\""
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLog of x BEGIN \"y, whose quote never closes",
+          "expect": "the Diag message unterminated quote"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R1",
+            "R8"
+          ],
+          "given": "ParseLog of 2026-03-01T10:00:00Z begin, of 2026-03-01T10:00:00Z BEGINS, of BEGIN alone, and of 2026-03-01T10:00:00Z begin AB-123 5 W1",
+          "expect": "the Diag message expected at least 5 fields for the first three and unknown kind \"begin\" for the last; Marker is empty for all"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R8"
+          ],
+          "given": "ParseKind of BEGIN, COMMIT and ABORT",
+          "expect": "false for each"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R8"
+          ],
+          "given": "an empty log; and a log without markers that has events, comments, blank lines and rejected lines",
+          "expect": "no Lines; then the events and diagnostics are those of ParseAll, in line order"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestParseLog"
+        ],
+        "missing_symbols": [
+          "Line",
+          "ParseLog"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/event",
+          "declaration": "type Line struct {\n\tNumber int\n\tEvent  Event\n\tMarker string\n\tDiag   *Diagnostic\n}"
+        },
+        {
+          "package": "internal/event",
+          "declaration": "func ParseLog(r io.Reader) ([]Line, error)"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "StampLayout",
+            "ParseAll",
+            "ParseLine"
+          ]
+        },
+        {
+          "path": "internal/event/token.go",
+          "symbols": [
+            "splitFields"
+          ]
+        },
+        {
+          "path": "internal/event/event.go",
+          "symbols": [
+            "Event",
+            "Diagnostic",
+            "Diagf"
+          ]
+        }
+      ],
+      "keep": [
+        "ParseAll and ParseLine do not change",
+        "Comments and blank lines are counted but yield nothing"
+      ],
+      "traps": [
+        "A line with more than two fields is still a marker line when its second field is a marker"
+      ]
+    },
+    {
+      "id": "B2",
+      "title": "COMMIT keeps a clean block and rolls back a failed one",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/block_commit_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R2",
+            "R3"
+          ],
+          "given": "Begin(1), RECV AB-123 10 W1, SHIP AB-123 10 W1, Commit(4), Begin(5), Commit(6)",
+          "expect": "no diagnostics; the position is OnHand 0, and Journal and Applied each hold two items"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R2",
+            "R4"
+          ],
+          "given": "Begin(1), RECV AB-123 1 W1 applied, Begin(3), Commit(4), Commit(5)",
+          "expect": "line 3: block already open (line 1); line 4: block from line 1 rolled back; line 5: no open block; Positions is empty"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R4",
+            "R6"
+          ],
+          "given": "RECV AB-123 10 W1, HOLD AB-123 4 W1 id=h1 and HOLD AB-123 1 W1 id=h2 applied; Begin(4); RELEASE AB-123 1 W1 id=h1, RELEASE AB-123 1 W1 id=h2, HOLD AB-123 1 W1 id=h3 and RECV CD-456 1 W2 applied; a SHIP AB-123 99 W1 that is rejected; Commit(10)",
+          "expect": "line 10: block from line 4 rolled back; Positions, Journal and Applied are as before Begin; then RELEASE AB-123 4 W1 id=h1 and RELEASE AB-123 1 W1 id=h2 are applied, and RELEASE AB-123 1 W1 id=h3 gets unknown hold \"h3\""
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R6"
+          ],
+          "given": "an event at 2026-03-01T10:00:00Z on line 1; Begin(2); an event at 2026-03-01T10:09:00Z on line 3; Fail; Commit(5); events at 2026-03-01T10:00:00Z on line 6 and at 2026-03-01T09:00:00Z on line 7",
+          "expect": "line 6 is applied, and line 7 gets timestamp before line 6"
+        },
+        {
+          "id": "B2.5",
+          "requirements": [
+            "R4"
+          ],
+          "given": "a rejected SHIP and a Fail before Begin(3), RECV AB-123 1 W1 applied, Commit(5)",
+          "expect": "Commit gives no diagnostic and the event stays applied"
+        },
+        {
+          "id": "B2.6",
+          "requirements": [
+            "R4",
+            "R6"
+          ],
+          "given": "Begin(1), Fail, RECV AB-123 1 W1 applied, Commit(4); then Begin(5), RECV AB-123 2 W1 applied, Commit(7)",
+          "expect": "line 4: block from line 1 rolled back; the second Commit gives no diagnostic, and the position is OnHand 2"
+        },
+        {
+          "id": "B2.7",
+          "requirements": [
+            "R3",
+            "R6"
+          ],
+          "given": "Begin(1), an event at 2026-03-01T10:09:00Z on line 2, Commit(3), an event at 2026-03-01T10:01:00Z on line 4",
+          "expect": "line 4: timestamp before line 2"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCommitBlock"
+        ],
+        "missing_symbols": [
+          "Ledger.Begin",
+          "Ledger.Commit",
+          "Ledger.Fail"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Begin(line int) *event.Diagnostic"
+        },
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Commit(line int) *event.Diagnostic"
+        },
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Fail()"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "hold",
+            "Ledger",
+            "New",
+            "Ledger.Apply",
+            "Ledger.Journal",
+            "Ledger.Applied"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply",
+            "row"
+          ]
+        }
+      ],
+      "keep": [
+        "Without a block, Apply behaves as before"
+      ],
+      "traps": [
+        "Positions and holds are kept behind pointers, so copying a map does not copy them"
+      ]
+    },
+    {
+      "id": "B3",
+      "title": "ABORT and the end of the log roll a block back",
+      "needs": [
+        "B2"
+      ],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/block_abort_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B3.1",
+          "requirements": [
+            "R5",
+            "R6"
+          ],
+          "given": "RECV AB-123 10 W1 and HOLD AB-123 3 W1 id=h1 applied; Begin(3); RELEASE AB-123 1 W1 id=h1, MOVE AB-123 2 W1>W2 and HOLD AB-123 1 W1 id=h2 applied; Abort(7)",
+          "expect": "Abort gives no diagnostic; Positions is AB-123 W1 with OnHand 10 and Held 3 alone; Journal and Applied hold two items each; RELEASE AB-123 3 W1 id=h1 is then applied and HOLD AB-123 1 W1 id=h2 too"
+        },
+        {
+          "id": "B3.2",
+          "requirements": [
+            "R5"
+          ],
+          "given": "Begin(1), Fail, RECV AB-123 1 W1 applied, Abort(4), Commit(5)",
+          "expect": "Abort gives no diagnostic, Commit gives line 5: no open block, and Positions is empty"
+        },
+        {
+          "id": "B3.3",
+          "requirements": [
+            "R2"
+          ],
+          "given": "Abort(1) with no open block, then Begin(2), Begin(3), Abort(4) and Abort(5)",
+          "expect": "line 1: no open block; line 3: block already open (line 2); no diagnostic for line 4; line 5: no open block"
+        },
+        {
+          "id": "B3.4",
+          "requirements": [
+            "R2",
+            "R6"
+          ],
+          "given": "RECV AB-123 1 W1 applied, Begin(2), RECV AB-123 10 W1 applied, Close; and the same with Fail before Close",
+          "expect": "line 2: block never closed, for both; the position is OnHand 1, and Journal and Applied hold one item"
+        },
+        {
+          "id": "B3.5",
+          "requirements": [
+            "R2",
+            "R8"
+          ],
+          "given": "Close on a new ledger, after a block that Commit kept, and after a block that Abort rolled back",
+          "expect": "no diagnostic, and the ledger does not change"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestAbortAndCloseBlock"
+        ],
+        "missing_symbols": [
+          "Ledger.Abort",
+          "Ledger.Close"
+        ]
+      },
+      "consumes": [
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Begin(line int) *event.Diagnostic"
+        },
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Commit(line int) *event.Diagnostic"
+        },
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Fail()"
+        }
+      ],
+      "produces": [
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Abort(line int) *event.Diagnostic"
+        },
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Close() *event.Diagnostic"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": []
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply",
+            "row"
+          ]
+        }
+      ],
+      "keep": [
+        "Commit and Begin keep their diagnostics"
+      ],
+      "traps": []
+    },
+    {
+      "id": "B4",
+      "title": "Every command applies blocks",
+      "needs": [
+        "B3"
+      ],
+      "files": [
+        {
+          "path": "internal/cli/load.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/blocks_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B4.1",
+          "requirements": [
+            "R3",
+            "R4",
+            "R6"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T10:00:01Z BEGIN, 2026-03-01T10:00:02Z SHIP AB-123 4 W1, oops, 2026-03-01T10:00:03Z COMMIT, 2026-03-01T10:00:01Z SHIP AB-123 1 W1; arguments balance",
+          "expect": "stdout AB-123 W1 9 0 9; stderr line 4: expected at least 5 fields, then line 5: block from line 2 rolled back; status 1"
+        },
+        {
+          "id": "B4.2",
+          "requirements": [
+            "R2",
+            "R7"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 10 W1, then at 2026-03-01T10:00:01Z: BEGIN, RECV CD-456 1 W2, BEGIN, SHIP CD-456 9 W2; arguments check",
+          "expect": "stdout applied=1 diagnostics=3; stderr is line 2: block never closed, line 4: block already open (line 2), and line 5: insufficient stock: CD-456 at W2 has 1 available, need 9, in that order; status 1"
+        },
+        {
+          "id": "B4.3",
+          "requirements": [
+            "R1",
+            "R4"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: line 1 BEGIN now, line 2 COMMIT, line 3 BEGIN, line 4 RECV AB-123 1 W1, line 5 COMMIT now, line 6 COMMIT; arguments check",
+          "expect": "stdout applied=0 diagnostics=4; stderr is line 1: BEGIN takes no fields, line 5: COMMIT takes no fields, line 2: no open block, line 6: block from line 3 rolled back"
+        },
+        {
+          "id": "B4.4",
+          "requirements": [
+            "R5",
+            "R6"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: BEGIN, RECV AB-123 10 W1 ref=a, ABORT; arguments history AB-123, find ref=a, report, balance and check",
+          "expect": "history gives stockroom: no events for AB-123 and status 3; the next three print nothing; check prints applied=0 diagnostics=0; status 0 for those four"
+        },
+        {
+          "id": "B4.5",
+          "requirements": [
+            "R1",
+            "R3"
+          ],
+          "given": "2026-03-01T12:00:00Z BEGIN, 2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T08:00:00Z COMMIT, 2026-03-01T10:00:00Z SHIP AB-123 10 W1; arguments balance and history AB-123",
+          "expect": "AB-123 W1 0 0 0; then 2026-03-01T10:00:00Z RECV W1 +10 10 0 and 2026-03-01T10:00:00Z SHIP W1 -10 0 0; status 0"
+        },
+        {
+          "id": "B4.6",
+          "requirements": [
+            "R6",
+            "R7"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: BEGIN, RECV AB-123 5 W1, SHIP AB-123 6 W1, COMMIT, SHIP AB-123 1 W1; arguments check",
+          "expect": "stdout applied=0 diagnostics=3; stderr is line 3 with has 5 available, need 6, line 4: block from line 1 rolled back, and line 5 with has 0 available, need 1"
+        },
+        {
+          "id": "B4.7",
+          "requirements": [
+            "R8"
+          ],
+          "given": "the log of B4.5; arguments check, find qty=10 and find kind=BEGIN",
+          "expect": "applied=2 diagnostics=0; the lines 2: 2026-03-01T10:00:00Z RECV AB-123 10 W1 and 4: 2026-03-01T10:00:00Z SHIP AB-123 10 W1; status 2 with stockroom: query: unknown kind \"BEGIN\""
+        },
+        {
+          "id": "B4.8",
+          "requirements": [
+            "R8"
+          ],
+          "given": "the sample log of cli_test.go with every command line of TestCommandsOnACleanLog",
+          "expect": "stdout, stderr and the status are as that test states"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestBlocks"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/event",
+          "declaration": "type Line struct {\n\tNumber int\n\tEvent  Event\n\tMarker string\n\tDiag   *Diagnostic\n}"
+        },
+        {
+          "from": "B1",
+          "package": "internal/event",
+          "declaration": "func ParseLog(r io.Reader) ([]Line, error)"
+        },
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Begin(line int) *event.Diagnostic"
+        },
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Commit(line int) *event.Diagnostic"
+        },
+        {
+          "from": "B2",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Fail()"
+        },
+        {
+          "from": "B3",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Abort(line int) *event.Diagnostic"
+        },
+        {
+          "from": "B3",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) Close() *event.Diagnostic"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/load.go",
+          "symbols": []
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
+          ]
+        }
+      ],
+      "keep": [
+        "All syntax diagnostics come before all ledger diagnostics",
+        "A read error is reported as today"
+      ],
+      "traps": [
+        "The diagnostic for an unclosed block belongs at the line of its BEGIN, before later lines of the ledger group"
+      ]
+    }
+  ]
+}
