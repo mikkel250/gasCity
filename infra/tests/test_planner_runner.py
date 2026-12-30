@@ -402,7 +402,9 @@ class PlannerRunnerTests(unittest.TestCase):
                      f'state up to {preflight.MAX_TRAPS} mistakes',
                      # The rules for choosing criteria.
                      '- Choose criteria that tell right code from nearly right code.',
-                     'one telling case through the new function.',
+                     '- Ask only for inputs a test can create.',
+                     'list\n  that requirement ID again and give one telling case through the new function.',
+                     'Never\n  leave out a part the requirement fixes.',
                      '- Assert exactly what the requirement guarantees, and no more.',
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',

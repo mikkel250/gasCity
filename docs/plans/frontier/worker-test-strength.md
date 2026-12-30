@@ -129,7 +129,7 @@ There were 274 mutants. 19 did not build, 218 were caught (5 of those by a crash
 | Distinct untested cases, noise removed | About 6 over three runs | Judged by someone who doesn't know which prompt was used |
 | Tests that reject the correct reference | 1 criterion in each run | Target: none |
 | Beads that ignore a function they `consume` | 1 in each run | Target: none |
-| Batches stopped on a test or plan nobody could satisfy | 4 of 7 stopped, nearly all for this reason | Must not rise |
+| Batches stopped on a test or plan nobody could satisfy | 0 of 4 since #121 (runs A to D). The 4 earlier stops had causes that are already fixed, so they are not the baseline | 0 |
 | Public faults caught | 25, 25, 23 of 32 | Regression only |
 
 1. **Recompute "before" with U1.** My figures came from a throwaway script, and U1's operators may differ slightly.
@@ -138,7 +138,7 @@ There were 274 mutants. 19 did not build, 218 were caught (5 of those by a crash
 
 **What this can show.** Three batches are far too few for a rate. One escape in three allows a true rate anywhere from about 1% to 91%, and even no escapes in ten allows up to 26%. Survivor counts give many observations per batch, but they cluster by plan, so report them per batch and don't claim significance. A comparison of the old and new planner prompts would need its own registered experiment under `ab-v1`.
 
-**Success:** no candidate that passed the gates fails the oracle, no test rejects correct code, and stops caused by an unsatisfiable test or plan don't rise. Count stopped batches by cause. If those stops rise, revert U2 first.
+**Success:** no candidate that passed the gates fails the oracle, no test rejects correct code, and no batch stops on an unsatisfiable test or plan. Count stopped batches by cause. If one stops on a criterion that follows from a U2 rule, fix or revert that rule before the next batch.
 
 ## 5. No gate
 
@@ -159,4 +159,5 @@ A pass mark would refuse correct beads that score below run B's 82%, and a retry
 ## 7. Open questions
 
 1. **Tool (host):** charter §11.4 suggests Gremlins. I propose a small Go program instead: it needs no download or pinning, and it can mutate each bead's own commit. If the reviewer prefers Gremlins, U1's contract stays the same.
-2. **Unproven:** whether Luna follows the U2 rules without writing criteria that no code can pass. Only live plans will show that.
+2. **First planner samples (December 30, Auto, before the last prompt fix):** three of three plans passed preflight on the first answer, and all three cited R3 again for `runBatch`. Two asked for an `os.Stdin` that fails partway, which no test can create, so the prompt now forbids that.
+3. **Unproven:** whether Luna follows the U2 rules without writing criteria that no code can pass. Only live plans will show that.
