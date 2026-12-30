@@ -93,7 +93,7 @@ elif args[0] == 'exec':
     elif inner[:3] == ['gc', 'bd', 'list']:
         print(json.dumps(state['workflows']))
     elif inner[:3] == ['gc', 'bd', 'show']:
-        print(json.dumps([row for row in state['workflows'] if row['id'] == inner[3]]))
+        print(json.dumps(state['show'] or [row for row in state['workflows'] if row['id'] == inner[3]]))
     elif inner[:4] == ['timeout', '20', 'cat', '--']:
         sys.stdout.write(state['ledger'])
     elif inner[:2] == ['pilot-run', 'report']:
@@ -199,6 +199,8 @@ with (home / 'calls').open('a') as calls:
     calls.write(json.dumps([Path(__file__).stem]) + '\n')
 '''
 
+TOOLS = {'SNAPSHOT': SNAPSHOT, 'EXPORT': EXPORT, 'LINEAGE': LINEAGE, 'ORACLE': ORACLE, 'EXPERIMENT': EXPERIMENT}
+
 
 def with_digests(records, identity):
     """The records as batch-stage would have written them, or as a forger who knows the format would."""
@@ -238,7 +240,7 @@ class Case(unittest.TestCase):
         docker.chmod(0o755)
         self.enterContext(patch.dict(os.environ, {'FAKE': str(self.home), 'PATH': f'{docker.parent}:{os.environ["PATH"]}'}))
         self.enterContext(patch.object(program, 'BACKUPS', self.work / 'backups'))
-        self.use_fakes('SNAPSHOT', 'EXPORT', 'LINEAGE', 'ORACLE', 'EXPERIMENT')
+        self.use_fakes()
         self.task = json.loads((self.state / 'tasks/D2/approval.json').read_text())
         self.identity = {'profile': 'auto-pilot-v1', 'profile_schema_version': 2, 'provider': 'cursor',
                          'profile_sha256': SHA(PROFILE.read_bytes()).hexdigest(), 'requested_model': 'auto',
@@ -248,13 +250,13 @@ class Case(unittest.TestCase):
             'launched': [], 'workflows': [], 'main': 'a' * 40, 'ledger': '', 'report': '', 'chain': None,
             'manifest': {'sha256': 'b' * 64, 'value': self.manifest()}, 'snapshot': 'ok', 'snapshot_manifest': {},
             'export': 'ok', 'export_receipt': {}, 'lineage': 'ok', 'lineage_verdict': {}, 'commands': {},
-            'oracle': 'pass', 'oracle_verdict': {}, 'next': None}
+            'oracle': 'pass', 'oracle_verdict': {}, 'next': None, 'show': None}
         self.write()
 
-    def use_fakes(self, *names):
-        for name in names:
+    def use_fakes(self):
+        for name in TOOLS:
             path = self.home / f'{name.lower()}.py'
-            path.write_text(FAKE_TOOL + globals()[name])
+            path.write_text(FAKE_TOOL + TOOLS[name])
             if name == 'SNAPSHOT':  # The one program that runs under bash.
                 script = self.home / 'snapshot.sh'
                 script.write_text(f'exec {sys.executable} {path} "$@"\n')
@@ -441,6 +443,9 @@ class Approve(Case):
         self.assertFalse((self.state / 'tasks/T1').exists())
         self.assertEqual([path.name for path in (self.state / 'tasks').iterdir() if path.name.startswith('.')], [])
 
+    def test_a_task_id_that_is_not_a_plain_name(self):
+        self.refused('the task ID is not a plain name', 'approve', self.package(name='T 1'))
+
     def test_the_title_scan_runs(self):
         package = self.package()
         spec = (package / 'spec.md').read_text() + '\n# Catalog CLI batch\n'
@@ -487,6 +492,8 @@ class Approve(Case):
         self.state.chmod(0o750)
         self.refused('must be yours alone', 'approve', DEV / 'D2')
         self.state.chmod(0o700)
+        with patch.object(program.os, 'getuid', return_value=os.getuid() + 1):
+            self.refused('must be yours alone', 'approve', DEV / 'D2')
         inside = Path(self.enterContext(tempfile.TemporaryDirectory(dir=ROOT / 'infra/tests')))
         self.state, state = inside, self.state
         self.refused('must be outside the checkout', 'approve', DEV / 'D2')
@@ -529,12 +536,18 @@ class Approve(Case):
         # Its directory was moved away, and Gas City still has it.
         self.write(launched=[], workflows=[{'id': 'ff-0', 'metadata': {}}])
         self.refused('has run a workflow', *self.bind())
+        self.write(workflows={})
+        self.refused('did not list its workflows', *self.bind())
         self.write(workflows=[])
-        self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest(profile_sha256='4' * 64)})
-        self.refused('does not run the auto-pilot-v1 profile of this checkout', *self.bind())
+        for change in ({'profile_sha256': '4' * 64}, {'profile': '../profiles/auto-pilot-v1'}):
+            self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest(**change)})
+            self.refused('profile of this checkout', *self.bind())
         self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest(superpowers_revision=None)})
         self.refused('does not name the whole profile', *self.bind())
-        self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest(config_sha256=None)})
+        for change in ({'config_sha256': None}, {'worker_cli': ''}):
+            self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest(**change)})
+            self.refused('does not name its configuration', *self.bind())
+        self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest()}, main='HEAD')
         self.refused('does not name its configuration', *self.bind())
         self.assertEqual(list((self.state / 'factories').iterdir()), [])
 
@@ -563,6 +576,7 @@ class Approve(Case):
         self.refused('give --project, --run and --wall-limit together', 'approve', DEV / 'D2', '--run', self.RUN)
         self.refused('give --project, --run and --wall-limit together', 'approve', DEV / 'D2', '--experiment', 'E9-test')
         self.refused('invalid run ID', *self.bind('../run-1'))
+        self.refused('invalid run ID or project name', *('../bench' if arg == 'bench-1' else arg for arg in self.bind()))
         self.refused('invalid experiment ID', *self.bind(self.RUN, None, '--experiment', '../x'))
         limited = list(self.bind())
         limited[limited.index('3300')] = '0'
@@ -570,7 +584,9 @@ class Approve(Case):
         for found in ([], ['c' * 64, 'd' * 64]):
             self.write(containers=found)
             self.refused(f'has {len(found)} city containers', *self.bind())
-        self.write(containers=['c' * 64], running=False)
+        self.write(containers=['c' * 64], volume_created='')
+        self.refused('has no name or creation time', *self.bind())
+        self.write(volume_created='2026-12-30T10:00:00Z', running=False)
         self.refused('the container is not running', *self.bind())
         self.refused('needs --experiment', *self.bind(self.RUN, self.package()))
 
@@ -634,6 +650,8 @@ class Collect(Case):
         self.refused('the launch does not match the approval: replay', *self.PASS)
         self.save_launch(launch, root='')
         self.refused('does not name one workflow', *self.PASS)
+        self.save_launch(launch, root=f'{self.ROOT_BEAD}\nWorkflow bead: ff-2')
+        self.refused('does not name one workflow', *self.PASS)
         (self.directory / 'launch.txt').write_text('')
         self.refused('the launch snapshot is not one JSON object', *self.PASS)
         (self.directory / 'launch.txt').unlink()
@@ -672,6 +690,10 @@ class Collect(Case):
             self.refused(f'closed the workflow as {outcome}, which is not gates_passed', *self.PASS)
         self.write(workflows=[])
         self.refused('Gas City does not show workflow', *self.PASS)
+        self.close('pass')
+        self.write(show=[{**self.fake['workflows'][0], 'id': 'ff-other'}])
+        self.refused('Gas City does not show workflow', *self.PASS)
+        self.write(show=None)
         self.close('pass')
         self.fake['workflows'][0]['closed_at'] = None
         self.write()
@@ -765,6 +787,24 @@ class Collect(Case):
         self.write(commands={})
         self.passes(*self.PASS)
         self.assertIn('failures.jsonl', self.receipt()['files'])
+
+    def test_an_approved_file_that_changed(self):
+        for name in ('spec.md', 'plan.json', 'seed.bundle'):
+            path = self.state / 'tasks/D2' / name
+            data = path.read_bytes()
+            path.write_bytes(data + b' ')
+            self.refused(f'{name} is not the approved file', *self.PASS)
+            path.write_bytes(data)
+        self.nothing_exported()
+
+    def test_another_end_after_an_unfinished_one_reads_the_factory_again(self):
+        self.write(lineage='fail')
+        self.refused('lineage did not pass', *self.PASS)
+        self.refused('closed the workflow as pass, which is not capped', *self.end('capped'))
+        self.write(broken=['ps'])
+        self.passes(*self.end('infra', '--reason', 'lineage does not run'))
+        self.assertIn('ps is broken', self.receipt()['problems'][0])
+        self.assertNotIn('candidate', self.receipt())
 
     def test_a_kept_bundle_that_changed(self):
         self.write(lineage='fail')
@@ -879,6 +919,8 @@ class Collect(Case):
                 self.refused('does not show why the run ended', *self.end(end))
                 self.tell([('B1', 'red', 1, 'red:compile')])
                 self.refused('B1 red did not fail every attempt', *self.end(end))
+                self.tell([('B1', 'red', 1, 'red:compile'), ('B1', 'red', 2, 'red:pass')])
+                self.refused('B1 red did not fail every attempt', *self.end(end))
                 self.tell([])
                 self.refused('it has no attempt', *self.end(end))
                 self.write(ledger='damaged\n')
@@ -933,6 +975,18 @@ class Collect(Case):
         self.passes(*self.end('infra', '--reason', 'the container is gone'))
         self.assertIn('0 city containers', self.receipt()['problems'][1])
         (self.directory / 'receipt.json').unlink()
+        self.write(containers=['c' * 64])
+        self.save_launch(self.approval['launch'])
+        self.fake['workflows'][0]['closed_at'] = 'yesterday'
+        self.write()
+        self.passes(*self.end('infra', '--reason', 'the clock is wrong'))
+        self.assertIn("closed_at is not a UTC time: 'yesterday'", self.receipt()['problems'])
+        (self.directory / 'receipt.json').unlink()
+        self.write(show=[7])
+        self.passes(*self.end('infra', '--reason', 'Gas City answers nonsense'))
+        self.assertIn('TypeError', self.receipt()['problems'][0])
+        (self.directory / 'receipt.json').unlink()
+        self.write(show=None)
         # A run that still works: its ledger may grow until the next try, and neither copy is lost.
         self.write(containers=['c' * 64])
         self.save_launch(self.approval['launch'])

@@ -198,17 +198,14 @@ class Factory:
 
     def bead(self, bead):
         found = json.loads(self.inside('gc', 'bd', 'show', bead, '--json'))
-        require(isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict)
-                and found[0].get('id') == bead and isinstance(found[0].get('metadata'), dict),
-                f'Gas City does not show workflow {bead}')
+        require([row['id'] for row in found] == [bead], f'Gas City does not show workflow {bead}')
         return found[0]
 
     def workflows(self):
         """Every workflow Gas City has, whatever became of it."""
         found = json.loads(self.inside('gc', 'bd', 'list', '--all', '--limit', '0', '--metadata-field',
                                        'gc.kind=workflow', '--json'))
-        require(isinstance(found, list) and all(isinstance(workflow, dict) for workflow in found),
-                'Gas City did not list its workflows')
+        require(isinstance(found, list), 'Gas City did not list its workflows')
         return found
 
     def launched(self):
@@ -216,7 +213,8 @@ class Factory:
         directory away, and then only Gas City still shows the launch."""
         lines = self.inside(*PILOT_BATCH, 'workflows', RUNS).decode().splitlines()
         return {line.split()[0] for line in lines} | {
-            (workflow.get('metadata') or {}).get('gc.var.run') or workflow.get('id') for workflow in self.workflows()}
+            # None for a workflow that names no run. It was launched here all the same.
+            (workflow.get('metadata') or {}).get('gc.var.run') for workflow in self.workflows()}
 
     def main(self):
         return self.inside(*PILOT_BATCH, 'git', '-C', '/factory/pilot', 'rev-parse', '--verify',
@@ -311,8 +309,7 @@ def factory_record(state, factory, manifest):
     identity = {key: manifest.get(key) for key in IDENTITY}
     require(all(identity.values()), 'the manifest does not name the whole profile')
     profile = PROFILES / f'{identity["profile"]}.json'
-    require(re.fullmatch(r'[a-z0-9-]+', identity['profile']) and profile.is_file()
-            and file_sha256(profile) == identity['profile_sha256'],
+    require(re.fullmatch(r'[a-z0-9-]+', identity['profile']) and file_sha256(profile) == identity['profile_sha256'],
             f'the factory does not run the {identity["profile"]} profile of this checkout')
     record = {'schema': 1, 'project': factory.project, 'context': factory.context, 'volume': factory.volume,
               'identity': identity, 'max_attempts': json.loads(profile.read_bytes())['max_attempts_per_step'],
@@ -515,8 +512,7 @@ def read_chain(run, factory, records):
     require({key: value for key, value in chain.items() if key != 'commits'} == approved,
             'the chain does not match the approval, or is a replay')
     commits = chain.get('commits')
-    require(isinstance(commits, list) and all(isinstance(entry, dict) and entry.keys() == {'bead', 'stage', 'commit'}
-                                              and SHA.fullmatch(str(entry['commit'])) for entry in commits)
+    require(all(entry.keys() == {'bead', 'stage', 'commit'} and SHA.fullmatch(entry['commit']) for entry in commits)
             and [(entry['bead'], entry['stage']) for entry in commits] == run.steps,
             'the chain does not hold one commit for every approved step, in order')
     accepted = {(record['bead'], record['stage']): record['commit'] for record in records
@@ -656,7 +652,7 @@ def collect(args):
             return None
         try:
             return work()
-        except (Refused, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        except Exception as exc:  # Whatever is wrong with it, the operator's reason stands.
             problems.append(str(exc) if isinstance(exc, Refused) else repr(exc))
             return None
 
@@ -679,9 +675,8 @@ def collect(args):
         lines = look(lambda: read_report(run, factory, records), factory, records)
         main = look(lambda: factory.main(), factory)
     started, ended = (workflow or {}).get('created_at'), (workflow or {}).get('closed_at')
-    seconds = None
-    if started and ended or end not in WRITTEN:
-        seconds = int((moment(ended, 'closed_at') - moment(started, 'created_at')).total_seconds())
+    seconds = look(lambda: int((moment(ended, 'closed_at') - moment(started, 'created_at')).total_seconds()),
+                   started, ended)
     reason, limit = given or None, run.approval['wall_limit_seconds']
     if end == 'timeout':
         require(seconds >= limit, f'the workflow was cancelled after {seconds} of the {limit} seconds it may take')

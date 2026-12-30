@@ -66,6 +66,7 @@ python3 -I -B benchmark/admit.py benchmark/dev/D2                 # one task, in
 python3 -I -B benchmark/admit.py benchmark/dev/D*                 # all ten
 python3 -I -B benchmark/admit.py --sandbox host benchmark/dev/D2  # local Go toolchain
 python3 -B -m unittest benchmark/test_admit.py infra/tests/test_benchmark_isolation.py
+python3 -B -m unittest infra/tests/test_benchmark_run.py          # BENCHMARK_RUN_DOCKER=1 adds a run with Docker
 (cd benchmark/stockroom && go test ./...)
 ```
 
@@ -104,7 +105,7 @@ files are in `~/.local/state/gascity/benchmark` (`--state` picks another private
 run() { python3 -I infra/operator/benchmark-run "$@"; }
 city() { docker --context desktop-linux exec -i "$PROJECT-city-1" "$@"; }
 
-run approve benchmark/dev/D1                       # prints `directory`: seed.bundle, spec.md, plan.json, approval.json
+directory=$(run approve benchmark/dev/D1 | jq -r .directory)   # seed.bundle, spec.md, plan.json and approval.json
 for file in seed.bundle spec.md plan.json; do city sh -c "cat > /tmp/$file" < "$directory/$file"; done
 RUN=$(city pilot-run prepare --plan /tmp/plan.json --spec /tmp/spec.md --seed /tmp/seed.bundle)
 
@@ -113,7 +114,7 @@ city pilot-run launch "$RUN" | tee ~/.local/state/gascity/benchmark/runs/"$RUN"/
 city pilot-run wait "$RUN" --timeout 55m
 
 run collect "$RUN" --end gates_passed
-run score "$RUN"                                   # straight after collect
+run score "$RUN"   # straight after collect
 ```
 
 **`approve TASK_DIR`** makes the seed commit described above, checks it against `task.json` and the plan, runs the
