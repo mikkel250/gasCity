@@ -159,5 +159,6 @@ A pass mark would refuse correct beads that score below run B's 82%, and a retry
 ## 7. Open questions
 
 1. **Tool (host):** charter §11.4 suggests Gremlins. I propose a small Go program instead: it needs no download or pinning, and it can mutate each bead's own commit. If the reviewer prefers Gremlins, U1's contract stays the same.
-2. **First planner samples (December 30, Auto, before the last prompt fix):** three of three plans passed preflight on the first answer, and all three cited R3 again for `runBatch`. Two asked for an `os.Stdin` that fails partway, which no test can create, so the prompt now forbids that.
-3. **Unproven:** whether Luna follows the U2 rules without writing criteria that no code can pass. Only live plans will show that.
+2. **Planner samples (December 30, on Auto):** the merged wording gave four accepted Catalog plans out of four, each on the first answer and each citing R3 again for `runBatch`. It blocked D10, whose R2 and R5 conflict, in three runs of three, as `main`'s prompt did. Two earlier wordings failed: one produced criteria needing an `os.Stdin` that fails partway, and one planned D10 instead of blocking it, twice in two runs. Rerun D10 after any change to the blocking rules.
+3. **First batch on a U2 plan (`run-PmdRLyms`, Auto):** 10 of 10 stages on the first attempt, oracle 24 of 24, 28 of 32 public faults caught, and no test rejected correct code. It used an earlier wording and an image without U3, and it is one run.
+4. **Unproven:** whether Luna follows the U2 rules without writing criteria that no code can pass. Only live plans will show that.
