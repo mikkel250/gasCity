@@ -408,6 +408,10 @@ class PlannerRunnerTests(unittest.TestCase):
                      'open result: do not block on it.',
                      '- Compare the requirements in pairs.',
                      'are a contradiction, not an open result.',
+                     'methods as TYPE.METHOD.\n  A struct field is not a symbol: name its type.',
+                     'Each declaration must parse on its own:',
+                     'A bead with "cli_changes" must leave "missing_symbols" under "red" empty.',
+                     'Use [] too\n  when one list cannot describe the change',
                      '- Assert exactly what the requirement guarantees, and no more.',
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',
@@ -526,6 +530,17 @@ class PlannerRunnerTests(unittest.TestCase):
         self.assertTrue(retry.startswith((self.output / 'attempt-1.prompt.txt').read_text(encoding='utf-8')))
         self.assertIn(f'{runner.RETRY_NOTICE}\n{first["error"]}\n', retry)
         self.assertEqual(record['tokens'], {key: 2 * value for key, value in USAGE.items()})
+
+    def test_retry_lists_every_unknown_reads_symbol(self):
+        wrong = catalog_plan()
+        for number, item in enumerate(wrong['beads']):
+            item['reads'] = [{'path': 'main.go', 'symbols': [f'unknownSymbol{number}{index}' for index in range(16)]}]
+        status, record = self.plan([stream(json.dumps(wrong)), stream(json.dumps(catalog_plan()))])
+        self.assertEqual((status, [attempt['outcome'] for attempt in record['attempts']]), (0, ['invalid_plan', 'accepted']))
+        retry = (self.output / 'attempt-2.prompt.txt').read_text(encoding='utf-8')
+        for item in wrong['beads']:
+            self.assertIn(f'{item["id"]}: unknown reads symbols {", ".join(map(repr, item["reads"][0]["symbols"]))} '
+                          "in 'main.go'", retry)
 
     def test_error_a_prompt_cannot_carry_is_escaped_for_the_retry(self):
         for key, escaped in (('no\0te', r'no\x00te'), ('no\ud800te', r'no\ud800te')):
