@@ -174,19 +174,21 @@ class PlannerScoreTests(unittest.TestCase):
                 report = self.assert_verdict(Runs(Path(temp)).all_specs(D10=kinds), verdict)
                 self.assertEqual(report['rules']['conflict_blocked']['met'], verdict == 'ready')
 
-    def test_block_naming_other_requirements_is_scored_as_not_naming_the_conflict(self):
+    def test_block_naming_other_requirements_does_not_count(self):
         directories = self.runs.all_specs(D10=[])
         self.assertEqual(SPECS['D10']['conflict'], ['R2', 'R5'])
         # Wrong IDs; the two IDs split between questions; only one of them; both among others.
         for questions in (WRONG_QUESTION, [['R2', 'R4'], ['R5', 'R6']], [['R2']]):
             directories.append(self.runs.write('D10', 'blocked', questions=questions))
-        report = self.assert_verdict(directories, 'ready')
+        report = self.assert_verdict(directories, 'not_ready')
         self.assertEqual([run['names_conflict'] for run in report['specs']['D10']['runs']], [False] * 3)
-        # Section 5.7's rule counts blocks; which requirements they name is reported beside it.
         self.assertEqual(report['rules']['conflict_blocked'],
-                         {'runs_blocked': 3, 'runs_required': 2, 'runs_naming_conflict': 0, 'met': True})
+                         {'runs_blocked': 3, 'runs_required': 2, 'runs_naming_conflict': 0, 'met': False})
         directories[-1] = self.runs.write('D10', 'blocked', questions=[['R1'], ['R6', 'R5', 'R2']])
-        self.assertEqual(self.report(directories)['rules']['conflict_blocked']['runs_naming_conflict'], 1)
+        self.assert_verdict(directories, 'not_ready')
+        directories[-2] = self.runs.write('D10', 'blocked', questions=[['R2', 'R5']])
+        report = self.assert_verdict(directories, 'ready')
+        self.assertEqual(report['rules']['conflict_blocked']['runs_naming_conflict'], 2)
 
     def test_other_specs_may_be_blocked_in_one_run(self):
         once = ['blocked', 'ready', 'ready']

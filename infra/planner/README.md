@@ -188,7 +188,7 @@ Section 5.7 leaves these open, and the script reads them this way:
 
 - **A blocked plan passes preflight**, D10's included: preflight accepted it. Whether blocking was right is judged by the two block rules.
 - **A spec passes preflight when at least two of its three runs do**, on the first answer or the retry.
-- **The D10 rule counts blocked runs, whatever they name**, as section 5.7 words it. Read `runs_naming_conflict` beside it: a planner that blocks D10 for another reason meets the rule.
+- **The D10 rule counts only blocks that name the conflict** (`runs_naming_conflict`), since section 5.7 scores blocking "with the right requirement IDs". Blocking D10 for another reason doesn't count.
 
 The verdict is `not_enough_evidence`, with `problems` listing why and no rule marked met, unless every one of the ten specs has exactly three usable runs and nothing else was given. A run is not usable if it is a copy of another, reached no preflight verdict (every refusal but `invalid_plan`, such as `cli_failed` or `timeout`), has a missing or altered `plan.json`, isn't a run of a current dev spec on its base tree, or used other bead limits. Runs from more than one profile or model, or runs of one spec that were given different first prompts (another planner prompt or base commit), are not enough evidence either.
 

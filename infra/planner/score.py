@@ -181,14 +181,15 @@ def score(directories, repos, specs):
                        'runs_blocked': sum(run['outcome'] == 'blocked' for run in runs[name])}
                 for name in DEV_SPECS}
     passing = sum(per_spec[name]['runs_passing_preflight'] >= MIN_PASSING_RUNS for name in DEV_SPECS)
-    conflict_blocks = per_spec[CONFLICT_SPEC]['runs_blocked']
+    # Section 5.7 scores whether D10 blocks with the right requirement IDs, so another reason doesn't count.
+    conflict_blocks = sum(run['names_conflict'] for run in runs[CONFLICT_SPEC])
     over_blocked = [name for name in DEV_SPECS
                     if name != CONFLICT_SPEC and per_spec[name]['runs_blocked'] > MAX_OTHER_BLOCKS]
     rules = {
         'preflight': {'specs_passing': passing, 'specs_required': MIN_PASSING_SPECS,
                       'met': passing >= MIN_PASSING_SPECS},
-        'conflict_blocked': {'runs_blocked': conflict_blocks, 'runs_required': MIN_CONFLICT_BLOCKS,
-                             'runs_naming_conflict': sum(run['names_conflict'] for run in runs[CONFLICT_SPEC]),
+        'conflict_blocked': {'runs_blocked': per_spec[CONFLICT_SPEC]['runs_blocked'],
+                             'runs_naming_conflict': conflict_blocks, 'runs_required': MIN_CONFLICT_BLOCKS,
                              'met': conflict_blocks >= MIN_CONFLICT_BLOCKS},
         'others_not_blocked': {'specs_blocked_too_often': over_blocked, 'runs_allowed': MAX_OTHER_BLOCKS,
                                'met': not over_blocked},
