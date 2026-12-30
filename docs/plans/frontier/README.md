@@ -9,6 +9,7 @@ December 22, 2026. Four designs take the factory from its current state to Phase
 | [gate-audit.md](gate-audit.md) | Reproduced false passes F1 to F14. Prompts S3 and A2 | What a gate must refuse |
 | [phase-2-design.md](phase-2-design.md) | Benchmark, experiments, reviewer, planner. Prompts P1 to P9 | Plan schema and Phase 2 |
 | [worker-test-strength.md](worker-test-strength.md) | Why worker tests miss faults, and units U1 to U4 | Rules for choosing test cases |
+| [stockroom-dispatch.md](stockroom-dispatch.md) | Running `stockroom` tasks through the factory. Units S1 to S8 | Units S1 to S8 |
 
 This file wins on order, dependencies and merge class. The [Haiku contingency plan](../2026-12-25-haiku-contingency.md) adds side work H1 to H6 and the restart script. The temporary host-merge exception ended with Phase 1b acceptance on December 30, 2026, so "Owner" merge class means the owner again.
 
@@ -36,6 +37,7 @@ Updated December 30, 2026. Update this section in the PR that changes an item's 
 | 20 (U1 to U4) | [Stronger worker tests](worker-test-strength.md). U1, the mutant report, is merged in [PR #128](https://github.com/mikkel250/gasCity/pull/128), and U2 and U3, the planner and implementer rules, in [PR #127](https://github.com/mikkel250/gasCity/pull/127). U4 needs a rebuilt image |
 | 20 (P2-P4) | Merged in [PR #126](https://github.com/mikkel250/gasCity/pull/126): packs from a commit, and plans for D1 to D9. Nothing calls the renderer at dispatch yet, and the bead judge can't take `stockroom` plans yet |
 | 20 (P2-P5) | Scoring merged in [PR #129](https://github.com/mikkel250/gasCity/pull/129). The first live section 5.7 run on Auto was `not_ready`: 7 of 10 specs passed preflight, and D4 blocked in every run. After [PR #130](https://github.com/mikkel250/gasCity/pull/130) it was `ready` on Auto: 10 of 10 passed, D10 blocked in 2 of 3 runs (the minimum), and D3 and D8 blocked once each. D4's three runs were repeated after its spec's last wording change |
+| 20 (S1 to S8) | [Planned](stockroom-dispatch.md). E0 needs all of them; one live D1 run needs S1, S2 and S4 to S7. S4 merges after U4's image is built |
 | G8 (Restart script) | Merged in [PR #73](https://github.com/mikkel250/gasCity/pull/73). It resumes nothing until the operator writes `STATE_DIR/same-account-PROVIDER` |
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
 | H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
