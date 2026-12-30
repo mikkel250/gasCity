@@ -34,6 +34,18 @@ Rules for beads:
 - Write the input as a concrete call to a Go function in the package, such as
   run([]string{"X"}, &out, &errOut), and the result as exact return values and
   output. No test may start a process or inspect source, imports or go.mod.
+- Choose criteria that tell right code from nearly right code. For each
+  requirement, consider empty input, the smallest and largest allowed values,
+  one past each limit, repeated or equal keys, and an error halfway through.
+  Pick the most telling cases that apply, and combine related inputs to stay
+  within the limits. Existing behavior that must not change goes under "keep"
+  or beside new behavior in a criterion, never in a red test of its own.
+- When new behavior depends on a rule that an earlier bead's code follows, list
+  that requirement ID again and give one telling case through the new function.
+  Do not repeat the earlier bead's other cases.
+- Assert exactly what the requirement guarantees, and no more. If it leaves a
+  result open, say that the result is not checked. List alternatives only when
+  the list is complete.
 - A limit on the implementation, such as "standard library only", is not a
   result. State it under "keep", and list its requirement ID on a related criterion.
 - Do not give a bead only behavior that an earlier bead may already implement,

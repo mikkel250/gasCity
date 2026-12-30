@@ -400,6 +400,10 @@ class PlannerRunnerTests(unittest.TestCase):
                      # The prompt file states two of preflight's limits in its own words.
                      f'- At most {preflight.MAX_FILES} production files per bead.',
                      f'state up to {preflight.MAX_TRAPS} mistakes',
+                     # The rules for choosing criteria.
+                     '- Choose criteria that tell right code from nearly right code.',
+                     'one telling case through the new function.',
+                     '- Assert exactly what the requirement guarantees, and no more.',
                      'every "keep" entry must still hold when all beads are\n  done.',
                      'never state temporary behavior that a later bead changes',
                      # The rule that preflight.check_later_options enforces.
