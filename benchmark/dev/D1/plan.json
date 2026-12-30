@@ -32,57 +32,66 @@
           "requirements": [
             "R1"
           ],
-          "given": "log lines RECV AB-123 40 W1, HOLD AB-123 40 W1 id=h1, RECV CD-456 9 W2, SHIP CD-456 9 W2, all at 2026-03-01T10:00:00Z; arguments balance --nonzero",
-          "expect": "stdout is exactly \"AB-123 W1 40 40 0\\n\", stderr is empty and the status is 0"
+          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 40 W1, HOLD AB-123 40 W1 id=h1, RECV AB-123 1 W2, RECV CD-456 9 W2, SHIP CD-456 9 W2; arguments balance --nonzero",
+          "expect": "stdout is the two lines AB-123 W1 40 40 0 and AB-123 W2 1 0 1, in that order; stderr is empty and the status is 0"
         },
         {
           "id": "B1.2",
           "requirements": [
             "R2"
           ],
-          "given": "the same log; arguments balance --nonzero --sku AB-123, balance --sku AB-123 --nonzero, balance --wh W1 --nonzero --sku AB-123",
-          "expect": "each prints exactly \"AB-123 W1 40 40 0\\n\" with status 0"
+          "given": "the log of B1.1; arguments balance --nonzero --sku AB-123 --wh W1, balance --sku AB-123 --nonzero --wh W1 and balance --wh W1 --sku AB-123 --nonzero",
+          "expect": "each prints only AB-123 W1 40 40 0, with status 0"
         },
         {
           "id": "B1.3",
           "requirements": [
+            "R1",
             "R2",
             "R4"
           ],
-          "given": "the same log; arguments balance --wh W2 --nonzero",
-          "expect": "stdout and stderr are empty and the status is 0"
+          "given": "the log of B1.1 with balance --sku CD-456 --nonzero, and an empty log with balance --nonzero",
+          "expect": "stdout and stderr are empty and the status is 0, for both"
         },
         {
           "id": "B1.4",
           "requirements": [
             "R3"
           ],
-          "given": "arguments balance --nonzero --sku AB-123 --nonzero",
-          "expect": "stderr is \"stockroom: duplicate flag \\\"--nonzero\\\"\\n\" then the usage line, stdout is empty and the status is 2"
+          "given": "arguments balance --nonzero --nonzero, and balance --nonzero --sku AB-123 --nonzero, with a reader that fails the test when it is read",
+          "expect": "stderr is stockroom: duplicate flag \"--nonzero\" then the usage line, stdout is empty and the status is 2, for both"
         },
         {
           "id": "B1.5",
           "requirements": [
-            "R4"
+            "R2"
           ],
-          "given": "a log of one line, 2026-03-01T10:00:00Z SHIP AB-123 1 W1; arguments balance --nonzero",
-          "expect": "stdout is empty, stderr is \"line 1: insufficient stock: AB-123 at W1 has 0 available, need 1\\n\" and the status is 1"
+          "given": "arguments balance --nonzero true, balance --nonzero=true, balance --nonzero --sku, and balance --sku --nonzero",
+          "expect": "status 2 with, in that order, stockroom: unknown argument \"true\", stockroom: unknown argument \"--nonzero=true\", stockroom: --sku needs a SKU and stockroom: bad sku \"--nonzero\", each then the usage line"
         },
         {
           "id": "B1.6",
           "requirements": [
-            "R5"
+            "R4"
           ],
-          "given": "the log of B1.1; arguments balance",
-          "expect": "stdout is \"AB-123 W1 40 40 0\\nCD-456 W2 0 0 0\\n\" and the status is 0"
+          "given": "line 1 2026-03-01T10:00:00Z RECV AB-123 4 W1, line 2 oops, line 3 2026-03-01T10:00:00Z SHIP AB-123 5 W1, line 4 2026-03-01T10:00:00Z SHIP AB-123 4 W1; arguments balance --nonzero, then balance",
+          "expect": "both give stderr line 2: expected at least 5 fields, then line 3: insufficient stock: AB-123 at W1 has 4 available, need 5, and status 1; the first prints nothing and the second prints AB-123 W1 0 0 0"
         },
         {
           "id": "B1.7",
           "requirements": [
             "R5"
           ],
-          "given": "arguments check --nonzero, help --nonzero, history --nonzero, find --nonzero, report --nonzero",
-          "expect": "status 2 with, in that order, \"stockroom: check takes no arguments\", \"stockroom: help takes no arguments\", \"stockroom: bad sku \\\"--nonzero\\\"\", \"stockroom: query: bad term \\\"--nonzero\\\"\" and \"stockroom: unknown argument \\\"--nonzero\\\"\", each then the usage line"
+          "given": "the log of B1.1; arguments balance, balance --wh W2 and balance --sku CD-456 --sku CD-456",
+          "expect": "the three lines AB-123 W1 40 40 0, AB-123 W2 1 0 1 and CD-456 W2 0 0 0; the last two of them; then status 2 with stockroom: duplicate flag \"--sku\" then the usage line"
+        },
+        {
+          "id": "B1.8",
+          "requirements": [
+            "R5"
+          ],
+          "given": "arguments check --nonzero, help --nonzero, history --nonzero, find --nonzero and report --nonzero",
+          "expect": "status 2 with, in that order, stockroom: check takes no arguments, stockroom: help takes no arguments, stockroom: bad sku \"--nonzero\", stockroom: query: bad term \"--nonzero\" and stockroom: unknown argument \"--nonzero\", each then the usage line"
         }
       ],
       "red": {
@@ -114,7 +123,10 @@
           "path": "internal/cli/cli_test.go",
           "symbols": [
             "run",
-            "usageLine"
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],

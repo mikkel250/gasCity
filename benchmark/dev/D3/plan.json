@@ -29,15 +29,15 @@
           "requirements": [
             "R1"
           ],
-          "given": "ParseTTL of \"60s\", \"5m\", \"2h\", \"1d\" and \"99999d\"",
-          "expect": "60 seconds, 5 minutes, 2 hours, 24 hours and 99999 times 24 hours, each with true"
+          "given": "ParseTTL of 1s, 60s, 5m, 2h, 1d and 99999d",
+          "expect": "1 second, 60 seconds, 5 minutes, 2 hours, 24 hours and 99999 times 24 hours, each with true"
         },
         {
           "id": "B1.2",
           "requirements": [
             "R1"
           ],
-          "given": "ParseTTL of \"\", \"s\", \"0s\", \"05m\", \"100000s\", \"5\", \"5w\", \"5S\", \"+5s\" and \"5ms\"",
+          "given": "ParseTTL of the empty string and of each of s, 5, 0s, 05m, 100000s, 5w, 5S, +5s, -5s, 5ms, 5 s, 1.5h and 5s5",
           "expect": "false for each"
         },
         {
@@ -45,32 +45,41 @@
           "requirements": [
             "R1"
           ],
-          "given": "ParseLine of \"2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=VALUE\" with VALUE 60s, then 0s, then 5w",
-          "expect": "an event whose ttl attribute is 60s, then the diagnostics \"bad ttl \\\"0s\\\"\" and \"bad ttl \\\"5w\\\"\""
+          "given": "ParseLine of a valid HOLD line with id=h1 and ttl=60s, ttl=\"60s\", ttl=0s, ttl=100000s and ttl=5w",
+          "expect": "events whose ttl attribute is 60s for the first two, then the diagnostics bad ttl \"0s\", bad ttl \"100000s\" and bad ttl \"5w\""
         },
         {
           "id": "B1.4",
           "requirements": [
             "R1"
           ],
-          "given": "ParseLine of a HOLD line with id=h1 ttl=1s ttl=bad, and of one with id=h1 ttl=bad colour=red",
-          "expect": "the diagnostics \"duplicate attribute \\\"ttl\\\"\" and \"bad ttl \\\"bad\\\"\""
+          "given": "ParseLine of HOLD lines whose attributes are id=h1 ttl=1s ttl=bad, then id=h1 ttl=bad ttl=1s, then id=h1 ttl=bad colour=red, then id=h1 colour=red ttl=bad, then ttl=1s",
+          "expect": "the diagnostics duplicate attribute \"ttl\", bad ttl \"bad\", bad ttl \"bad\", unknown attribute \"colour\" and missing attribute \"id\""
         },
         {
           "id": "B1.5",
           "requirements": [
             "R1"
           ],
-          "given": "ParseLine of RECV, SHIP, ADJUST, MOVE and RELEASE lines that carry ttl=1s and are otherwise valid",
-          "expect": "the diagnostic \"attribute \\\"ttl\\\" not allowed for KIND\" for each"
+          "given": "ParseLine of otherwise valid RECV, SHIP, ADJUST, MOVE and RELEASE lines, first with ttl=1s and then with ttl=bad",
+          "expect": "the diagnostic attribute \"ttl\" not allowed for KIND, in all ten cases"
         },
         {
           "id": "B1.6",
           "requirements": [
             "R2"
           ],
-          "given": "ParseLine of \"2026-03-01T10:00:00Z SHIP AB-123 5 W1 hold=h1\", and of RECV, ADJUST, MOVE, HOLD and RELEASE lines that carry hold=h1",
-          "expect": "an event whose hold attribute is h1, then \"attribute \\\"hold\\\" not allowed for KIND\" for each other kind"
+          "given": "ParseLine of a SHIP line with hold=h1, and of otherwise valid RECV, ADJUST, MOVE, HOLD and RELEASE lines with hold=h1",
+          "expect": "an event whose hold attribute is h1, then attribute \"hold\" not allowed for KIND for each other kind"
+        },
+        {
+          "id": "B1.7",
+          "requirements": [
+            "R2",
+            "R8"
+          ],
+          "given": "ParseLine of SHIP lines whose attributes are none, ref=a, hold=h1 hold=h1, and id=h1",
+          "expect": "events for the first two, then duplicate attribute \"hold\" and attribute \"id\" not allowed for SHIP"
         }
       ],
       "red": {
@@ -128,41 +137,58 @@
           "requirements": [
             "R2"
           ],
-          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 2 W1 hold=h1",
-          "expect": "the position is OnHand 38 and Held 3, and the journal entry of the SHIP has Change -2, OnHand 38 and Held 3"
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, HOLD AB-123 6 W1 id=h2, SHIP AB-123 2 W1 hold=h1",
+          "expect": "the position is OnHand 38 and Held 9, and the last journal entry has Change -2, OnHand 38 and Held 9"
         },
         {
           "id": "B2.2",
           "requirements": [
             "R2"
           ],
-          "given": "RECV AB-123 5 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1",
-          "expect": "the SHIP is applied although nothing is available, and the position is OnHand 0 and Held 0"
+          "given": "RECV AB-123 5 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 4 W1 hold=h1, SHIP AB-123 1 W1 hold=h1",
+          "expect": "both SHIPs are applied although nothing is available, and the position is OnHand 0 and Held 0"
         },
         {
           "id": "B2.3",
           "requirements": [
             "R2"
           ],
-          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then as line 3 each of SHIP AB-123 6 W1 hold=h1, SHIP AB-123 6 W2 hold=h1, SHIP CD-456 1 W1 hold=h1 and SHIP AB-123 5 W1 hold=zz",
-          "expect": "\"line 3: hold \\\"h1\\\" has only 5 left\", \"line 3: hold \\\"h1\\\" is for AB-123 at W1\" for the next two, and \"line 3: unknown hold \\\"zz\\\"\"; positions, holds and journal do not change"
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then as line 3 each of SHIP AB-123 6 W1 hold=h1, SHIP AB-123 6 W2 hold=h1, SHIP CD-456 1 W1 hold=h1 and SHIP AB-123 50 W1 hold=zz",
+          "expect": "the diagnostics hold \"h1\" has only 5 left, then hold \"h1\" is for AB-123 at W1 for the next two, then unknown hold \"zz\""
         },
         {
           "id": "B2.4",
           "requirements": [
-            "R2",
-            "R7"
+            "R4"
           ],
-          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1, then either RELEASE AB-123 1 W1 id=h1 or HOLD AB-123 7 W1 id=h1",
-          "expect": "the RELEASE gets \"unknown hold \\\"h1\\\"\"; the HOLD is applied and the position is OnHand 35 and Held 7"
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, a SHIP AB-123 6 W2 hold=h1 that is rejected, SHIP AB-123 5 W1 hold=h1",
+          "expect": "the last SHIP is applied; Positions has the one row AB-123 W1 with OnHand 35 and Held 0, Applied has three events and Journal three entries"
         },
         {
           "id": "B2.5",
           "requirements": [
+            "R2",
+            "R7"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1, then as line 4 each of RELEASE AB-123 1 W1 id=h1, SHIP AB-123 1 W1 hold=h1 and HOLD AB-123 7 W1 id=h1",
+          "expect": "the diagnostic unknown hold \"h1\" for the first two; the HOLD is applied and the position is OnHand 35 and Held 7"
+        },
+        {
+          "id": "B2.6",
+          "requirements": [
+            "R2",
+            "R7"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 4 W1 hold=h1, then as line 4 HOLD AB-123 1 W1 id=h1, then as line 5 RELEASE AB-123 1 W1 id=h1",
+          "expect": "line 4 gets hold \"h1\" already open (line 2); line 5 is applied and the position is OnHand 36 and Held 0"
+        },
+        {
+          "id": "B2.7",
+          "requirements": [
             "R8"
           ],
-          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then as line 3 SHIP AB-123 36 W1",
-          "expect": "the diagnostic \"line 3: insufficient stock: AB-123 at W1 has 35 available, need 36\""
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then as line 3 either SHIP AB-123 36 W1 or SHIP AB-123 35 W1",
+          "expect": "insufficient stock: AB-123 at W1 has 35 available, need 36; the other is applied and the position is OnHand 5 and Held 5"
         }
       ],
       "red": {
@@ -227,64 +253,68 @@
             "R5"
           ],
           "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1; 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; 2026-03-01T10:01:00Z RECV CD-456 1 W2; arguments history AB-123, then balance",
-          "expect": "the last history line is \"2026-03-01T10:01:00Z EXPIRE W1 0 40 0\"; balance prints \"AB-123 W1 40 0 40\\nCD-456 W2 1 0 1\\n\""
+          "expect": "the last history line is 2026-03-01T10:01:00Z EXPIRE W1 0 40 0; balance prints AB-123 W1 40 0 40 and CD-456 W2 1 0 1"
         },
         {
           "id": "B3.2",
           "requirements": [
             "R3"
           ],
-          "given": "the first two lines of B3.1 alone, then with 2026-03-01T10:00:59Z RELEASE AB-123 5 W1 id=h1 added; arguments balance",
-          "expect": "\"AB-123 W1 40 5 35\\n\", then \"AB-123 W1 40 0 40\\n\", both with status 0"
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1; 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; then nothing, or 2026-03-01T10:00:59Z SHIP AB-123 36 W1, or 2026-03-01T10:01:00Z SHIP AB-123 40 W1, or, with no ttl on the HOLD, 2036-03-01T10:00:00Z SHIP AB-123 36 W1; arguments balance",
+          "expect": "AB-123 W1 40 5 35 with status 0; the same with line 3: insufficient stock: AB-123 at W1 has 35 available, need 36; AB-123 W1 0 0 0 with status 0; and as the second case"
         },
         {
           "id": "B3.3",
           "requirements": [
+            "R3",
             "R4"
           ],
-          "given": "the first two lines of B3.1, then 2026-03-01T10:05:00Z SHIP AB-123 100 W1 and 2026-03-01T10:00:30Z RELEASE AB-123 5 W1 id=h1; arguments history AB-123",
-          "expect": "only line 3 has a diagnostic, \"line 3: insufficient stock: AB-123 at W1 has 40 available, need 100\"; the last history line is \"2026-03-01T10:00:30Z RELEASE W1 0 40 0\" and there is no EXPIRE line"
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1; 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; 2026-03-01T10:00:10Z RELEASE AB-123 2 W1 id=h1; 2026-03-01T10:05:00Z SHIP AB-123 100 W1; then either nothing, or 2026-03-01T10:00:59Z SHIP AB-123 3 W1 hold=h1, or 2026-03-01T10:01:00Z RECV AB-123 1 W1; arguments history AB-123",
+          "expect": "line 4 has the diagnostic insufficient stock: AB-123 at W1 has 40 available, need 100. The last lines are 2026-03-01T10:00:10Z RELEASE W1 0 40 3, or 2026-03-01T10:00:59Z SHIP W1 -3 37 0, or 2026-03-01T10:01:00Z EXPIRE W1 0 40 0 and 2026-03-01T10:01:00Z RECV W1 +1 41 0"
         },
         {
           "id": "B3.4",
           "requirements": [
+            "R1",
             "R5"
           ],
-          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1, then at the same time HOLD AB-123 5 W1 id=h2 ttl=2m, HOLD AB-123 6 W1 id=h1 ttl=1m, HOLD AB-123 7 W1 id=h3 ttl=60s, then 2026-03-01T11:00:00Z RECV CD-456 1 W1; arguments history AB-123",
-          "expect": "the last three lines are \"2026-03-01T10:01:00Z EXPIRE W1 0 40 12\", \"2026-03-01T10:01:00Z EXPIRE W1 0 40 5\" and \"2026-03-01T10:02:00Z EXPIRE W1 0 40 0\""
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1, then at the same time HOLD AB-123 5 W1 id=h2 ttl=1d, HOLD AB-123 6 W1 id=h1 ttl=1h, HOLD AB-123 7 W1 id=h3 ttl=60m, HOLD AB-123 1 W1 id=h4 ttl=1m, RELEASE AB-123 1 W1 id=h4; then 2026-03-02T10:00:00Z RECV CD-456 1 W1; arguments history AB-123",
+          "expect": "the last three lines are 2026-03-01T11:00:00Z EXPIRE W1 0 40 12, 2026-03-01T11:00:00Z EXPIRE W1 0 40 5 and 2026-03-02T10:00:00Z EXPIRE W1 0 40 0; h4 has no EXPIRE line"
         },
         {
           "id": "B3.5",
           "requirements": [
-            "R6",
-            "R7"
+            "R2",
+            "R6"
           ],
-          "given": "the first two lines of B3.1, then at 2026-03-01T10:02:00Z RELEASE AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1 and HOLD AB-123 6 W1 id=h1; arguments balance",
-          "expect": "\"line 3: hold \\\"h1\\\" expired at 2026-03-01T10:01:00Z\" and the same for line 4; stdout is \"AB-123 W1 40 6 34\\n\" and the status is 1"
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1; 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; then at 2026-03-01T10:01:00Z RELEASE AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1 and RELEASE CD-456 9 W2 id=h1; arguments balance",
+          "expect": "lines 3, 4 and 5 each get hold \"h1\" expired at 2026-03-01T10:01:00Z; stdout is AB-123 W1 40 5 35, because no event was applied at or after the expiry, and the status is 1"
         },
         {
           "id": "B3.6",
           "requirements": [
+            "R6",
             "R7"
           ],
-          "given": "the first two lines of B3.1, then 2026-03-01T10:00:59Z HOLD AB-123 6 W1 id=h1; arguments balance",
-          "expect": "the diagnostic \"line 3: hold \\\"h1\\\" already open (line 2)\""
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1; 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; then either 2026-03-01T10:00:59Z HOLD AB-123 6 W1 id=h1, or at 2026-03-01T10:01:00Z HOLD AB-123 6 W1 id=h1, RELEASE AB-123 6 W1 id=h1 and RELEASE AB-123 1 W1 id=h1; arguments balance",
+          "expect": "line 3: hold \"h1\" already open (line 2) with AB-123 W1 40 5 35; or lines 3 and 4 are applied, line 5 gets unknown hold \"h1\", and stdout is AB-123 W1 40 0 40"
         },
         {
           "id": "B3.7",
           "requirements": [
             "R8"
           ],
-          "given": "the log of B3.1; arguments check, find id=h1, find kind=EXPIRE and find ttl=60s",
-          "expect": "\"applied=3 diagnostics=0\"; \"2: 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s\"; then status 2 with \"stockroom: query: unknown kind \\\"EXPIRE\\\"\" and \"stockroom: query: unknown field \\\"ttl\\\"\""
+          "given": "the log of B3.1; arguments check, find id=h1, find kind=EXPIRE, find ttl=60s and find hold=h1",
+          "expect": "applied=3 diagnostics=0; 2: 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; then status 2 with stockroom: query: unknown kind \"EXPIRE\", stockroom: query: unknown field \"ttl\" and stockroom: query: unknown field \"hold\""
         },
         {
           "id": "B3.8",
           "requirements": [
+            "R2",
             "R8"
           ],
-          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1, 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1, 2026-03-01T10:00:00Z SHIP AB-123 2 W1 hold=h1; arguments report",
-          "expect": "\"2026-03-01 AB-123 received=40 shipped=2 adjusted=0 moved=0\\n\""
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 2 W1 hold=h1 ref=a and SHIP AB-123 3 W1, all at that time; arguments report and find ref=a",
+          "expect": "the lines 2026-03-01 AB-123 received=40 shipped=3 adjusted=0 moved=0 and 2026-03-01 AB-123 received=0 shipped=2 adjusted=0 moved=0 ref=a; and 3: 2026-03-01T10:00:00Z SHIP AB-123 2 W1 hold=h1 ref=a"
         }
       ],
       "red": {
@@ -331,7 +361,10 @@
           "path": "internal/cli/cli_test.go",
           "symbols": [
             "run",
-            "usageLine"
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],

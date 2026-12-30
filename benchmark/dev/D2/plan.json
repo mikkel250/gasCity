@@ -34,40 +34,40 @@
             "R1",
             "R3"
           ],
-          "given": "ParseLine of \"2026-03-01T10:00:00Z RECV AB-123 3x12 W1\", and of the same line with 9223372036854775807x1",
-          "expect": "events with Qty 36 and 9223372036854775807, and no diagnostic"
+          "given": "ParseLine of RECV lines with the quantities 1x1, 3x12, 9223372036854775807x1, 1x9223372036854775807 and 4611686018427387903x2",
+          "expect": "events with Qty 1, 36, 9223372036854775807, 9223372036854775807 and 9223372036854775806, and no diagnostic"
         },
         {
           "id": "B1.2",
           "requirements": [
             "R1"
           ],
-          "given": "ParseLine of \"2026-03-01T10:00:00Z ADJUST AB-123 -3x12 W1\" and with +3x12",
-          "expect": "events with Qty -36 and 36"
+          "given": "ParseLine of valid SHIP, MOVE, HOLD and RELEASE lines with the quantity 2x3, and of ADJUST lines with +2x3 and -2x3",
+          "expect": "events with Qty 6 for each, except -6 for the last"
         },
         {
           "id": "B1.3",
           "requirements": [
             "R2"
           ],
-          "given": "ParseLine of line 4, \"2026-03-01T10:00:00Z RECV AB-123 3037000500x3037000500 W1\", and of the same line with ADJUST and -3037000500x3037000500",
-          "expect": "the diagnostics \"line 4: quantity overflow \\\"3037000500x3037000500\\\"\" and \"line 4: quantity overflow \\\"-3037000500x3037000500\\\"\", and no event"
+          "given": "ParseLine of line 4 as RECV with each of 4611686018427387904x2, 2x4611686018427387904, 4294967296x4294967296, 4294967297x4294967297 and 9223372036854775807x9223372036854775807, and as ADJUST with +4611686018427387904x2 and -4611686018427387904x2",
+          "expect": "no event, and the diagnostic line 4: quantity overflow Q for each, where Q is the whole field with its sign in %q form"
         },
         {
           "id": "B1.4",
           "requirements": [
             "R6"
           ],
-          "given": "ParseLine of a RECV line with each of the quantities 3X12, 3x, x12, 1x2x3, 0x5, 3x012, 03x12, 3x-2, +3x12 and 9223372036854775808x1",
-          "expect": "each gives the diagnostic \"bad quantity Q\", with the field quoted by %q, and no event"
+          "given": "ParseLine of RECV lines with each of 3X12, 3x, x12, x, 1x2x3, 3xx2, 0x5, 5x0, 03x12, 3x012, 3x-2, 3x+2, +3x12, -3x12, 9223372036854775808x1, 1x9223372036854775808 and 9223372036854775808x2",
+          "expect": "no event, and the diagnostic bad quantity Q for each, where Q is the field in %q form"
         },
         {
           "id": "B1.5",
           "requirements": [
             "R6"
           ],
-          "given": "ParseLine of an ADJUST line with each of the quantities 3x12, +0x5 and +3x+2",
-          "expect": "each gives the diagnostic \"bad quantity Q\" and no event"
+          "given": "ParseLine of ADJUST lines with each of 3x12, +0x5, +3x+2, -3x-2, +03x2, +x2, ++3x2 and +",
+          "expect": "no event, and the diagnostic bad quantity Q for each"
         },
         {
           "id": "B1.6",
@@ -76,24 +76,24 @@
             "R2",
             "R6"
           ],
-          "given": "ParsePacks of \"3x12\", \"3037000500x3037000500\", \"3x012\", \"+3x12\" and \"36\"",
-          "expect": "(36, true, false), then ok false with overflow true, then ok false with overflow false for the last three"
+          "given": "ParsePacks of 3x12, of 4611686018427387904x2, and of each of 36, 3x012, +3x12, 3X12, 3x and the empty string",
+          "expect": "36 with ok true and overflow false; then ok false and overflow true; then ok false and overflow false for each of the rest"
         },
         {
           "id": "B1.7",
           "requirements": [
             "R4"
           ],
-          "given": "WrittenQty of the events parsed from RECV 3x12, RECV 1x5, ADJUST -3x12, ADJUST +3x12, RECV 36, ADJUST +36 and ADJUST -36",
-          "expect": "\"3x12\", \"1x5\", \"-3x12\", \"+3x12\", \"36\", \"+36\" and \"-36\""
+          "given": "WrittenQty of the events parsed from RECV 3x12, RECV 1x5, RECV 5x1, RECV 36, ADJUST -3x12, ADJUST +3x12, ADJUST +36 and ADJUST -36",
+          "expect": "3x12, 1x5, 5x1, 36, -3x12, +3x12, +36 and -36"
         },
         {
           "id": "B1.8",
           "requirements": [
             "R7"
           ],
-          "given": "ParseLine of \"2026-03-01T10:00:00Z RECV AB-123 036 W1\" and of the same line with 36",
-          "expect": "the diagnostic \"bad quantity \\\"036\\\"\", and an event with Qty 36"
+          "given": "ParseLine of RECV lines with 1, 9223372036854775807, 0, 036, +36 and 9223372036854775808, and of a line with SKU ab-1 and quantity 3x",
+          "expect": "events with Qty 1 and 9223372036854775807; the diagnostic bad quantity Q for the next four; and bad sku \"ab-1\" for the last"
         }
       ],
       "red": {
@@ -163,40 +163,50 @@
           "requirements": [
             "R5"
           ],
-          "given": "the queries qty=3x12, qty=+3x12 and qty>=3x12 against an event with Qty 36",
-          "expect": "Parse succeeds and Match is true for each"
+          "given": "events with Qty 35, 36 and 37; the queries qty=3x12, qty=+3x12, qty<3x12, qty<=3x12, qty>3x12 and qty>=3x12",
+          "expect": "they match 36; 36; 35; 35 and 36; 37; and 36 and 37"
         },
         {
           "id": "B2.2",
           "requirements": [
             "R5"
           ],
-          "given": "the query qty=-2x5 against events with Qty -10 and 10",
-          "expect": "Match is true for -10 and false for 10"
+          "given": "events with Qty -10 and 10; the queries qty=-2x5, qty=2x5 and qty>-2x5",
+          "expect": "the first matches -10 only, and the other two match 10 only"
         },
         {
           "id": "B2.3",
           "requirements": [
+            "R1",
+            "R2",
             "R5"
           ],
-          "given": "Parse of qty=9223372036854775807x2 and of qty=-9223372036854775807x2",
-          "expect": "the errors \"quantity overflow \\\"9223372036854775807x2\\\"\" and \"quantity overflow \\\"-9223372036854775807x2\\\"\""
+          "given": "an event with Qty 9223372036854775806 and the query qty=4611686018427387903x2; Parse of qty=4611686018427387904x2, qty=+4611686018427387904x2, qty=-4611686018427387904x2 and qty=4294967297x4294967297",
+          "expect": "the event matches; each Parse gives the error quantity overflow Q, where Q is the value as written, with its sign, in %q form"
         },
         {
           "id": "B2.4",
           "requirements": [
             "R6"
           ],
-          "given": "Parse of qty= with each of the values 3X12, 3x, x12, 1x2x3, 0x5, 3x012, +-3x2 and 3x+2",
-          "expect": "the error \"bad number \\\"VALUE\\\"\" for each"
+          "given": "Parse of qty= with each of 3X12, 3x, x12, x, 1x2x3, 0x5, 5x0, 03x12, 3x012, +-3x2, 3x+2, 3x-2, -x2, 9223372036854775808x1 and 9223372036854775808x2",
+          "expect": "the error bad number Q for each"
         },
         {
           "id": "B2.5",
           "requirements": [
             "R7"
           ],
-          "given": "Parse of qty=+036 against an event with Qty 36, and of qty=abc",
-          "expect": "a match, and the error \"bad number \\\"abc\\\"\""
+          "given": "the queries qty=+036 and qty=36 against an event with Qty 36, and qty>=-9223372036854775808 and qty<9223372036854775807 against an event with Qty 1",
+          "expect": "each matches"
+        },
+        {
+          "id": "B2.6",
+          "requirements": [
+            "R7"
+          ],
+          "given": "Parse of qty=abc, qty=9223372036854775808, qty=0x24, qty~3x12, qty= and note~3x12",
+          "expect": "bad number \"abc\", bad number \"9223372036854775808\", bad number \"0x24\", operator \"~\" not allowed for qty, bad term \"qty=\", and no error"
         }
       ],
       "red": {
@@ -244,7 +254,7 @@
         }
       ],
       "test_files": [
-        "internal/render/packs_test.go"
+        "internal/cli/packs_test.go"
       ],
       "cli_changes": [],
       "criteria": [
@@ -253,38 +263,62 @@
           "requirements": [
             "R4"
           ],
-          "given": "Canonical of the event parsed from \"2026-03-01T10:00:00Z  RECV AB-123 3x12 W1 ref=a\", and with 1x5",
-          "expect": "\"2026-03-01T10:00:00Z RECV AB-123 3x12 W1 ref=a\", and the same with 1x5"
+          "given": "2026-03-01T10:00:00Z RECV AB-123 3x12 W1 ref=a, then at the same time RECV AB-123 1x5 W1, ADJUST AB-123 -3x12 W1, ADJUST AB-123 +3x12 W1, MOVE AB-123 2x2 W1>W2, RECV AB-123 36 W1, ADJUST AB-123 +36 W1; arguments find sku=AB-123",
+          "expect": "lines 1 to 7, each printed as LINE: EVENT with the quantities 3x12, 1x5, -3x12, +3x12, 2x2, 36 and +36, and with everything else as written; status 0"
         },
         {
           "id": "B3.2",
           "requirements": [
-            "R4"
+            "R3"
           ],
-          "given": "Canonical of the events parsed from ADJUST AB-123 -3x12 W1 and ADJUST AB-123 +3x12 W1",
-          "expect": "the quantity is printed as -3x12 and +3x12"
+          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 3x12 W1, HOLD AB-123 2x3 W1 id=h1, SHIP AB-123 2x5 W1, MOVE AB-123 1x5 W1>W2, RELEASE AB-123 2x1 W1 id=h1; arguments check, balance and report",
+          "expect": "applied=5 diagnostics=0; the lines AB-123 W1 21 4 17 and AB-123 W2 5 0 5; and 2026-03-01 AB-123 received=36 shipped=10 adjusted=0 moved=5"
         },
         {
           "id": "B3.3",
           "requirements": [
-            "R4",
-            "R7"
+            "R3"
           ],
-          "given": "Canonical of the events parsed from RECV AB-123 36 W1, ADJUST AB-123 +36 W1 and ADJUST AB-123 -36 W1",
-          "expect": "the quantity is printed as 36, +36 and -36"
+          "given": "the log of B3.2; arguments history AB-123",
+          "expect": "without timestamps the lines are RECV W1 +36 36 0, HOLD W1 0 36 6, SHIP W1 -10 26 6, MOVE W1 -5 21 6, MOVE W2 +5 5 0 and RELEASE W1 0 21 4"
         },
         {
           "id": "B3.4",
           "requirements": [
             "R3"
           ],
-          "given": "the log line 2026-03-01T10:00:00Z RECV AB-123 3x12 W1, applied to a ledger; History, Balance and ReportText of the result",
-          "expect": "\"2026-03-01T10:00:00Z RECV W1 +36 36 0\\n\", \"AB-123 W1 36 0 36\\n\" and \"2026-03-01 AB-123 received=36 shipped=0 adjusted=0 moved=0\\n\""
+          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 3x12 W1, SHIP AB-123 4x10 W1, HOLD AB-123 2x3 W1 id=h1, RELEASE AB-123 7x1 W1 id=h1, RECV AB-123 9223372036854775807x1 W1; arguments check",
+          "expect": "stdout applied=2 diagnostics=3 and status 1; stderr is line 2: insufficient stock: AB-123 at W1 has 36 available, need 40, then line 4: hold \"h1\" has only 6 left, then line 5: on-hand overflow for AB-123 at W1"
+        },
+        {
+          "id": "B3.5",
+          "requirements": [
+            "R2",
+            "R6"
+          ],
+          "given": "line 1 2026-03-01T10:00:00Z RECV AB-123 3x12 W1, line 2 the same with 4611686018427387904x2, line 3 the same with 3X12, line 4 the same with 1x4; arguments balance",
+          "expect": "stdout AB-123 W1 40 0 40; stderr line 2: quantity overflow \"4611686018427387904x2\", then line 3: bad quantity \"3X12\"; status 1"
+        },
+        {
+          "id": "B3.6",
+          "requirements": [
+            "R5"
+          ],
+          "given": "the log of B3.1; arguments find --count qty=3x12, find qty=-3x12, find qty=4611686018427387904x2 and find qty=3x",
+          "expect": "4 (lines 1, 4, 6 and 7); line 3; then status 2 and empty stdout with stockroom: query: quantity overflow \"4611686018427387904x2\" and stockroom: query: bad number \"3x\", each then the usage line"
+        },
+        {
+          "id": "B3.7",
+          "requirements": [
+            "R7"
+          ],
+          "given": "the sample log of cli_test.go with every command line of TestCommandsOnACleanLog",
+          "expect": "stdout, stderr and the status are as that test states"
         }
       ],
       "red": {
         "tests": [
-          "TestCanonicalPackQuantity"
+          "TestPackQuantityCommands"
         ],
         "missing_symbols": []
       },
@@ -303,6 +337,15 @@
             "Signed",
             "Events",
             "Canonical"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],

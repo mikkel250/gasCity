@@ -38,37 +38,44 @@
             "R3",
             "R4"
           ],
-          "given": "the events 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; ReportBy with Week true and Offset 30 minutes",
-          "expect": "one row, Period 2027-W01 with Received 3"
+          "given": "the events of B1.1; ReportBy with Week true and Offset 29, 30 and -30 minutes",
+          "expect": "the two rows of B1.1 for 29 minutes; one row, 2027-W01 with Received 3, for 30; one row, 2026-W53 with Received 3, for -30"
         },
         {
           "id": "B1.3",
           "requirements": [
             "R3"
           ],
-          "given": "the events 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; ReportBy with Offset -14 hours, and with Offset 14 hours",
-          "expect": "one row for 2027-01-03 with Received 3, and one row for 2027-01-04 with Received 3"
+          "given": "the events of B1.1; ReportBy with Offset 0, -14 hours and 14 hours",
+          "expect": "rows for 2027-01-03 and 2027-01-04 with Received 1 and 2; one row for 2027-01-03 with Received 3; one row for 2027-01-04 with Received 3"
         },
         {
           "id": "B1.4",
           "requirements": [
             "R4"
           ],
-          "given": "RECV events at 12:00 UTC on 2024-12-29, 2024-12-30, 2021-01-03 and 2026-03-01, each alone; ReportBy with Week true",
-          "expect": "the Periods 2024-W52, 2025-W01, 2020-W53 and 2026-W09"
+          "given": "RECV events at 12:00 UTC on 2024-12-29, 2024-12-30, 2025-12-31, 2021-01-03, 2021-01-04, 2026-01-04, 2026-01-05 and 2026-03-01, each alone; ReportBy with Week true",
+          "expect": "the Periods 2024-W52, 2025-W01, 2026-W01, 2020-W53, 2021-W01, 2026-W01, 2026-W02 and 2026-W09"
         },
         {
           "id": "B1.5",
           "requirements": [
             "R5"
           ],
-          "given": "RECV events in one week on two days, for SKUs CD-456 and AB-123, with ref b, ref a and no ref; ReportBy with Week true",
-          "expect": "one row for each SKU and ref, sorted by SKU and then ref, with the row without a ref first"
+          "given": "in one week on two days: RECV CD-456 with ref b, RECV AB-123 with ref b and note z, SHIP AB-123 with ref b and note y, ADJUST AB-123 -2 with ref a, MOVE AB-123 without a ref, HOLD AB-123; ReportBy with Week true",
+          "expect": "four rows: AB-123 without a ref, with ref a, with ref b, whose Notes are z, y, and CD-456 with ref b; the HOLD is in none"
         },
         {
           "id": "B1.6",
           "requirements": [
-            "R5",
+            "R5"
+          ],
+          "given": "two RECV events of 9223372036854775807 units on Monday and Sunday of one week; ReportBy with Week true; and ReportBy of no events",
+          "expect": "one row with Received exactly 18446744073709551614; and no rows"
+        },
+        {
+          "id": "B1.7",
+          "requirements": [
             "R6"
           ],
           "given": "the sample events of query_test.go; ReportBy with the zero Period",
@@ -148,7 +155,7 @@
             "R4"
           ],
           "given": "a log of 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; arguments report --by week",
-          "expect": "\"2026-W53 AB-123 received=1 shipped=0 adjusted=0 moved=0\\n2027-W01 AB-123 received=2 shipped=0 adjusted=0 moved=0\\n\""
+          "expect": "2026-W53 AB-123 received=1 shipped=0 adjusted=0 moved=0 and 2027-W01 AB-123 received=2 shipped=0 adjusted=0 moved=0, in that order"
         },
         {
           "id": "B2.2",
@@ -157,56 +164,57 @@
             "R3",
             "R5"
           ],
-          "given": "the same log; arguments report --offset -14:00 --format csv --by day",
-          "expect": "\"period,sku,ref,received,shipped,adjusted,moved,notes\\n2027-01-03,AB-123,,3,0,0,0,\\n\""
+          "given": "the same log; arguments report --offset -14:00 --format csv --by day, and the six orders of --by week, --offset +00:30 and --format csv",
+          "expect": "the CSV header, then 2027-01-03,AB-123,,3,0,0,0, for the first and 2027-W01,AB-123,,3,0,0,0, for the others"
         },
         {
           "id": "B2.3",
           "requirements": [
-            "R6"
+            "R1"
           ],
-          "given": "the same log; arguments report --by week --offset +00:30 and report --offset +00:30 --by week",
-          "expect": "both print \"2027-W01 AB-123 received=3 shipped=0 adjusted=0 moved=0\\n\""
+          "given": "arguments report --by, and report --by with each of month, Week, the empty string and --offset, with a reader that fails the test when it is read",
+          "expect": "stockroom: --by needs day or week then the usage line, empty stdout and status 2 for each"
         },
         {
           "id": "B2.4",
           "requirements": [
-            "R1"
+            "R2"
           ],
-          "given": "arguments report --by, report --by month and report --by Week",
-          "expect": "\"stockroom: --by needs day or week\" then the usage line, empty stdout and status 2 for each"
+          "given": "arguments report --offset alone, and with each of 05:30, +5:30, +05:60, +14:01, -14:01, -15:00, +0530, +05:3a, +05:30:00, Z and the empty string",
+          "expect": "stockroom: --offset needs +HH:MM or -HH:MM then the usage line, empty stdout and status 2 for each"
         },
         {
           "id": "B2.5",
           "requirements": [
-            "R2"
+            "R2",
+            "R3"
           ],
-          "given": "arguments report --offset alone, and with each of 05:30, +5:30, +05:60, +14:01, -15:00, +0530, +05:3a and Z",
-          "expect": "\"stockroom: --offset needs +HH:MM or -HH:MM\" then the usage line, empty stdout and status 2 for each"
+          "given": "the same log; arguments report with --offset +14:00, -14:00, +00:00, -00:00, +00:29, +00:30, -00:01 and +13:59",
+          "expect": "2027-01-04 alone; 2027-01-03 alone; both days for the next three; 2027-01-04 alone; 2027-01-03 alone; and 2027-01-04 alone; status 0"
         },
         {
           "id": "B2.6",
           "requirements": [
-            "R2"
+            "R6"
           ],
-          "given": "the same log; arguments report --offset +14:00, report --offset -14:00 and report --offset -00:00",
-          "expect": "status 0; the rows are for 2027-01-04 alone, 2027-01-03 alone, and both days"
+          "given": "arguments report --by day --by week, report --by day --by month, report --offset +01:00 --offset +01:00 and report --format csv --by day --format csv",
+          "expect": "stockroom: duplicate flag Q then the usage line and status 2, where Q is \"--by\", \"--by\", \"--offset\" and \"--format\""
         },
         {
           "id": "B2.7",
           "requirements": [
             "R6"
           ],
-          "given": "arguments report --by day --by week and report --offset +01:00 --offset +01:00",
-          "expect": "\"stockroom: duplicate flag \\\"--by\\\"\" and \"stockroom: duplicate flag \\\"--offset\\\"\", each then the usage line, and status 2"
+          "given": "line 1 2027-01-03T23:30:00Z RECV AB-123 1 W1, line 2 oops, line 3 2027-01-04T00:00:00Z RECV AB-123 2 W1, line 4 2027-01-04T00:00:00Z SHIP AB-123 9 W1; arguments report, and report --by week --offset +00:30",
+          "expect": "the rows of 2027-01-03 and 2027-01-04 with received=1 and received=2; one row for 2027-W01 with received=3; both give line 2: expected at least 5 fields, then line 4: insufficient stock: AB-123 at W1 has 3 available, need 9, and status 1"
         },
         {
           "id": "B2.8",
           "requirements": [
             "R6"
           ],
-          "given": "the same log with a line oops added; arguments report, and report --by week",
-          "expect": "the first prints the rows for 2027-01-03 and 2027-01-04 as today; both give \"line 3: expected at least 5 fields\" and status 1"
+          "given": "the sample log of cli_test.go with every command line of TestCommandsOnACleanLog, and balance --by week",
+          "expect": "stdout, stderr and the status are as that test states; then stockroom: unknown argument \"--by\" then the usage line and status 2"
         }
       ],
       "red": {
@@ -248,7 +256,10 @@
           "path": "internal/cli/cli_test.go",
           "symbols": [
             "run",
-            "usageLine"
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],

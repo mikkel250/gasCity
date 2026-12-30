@@ -29,24 +29,24 @@
           "requirements": [
             "R1"
           ],
-          "given": "ParseLog of line 1 \"2026-03-01T10:00:00Z BEGIN\", line 2 a blank line, line 3 \"2026-03-01T10:00:00Z RECV AB-123 5 W1\", line 4 oops, line 5 \"2026-03-01T10:00:00Z\\tCOMMIT\" and line 6 \"2026-03-01T10:00:00Z ABORT\" without a line ending",
-          "expect": "five Lines numbered 1, 3, 4, 5 and 6: marker BEGIN, the RECV event, a Diag \"line 4: expected at least 5 fields\", marker COMMIT and marker ABORT"
+          "given": "ParseLog of line 1 2026-03-01T10:00:00Z BEGIN, line 2 a blank line, line 3 2026-03-01T10:00:00Z RECV AB-123 5 W1 ref=BEGIN, line 4 oops, line 5 # BEGIN BEGIN, line 6 a tab, 2026-03-01T10:00:00Z, two tabs, COMMIT and CRLF, line 7 2026-03-01T10:00:00Z ABORT without a line ending",
+          "expect": "five Lines numbered 1, 3, 4, 6 and 7: marker BEGIN, the RECV event, a Diag line 4: expected at least 5 fields, marker COMMIT and marker ABORT"
         },
         {
           "id": "B1.2",
           "requirements": [
             "R1"
           ],
-          "given": "ParseLog of \"x BEGIN\", of \"2026-03-01T10:00:00Z ABORT now\" and of \"x COMMIT now\"",
-          "expect": "the Diag messages \"bad timestamp \\\"x\\\"\", \"ABORT takes no fields\" and \"bad timestamp \\\"x\\\"\""
+          "given": "ParseLog of lines with the fields x BEGIN; BEGIN BEGIN; 2026-02-30T10:00:00Z COMMIT; 2026-03-01T10:00:00Z ABORT now; 2026-03-01T10:00:00Z BEGIN a b c d; x COMMIT now",
+          "expect": "the Diag messages bad timestamp \"x\", bad timestamp \"BEGIN\", bad timestamp \"2026-02-30T10:00:00Z\", ABORT takes no fields, BEGIN takes no fields and bad timestamp \"x\""
         },
         {
           "id": "B1.3",
           "requirements": [
             "R1"
           ],
-          "given": "ParseLog of \"x BEGIN \\\"y\", whose quote never closes",
-          "expect": "the Diag message \"unterminated quote\""
+          "given": "ParseLog of x BEGIN \"y, whose quote never closes",
+          "expect": "the Diag message unterminated quote"
         },
         {
           "id": "B1.4",
@@ -54,8 +54,8 @@
             "R1",
             "R8"
           ],
-          "given": "ParseLog of \"2026-03-01T10:00:00Z begin\" and of \"2026-03-01T10:00:00Z BEGINS\"",
-          "expect": "the Diag message \"expected at least 5 fields\" for both, and Marker is empty"
+          "given": "ParseLog of 2026-03-01T10:00:00Z begin, of 2026-03-01T10:00:00Z BEGINS, of BEGIN alone, and of 2026-03-01T10:00:00Z begin AB-123 5 W1",
+          "expect": "the Diag message expected at least 5 fields for the first three and unknown kind \"begin\" for the last; Marker is empty for all"
         },
         {
           "id": "B1.5",
@@ -70,8 +70,8 @@
           "requirements": [
             "R8"
           ],
-          "given": "a log without markers that has events, comments, blank lines and rejected lines",
-          "expect": "the events and diagnostics are those of ParseAll, in line order"
+          "given": "an empty log; and a log without markers that has events, comments, blank lines and rejected lines",
+          "expect": "no Lines; then the events and diagnostics are those of ParseAll, in line order"
         }
       ],
       "red": {
@@ -149,16 +149,17 @@
             "R2",
             "R3"
           ],
-          "given": "Begin(1), RECV AB-123 10 W1 applied, Commit(3)",
-          "expect": "no diagnostics; the position is OnHand 10, and Journal and Applied each hold one item"
+          "given": "Begin(1), RECV AB-123 10 W1, SHIP AB-123 10 W1, Commit(4), Begin(5), Commit(6)",
+          "expect": "no diagnostics; the position is OnHand 0, and Journal and Applied each hold two items"
         },
         {
           "id": "B2.2",
           "requirements": [
-            "R2"
+            "R2",
+            "R4"
           ],
-          "given": "Begin(1), then Begin(2), then Commit(3), then Commit(4)",
-          "expect": "\"line 2: block already open (line 1)\", \"line 3: block from line 1 rolled back\" and \"line 4: no open block\""
+          "given": "Begin(1), RECV AB-123 1 W1 applied, Begin(3), Commit(4), Commit(5)",
+          "expect": "line 3: block already open (line 1); line 4: block from line 1 rolled back; line 5: no open block; Positions is empty"
         },
         {
           "id": "B2.3",
@@ -166,33 +167,42 @@
             "R4",
             "R6"
           ],
-          "given": "RECV AB-123 10 W1 and HOLD AB-123 4 W1 id=h1 applied; Begin(3); RELEASE AB-123 4 W1 id=h1, HOLD AB-123 1 W1 id=h2 and RECV CD-456 1 W2 applied; a SHIP AB-123 99 W1 that is rejected; Commit(8)",
-          "expect": "\"line 8: block from line 3 rolled back\"; Positions, Journal and Applied are as before Begin; then RELEASE AB-123 4 W1 id=h1 is applied and RELEASE AB-123 1 W1 id=h2 gets \"unknown hold \\\"h2\\\"\""
+          "given": "RECV AB-123 10 W1, HOLD AB-123 4 W1 id=h1 and HOLD AB-123 1 W1 id=h2 applied; Begin(4); RELEASE AB-123 1 W1 id=h1, RELEASE AB-123 1 W1 id=h2, HOLD AB-123 1 W1 id=h3 and RECV CD-456 1 W2 applied; a SHIP AB-123 99 W1 that is rejected; Commit(10)",
+          "expect": "line 10: block from line 4 rolled back; Positions, Journal and Applied are as before Begin; then RELEASE AB-123 4 W1 id=h1 and RELEASE AB-123 1 W1 id=h2 are applied, and RELEASE AB-123 1 W1 id=h3 gets unknown hold \"h3\""
         },
         {
           "id": "B2.4",
           "requirements": [
             "R6"
           ],
-          "given": "an event at 2026-03-01T10:00:00Z on line 1; Begin(2); an event at 2026-03-01T10:09:00Z on line 3; Fail; Commit(4); an event at 2026-03-01T10:01:00Z, then one at 2026-03-01T09:00:00Z",
-          "expect": "the event at 10:01 is applied; the one at 09:00 gets \"timestamp before line 5\", its own line being 6"
+          "given": "an event at 2026-03-01T10:00:00Z on line 1; Begin(2); an event at 2026-03-01T10:09:00Z on line 3; Fail; Commit(5); events at 2026-03-01T10:00:00Z on line 6 and at 2026-03-01T09:00:00Z on line 7",
+          "expect": "line 6 is applied, and line 7 gets timestamp before line 6"
         },
         {
           "id": "B2.5",
           "requirements": [
             "R4"
           ],
-          "given": "Begin(1), Fail, Commit(2); then Begin(3), RECV AB-123 1 W1 applied, Commit(5)",
-          "expect": "\"line 2: block from line 1 rolled back\"; the second Commit gives no diagnostic and its event stays applied"
+          "given": "a rejected SHIP and a Fail before Begin(3), RECV AB-123 1 W1 applied, Commit(5)",
+          "expect": "Commit gives no diagnostic and the event stays applied"
         },
         {
           "id": "B2.6",
           "requirements": [
             "R4",
-            "R8"
+            "R6"
           ],
-          "given": "Fail with no open block, then RECV AB-123 1 W1",
-          "expect": "the event is applied and there is no diagnostic"
+          "given": "Begin(1), Fail, RECV AB-123 1 W1 applied, Commit(4); then Begin(5), RECV AB-123 2 W1 applied, Commit(7)",
+          "expect": "line 4: block from line 1 rolled back; the second Commit gives no diagnostic, and the position is OnHand 2"
+        },
+        {
+          "id": "B2.7",
+          "requirements": [
+            "R3",
+            "R6"
+          ],
+          "given": "Begin(1), an event at 2026-03-01T10:09:00Z on line 2, Commit(3), an event at 2026-03-01T10:01:00Z on line 4",
+          "expect": "line 4: timestamp before line 2"
         }
       ],
       "red": {
@@ -270,24 +280,24 @@
             "R5",
             "R6"
           ],
-          "given": "RECV AB-123 10 W1 applied, Begin(2), HOLD AB-123 2 W1 id=h1 and RECV CD-456 1 W2 applied, Abort(5)",
-          "expect": "Abort gives no diagnostic; Positions is AB-123 W1 with OnHand 10 and Held 0 alone; Journal and Applied hold one item each"
+          "given": "RECV AB-123 10 W1 and HOLD AB-123 3 W1 id=h1 applied; Begin(3); RELEASE AB-123 1 W1 id=h1, MOVE AB-123 2 W1>W2 and HOLD AB-123 1 W1 id=h2 applied; Abort(7)",
+          "expect": "Abort gives no diagnostic; Positions is AB-123 W1 with OnHand 10 and Held 3 alone; Journal and Applied hold two items each; RELEASE AB-123 3 W1 id=h1 is then applied and HOLD AB-123 1 W1 id=h2 too"
         },
         {
           "id": "B3.2",
           "requirements": [
             "R5"
           ],
-          "given": "Begin(1), Fail, Abort(2)",
-          "expect": "Abort gives no diagnostic, and Commit(3) then gives \"line 3: no open block\""
+          "given": "Begin(1), Fail, RECV AB-123 1 W1 applied, Abort(4), Commit(5)",
+          "expect": "Abort gives no diagnostic, Commit gives line 5: no open block, and Positions is empty"
         },
         {
           "id": "B3.3",
           "requirements": [
             "R2"
           ],
-          "given": "Abort(1) with no open block",
-          "expect": "\"line 1: no open block\""
+          "given": "Abort(1) with no open block, then Begin(2), Begin(3), Abort(4) and Abort(5)",
+          "expect": "line 1: no open block; line 3: block already open (line 2); no diagnostic for line 4; line 5: no open block"
         },
         {
           "id": "B3.4",
@@ -295,8 +305,8 @@
             "R2",
             "R6"
           ],
-          "given": "Begin(1), RECV AB-123 10 W1 applied, Close",
-          "expect": "\"line 1: block never closed\"; Positions, Journal and Applied are empty"
+          "given": "RECV AB-123 1 W1 applied, Begin(2), RECV AB-123 10 W1 applied, Close; and the same with Fail before Close",
+          "expect": "line 2: block never closed, for both; the position is OnHand 1, and Journal and Applied hold one item"
         },
         {
           "id": "B3.5",
@@ -304,7 +314,7 @@
             "R2",
             "R8"
           ],
-          "given": "Close with no open block, and Close after a block that Commit kept",
+          "given": "Close on a new ledger, after a block that Commit kept, and after a block that Abort rolled back",
           "expect": "no diagnostic, and the ledger does not change"
         }
       ],
@@ -394,7 +404,7 @@
             "R6"
           ],
           "given": "2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T10:00:01Z BEGIN, 2026-03-01T10:00:02Z SHIP AB-123 4 W1, oops, 2026-03-01T10:00:03Z COMMIT, 2026-03-01T10:00:01Z SHIP AB-123 1 W1; arguments balance",
-          "expect": "stdout \"AB-123 W1 9 0 9\\n\"; stderr \"line 4: expected at least 5 fields\\nline 5: block from line 2 rolled back\\n\"; status 1"
+          "expect": "stdout AB-123 W1 9 0 9; stderr line 4: expected at least 5 fields, then line 5: block from line 2 rolled back; status 1"
         },
         {
           "id": "B4.2",
@@ -403,15 +413,16 @@
             "R7"
           ],
           "given": "2026-03-01T10:00:00Z RECV AB-123 10 W1, then at 2026-03-01T10:00:01Z: BEGIN, RECV CD-456 1 W2, BEGIN, SHIP CD-456 9 W2; arguments check",
-          "expect": "stdout \"applied=1 diagnostics=3\\n\"; stderr has line 2 \"block never closed\", line 4 \"block already open (line 2)\" and line 5 \"insufficient stock: CD-456 at W2 has 1 available, need 9\", in that order"
+          "expect": "stdout applied=1 diagnostics=3; stderr is line 2: block never closed, line 4: block already open (line 2), and line 5: insufficient stock: CD-456 at W2 has 1 available, need 9, in that order; status 1"
         },
         {
           "id": "B4.3",
           "requirements": [
-            "R7"
+            "R1",
+            "R4"
           ],
-          "given": "line 1 2026-03-01T10:00:00Z COMMIT, line 2 2026-03-01T10:00:00Z ABORT now; arguments check",
-          "expect": "stderr is \"line 2: ABORT takes no fields\\nline 1: no open block\\n\", stdout \"applied=0 diagnostics=2\\n\" and status 1"
+          "given": "at 2026-03-01T10:00:00Z: line 1 BEGIN now, line 2 COMMIT, line 3 BEGIN, line 4 RECV AB-123 1 W1, line 5 COMMIT now, line 6 COMMIT; arguments check",
+          "expect": "stdout applied=0 diagnostics=4; stderr is line 1: BEGIN takes no fields, line 5: COMMIT takes no fields, line 2: no open block, line 6: block from line 3 rolled back"
         },
         {
           "id": "B4.4",
@@ -419,24 +430,42 @@
             "R5",
             "R6"
           ],
-          "given": "at 2026-03-01T10:00:00Z: BEGIN, RECV AB-123 10 W1 ref=a, ABORT; arguments history AB-123, find ref=a, report and balance",
-          "expect": "history gives \"stockroom: no events for AB-123\" and status 3; the others print nothing and give status 0"
+          "given": "at 2026-03-01T10:00:00Z: BEGIN, RECV AB-123 10 W1 ref=a, ABORT; arguments history AB-123, find ref=a, report, balance and check",
+          "expect": "history gives stockroom: no events for AB-123 and status 3; the next three print nothing; check prints applied=0 diagnostics=0; status 0 for those four"
         },
         {
           "id": "B4.5",
           "requirements": [
-            "R1"
+            "R1",
+            "R3"
           ],
-          "given": "2026-03-01T12:00:00Z BEGIN, 2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T08:00:00Z COMMIT; arguments balance",
-          "expect": "\"AB-123 W1 10 0 10\\n\" and status 0"
+          "given": "2026-03-01T12:00:00Z BEGIN, 2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T08:00:00Z COMMIT, 2026-03-01T10:00:00Z SHIP AB-123 10 W1; arguments balance and history AB-123",
+          "expect": "AB-123 W1 0 0 0; then 2026-03-01T10:00:00Z RECV W1 +10 10 0 and 2026-03-01T10:00:00Z SHIP W1 -10 0 0; status 0"
         },
         {
           "id": "B4.6",
           "requirements": [
+            "R6",
+            "R7"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: BEGIN, RECV AB-123 5 W1, SHIP AB-123 6 W1, COMMIT, SHIP AB-123 1 W1; arguments check",
+          "expect": "stdout applied=0 diagnostics=3; stderr is line 3 with has 5 available, need 6, line 4: block from line 1 rolled back, and line 5 with has 0 available, need 1"
+        },
+        {
+          "id": "B4.7",
+          "requirements": [
             "R8"
           ],
-          "given": "the log of B4.5; arguments check, find sku=AB-123 and find kind=BEGIN",
-          "expect": "\"applied=1 diagnostics=0\\n\"; \"2: 2026-03-01T10:00:00Z RECV AB-123 10 W1\\n\"; status 2 with \"stockroom: query: unknown kind \\\"BEGIN\\\"\""
+          "given": "the log of B4.5; arguments check, find qty=10 and find kind=BEGIN",
+          "expect": "applied=2 diagnostics=0; the lines 2: 2026-03-01T10:00:00Z RECV AB-123 10 W1 and 4: 2026-03-01T10:00:00Z SHIP AB-123 10 W1; status 2 with stockroom: query: unknown kind \"BEGIN\""
+        },
+        {
+          "id": "B4.8",
+          "requirements": [
+            "R8"
+          ],
+          "given": "the sample log of cli_test.go with every command line of TestCommandsOnACleanLog",
+          "expect": "stdout, stderr and the status are as that test states"
         }
       ],
       "red": {
@@ -498,7 +527,10 @@
           "path": "internal/cli/cli_test.go",
           "symbols": [
             "run",
-            "usageLine"
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],

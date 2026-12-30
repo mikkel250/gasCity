@@ -38,7 +38,7 @@
             "R2"
           ],
           "given": "2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T10:05:00Z SHIP AB-123 4 W1, 2026-03-01T10:05:00Z RECV AB-123 20 W1; arguments history AB-123",
-          "expect": "stdout is \"2026-03-01T10:00:00Z RECV W1 +10 10 0\\n2026-03-01T10:05:00Z SHIP W1 -4 6 0\\n2026-03-01T10:05:00Z RECV W1 +20 26 0\\n\""
+          "expect": "the three lines 2026-03-01T10:00:00Z RECV W1 +10 10 0, 2026-03-01T10:05:00Z SHIP W1 -4 6 0 and 2026-03-01T10:05:00Z RECV W1 +20 26 0, in that order"
         },
         {
           "id": "B1.2",
@@ -46,8 +46,8 @@
             "R1",
             "R2"
           ],
-          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 10 W2, MOVE AB-123 4 W2>W1, HOLD AB-123 3 W1 id=h1, RECV AB-123 1 W1; arguments history AB-123",
-          "expect": "without timestamps the lines are \"RECV W2 +10 10 0\", \"MOVE W2 -4 6 0\", \"MOVE W1 +4 4 0\", \"HOLD W1 0 4 3\" and \"RECV W1 +1 5 3\", in that order"
+          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 10 W2, MOVE AB-123 4 W2>W1, HOLD AB-123 3 W1 id=h1, MOVE AB-123 1 W1>W2, RELEASE AB-123 3 W1 id=h1, RECV AB-123 1 W1; arguments history AB-123",
+          "expect": "without timestamps the lines are RECV W2 +10 10 0, MOVE W2 -4 6 0, MOVE W1 +4 4 0, HOLD W1 0 4 3, MOVE W1 -1 3 3, MOVE W2 +1 7 0, RELEASE W1 0 3 0 and RECV W1 +1 4 0, in that order"
         },
         {
           "id": "B1.3",
@@ -55,15 +55,32 @@
             "R1"
           ],
           "given": "the log of B1.2; arguments balance",
-          "expect": "\"AB-123 W1 5 3 2\\nAB-123 W2 6 0 6\\n\", which are the ON_HAND and HELD of the last history line of each warehouse"
+          "expect": "AB-123 W1 4 0 4 and AB-123 W2 7 0 7, which are the ON_HAND and HELD of the last history line of each warehouse"
         },
         {
           "id": "B1.4",
           "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: RECV CD-456 2 W1, RECV AB-123 5 W1, line 3 oops, line 4 SHIP AB-123 6 W1, ADJUST AB-123 -5 W1, SHIP CD-456 1 W1, ADJUST AB-123 +3 W1; arguments history AB-123, then history CD-456",
+          "expect": "without timestamps RECV W1 +5 5 0, ADJUST W1 -5 0 0, ADJUST W1 +3 3 0, then RECV W1 +2 2 0, SHIP W1 -1 1 0; both give line 3: expected at least 5 fields, then line 4: insufficient stock: AB-123 at W1 has 5 available, need 6, and status 1"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
             "R3"
           ],
-          "given": "the log of B1.2; arguments check, find qty=4 and report",
-          "expect": "\"applied=4 diagnostics=0\\n\", \"2: 2026-03-01T10:00:00Z MOVE AB-123 4 W2>W1\\n\" and \"2026-03-01 AB-123 received=11 shipped=0 adjusted=0 moved=4\\n\", each with empty stderr and status 0"
+          "given": "the log of B1.2; arguments check, find qty=1 and report",
+          "expect": "applied=6 diagnostics=0; the lines 4: 2026-03-01T10:00:00Z MOVE AB-123 1 W1>W2 and 6: 2026-03-01T10:00:00Z RECV AB-123 1 W1; and 2026-03-01 AB-123 received=11 shipped=0 adjusted=0 moved=5; each with empty stderr and status 0"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the log of B1.2 with history ZZ-999, and an empty log with history AB-123",
+          "expect": "empty stdout, stderr stockroom: no events for ZZ-999 and stockroom: no events for AB-123, and status 3"
         }
       ],
       "red": {
@@ -102,7 +119,10 @@
           "path": "internal/cli/cli_test.go",
           "symbols": [
             "run",
-            "usageLine"
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],

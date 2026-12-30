@@ -42,32 +42,57 @@
           "requirements": [
             "R1"
           ],
-          "given": "for each ref and note value made of up to three of the characters a, space, comma, double quote, semicolon and CR, escaped as the log format asks: one RECV line with that value; arguments report --format csv",
-          "expect": "encoding/csv reads a header and one record of eight fields, and its ref and notes fields equal the values"
+          "given": "for each ref, and each note, made of one to three of the characters a, space, comma, double quote, backslash, semicolon and CR, escaped as the log format asks: one RECV line with that value; arguments report --format csv",
+          "expect": "encoding/csv reads the header and one record of eight fields, and the ref or notes field equals the value"
         },
         {
           "id": "B1.3",
           "requirements": [
             "R2"
           ],
-          "given": "the same logs",
-          "expect": "a field is enclosed in double quotes if and only if it contains a comma, a double quote, CR or LF, a double quote inside it is written twice, and every record ends in LF"
+          "given": "the logs of B1.2",
+          "expect": "a field is enclosed in double quotes if and only if it contains a comma, a double quote, CR or LF; a double quote inside it is written twice; every record ends in LF"
         },
         {
           "id": "B1.4",
           "requirements": [
+            "R1",
             "R2"
           ],
-          "given": "an empty log; arguments report --format csv",
-          "expect": "stdout is exactly \"period,sku,ref,received,shipped,adjusted,moved,notes\\n\""
+          "given": "at 2026-03-01T10:00:00Z for one SKU without a ref: RECV 1 with note=\"a,b\", SHIP 1 with note=c, RECV 1 with note=\"a,b\", ADJUST +2 with note=\"d\\\"e\"; arguments report --format csv",
+          "expect": "the second line of stdout is exactly: 2026-03-01,AB-123,,2,1,+2,0,\"a,b; c; d\"\"e\""
         },
         {
           "id": "B1.5",
           "requirements": [
+            "R1"
+          ],
+          "given": "at 2026-03-01T10:00:00Z two RECV lines of 9223372036854775807 units for one SKU at W1 and W2, and ADJUST AB-123 -1 W1; arguments report --format csv",
+          "expect": "the second line of stdout is exactly: 2026-03-01,AB-123,,18446744073709551614,0,-1,0,"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R2"
+          ],
+          "given": "an empty log, and a log with one HOLD that is rejected; arguments report --format csv",
+          "expect": "stdout is exactly the line period,sku,ref,received,shipped,adjusted,moved,notes; the status is 0 for the first and 1 for the second"
+        },
+        {
+          "id": "B1.7",
+          "requirements": [
             "R3"
           ],
           "given": "the log of B1.1; arguments report, balance and check",
-          "expect": "\"2026-03-01 AB-123 received=12 shipped=0 adjusted=0 moved=0 notes=\\\"5\\\\\\\" bolts, zinc\\\"\\n\", \"AB-123 W1 12 0 12\\n\" and \"applied=1 diagnostics=0\\n\", each with empty stderr and status 0"
+          "expect": "2026-03-01 AB-123 received=12 shipped=0 adjusted=0 moved=0 notes=\"5\\\" bolts, zinc\"; AB-123 W1 12 0 12; and applied=1 diagnostics=0; each with empty stderr and status 0"
+        },
+        {
+          "id": "B1.8",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the log of B1.1 followed by line 2 oops and line 3, another RECV of 1 with ref=a; arguments report --format csv and report --format xml",
+          "expect": "three lines of stdout, stderr line 2: expected at least 5 fields and status 1; then empty stdout, stockroom: --format needs text or csv then the usage line and status 2"
         }
       ],
       "red": {
@@ -94,7 +119,10 @@
           "path": "internal/cli/cli_test.go",
           "symbols": [
             "run",
-            "usageLine"
+            "usageLine",
+            "failingReader",
+            "sample",
+            "TestCommandsOnACleanLog"
           ]
         }
       ],
