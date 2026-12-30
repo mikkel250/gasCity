@@ -636,10 +636,13 @@ def go_tool():
 
     Neither depends on the directory it runs in, which may hold a commit's files, nor on the host's Go settings.
     """
-    search = os.pathsep.join(filter(os.path.isabs, os.environ.get('PATH', os.defpath).split(os.pathsep)))
+    # Resolve links now: one such as /proc/self/cwd would name another directory once the command runs elsewhere.
+    search = os.pathsep.join(os.path.realpath(entry) for entry in os.environ.get('PATH', os.defpath).split(os.pathsep)
+                             if os.path.isabs(entry))
     go = shutil.which('go', path=search)
     if not go:
         raise CheckUnavailable('Go syntax checker unavailable: no go command in an absolute PATH directory')
+    go = os.path.realpath(go)
     # Go needs only the places of its cache and temporary files.
     places = {name: os.environ[name] for name in ('HOME', 'XDG_CACHE_HOME', 'GOCACHE', 'TMPDIR')
               if os.path.isabs(os.environ.get(name, ''))}
