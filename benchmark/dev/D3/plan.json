@@ -1,0 +1,348 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "5b30535695f9d9f688e240f6744a3cf745e6f11cf809d8f9dd8245f3bf990eb6",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "An expiry is a journal entry that history prints; it is not an event, so check and find do not see it.",
+    "The parser checks the form of ttl, and the ledger reads it again with ParseTTL."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "The log parser accepts ttl on HOLD and hold on SHIP",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/event/hold_attributes_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseTTL of \"60s\", \"5m\", \"2h\", \"1d\" and \"99999d\"",
+          "expect": "60 seconds, 5 minutes, 2 hours, 24 hours and 99999 times 24 hours, each with true"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseTTL of \"\", \"s\", \"0s\", \"05m\", \"100000s\", \"5\", \"5w\", \"5S\", \"+5s\" and \"5ms\"",
+          "expect": "false for each"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLine of \"2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=VALUE\" with VALUE 60s, then 0s, then 5w",
+          "expect": "an event whose ttl attribute is 60s, then the diagnostics \"bad ttl \\\"0s\\\"\" and \"bad ttl \\\"5w\\\"\""
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLine of a HOLD line with id=h1 ttl=1s ttl=bad, and of one with id=h1 ttl=bad colour=red",
+          "expect": "the diagnostics \"duplicate attribute \\\"ttl\\\"\" and \"bad ttl \\\"bad\\\"\""
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLine of RECV, SHIP, ADJUST, MOVE and RELEASE lines that carry ttl=1s and are otherwise valid",
+          "expect": "the diagnostic \"attribute \\\"ttl\\\" not allowed for KIND\" for each"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R2"
+          ],
+          "given": "ParseLine of \"2026-03-01T10:00:00Z SHIP AB-123 5 W1 hold=h1\", and of RECV, ADJUST, MOVE, HOLD and RELEASE lines that carry hold=h1",
+          "expect": "an event whose hold attribute is h1, then \"attribute \\\"hold\\\" not allowed for KIND\" for each other kind"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestParseLineHoldAttributes"
+        ],
+        "missing_symbols": [
+          "ParseTTL"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/event",
+          "declaration": "func ParseTTL(s string) (time.Duration, bool)"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "attrKinds",
+            "requiredAttrs",
+            "ParseLine",
+            "ParseCount",
+            "parseAttrs"
+          ]
+        }
+      ],
+      "keep": [
+        "SHIP without hold is still valid",
+        "Attributes are checked from left to right, and the first fault is reported"
+      ],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "SHIP takes stock out of a hold",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/ship_hold_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R2"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 2 W1 hold=h1",
+          "expect": "the position is OnHand 38 and Held 3, and the journal entry of the SHIP has Change -2, OnHand 38 and Held 3"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "RECV AB-123 5 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1",
+          "expect": "the SHIP is applied although nothing is available, and the position is OnHand 0 and Held 0"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R2"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then as line 3 each of SHIP AB-123 6 W1 hold=h1, SHIP AB-123 6 W2 hold=h1, SHIP CD-456 1 W1 hold=h1 and SHIP AB-123 5 W1 hold=zz",
+          "expect": "\"line 3: hold \\\"h1\\\" has only 5 left\", \"line 3: hold \\\"h1\\\" is for AB-123 at W1\" for the next two, and \"line 3: unknown hold \\\"zz\\\"\"; positions, holds and journal do not change"
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R2",
+            "R7"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1, then either RELEASE AB-123 1 W1 id=h1 or HOLD AB-123 7 W1 id=h1",
+          "expect": "the RELEASE gets \"unknown hold \\\"h1\\\"\"; the HOLD is applied and the position is OnHand 35 and Held 7"
+        },
+        {
+          "id": "B2.5",
+          "requirements": [
+            "R8"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then as line 3 SHIP AB-123 36 W1",
+          "expect": "the diagnostic \"line 3: insufficient stock: AB-123 at W1 has 35 available, need 36\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestApplyShipFromHold"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "hold",
+            "Ledger",
+            "Ledger.Apply",
+            "Ledger.record",
+            "Ledger.remove",
+            "Ledger.release"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply",
+            "row"
+          ]
+        }
+      ],
+      "keep": [
+        "RELEASE keeps its checks, their order and their messages",
+        "A rejected event creates no position"
+      ],
+      "traps": []
+    },
+    {
+      "id": "B3",
+      "title": "Holds expire on event time",
+      "needs": [
+        "B2"
+      ],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/render/text.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/expiry_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B3.1",
+          "requirements": [
+            "R3",
+            "R5"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1; 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s; 2026-03-01T10:01:00Z RECV CD-456 1 W2; arguments history AB-123, then balance",
+          "expect": "the last history line is \"2026-03-01T10:01:00Z EXPIRE W1 0 40 0\"; balance prints \"AB-123 W1 40 0 40\\nCD-456 W2 1 0 1\\n\""
+        },
+        {
+          "id": "B3.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the first two lines of B3.1 alone, then with 2026-03-01T10:00:59Z RELEASE AB-123 5 W1 id=h1 added; arguments balance",
+          "expect": "\"AB-123 W1 40 5 35\\n\", then \"AB-123 W1 40 0 40\\n\", both with status 0"
+        },
+        {
+          "id": "B3.3",
+          "requirements": [
+            "R4"
+          ],
+          "given": "the first two lines of B3.1, then 2026-03-01T10:05:00Z SHIP AB-123 100 W1 and 2026-03-01T10:00:30Z RELEASE AB-123 5 W1 id=h1; arguments history AB-123",
+          "expect": "only line 3 has a diagnostic, \"line 3: insufficient stock: AB-123 at W1 has 40 available, need 100\"; the last history line is \"2026-03-01T10:00:30Z RELEASE W1 0 40 0\" and there is no EXPIRE line"
+        },
+        {
+          "id": "B3.4",
+          "requirements": [
+            "R5"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1, then at the same time HOLD AB-123 5 W1 id=h2 ttl=2m, HOLD AB-123 6 W1 id=h1 ttl=1m, HOLD AB-123 7 W1 id=h3 ttl=60s, then 2026-03-01T11:00:00Z RECV CD-456 1 W1; arguments history AB-123",
+          "expect": "the last three lines are \"2026-03-01T10:01:00Z EXPIRE W1 0 40 12\", \"2026-03-01T10:01:00Z EXPIRE W1 0 40 5\" and \"2026-03-01T10:02:00Z EXPIRE W1 0 40 0\""
+        },
+        {
+          "id": "B3.5",
+          "requirements": [
+            "R6",
+            "R7"
+          ],
+          "given": "the first two lines of B3.1, then at 2026-03-01T10:02:00Z RELEASE AB-123 5 W1 id=h1, SHIP AB-123 5 W1 hold=h1 and HOLD AB-123 6 W1 id=h1; arguments balance",
+          "expect": "\"line 3: hold \\\"h1\\\" expired at 2026-03-01T10:01:00Z\" and the same for line 4; stdout is \"AB-123 W1 40 6 34\\n\" and the status is 1"
+        },
+        {
+          "id": "B3.6",
+          "requirements": [
+            "R7"
+          ],
+          "given": "the first two lines of B3.1, then 2026-03-01T10:00:59Z HOLD AB-123 6 W1 id=h1; arguments balance",
+          "expect": "the diagnostic \"line 3: hold \\\"h1\\\" already open (line 2)\""
+        },
+        {
+          "id": "B3.7",
+          "requirements": [
+            "R8"
+          ],
+          "given": "the log of B3.1; arguments check, find id=h1, find kind=EXPIRE and find ttl=60s",
+          "expect": "\"applied=3 diagnostics=0\"; \"2: 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1 ttl=60s\"; then status 2 with \"stockroom: query: unknown kind \\\"EXPIRE\\\"\" and \"stockroom: query: unknown field \\\"ttl\\\"\""
+        },
+        {
+          "id": "B3.8",
+          "requirements": [
+            "R8"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 40 W1, 2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1, 2026-03-01T10:00:00Z SHIP AB-123 2 W1 hold=h1; arguments report",
+          "expect": "\"2026-03-01 AB-123 received=40 shipped=2 adjusted=0 moved=0\\n\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestHoldExpiry"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/event",
+          "declaration": "func ParseTTL(s string) (time.Duration, bool)"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Entry",
+            "hold",
+            "Ledger",
+            "New",
+            "Ledger.Apply",
+            "Ledger.record",
+            "Ledger.hold",
+            "Ledger.release"
+          ]
+        },
+        {
+          "path": "internal/render/text.go",
+          "symbols": [
+            "History"
+          ]
+        },
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "StampLayout"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine"
+          ]
+        }
+      ],
+      "keep": [
+        "The timestamp check still comes before every other ledger check",
+        "A hold without a ttl never expires"
+      ],
+      "traps": [
+        "An event at exactly the expiry instant already sees the hold as expired",
+        "A rejected event must leave no trace, and that includes expiry"
+      ]
+    }
+  ]
+}

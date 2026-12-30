@@ -1,0 +1,130 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "59b5eb54ac377e36d06f3831d3ccf7e380d73772895d265c413847910047fd3f",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The check is made on ON_HAND, not on AVAILABLE, as R1 says."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "balance leaves out empty positions with --nonzero",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/nonzero_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "log lines RECV AB-123 40 W1, HOLD AB-123 40 W1 id=h1, RECV CD-456 9 W2, SHIP CD-456 9 W2, all at 2026-03-01T10:00:00Z; arguments balance --nonzero",
+          "expect": "stdout is exactly \"AB-123 W1 40 40 0\\n\", stderr is empty and the status is 0"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the same log; arguments balance --nonzero --sku AB-123, balance --sku AB-123 --nonzero, balance --wh W1 --nonzero --sku AB-123",
+          "expect": "each prints exactly \"AB-123 W1 40 40 0\\n\" with status 0"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R2",
+            "R4"
+          ],
+          "given": "the same log; arguments balance --wh W2 --nonzero",
+          "expect": "stdout and stderr are empty and the status is 0"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R3"
+          ],
+          "given": "arguments balance --nonzero --sku AB-123 --nonzero",
+          "expect": "stderr is \"stockroom: duplicate flag \\\"--nonzero\\\"\\n\" then the usage line, stdout is empty and the status is 2"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R4"
+          ],
+          "given": "a log of one line, 2026-03-01T10:00:00Z SHIP AB-123 1 W1; arguments balance --nonzero",
+          "expect": "stdout is empty, stderr is \"line 1: insufficient stock: AB-123 at W1 has 0 available, need 1\\n\" and the status is 1"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R5"
+          ],
+          "given": "the log of B1.1; arguments balance",
+          "expect": "stdout is \"AB-123 W1 40 40 0\\nCD-456 W2 0 0 0\\n\" and the status is 0"
+        },
+        {
+          "id": "B1.7",
+          "requirements": [
+            "R5"
+          ],
+          "given": "arguments check --nonzero, help --nonzero, history --nonzero, find --nonzero, report --nonzero",
+          "expect": "status 2 with, in that order, \"stockroom: check takes no arguments\", \"stockroom: help takes no arguments\", \"stockroom: bad sku \\\"--nonzero\\\"\", \"stockroom: query: bad term \\\"--nonzero\\\"\" and \"stockroom: unknown argument \\\"--nonzero\\\"\", each then the usage line"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestBalanceNonzero"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "flags.value",
+            "parseBalance"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand",
+            "filterRows"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine"
+          ]
+        }
+      ],
+      "keep": [
+        "Rows stay sorted by SKU and then warehouse",
+        "A bad command line does not read standard input"
+      ],
+      "traps": [
+        "--nonzero has no value, so the argument after it is another flag"
+      ]
+    }
+  ]
+}

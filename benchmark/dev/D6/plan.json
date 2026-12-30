@@ -1,0 +1,107 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "2b9e735f9e39e07b90909755aad339940433f16b0a78e1caeda4920dfb7101d5",
+  "base_commit": "eaf18871f81f606b604910cdd260e50f9eb8e7af",
+  "questions": [],
+  "decisions": [
+    "The files are the ones that build and write a CSV report; the plan does not say where the fault is.",
+    "One bead covers the whole format: a second bead could find its tests already passing."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "Every CSV report loads in a CSV reader",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/render/csv.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/query/report.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/report_csv_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 12 W1 with the attribute note=\"5\\\" bolts, zinc\"; arguments report --format csv",
+          "expect": "the second line of stdout is exactly: 2026-03-01,AB-123,,12,0,0,0,\"5\"\" bolts, zinc\""
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "for each ref and note value made of up to three of the characters a, space, comma, double quote, semicolon and CR, escaped as the log format asks: one RECV line with that value; arguments report --format csv",
+          "expect": "encoding/csv reads a header and one record of eight fields, and its ref and notes fields equal the values"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the same logs",
+          "expect": "a field is enclosed in double quotes if and only if it contains a comma, a double quote, CR or LF, a double quote inside it is written twice, and every record ends in LF"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R2"
+          ],
+          "given": "an empty log; arguments report --format csv",
+          "expect": "stdout is exactly \"period,sku,ref,received,shipped,adjusted,moved,notes\\n\""
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the log of B1.1; arguments report, balance and check",
+          "expect": "\"2026-03-01 AB-123 received=12 shipped=0 adjusted=0 moved=0 notes=\\\"5\\\\\\\" bolts, zinc\\\"\\n\", \"AB-123 W1 12 0 12\\n\" and \"applied=1 diagnostics=0\\n\", each with empty stderr and status 0"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestReportCSVLoads"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/render/csv.go",
+          "symbols": []
+        },
+        {
+          "path": "internal/query/report.go",
+          "symbols": [
+            "ReportRow",
+            "Report"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine"
+          ]
+        }
+      ],
+      "keep": [
+        "The CSV header and the order of the columns and rows do not change"
+      ],
+      "traps": []
+    }
+  ]
+}

@@ -1,0 +1,264 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "ec682c0088cb80862d580623a7bfe034154fade6785d9037a1e752d98ab4db33",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "Period.Week selects ISO weeks and Period.Offset is added to the event time; the zero Period is the report of today."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "Report totals can be grouped by week and offset",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/query/report.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/period_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R4",
+            "R5"
+          ],
+          "given": "the events 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; ReportBy with Week true",
+          "expect": "two rows in this order: Period 2026-W53 with Received 1, and 2027-W01 with Received 2"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R3",
+            "R4"
+          ],
+          "given": "the events 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; ReportBy with Week true and Offset 30 minutes",
+          "expect": "one row, Period 2027-W01 with Received 3"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the events 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; ReportBy with Offset -14 hours, and with Offset 14 hours",
+          "expect": "one row for 2027-01-03 with Received 3, and one row for 2027-01-04 with Received 3"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4"
+          ],
+          "given": "RECV events at 12:00 UTC on 2024-12-29, 2024-12-30, 2021-01-03 and 2026-03-01, each alone; ReportBy with Week true",
+          "expect": "the Periods 2024-W52, 2025-W01, 2020-W53 and 2026-W09"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R5"
+          ],
+          "given": "RECV events in one week on two days, for SKUs CD-456 and AB-123, with ref b, ref a and no ref; ReportBy with Week true",
+          "expect": "one row for each SKU and ref, sorted by SKU and then ref, with the row without a ref first"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R5",
+            "R6"
+          ],
+          "given": "the sample events of query_test.go; ReportBy with the zero Period",
+          "expect": "the same rows as Report"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestReportBy"
+        ],
+        "missing_symbols": [
+          "Period",
+          "ReportBy"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/query",
+          "declaration": "type Period struct {\n\tWeek   bool\n\tOffset time.Duration\n}"
+        },
+        {
+          "package": "internal/query",
+          "declaration": "func ReportBy(events []event.Event, period Period) []ReportRow"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/query/report.go",
+          "symbols": [
+            "ReportRow",
+            "reportKey",
+            "Report"
+          ]
+        },
+        {
+          "path": "internal/query/query_test.go",
+          "symbols": [
+            "sample",
+            "sampleLedger"
+          ]
+        }
+      ],
+      "keep": [
+        "Report keeps its signature and result",
+        "HOLD and RELEASE are left out"
+      ],
+      "traps": [
+        "The year of a week can differ from the calendar year of the date"
+      ]
+    },
+    {
+      "id": "B2",
+      "title": "report takes --by and --offset",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/period_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R1",
+            "R4"
+          ],
+          "given": "a log of 2027-01-03T23:30:00Z RECV AB-123 1 W1 and 2027-01-04T00:00:00Z RECV AB-123 2 W1; arguments report --by week",
+          "expect": "\"2026-W53 AB-123 received=1 shipped=0 adjusted=0 moved=0\\n2027-W01 AB-123 received=2 shipped=0 adjusted=0 moved=0\\n\""
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R2",
+            "R3",
+            "R5"
+          ],
+          "given": "the same log; arguments report --offset -14:00 --format csv --by day",
+          "expect": "\"period,sku,ref,received,shipped,adjusted,moved,notes\\n2027-01-03,AB-123,,3,0,0,0,\\n\""
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the same log; arguments report --by week --offset +00:30 and report --offset +00:30 --by week",
+          "expect": "both print \"2027-W01 AB-123 received=3 shipped=0 adjusted=0 moved=0\\n\""
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R1"
+          ],
+          "given": "arguments report --by, report --by month and report --by Week",
+          "expect": "\"stockroom: --by needs day or week\" then the usage line, empty stdout and status 2 for each"
+        },
+        {
+          "id": "B2.5",
+          "requirements": [
+            "R2"
+          ],
+          "given": "arguments report --offset alone, and with each of 05:30, +5:30, +05:60, +14:01, -15:00, +0530, +05:3a and Z",
+          "expect": "\"stockroom: --offset needs +HH:MM or -HH:MM\" then the usage line, empty stdout and status 2 for each"
+        },
+        {
+          "id": "B2.6",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the same log; arguments report --offset +14:00, report --offset -14:00 and report --offset -00:00",
+          "expect": "status 0; the rows are for 2027-01-04 alone, 2027-01-03 alone, and both days"
+        },
+        {
+          "id": "B2.7",
+          "requirements": [
+            "R6"
+          ],
+          "given": "arguments report --by day --by week and report --offset +01:00 --offset +01:00",
+          "expect": "\"stockroom: duplicate flag \\\"--by\\\"\" and \"stockroom: duplicate flag \\\"--offset\\\"\", each then the usage line, and status 2"
+        },
+        {
+          "id": "B2.8",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the same log with a line oops added; arguments report, and report --by week",
+          "expect": "the first prints the rows for 2027-01-03 and 2027-01-04 as today; both give \"line 3: expected at least 5 fields\" and status 1"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestReportPeriodFlags"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "type Period struct {\n\tWeek   bool\n\tOffset time.Duration\n}"
+        },
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "func ReportBy(events []event.Event, period Period) []ReportRow"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "flags.value",
+            "parseReport"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine"
+          ]
+        }
+      ],
+      "keep": [
+        "--format accepts text and csv, with its messages unchanged",
+        "A bad command line does not read standard input"
+      ],
+      "traps": [
+        "The offset is limited as a whole, so 14 hours allows no minutes"
+      ]
+    }
+  ]
+}

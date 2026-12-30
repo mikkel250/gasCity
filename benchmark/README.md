@@ -3,7 +3,7 @@
 The dev set of the Phase 2 benchmark: a small Go program, `stockroom`, and ten tasks against it. The design is in
 [`docs/plans/frontier/phase-2-design.md`](../docs/plans/frontier/phase-2-design.md), sections 2.1 to 2.3.
 
-A factory worker may receive only the seeded repository, `spec.md` and (later) the approved plan. `suite.json`,
+A factory worker may receive only the seeded repository, `spec.md` and the approved plan. `suite.json`,
 `reference.patch`, `seed.patch`, `wrong/` and `task.json` stay on the host.
 `infra/tests/test_benchmark_isolation.py` checks Dockerfiles, Compose contexts and ignore files in the checkout,
 including untracked build files. It does not inspect scripts that assemble build contexts.
@@ -20,12 +20,31 @@ benchmark/
     suite.json       public oracle cases
     reference.patch  a known-correct solution
     wrong/*.patch    at least three plausible wrong solutions
+    plan.json        the frozen, preflight-approved plan (not for D10, whose right answer is a blocked plan)
   sandbox/caserun.go builds and tests a tree inside the admission sandbox
   admit.py           the admission script
   test_admit.py      tests of the script and static checks of the packages
 ```
 
-`plan.json` is not written yet.
+## Plans
+
+Every arm of an experiment runs the same `plan.json`, so don't edit one during an experiment. Each is a
+[schema 2 plan](../infra/planner/README.md#plans-outside-catalog). `infra/tests/test_planner_commit_packs.py` runs
+preflight on all nine and renders the packs of every bead.
+
+`base_commit` names a commit that can be made again anywhere, because no repository holds these trees as commits. It has
+no parent, the task's `base_tree`, the message `seed`, and the author, committer and dates in `COMMIT_ENV` of
+`admit.py`. The repository of a run must start from that commit. For a directory that holds the seeded tree:
+
+```sh
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=admit GIT_AUTHOR_EMAIL=admit@example.invalid GIT_AUTHOR_DATE=2026-01-01T00:00:00Z
+export GIT_COMMITTER_NAME=admit GIT_COMMITTER_EMAIL=admit@example.invalid GIT_COMMITTER_DATE=2026-01-01T00:00:00Z
+git init --object-format=sha1 . && git add --all --force && git commit -m seed && git rev-parse HEAD
+```
+
+`beads` in `task.json` is the design's estimate. D6 has 2 there and one bead in its plan: its requirements describe one
+output format, and the tests of a second bead could already pass when the first is done.
 
 | ID | Class | Task | Scored |
 |---|---|---|---|

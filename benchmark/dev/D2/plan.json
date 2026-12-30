@@ -1,0 +1,315 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "c3554bd613eca9a6066e3c52751e392b4a7ed64880b855134d417d862a22cdfc",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "Event.Qty stays in units, so the ledger and the reports need no change.",
+    "ParsePacks takes PxS without a sign; the callers handle signs."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "The log parser accepts pack quantities",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/event.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/event/packs_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R3"
+          ],
+          "given": "ParseLine of \"2026-03-01T10:00:00Z RECV AB-123 3x12 W1\", and of the same line with 9223372036854775807x1",
+          "expect": "events with Qty 36 and 9223372036854775807, and no diagnostic"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "ParseLine of \"2026-03-01T10:00:00Z ADJUST AB-123 -3x12 W1\" and with +3x12",
+          "expect": "events with Qty -36 and 36"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R2"
+          ],
+          "given": "ParseLine of line 4, \"2026-03-01T10:00:00Z RECV AB-123 3037000500x3037000500 W1\", and of the same line with ADJUST and -3037000500x3037000500",
+          "expect": "the diagnostics \"line 4: quantity overflow \\\"3037000500x3037000500\\\"\" and \"line 4: quantity overflow \\\"-3037000500x3037000500\\\"\", and no event"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R6"
+          ],
+          "given": "ParseLine of a RECV line with each of the quantities 3X12, 3x, x12, 1x2x3, 0x5, 3x012, 03x12, 3x-2, +3x12 and 9223372036854775808x1",
+          "expect": "each gives the diagnostic \"bad quantity Q\", with the field quoted by %q, and no event"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R6"
+          ],
+          "given": "ParseLine of an ADJUST line with each of the quantities 3x12, +0x5 and +3x+2",
+          "expect": "each gives the diagnostic \"bad quantity Q\" and no event"
+        },
+        {
+          "id": "B1.6",
+          "requirements": [
+            "R1",
+            "R2",
+            "R6"
+          ],
+          "given": "ParsePacks of \"3x12\", \"3037000500x3037000500\", \"3x012\", \"+3x12\" and \"36\"",
+          "expect": "(36, true, false), then ok false with overflow true, then ok false with overflow false for the last three"
+        },
+        {
+          "id": "B1.7",
+          "requirements": [
+            "R4"
+          ],
+          "given": "WrittenQty of the events parsed from RECV 3x12, RECV 1x5, ADJUST -3x12, ADJUST +3x12, RECV 36, ADJUST +36 and ADJUST -36",
+          "expect": "\"3x12\", \"1x5\", \"-3x12\", \"+3x12\", \"36\", \"+36\" and \"-36\""
+        },
+        {
+          "id": "B1.8",
+          "requirements": [
+            "R7"
+          ],
+          "given": "ParseLine of \"2026-03-01T10:00:00Z RECV AB-123 036 W1\" and of the same line with 36",
+          "expect": "the diagnostic \"bad quantity \\\"036\\\"\", and an event with Qty 36"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestParseLinePackQuantity"
+        ],
+        "missing_symbols": [
+          "ParsePacks",
+          "Event.WrittenQty"
+        ]
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/event",
+          "declaration": "func ParsePacks(s string) (units int64, ok, overflow bool)"
+        },
+        {
+          "package": "internal/event",
+          "declaration": "func (e Event) WrittenQty() string"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/event/event.go",
+          "symbols": [
+            "Event",
+            "Diagf"
+          ]
+        },
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "ParseLine",
+            "ParseCount",
+            "parseQuantity"
+          ]
+        }
+      ],
+      "keep": [
+        "ParseCount and the diagnostics for quantities in units do not change",
+        "The quantity is checked before the location"
+      ],
+      "traps": [
+        "Testing an int64 product after it has wrapped around does not show every overflow"
+      ]
+    },
+    {
+      "id": "B2",
+      "title": "find queries compare pack quantities in units",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/query/find.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/packs_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R5"
+          ],
+          "given": "the queries qty=3x12, qty=+3x12 and qty>=3x12 against an event with Qty 36",
+          "expect": "Parse succeeds and Match is true for each"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R5"
+          ],
+          "given": "the query qty=-2x5 against events with Qty -10 and 10",
+          "expect": "Match is true for -10 and false for 10"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R5"
+          ],
+          "given": "Parse of qty=9223372036854775807x2 and of qty=-9223372036854775807x2",
+          "expect": "the errors \"quantity overflow \\\"9223372036854775807x2\\\"\" and \"quantity overflow \\\"-9223372036854775807x2\\\"\""
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R6"
+          ],
+          "given": "Parse of qty= with each of the values 3X12, 3x, x12, 1x2x3, 0x5, 3x012, +-3x2 and 3x+2",
+          "expect": "the error \"bad number \\\"VALUE\\\"\" for each"
+        },
+        {
+          "id": "B2.5",
+          "requirements": [
+            "R7"
+          ],
+          "given": "Parse of qty=+036 against an event with Qty 36, and of qty=abc",
+          "expect": "a match, and the error \"bad number \\\"abc\\\"\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestParsePackQuery"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/event",
+          "declaration": "func ParsePacks(s string) (units int64, ok, overflow bool)"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "term",
+            "parseTerm",
+            "compare"
+          ]
+        }
+      ],
+      "keep": [
+        "A plain number in a query may have a sign and leading zeros, as today",
+        "The operator is checked before the value"
+      ],
+      "traps": [
+        "The rules for a plain number in a query differ from the rules for a quantity in a log"
+      ]
+    },
+    {
+      "id": "B3",
+      "title": "find prints quantities as they were written",
+      "needs": [
+        "B2"
+      ],
+      "files": [
+        {
+          "path": "internal/render/text.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/render/packs_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B3.1",
+          "requirements": [
+            "R4"
+          ],
+          "given": "Canonical of the event parsed from \"2026-03-01T10:00:00Z  RECV AB-123 3x12 W1 ref=a\", and with 1x5",
+          "expect": "\"2026-03-01T10:00:00Z RECV AB-123 3x12 W1 ref=a\", and the same with 1x5"
+        },
+        {
+          "id": "B3.2",
+          "requirements": [
+            "R4"
+          ],
+          "given": "Canonical of the events parsed from ADJUST AB-123 -3x12 W1 and ADJUST AB-123 +3x12 W1",
+          "expect": "the quantity is printed as -3x12 and +3x12"
+        },
+        {
+          "id": "B3.3",
+          "requirements": [
+            "R4",
+            "R7"
+          ],
+          "given": "Canonical of the events parsed from RECV AB-123 36 W1, ADJUST AB-123 +36 W1 and ADJUST AB-123 -36 W1",
+          "expect": "the quantity is printed as 36, +36 and -36"
+        },
+        {
+          "id": "B3.4",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the log line 2026-03-01T10:00:00Z RECV AB-123 3x12 W1, applied to a ledger; History, Balance and ReportText of the result",
+          "expect": "\"2026-03-01T10:00:00Z RECV W1 +36 36 0\\n\", \"AB-123 W1 36 0 36\\n\" and \"2026-03-01 AB-123 received=36 shipped=0 adjusted=0 moved=0\\n\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCanonicalPackQuantity"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/event",
+          "declaration": "func (e Event) WrittenQty() string"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/render/text.go",
+          "symbols": [
+            "Signed",
+            "Events",
+            "Canonical"
+          ]
+        }
+      ],
+      "keep": [
+        "Every command but find prints units"
+      ],
+      "traps": []
+    }
+  ]
+}

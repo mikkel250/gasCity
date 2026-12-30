@@ -1,0 +1,115 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "5f12a82383c47078908630528f8595e16c4c886ee08add272790f3a98c02c1cb",
+  "base_commit": "5c626aa6e26ff51994e0bbd91039b450f3be11aa",
+  "questions": [],
+  "decisions": [
+    "The files are the ones on the path from a log to the output of history; the plan does not say where the fault is."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "history agrees with balance and keeps log order",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/query/history.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/render/text.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/history_balance_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "2026-03-01T10:00:00Z RECV AB-123 10 W1, 2026-03-01T10:05:00Z SHIP AB-123 4 W1, 2026-03-01T10:05:00Z RECV AB-123 20 W1; arguments history AB-123",
+          "expect": "stdout is \"2026-03-01T10:00:00Z RECV W1 +10 10 0\\n2026-03-01T10:05:00Z SHIP W1 -4 6 0\\n2026-03-01T10:05:00Z RECV W1 +20 26 0\\n\""
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 10 W2, MOVE AB-123 4 W2>W1, HOLD AB-123 3 W1 id=h1, RECV AB-123 1 W1; arguments history AB-123",
+          "expect": "without timestamps the lines are \"RECV W2 +10 10 0\", \"MOVE W2 -4 6 0\", \"MOVE W1 +4 4 0\", \"HOLD W1 0 4 3\" and \"RECV W1 +1 5 3\", in that order"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R1"
+          ],
+          "given": "the log of B1.2; arguments balance",
+          "expect": "\"AB-123 W1 5 3 2\\nAB-123 W2 6 0 6\\n\", which are the ON_HAND and HELD of the last history line of each warehouse"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the log of B1.2; arguments check, find qty=4 and report",
+          "expect": "\"applied=4 diagnostics=0\\n\", \"2: 2026-03-01T10:00:00Z MOVE AB-123 4 W2>W1\\n\" and \"2026-03-01 AB-123 received=11 shipped=0 adjusted=0 moved=4\\n\", each with empty stderr and status 0"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestHistoryAgreesWithBalance"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Entry",
+            "Ledger",
+            "Ledger.record",
+            "Ledger.move",
+            "Ledger.Journal",
+            "Ledger.Positions"
+          ]
+        },
+        {
+          "path": "internal/query/history.go",
+          "symbols": [
+            "History"
+          ]
+        },
+        {
+          "path": "internal/render/text.go",
+          "symbols": [
+            "History"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine"
+          ]
+        }
+      ],
+      "keep": [
+        "A MOVE gives the source line and then the destination line"
+      ],
+      "traps": []
+    }
+  ]
+}
