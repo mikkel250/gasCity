@@ -981,8 +981,9 @@ def read_plan(path):
     return json.loads(data.decode('utf-8'), object_pairs_hook=unique_json_object), hashlib.sha256(data).hexdigest()
 
 
-def plan_arguments(parser):
-    parser.add_argument('--checkout', type=Path, required=True, help='root of the target checkout')
+def plan_arguments(parser, checkout=True):
+    if checkout:
+        parser.add_argument('--checkout', type=Path, required=True, help='root of the target checkout')
     parser.add_argument('--spec', type=Path, help='approved spec Markdown (required for schema 2)')
     parser.add_argument('--approvals', type=Path,
                         help='trusted JSON with plan_sha256 and bead IDs mapped to granted flags')
