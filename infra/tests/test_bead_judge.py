@@ -1,9 +1,11 @@
 """Bead judge canaries on real Git commits. Set BEAD_JUDGE_DOCKER=1 to also run it in the pinned Go image.
 
 The reference changes come from the offline Catalog rehearsal. They belong to
-these tests only: infra/bead_judge must not contain or read them.
+these tests only: infra/bead_judge must not contain or read them. The stockroom changes are the reference
+solutions in benchmark/dev, with tests written from the criteria of each plan.
 """
 import argparse
+import hashlib
 import importlib.util
 import inspect
 import itertools
@@ -24,6 +26,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT / 'infra/tests/catalog-c1'), str(ROOT / 'infra/tests/catalog-batch')]
+from benchmark import admit  # noqa: E402
 from infra.bead_judge import judge as bead_judge  # noqa: E402
 from infra.oracle.catalog import IMAGE  # noqa: E402
 from infra.publisher import catalog as publisher  # noqa: E402
@@ -34,6 +37,9 @@ PLAN = ROOT / 'infra/planner/catalog-batch-v2.json'
 BATCH = ROOT / 'infra/tests/catalog-batch'
 SEED = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
 BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
+DEV = ROOT / 'benchmark/dev'
+STOCKROOM_TESTS = ROOT / 'infra/tests/stockroom'
+CATALOG_SPEC = ROOT / 'infra/planner/specs/catalog-batch-v1.md'
 
 
 def native(name):
@@ -117,6 +123,43 @@ class Chain:
                                          f'Implement {bead}')
                 self.beads[bead] = tip, red, green
                 tip = green
+
+
+class SeedRepository(Repository):
+    """Commits with the identity and dates that give a benchmark seed its documented ID."""
+
+    def git(self, *args, data=None, **env):
+        return super().git(*args, data=data, **{**admit.COMMIT_ENV, **env})
+
+
+def tree_files(path):
+    return {item.relative_to(path).as_posix(): item.read_bytes() for item in path.rglob('*') if item.is_file()}
+
+
+class StockroomChain:
+    """One benchmark task's reference solution as accepted commits: {bead: (parent, red, green)}."""
+
+    def __init__(self, path, task):
+        path.mkdir()
+        self.repo, self.plan, self.spec = SeedRepository(path), DEV / task / 'plan.json', DEV / task / 'spec.md'
+        plan = json.loads(self.plan.read_text())
+        with tempfile.TemporaryDirectory() as temp:
+            seed, solved = Path(temp, 'seed'), Path(temp, 'solved')
+            admit.make_tree(seed, [])
+            admit.make_tree(solved, [DEV / task / 'reference.patch'])
+            self.seed, solution = tree_files(seed), tree_files(solved)
+        self.base = self.repo.commit([], self.seed, 'seed')
+        assert self.base == plan['base_commit'], self.base
+        self.beads, tip = {}, self.base
+        for bead in plan['beads']:
+            test, = bead['test_files']
+            red = self.repo.commit([tip], {test: (STOCKROOM_TESTS / f'{Path(test).name}.fixture').read_bytes()})
+            # No bead may delete a file, so one that the reference deletes keeps its package clause.
+            changed = {entry['path']: solution.get(entry['path'], f'package {Path(entry["path"]).parent.name}\n'.encode())
+                       for entry in bead['files']}
+            green = self.repo.commit([red], changed)
+            self.beads[bead['id']] = tip, red, green
+            tip = green
 
 
 def setUpModule():
@@ -241,6 +284,11 @@ class ReferenceBeads(JudgeCase):
                     verdict = self.judge(bead, stage, commit)
                     self.assertEqual((verdict['result'], verdict['check']), ('pass', f'{stage}:pass'), verdict)
                     self.assertEqual(verdict['seed'], 7)
+                    if stage == 'green':
+                        self.assertEqual((verdict['commands']['set'], verdict['commands']['complete']), ('catalog-v1', True))
+                        self.assertGreater(verdict['commands']['compared'], 150)
+                    else:
+                        self.assertNotIn('commands', verdict)
 
 
 HELP_TEST = """package main
@@ -1664,6 +1712,242 @@ class Command(JudgeCase):
             self.assertEqual(os.listdir(temp), [])
 
 
+class Stockroom(JudgeCase):
+    """Plans for benchmark/stockroom. D1 changes one command and D7 has three beads in three packages."""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.chains = {task: StockroomChain(temp / f'{task}.git', task) for task in ('D1', 'D7')}
+
+    def setUp(self):
+        self.d1 = self.chains['D1']
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def judge(self, stage, commit, *, chain=None, bead='B1', parent=None, test_commit=None, plan=None, spec=None):
+        chain = chain or self.d1
+        accepted = chain.beads.get(bead, (parent, test_commit))
+        if stage == 'green':
+            test_commit = test_commit or accepted[1]
+        request = argparse.Namespace(git_dir=chain.repo.path, plan=plan or chain.plan, spec=spec or chain.spec, bead=bead,
+                                     stage=stage, parent=parent or accepted[0], test_commit=test_commit, commit=commit, seed=7)
+        with tempfile.TemporaryDirectory() as work:
+            verdict = bead_judge.judge(request, work, CACHE)
+        SECONDS.append((verdict['seconds'], bead, stage, verdict['check']))
+        return verdict
+
+    def infrastructure(self, verdict, check, reason):
+        self.refused(verdict, check, reason, 'infrastructure')
+
+    def plan(self, change=lambda plan: None, spec=None, **fields):
+        """Write a changed D1 plan. spec holds the bytes it was written for."""
+        plan = json.loads(self.d1.plan.read_text())
+        change(plan['beads'][0])
+        if spec is not None:
+            plan['spec_sha256'] = hashlib.sha256(spec).hexdigest()
+        plan.update(fields)
+        path = Path(tempfile.mkdtemp(dir=self.temp)) / 'plan.json'
+        path.write_text(json.dumps(plan))
+        return path
+
+    def green(self, old, new, path='internal/cli/cli.go'):
+        """Judge D1's reference with one edit."""
+        parent, red, green = self.d1.beads['B1']
+        changes = {name: self.d1.repo.read(green, name) for name in ('internal/cli/args.go', 'internal/cli/cli.go')}
+        changes[path] = edit(changes[path].decode(), old, new).encode()
+        return self.judge('green', self.d1.repo.commit([red], changes))
+
+    def test_reference_chains_pass_red_and_green(self):
+        for task, chain in self.chains.items():
+            for bead, (_, red, green) in chain.beads.items():
+                with self.subTest(task=task, bead=bead):
+                    verdict = self.judge('red', red, chain=chain, bead=bead)
+                    self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
+                    self.assertNotIn('commands', verdict)
+                    verdict = self.judge('green', green, chain=chain, bead=bead)
+                    self.assertEqual((verdict['result'], verdict['check']), ('pass', 'green:pass'), verdict)
+                    self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': 44, 'complete': True})
+
+    def test_every_dev_reference_keeps_the_fixed_commands(self):
+        calls = bead_judge.STOCKROOM_CALLS
+        self.assertEqual((len(calls), len(set(calls))), (44, 44))
+        tasks = sorted(path.parent.name for path in DEV.glob('*/reference.patch'))
+        self.assertEqual(tasks, [f'D{number}' for number in range(1, 10)])
+        environment = {'PATH': os.environ['PATH'], 'HOME': str(self.temp), 'GOCACHE': str(CACHE)}
+
+        def answers(name, patches):
+            admit.make_tree(self.temp / name, patches)
+            program = self.temp / f'{name}-program'
+            subprocess.run(['go', 'build', '-trimpath', '-o', program, '.'], cwd=self.temp / name, check=True,
+                           env={**os.environ, 'GOCACHE': str(CACHE)})
+            return [bead_judge.run([str(program), *args], cwd=self.temp, env=environment, seconds=5, stdin=stdin,
+                                   hold_stdin=held) for args, stdin, held in calls]
+        for task in tasks:
+            seed = [path for path in [DEV / task / 'seed.patch'] if path.exists()]
+            with self.subTest(task):
+                before = answers(f'{task}-seed', seed)
+                self.assertEqual(before, answers(f'{task}-solved', [*seed, DEV / task / 'reference.patch']))
+                # The log gives no diagnostic, so only a usage error and an unknown SKU have a status of their own.
+                self.assertEqual([status for status, _, _ in before], [0] + 31 * [2] + 5 * [0] + [3] + 6 * [0])
+
+    def test_undeclared_command_change_is_refused(self):
+        start = '\tcmd, err := parseArgs(args)\n'
+        for name, code, reason, compared in (
+            # No test of the seed or of D1 forbids these.
+            ('accepts-help', 'if len(args) == 1 && args[0] == "--help" {\n\t\targs = []string{"help"}\n\t}', r"\['--help'\]", 2),
+            ('reads-stdin', 'if len(args) == 1 && args[0] == "-h" {\n\t\tio.ReadAll(stdin)\n\t}',
+             r"\['-h'\], with stdin left open", 3),
+        ):
+            with self.subTest(name):
+                verdict = self.green(start, f'\t{code}\n{start}')
+                self.refused(verdict, 'green:cli-changed', reason)
+                self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': compared, 'complete': False})
+        # This one needs the log. The seed's tests apply at most five events.
+        verdict = self.green('render.Check(out, len(log.ledger.Applied())', 'render.Check(out, min(7, len(log.ledger.Applied()))')
+        self.refused(verdict, 'green:cli-changed', r"\['check'\]", detail='applied=7')
+
+    def test_verdict_before_the_comparison_says_that_nothing_was_compared(self):
+        verdict = self.green('row.OnHand == 0', 'row.OnHand == 1')
+        self.refused(verdict, 'green:test:TestBalanceNonzero')
+        self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': 0, 'complete': False})
+        verdict = self.judge('green', self.d1.beads['B1'][2], plan=self.temp / 'absent.json')
+        self.infrastructure(verdict, 'input:plan', 'cannot read')
+        self.assertEqual(verdict['commands'], {'set': None, 'compared': 0, 'complete': False})
+        self.assertEqual(self.judge('green', 'HEAD')['commands'], {'set': None, 'compared': 0, 'complete': False})
+
+    def test_parent_that_waits_for_input_is_never_skipped(self):
+        # Catalog leaves such a call out, because its parent may wait for input. No fixed call of stockroom does.
+        original = bead_judge.Judge.invoke
+
+        def waits(self, program, args, stdin, held=False):
+            return None if held else original(self, program, args, stdin, held)
+        with mock.patch.object(bead_judge.Judge, 'invoke', waits):
+            verdict = self.judge('green', self.d1.beads['B1'][2])
+        self.infrastructure(verdict, 'green:cli-parent', 'did not finish')
+        self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': 0, 'complete': False})
+
+    def test_command_takes_the_spec_and_defaults_to_catalogs(self):
+        parent, red, _ = self.d1.beads['B1']
+        command = [sys.executable, '-I', str(JUDGE), '--git-dir', str(self.d1.repo.path), '--plan', str(self.d1.plan),
+                   '--bead', 'B1', '--stage', 'red', '--parent', parent, '--commit', red]
+        for arguments, status, check in ((['--spec', str(self.d1.spec)], 0, 'red:pass'), ([], 3, 'input:base')):
+            with self.subTest(check):
+                done = subprocess.run([*command, *arguments], capture_output=True, text=True, check=False)
+                self.assertEqual((done.returncode, json.loads(done.stdout)['check']), (status, check), done.stdout)
+
+    def test_spec_is_one_regular_file_that_the_plan_names(self):
+        red, spec = self.d1.beads['B1'][1], self.temp / 'spec.md'
+        content = self.d1.spec.read_bytes()
+        read = bead_judge.preflight.read_spec
+
+        def read_and_replace(path):
+            data = read(path)
+            path.unlink()
+            os.mkfifo(path)  # Another read would wait, or find no file.
+            return data
+        spec.write_bytes(content)
+        with mock.patch.object(bead_judge.preflight, 'read_spec', read_and_replace):
+            self.assertEqual(self.judge('red', red, spec=spec)['check'], 'red:pass')
+        started = time.monotonic()
+        self.infrastructure(self.judge('red', red, spec=spec), 'input:spec', 'not a regular file')
+        self.assertLess(time.monotonic() - started, 60)
+        spec.unlink()
+        self.infrastructure(self.judge('red', red, spec=spec), 'input:spec', 'No such file')
+        spec.symlink_to(self.d1.spec)
+        self.infrastructure(self.judge('red', red, spec=spec), 'input:spec', 'symbolic links')
+        spec.unlink()
+        spec.write_bytes(content + b' ' * 65536)
+        self.infrastructure(self.judge('red', red, spec=spec), 'input:spec', 'over 65536 bytes')
+        spec.write_bytes(content.replace(b'today', b'Today', 1))
+        self.infrastructure(self.judge('red', red, spec=spec), 'input:plan', 'spec_sha256 does not match')
+
+    def test_only_catalog_and_stockroom_are_judged(self):
+        repo, specs = self.d1.repo, self.temp / 'spec.md'
+        catalog = {name: (ROOT / 'pilot' / name).read_bytes() for name in ('go.mod', 'main.go', 'main_test.go')}
+        plain = b'# Another task\n\n- **R1.** Print a line.\n'
+        titled = b'# Catalog CLI batch v1\n\n- **R1.** Print a line.\n'
+        changed = {**catalog, 'main.go': catalog['main.go'] + b'\n// Changed.\n'}
+        third = {**self.d1.seed, 'go.mod': b'module example.invalid/third\n\ngo 1.27.3\n', 'README.md': b'Another program.\n'}
+        approved = 'Catalog spec does not match the approved version'
+        other = "a run may change only Catalog or stockroom, and the base's go.mod is not stockroom's"
+        for name, files, spec, reason in (
+            ('catalog-base-with-another-spec', catalog, plain, approved),
+            ('changed-catalog-seed', changed, titled, other),
+            ('third-program', third, plain, other),
+            ('stockroom-that-mentions-catalog', self.d1.seed, titled, 'must not say "catalog"'),
+        ):
+            with self.subTest(name):
+                base = repo.commit([], files, name)
+                specs.write_bytes(spec)
+                self.infrastructure(self.judge('red', self.d1.beads['B1'][1], parent=base, spec=specs,
+                                               plan=self.plan(spec=spec, base_commit=base)), 'input:plan', reason)
+
+    def test_bead_shapes_the_judge_cannot_judge_are_plan_faults(self):
+        # Preflight's own tests cover every shape.
+        for name, change, reason in (
+            ('two-red-tests', lambda bead: bead['red']['tests'].append('TestMore'), 'exactly one test function in a stockroom bead'),
+            ('changed-command', lambda bead: bead.update(cli_changes=[['balance', '--nonzero']]), 'cli_changes must be empty'),
+        ):
+            with self.subTest(name):
+                self.infrastructure(self.judge('red', self.d1.beads['B1'][1], plan=self.plan(change)), 'input:plan', reason)
+
+    def test_only_unchanged_text_of_the_base_may_be_other_than_ascii(self):
+        repo, (parent, red, green) = self.d1.repo, self.d1.beads['B1']
+        readme = self.d1.seed['README.md']
+        self.assertFalse(readme.isascii())
+        test = 'internal/cli/nonzero_test.go'
+        self.refused(self.judge('red', repo.commit([parent], {test: repo.read(red, test) + b'\n// caf\xc3\xa9\n'})), 'red:text', test)
+        solution = {path: repo.read(green, path) for path in ('internal/cli/args.go', 'internal/cli/cli.go')}
+
+        def declare(*paths):
+            return self.plan(lambda bead: bead.update(files=bead['files'][:2] + [
+                {'path': path, 'action': 'modify' if path in self.d1.seed else 'create'} for path in paths]))
+        for name, plan, changes, refused in (
+            ('go-file', None, {'internal/cli/cli.go': solution['internal/cli/cli.go'] + b'\n// caf\xc3\xa9\n'}, 'cli.go'),
+            ('changed-text', declare('README.md'), {'README.md': readme + b'One more line.\n'}, 'README.md'),
+            ('copied-text', declare('NOTES.md'), {'NOTES.md': readme}, 'NOTES.md'),
+            ('control-character', declare('NOTES.md'), {'NOTES.md': b'bell \x07\n'}, 'NOTES.md'),
+            ('ascii-text', declare('README.md'), {'README.md': b'Plain text.\n'}, None),
+        ):
+            with self.subTest(name):
+                verdict = self.judge('green', repo.commit([red], {**solution, **changes}), plan=plan)
+                if refused:
+                    self.refused(verdict, 'green:text', refused)
+                else:
+                    self.assertEqual(verdict['result'], 'pass', verdict)
+
+    def test_text_of_the_base_has_no_control_characters(self):
+        repo, test = self.d1.repo, 'internal/cli/nonzero_test.go'
+        for name, path, content, reason in (
+            ('dash', 'NOTES.md', b'one \xe2\x80\x94 two\n', None),
+            ('bell', 'NOTES.md', b'one \x07 two\n', "text: 'NOTES.md'"),
+            ('c1-control', 'NOTES.md', b'one \xc2\x85 two\n', "text: 'NOTES.md'"),
+            ('bidirectional-override', 'NOTES.md', b'one \xe2\x80\xae two\n', "text: 'NOTES.md'"),
+            ('not-utf-8', 'NOTES.md', b'one \x97 two\n', "text: 'NOTES.md'"),
+            ('go-file', 'internal/cli/notes.go', b'package cli\n\n// one \xe2\x80\x94 two\n', "text: 'internal/cli/notes.go'"),
+        ):
+            with self.subTest(name):
+                base = repo.commit([], {**self.d1.seed, path: content}, 'seed')
+                red = repo.commit([base], {test: repo.read(self.d1.beads['B1'][1], test)})
+                verdict = self.judge('red', red, parent=base, plan=self.plan(base_commit=base))
+                if reason:
+                    self.infrastructure(verdict, 'input:base', reason)
+                else:
+                    self.assertEqual(verdict['result'], 'pass', verdict)
+
+    def test_catalog_run_keeps_its_ascii_rule(self):
+        # The approved spec is accepted on another base, and that base must stay plain ASCII.
+        seed = {name: (ROOT / 'pilot' / name).read_bytes() for name in ('go.mod', 'main.go', 'main_test.go')}
+        for text, check in ((b'one - two\n', 'red:pass'), (b'one \xe2\x80\x94 two\n', 'input:base')):
+            with self.subTest(check):
+                base = self.d1.repo.commit([], {**seed, 'README.md': text})
+                red = self.d1.repo.commit([base], {'catalog_c1_test.go': fixture_test('C1')})
+                plan = self.temp / 'catalog.json'
+                plan.write_text(json.dumps({**json.loads(PLAN.read_text()), 'base_commit': base}))
+                verdict = self.judge('red', red, bead='C1', parent=base, plan=plan, spec=CATALOG_SPEC)
+                self.assertEqual(verdict['check'], check, verdict)
+
+
 class Processes(unittest.TestCase):
     def run_shell(self, script, **kwargs):
         return bead_judge.run(['/bin/sh', '-c', script], cwd=tempfile.gettempdir(), env={'PATH': os.defpath}, **kwargs)
@@ -1771,13 +2055,20 @@ class ModuleContents(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('BEAD_JUDGE_DOCKER') == '1', 'opt-in Docker canaries')
 class PinnedImage(JudgeCase):
-    def judge_in_container(self, bead, stage, commit, wrapper=None):
+    def judge_in_container(self, bead, stage, commit, wrapper=None, chain=None):
         """Run the documented host command: no network, no capabilities, read-only inputs.
+
+        chain is a StockroomChain; without one, bead is a Catalog bead and the judge gets no spec.
 
         wrapper is a shell script that runs the same command as "$@", so that the judge is not the
         container's first process and its exit stops nothing.
         """
-        parent, red, _ = CHAIN.beads[bead]
+        parent, red, _ = (chain or CHAIN).beads[bead]
+        plan = ['--plan', '/judge/planner/catalog-batch-v2.json']
+        mounts = [(self.repo.path, '/repo.git')]
+        if chain:
+            plan = ['--plan', '/plan.json', '--spec', '/spec.md']
+            mounts = [(chain.repo.path, '/repo.git'), (chain.plan, '/plan.json'), (chain.spec, '/spec.md')]
         name = f'gascity-bead-judge-{uuid.uuid4().hex}'
         test = ['--test-commit', red] if stage == 'green' else []
         entry = ['/bin/sh', IMAGE, '-c', wrapper, 'sh', '/usr/bin/python3'] if wrapper else ['/usr/bin/python3', IMAGE]
@@ -1790,9 +2081,9 @@ class PinnedImage(JudgeCase):
                 # Only the judge and the planner it reads: the reference solutions in infra/tests stay out of reach.
                 '--mount', f'type=bind,src={ROOT}/infra/bead_judge,dst=/judge/bead_judge,readonly',
                 '--mount', f'type=bind,src={ROOT}/infra/planner,dst=/judge/planner,readonly',
-                '--mount', f'type=bind,src={self.repo.path},dst=/repo.git,readonly',
+                *(item for source, target in mounts for item in ('--mount', f'type=bind,src={source},dst={target},readonly')),
                 '--entrypoint', *entry, '-I', '/judge/bead_judge/judge.py', '--git-dir', '/repo.git',
-                '--plan', '/judge/planner/catalog-batch-v2.json', '--bead', bead, '--stage', stage,
+                *plan, '--bead', bead, '--stage', stage,
                 '--parent', parent, *test, '--commit', commit], capture_output=True, text=True, timeout=240, check=False)
         finally:
             subprocess.run(['docker', 'rm', '-f', name], capture_output=True, check=False)
@@ -1812,6 +2103,21 @@ class PinnedImage(JudgeCase):
         bad = self.repo.commit([CHAIN.beads['C6'][1]], {'main.go': self.repo.read(CHAIN.beads['C6'][1], 'main.go') + b'\n// x\n'})
         status, verdict = self.judge_in_container('C6', 'green', bad)
         self.assertEqual((status, verdict['check']), (10, 'green:test:TestCatalogC6'), verdict)
+
+    def test_stockroom_chains_pass_without_a_markdown_package(self):
+        found = subprocess.run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', '/usr/bin/python3',
+                                IMAGE, '-Ic', 'import markdown_it'], capture_output=True, text=True, check=False)
+        self.assertIn("No module named 'markdown_it'", found.stderr)
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for task in ('D1', 'D7'):
+            chain = StockroomChain(temp / f'{task}.git', task)
+            for bead, (_, red, green) in chain.beads.items():
+                for stage, commit in (('red', red), ('green', green)):
+                    with self.subTest(task=task, bead=bead, stage=stage):
+                        status, verdict = self.judge_in_container(bead, stage, commit, chain=chain)
+                        self.assertEqual((status, verdict['check']), (0, f'{stage}:pass'), verdict)
+                        if stage == 'green':
+                            self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': 44, 'complete': True})
 
     def test_runaway_allocation_is_the_commits_fault(self):
         # The kernel kills the test binary at the container's memory limit, before the test timeout.

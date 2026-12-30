@@ -1,13 +1,14 @@
 # Bead judge
 
-`judge.py` decides whether one red (test) or green (implementation) commit is acceptable for a bead in an accepted Catalog plan. It runs in the factory, called by the batch gate, and on the host. It does no locking, retries or record keeping. It is not installed yet.
+`judge.py` decides whether one red (test) or green (implementation) commit is acceptable for a bead in an accepted plan for Catalog or `stockroom`, the [benchmark's program](../../benchmark/README.md). It runs in the factory, called by the batch gate, and on the host. It does no locking, retries or record keeping. Today's callers pass no `--spec`, so they can judge only Catalog plans.
 
 ```sh
 python3 -I infra/bead_judge/judge.py --git-dir /factory/pilot/.git --plan plan.json \
-  --bead C2 --stage green --parent SHA --test-commit SHA --commit SHA
+  --spec spec.md --bead C2 --stage green --parent SHA --test-commit SHA --commit SHA
 ```
 
 - `--git-dir` is the directory that holds `objects/`. A linked worktree doesn't have one.
+- `--spec` is the plan's spec, by default the installed Catalog spec. It must be a regular file of at most 64 KiB, not a link. The judge reads it once, and `spec_sha256` in the plan must match those bytes.
 - `--parent` is the accepted commit the bead starts from, at both stages: the plan base or the previous bead's green commit.
 - `--test-commit` is the accepted red commit. Green requires it, and red refuses it.
 - `--seed` repeats the command arguments of an earlier verdict.
@@ -28,15 +29,25 @@ The command prints one JSON object.
 
 `check` is a stable identifier such as `red:scope`, `red:test-passes-early`, `green:test-modified` or `green:test:TestCatalogC2`. [Check identifiers](#check-identifiers) lists them all. `reason` is one line, and `detail` holds at most 4 KiB of tool output for a retry. `seed` is always recorded.
 
+A verdict on a green commit also says what the [command comparison](#command-sets) covered:
+
+```json
+"commands": {"set": "stockroom-v1", "compared": 44, "complete": true}
+```
+
+`compared` counts the calls whose answers were compared, including one that differed. `complete` is true only when the comparison ran to its end, so a verdict that failed before it says 0 and false. `set` is null if the plan was not accepted either. A green pass always has `complete` true; the caller must refuse one that doesn't. Red verdicts, and refusals of the command line itself, have no `commands`.
+
 ## What it checks
 
-**Inputs.** The plan goes through [preflight](../planner/README.md) again, and the result is `input:plan` if it is refused. The judge has no rule of its own about which beads it can judge. `judge_refusal` in `preflight.py` lists them, for every bead of the plan and not only the one being judged, so a plan that preflight accepts is never refused later for its shape: at most one `cli_changes` list per bead; no `cli_changes` in a bead with `missing_symbols`; no missing symbol in a package that has no Go file before the bead; no produced name that the base already declares; and, in a Catalog plan, none of the shapes under [Accepted limits](#accepted-limits). One plan fault still appears only at red, because preflight does not compile: planned declarations that do not compile together at the parent. That is `input:plan` too, and nobody is charged. The parent must be a short linear chain from the plan base.
+**Inputs.** The plan goes through [preflight](../planner/README.md) again, in [run mode](../planner/README.md#run-mode), and the result is `input:plan` if it is refused. Run mode accepts two programs, Catalog and `stockroom`, by the spec and the base commit and never by what the plan says. A spec that can't be read as described above is `input:spec`. The judge has no rule of its own about which beads it can judge. `judge_refusal` in `preflight.py` lists them, for every bead of the plan and not only the one being judged, so a plan that preflight accepts is never refused later for its shape: at most one `cli_changes` list per bead; no `cli_changes` in a bead with `missing_symbols`; no missing symbol in a package that has no Go file before the bead; no produced name that the base already declares; none of the shapes under [Accepted limits](#accepted-limits); and, in a `stockroom` plan, no `cli_changes` at all. One plan fault still appears only at red, because preflight does not compile: planned declarations that do not compile together at the parent. That is `input:plan` too, and nobody is charged. The parent must be a short linear chain from the plan base.
 
 **Time.** One judgement has 110 seconds in all, and running out is infrastructure (`infra:deadline`). The caller's own limit must be longer. Preflight's Go parser runs under that limit too: the judge starts it the way it starts every other tool.
 
 **Git.** Objects are read by hash through an empty scratch repository and hashed again, starting from the commit ID. The target repository's config, attributes, hooks, grafts and replace refs are never loaded. Each run uses a fresh export whose paths and blob hashes match the commit.
 
-**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages; objects that are empty or over 64 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths. The judge has size limits of its own. The trusted commits a judgement reads (the base, the parent and, at green, the test commit) may hold 8 MiB of objects in all (`object-size`), and the files of each may hold 8 MiB, where a file listed many times is counted each time (`tree-size`). Both are `input:parent` or the like, and nobody is charged. The objects that only the judged commit has may hold 8 MiB too, and more is that commit's `object-size`. The two counts are kept apart so that neither verdict depends on the other's objects: a large parent cannot use up a commit's room and have its author charged, and the author of a bad commit cannot add objects until the charge falls on nobody. Each limit is more than the publisher lets four commits hold, and together they bound the judge's memory and scratch space. The limit of 1,000 files and directories is counted as a tree's entries are read, so one tree cannot list more. A suite may write 512 KiB of test events, half of what the publisher allows for its two runs.
+**Both stages** refuse what the publisher refuses: non-ASCII text in files, paths, authors or messages, with [one exception](#text-that-is-not-ascii); objects that are empty or over 64 KiB; anything but regular non-executable files; more than 1,000 files and directories; unformatted Go; and commits that fail `git fsck --strict`. The planner's protected-path rules also apply to the changed paths. The judge has size limits of its own. The trusted commits a judgement reads (the base, the parent and, at green, the test commit) may hold 8 MiB of objects in all (`object-size`), and the files of each may hold 8 MiB, where a file listed many times is counted each time (`tree-size`). Both are `input:parent` or the like, and nobody is charged. The objects that only the judged commit has may hold 8 MiB too, and more is that commit's `object-size`. The two counts are kept apart so that neither verdict depends on the other's objects: a large parent cannot use up a commit's room and have its author charged, and the author of a bad commit cannot add objects until the charge falls on nobody. Each limit is more than the publisher lets four commits hold, and together they bound the judge's memory and scratch space. The limit of 1,000 files and directories is counted as a tree's entries are read, so one tree cannot list more. A suite may write 512 KiB of test events, half of what the publisher allows for its two runs.
+
+<a id="text-that-is-not-ascii"></a>**Text that is not ASCII.** `stockroom`'s README has dashes in it. In a `stockroom` run, a file may hold other text only if it is not a Go file, has the same path and content as in the plan base, and is UTF-8 without control or format characters, other than tab, LF and CR. So a worker who changes such a file must make all of it plain ASCII. A Catalog run has no exception, whatever its base holds.
 
 **Red**
 
@@ -63,7 +74,23 @@ When the planned tests pass on the unchanged parent, the check is `red:test-pass
 2. Every declaration the plan says exists by now has the planned type (`green:produces`): the bead's own, and every other bead's that the parent already declares. A C4 commit may not change what C3 produced, even when every accepted test still compiles. If such a declaration is already wrong at the parent, the result is `input:parent` and nobody is charged. One generated file makes the comparison at both commits, and it must compile in the package. A function, method or variable must have exactly the planned type. Preflight refuses a plan with a typed constant, because this comparison cannot tell one from an untyped constant. A struct may have more fields than planned, and a literal must be able to set the planned ones. Any other type must have the planned underlying type, so an interface has exactly the planned methods; an alias passes. A generic type or function is not checked. The list after these steps says what this refuses and what it lets through. A declaration the plan gives to another bead may not appear before that bead (`green:produces-early`): its test could then never fail first. The name of another bead's planned test is reserved the same way.
 3. The suite passes with no skips. Every planned test and every test at the parent has exactly one run event and one pass event, as the publisher requires. The tests may not create, change or remove a file in the checkout.
 4. A test that fails with a random message is added, and the suite must report exactly that failure.
-5. The parent and the candidate give the same status, stdout and stderr for every argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. The invalid codes follow a rule, applied to one random valid code: each of its six positions is replaced in turn by each of 14 characters, removed, and doubled. The 14 are the characters on each side of both ends of `0-9`, `A-Z` and `a-z` (``/09:@AZ[`az{``), a dash and a space. So a validator that judges each position alone differs from the parent on at least one call if it is wrong about one of those characters at one position, or about the length by one character. A validator can still pass with a fault that needs two changed positions at once, or that concerns one character or one code outside that set: one that also accepts `AB-12x`, or refuses `QQ-500`. A few whole-code changes (lower case, no dash, surrounding whitespace, non-ASCII digits and letters) are tried as well, with no claim of a class. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls in all, or five times the parent's time if that is longer.
+5. The parent and the candidate give the same status, stdout and stderr for every call in the plan's [command set](#command-sets). For Catalog that is every generated argument list outside the bead's `cli_changes`. The lists cover near-misses of the plan's flags, common aliases, and random valid and invalid codes. The invalid codes follow a rule, applied to one random valid code: each of its six positions is replaced in turn by each of 14 characters, removed, and doubled. The 14 are the characters on each side of both ends of `0-9`, `A-Z` and `a-z` (``/09:@AZ[`az{``), a dash and a space. So a validator that judges each position alone differs from the parent on at least one call if it is wrong about one of those characters at one position, or about the length by one character. A validator can still pass with a fault that needs two changed positions at once, or that concerns one character or one code outside that set: one that also accepts `AB-12x`, or refuses `QQ-500`. A few whole-code changes (lower case, no dash, surrounding whitespace, non-ASCII digits and letters) are tried as well, with no claim of a class. Some calls leave stdin open, as a terminal does, so a program that newly waits for all of its input is refused. The candidate may take 30 seconds on these calls in all, or five times the parent's time if that is longer.
+
+<a id="command-sets"></a>**Command sets.** `catalog-v1` is generated from the plan and `seed`, as step 5 says. `stockroom-v1` is 44 fixed calls, `STOCKROOM_CALLS` in `judge.py`. No plan, spec or seed changes them:
+
+| Group | Calls | Standard input |
+|---|---:|---|
+| `help` | 1 | Empty, held open |
+| Options that `stockroom` doesn't have, such as `--help` and `report --bogus` | 12 | Empty, held open |
+| Usage errors: no command, an unknown one, extra arguments, and missing, bad or repeated values | 19 | Empty, held open |
+| Ordinary use of `check`, `balance`, `history`, `find` and `report` | 12 | One clean log of nine lines |
+
+- The calls come from `stockroom`'s README and its own tests. No oracle case was used, and none may be added because of an oracle result.
+- If the reference solution of an admitted task changes a call, the call is dropped for every task. There are no exceptions for single tasks. The malformed `find` queries are left out for that reason: D4 changes their messages. A test builds every dev task's seed and reference and compares all 44.
+- The parent must answer all 44. If it waits for input or doesn't finish, the result is `green:cli-parent`. In `catalog-v1`, a parent that waits for held input is skipped and not counted.
+- Give the set a new name when its calls change.
+
+The set is no proof of unchanged behavior. A change that shows only with another log, in CSV output or in a query error passes.
 
 **Implementations that step 2 refuses, and what it lets through.** The rule is that code written against the plan compiles. It refuses four things an implementer might do in good faith:
 
@@ -102,9 +129,10 @@ The current publisher also refuses trees over 512 bytes and file names with digi
 
 ## Accepted limits
 
-The judge handles a narrow kind of plan. Preflight refuses these shapes in a Catalog plan, when the plan is accepted and nobody can be charged. Plans for other bases keep them, and the judge doesn't read those.
+The judge handles a narrow kind of plan. Preflight refuses these shapes in a Catalog plan and, in run mode, in a `stockroom` plan, when the plan is accepted and nobody can be charged. Other plans keep them, and the judge doesn't read those.
 
-- A Go file outside the root package, and so any produced declaration outside it.
+- In a Catalog plan, a Go file outside the root package, and so any produced declaration outside it. In a `stockroom` plan, a Go file in a directory where the base has no Go code that every build includes: at least one non-test file without a build constraint, cgo or a platform suffix, and one package name for all such files.
+- A bead with no test file or several, with one that the base has, or with one that another bead uses.
 - A bead that names more than one test in `red.tests`. Every planned test must fail at red, so a second one that covers only existing behavior would refuse every commit. Its cases belong in subtests of the one test.
 - A path, a test name or a produced name that is not printable ASCII without spaces.
 - A produced `init`, and any produced name `_`. Go lets a package declare these any number of times, so nothing can check one.
@@ -135,9 +163,11 @@ docker run --rm --pull never --network none --read-only --cap-drop ALL \
   --mount type=bind,src="$PWD/infra/bead_judge",dst=/judge/bead_judge,readonly \
   --mount type=bind,src="$PWD/infra/planner",dst=/judge/planner,readonly \
   --mount type=bind,src=/path/to/repo.git,dst=/repo.git,readonly \
+  --mount type=bind,src=/path/to/plan.json,dst=/plan.json,readonly \
+  --mount type=bind,src=/path/to/spec.md,dst=/spec.md,readonly \
   --entrypoint /usr/bin/python3 \
   golang:1.27.3-bookworm@sha256:dc0963f32053e4bc451d24d87e3892d42d01021b61f093e98eb95c0352bb84b0 \
-  -I /judge/bead_judge/judge.py --git-dir /repo.git ...
+  -I /judge/bead_judge/judge.py --git-dir /repo.git --plan /plan.json --spec /spec.md ...
 ```
 
 ## Tests
@@ -147,7 +177,7 @@ python3 -m unittest infra.tests.test_bead_judge
 BEAD_JUDGE_DOCKER=1 python3 -m unittest infra.tests.test_bead_judge.PinnedImage
 ```
 
-The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json`, and refusals matched on `check`. It takes about 20 minutes and ends by printing the slowest judgement. The second runs the good pairs through the host command above and prints each judgement's time. It also checks that a process which leaves its session is stopped before the verdict, and that a commit whose test binary the kernel kills at the memory limit is a quality failure.
+The first command uses real Git commits: a good pair for each bead in `catalog-batch-v2.json` and in the plans of D1 and D7, and refusals matched on `check`. It takes about 25 minutes and ends by printing the slowest judgement. The second runs the good pairs through the host command above and prints each judgement's time. It also checks that a process which leaves its session is stopped before the verdict, and that a commit whose test binary the kernel kills at the memory limit is a quality failure.
 
 ## Check identifiers
 
@@ -162,6 +192,6 @@ The first command uses real Git commits: a good pair for each bead in `catalog-b
 
 **Infrastructure**
 
-- Inputs: `input:arguments`, `input:git`, `input:plan`, `input:bead`, `input:base`, `input:parent`, `input:test-commit`.
+- Inputs: `input:arguments`, `input:git`, `input:plan`, `input:spec`, `input:bead`, `input:base`, `input:parent`, `input:test-commit`.
 - The parent or the machine: `red:parent-suite`, `infra:control`, `infra:build`, `STAGE:build-unstable`, `STAGE:suite-unstable`, `green:cli-parent`, `green:cli-unstable`.
 - The judge and its tools: `infra:deadline`, `infra:timeout`, `infra:output-limit`, `infra:toolchain`, `infra:gosource`, `infra:export`, `infra:probe`, `infra:test-events`, `infra:orphans`, `infra:interrupted`, `infra:error`.
