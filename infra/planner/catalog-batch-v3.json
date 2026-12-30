@@ -202,6 +202,15 @@
           ],
           "given": "Call runBatch on \"bad\\nZZ-999\\n\" with a working out and an errOut whose every Write fails. Use a test type that has only a Write method.",
           "expect": "It returns 1 and out is empty."
+        },
+        {
+          "id": "C3.6",
+          "requirements": [
+            "R3",
+            "R4"
+          ],
+          "given": "Call runBatch(strings.NewReader(\"AA-123\\r\\nZZ-999\\r\"), &out, &errOut).",
+          "expect": "It returns 1. out is AA-123\\n and errOut is line 2: invalid catalog code \"ZZ-999\\r\"\\n, because a CR is removed only directly before an LF."
         }
       ],
       "red": {
@@ -234,7 +243,7 @@
       "keep": [],
       "traps": [
         "Do not start a process (go run, go build, go list) or inspect source, imports or go.mod in a test. Call the functions directly with fresh buffers and compare exact results.",
-        "Writing a second validator instead of calling validCatalogCode.",
+        "Writing a second validator or splitting lines again, instead of calling validCatalogCode and readRecords.",
         "Handling the unfinished record after a read error, or going on after a failed write."
       ],
       "cli_changes": []

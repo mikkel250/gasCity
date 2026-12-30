@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - Live multi-bead planner and dispatch, deterministic risk classifier, context packs, stage-N replay, compare script, external held-out oracle runner, external PR publisher/integration queue, Phase 2 reviewer, and real mid-session quota-exhaustion behavior.
 
 ### 2.6 Next action
-Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). The [current factory](FACTORY_SETUP.md) runs the batch image with `luna-pilot-v1`, installed on December 29, 2026. Its first accepted live batch ended at an open Catalog PR ([evidence](docs/evidence/2026-12-29-phase-1b-live-batches.md)). Phase 1b is underway: use the [six-bead Catalog CLI workload](docs/plans/phase-1b-catalog-batch.md) to build and test planner output first, then connect it to native dispatch and the external integration path (§13). Several of the remaining items are offline and independent. [Parallel work lanes](docs/plans/parallel-lanes.md) lists which ones can run at the same time and which must stay serial.
+Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). The [current factory](FACTORY_SETUP.md) runs the batch image with `luna-pilot-v1`, installed on December 29, 2026. Phase 1b [closed](#13-phases-and-exit-gates) on December 30, 2026: a live batch passed every gate and the held-out oracle and ended at an open Catalog PR ([evidence](docs/evidence/2026-12-29-phase-1b-live-batches.md)). Phase 2 is next (§13). [Parallel work lanes](docs/plans/parallel-lanes.md) lists which ones can run at the same time and which must stay serial.
 
 ## 3. Goal, constraints, launch scope
 
@@ -135,7 +135,7 @@ A profile is a versioned configuration file (e.g., `profiles/composer-pilot-v1.j
 
 - `composer-2.5` for every LLM-driven role.
 - Superpowers pinned skills (`test-driven-development`, `verification-before-completion`; add planning skill in Phase 1b as needed).
-- 1 worker seat (`max_active_sessions = 2` with dispatcher). Phase 1a pilot formulas use `max_attempts = 1`; confirm Phase 1b per-bead attempt cap (target: up to 3) and worker wall-time cap before unattended batches.
+- 1 worker seat (`max_active_sessions = 2` with dispatcher). Single-bead formulas use `max_attempts = 1`. Batch formulas allow 2 attempts per stage, with a worker wall time of 30 minutes.
 - No escalation.
 - No factory reviewer until Phase 2, then one read-only Composer reviewer via `--print --output-format stream-json` (with explicit timeout).
 - One PR per plan.
@@ -301,7 +301,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - Offline `gates`, `isolation`, `catalog`, `restart` rehearsals; 3 legacy live passing pilot runs (`whitespace`, `help`, `quiet`); `pilot-run wait`; reviewed `command`-layout `cursor-guard` + `gc formula cook` and lifecycle rehearsals; real interactive invalid-model exit probe; documented `gc session suspend` and abandoned-`inflight` recovery.
 - [Option C](docs/evidence/2026-12-08-option-c/README.md) and the [versioned profile](docs/evidence/2026-12-08-pilot-profile/README.md) passed the live `help` pilot `run-w91FG31z` (`ff-cq3`) on fresh volumes. Both deterministic gates passed and `pilot-run wait` and `review` accepted the result. This establishes the configured profile and accepted artifacts, not independent server model or billing attribution.
 
-**Phase 1b — Planner, multi-bead batch, external PR queue (started).**
+**Phase 1b — Planner, multi-bead batch, external PR queue (done, December 30, 2026).**
 - **Build only:** planner (decomposing spec into ordered beads + context packs + `Files`); deterministic risk classifier (§7); generalized `Files` scope gate; per-bead attempt and worker wall-time caps with the same-contract stop (§9); written escalation policy (§9); gate canaries for critical contracts (§8); external held-out oracle runner (outside worker container); external integration queue & PR publisher (credentials outside worker container) with the secret scan (§10); minimal replay (`--from-test-commit`) + compare script. The approved Haiku profile may be built alongside, without delaying this list. **Do not add:** any other provider, paid service, reviewer swarm, dashboard, or auto-merge.
 - **Exit gates:**
   1. Pilot batch of ~5–10 non-trivial beads on a chosen target workload, with tests authored before implementation, all gates enforced mechanically, and external oracle unreachable from the worker container.
@@ -309,6 +309,18 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
   3. Measured `% quota per bead` and baseline failure variance recorded from the batch (plus small A/A check). One complete batch on either approved profile satisfies this, in that provider's own quota units. Never pool results from two profiles.
   4. Second profile (§4.4) written on paper and validated against the profile schema.
   5. Each gate passes its control, fails each critical-contract canary with the expected reason, and fails closed when it inspects nothing (§8).
+
+- **Result:** all five exit gates are met.
+
+  | Gate | Result | Evidence |
+  | --- | --- | --- |
+  | 1. Pilot batch | Met. `run-cUl6bVFV`: five beads, tests first, 24 of 24 oracle cases. The oracle suite never enters the container | [Live batches](docs/evidence/2026-12-29-phase-1b-live-batches.md) |
+  | 2. Stops at an open PR | Met. [gascity-catalog-pilot #1](https://github.com/mikkel250/gascity-catalog-pilot/pull/1), opened by the host publisher; `main` unchanged | [Live batches](docs/evidence/2026-12-29-phase-1b-live-batches.md) |
+  | 3. Quota and variance | Met, provisionally. About 0.03% of Cursor's third-party pool per bead on `luna-pilot-v1`. A repeat of the same plan passed every gate but failed 1 of 24 oracle cases | [Quota](docs/evidence/2026-12-29-phase-1b-live-batches.md#quota) |
+  | 4. Second profile on paper | Met. Rechecked against schema 2 | [Paper profile](docs/plans/phase-1b-paper-profile.md) |
+  | 5. Gate canaries | Met for the critical contracts: 184 closed cases pass on the installed image. 19 known gaps stay listed as open cases | [Canaries](docs/evidence/2026-12-23-gate-canaries.md) |
+
+  Every build-only item is built, and the live planner's own plan passed a batch (`run-vG1TiUCz`). Two weaknesses go into Phase 2: worker tests can miss a requirement that every gate then misses too, as the repeat run showed, and no gate can tell an impossible test from a good one.
 
 **Phase 2 — Reviewer & first controlled comparisons.**
 - **Scope limit (owner, December 25, 2026), Phases 2 and 3:** run only comparisons that can change a default. Start with five paired tasks, one rep each, and repeat only when the result is unclear.
@@ -325,13 +337,13 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 
 *(Resolved items—local `builtin:cursor`, `pi` built-in preset, live model slugs/effort encoding, `ai-code-tracking.db`, interactive invalid-model exit, `--print` timeout quirk, and `gc` bead store fields—are now recorded in §2.)*
 
-- [ ] What happens to explicit slugs (e.g., `composer-2.5`) when monthly pools reach 100%, and does interactive `cursor-agent -f --trust` exit non-zero or stay open on a **mid-session** quota/429 error?
+- [ ] What happens to explicit slugs (e.g., `composer-2.5`) when monthly pools reach 100% (`gpt-6-luna-medium` kept working with Cursor's own pool at 100% and the third-party pool at 99.8%), and does interactive `cursor-agent -f --trust` exit non-zero or stay open on a **mid-session** quota/429 error?
 - [ ] Which usage pool (first-party vs. third-party) does each comparison candidate (`grok-4.7-*`, `gpt-5.6-sol-*`, `claude-sonnet-5-*`) draw from?
 - [ ] Does `gc` support dynamic per-bead `work_dir` (instead of shared `/factory/pilot-seats/*`) or worker wall-time caps natively in GC 1.5.1?
 - [ ] Does `pilot-run wait` preserve fresh event delivery and cursor continuity across event-store rotation/restart?
 - [ ] Which models do review sub-agents use in headless mode (when Phase 2/3 multi-persona review is tested)?
 - [ ] CodeRabbit free-tier limits, rate-limit signals, and comment retrieval on **factory-produced PRs** (Phase 2).
-- [ ] Which non-trivial repository / task type will be the Phase 1b multi-bead batch target?
+- [x] Phase 1b multi-bead batch target: the Catalog CLI ([spec](infra/planner/specs/catalog-batch-v1.md)), on `mikkel250/gascity-catalog-pilot`.
 
 ## 15. Host setup rules
 

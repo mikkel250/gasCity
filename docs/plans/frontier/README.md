@@ -13,7 +13,7 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 29, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 30, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
@@ -25,7 +25,7 @@ Updated December 29, 2026. Update this section in the PR that changes an item's 
 | 6 (W2) | Merged in [PR #69](https://github.com/mikkel250/gasCity/pull/69): [bead judge](../../../infra/bead_judge/README.md). Installed with W9 |
 | 5 (Lane B slice 1) | Guard merged in [PR #60](https://github.com/mikkel250/gasCity/pull/60). Installed with W9. It [recovers](../../evidence/2026-12-27-guard-refusal-recovery.md) after a refused launch (P6) |
 | 12 (W6) | Batch manifest, quota snapshots and comparison implemented; see the [telemetry guide](../../../infra/pilot-telemetry/README.md) |
-| 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. The live call is documented and not yet run |
+| 10 (W4) | Merged in [PR #71](https://github.com/mikkel250/gasCity/pull/71): the [planner runner](../../../infra/planner/README.md), tested with a fake CLI. It has since [run live](../../evidence/2026-12-29-phase-1b-live-batches.md#the-live-planner) |
 | 13 (W8) | Merged in [PR #74](https://github.com/mikkel250/gasCity/pull/74): suite generator, qualification, `test-quality` and `public-checks`. The real held-out suite was generated and qualified on December 26; its [digest and result](../../evidence/2026-12-26-held-out-suite.md) go into the approved plan record when a plan is accepted |
 | 8 (Lane B slice 2) | Merged in [PR #88](https://github.com/mikkel250/gasCity/pull/88) |
 | 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). Catalog publishing stays refused until the owner creates the fork and a further PR records its ID |
@@ -36,7 +36,9 @@ Updated December 29, 2026. Update this section in the PR that changes an item's 
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
 | H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
 | H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
-| 16 (W9) | Installed December 29: `gascity-factory-auto-v1` runs the batch image with `auto-pilot-v1`, so its results name no model. A live single-bead pilot passed on the current image; no batch has run ([record](../../evidence/2026-12-29-auto-factory-install.md)). The Compose and docs PR is the owner's to merge |
+| 16 (W9) | Done. `gascity-factory-luna-v2` runs the batch image with `luna-pilot-v1` ([record](../../../FACTORY_SETUP.md#current-factory)). It replaced the [Auto factory](../../evidence/2026-12-29-auto-factory-install.md) the same day |
+| 17 (W10) | Done. Run A passed the oracle and is an [open Catalog PR](https://github.com/mikkel250/gascity-catalog-pilot/pull/1); run B failed one oracle case; run C passed on the live planner's plan ([evidence](../../evidence/2026-12-29-phase-1b-live-batches.md)) |
+| 19 (W12) | Done. [Exit gates](../../../gas_city_software_factory_setup_brief.md#13-phases-and-exit-gates) recorded in the charter |
 | 14 (Lane B slice 3) | Merged in [PR #93](https://github.com/mikkel250/gasCity/pull/93) |
 | 15 (W5 part 2) | Merged in [PR #97](https://github.com/mikkel250/gasCity/pull/97) |
 | 18 (W11) | Merged in [PR #98](https://github.com/mikkel250/gasCity/pull/98) |

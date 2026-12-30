@@ -1,6 +1,6 @@
 # Parallel work lanes
 
-**Date:** December 20, 2026 · **Applies to:** the rest of Phase 1b and offline Phase 2 preparation (charter §13)
+**Date:** December 20, 2026 · **Applies to:** the rest of Phase 1b and offline Phase 2 preparation (charter §13). Phase 1b closed on December 30, 2026; the sharing rules below still apply
 
 Some roadmap items depend on each other or on the live factory and must run one at a time. Others are offline, touch separate files and can run at the same time without getting in each other's way on this Mac. At the start of each goal, check this table. If two or more parallel lanes are open, launch them yourself as worktree-isolated subagents, within [`AGENTS.md`](../../AGENTS.md) routing and the rules below. This is the owner's standing preference and needs no further approval. Recommend separate owner-started sessions only when subagents can't do the work, for example when a lane needs the owner's own login. Update the table when a lane lands or the roadmap changes.
 
@@ -11,9 +11,9 @@ These steps need the live factory, the Cursor pool or an owner decision. Run the
 1. Done: the owner merged [PR #39](https://github.com/mikkel250/gasCity/pull/39), the candidate exporter.
 2. Done: the [disposable publisher rehearsal](../evidence/2026-12-20-publisher-rehearsal.md) used synthetic bundles, and the owner merged [PR #46](https://github.com/mikkel250/gasCity/pull/46). This does not qualify publishing to the live target.
 3. Done: the owner authorized seeding `mikkel250/gascity-catalog-pilot`. GitHub accepted the initial `main` at the [exact seed](../evidence/2026-12-21-catalog-seed-and-worker-cap.md#public-seed) with protection unchanged.
-4. Install the qualified native batch wiring (lane B) on `gascity-factory-clean-v1`.
-5. Run the live C1–C6 batch, record `% quota per bead` and failure variance, and run the small A/A check.
-6. Record Phase 1b acceptance in the charter and `FACTORY_SETUP.md`.
+4. Done, on `gascity-factory-luna-v2` instead: install the qualified native batch wiring (lane B) on `gascity-factory-clean-v1`.
+5. Done ([evidence](../evidence/2026-12-29-phase-1b-live-batches.md)): run the live batch, record `% quota per bead` and failure variance, and run the small A/A check.
+6. Done: record Phase 1b acceptance in the charter and `FACTORY_SETUP.md`.
 
 ## Lanes that can run in parallel now
 
@@ -32,7 +32,7 @@ Run at most three writer lanes at once. The limits are the owner's attention for
 
 ## What must never overlap
 
-- **Live factory work.** Only one session operates `gascity-factory-clean-v1` at a time: installs, reloads, restarts, dispatch and live runs.
+- **Live factory work.** Only one session operates the [current factory](../../FACTORY_SETUP.md#current-factory) at a time: installs, reloads, restarts, dispatch and live runs.
 - **Cursor use during a live batch or quota measurement.** The quota figures are account-level pool snapshots, so any other Cursor use corrupts them. While steps 4–5 run, pass `--skip grok` to `review-pr` and start no host `cursor` provider sessions.
 - **The publisher identity.** Only lane A uses it.
 

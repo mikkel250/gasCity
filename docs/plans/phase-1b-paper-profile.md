@@ -19,3 +19,9 @@ The comparison uses [the v1 profile](../../profiles/composer-pilot-v1.json) and 
 | Objective | `objective` must be `accepted-beads-per-unit-of-included-quota`. | A metric ID for elapsed time and consistent dispatch and human-decision timestamps. |
 
 **Result:** v1 is a strict baseline contract, not a selectable multi-profile schema. Several numeric values have fields, but changing the numbers would not enable the behavior. Keep v1 as-is for Phase 1b. Before any second profile is activated, design and review the new guard, route and gate contracts and get approval for any model, provider or billing changes. No second-profile run is needed to establish this result.
+
+## Recheck against the batch profile (December 30, 2026)
+
+The factory now runs [schema 2](../../profiles/luna-pilot-v1.json) with its own [validator](../../infra/pilot-profile/v2/validate-profile.py). It accepts four approved profiles on two providers, two attempts per batch stage, a 30-minute worker wall time and a separate planner model. That covers one axis in part: worker deadlines and attempt counts are explicit now.
+
+The rest of the table still holds. The validator pins each profile's name to one worker provider and model and refuses any other pair, and `escalation`, `review_stages` and `optional_verification` stay empty. It still takes one worker seat, one PR per plan and one objective. So the speed-first profile can be written down but not run, and each of those axes needs a designed and reviewed change first.
