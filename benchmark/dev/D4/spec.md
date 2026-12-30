@@ -20,8 +20,9 @@ parentheses and quoted values, and puts a column number in every query error.
   as today. `C` counts bytes of the query from 1. The errors of the grammar are: `empty query` at column 1 when the
   query has no word and no parenthesis; `expected a term` at a `)`, `and` or `or` that stands where a term, `not` or
   `(` must come, or one column past the end when the query ends there; `unbalanced ")"` at a `)` that closes
-  nothing; and `missing ")"` one column past the end when a `(` is never closed. Where `expected a term` and another
-  of these fit the same place, `expected a term` is reported: at column 1 for `)`, and at column 2 for `(`.
+  nothing; and `missing ")"` one column past the end when a `(` is never closed. Where `expected a term` and
+  `unbalanced ")"` or `missing ")"` fit the same place, `expected a term` is reported: at column 1 for `)`, and at
+  column 2 for `(`. A query with no word and no parenthesis is always `empty query`.
 - **R7.** A term is checked in this order and reports the first fault found: `unterminated quote`, at the quote that
   never closes; `bad term "WORD"`, at the first column of the term, when the word is not a field, an operator and a
   value in one of the two forms of R4; `unknown field "FIELD"`, at the first column of the term; `operator "OP" not

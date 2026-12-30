@@ -551,37 +551,105 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.reject(self.draft(first, {**second, 'reads': [{'path': 'base.go', 'symbols': ['Read']}]}),
                     "B2: unknown reads symbol 'Read' in 'base.go'")
 
-    def test_reads_may_name_another_file_of_the_same_package(self):
-        files = {'base.go': 'package p\ntype Entry int\n', 'other.go': 'package p\nfunc Moved() {}\n',
-                 'tool.go': 'package main\nfunc Tool() {}\n', 'other_windows.go': 'package p\nfunc Windows() {}\n',
-                 'base_test.go': 'package p\nfunc helper() {}\n', 'pkg/far.go': 'package p\nfunc Far() {}\n'}
-        (self.checkout / 'pkg').mkdir()
+    def write_base(self, files):
         for path, text in files.items():
+            (self.checkout / path).parent.mkdir(parents=True, exist_ok=True)
             (self.checkout / path).write_text(text, encoding='utf-8')
+
+    def test_reads_may_name_another_file_of_the_same_package(self):
+        self.write_base({'base.go': 'package p\ntype Entry int\n', 'other.go': 'package p\nfunc Moved() {}\n',
+                         'other_windows.go': 'package p\nfunc Windows() {}\n',
+                         'base_test.go': 'package p\nfunc helper() {}\n', 'pkg/far.go': 'package p\nfunc Far() {}\n'})
 
         def plan(path, symbol):
             return self.draft(bead(reads=[{'path': path, 'symbols': [symbol]}]))
-        for path, symbol in (('base.go', 'Entry'), ('base.go', 'Moved'), ('base_test.go', 'helper')):
+        for path, symbol in (('base.go', 'Entry'), ('base.go', 'Moved'), ('base_test.go', 'helper'),
+                             ('other_windows.go', 'Windows')):
             self.accept(plan(path, symbol))
-        # Another program, platform, test file or directory can't stand in, and a test symbol must be in its file.
-        for path, symbol in (('base.go', 'Tool'), ('base.go', 'Windows'), ('base.go', 'helper'), ('base.go', 'Far'),
-                             ('base_test.go', 'Moved')):
+        # Another platform or test file can't stand in, and a test symbol must be in its file.
+        for path, symbol in (('base.go', 'Windows'), ('base.go', 'helper'), ('base_test.go', 'Moved')):
             with self.subTest(path=path, symbol=symbol):
                 self.reject(plan(path, symbol), f"B1: unknown reads symbol '{symbol}' in '{path}'")
+        # Nor can another directory, also when the plan reads files there.
+        self.reject(self.draft(bead(reads=[{'path': 'pkg/far.go', 'symbols': ['Far']}, {'path': 'base.go', 'symbols': ['Far']}])),
+                    "B1: unknown reads symbol 'Far' in 'base.go'")
+
+    def test_each_reads_symbol_needs_its_own_owner(self):
+        self.write_base({'base.go': 'package p\n', 'other.go': 'package p\nfunc Moved() {}\n'})
+        first = bead(files=[{'path': 'other.go', 'action': 'modify'}],
+                     produces=[{'package': '.', 'declaration': 'func Read()'}, {'package': '.', 'declaration': 'func Moved() error'}])
+
+        def plan(*symbols):
+            return self.draft(first, bead('B2', 'last.go', needs=['B1'], reads=[{'path': 'base.go', 'symbols': list(symbols)}]))
+        # B1 owns other.go, where Moved is, but Read is new, so only B1's own file can be named for it.
+        for symbols in (['Read'], ['Read', 'Moved'], ['Moved', 'Read']):
+            with self.subTest(symbols=symbols):
+                self.reject(plan(*symbols), "B2: unknown reads symbol 'Read' in 'base.go'")
+        draft = plan('Moved')
+        _, packs, _ = preflight.preflight_schema2(draft, self.checkout, self.spec.read_bytes(), plan_sha256='0' * 64)
+        self.assertIn('public-interface', json.loads(packs['B1.implementer.json'])['risk']['flags'])
 
     def test_every_unknown_reads_symbol_is_reported_at_once(self):
-        (self.checkout / 'base.go').write_text('package p\ntype Entry struct{ Field int }\nfunc (Entry) Show() {}\n',
-                                               encoding='utf-8')
-        first = bead(reads=[{'path': 'base.go', 'symbols': ['Entry.Field', 'Entry', 'Show']}])
-        (self.checkout / 'pkg').mkdir()
-        (self.checkout / 'pkg' / 'moved.go').write_text('package pkg\nfunc Moved() {}\nfunc (T) Moved() {}\ntype T int\n',
-                                                        encoding='utf-8')
-        second = bead('B2', 'other.go', needs=['B1'], reads=[{'path': 'base.go', 'symbols': ['Moved']}])
-        self.reject(self.draft(first, second),
-                    "B1: unknown reads symbol 'Entry.Field' in 'base.go' "
-                    "(no base file declares it; for a struct field, name its type); "
-                    "B1: unknown reads symbol 'Show' in 'base.go' (the base declares 'Entry.Show' in 'base.go'); "
-                    "B2: unknown reads symbol 'Moved' in 'base.go' (the base declares 'Moved' in 'pkg/moved.go')")
+        self.write_base({
+            'base.go': 'package p\ntype Entry struct{ Field, Kind int }\nfunc (Entry) Show() {}\n',
+            'pkg/moved.go': 'package pkg\nfunc Moved() {}\nfunc (T) Moved() {}\ntype T int\ntype Kind int\ntype Entry int\n',
+            'testdata/hidden.go': 'package hidden\nfunc Hidden() {}\n',
+            **{f'q{number}/many.go': 'package q\nfunc Many() {}\n' for number in range(4)}})
+        first = bead(files=[{'path': path, 'action': 'create'} for path in ('new.go', 'pkg/new.go')],
+                     produces=[{'package': '.', 'declaration': 'func Read()'}],
+                     reads=[{'path': 'base.go', 'symbols': ['Entry.Kind', 'Entry', 'Show']},
+                            {'path': 'pkg/moved.go', 'symbols': ['Show']}, {'path': 'base.go', 'symbols': ['Read', 'Many']}])
+        second = bead('B2', 'other.go', needs=['B1'],
+                      reads=[{'path': 'base.go', 'symbols': ['Moved', 'Hidden', 'Show']}, {'path': 'pkg/moved.go', 'symbols': ['Read']}])
+        nowhere = 'no base file or needed bead declares it; for a struct field, name the struct that has it'
+        result = self.run_plan(self.draft(first, second))
+        self.assertEqual((result.returncode, result.stderr), (2, (
+            "preflight: B1: unknown reads symbols 'Entry.Kind', 'Show', 'Read', 'Many' in 'base.go'; "
+            "B1: unknown reads symbol 'Show' in 'pkg/moved.go'; "
+            "B2: unknown reads symbols 'Moved', 'Hidden', 'Show' in 'base.go'; "
+            "B2: unknown reads symbol 'Read' in 'pkg/moved.go'. Hints: "
+            "'Entry.Kind': for a struct field, name the struct: the base declares 'Entry' in 'base.go'; "
+            "'Show': the base declares 'Entry.Show' in 'base.go'; "
+            # B1 doesn't need itself, so its own symbol is unknown to it.
+            f"'Read': {nowhere}; "
+            "'Many': the base declares 'Many' in 'q0/many.go', the base declares 'Many' in 'q1/many.go', "
+            "the base declares 'Many' in 'q2/many.go'; "
+            "'Moved': the base declares 'Moved' in 'pkg/moved.go'; "
+            f"'Hidden': {nowhere}; "
+            # B1's file in pkg can't hold it, because B1 produces it in the root package.
+            "'Read': B1 produces 'Read' in 'new.go'\n")))
+
+    def test_hint_for_a_produced_symbol_names_a_file_that_can_hold_it(self):
+        self.write_base({'base.go': 'package p\n'})
+        first = bead(files=[{'path': path, 'action': 'create'} for path in ('new.go', 'new_linux.go', 'notes.txt')],
+                     produces=[{'package': '.', 'declaration': 'func Read()'}])
+
+        def plan(path):
+            return self.draft(first, bead('B2', 'other.go', needs=['B1'], reads=[{'path': path, 'symbols': ['Read']}]))
+        self.reject(plan('base.go'), "in 'base.go'. Hints: 'Read': B1 produces 'Read' in 'new.go'\n")
+        self.accept(plan('new.go'))
+
+    def test_unknown_reads_fit_the_retry(self):
+        def message(count, length):
+            unknown = {(f'B{number}', f'store/file{number}.go'):
+                       [f'Name{number}{index}'.ljust(length, 'x') for index in range(count)] for number in range(5)}
+            return unknown, preflight.unknown_reads_error(unknown, {f'B{number}': [] for number in range(5)})
+        for count, length, hints in ((2, 8, 10), (8, 8, None), (8, 88, 0)):
+            with self.subTest(count=count, length=length):
+                unknown, text = message(count, length)
+                self.assertLessEqual(len(text), runner.RETRY_ERROR_LIMIT)
+                listed = text.split('. Hints: ')[0]
+                for (bead_id, path), symbols in unknown.items():
+                    self.assertIn(f'{bead_id}: unknown reads symbols {", ".join(map(repr, symbols))} in {path!r}', listed)
+                # Hints fill what is left, and none is cut short.
+                self.assertTrue(text.endswith(' in ' + repr('store/file4.go') if hints == 0 else 'name the struct that has it'))
+                if hints is None:
+                    self.assertTrue(0 < text.count('no base file') < 40)
+                else:
+                    self.assertEqual(text.count('no base file'), hints)
+        _, text = message(8, 120)
+        self.assertLessEqual(len(text), runner.RETRY_ERROR_LIMIT)
+        self.assertTrue(text.startswith('40 unknown reads symbols, too many to list in full: check every one. B0: unknown'))
 
     def test_catalog_refuses_redeclaring_a_seed_symbol(self):
         draft = self.catalog_draft()

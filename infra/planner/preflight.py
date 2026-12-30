@@ -73,6 +73,8 @@ QUOTED_ARGUMENT = r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`|“[^”]*
 QUOTED_LIST = re.compile(rf'[\[{{]\s*{QUOTED_ARGUMENT}(?:\s*,\s*{QUOTED_ARGUMENT})*\s*(?:,\s*)?[\]}}]')
 # Room for the start of a refusal after its instruction. The planner sees only the runner's RETRY_ERROR_LIMIT characters.
 LATER_OPTION_DETAIL = 1500
+# The runner's RETRY_ERROR_LIMIT, which can't be imported here because the runner imports this module.
+READS_ERROR_LIMIT = 4096
 BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*')
 # What the bead judge takes as a path, as the publisher does: printable ASCII without spaces.
 PRINTABLE = re.compile(r'[!-~]+')
@@ -713,25 +715,66 @@ def directory_parts(path):
     return normalized_parts(Path(path).parent.as_posix())
 
 
-def symbol_places(checkout, parse=None):
-    """Return {last part of a symbol's name: [(symbol, path)]} for every Go file of the base."""
+def stand_in_files(checkout, directory, sources, parsed):
+    """Return which of a base directory's Go files may hold a `reads` symbol that the named one of them lacks.
+
+    commit_packs.py asks `go list` which files workers build. The bead judge gives this check only a Go parser, so
+    it takes a narrower form, which must stay within what that script accepts: files with no build constraint, cgo or
+    platform name, in a directory where every non-test file parses and has the same package.
+    """
+    nested_module = any((checkout / parent / 'go.mod').exists() for parent in (directory, *directory.parents)
+                        if parent != Path('.'))
+    # A file that doesn't parse has no package.
+    if nested_module or any(map(go_ignores_path, sources)) or len({parsed[path].get('package') for path in sources}) > 1:
+        return []
+    return [path for path in sources if parsed[path].get('always_built') and go_filename_is_portable(Path(path).name)]
+
+
+def base_declarations_everywhere(checkout, parse=None):
+    """Return (symbol, path, 'the base declares') for each declaration in the base's Go files."""
     paths = sorted(entry.relative_to(checkout).as_posix() for entry in checkout.rglob('*.go')
                    if entry.is_file() and not entry.is_symlink())
-    paths = [path for path in paths if not go_ignores_path(path)]
-    places = defaultdict(list)
-    for path, found in (parse or parse_go)({path: {'Path': str(checkout / path)} for path in paths}).items():
-        for symbol in found.get('symbols') or ():
-            places[symbol.rpartition('.')[2]].append((symbol, path))
-    return places
+    requests = {path: {'Path': str(checkout / path)} for path in paths if not go_ignores_path(path)}
+    return [(symbol, path, 'the base declares') for path, found in (parse or parse_go)(requests).items()
+            for symbol in found.get('symbols') or ()]
 
 
-def symbol_hint(symbol, places):
-    found = places.get(symbol.rpartition('.')[2], [])
-    # The exact name in another file is a better answer than a method that shares its last part.
-    found = [place for place in found if place[0] == symbol] or found
+def symbol_hint(symbol, directory, declared):
+    """Say what to name instead of an unknown `reads` symbol. declared has (symbol, path, who declares it)."""
+    prefix, _, name = symbol.rpartition('.')
+    lead, found = '', [place for place in declared if place[0] == symbol]
+    if not found and (found := [place for place in declared if place[0] == prefix]):
+        # Before other names with the same last part: a field often shares its name with a type.
+        lead = 'for a struct field, name the struct: '
+    found = found or [place for place in declared if place[0].rpartition('.')[2] == name]
     if not found:
-        return 'no base file declares it; for a struct field, name its type'
-    return 'the base declares ' + ', '.join(f'{name!r} in {path!r}' for name, path in found[:3])
+        return 'no base file or needed bead declares it; for a struct field, name the struct that has it'
+    found = [place for place in found if Path(place[1]).parent == directory] or found
+    return lead + ', '.join(f'{who} {found_name!r} in {path!r}' for found_name, path, who in found[:3])
+
+
+def unknown_reads_error(unknown, declared):
+    """Return one message with every unknown symbol, and as many hints as the planner's only retry has room for.
+
+    unknown has the symbols for each (bead ID, path), and declared what each bead's symbol_hint chooses from.
+    """
+    message = '; '.join(f'{bead_id}: unknown reads symbol{"s" * (len(symbols) > 1)} {", ".join(map(repr, symbols))} in {path!r}'
+                        for (bead_id, path), symbols in unknown.items())
+    if len(message) > READS_ERROR_LIMIT:
+        count = sum(map(len, unknown.values()))
+        return f'{count} unknown reads symbols, too many to list in full: check every one. {message}'[:READS_ERROR_LIMIT]
+    seen, separator = set(), '. Hints: '
+    for (bead_id, path), symbols in unknown.items():
+        for symbol in symbols:
+            hint = f'{symbol!r}: {symbol_hint(symbol, Path(path).parent, declared[bead_id])}'
+            if hint in seen:
+                continue
+            if len(message) + len(separator) + len(hint) > READS_ERROR_LIMIT:
+                return message
+            seen.add(hint)
+            message += separator + hint
+            separator = '; '
+    return message
 
 
 def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=False):
@@ -757,11 +800,11 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                     requests[path] = {'Path': str(checkout / path)}
             elif created.get(path) not in ancestors[bead_id]:
                 raise ValueError(f'{bead_id}: reads path does not exist in base or an ancestor: {path!r}')
-    read_sources = [path for path in base_package_files(checkout, read_packages)
-                    if go_filename_is_portable(Path(path).name)]
-    requests.update({path: {'Path': str(checkout / path)} for path in read_sources})
+    read_sources = {directory: list(base_package_files(checkout, [directory])) for directory in sorted(read_packages)}
+    requests.update({path: {'Path': str(checkout / path)} for paths in read_sources.values() for path in paths})
     parsed = (parse or parse_go)(requests)
-    unknown_reads = []
+    stand_ins = {directory: stand_in_files(checkout, directory, paths, parsed) for directory, paths in read_sources.items()}
+    unknown_reads = defaultdict(dict)
     existing_tests = defaultdict(set)
     for path in base_tests:
         if parsed[path].get('error'):
@@ -837,32 +880,24 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             path = read['path']
             if path in parsed and parsed[path].get('error'):
                 raise ValueError(f'{bead_id}: cannot parse reads path {path!r}: {parsed[path]["error"]}')
-            base_symbols = set(parsed[path]['symbols']) if path in parsed else set()
-            places = {path}
-            if path in parsed and not path.endswith('_test.go'):
-                # commit_packs.py also finds a symbol in the package's other files, so naming the wrong one is harmless.
-                for other in read_sources:
-                    if (Path(other).parent != Path(path).parent or parsed[other].get('error')
-                            or parsed[other]['package'] != parsed[path]['package']):
-                        continue
-                    if moved := (set(read['symbols']) - base_symbols) & set(parsed[other]['symbols']):
-                        places.add(other)
-                        base_symbols |= moved
-            directory = str(Path(path).parent)
-            ancestor_symbols = defaultdict(set)
-            for ancestor in ancestors[bead_id]:
-                # A declaration is package-level; only an owner could put it in these files.
-                if not any(entry['path'] in places for entry in beads[ancestor]['files']):
-                    continue
-                for item in beads[ancestor]['produces']:
-                    if item['package'] == directory:
-                        for symbol in parsed['declaration', item['declaration']].get('symbols') or []:
-                            ancestor_symbols[symbol].add(ancestor)
+            directory = Path(path).parent
+            named = parsed[path]['symbols'] if path in parsed else []
+            # Not for a test file or one that Go ignores: such a file is not in read_sources.
+            others = stand_ins[directory] if path in read_sources.get(directory, ()) else []
+            produced_by = {ancestor: {symbol for item in beads[ancestor]['produces'] if Path(item['package']) == directory
+                                      for symbol in parsed['declaration', item['declaration']].get('symbols') or ()}
+                           for ancestor in ancestors[bead_id]}
             for symbol in read['symbols']:
-                if symbol not in base_symbols and symbol not in ancestor_symbols:
-                    unknown_reads.append((f'{bead_id}: unknown reads symbol {symbol!r} in {path!r}', symbol))
-                # An ancestor may produce a new version of a base symbol.
-                producers.update(ancestor_symbols.get(symbol, ()))
+                places = {path}
+                if symbol not in named:
+                    places.update(other for other in others if symbol in parsed[other]['symbols'])
+                # A declaration is package-level; only an owner could put it in one of these files. An ancestor may
+                # also produce a new version of a base symbol.
+                owners = {ancestor for ancestor, produced in produced_by.items() if symbol in produced
+                          and any(entry['path'] in places for entry in beads[ancestor]['files'])}
+                if symbol not in named and len(places) == 1 and not owners:
+                    unknown_reads[bead_id, path][symbol] = True
+                producers.update(owners)
         for directory in sorted({directory_parts(path) for path in bead['test_files']}):
             planned = planned_tests[directory]
             for name in bead['red']['tests']:
@@ -872,8 +907,15 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
                     raise ValueError(f'{bead_id}: red test name already exists in base: {name}')
                 planned.add(name)
     if unknown_reads:  # All of them, because the planner gets only one retry.
-        places = symbol_places(checkout, parse)
-        raise ValueError('; '.join(f'{problem} ({symbol_hint(symbol, places)})' for problem, symbol in unknown_reads))
+        in_base = base_declarations_everywhere(checkout, parse)
+        declared = {bead_id: [(symbol, entry['path'], f'{ancestor} produces') for ancestor in sorted(ancestors[bead_id])
+                              for item in beads[ancestor]['produces']
+                              for symbol in parsed['declaration', item['declaration']]['symbols']
+                              for entry in beads[ancestor]['files'] if entry['path'].endswith('.go')
+                              and Path(entry['path']).parent == Path(item['package'])
+                              and go_filename_is_portable(Path(entry['path']).name)] + in_base
+                    for bead_id, _ in unknown_reads}
+        raise ValueError(unknown_reads_error(unknown_reads, declared))
     return producers
 
 

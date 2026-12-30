@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"go/ast"
+	"go/build/constraint"
 	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -38,6 +40,8 @@ type source struct {
 type result struct {
 	Package string   `json:"package,omitempty"`
 	Symbols []string `json:"symbols"`
+	// AlwaysBuilt marks a file that every build of its package includes, unless its name or directory rules it out.
+	AlwaysBuilt bool `json:"always_built,omitempty"`
 	// Unstubbable marks a declaration that the bead judge could write no zero-value stub of.
 	Unstubbable bool `json:"unstubbable,omitempty"`
 	// TypedConstant marks a constant declaration that states a type, which the bead judge cannot check.
@@ -130,6 +134,27 @@ func typedConstant(decl ast.Decl) bool {
 	})
 }
 
+// alwaysBuilt reports whether file has no build constraint and no cgo, so that no build setting leaves it out.
+// It takes any comment in the form of a constraint before the package clause for one, also where Go would not.
+func alwaysBuilt(file *ast.File) bool {
+	if file.Name.Name == "documentation" { // Go ignores such a file.
+		return false
+	}
+	for _, spec := range file.Imports {
+		if path, _ := strconv.Unquote(spec.Path.Value); path == "C" {
+			return false
+		}
+	}
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			if comment.Pos() < file.Package && (constraint.IsGoBuild(comment.Text) || constraint.IsPlusBuild(comment.Text)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // declarationKind returns the keyword that decl starts with.
 func declarationKind(decl ast.Decl) string {
 	if group, ok := decl.(*ast.GenDecl); ok {
@@ -184,8 +209,8 @@ func inspect(req request) result {
 		input = "package p\n" + req.Declaration + "\n"
 	}
 	files, mode := token.NewFileSet(), parser.SkipObjectResolution
-	if req.Sources {
-		mode |= parser.ParseComments // For the doc comments.
+	if req.Path != "" {
+		mode |= parser.ParseComments // For the build constraints and doc comments.
 	}
 	file, err := parser.ParseFile(files, req.Path, input, mode)
 	if err != nil {
@@ -204,7 +229,7 @@ func inspect(req request) result {
 		}
 	}
 	found := result{Package: file.Name.Name, Symbols: names, Unstubbable: req.Path == "" && unstubbable(file.Decls[0]),
-		TypedConstant: req.Path == "" && typedConstant(file.Decls[0])}
+		TypedConstant: req.Path == "" && typedConstant(file.Decls[0]), AlwaysBuilt: req.Path != "" && alwaysBuilt(file)}
 	if req.Sources {
 		found.Sources = sources(files, file)
 	}
