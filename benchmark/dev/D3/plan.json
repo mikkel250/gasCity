@@ -111,7 +111,8 @@
       ],
       "keep": [
         "SHIP without hold is still valid",
-        "Attributes are checked from left to right, and the first fault is reported"
+        "Attributes are checked from left to right, and the first fault is reported",
+        "StampLayout keeps its name and value; a later bead uses it"
       ],
       "traps": []
     },
@@ -334,16 +335,7 @@
       "reads": [
         {
           "path": "internal/ledger/ledger.go",
-          "symbols": [
-            "Entry",
-            "hold",
-            "Ledger",
-            "New",
-            "Ledger.Apply",
-            "Ledger.record",
-            "Ledger.hold",
-            "Ledger.release"
-          ]
+          "symbols": []
         },
         {
           "path": "internal/render/text.go",

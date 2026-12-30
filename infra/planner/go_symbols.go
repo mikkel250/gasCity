@@ -2,25 +2,28 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
+	"time"
 )
 
 type request struct {
 	Path        string
 	Declaration string
-	// Sources asks for the place in Path of every declaration, imports aside.
+	// Sources asks for the place in Path of every declaration, imports aside, and whether workers build Path.
 	Sources bool
-	// Found holds declarations copied from a commit. The request then asks whether together they give
-	// each name in Declaration the declaration that was planned for it.
-	Found []string
+	// Found is a declaration copied from a commit. The request then asks which names in Declaration it
+	// declares as planned.
+	Found string
 }
 
 // source is where one declaration stands in its file. Lines count from 1 and include the last, and
@@ -42,7 +45,8 @@ type result struct {
 	// TypedConstant marks a constant declaration that states a type, which the bead judge cannot check.
 	TypedConstant bool     `json:"typed_constant,omitempty"`
 	Sources       []source `json:"sources,omitempty"`
-	Matches       bool     `json:"matches,omitempty"`
+	Built         bool     `json:"built,omitempty"`
+	Matches       []string `json:"matches,omitempty"`
 	Error         string   `json:"error,omitempty"`
 }
 
@@ -159,118 +163,189 @@ func sources(files *token.FileSet, file *ast.File) []source {
 	return found
 }
 
-// dump writes a syntax tree without its positions, so layout doesn't count. ast.Fprint would write
-// a type that two fields share as a reference to its first use.
-func dump(node any) string {
-	var text strings.Builder
-	var write func(value reflect.Value)
-	write = func(value reflect.Value) {
-		switch value.Kind() {
-		case reflect.Invalid:
-			text.WriteString("nil")
-		case reflect.Interface, reflect.Pointer:
-			write(value.Elem())
-		case reflect.Slice:
-			text.WriteString("[")
-			for i := range value.Len() {
-				write(value.Index(i))
-				text.WriteString(",")
-			}
-			text.WriteString("]")
-		case reflect.Struct:
-			text.WriteString(value.Type().Name() + "{")
-			for i := range value.NumField() {
-				if value.Field(i).Type() != reflect.TypeFor[token.Pos]() {
-					write(value.Field(i))
-					text.WriteString(",")
-				}
-			}
-			text.WriteString("}")
-		default:
-			fmt.Fprintf(&text, "%q", fmt.Sprint(value))
-		}
-	}
-	write(reflect.ValueOf(node))
-	return text.String()
+// digest gives parts of any length a name of fixed length, so that comparing code nested to any depth
+// takes time and memory in proportion to its source.
+func digest(parts ...string) string {
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q", parts)))
 }
 
-// split gives every field one name, or none if the names are dropped.
-func split(fields *ast.FieldList, keepNames bool) {
-	if fields == nil {
-		return
+// predeclared names one type in two ways.
+var predeclared = map[string]string{"byte": "uint8", "rune": "int32"}
+
+// form returns the digest of a syntax tree. It visits each node once and drops only what callers can't
+// see: layout, parentheses, parameter names, and the order of an interface's methods.
+func form(node any) string {
+	value := reflect.ValueOf(node)
+	if !value.IsValid() || (value.Kind() == reflect.Pointer || value.Kind() == reflect.Slice) && value.IsNil() {
+		return digest("nil")
 	}
-	var list []*ast.Field
-	for _, field := range fields.List {
+	switch node := node.(type) {
+	case token.Pos: // Some tokens, such as the ... of a call, are recorded only as a position.
+		return digest(fmt.Sprint(node.IsValid()))
+	case *ast.ParenExpr:
+		return form(node.X)
+	case *ast.Ident:
+		if node.Name == "any" {
+			return digest("interface")
+		}
+		if name, ok := predeclared[node.Name]; ok {
+			return digest("name", name)
+		}
+		return digest("name", node.Name)
+	case *ast.FuncType:
+		return digest("func", digest(fields(node.TypeParams, true)...), digest(fields(node.Params, false)...),
+			digest(fields(node.Results, false)...))
+	case *ast.StructType:
+		return digest(append([]string{"struct"}, fields(node.Fields, true)...)...)
+	case *ast.InterfaceType:
+		methods := fields(node.Methods, true)
+		slices.Sort(methods)
+		return digest(append([]string{"interface"}, methods...)...)
+	}
+	var parts []string
+	switch value.Kind() {
+	case reflect.Pointer:
+		return form(value.Elem().Interface())
+	case reflect.Slice:
+		for i := range value.Len() {
+			parts = append(parts, form(value.Index(i).Interface()))
+		}
+	case reflect.Struct:
+		parts = append(parts, value.Type().Name())
+		for i := range value.NumField() {
+			parts = append(parts, form(value.Field(i).Interface()))
+		}
+	default:
+		return digest(fmt.Sprint(value))
+	}
+	return digest(parts...)
+}
+
+// fields returns the form of every field on its own, so (a, b int) equals (a int, b int).
+func fields(list *ast.FieldList, named bool) []string {
+	var forms []string
+	if list == nil {
+		return nil
+	}
+	for _, field := range list.List {
+		typ, tag := form(field.Type), form(field.Tag)
 		if len(field.Names) == 0 {
-			list = append(list, field)
+			forms = append(forms, digest(typ, tag))
 		}
 		for _, name := range field.Names {
-			single := &ast.Field{Type: field.Type, Tag: field.Tag}
-			if keepNames {
-				single.Names = []*ast.Ident{name}
+			if named {
+				forms = append(forms, digest(name.Name, typ, tag))
+			} else {
+				forms = append(forms, digest(typ, tag))
 			}
-			list = append(list, single)
 		}
 	}
-	fields.List = list
-}
-
-// normalize removes what a caller can't see: the names of parameters and results, and whether
-// neighbors share a type, as in (a, b int).
-func normalize(node ast.Node) {
-	ast.Inspect(node, func(node ast.Node) bool {
-		switch node := node.(type) {
-		case *ast.FuncType:
-			split(node.TypeParams, true)
-			split(node.Params, false)
-			split(node.Results, false)
-		case *ast.StructType:
-			split(node.Fields, true)
-		}
-		return true
-	})
+	return forms
 }
 
 // planned is one name's declaration in a form that can be compared.
 type planned struct {
-	form   string
-	fields []string // of a struct type
+	form    string
+	pointer bool              // The receiver is a pointer.
+	members map[string]member // of a struct type
 }
 
-// forms returns the comparable declaration of every name in decl. A constant that repeats the line
-// above it gets that line's type and value, and one whose value uses iota also gets its number.
-func forms(decl ast.Decl) map[string]planned {
-	normalize(decl)
+type member struct {
+	typ, tag string
+	embedded bool
+}
+
+func members(list *ast.FieldList) map[string]member {
+	found := map[string]member{}
+	for _, field := range list.List {
+		entry := member{typ: form(field.Type), embedded: len(field.Names) == 0}
+		if field.Tag != nil {
+			entry.tag = field.Tag.Value
+		}
+		if entry.embedded {
+			found[embeddedName(field.Type)] = entry
+		}
+		for _, name := range field.Names {
+			if name.Name != "_" { // Nothing can use it.
+				found[name.Name] = entry
+			}
+		}
+	}
+	return found
+}
+
+func embeddedName(expr ast.Expr) string {
+	if pointer, ok := expr.(*ast.StarExpr); ok {
+		expr = pointer.X
+	}
+	if imported, ok := expr.(*ast.SelectorExpr); ok {
+		return imported.Sel.Name
+	}
+	return receiverName(expr)
+}
+
+// valueType returns the type that a variable gets from its value, or nil if the value alone doesn't show it.
+func valueType(expr ast.Expr) ast.Expr {
+	switch expr := expr.(type) {
+	case *ast.ParenExpr:
+		return valueType(expr.X)
+	case *ast.UnaryExpr:
+		if !computed(expr) {
+			return valueType(expr.X)
+		}
+	case *ast.BasicLit:
+		return ast.NewIdent(map[token.Token]string{token.INT: "int", token.FLOAT: "float64", token.IMAG: "complex128",
+			token.CHAR: "rune", token.STRING: "string"}[expr.Kind])
+	case *ast.Ident:
+		if !computed(expr) {
+			return ast.NewIdent("bool")
+		}
+	case *ast.CallExpr: // The usual way to declare a variable planned as an error.
+		if fun, ok := expr.Fun.(*ast.SelectorExpr); ok {
+			if name, ok := fun.X.(*ast.Ident); ok && slices.Contains([]string{"errors.New", "fmt.Errorf"}, name.Name+"."+fun.Sel.Name) {
+				return ast.NewIdent("error")
+			}
+		}
+	}
+	return nil
+}
+
+// forms returns the comparable declaration of every name in decl that wanted accepts, and spends no time
+// on the others. A constant that repeats the line above it gets that line's type and value, and one
+// whose value uses iota also gets its number.
+func forms(decl ast.Decl, wanted func(name string) bool) map[string]planned {
 	found := map[string]planned{}
 	switch decl := decl.(type) {
 	case *ast.FuncDecl:
-		form := "func " + dump(decl.Type)
-		if decl.Recv != nil {
-			split(decl.Recv, false)
-			form += dump(decl.Recv)
+		names := declarationNames(decl)
+		if !slices.ContainsFunc(names, wanted) {
+			break
 		}
-		for _, name := range declarationNames(decl) {
-			found[name] = planned{form: form}
+		entry := planned{form: digest("func", form(decl.Type))}
+		if decl.Recv != nil && len(decl.Recv.List) == 1 {
+			receiver := ast.Unparen(decl.Recv.List[0].Type)
+			if pointer, ok := receiver.(*ast.StarExpr); ok {
+				entry.pointer, receiver = true, pointer.X
+			}
+			entry.form = digest("method", form(receiver), form(decl.Type))
+		}
+		for _, name := range names {
+			found[name] = entry
 		}
 	case *ast.GenDecl:
 		var repeated *ast.ValueSpec
 		for number, spec := range decl.Specs {
 			switch spec := spec.(type) {
 			case *ast.TypeSpec:
-				split(spec.TypeParams, true)
-				entry := planned{form: "type " + dump(spec.TypeParams)}
-				if spec.Assign.IsValid() {
-					entry.form += "= "
+				if !wanted(spec.Name.Name) {
+					continue
 				}
-				if fields, ok := spec.Type.(*ast.StructType); ok {
-					entry.form += "struct"
-					for _, field := range fields.Fields.List {
-						entry.fields = append(entry.fields, dump(field))
-					}
+				kind := digest("type", form(spec.Assign), digest(fields(spec.TypeParams, true)...))
+				if structure, ok := spec.Type.(*ast.StructType); ok {
+					found[spec.Name.Name] = planned{form: digest(kind, "struct"), members: members(structure.Fields)}
 				} else {
-					entry.form += dump(spec.Type)
+					found[spec.Name.Name] = planned{form: digest(kind, form(spec.Type))}
 				}
-				found[spec.Name.Name] = entry
 			case *ast.ValueSpec:
 				values := spec
 				if decl.Tok == token.CONST && spec.Type == nil && len(spec.Values) == 0 && repeated != nil {
@@ -278,24 +353,37 @@ func forms(decl ast.Decl) map[string]planned {
 				}
 				repeated = values
 				for i, name := range spec.Names {
-					form := decl.Tok.String() + " " + dump(values.Type)
-					switch {
-					case decl.Tok == token.VAR && values.Type != nil:
-						// The first value of a variable with a type is not part of what callers see.
-					case len(values.Values) == len(spec.Names):
-						form += dump(values.Values[i])
-						if usesIota(values.Values[i]) {
-							form += dump(number)
-						}
-					default: // One call that gives several values, or a value that is missing.
-						form += dump(values.Values) + dump(i)
+					if wanted(name.Name) {
+						found[name.Name] = planned{form: valueForm(decl.Tok, values, i, number)}
 					}
-					found[name.Name] = planned{form: form}
 				}
 			}
 		}
 	}
 	return found
+}
+
+// valueForm compares a variable by its type if the declaration shows one. A caller sees a constant's
+// value too, and only the same value is sure to give a variable the same type if no type is shown.
+func valueForm(kind token.Token, spec *ast.ValueSpec, i, number int) string {
+	paired := len(spec.Values) == len(spec.Names)
+	if kind == token.VAR {
+		typ := spec.Type
+		if typ == nil && paired {
+			typ = valueType(spec.Values[i])
+		}
+		if typ != nil {
+			return digest("var", form(typ))
+		}
+	}
+	if !paired { // One call that gives several values, or a value that is missing.
+		return digest(kind.String(), form(spec.Type), form(spec.Values), fmt.Sprint(i))
+	}
+	parts := []string{kind.String(), form(spec.Type), form(spec.Values[i])}
+	if usesIota(spec.Values[i]) {
+		parts = append(parts, fmt.Sprint(number))
+	}
+	return digest(parts...)
 }
 
 func usesIota(expr ast.Expr) bool {
@@ -308,28 +396,46 @@ func usesIota(expr ast.Expr) bool {
 	return found
 }
 
-// matches reports whether the found declarations give every planned name its planned declaration.
-// Only the syntax is compared, so another spelling of the same type differs. As in the bead judge,
-// a struct may have more fields than planned.
-func matches(plan ast.Decl, found []ast.Decl) bool {
-	have := map[string]planned{}
-	for _, decl := range found {
-		for name, entry := range forms(decl) {
-			have[name] = entry
-		}
+// provides reports whether code written against want also compiles against entry, as far as syntax
+// shows. Like the bead judge, it lets a struct have more fields, a planned field be an embedded one,
+// and a method planned on a pointer have a value receiver.
+func (entry planned) provides(want planned) bool {
+	if entry.form != want.form || entry.pointer && !want.pointer {
+		return false
 	}
-	for name, want := range forms(plan) {
-		if name == "_" { // Go lets a package repeat it, and nothing can use it.
-			continue
-		}
-		entry, ok := have[name]
-		if !ok || entry.form != want.form || slices.ContainsFunc(want.fields, func(field string) bool {
-			return !slices.Contains(entry.fields, field)
-		}) {
+	for name, field := range want.members {
+		have, ok := entry.members[name]
+		if !ok || have.typ != field.typ || field.tag != "" && have.tag != field.tag || field.embedded && !have.embedded {
 			return false
 		}
 	}
 	return true
+}
+
+// matches returns the planned names that found declares as planned. It compares only syntax, so it leaves
+// out a name whose type is spelled in another way.
+func matches(plan, found ast.Decl) []string {
+	wanted := forms(plan, func(string) bool { return true })
+	var names []string
+	for name, entry := range forms(found, func(name string) bool { _, ok := wanted[name]; return ok }) {
+		if entry.provides(wanted[name]) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// workerBuilds reports whether the build that workers and the bead judge use includes a file: Linux
+// without cgo. A file for only one of the processors they may have does not count.
+func workerBuilds(path string) (bool, error) {
+	for _, processor := range []string{"amd64", "arm64"} {
+		context := build.Context{GOOS: "linux", GOARCH: processor, Compiler: "gc", ReleaseTags: build.Default.ReleaseTags}
+		if included, err := context.MatchFile(filepath.Dir(path), filepath.Base(path)); err != nil || !included {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func inspect(req request) result {
@@ -361,22 +467,31 @@ func inspect(req request) result {
 		TypedConstant: req.Path == "" && typedConstant(file.Decls[0])}
 	if req.Sources {
 		checked.Sources = sources(files, file)
-	}
-	if len(req.Found) > 0 {
-		var found []ast.Decl
-		for _, text := range req.Found {
-			parsed, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+text+"\n", parser.SkipObjectResolution)
-			if err != nil {
-				return result{Error: "copied declaration: " + err.Error()}
-			}
-			found = append(found, parsed.Decls...)
+		if checked.Built, err = workerBuilds(req.Path); err != nil {
+			return result{Error: err.Error()}
 		}
-		checked.Matches = matches(file.Decls[0], found)
+	}
+	if req.Found != "" {
+		found, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+req.Found+"\n", parser.SkipObjectResolution)
+		if err != nil {
+			return result{Error: err.Error()}
+		}
+		checked.Matches = matches(file.Decls[0], found.Decls[0])
 	}
 	return checked
 }
 
+// stopWithParent ends this program when `go run` does. A caller that gives up kills only `go run`.
+func stopWithParent() {
+	parent := os.Getppid()
+	for os.Getppid() == parent {
+		time.Sleep(100 * time.Millisecond)
+	}
+	os.Exit(1)
+}
+
 func main() {
+	go stopWithParent()
 	var requests []request
 	if json.NewDecoder(os.Stdin).Decode(&requests) != nil {
 		os.Exit(1)

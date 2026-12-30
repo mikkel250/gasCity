@@ -782,6 +782,8 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, catalog=Fa
             if not any(item['package'] == consumed['package'] and item['declaration'] == consumed['declaration']
                        for item in beads[parent]['produces']):
                 raise ValueError(f'{bead_id}: consumes from {parent} does not match produces: {consumed["declaration"]!r}')
+            if all(map(is_repeatable_go_name, parsed['declaration', consumed['declaration']]['symbols'])):
+                raise ValueError(f'{bead_id}: consumes a declaration that no other code can name: {consumed["declaration"]!r}')
             producers.add(parent)
         for read in bead['reads']:
             path = read['path']

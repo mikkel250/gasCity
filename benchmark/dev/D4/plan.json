@@ -153,7 +153,7 @@
             "R1",
             "R2"
           ],
-          "given": "at 2026-03-01T10:00:00Z: line 1 RECV AB-123 40 W1, line 2 RECV CD-456 5 W2, line 3 SHIP AB-123 1 W1; find with sku=CD-456 or kind=RECV sku=AB-123, with sku=CD-456 or kind=RECV and sku=AB-123, and with kind=SHIP or sku=CD-456 or qty=40",
+          "given": "at 2026-03-01T10:00:00Z: line 1 RECV AB-123 40 W1, line 2 RECV CD-456 5 W2, line 3 SHIP AB-123 1 W1; find with `sku=CD-456 or kind=RECV sku=AB-123`, with `sku=CD-456 or kind=RECV and sku=AB-123`, and with `kind=SHIP or sku=CD-456 or qty=40`",
           "expect": "lines 1 and 2; lines 1 and 2; and all three lines, each printed as today, with status 0"
         },
         {
@@ -161,7 +161,7 @@
           "requirements": [
             "R2"
           ],
-          "given": "the log of B2.1; find with not sku=CD-456 kind=RECV, not not kind=RECV, not (kind=RECV or qty=1), not kind=RECV or qty=40 and kind=RECV not qty=5",
+          "given": "the log of B2.1; find with `not sku=CD-456 kind=RECV`, `not not kind=RECV`, `not (kind=RECV or qty=1)`, `not kind=RECV or qty=40`, and `kind=RECV not qty=5`",
           "expect": "line 1; lines 1 and 2; nothing; lines 1 and 3; and line 1"
         },
         {
@@ -170,7 +170,7 @@
             "R3",
             "R5"
           ],
-          "given": "the log of B2.1; find with (kind=RECV)and(sku=AB-123), kind=RECV(sku=CD-456), (sku=CD-456 or sku=AB-123) kind=SHIP, not(kind=RECV), and kind=SHIP inside 10,000 pairs of parentheses",
+          "given": "the log of B2.1; find with `(kind=RECV)and(sku=AB-123)`, `kind=RECV(sku=CD-456)`, `(sku=CD-456 or sku=AB-123) kind=SHIP`, `not(kind=RECV)`, and `kind=SHIP` inside 10,000 pairs of parentheses",
           "expect": "line 1; line 2; line 3; line 3; and line 3"
         },
         {
@@ -179,7 +179,7 @@
             "R4",
             "R5"
           ],
-          "given": "2026-03-01T10:00:00Z RECV AB-123 1 W1 note=\"x and (y)\" ref=and; find with note=\"x and (y)\", ref=and and ref=\"and\"; Parse errors for AND, \"and\" with its quotes, and=1 and kind=RECV OR kind=SHIP",
+          "given": "2026-03-01T10:00:00Z RECV AB-123 1 W1 note=\"x and (y)\" ref=and; find with `note=\"x and (y)\"`, `ref=and` and `ref=\"and\"`; Parse errors for `AND`, `\"and\"` with its quotes, `and=1` and `kind=RECV OR kind=SHIP`",
           "expect": "each of the three selects the line; then column 1: bad term \"AND\", column 1: bad term \"\\\"and\\\"\", column 1: unknown field \"and\" and column 11: bad term \"OR\""
         },
         {
@@ -187,7 +187,7 @@
           "requirements": [
             "R6"
           ],
-          "given": "find with each of: and; (); (; not; ) sku=x; sku=x and or sku=y; sku=x or; (sku=x and; not ); and sku=x or followed by three spaces",
+          "given": "find with each of: `and`; `()`; `(`; `not`; `) sku=x`; `sku=x and or sku=y`; `sku=x or`; `(sku=x and`; `not )`; and `sku=x or` followed by three spaces",
           "expect": "expected a term at columns 1, 2, 2, 4, 1, 11, 9, 11, 5 and 12; each is stockroom: query: column C: MESSAGE, then the usage line, with empty stdout and status 2"
         },
         {
@@ -195,7 +195,7 @@
           "requirements": [
             "R6"
           ],
-          "given": "find with sku=x ), (sku=x))(, (sku=x and ((sku=x)",
+          "given": "find with `sku=x )`, `(sku=x))(`, `(sku=x`, and `((sku=x)`",
           "expect": "column 7: unbalanced \")\"; column 8: unbalanced \")\"; column 7: missing \")\"; and column 9: missing \")\""
         },
         {
@@ -204,8 +204,8 @@
             "R7",
             "R8"
           ],
-          "given": "find with sku=x ) qty~5, (qty~5, (sku=\"a\\b\"), not (kind=recv or, sku=x and note=\"(a and sku=x or",
-          "expect": "column 7: unbalanced \")\"; column 5: operator \"~\" not allowed for qty; column 8: bad escape; column 11: unknown kind \"recv\"; and column 16: unterminated quote for the last query, sku=x and note=\"(a and sku=x or"
+          "given": "find with `sku=x ) qty~5`, `(qty~5`, `(sku=\"a\\b\")`, `not (kind=recv or`, and `sku=x and note=\"(a and sku=x or`",
+          "expect": "column 7: unbalanced \")\"; column 5: operator \"~\" not allowed for qty; column 8: bad escape; column 11: unknown kind \"recv\"; and column 16: unterminated quote for the last query"
         },
         {
           "id": "B2.8",
@@ -213,7 +213,7 @@
             "R1",
             "R9"
           ],
-          "given": "the log of B2.1; the separate arguments find, sku=AB-123, or, (qty=x; then find --count kind=RECV; then find ref=zz",
+          "given": "the log of B2.1; the separate arguments `find`, `sku=AB-123`, `or`, `(qty=x`; then `find --count kind=RECV`; then `find ref=zz`",
           "expect": "stockroom: query: column 20: bad number \"x\" then the usage line and status 2; 2; and no output with status 0"
         }
       ],
@@ -228,13 +228,7 @@
       "reads": [
         {
           "path": "internal/query/find.go",
-          "symbols": [
-            "Query",
-            "term",
-            "Parse",
-            "parseTerm",
-            "Query.Match"
-          ]
+          "symbols": []
         },
         {
           "path": "internal/cli/args.go",

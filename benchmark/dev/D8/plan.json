@@ -357,14 +357,7 @@
       "reads": [
         {
           "path": "internal/ledger/ledger.go",
-          "symbols": [
-            "hold",
-            "Ledger",
-            "New",
-            "Ledger.Apply",
-            "Ledger.Journal",
-            "Ledger.Applied"
-          ]
+          "symbols": []
         },
         {
           "path": "internal/ledger/ledger_test.go",

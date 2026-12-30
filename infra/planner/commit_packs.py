@@ -49,7 +49,8 @@ class CommitSource:
         self.parsed = {}
 
     def exists(self, path):
-        return (self.export / path).is_file()
+        # The host's file system may ignore case, but the commit doesn't.
+        return path in self.blobs
 
     def data(self, path):
         return (self.export / path).read_bytes()
@@ -60,12 +61,19 @@ class CommitSource:
         except UnicodeDecodeError:
             raise ValueError(f'cannot copy {path!r} into a pack: it is not UTF-8 text') from None
 
-    def package_files(self, directory, tests=False):
-        """Return the Go files of a directory that Go does not ignore: its tests, or everything else."""
-        root = self.export / directory
-        names = [entry.name for entry in root.iterdir() if entry.is_file()] if root.is_dir() else []
-        return [(Path(directory) / name).as_posix() for name in sorted(names)
-                if name.endswith('.go') and name.endswith('_test.go') == tests and not preflight.go_ignores_path(name)]
+    def package_files(self, directory):
+        """Return the non-test files of the directory's Go package: those that workers build, and the others.
+
+        The others are for another platform or have a build tag that nobody sets.
+        """
+        paths = sorted(path for path in self.blobs if Path(path).parent.as_posix() == directory and path.endswith('.go')
+                       and not path.endswith('_test.go') and not preflight.go_ignores_path(path))
+        self.parse(paths)
+        built = [path for path in paths if self.parsed[path].get('built')]
+        names = {self.parsed[path]['package'] for path in built}
+        if len(names) > 1:
+            raise ValueError(f'directory {directory!r} has files of several packages: {", ".join(sorted(names))}')
+        return built, [path for path in paths if path not in built and self.parsed[path]['package'] in names]
 
     def parse(self, paths):
         requests = {path: {'Path': str(self.export / path), 'Sources': True}
@@ -75,8 +83,8 @@ class CommitSource:
             if error := self.parsed[path].get('error'):
                 raise ValueError(f'cannot parse {path!r}: {error}')
 
-    def declarations(self, path, symbol):
-        return [(path, source) for source in self.parsed[path].get('sources', ()) if symbol in source['symbols']]
+    def declarations(self, path):
+        return [(path, source) for source in self.parsed[path].get('sources', ())]
 
     def line(self, path, offset):
         return self.data(path).count(b'\n', 0, offset) + 1
@@ -94,40 +102,37 @@ class CommitSource:
 def available_interfaces(bead, source):
     """Return what the commit declares for each consumed declaration, or raise InterfaceDrift."""
     consumed = bead['consumes']
-    files = {item['package']: source.package_files(item['package']) for item in consumed}
-    source.parse(sorted({path for paths in files.values() for path in paths}))
     names = preflight.parse_go({item['declaration']: {'Declaration': item['declaration']} for item in consumed})
     checks, places = {}, {}
     for number, item in enumerate(consumed):
-        found = {}
-        for symbol in names[item['declaration']]['symbols']:
-            if preflight.is_repeatable_go_name(symbol):
-                continue
-            found[symbol] = [place for path in files[item['package']] for place in source.declarations(path, symbol)]
-            if not found[symbol]:
-                raise InterfaceDrift(f'{bead["id"]}: package {item["package"]!r} does not declare {symbol!r}, '
-                                     f'which {item["from"]} was to produce as {item["declaration"]!r}')
-        places[number] = found
-        # Files for different platforms may each declare a name. Every one of them must match the plan.
-        for variant in range(max(map(len, found.values()), default=0)):
-            texts = [source.declaration(*options[min(variant, len(options) - 1)]) for options in found.values()]
-            checks[number, variant] = {'Declaration': item['declaration'], 'Found': texts}
-    for (number, _), result in preflight.parse_go(checks).items():
-        item = consumed[number]
-        if error := result.get('error'):
-            raise ValueError(f'{bead["id"]}: cannot compare {item["declaration"]!r} with the commit: {error}')
-        if not result.get('matches'):
-            texts = sorted({source.declaration(*place) for options in places[number].values() for place in options})
-            raise InterfaceDrift(f'{bead["id"]}: package {item["package"]!r} declares {"; ".join(map(repr, texts))}, '
-                                 f'but {item["from"]} was to produce {item["declaration"]!r}')
+        symbols = [name for name in names[item['declaration']]['symbols'] if not preflight.is_repeatable_go_name(name)]
+        for built, paths in zip((True, False), source.package_files(item['package'])):
+            found = [place for path in paths for place in source.declarations(path)
+                     if not set(symbols).isdisjoint(place[1]['symbols'])]
+            declared = {name for _, place in found for name in place['symbols']}
+            if built and (missing := [name for name in symbols if name not in declared]):
+                raise InterfaceDrift(f'{bead["id"]}: package {item["package"]!r} does not declare {missing[0]!r} in a file that '
+                                     f'workers build, but {item["from"]} was to produce {item["declaration"]!r}')
+            for path, place in found:
+                key = number, built, path, place['start']
+                places[key] = place, {name for name in symbols if name in place['symbols']}
+                checks[key] = {'Declaration': item['declaration'], 'Found': source.declaration(path, place)}
     available = []
-    for number, item in enumerate(consumed):
-        unique = {(path, place['start']): place for options in places[number].values() for path, place in options}
-        available += [{
-            'from': item['from'], 'package': item['package'], 'path': path,
-            'lines': f'{source.line(path, place["start"])}-{source.line(path, place["end"] - 1)}',
-            'blob': source.blobs[path], 'declaration': source.declaration(path, place),
-        } for (path, _), place in sorted(unique.items())]
+    for key, result in preflight.parse_go(checks).items():
+        (number, built, path, _), (place, symbols), item = key, places[key], consumed[key[0]]
+        declaration = source.declaration(path, place)
+        if error := result.get('error'):
+            raise ValueError(f'{bead["id"]}: cannot compare {declaration!r} in {path!r} with the plan: {error}')
+        if not symbols <= set(result.get('matches', ())):
+            raise InterfaceDrift(
+                f'{bead["id"]}: {path!r} declares {declaration!r}, which its syntax does not show to be as planned: '
+                f'{item["from"]} was to produce {item["declaration"]!r}'
+                + ('' if built else '. Workers do not build that file, so the answer depends on the platform'))
+        if built:
+            available.append({
+                'from': item['from'], 'package': item['package'], 'path': path,
+                'lines': f'{source.line(path, place["start"])}-{source.line(path, place["end"] - 1)}',
+                'blob': source.blobs[path], 'declaration': declaration})
     return available
 
 
@@ -150,13 +155,17 @@ def read_excerpts(bead, source):
                 seen.add(path)
                 excerpts.append(whole_file(source, path))
             continue
-        # The plan can't know which file of the package an earlier bead's declaration went to.
-        siblings = source.package_files(Path(path).parent.as_posix(), path.endswith('_test.go'))
-        candidates = [path] * source.exists(path) + [other for other in siblings if other != path]
+        candidates = [path] * source.exists(path)
         source.parse(candidates)
+        if not path.endswith('_test.go'):
+            # The plan can't know which file of the package an earlier bead's declaration went to. Its tests
+            # do go to the files that the plan names.
+            built, others = source.package_files(Path(path).parent.as_posix())
+            if not candidates or path in built + others:
+                candidates += [other for other in built if other != path]
         for symbol in read['symbols']:
             for candidate in candidates:
-                if found := source.declarations(candidate, symbol):
+                if found := [item for item in source.declarations(candidate) if symbol in item[1]['symbols']]:
                     break
             else:
                 raise InterfaceDrift(f'{bead["id"]}: reads symbol {symbol!r} of {path!r} is not declared in the commit')
