@@ -499,15 +499,77 @@ class CommitPacks(Case):
         data, _ = self.render('B2', 'test-author', green)
         # Each of these files is built only if one of the settings below gets through.
         write(self.repo, {f'store/{name}.go': f'//go:build {tag}\n\npackage store\n' for name, tag in (
-            ('foreign', 'cgo'), ('feature', 'amd64.v2 || arm64.v8.1'), ('tagged', 'mine'), ('system', 'windows'))})
-        settings = {'GOOS': 'windows', 'GOARCH': 'arm', 'CGO_ENABLED': '1', 'GOFLAGS': '-tags=mine', 'GOARM64': 'v9.0',
-                    'GOAMD64': 'v3', 'GOEXPERIMENT': 'nosuch'}
-        with unittest.mock.patch.dict(os.environ, settings):
-            self.assertEqual(commit_packs.worker_files(self.repo / 'store'), {'store.go', 'count.go'})
+            ('foreign', 'cgo'), ('feature', 'amd64.v2 || arm64.v8.1'), ('tagged', 'mine'), ('system', 'windows'),
+            ('validated', 'fips140v1.26'), ('experiment', 'goexperiment.fieldtrack'))})
+        for name, value in {
+            'GOOS': 'windows', 'GOARCH': 'arm', 'CGO_ENABLED': '1', 'GOFLAGS': '-tags=mine', 'GOARM64': 'v9.0', 'GOAMD64': 'v3',
+            'GOEXPERIMENT': 'fieldtrack', 'GOFIPS140': 'v1.26.0', 'GOROOT': str(self.work), 'GOCACHE': 'relative',
+        }.items():
+            with self.subTest(setting=name), unittest.mock.patch.dict(os.environ, {name: value}):
+                self.assertEqual(commit_packs.worker_files(self.repo / 'store'), {'store.go', 'count.go'})
+                self.assertEqual(preflight.parse_go({0: {'Declaration': 'var W int'}})[0]['symbols'], ['W'])
         git(self.repo, 'clean', '--quiet', '--force')
         # Go would refuse to work in a module for a later version.
         self.assertEqual(self.render('B2', 'test-author', commit(self.repo, {
             'go.mod': FILES['go.mod'].replace('go 1.27.3', 'go 1.999')}))[1]['interfaces'], json.loads(data)['interfaces'])
+
+    def test_no_go_command_of_the_commit_runs(self):
+        _, green = self.finish_first_bead()
+        data, _ = self.render('B2', 'test-author', green)
+        write(self.repo, {'store/go': f'#!/bin/sh\ntouch {self.work}/ran\n'})
+        git(self.repo, 'add', '--all')
+        git(self.repo, 'update-index', '--chmod=+x', 'store/go')
+        git(self.repo, 'commit', '--quiet', '-m', 'go')
+        at = git(self.repo, 'rev-parse', 'HEAD').decode().strip()
+        for entries in ('.', '', '../store', 'bin:.:'):
+            with self.subTest(entries=entries):
+                with unittest.mock.patch.dict(os.environ, PATH=f'{entries}:{os.environ["PATH"]}'):
+                    self.assertEqual(json.loads(self.render('B2', 'test-author', at)[0])['interfaces'],
+                                     json.loads(data)['interfaces'])
+                self.assertFalse((self.work / 'ran').exists())
+        # Every Go call gets the same absolute path, and Go itself gets no relative entry to search either.
+        (self.repo / 'store/go').chmod(0o755)
+        source, calls, run = commit_packs.CommitSource(self.repo, commit_packs.commit_blobs(self.repo, at)), [], subprocess.run
+        with unittest.mock.patch.dict(os.environ, PATH=f'.::{os.environ["PATH"]}'), unittest.mock.patch.object(
+                subprocess, 'run', side_effect=lambda command, **options: calls.append((command, options)) or run(command, **options)):
+            commit_packs.available_interfaces(json.loads(self.plan.read_text())['beads'][1], source)
+        self.assertEqual({command[1] for command, _ in calls}, {'run', 'list'})
+        for command, options in calls:
+            self.assertTrue(os.path.isabs(command[0]), command)
+            self.assertTrue(all(map(os.path.isabs, options['env']['PATH'].split(':'))), options['env']['PATH'])
+        with unittest.mock.patch.dict(os.environ, PATH=f'.::{self.work / "none"}'), \
+                self.assertRaisesRegex(preflight.CheckUnavailable, 'no go command in an absolute PATH directory'):
+            commit_packs.worker_files(self.repo / 'store')
+        self.assertFalse((self.work / 'ran').exists())
+
+    def test_a_directory_that_go_test_skips_provides_nothing(self):
+        directories = ('.', 'store', 'a/deep/er', '_a', '.a', 'a/_b/c', 'a/.b', 'testdata', 'a/testdata/b', 'vendor', 'vendor/b',
+                       'a/vendor', 'a/vendor/b', 'nested', 'nested/deep')
+        at = commit(self.repo, {**{f'{name}/every.go': 'package p\n' for name in directories if name not in ('.', 'store')},
+                                'nested/go.mod': 'module example.invalid/n\n\ngo 1.27.3\n'})
+        source = commit_packs.CommitSource(self.repo, commit_packs.commit_blobs(self.repo, at))
+        go, env = preflight.go_tool()
+        listed = subprocess.run([go, 'list', '-find', '-f', '{{.Dir}}', './...'], cwd=self.repo, check=True, capture_output=True,
+                                text=True, env={**env, 'GO111MODULE': 'on'}).stdout.split()
+        found = {name for name in directories if source.package_files(name)}
+        self.assertEqual(found, {Path(path).resolve().relative_to(self.repo).as_posix() for path in listed} & set(directories))
+        self.assertEqual(found, {'.', 'store', 'a/deep/er', 'vendor', 'a/vendor'})
+        for package, more in (('_store', {}), ('sub/store', {'sub/go.mod': 'module example.invalid/n\n'})):
+            with self.subTest(package=package):
+                git(self.repo, 'checkout', '--quiet', self.base)
+                item = {'package': package, 'declaration': 'func Count() int'}
+                beads = two_beads()
+                beads[0].update(files=[{'path': f'{package}/count.go', 'action': 'create'}], produces=[item], reads=[],
+                                red={'tests': ['TestCount'], 'missing_symbols': []})
+                beads[1].update(consumes=[{'from': 'B1', **item}], reads=[])
+                self.save(beads)
+                code = {f'{package}/count.go': 'package store\n\nfunc Count() int { return 0 }\n'}
+                self.refused(3, f"package '{package}' does not declare func 'Count' in a file that workers build", 'B2',
+                             'test-author', commit(self.repo, {**code, **more}))
+        # Without the go.mod, or with one that only a host that ignores case would find, the last package counts.
+        git(self.repo, 'checkout', '--quiet', self.base)
+        for files in (code, {'sub/Go.mod': 'module example.invalid/n\n'}):
+            self.assertEqual(len(self.available('', commit(self.repo, files))), 1)
 
     def test_a_read_that_left_the_commit_is_drift(self):
         _, green = self.finish_first_bead()
@@ -528,6 +590,14 @@ class CommitPacks(Case):
         store = STORE.replace('type Store struct', 'type Shop struct').replace('*Store', '*Shop')
         self.refused(3, "reads symbol 'Store' of 'store/store.go' is not declared", 'B2', 'test-author', commit(self.repo, {
             'store/store.go': store, 'store/store_windows.go': 'package store\n\ntype Store struct{}\n'}))
+
+    def test_a_symbol_that_moved_out_of_a_file_that_is_no_longer_built(self):
+        self.finish_first_bead()
+        moved = commit(self.repo, {'store/store.go': '//go:build ignore\n\npackage store\n',
+                                   'store/kept.go': STORE.replace('type Kind int', 'type Kind int // moved')})
+        _, pack = self.render('B2', 'test-author', moved)
+        self.assertEqual([(item['path'], item['symbol']) for item in pack['excerpts']][:2],
+                         [('store/count.go', 'Store.Count'), ('store/kept.go', 'Store')])
 
     def test_code_of_the_package_does_not_replace_a_generator_beside_it(self):
         generator = '//go:build ignore\n\npackage main\n\nfunc main() {}\n'
@@ -553,6 +623,45 @@ class CommitPacks(Case):
         git(self.repo, 'mv', 'store', 'moved')
         git(self.repo, 'mv', 'moved', 'Store')
         self.refused(3, "package 'store' does not declare func 'Store.Count'", 'B2', 'test-author', commit(self.repo, {}))
+
+    def commit_paths(self, parent, files):
+        """Commit files on top of parent without the working tree, which may not hold paths that differ only by case."""
+        lines = git(self.repo, 'ls-tree', '-r', parent).decode()
+        for path, text in files.items():
+            blob = git(self.repo, 'hash-object', '-w', '--stdin', stdin=text.encode()).decode().strip()
+            lines += f'100644 blob {blob}\t{path}\n'
+
+        def tree(entries):
+            made, inner = '', {}
+            for meta, path in entries:
+                name, _, rest = path.partition('/')
+                if rest:
+                    inner.setdefault(name, []).append((meta, rest))
+                else:
+                    made += f'{meta}\t{name}\n'
+            made += ''.join(f'040000 tree {tree(below)}\t{name}\n' for name, below in inner.items())
+            return git(self.repo, 'mktree', stdin=made.encode()).decode().strip()
+        root = tree([tuple(line.split('\t')) for line in lines.splitlines()])
+        return git(self.repo, 'commit-tree', '-p', parent, '-m', 'paths', root).decode().strip()
+
+    def test_paths_that_differ_only_by_case_stay_apart(self):
+        red, green = self.finish_first_bead()
+        _, pack = self.render('B2', 'test-author', green)
+        other = self.commit_paths(green, {'Store/other.go': 'package store\n\ntype Totals int\n'})
+        _, beside = self.render('B2', 'test-author', other)
+        self.assertEqual((beside['interfaces'], beside['excerpts']), (pack['interfaces'], pack['excerpts']))
+        self.refused(3, "package 'store' does not declare func 'Store.Count'", 'B2', 'test-author',
+                     self.commit_paths(red, {'Store/count.go': 'package store\n' + COUNT}))
+        # The host may be unable to write both paths. Otherwise the second one is just another file.
+        ignores_case = (self.work / 'REPO').exists()
+        for paths in (['store/Count.go'], ['Store'], ['Main.go/x.go'], ['DOCS', 'docs/x.go'], ['DOCS', 'docs/deep/x.go']):
+            with self.subTest(paths=paths):
+                at = self.commit_paths(green, dict.fromkeys(paths, 'package store\n'))
+                if ignores_case:
+                    self.refused(2, 'beside another path of the base commit that differs only in case or Unicode form', 'B2',
+                                 'test-author', at)
+                else:
+                    self.assertEqual(self.render('B2', 'test-author', at)[1]['interfaces'], pack['interfaces'])
 
     def test_go_syntax_that_a_text_search_would_misread(self):
         tricky = STORE.replace('// Store is the state.\n', '''\

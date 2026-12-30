@@ -144,8 +144,13 @@ def export_commit(repo, commit, target):
             raise Refused('invalid_base', f'cannot read {path!r} from the base commit')
         offset = end + 1 + int(size) + 1
         destination = target / path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        with destination.open('xb') as file:
+        try:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            file = destination.open('xb')
+        except (FileExistsError, NotADirectoryError):
+            raise Refused('invalid_base', f'this file system cannot hold {path!r} beside another path of the base commit '
+                                          'that differs only in case or Unicode form') from None
+        with file:
             file.write(blobs[end + 1:offset - 1])
         destination.chmod(0o755 if mode == '100755' else 0o644)
     # The container user is not the operator, so it needs world-readable modes whatever the umask.

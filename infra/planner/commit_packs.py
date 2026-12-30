@@ -29,9 +29,8 @@ COMMANDS = ['go test ./...']
 INTERFACE_DRIFT_STATUS = 3
 # Go's printer can take minutes on nested code of the size a worker may commit, and well under a second on this much.
 PRINT_LIMIT_BYTES = 4096
-# Workers build for Linux without cgo, on either processor. An empty value is Go's default.
-WORKER_BUILDS = [{'GOOS': 'linux', 'GOARCH': processor, 'CGO_ENABLED': '0', 'GOAMD64': '', 'GOARM64': '', 'GOEXPERIMENT': ''}
-                 for processor in ('amd64', 'arm64')]
+# Workers build for Linux without cgo, on either processor. preflight.go_tool() sets the rest.
+WORKER_BUILDS = [{'GOOS': 'linux', 'GOARCH': processor, 'CGO_ENABLED': '0'} for processor in ('amd64', 'arm64')]
 
 
 class InterfaceDrift(Exception):
@@ -50,12 +49,13 @@ def commit_blobs(repo, commit):
 def worker_files(directory):
     """Return the names of the directory's non-test Go files that Go includes in all of WORKER_BUILDS."""
     # -find only reads the files in the directory, and no go.mod. It compiles nothing and looks up no import.
-    command = ['go', 'list', '-find', '-e', '-json=GoFiles', '.']
+    go, env = preflight.go_tool()
+    command = [go, 'list', '-find', '-e', '-json=GoFiles', '.']
     included = []
     for build in WORKER_BUILDS:
         try:
-            done = subprocess.run(command, cwd=directory, env={**preflight.go_environment(), **build}, capture_output=True,
-                                  check=True, timeout=60)
+            done = subprocess.run(command, cwd=directory, env={**env, **build}, capture_output=True, check=True,
+                                  timeout=60)
         except (OSError, subprocess.SubprocessError) as exc:
             detail = exc.stderr.decode('utf-8', 'replace').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
             raise preflight.CheckUnavailable(f'go list unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
@@ -85,13 +85,21 @@ class CommitSource:
         except UnicodeDecodeError:
             raise ValueError(f'cannot copy {path!r} into a pack: it is not UTF-8 text') from None
 
+    def in_worker_package(self, path):
+        """Return whether `go test ./...` at the root looks for packages in the file's directory."""
+        nested_module = any(self.exists((parent / 'go.mod').as_posix()) for parent in Path(path).parents
+                            if parent != Path('.'))
+        return not nested_module and not preflight.go_ignores_path(path)
+
     def package_files(self, directory):
         """Return the paths of the non-test files that workers build of the directory's Go package."""
         if directory not in self.packages:
-            # Look for the directory in the commit first, because the host may find it under another spelling.
-            exists = any(Path(path).parent.as_posix() == directory for path in self.blobs)
-            names = sorted(worker_files(self.export / directory)) if exists else []
-            paths = [(Path(directory) / name).as_posix() for name in names]
+            # Start from the commit's own paths. A host that ignores case may find the directory under another
+            # spelling, or show the files of two directories as one.
+            committed = {path for path in self.blobs
+                         if Path(path).parent.as_posix() == directory and self.in_worker_package(path)}
+            names = worker_files(self.export / directory) if committed else ()
+            paths = sorted(committed.intersection((Path(directory) / name).as_posix() for name in names))
             self.parse(paths)
             packages = {self.parsed[path]['package'] for path in paths}
             if len(packages) > 1:
@@ -182,7 +190,8 @@ def read_excerpts(bead, source):
             # The plan can't know which file of the package an earlier bead's declaration went to. Its tests
             # do go to the files that the plan names.
             built = source.package_files(Path(path).parent.as_posix())
-            if not candidates or path in built:
+            # A named file that workers don't build may be a program of its own, such as a generator.
+            if not candidates or built and source.parsed[path]['package'] == source.parsed[built[0]]['package']:
                 candidates += [other for other in built if other != path]
         for symbol in read['symbols']:
             for candidate in candidates:

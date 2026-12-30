@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -563,9 +564,11 @@ def judge_refusal(bead, catalog, in_base, sourceless, produced, new_symbols, tes
 
 
 def go_ignores_path(path):
-    # Go package patterns skip testdata, and names beginning with a dot or underscore.
+    # Go package patterns skip testdata, names beginning with a dot or underscore, and packages below a vendor
+    # directory, though not a package in that directory itself.
     parts = path.split('/')
-    return 'testdata' in parts[:-1] or any(part.startswith(('.', '_')) for part in parts)
+    return ('testdata' in parts[:-1] or 'vendor' in parts[:-2]
+            or any(part.startswith(('.', '_')) for part in parts))
 
 
 def go_filename_is_portable(name):
@@ -628,10 +631,21 @@ def check_bead_fields(bead, bead_id, requirements, warnings):
     return bead_requirements
 
 
-def go_environment():
-    """Return the environment for the Go tools that read a checkout: no modules, settings or downloads of its own."""
-    return {**os.environ, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
-            'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOTELEMETRY': 'off'}
+def go_tool():
+    """Return the absolute path of the host's go command and the environment to run it with.
+
+    Neither depends on the directory it runs in, which may hold a commit's files, nor on the host's Go settings.
+    """
+    search = os.pathsep.join(filter(os.path.isabs, os.environ.get('PATH', os.defpath).split(os.pathsep)))
+    go = shutil.which('go', path=search)
+    if not go:
+        raise CheckUnavailable('Go syntax checker unavailable: no go command in an absolute PATH directory')
+    # Go needs only the places of its cache and temporary files.
+    places = {name: os.environ[name] for name in ('HOME', 'XDG_CACHE_HOME', 'GOCACHE', 'TMPDIR')
+              if os.path.isabs(os.environ.get(name, ''))}
+    # An empty value is Go's default.
+    return go, {**places, 'PATH': search, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOENV': 'off', 'GOFLAGS': '',
+                'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOEXPERIMENT': '', 'GOFIPS140': 'off'}
 
 
 def parse_go(requests, run=None):
@@ -643,13 +657,14 @@ def parse_go(requests, run=None):
     if not requests:
         return {}
     helper = Path(__file__).resolve().with_name('go_symbols.go')
-    command, stdin = ['go', 'run', str(helper)], json.dumps(list(requests.values()))
+    arguments, stdin = ['run', str(helper)], json.dumps(list(requests.values()))
     if run:
-        return dict(zip(requests, json.loads(run(command, stdin)), strict=True))
+        return dict(zip(requests, json.loads(run(['go', *arguments], stdin)), strict=True))
     # Run only the trusted standard-library parser, never `go` on the target checkout.
+    go, env = go_tool()
     try:
-        result = subprocess.run(command, input=stdin, cwd=helper.parent, capture_output=True, text=True, check=True,
-                                timeout=60, env=go_environment())
+        result = subprocess.run([go, *arguments], input=stdin, cwd=helper.parent, capture_output=True, text=True, check=True,
+                                timeout=60, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
         raise CheckUnavailable(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
