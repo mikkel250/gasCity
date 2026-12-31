@@ -183,6 +183,8 @@ def batch_cases():
     other_plan = 'plan.json does not match the manifest plan_sha256'
     no_spec = 'the run has no spec.md: it was removed, or an older image prepared the run'
     other_spec = 'spec.md does not match the spec_sha256 of the plan'
+    # The ledger's lines have sorted keys, and the refusal quotes one.
+    unfinished = json.dumps({'set': 'catalog-v1', 'compared': 248, 'complete': False}, sort_keys=True)
     no_ledger = 'the run has no ledger'
     altered = 'ledger record 1 does not continue the digest chain'
     return [
@@ -283,8 +285,7 @@ def batch_cases():
              'the judging rules no longer accept: C6 green (green:scope)', 'F1'),
         Case('batch-verify', 'changed-spec', f'run-canary: unusable: {other_spec}'),
         Case('batch-verify', 'unfinished-comparison', 'run-canary: the ledger is DAMAGED and none of its verdicts '
-             'count: ledger record 36 is a green pass verdict that cannot have commands '
-             '{"set": "catalog-v1", "compared": 248, "complete": false}'),
+             f'count: ledger record 36 is a green pass verdict that cannot have commands {unfinished}'),
         Case('batch-verify', 'missing-stage', 'run-canary: C6 has no accepted green commit'),
         Case('batch-verify', 'empty-ledger', 'run-canary: C1 has no accepted red commit'),
         Case('batch-verify', 'missing-ledger', 'run-canary: cannot read the ledger: '
