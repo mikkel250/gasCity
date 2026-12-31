@@ -57,12 +57,13 @@ Three rules are deliberate, fail-closed choices beyond the original plan:
 - **Catalog:** the spec has the approved bytes. All Catalog rules apply as they do without the flag.
 - **`stockroom`:** the base's `go.mod` is byte for byte that of [`benchmark/stockroom`](../../benchmark/README.md), the base is neither Catalog's seed commit nor its seed files, and the spec never says "catalog".
 
-Everything else is refused. For the last rule, preflight decodes HTML entities, folds case, accents and compatibility forms, and searches the letters and digits alone, once with tags and once without. So "pre-catalogue" and "cat a log" are refused too; write the spec without them. It misses a word that a link target, an image or a letter of another alphabet splits. The rules guard against an operator's mistake: a program that copies `stockroom`'s `go.mod` passes them. Run the full title scan on the host, by running preflight without the flag, before a plan enters the factory.
+Everything else is refused. For the last rule, preflight decodes HTML entities, folds case, accents and compatibility forms, and searches the letters and digits alone. Between two letters of the word it also skips any text from a `<` to any later `>`, since a quoted attribute or a comment may hold a `>`. So "pre-catalogue" and "cat a log" are refused too; write the spec without them. It misses a word that a link target, an image or a letter of another alphabet splits. The rules guard against an operator's mistake: a program that copies `stockroom`'s `go.mod` passes them. Run the full title scan on the host, by running preflight without the flag, before a plan enters the factory.
 
 A `stockroom` plan keeps the bead rules of a Catalog plan (one new test file, one red test, and the shapes under [Accepted limits](../bead_judge/README.md#accepted-limits)), except that:
 
-- it has 1 to 6 beads, or the bounds you pass;
+- it has 1 to 6 beads. You may pass narrower bounds; `--max-beads` over 6 is refused, because the judge would refuse such a plan;
 - a Go file goes in a directory where the base already has Go code that every build includes, so a plan can't add a package;
+- every missing symbol is in the package of the bead's test file;
 - `cli_changes` is empty, because the judge compares a fixed set of commands and couldn't check a change to them.
 
 In run mode the spec is read once. It must be a regular file of at most 64 KiB, not a link or a FIFO. No approvals file may grant a protected path.

@@ -5,6 +5,7 @@ these tests only: infra/bead_judge must not contain or read them. The stockroom 
 solutions in benchmark/dev, with tests written from the criteria of each plan.
 """
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import inspect
@@ -214,6 +215,20 @@ class JudgeCase(unittest.TestCase):
 
     def reference(self, bead, path):
         return self.repo.read(CHAIN.beads[bead][2], path).decode()
+
+
+@contextlib.contextmanager
+def time_limit(seconds):
+    """Fail, instead of waiting, when this process blocks: for example when it opens a FIFO that nobody writes."""
+    def stop(_signum, _frame):
+        raise AssertionError(f'still running after {seconds} seconds')
+    previous = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def edit(source, old, new):
@@ -1848,9 +1863,9 @@ class Stockroom(JudgeCase):
         spec.write_bytes(content)
         with mock.patch.object(bead_judge.preflight, 'read_spec', read_and_replace):
             self.assertEqual(self.judge('red', red, spec=spec)['check'], 'red:pass')
-        started = time.monotonic()
-        self.infrastructure(self.judge('red', red, spec=spec), 'input:spec', 'not a regular file')
-        self.assertLess(time.monotonic() - started, 60)
+        with time_limit(60):
+            verdict = self.judge('red', red, spec=spec)
+        self.infrastructure(verdict, 'input:spec', 'not a regular file')
         spec.unlink()
         self.infrastructure(self.judge('red', red, spec=spec), 'input:spec', 'No such file')
         spec.symlink_to(self.d1.spec)
@@ -2107,6 +2122,7 @@ class PinnedImage(JudgeCase):
     def test_stockroom_chains_pass_without_a_markdown_package(self):
         found = subprocess.run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', '/usr/bin/python3',
                                 IMAGE, '-Ic', 'import markdown_it'], capture_output=True, text=True, check=False)
+        self.assertEqual(found.returncode, 1, found)
         self.assertIn("No module named 'markdown_it'", found.stderr)
         temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for task in ('D1', 'D7'):

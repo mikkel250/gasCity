@@ -50,12 +50,13 @@ class PlannerSchema2Tests(unittest.TestCase):
         path.write_text(json.dumps(body), encoding='utf-8')
         return path
 
-    def run_plan(self, draft, *args, script='preflight.py', checkout=None, include_spec=True, env=None):
+    def run_plan(self, draft, *args, script='preflight.py', checkout=None, include_spec=True, env=None, timeout=None):
         self.plan.write_text(json.dumps(draft), encoding='utf-8')
         spec_args = ['--spec', str(self.spec)] if include_spec else []
         return subprocess.run(
             [sys.executable, '-B', str(PLANNER / script), '--checkout', str(checkout or self.checkout),
              *spec_args, *args, str(self.plan)], capture_output=True, text=True, check=False, env=env,
+            timeout=timeout,
         )
 
     def accept(self, draft, *args, **kwargs):
@@ -1501,10 +1502,12 @@ class PlannerSchema2Tests(unittest.TestCase):
         for text in ('Catalog', 'the CATALOG program', 'pre-catalogue', '**Cata**log', 'Cat_a_log', 'cat a log', 'Cata\nlog',
                      '&#67;atalog', '&#x63;atalog', '\uff23atalog', 'Cat\u200balog', 'Cat\u00adalog', 'C\u00e1talog', 'Ca\u0301talog',
                      'Cat<b>al</b>og', 'Cat<br>alog', 'Cat<!-- x -->alog', '&lt;b&gt;Cat&lt;/b&gt;alog', '[Catalog](x)',
+                     'Cat<span title="2 > 1">alog</span>', "Cat<i title='a>b>c'>alog", 'Cat<!-- a > b -->alog', 'Cat<a <b> c>alog',
                      '1 < 2, Catalog and 3 > 2', '<catalog>', '```\ncatalog\n```', '<!-- catalog -->'):
             with self.subTest(text):
                 self.assertTrue(preflight.mentions_catalog(text.encode('utf-8')))
-        for text in ('', 'Catalyst log', 'cat the log', 'catlog', 'A log of cats', 'Data < log > file'):
+        for text in ('', 'Catalyst log', 'cat the log', 'catlog', 'A log of cats', 'Data < log > file', 'cat <b>the</b> log',
+                     'cat 1 > alog', 'cat > 1 < alog'):
             with self.subTest(text):
                 self.assertFalse(preflight.mentions_catalog(text.encode('utf-8')))
         for number in range(1, 11):
@@ -1527,6 +1530,7 @@ class PlannerSchema2Tests(unittest.TestCase):
             (self.stockroom / directory).mkdir()
             (self.stockroom / directory / 'a.go').write_text(source, encoding='utf-8')
         (self.stockroom / 'mixed' / 'b.go').write_text('package other\n', encoding='utf-8')
+        in_test_package = {'test_files': ['internal/render/more_test.go']}
         for name, fields, reason in (
             ('no-test-file', {'test_files': []}, 'B1: stockroom requires exactly one new test file'),
             ('two-test-files', {'test_files': ['internal/cli/a_test.go', 'internal/cli/b_test.go']},
@@ -1545,6 +1549,17 @@ class PlannerSchema2Tests(unittest.TestCase):
             ('directory-with-two-packages', {'files': files('mixed/more.go')}, f"{outside}'mixed/more.go'"),
             ('missing-symbol-in-a-new-package', produce('internal/more/more.go', 'func More() int', ['More']),
              "B1: red.missing_symbols names a symbol of package 'internal/more', which has no Go file before this bead"),
+            ('unexported-missing-symbol-of-another-package', produce('internal/render/more.go', 'func more() int', ['more']),
+             "B1: red.missing_symbols names 'more' of package 'internal/render', but the test file is 'internal/cli/nonzero_test.go'"),
+            ('exported-missing-symbol-of-another-package', produce('internal/render/more.go', 'func More() int', ['More']),
+             "B1: red.missing_symbols names 'More' of package 'internal/render'"),
+            ('missing-symbols-of-two-packages', {**produce('internal/render/more.go', 'func More() int', ['More', 'Less']),
+                                                 'files': files('internal/render/more.go', 'internal/cli/less.go'),
+                                                 'produces': [{'package': 'internal/render', 'declaration': 'func More() int'},
+                                                              {'package': 'internal/cli', 'declaration': 'func Less() int'}]},
+             "B1: red.missing_symbols names 'More' of package 'internal/render'"),
+            ('missing-symbol-of-main', {**produce('main.go', 'func more() int', ['more']), 'files': files('main.go')},
+             "B1: red.missing_symbols names 'more' of package '.'"),
             ('file-go-ignores', {'files': files('internal/cli/_more.go')}, 'B1: Go ignores a file whose name begins with'),
             ('accent-in-a-path', {'files': files('internal/cli/caf\u00e9.go')},
              'is not printable ASCII without spaces, as a stockroom path, test name or produced name must be'),
@@ -1567,12 +1582,34 @@ class PlannerSchema2Tests(unittest.TestCase):
         second['test_files'] = ['internal/render/more_test.go']
         self.accept(shared, '--run-mode', checkout=self.stockroom)
         for name, fields in (
-            ('new-file-in-a-package-of-the-base', produce('internal/render/more.go', 'func More() int', ['More'])),
+            ('new-file-in-a-package-of-the-base', {**produce('internal/render/more.go', 'func More() int', ['More']), **in_test_package}),
+            ('unexported-missing-symbol-of-the-tested-package', {**produce('internal/render/more.go', 'func more() int', ['more']),
+                                                                 **in_test_package}),
+            ('missing-symbol-of-the-tested-main', {**produce('main.go', 'func more() int', ['more']), 'test_files': ['main_test.go']}),
+            ('new-symbol-of-another-package-that-is-not-missing', produce('internal/render/more.go', 'func More() int')),
             ('root-package', {'files': files('main.go'), 'test_files': ['main_test.go']}),
             ('file-that-is-not-go', {'files': files('internal/cli/args.go', 'internal/cli/cli.go', 'docs/notes.md')}),
         ):
             with self.subTest(name):
                 self.accept(self.stockroom_draft(**fields), '--run-mode', checkout=self.stockroom)
+
+    def test_stockroom_bead_limits_never_exceed_the_judges(self):
+        # The judge passes no limits, so a plan accepted under wider ones would have every commit refused.
+        self.make_stockroom()
+        draft = self.stockroom_draft()
+        first = draft['beads'][0]
+        draft['beads'] = [{**copy.deepcopy(first), 'id': f'B{number}', 'needs': [f'B{number - 1}'] if number > 1 else [],
+                           'test_files': [f'internal/cli/more{number}_test.go'],
+                           'red': {'tests': [f'TestMore{number}'], 'missing_symbols': []}} for number in range(1, 8)]
+        limits = 'invalid bead limits (stockroom limits must stay within 1 to 6)'
+        self.reject(draft, 'ready plan requires 1 to 6 beads', args=('--run-mode',), checkout=self.stockroom)
+        for bounds in (('--max-beads', '7'), ('--min-beads', '7', '--max-beads', '8')):
+            self.reject(draft, limits, args=('--run-mode', *bounds), checkout=self.stockroom)
+        self.accept(draft, '--max-beads', '7', checkout=self.stockroom)
+        draft['beads'].pop()
+        self.accept(draft, '--run-mode', checkout=self.stockroom)
+        self.accept(draft, '--run-mode', '--max-beads', '6', checkout=self.stockroom)
+        self.reject(draft, 'ready plan requires 1 to 5 beads', args=('--run-mode', '--max-beads', '5'), checkout=self.stockroom)
 
     def test_stockroom_gets_no_protected_path_grant(self):
         self.make_stockroom()
@@ -1598,7 +1635,8 @@ class PlannerSchema2Tests(unittest.TestCase):
         self.spec.unlink()
         os.mkfifo(self.spec)
         for script, args in (('preflight.py', ()), ('render_packs.py', ('--output', str(output)))):
-            self.reject(draft, 'the spec is not a regular file', args=('--run-mode', *args), script=script, checkout=self.stockroom)
+            self.reject(draft, 'the spec is not a regular file', args=('--run-mode', *args), script=script, checkout=self.stockroom,
+                        timeout=60)  # Without the guard the script waits for a writer.
         self.spec.unlink()
         target = self.work / 'target.md'
         target.write_bytes(content)

@@ -421,11 +421,24 @@ def mentions_catalog(spec):
     """Return whether the spec says "catalog", ignoring case, markup and every character but letters and digits.
 
     This needs no Markdown parser, which the image that judges commits lacks. It also refuses the word split by
-    spaces, or across two words. It misses a word that a link target, an image or a letter of another alphabet splits.
+    spaces, or across two words. Between two letters it skips any text from a "<" to any later ">", because a quoted
+    attribute or a comment may hold a ">". It misses a word that a link target, an image or a letter of another
+    alphabet splits.
     """
     source = unicodedata.normalize('NFKD', unicodedata.normalize('NFKD', html.unescape(spec.decode('utf-8'))).casefold())
-    # With the tags as well, because text between two unrelated angle brackets looks like one.
-    return any('catalog' in ''.join(filter(str.isalnum, text)) for text in (source, re.sub(r'<[^<>]*>', '', source)))
+    word = 'catalog'
+    # How many letters of the word may precede this character, and how many may precede a tag that is still open.
+    found, before_tag = {0}, set()
+    for char in source:
+        if char == '<':
+            before_tag |= found
+        elif char == '>':
+            found |= before_tag
+        elif char.isalnum():
+            found = {0} | {count + 1 for count in found if word[count] == char}
+            if len(word) in found:
+                return True
+    return False
 
 
 def run_target(spec, base_commit, checkout):
@@ -536,17 +549,17 @@ def check_later_options(ordered):
             f'outside a longer quoted list such as ["--flag", "X"]. {detail}')
 
 
-def judge_refusal(bead, target, in_base, sourceless, produced, new_symbols, test_names, built):
+def judge_refusal(bead, target, in_base, sourceless, missing_in, produced, new_symbols, test_names, built):
     """Return why the bead judge could not judge this bead fairly, or None.
 
     Every plan shape the judge refuses is listed here and nowhere else. The judge reads the list
     through preflight_schema2, so it refuses no shape that preflight accepts. It judges only Catalog and
     stockroom plans, and every rule after the first two is for those. target is CATALOG, STOCKROOM or None.
     in_base holds (symbol, path) for each produced symbol the base declares, and sourceless the
-    packages of this bead's missing symbols that have no Go file before the bead. produced holds
-    the parser's finding for each item of produces, and new_symbols the produced names the base lacks.
-    test_names holds the planned test names of every bead, and built the base directories whose Go code
-    every build includes.
+    packages of this bead's missing symbols that have no Go file before the bead. missing_in holds
+    (symbol, package) for each of its missing symbols. produced holds the parser's finding for each item
+    of produces, and new_symbols the produced names the base lacks. test_names holds the planned test
+    names of every bead, and built the base directories whose Go code every build includes.
     """
     if len(bead['cli_changes']) > 1:
         # At red every declared list is still unimplemented, so a test of one list hides a
@@ -566,6 +579,13 @@ def judge_refusal(bead, target, in_base, sourceless, produced, new_symbols, test
         # the missing name, so no test could pass red.
         return (f'red.missing_symbols names a symbol of package {min(sourceless)!r}, which has no Go file before '
                 'this bead; create the package in an earlier bead')
+    if target == STOCKROOM and (elsewhere := sorted(
+            item for item in missing_in if Path(item[1]) != Path(bead['test_files'][0]).parent)):
+        # From another package a test can't name an unexported symbol or import main, and a good test of its own
+        # package need not name an exported one. Red refuses the test either way, whoever's fault it is.
+        symbol, package = elsewhere[0]
+        return (f'red.missing_symbols names {symbol!r} of package {package!r}, but the test file is '
+                f'{bead["test_files"][0]!r}; put the test in the package of its missing symbols')
     if in_base:
         # The accepted tests call it as declared and no worker may change them, so a new shape
         # can never build. Red has nothing to stub either way.
@@ -896,7 +916,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, target=Non
         writable = {entry['path'] for entry in bead['files']}
         go_directories = {Path(path).parent.as_posix() for path in writable
                           if path.endswith('.go') and go_filename_is_portable(Path(path).name)}
-        produced_symbols, new_symbols, in_base, sourceless = set(), set(), [], set()
+        produced_symbols, new_symbols, in_base, sourceless, missing_in = set(), set(), [], set(), set()
         for item in bead['produces']:
             package = item['package']
             sourced = any(  # A Go file that every platform builds, in the base or from an ancestor.
@@ -919,8 +939,10 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, target=Non
                     in_base.append((symbol, path))
                 if key not in base_declarations:
                     new_symbols.add(symbol)
-                    if symbol in bead['red']['missing_symbols'] and not sourced:
-                        sourceless.add(package)
+                    if symbol in bead['red']['missing_symbols']:
+                        missing_in.add((symbol, package))
+                        if not sourced:
+                            sourceless.add(package)
                 symbol_producers[key] = bead_id
                 produced_symbols.add(symbol)
         for symbol in bead['red']['missing_symbols']:
@@ -929,7 +951,7 @@ def check_interfaces(beads, ancestors, checkout, created, parse=None, target=Non
             if symbol not in new_symbols:
                 raise ValueError(f'{bead_id}: red.missing_symbols names {symbol!r}, which already exists in base')
         produced = [parsed['declaration', item['declaration']] for item in bead['produces']]
-        if reason := judge_refusal(bead, target, in_base, sourceless, produced, new_symbols, test_names, built):
+        if reason := judge_refusal(bead, target, in_base, sourceless, missing_in, produced, new_symbols, test_names, built):
             raise ValueError(f'{bead_id}: {reason}')
         for consumed in bead['consumes']:
             parent = consumed['from']
@@ -1024,6 +1046,9 @@ def preflight_schema2(draft, checkout, spec, *, plan_sha256, min_beads=None, max
         target = CATALOG if catalog else None
     catalog = target == CATALOG
     min_beads, max_beads = bead_limits(catalog, min_beads, max_beads)
+    if target == STOCKROOM and max_beads > (most := bead_limits(False)[1]):
+        # The bead judge applies the default limits, so it would refuse every commit of a longer plan.
+        raise ValueError(f'invalid bead limits (stockroom limits must stay within 1 to {most})')
     grants_body = parse_approvals(approvals, plan_sha256)
     if target and grants_body:
         raise ValueError(f'{target} does not allow protected path approvals')
