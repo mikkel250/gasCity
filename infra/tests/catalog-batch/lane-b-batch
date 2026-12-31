@@ -1513,6 +1513,9 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
             told = json.dumps([prompt, row['title'], row['description'], pack]).lower()
             require('catalog' not in told and 'package main' not in told,
                     f'the {role} was told of Catalog or `package main`: {row}')
+            # `gc bd show` names the formula, which keeps its name for every program.
+            require('catalog' not in row['shown'].lower().replace('catalog-batch-1', ''),
+                    f'the bead shows the {role} more of Catalog than the name of the formula: {row["shown"]}')
 
     def stockroom_case(self, image):
         """One D1 run, in the order of "Factory runs" in benchmark/README.md. Returns its receipt."""

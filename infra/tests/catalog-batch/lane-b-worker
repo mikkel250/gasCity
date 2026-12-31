@@ -176,7 +176,8 @@ def main():
     if (CONTROL / 'keep-received').exists():
         named = re.search(r'/factory/pilot-runs/\S+\.json', source['description'])
         record('received', key=key, prompt=args[-1], context=context, title=source['title'],
-               description=source['description'], pack=json.loads(Path(named[0]).read_text()) if named else None)
+               description=source['description'], shown=gc('bd', 'show', name),
+               pack=json.loads(Path(named[0]).read_text()) if named else None)
     if action == 'hang':  # Until the guard's wall-time limit or Gas City stops it.
         (tree / 'half-written.go').write_text('package main\n')
         while True:
