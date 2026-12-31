@@ -1528,12 +1528,18 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         self.script(expected['script'])
 
         task = self.benchmark_run('approve', D1)
-        for name in ('seed.bundle', 'spec.md', 'plan.json'):
-            subprocess.run(['docker', 'exec', '-i', self.container, 'sh', '-c', 'cat > "/tmp/$1"', '_', name], check=True,
-                           input=(Path(task['directory']) / name).read_bytes(), capture_output=True, timeout=60)
-        status, run, err = self.pilot_run('prepare', '--plan', '/tmp/plan.json', '--spec', '/tmp/spec.md',
-                                          '--seed', '/tmp/seed.bundle')
+        # As "Run a stockroom task" in the runbook says: a private directory, which prepare removes.
+        upload = self.x('sh', '-c', 'mkdir -p /factory/pilot-runs && mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
+        for name in ('plan.json', 'spec.md', 'seed.bundle'):
+            subprocess.run(['docker', 'exec', '-i', self.container, 'sh', '-c', 'cat > "$1"', '_', f'{upload}/{name}'],
+                           input=(Path(task['directory']) / name).read_bytes(), check=True, capture_output=True, timeout=60)
+        status, run, err = self.pilot_run('prepare', '--plan', f'{upload}/plan.json', '--spec', f'{upload}/spec.md',
+                                          '--seed', f'{upload}/seed.bundle')
         require(status == 0, f'prepare failed: {err}')
+        left = self.x('ls', '-A', '/factory/pilot-runs').split()
+        require(run in left and not any(name.startswith('.') for name in left)
+                and self.x('cat', '/factory/pilot-runs/seed.claim') == task['base'],
+                f'prepare left the upload behind, or the volume is not bound to the seed: {left}')
         self.use_run(run)
         approval = self.benchmark_run('approve', D1, '--project', self.project, '--run', run, '--wall-limit', 3300)
         started = self.docker('inspect', '--format', '{{.State.StartedAt}}', self.container)
