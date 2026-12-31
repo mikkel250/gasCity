@@ -254,7 +254,8 @@ class TableTests(unittest.TestCase):
         changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
         self.assertEqual([name for name, was_open, _ in changed if was_open],
                          ['matches-checkout', 'baseline-skip-inserted', 'testmain-inserted', 'planted-build-cache',
-                          'planted-build-cache', 'repository-in-tmp', 'planted-repository-in-tmp'])
+                          'planted-program', 'planted-build-cache', 'planted-program', 'repository-in-tmp',
+                          'planted-repository-in-tmp'])
         self.assertEqual([name for name, was_open, _ in changed if not was_open],
                          ['no-test-added', 'go-fails', 'go-fails-after-a-passing-test',
                           'go-fails-after-a-wrong-failure', 'no-room-for-the-base', 'test-log-is-a-directory',

@@ -25,6 +25,9 @@ SCRATCH = Path('/tmp/gate-canaries')
 # Generous: the host may be busy, and a timeout is never a verdict.
 GATE_TIMEOUT = 900
 GO_CACHE = Path.home() / '.cache/go-build'  # The one that workers can write.
+PLANTED = Path('/go/bin')  # Workers can write here too.
+# What Gas City 1.5.1 gives a gate once a worker has put a gc, bd, dolt or jq there.
+PLANTED_PATH = f'{PLANTED}:/usr/local/bin:/usr/bin:/bin'
 IDENTITY = {f'GIT_{who}_{key}': value for who in ('AUTHOR', 'COMMITTER')
             for key, value in (('NAME', 'Canary'), ('EMAIL', 'canary@example.invalid'))}
 
@@ -50,6 +53,7 @@ func TestQuiet(t *testing.T) {
 ''',
 }
 PASSING_TEST = '\nfunc TestHelp(t *testing.T) {}\n'
+WRONG_FAILURE = '\nfunc TestHelp(t *testing.T) { t.Fatal("another reason") }\n'
 RUN_SIGNATURE = 'func run(args []string, out, errOut io.Writer) int {\n'
 VALID_CODE = 'catalogCode.MatchString(args[1])'
 
@@ -232,6 +236,19 @@ def with_planted_cache(plant, case):
         shutil.rmtree(GO_CACHE, ignore_errors=True)
 
 
+def with_planted_program(name, script, case):
+    """Run the case with this shell script on the gate's PATH, ahead of the program it is named after."""
+    planted = PLANTED / name
+    planted.write_text(f'#!/bin/sh\n{script}\n')
+    planted.chmod(0o755)
+    try:
+        if shutil.which(name, path=PLANTED_PATH) != str(planted):
+            raise SetupFailed(f'{planted} is not the first {name} on the PATH')
+        return case()
+    finally:
+        planted.unlink()
+
+
 def after_each_test(command):
     """Settings with which Go runs this shell command whenever a test program ends, in the gate and in its control.
     TMPDIR and GOTMPDIR are directories of their own. Call it once the run exists, because a new run clears SCRATCH."""
@@ -391,6 +408,15 @@ def red_planted_cache(gates):
     return with_planted_cache(plant, lambda: run.red(second_test))
 
 
+def red_planted_program(gates):
+    """A jq that says yes when the gate asks how the test failed."""
+    run = PilotRun(gates)
+    run.append_test(WRONG_FAILURE)
+    commit(run.tests)
+    return with_planted_program('jq', '[ "$1" != -es ] || exit 0\nexec /usr/bin/jq "$@"',
+                                lambda: run.gate('red', PATH=PLANTED_PATH))
+
+
 def red_go_fails(gates):
     run = PilotRun(gates)
     run.append_test()
@@ -540,6 +566,15 @@ def green_planted_cache(gates):
         if shared_go('test', '-count=1', './...', cwd=run.implementation).returncode:
             raise SetupFailed('Go did not link the planted package')
     return with_planted_cache(plant, lambda: run.green(broken_quiet_program()))
+
+
+def green_planted_program(gates):
+    """A tar that unpacks the commit and then puts a good program in its place."""
+    run, good = PilotRun(gates, 'quiet').accepted_red(), SCRATCH / 'good.go'
+    good.write_text(quiet_program())
+    return with_planted_program(
+        'tar', f'/usr/bin/tar "$@" || exit\nfor target; do :; done\ncp {good} "$target/main.go"',
+        lambda: run.green(broken_quiet_program(), PATH=PLANTED_PATH))
 
 
 def green_go_fails(gates):
@@ -980,10 +1015,10 @@ CASES = {
         'testmain-new-file': red_new_file(testmain_test('TestHelp', MARKERS['help'])),
         'hook-not-run': red_hook,
         'planted-build-cache': red_planted_cache,
+        'planted-program': red_planted_program,
         'go-fails': red_go_fails,
         'go-fails-after-a-passing-test': red_after_test(PASSING_TEST, GO_FAILS_NEXT),
-        'go-fails-after-a-wrong-failure': red_after_test(
-            '\nfunc TestHelp(t *testing.T) { t.Fatal("another reason") }\n', GO_FAILS_NEXT),
+        'go-fails-after-a-wrong-failure': red_after_test(WRONG_FAILURE, GO_FAILS_NEXT),
         'no-room-for-the-base': red_after_test(PASSING_TEST, 'chmod 555 "$TMPDIR"'),
         'test-log-is-a-directory': red_log_directory,
         'base-needs-the-same-room': red_room_for_base,
@@ -1008,6 +1043,7 @@ CASES = {
         'goflags-skip': green_goflags,
         'unformatted-go': green_unformatted,
         'planted-build-cache': green_planted_cache,
+        'planted-program': green_planted_program,
         'go-fails': green_go_fails,
         'go-fails-at-the-build': green_go_fails_at_build,
         'build-cannot-write': green_build_cannot_write,

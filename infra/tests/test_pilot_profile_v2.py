@@ -849,10 +849,13 @@ esac
                          {tool: f'/usr/local/go/bin/{tool}' for tool in ('go', 'gofmt')})
         self.assertEqual(list((staged / 'factory/city-template').rglob('agent.toml')), [])
 
-    def test_a_commit_from_before_the_go_links_is_refused_before_the_build(self):
-        done, calls, _ = self.build('test:tag', '8d10bbdb380e5dfe36f2b74814487f7aad15f00c5b79ae33f7cf7ef03cb456ef')
-        self.assertEqual((done.returncode, 'build' in calls), (1, False), done.stderr)  # The build would move the tag.
-        self.assertIn('predates the go links', done.stderr)
+    def test_a_commit_from_before_the_go_links_or_the_fixed_path_is_refused_before_the_build(self):
+        for commit, reason in (('8d10bbdb380e5dfe36f2b74814487f7aad15f00c5b79ae33f7cf7ef03cb456ef', 'the go links'),
+                               ('8a36ef133745de9d1aa6909b936397731135a5998f52c0c59a2c55376ba62214', 'the fixed PATH')):
+            with self.subTest(commit=commit):
+                done, calls, _ = self.build('test:tag', commit)
+                self.assertEqual((done.returncode, 'build' in calls), (1, False), done.stderr)  # It would move the tag.
+                self.assertIn(f'predates {reason}', done.stderr)
 
     def test_an_auto_build_installs_the_auto_profile(self):
         done, calls, staged = self.build('--auto', 'test:tag')

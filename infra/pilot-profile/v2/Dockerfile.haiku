@@ -8,6 +8,9 @@ COPY claude/ /opt/claude/
 # Links to go and gofmt. The worker CLIs run commands in a login shell, where /etc/profile replaces
 # PATH and drops /usr/local/go/bin.
 COPY bin/ /usr/local/bin/
+# The base image's PATH without /go/bin, which workers can write to. Docker finds the start command and pilot-run on it,
+# and Gas City its own tools.
+ENV PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # The CLI must not replace itself, and no settings file may raise the effort the profile pins:
 # Claude Code ranks this variable above --effort and its settings.
 ENV DISABLE_AUTOUPDATER=1 CLAUDE_CODE_EFFORT_LEVEL=low
