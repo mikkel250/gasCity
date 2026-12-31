@@ -1,6 +1,6 @@
 # Bead judge
 
-`judge.py` decides whether one red (test) or green (implementation) commit is acceptable for a bead in an accepted plan for Catalog or `stockroom`, the [benchmark's program](../../benchmark/README.md). It runs in the factory, called by the batch gate, and on the host. It does no locking, retries or record keeping. Today's callers pass no `--spec`, so they can judge only Catalog plans.
+`judge.py` decides whether one red (test) or green (implementation) commit is acceptable for a bead in an accepted plan for Catalog or `stockroom`, the [benchmark's program](../../benchmark/README.md). It runs in the factory, called by the batch gate, and on the host. It does no locking, retries or record keeping. The batch gate and `pilot-run verify` pass the run's own spec. Lineage passes none yet, so it can judge only Catalog plans.
 
 ```sh
 python3 -I infra/bead_judge/judge.py --git-dir /factory/pilot/.git --plan plan.json \

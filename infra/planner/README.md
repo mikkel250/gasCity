@@ -52,7 +52,7 @@ Three rules are deliberate, fail-closed choices beyond the original plan:
 
 ### Run mode
 
-`--run-mode` accepts only a plan that a factory run may build. The bead judge always uses it. It works for `preflight.py`, `render_packs.py` and `commit_packs.py`, and callers in Python pass `run_mode=True` to `preflight_schema2`. Without it, every check is as described above. A run may change one of two programs, which `run_target` picks from the spec and the base:
+`--run-mode` accepts only a plan that a factory run may build. The bead judge and `pilot-run prepare` always use it. It works for `preflight.py`, `render_packs.py` and `commit_packs.py`, and callers in Python pass `run_mode=True` to `preflight_schema2`. Without it, every check is as described above. A run may change one of two programs, which `run_target` picks from the spec and the base:
 
 - **Catalog:** the spec has the approved bytes. All Catalog rules apply as they do without the flag.
 - **`stockroom`:** the base's `go.mod` is byte for byte that of [`benchmark/stockroom`](../../benchmark/README.md), the base is neither Catalog's seed commit nor its seed files, and the spec never says "catalog".
