@@ -33,7 +33,7 @@ All are stopped, with their volumes kept. To go back to one, follow [the batch i
 
 | Project | Profile | Image |
 | --- | --- | --- |
-| `gascity-factory-luna-v2` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) ([record](docs/evidence/2026-12-29-phase-1b-live-batches.md)) | `sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb` (`gascity-factory-batch:luna-pilot-v1`) |
+| `gascity-factory-luna-v2` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) ([record](docs/evidence/2026-12-29-phase-1b-live-batches.md)) | `sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb` (`gascity-factory-batch:luna-pilot-v1`), built from `f639302`. It lacks [#121](https://github.com/mikkel250/gasCity/pull/121)'s test-author prompt and the later implementer prompt. For new Luna runs, build and qualify a new `--luna` image on fresh volumes |
 | `gascity-factory-auto-v2` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-30-auto-batches.md)) | `sha256:508244620f0f6f57dac1ce5c1e520a530194d3fdd429e82dddd7977ebe005681` (`gascity-factory-batch:auto-pilot-v1-auto-v2`) |
 | `gascity-factory-luna-v1` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) | `sha256:131534231038cf3ac0e1f2fda3f6b167b569591b4e44c5b61c36bba17d673ae5`; its workers can't find `go` in a login shell |
 | `gascity-factory-auto-v1` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-29-auto-factory-install.md)) | `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0` (`gascity-factory-batch:auto-pilot-v1`) |
