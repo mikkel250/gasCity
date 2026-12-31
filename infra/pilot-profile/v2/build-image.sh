@@ -17,6 +17,8 @@ set -euo pipefail
 
 base=gascity-factory-option-c:composer-pilot-v1
 base_id=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
+# Without /go/bin, the base image's first entry, where workers can write.
+fixed_path=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf 'build-image: %s\n' "$*" >&2; exit 1; }
 
 profile=composer-pilot-v2 claude_image=''
@@ -127,9 +129,11 @@ fi
    $(find "$context/factory/bead_judge" "$context/factory/planner" -type f | wc -l) ]] ||
     fail "a file of the judging module was not staged"
 
-# Checked before the build, which moves the tag: an older commit's recipe doesn't add the links.
+# Checked before the build, which moves the tag: an older commit's recipe doesn't add the links or set the PATH.
 grep -Fxq 'COPY bin/ /usr/local/bin/' "$v2/$dockerfile" ||
     fail "commit $commit predates the go links; build it with its own build-image.sh"
+grep -Fxq "ENV PATH=$fixed_path" "$v2/$dockerfile" ||
+    fail "commit $commit predates the fixed PATH; its image would run programs that workers plant in /go/bin"
 cp "$v2/$dockerfile" "$context/Dockerfile"
 rm -rf "$context/source"
 cd "$context"
@@ -158,11 +162,12 @@ docker run --rm -i --network none --entrypoint sh "$tag" -ec '
         test "$(stat -c "%u %g" "/usr/local/bin/$tool")" = "0 0"
     done
     test ! -e "profiles/$1.json"
+    test "$PATH" = "$2"
     # Only the Haiku image holds the Claude CLI, its guard name and its effort.
     if [ "$1" = haiku-pilot-v1 ]; then
         test "$CLAUDE_CODE_EFFORT_LEVEL" = low && test "$DISABLE_AUTOUPDATER" = 1
     else
         test ! -e /opt/claude && test ! -e pilot-workflow/claude-guard && test -z "${CLAUDE_CODE_EFFORT_LEVEL+set}"
     fi
-' _ "$profile" < installed.sha256 || fail "the image does not hold the staged files and links"
+' _ "$profile" "$fixed_path" < installed.sha256 || fail "the image does not hold the staged files, links and PATH"
 docker image inspect --format '{{.Id}}' "$tag"

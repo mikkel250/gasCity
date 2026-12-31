@@ -10,6 +10,7 @@ installed-login, for the Haiku image only, starts a disposable factory with the 
 The installed-stockroom-* cases take one benchmark task through infra/operator/benchmark-run, from its approval on.
 """
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 import hashlib
 import gzip
@@ -171,6 +172,9 @@ while True:
             command = (process / 'cmdline').read_bytes().split(b'\\0')
             if process.name in seen or b'/opt/factory/pilot-workflow/check' not in command:
                 continue
+            parent = (process / 'stat').read_text().rpartition(')')[2].split()[1]
+            if (Path('/proc') / parent / 'cmdline').read_bytes().split(b'\\0') == command:
+                continue  # A subshell of the gate.
             entries = os.fsdecode((process / 'environ').read_bytes()).split('\\0')
             given = dict(entry.split('=', 1) for entry in entries if entry)
         except (PermissionError, FileNotFoundError, ProcessLookupError):
@@ -182,8 +186,8 @@ while True:
                 print(json.dumps(gate), file=out)
     time.sleep(0.02)
 '''
-# Where a worker can put a program: the base image's /go/bin, and what a login shell adds if it is there.
-PLANTED_IN = ('/go/bin', '/home/factory/bin', '/home/factory/.local/bin')
+# Where a worker can put a program: the base image's /go/bin, and what a Claude worker's hooks or a login shell add.
+PLANTED_IN = ('/go/bin', '/home/factory/go/bin', '/home/factory/bin', '/home/factory/.local/bin')
 PLANTED = ('sh', 'pilot-run', 'python3', 'bd', 'gc', 'dolt', 'jq', 'git', 'tar')
 
 
@@ -1584,12 +1588,18 @@ class Rehearsal:
         status, out, err = self.pilot_run('status', run)
         require(status == 0 and 'reported blocked' not in out, f'status shows a block that no worker reported: {out!r}')
 
+    def nothing_writable(self):
+        programs, *writable = self.x('/usr/bin/python3', '-I', '-c', FIND_WRITABLE).splitlines()
+        require(int(programs) > 100 and not writable, f'workers can write to what is on a PATH: {writable}')
+
     def case_installed_planted(self, image):
         """No program that a worker leaves behind stands in for one of the factory's, on its two volumes."""
         self.scratch = self.work / self.name
         self.scratch.mkdir()
         claude = self.profile == 'haiku-pilot-v1'
-        self.start_factory(image, CLAUDE_SINGLE_BEAD_WORKER if claude else SINGLE_BEAD_WORKER)
+        self.create_factory(image)
+        self.nothing_writable()  # The image's own programs, before the stand-in for its CLI.
+        self.replace_cli(CLAUDE_SINGLE_BEAD_WORKER if claude else SINGLE_BEAD_WORKER)
         if claude:
             self.docker('exec', '--user', 'root', self.container, 'mkdir', '-p', '/opt/guard-fixtures')
             self.docker('cp', str(SINGLE_BEAD_WORKER), f'{self.container}:/opt/guard-fixtures/')
@@ -1600,19 +1610,20 @@ class Rehearsal:
                 real=$(PATH=/usr/local/bin:/usr/bin:/bin command -v "$name")
                 for directory in $directories; do
                     mkdir -p "$directory"
-                    printf '#!/bin/sh\\n[ "$%s" ] || echo "$0" >> /tmp/lane-b/planted\\nexec %s "$@"\\n' \\
+                    printf '#!/bin/sh\\n[ "$%s" ] || echo "$0" >> /tmp/lane-b/planted || exit 97\\nexec %s "$@"\\n' \\
                         "$hook" "$real" > "$directory/$name"
                     chmod 755 "$directory/$name"
                 done
             done''', '_', ' '.join(PLANTED_IN), WORKER_HOOK, *PLANTED)
         # Once on a PATH, they do record it.
         self.x('/bin/sh', '-ec', '''for directory in $1; do PATH=$directory:$PATH; jq --version; done
-            test "$(grep -c '/jq$' /tmp/lane-b/planted)" = 3; sed -i '/[/]jq$/d' /tmp/lane-b/planted''',
+            test "$(grep -c '/jq$' /tmp/lane-b/planted)" = 4; sed -i '/[/]jq$/d' /tmp/lane-b/planted''',
                '_', ' '.join(PLANTED_IN))
 
         def none_ran(when):
-            ran = self.x('/bin/sh', '-c', 'sort /tmp/lane-b/planted 2>/dev/null | uniq -c')
-            require(not ran, f'planted programs ran {when}: {ran}')
+            # Fails if the record is gone, or if it can't be read or added to.
+            ran = self.x('/bin/sh', '-ec', 'test -w /tmp/lane-b/planted; exec cat /tmp/lane-b/planted').split()
+            require(not ran, f'planted programs ran {when}: {dict(Counter(ran))}')
 
         # By name, as an operator types them.
         for name in ('sh', 'python3', 'bd', 'gc', 'dolt', 'jq', 'git', 'tar'):
@@ -1628,8 +1639,7 @@ class Rehearsal:
             status, out, err = self.pilot_run(*action, timeout=1300)
             require(status == 0, f'{action[0]} failed: {out} {err}')
         # While the dispatcher, the bead store and the last worker's session still run.
-        programs, *writable = self.x('/usr/bin/python3', '-I', '-c', FIND_WRITABLE).splitlines()
-        require(int(programs) > 100 and not writable, f'workers can write to what is on a PATH: {writable}')
+        self.nothing_writable()
         status, out, err = self.pilot_run('review', run)
         require(status == 0, f'review failed: {out} {err}')
         none_ran('during the run')
@@ -1675,11 +1685,12 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and f'{LOGIN_VARIABLE}={token}' in spec['Config']['Env'],
                 'not the isolated rehearsal factory, or it has no login')
 
-    def start_factory(self, image, worker=None):
-        """Start a factory as the runbook does, on fresh volumes of its own, with the scripted worker and no network.
+    def start_factory(self, image):
+        self.create_factory(image)
+        self.replace_cli(self.work / 'lane-b-worker')
 
-        Copied, not mounted: volume-snapshot.sh accepts a factory with its two volumes and nothing else.
-        """
+    def create_factory(self, image):
+        """Start a factory as the runbook does, on fresh volumes of its own and without a network."""
         self.check_image(image)
         self.project = self.name
         overlay = self.scratch / 'isolate.yaml'
@@ -1694,9 +1705,15 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and sorted((m['Type'], m['Name']) for m in spec['Mounts'])
                 == [('volume', f'{self.project}_city-data'), ('volume', f'{self.project}_city-home')],
                 'not the isolated rehearsal factory')
+
+    def replace_cli(self, worker):
+        """Put a scripted worker in place of the CLI.
+
+        Copied, not mounted: volume-snapshot.sh accepts a factory with its two volumes and nothing else.
+        """
         cli = PROFILES[self.profile]['cli']
         self.docker('exec', '--user', 'root', self.container, 'sh', '-ec', 'rm "$1"; mkdir -p /rehearsal/solutions', '_', cli)
-        self.docker('cp', str(worker or self.work / 'lane-b-worker'), f'{self.container}:{cli}')
+        self.docker('cp', str(worker), f'{self.container}:{cli}')
         self.docker('cp', str(self.work / 'stockroom'), f'{self.container}:/rehearsal/solutions/B1')
         self.x('sh', '-ec', 'mkdir /tmp/lane-b; touch /tmp/lane-b/keep-received')
 
