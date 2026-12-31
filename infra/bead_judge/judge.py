@@ -1120,7 +1120,21 @@ class Judge:
             checks = {f'{directory}judge_contract_{secrets.token_hex(8)}.go': self.planned_file(
                 'contract', commit, directory, declarations, known)
                 for directory, declarations in self.planned_declarations(produced).items()}
-            return self.compile(self.export(commit, label, checks), BUILD)
+            if output := self.compile(self.export(commit, label, checks), BUILD):
+                return output
+            for directory, declarations in self.planned_declarations(produced).items():
+                package = self.package_sources(commit, directory)[1]
+                for name, code in self.helper('ranges', {'package': package, 'declarations': declarations}).items():
+                    source = self.export(commit, f'{label}-range', {
+                        f'{directory}judge_range_{secrets.token_hex(8)}.go': code.encode()})
+                    # Only a build that succeeds is charged, so no fault of the machine can be.
+                    built, output = self.tool(self.go, *BUILD, '-o', os.devnull, f'./{directory}', check='infra:build',
+                                              refusals=(1,), cwd=source)
+                    if built:
+                        return f'{name} is planned as a struct, but it is a map, a slice or an array'
+                    if 'cannot range over' not in output:
+                        raise Infrastructure('infra:build', f'go build did not say whether {name} is a struct', output)
+            return None
         if inherited and (output := differs(self.parent, 'inherited', inherited)):
             raise Infrastructure('input:parent', 'a declaration of an earlier bead has another type at the parent', output)
         if (planned := inherited + self.bead['produces']) and (output := differs(self.candidate, 'produced', planned)):
