@@ -362,7 +362,7 @@ Workers share a user with the controller and can write the whole run directory. 
 
 ### Run a stockroom task
 
-**Rehearsed offline without a model, never run live.** `stockroom` is the [benchmark's program](benchmark/README.md). Its plan brings its own spec, and its base commit comes in a Git bundle, because the pilot repository holds only Catalog. Use fresh volumes. [`benchmark-run approve`](docs/plans/frontier/stockroom-dispatch.md#51-needed-for-d1) (unit S6) makes the bundle and keeps the host's record of what was approved. Nothing here replaces that record: workers can write everything in the container.
+**Run live once, on D1 ([evidence](docs/evidence/2026-12-31-first-live-stockroom-run.md)).** `stockroom` is the [benchmark's program](benchmark/README.md). Its plan brings its own spec, and its base commit comes in a Git bundle, because the pilot repository holds only Catalog. Use fresh volumes. [`benchmark-run approve`](docs/plans/frontier/stockroom-dispatch.md#51-needed-for-d1) (unit S6) makes the bundle and keeps the host's record of what was approved. Nothing here replaces that record: workers can write everything in the container.
 
 **Upload only while no worker is running, and only to volumes that hold no other seed.** Workers share a user with `prepare`, so they can read an upload before `prepare` can refuse it, and two seeds can be one program with and without a planted fault. If another task's seed ever entered a container whose volume already held one, discard that volume and its runs, even if `prepare` refused the seed.
 
