@@ -57,7 +57,7 @@ Each `commits` entry uses the factory ledger's field names so the two can be com
 
 A red entry's `parent` is the commit the bead starts from. A green entry's `parent` is its red commit.
 
-`commands` is the judge's record of the calls it compared between the bead's parent and the green commit. `set` is `catalog-v1` or `stockroom-v1`, `compared` is at least 1, and `complete` is always `true`, because a green pass without a complete comparison is `judge_infrastructure`. The number isn't checked further: Catalog's depends on the seed, and `stockroom`'s is 44 today. Red entries have no `commands`.
+`commands` is the judge's record of the calls it compared between the bead's parent and the green commit. `set` is `catalog-v1` or `stockroom-v1`, `compared` is at least 1, and `complete` is always `true`, because a green pass without a complete comparison is `judge_infrastructure`. `stockroom`'s number must be exactly 44. Catalog's depends on the seed, so it is only checked to be positive. Red entries have no `commands`.
 
 | Reason | Exit | Meaning |
 |---|---:|---|

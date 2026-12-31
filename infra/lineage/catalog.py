@@ -38,7 +38,6 @@ def report_crash(kind, error, trace):
 if __name__ == '__main__':
     sys.excepthook = report_crash  # Before the imports below: they fail on a Python older than 3.11.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from bead_judge.judge import COMMAND_SETS  # noqa: E402
 from oracle.catalog import (  # noqa: E402
     IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
     bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
@@ -73,6 +72,9 @@ CATALOG_SPEC = 'planner/specs/catalog-batch-v1.md'
 JUDGE_FILES = ('bead_judge/judge.py', 'bead_judge/gosource.go', 'bead_judge/record-status.py',
                'planner/preflight.py', 'planner/scope.py', 'planner/context_packs.py',
                'planner/go_symbols.go', CATALOG_SPEC)
+# The command set the judge compares for each program, and how many calls it holds: Catalog's number depends
+# on the seed. Stated here because the host must never import the judge, which is data for the container.
+COMMAND_SETS = {CATALOG: ('catalog-v1', None), STOCKROOM: ('stockroom-v1', 44)}
 # The judge's container differs from the publisher's integration sandbox in
 # these two sizes and in the time limit above. Its green stage keeps the Go
 # build cache in executable scratch and needs up to 163 MB there, so the
@@ -170,10 +172,10 @@ def read_plan(path, approved_sha256, result):
     return raw, plan['base_commit'], plan['spec_sha256'], ordered
 
 
-def plan_spec(path, spec_sha256, result):
+def plan_spec(path, spec_sha256, installed):
     """Return the spec that the plan names: the operator's file, or without one the installed Catalog spec."""
     if path is None:
-        spec, mismatch = judge_file(CATALOG_SPEC, result), 'spec_required'
+        spec, mismatch = installed, 'spec_required'
     else:
         try:
             spec, mismatch = read_spec(path), 'spec_mismatch'
@@ -329,9 +331,10 @@ def complete_comparison(commands, files):
     """Return whether a green verdict says that the whole command set of the spec's program was compared."""
     # As in the judge, only the approved spec makes a Catalog run.
     target = CATALOG if files['spec.md'] == files[f'infra/{CATALOG_SPEC}'] else STOCKROOM
+    name, calls = COMMAND_SETS[target]
     return (isinstance(commands, dict) and commands.keys() == {'set', 'compared', 'complete'}
-            and commands['set'] == COMMAND_SETS[target] and commands['complete'] is True
-            and type(commands['compared']) is int and commands['compared'] > 0)
+            and commands['set'] == name and commands['complete'] is True and type(commands['compared']) is int
+            and (commands['compared'] > 0 if calls is None else commands['compared'] == calls))
 
 
 def judge_sandbox(files, script):
@@ -432,7 +435,9 @@ def judge(files, plan_sha256, start, test, item, result):
 
 def verify(args, scratch, result):
     plan, base, spec_sha256, beads = read_plan(args.plan, args.plan_sha256, result)
-    spec = plan_spec(args.spec, spec_sha256, result)
+    # Read once: the spec that identifies a Catalog run must be the one the judge receives.
+    installed = judge_files(result)
+    spec = plan_spec(args.spec, spec_sha256, installed[f'infra/{CATALOG_SPEC}'])
     if not SHA.fullmatch(args.candidate):
         raise Refused('invalid_sha')
     result['candidate'] = args.candidate
@@ -442,7 +447,7 @@ def verify(args, scratch, result):
     import_bundle(data, repo)
     chain = bead_commits(repo, base, beads, linear_history(repo, base, args.candidate), result)
     result['tree'] = publisher.git(repo, 'rev-parse', args.candidate + '^{tree}').decode().strip()
-    files = {**judge_files(result), 'input.bundle': data, 'plan.json': plan, 'spec.md': spec}
+    files = {**installed, 'input.bundle': data, 'plan.json': plan, 'spec.md': spec}
     start = base
     for red, green in zip(chain[::2], chain[1::2]):
         for item in (red, green):

@@ -1251,6 +1251,51 @@ class Judgements(Offline):
                 verdict = json.loads(done.stdout)
                 self.assertEqual((done.returncode, verdict['check'], verdict['plan_sha256']),
                                  (0, f'{stage}:pass', digest(PLAN)), verdict)
+                if stage == 'green':  # The record the real judge writes is the one the verifier demands.
+                    self.assertTrue(lineage.complete_comparison(
+                        verdict['commands'], {**lineage.judge_files({}), 'spec.md': CATALOG_SPEC}), verdict)
+
+    def test_command_sets_are_the_judges(self):
+        judge = reference.bead_judge
+        self.assertEqual({target: name for target, (name, _) in lineage.COMMAND_SETS.items()}, judge.COMMAND_SETS)
+        self.assertEqual([calls for _, calls in lineage.COMMAND_SETS.values()], [None, len(judge.STOCKROOM_CALLS)])
+
+    def test_stockroom_comparison_must_hold_every_call(self):
+        files = {**lineage.judge_files({}), 'spec.md': b'another spec'}
+        for count, complete in ((44, True), (1, False), (43, False), (45, False)):
+            with self.subTest(count=count):
+                self.assertIs(lineage.complete_comparison(COMPARED['stockroom'] | dict(compared=count), files), complete)
+
+    def test_the_judge_never_runs_on_the_host(self):
+        shutil.copytree(ROOT / 'infra', self.root / 'infra', ignore=shutil.ignore_patterns('__pycache__', 'tests'),
+                        dirs_exist_ok=True)
+        ran = self.root / 'ran'
+        other = self.root / 'other.py'
+        other.write_text(f'open({str(ran)!r}, "w").close()\n', encoding='utf-8')
+        path = self.root / 'infra/bead_judge/judge.py'
+        path.unlink()
+        path.symlink_to(other)
+        plan = self.root / 'plan.json'
+        plan.write_bytes(PLAN)
+        done = subprocess.run(
+            [sys.executable, '-B', str(self.root / 'infra/lineage/catalog.py'), '--bundle-sha256', '0' * 64,
+             '--plan-sha256', digest(PLAN), str(plan), str(plan), '0' * 40],
+            cwd=self.root, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual((done.returncode, json.loads(done.stdout)['reason']), (3, 'judge_file_missing'), done.stderr)
+        self.assertFalse(ran.exists())
+
+    def test_installed_spec_replaced_during_the_run(self):
+        self.checkout_copy()
+        path = self.root / 'infra' / lineage.CATALOG_SPEC
+        real = lineage.import_bundle
+
+        def replaced(*args):
+            path.write_bytes(b'another spec')
+            return real(*args)
+        with mock.patch.object(lineage, 'import_bundle', side_effect=replaced):
+            self.assertEqual(self.verify(self.tip)[0], 0)
+        sent = [call.args[0][f'infra/{lineage.CATALOG_SPEC}'] for call in self.judge.call_args_list]
+        self.assertEqual(sent, [CATALOG_SPEC] * len(STAGES))
 
     def test_unexpected_host_error_is_infrastructure_not_a_pass(self):
         for error in (OSError('disk'), ValueError('value'), TypeError('type'), KeyError('key'), AttributeError('name'),
