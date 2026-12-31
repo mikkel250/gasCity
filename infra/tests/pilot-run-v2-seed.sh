@@ -59,6 +59,11 @@ git(repo, f'--work-tree={out / "D1-tree"}', 'add', '--all', '--force')
 agents = git(repo, 'commit-tree', '-m', 'seed', git(repo, 'write-tree'))
 bundle('agents', repo, agents)
 plan('agents', base_commit=agents)
+git(repo, 'read-tree', base)
+git(repo, 'update-index', '--chmod=+x', 'README.md')
+executable = git(repo, 'commit-tree', '-m', 'seed', git(repo, 'write-tree'))
+bundle('executable', repo, executable)
+plan('executable', base_commit=executable)
 extra = git(repo, 'hash-object', '-w', '--stdin', data=b'the fix\n')
 names = git(repo, 'rev-list', '--objects', '--no-object-names', base) + f'\n{extra}\n'
 pack = subprocess.run(['git', f'--git-dir={repo}', 'pack-objects', '--stdout', '-q'], input=names.encode(), check=True,
@@ -129,6 +134,7 @@ export PATH=$scratch/bin:$PATH
 objects() { git -C "$repo" cat-file --batch-all-objects --batch-check; }
 state() {
     objects
+    find "$repo/.git/objects" -type f | LC_ALL=C sort
     git -C "$repo" for-each-ref
     [[ ! -d $runs ]] || find "$runs" -mindepth 1 -maxdepth 1 ! -name '*.lock' | LC_ALL=C sort
 }
@@ -181,7 +187,59 @@ refuse 'a seed with an agent configuration file' 'agent_configuration' \
     --plan /seeds/agents-plan.json --spec /seeds/D1-spec.md --seed /seeds/agents.bundle
 refuse 'a plan that fails preflight' 'the plan did not pass preflight; nothing was prepared' \
     --plan /seeds/preflight-plan.json --spec /seeds/D1-spec.md --seed /seeds/D1.bundle
+refuse 'a seed with an executable file' 'the judge does not take it as a base: input:base: file-mode' \
+    --plan /seeds/executable-plan.json --spec /seeds/D1-spec.md --seed /seeds/executable.bundle
 NO_FORMULA=1 refuse 'a city without the formula' 'no protected formula catalog-batch-1 for 1 beads' "${good[@]}"
+
+# A seed is uploaded to a directory .seed-* beside the runs. upload TASK sets uploaded, and arguments for prepare.
+upload() {
+    mkdir -p "$runs"
+    uploaded=$(mktemp -d "$runs/.seed-XXXXXXXX")
+    cp "/seeds/$1-plan.json" "$uploaded/plan.json"
+    cp "/seeds/$1-spec.md" "$uploaded/spec.md"
+    cp "/seeds/$1.bundle" "$uploaded/seed.bundle"
+    arguments=(--plan "$uploaded/plan.json" --spec "$uploaded/spec.md" --seed "$uploaded/seed.bundle")
+}
+seeds_left() { compgen -G "$runs/.seed-*" >/dev/null; }
+# refuse_upload LABEL TEXT: prepare refuses D1's upload with this text, and removes it.
+refuse_upload() {
+    local label=$1 text=$2 status=0
+    upload D1
+    pilot-run prepare "${arguments[@]}" > "$scratch/out" 2> "$scratch/err" || status=$?
+    [[ $status == 1 && ! -s $scratch/out ]] && grep -Fq -- "$text" "$scratch/err" ||
+        problem "$label: exit $status without \"$text\": $(tail -n 3 "$scratch/err")"
+}
+objects > "$scratch/before"
+NO_FORMULA=1 refuse_upload 'an upload' 'no protected formula'
+! seeds_left || problem 'a refused prepare left the upload'
+guard=/factory/city/.gc/runtime/cursor-guard
+mkdir -p "$guard/inflight"
+refuse_upload 'an upload beside a worker' 'a worker is running and could read the seed'
+rmdir "$guard/inflight"
+! seeds_left || problem 'a prepare refused beside a worker left the upload'
+exec 7>"$runs/seed.lock"
+flock 7
+refuse_upload 'an upload beside another prepare' 'another seed is being prepared'
+[[ -e $uploaded/seed.bundle ]] || problem 'a prepare without the seed lock removed files that may be in use'
+exec 7>&-
+# What this one left goes with the next prepare. If it cannot, nothing is prepared.
+mkdir "$uploaded/kept"
+touch "$uploaded/kept/file"
+chmod 500 "$uploaded/kept"
+refuse 'files that cannot be removed' 'cannot remove the seed files in' "${good[@]}"
+chmod 700 "$uploaded/kept"
+# Killed while the seed is unpacked. Nothing reaches the repository, and the next prepare below cleans up.
+setsid pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 &
+victim=$!
+for _ in {1..600}; do
+    ! compgen -G "$runs/.seed-*/checkout/go.mod" >/dev/null || break
+    sleep .05
+done
+kill -KILL -- "-$victim" || problem 'prepare had ended before it was killed'
+wait "$victim" 2>/dev/null || true
+compgen -G "$runs/.seed-*/seed.bundle" >/dev/null || problem 'the killed prepare left nothing, so this proves nothing'
+[[ -z $(compgen -G "$runs/run-*") ]] || problem 'a killed prepare made a run'
+objects | cmp -s - "$scratch/before" || problem 'a refused or killed prepare added an object'
 
 # prepared TASK FORMULA BEADS: prepare it, and compare the run with the task. Sets run.
 prepared() {
@@ -205,6 +263,7 @@ prepared() {
 objects | LC_ALL=C sort > "$scratch/before"
 git -C "$repo" for-each-ref > "$scratch/refs"
 prepared D1 catalog-batch-1 '["B1"]'
+! seeds_left || problem 'prepare left seed files behind'
 first=$run base=$(jq -r .base_commit /seeds/D1-plan.json)
 objects | LC_ALL=C sort | comm -13 "$scratch/before" - | cut -d ' ' -f 1 > "$scratch/added"
 git -C "$repo" rev-list --objects --no-object-names "$base" | LC_ALL=C sort | cmp -s - "$scratch/added" ||
@@ -228,6 +287,15 @@ launched() {
     [[ $(tail -n 1 "$scratch/cooked") == "formula cook $2 --var run=$1 --var plan_sha256=$(
         jq -r .plan_sha256 "$runs/$1/manifest.json") $3 --json" ]] || problem "$1: cooked $(tail -n 1 "$scratch/cooked")"
 }
+# No worker starts while the files of a seed are there. An upload that is prepared goes.
+upload D8
+status=0
+pilot-run launch "$first" > "$scratch/out" 2> "$scratch/err" || status=$?
+[[ $status == 1 && ! -e $runs/$first/dispatch.json ]] && grep -Fq 'a seed is being prepared, or' "$scratch/err" ||
+    problem "launched beside the files of a seed: exit $status: $(tail -n 2 "$scratch/err")"
+pilot-run prepare "${arguments[@]}" --trial upload > "$scratch/out" 2> "$scratch/err" ||
+    problem "an upload was not prepared: $(tail -n 3 "$scratch/err")"
+! seeds_left || problem 'prepare left the upload'
 launched "$first" catalog-batch-1 '--var bead_1=B1'
 launched "$second" catalog-batch-4 '--var bead_1=B1 --var bead_2=B2 --var bead_3=B3 --var bead_4=B4'
 refuse 'a second run of a launched plan' "was already launched by $first" "${good[@]}"

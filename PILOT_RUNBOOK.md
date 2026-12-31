@@ -346,7 +346,7 @@ Workers share a user with the controller and can write the whole run directory. 
 - `wait` exits 0 on a pass, 1 when the workflow closed without one, 2 on a timeout and 3 when the run no longer matches its launch snapshot (manifest, plan, spec, `main`, profile, `config_sha256` or formula layout), its ledger is damaged, or Gas City does not answer for the workflow within 15 seconds. It checks the snapshot and the ledger only once the workflow has closed, so exit 2 says nothing about whether an open run is intact. Rerun it after a timeout; it is safe to repeat. Gas City 1.5.1 sends no close event for a workflow that failed, so `wait` also reads the workflow every 10 seconds and reports a failure within about 30. While it waits it says once when the worker route is held, and when a reservation is past its deadline with its guard frozen or gone. Follow [Guard recovery](#guard-recovery) or [Restart recovery](#restart-recovery).
 - `report` lists every launched attempt from the ledger, with its launches, verdict and times, or `no verdict`. `status` adds the workflow's beads and, under a bead whose worker reported itself blocked, what it wrote.
 - **The spec is checked wherever the plan is.** `launch`, each worker launch, the gate, `wait`, `verify`, `report` and `status` read `spec.md` once, as a regular file of at most 64 KiB, and compare it with the digest in the plan. The gate does so before it repeats a recorded verdict. If the file is missing, changed, a link or a FIFO, the gate holds with `infra:spec`, a worker launch ends in the guard's `prepare_failed` hold, and no attempt is spent. A run that an image without this check prepared has no `spec.md` and is refused the same way: an image never runs on another image's volumes.
-- **A green pass counts only if every command was compared.** The judge says how far it got: `"commands": {"set": "catalog-v1", "compared": 248, "complete": true}`. The ledger's verdict and each green entry in `verify-*.json` keep that field. The gate, every reader of the ledger and `verify` refuse a green pass without a complete comparison, as a fault that costs no attempt. Red verdicts have no `commands`. The approved chain that `verify` prints doesn't show the field.
+- **A green pass counts only if every command was compared.** The judge says how far it got: `"commands": {"set": "catalog-v1", "compared": 248, "complete": true}`. The set must be the one for the run's program. `stockroom-v1` has 44 calls and a pass needs all of them; the number for Catalog varies. The ledger's verdict and each green entry in `verify-*.json` keep that field. The gate, every reader of the ledger and `verify` refuse a green pass without a complete comparison, as a fault that costs no attempt. Red verdicts have no `commands`. The approved chain that `verify` prints doesn't show the field.
 - `wait`, `verify`, `report` and `status` read the ledger under the same rules as the gate. If the gate would refuse it, none of its verdicts count: `verify`, and `wait` once the workflow has closed, exit 3, and `report` and `status` print `DAMAGED` and exit 3. Preserve the run directory and find the cause; do not edit the ledger. An unfinished last line only means that its writer was killed: it does not count, `report` and `status` say so, and the gate removes it on its next read.
 - A ledger that passes these rules can still be forged. The digest chain has no key, so a worker that rewrites the whole ledger can make one that holds, and `wait` then reports a pass. Only `verify`, which judges every commit again, is grounds to publish.
 - `prepare --plan`, `prepare --from-test-commit` and every `launch` look at each directory under `/factory/pilot-runs` and refuse if one is damaged, whichever plan or task it ran and even with `--trial`, because it could be a launch of this plan that lost its record. The message names the run. This catches a record that was lost, cut short, or altered so that it no longer names its own run, its plan or task, and its manifest. Only `launch` also asks Gas City whether the recorded workflow is that run's own and closed. It does not catch a run whose launch records were all removed on purpose, or a removed directory. Only the launch snapshots you keep outside the container show those. **A damaged single-bead run therefore also blocks a batch** until you move it aside. A run directory is sound in one of two states:
@@ -364,20 +364,31 @@ Workers share a user with the controller and can write the whole run directory. 
 
 **Rehearsed offline without a model, never run live.** `stockroom` is the [benchmark's program](benchmark/README.md). Its plan brings its own spec, and its base commit comes in a Git bundle, because the pilot repository holds only Catalog. Use fresh volumes. [`benchmark-run approve`](docs/plans/frontier/stockroom-dispatch.md#51-needed-for-d1) (unit S6) makes the bundle and keeps the host's record of what was approved. Nothing here replaces that record: workers can write everything in the container.
 
-The spec and the bundle must be regular files in the container, so copy them in first. A pipe such as `/dev/stdin` is refused for these two.
+**Upload only while no worker is running, and only to volumes that hold no other seed.** Workers share a user with `prepare`, so they can read an upload before `prepare` can refuse it, and two seeds can be one program with and without a planted fault. If another task's seed ever entered a container whose volume already held one, discard that volume and its runs, even if `prepare` refused the seed.
+
+The spec and the bundle must be regular files in the container. A pipe such as `/dev/stdin` is refused for these two. Copy them into a new directory named `.seed-*` beside the runs:
 
 ```sh
-for FILE in plan.json spec.md seed.bundle; do
-    docker compose exec -T city sh -c 'cat > "/tmp/$1"' _ "$FILE" < "$FILE"
-done
-RUN=$(docker compose exec -T city pilot-run prepare --plan /tmp/plan.json --spec /tmp/spec.md --seed /tmp/seed.bundle)
+RUN=$(
+    set -e
+    UPLOAD=$(docker compose exec -T city sh -c 'mkdir -p /factory/pilot-runs && mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
+    trap 'docker compose exec -T city rm -rf -- "$UPLOAD"' EXIT
+    trap 'exit 130' INT TERM HUP
+    for FILE in plan.json spec.md seed.bundle; do
+        docker compose exec -T city sh -c 'cat > "$1"' _ "$UPLOAD/$FILE" < "$FILE"
+    done
+    docker compose exec -T city pilot-run prepare --plan "$UPLOAD/plan.json" --spec "$UPLOAD/spec.md" --seed "$UPLOAD/seed.bundle"
+)
 ```
+
+`prepare` removes every `.seed-*` directory when it ends, whether it prepared the run or refused it. The first trap covers an upload that never got that far. A killed `prepare` can leave one, with the program's source in it; the next `prepare` with a seed removes it first, or prepares nothing. `launch` refuses any run while one is there. Files uploaded anywhere else, such as `/tmp`, are not removed. Prepare one seed at a time: a second `prepare` refuses at once.
 
 `launch`, `wait`, `report` and `verify` are the same as [for a batch](#run-a-batch). `--trial 'REASON'` goes last, if at all, and `--spec` and `--seed` only go together.
 
 - **The bundle** is a version 2 Git bundle of at most 8 MiB with one ref and no prerequisite. Its commit must have no parent and be the plan's `base_commit`. It may hold no object that the commit doesn't reach, and must pass `git fsck --strict`. The commit may hold no link, submodule, unsafe path or agent configuration file.
 - **The plan** must pass preflight in run mode for this spec, and the base's `go.mod` must be `stockroom`'s. The spec may not mention Catalog. Any other program is refused, and so is a Catalog plan with a seed.
-- **All of that is checked in a private temporary repository.** The seed's objects join `/factory/pilot` last, just before the run appears, so a refused `prepare` adds no object there. No ref is made or moved, `main` included.
+- **The bead judge must take the commit as a base.** `prepare` asks the judge itself. It refuses, for example, an executable file, an empty file or one over 64 KiB, a Go file that isn't plain ASCII or isn't formatted, and a byte order mark. This takes a few seconds.
+- **All of that is checked in a private temporary repository.** `prepare` then compares the seed with what `/factory/pilot` already holds, and adds its objects as one pack, last, just before the run appears. So they appear together or not at all: a `prepare` that is refused or killed, or that runs out of disk or time, leaves no object there. A killed one can leave an unfinished pack file, which Git doesn't read; the next `prepare` with a seed removes it, or refuses. No ref is made or moved, `main` included.
 - **One seed per volume.** `prepare` refuses if `/factory/pilot` holds any other commit without a parent whose `go.mod` is `stockroom`'s, whether or not a ref reaches it: two tasks can start from one program with and without a planted fault, and the second seed would show the fix. Tasks with the same seed can share a volume as far as `pilot-run` is concerned.
 - A `stockroom` run can't be [replayed](#replay-one-implementation-step).
 

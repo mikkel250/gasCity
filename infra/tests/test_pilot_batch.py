@@ -13,6 +13,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,7 +31,9 @@ from benchmark import admit  # noqa: E402
 from planner import preflight, runner  # noqa: E402  as pilot-batch imports them in the image
 BASE, CONFIG = 'a' * 40, 'c' * 64
 SPEC = b'- **R1.** The stand-in spec of these runs.\n'
-COMMANDS = {'set': 'stand-in', 'compared': 3, 'complete': True}
+# These runs are not on the Catalog spec, so the judge's own definitions make them stockroom runs.
+COMMANDS = {'set': 'stockroom-v1', 'compared': 44, 'complete': True}
+REAL_JUDGE = ROOT / 'infra/bead_judge/judge.py'
 BEADS = ('C1', 'C2')
 STEPS = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
 # Stands in for judge.py: it accepts every commit but the ones listed beside it, and notes each request. On a
@@ -77,10 +80,11 @@ loader = importlib.machinery.SourceFileLoader('pilot_batch', program)
 module = importlib.util.module_from_spec(importlib.util.spec_from_loader('pilot_batch', loader))
 loader.exec_module(module)
 module.JUDGE = Path(judge)
+module.batch_stage.JUDGE = '@REAL@'
 if sys.platform != 'linux':
     module.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
 sys.exit(module.main(['verify', directory, parent]))
-'''
+'''.replace('@REAL@', str(REAL_JUDGE))
 
 
 def load(path, name):
@@ -112,6 +116,7 @@ class Ledger(unittest.TestCase):
         self.gate = load(tools / 'batch-stage', 'batch_stage_for_test')
         self.program.JUDGE = self.root / 'judge.py'
         self.program.JUDGE.write_text(JUDGE)
+        self.gate.JUDGE = self.program.batch_stage.JUDGE = str(REAL_JUDGE)  # Read for its command sets.
         self.rejected = self.root / 'rejected'
         self.rejected.write_text('')
         self.slow = self.root / 'slow'
@@ -428,8 +433,12 @@ class Ledger(unittest.TestCase):
         'none': None, 'unfinished': {**COMMANDS, 'complete': False}, 'nothing compared': {**COMMANDS, 'compared': 0},
         'no set': {**COMMANDS, 'set': None}, 'an empty set name': {**COMMANDS, 'set': ''},
         'complete as text': {**COMMANDS, 'complete': 'true'}, 'complete as a number': {**COMMANDS, 'complete': 1},
-        'a count that is no number': {**COMMANDS, 'compared': '3'}, 'a bool as count': {**COMMANDS, 'compared': True},
-        'a field too few': {'complete': True, 'compared': 3}, 'a field too many': {**COMMANDS, 'more': 1}, 'a list': [COMMANDS]}
+        'a count that is no number': {**COMMANDS, 'compared': '44'}, 'a bool as count': {**COMMANDS, 'compared': True},
+        'a field too few': {'complete': True, 'compared': 44}, 'a field too many': {**COMMANDS, 'more': 1}, 'a list': [COMMANDS],
+        'one call': {**COMMANDS, 'compared': 1}, 'a call too few': {**COMMANDS, 'compared': 43},
+        'a call too many': {**COMMANDS, 'compared': 45}, 'an unknown set': {**COMMANDS, 'set': 'other'},
+        'the set of Catalog': {**COMMANDS, 'set': 'catalog-v1'},
+        'a comparison of Catalog': {'set': 'catalog-v1', 'compared': 248, 'complete': True}}
 
     def test_refuses_a_green_pass_without_a_complete_comparison(self):
         last = self.rows[-1]
@@ -447,10 +456,35 @@ class Ledger(unittest.TestCase):
         failed = {**self.rows[-1], 'class': 'quality', 'check': 'green:scope'}
         for commands, fits in (({**COMMANDS, 'complete': False, 'compared': 0}, True), (COMMANDS, True),
                                ({'set': None, 'compared': 0, 'complete': False}, True), (None, False),
-                               ({**COMMANDS, 'compared': -1}, False), ({**COMMANDS, 'set': 1}, False)):
+                               ({**COMMANDS, 'compared': -1}, False), ({**COMMANDS, 'set': 1}, False),
+                               ({**COMMANDS, 'complete': False}, True), ({**COMMANDS, 'compared': 43}, False),
+                               ({**COMMANDS, 'complete': False, 'compared': 45}, False),
+                               ({**COMMANDS, 'complete': False, 'set': 'catalog-v1'}, False)):
             with self.subTest(commands):
                 self.path.write_bytes(self.sealed([*self.rows[:-1], {**failed, 'commands': commands}]))
                 self.assertEqual(self.gate_accepts(), fits)
+
+    def test_a_catalog_run_has_the_set_of_catalog_and_any_number_of_calls(self):
+        catalog = preflight.CATALOG_SPEC.read_bytes()
+        self.assertEqual(self.gate.command_set(catalog), ('catalog-v1', None))
+        self.assertEqual(self.gate.command_set(catalog + b'\n'), ('stockroom-v1', 44))
+        for commands, fits in (({'set': 'catalog-v1', 'compared': 1, 'complete': True}, True),
+                               ({'set': 'catalog-v1', 'compared': 248, 'complete': True}, True),
+                               ({'set': 'catalog-v1', 'compared': 0, 'complete': True}, False),
+                               ({'set': 'catalog-v1', 'compared': 248, 'complete': False}, False), (COMMANDS, False)):
+            with self.subTest(commands):
+                self.assertIs(self.gate.commands_fit('green', 'pass', 'green:pass', commands, ('catalog-v1', None)), fits)
+
+    def test_a_judge_without_command_sets_is_no_verdict(self):
+        """A fault of the image. It must hold, because a gate that dies would spend an attempt."""
+        self.gate.judge_module.cache_clear()
+        for judge in ('missing.py', 'judge.py'):  # The stand-in ends at once for want of arguments.
+            self.gate.JUDGE = str(self.root / 'broken.py')
+            if judge == 'judge.py':
+                (self.root / 'broken.py').write_text('COMMAND_SETS = {}\n')
+            with self.assertRaises(self.gate.Infrastructure) as raised:
+                self.batch.load()
+            self.assertEqual(raised.exception.check, 'infra:toolchain')
 
     def test_only_a_judged_green_commit_has_commands(self):
         number = next(number for number, row in enumerate(self.rows) if (row['type'], row['stage'], row.get('class'))
@@ -935,6 +969,10 @@ class Seed(unittest.TestCase):
         self.addCleanup(setattr, sys, 'dont_write_bytecode', sys.dont_write_bytecode)
         self.program = load(tools / 'pilot-batch', 'pilot_batch')
         self.program.FACTORY = ROOT / 'infra'
+        # Takes every base, so that each test fails for its own reason. test_refuses_a_seed_that_the_judge_would_refuse_as_a_base
+        # has the real one.
+        self.program.JUDGE = self.root / 'judge.py'
+        self.program.JUDGE.write_text('import sys\nprint(\'{"check": "red:lineage"}\')\nsys.exit(10)\n')
         if sys.platform != 'linux':
             self.program.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
         # The factory's repository, with a root of its own on main.
@@ -985,8 +1023,11 @@ class Seed(unittest.TestCase):
         path.write_text(json.dumps(plan))
         return path
 
-    def objects(self, *, repo=None):
-        return set(self.git(repo or self.pilot_git, 'cat-file', '--batch-all-objects', '--batch-check').splitlines())
+    def objects(self):
+        """Every object that Git finds in the pilot repository, and every file of the objects directory."""
+        directory = self.pilot_git / 'objects'
+        return (set(self.git(self.pilot_git, 'cat-file', '--batch-all-objects', '--batch-check').splitlines()),
+                {path.relative_to(directory): path.read_bytes() for path in directory.rglob('*') if path.is_file()})
 
     def call(self, *args):
         with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
@@ -997,8 +1038,8 @@ class Seed(unittest.TestCase):
         target = self.root / f'checkout-{len(list(self.root.glob("checkout-*")))}'
         return target, self.call('checkout-seed', bundle, plan or self.plan, spec or self.spec, target)
 
-    def add(self, bundle, plan=None):
-        return self.call('import-seed', bundle, plan or self.plan, self.pilot, self.root / 'seed.lock')
+    def add(self, bundle, plan=None, spec=None):
+        return self.call('import-seed', bundle, plan or self.plan, spec or self.spec, self.pilot)
 
     def refused(self, reason, bundle, plan=None, spec=None):
         """Neither command takes it, and the pilot repository is as it was."""
@@ -1024,7 +1065,7 @@ class Seed(unittest.TestCase):
         main = self.git(self.pilot_git, 'for-each-ref')
         before = self.objects()
         self.assertEqual(self.add(self.bundle), (0, '', ''))
-        added = self.objects() - before
+        added = self.objects()[0] - before[0]
         self.assertEqual({line.split()[0] for line in added},
                          set(self.git(self.source, 'rev-list', '--objects', '--no-object-names', self.base).split()))
         self.assertEqual(self.git(self.pilot_git, 'for-each-ref'), main)
@@ -1138,19 +1179,111 @@ class Seed(unittest.TestCase):
         path.unlink()
         self.assertEqual(self.add(self.bundle)[0], 0)
         # Git keeps an object that it already has. Here the seed's tree is an empty one under the right name.
+        self.setUp()
         path = self.pilot_git / 'objects' / self.tree[:2] / self.tree[2:]
-        path.chmod(0o644)
+        path.parent.mkdir(exist_ok=True)
         path.write_bytes(zlib.compress(b'tree 0\0'))
+        files = self.objects()[1]
         status, out, err = self.add(self.bundle)
         self.assertEqual((status, out), (3, ''))
-        self.assertIn('the pilot repository does not hold the whole seed', err)
+        self.assertIn(f'the pilot repository holds something else under the ID of {self.tree}', err)
+        self.assertEqual(self.objects()[1], files)
 
-    def test_two_seeds_at_once_wait_for_each_other(self):
-        self.program.batch_stage.TOOL_LIMIT = 1
-        with self.program.batch_stage.wait_lock(self.root / 'seed.lock', lambda: None, 1):
-            status, _, err = self.add(self.bundle)
-        self.assertEqual(status, 3)
-        self.assertIn('seed.lock stayed locked', err)
+    def git_that(self, index_pack):
+        """Put a Git first on the path of the pilot repository's commands that does this instead of index-pack."""
+        shim = self.root / 'bin/git'
+        shim.parent.mkdir(exist_ok=True)
+        real = shutil.which('git', path=self.program.batch_stage.ENV['PATH'])
+        shim.write_text(f"""#!/bin/bash
+git() {{ {real} "$@"; }}
+packs={self.pilot_git}/objects/pack
+[[ $3 == index-pack ]] || exec {real} "$@"
+{index_pack}
+""")
+        shim.chmod(0o755)
+        path = mock.patch.dict(self.program.batch_stage.GIT_ENV, PATH=f"{shim.parent}:{os.environ['PATH']}")
+        path.start()
+        self.addCleanup(path.stop)
+
+    def test_a_failed_import_leaves_nothing(self):
+        for name, index_pack in {
+                'cut short': 'head -c 3000 | git "$@"',
+                'no room': 'trap "" XFSZ; ulimit -f 2; git "$@"',
+                'killed while it writes': 'head -c 3000 > "$packs/tmp_pack_x"; kill -KILL $$',
+                'killed before the index is there': 'git "$@" && rm -f "$packs"/*.idx && kill -KILL $$',
+                'out of time': 'head -c 3000 > "$packs/tmp_pack_x"; exec sleep 30'}.items():
+            with self.subTest(name):
+                self.setUp()
+                self.program.batch_stage.TOOL_LIMIT = 3
+                before = self.objects()
+                self.git_that(index_pack)
+                status, out, err = self.add(self.bundle)
+                self.assertEqual((status, out), (3, ''))
+                self.assertIn('the seed is refused: ', err)
+                self.assertEqual(self.objects(), before)
+                self.git_that('git "$@"')  # Control: only that was wrong.
+                self.assertEqual(self.add(self.bundle), (0, '', ''))
+                self.assertNotEqual(self.objects(), before)
+
+    def test_an_import_that_ran_out_of_time_after_its_last_step_counts(self):
+        self.program.batch_stage.TOOL_LIMIT = 3
+        self.git_that('git "$@"; exec sleep 30')
+        self.assertEqual(self.add(self.bundle), (0, '', ''))
+        self.git(self.pilot_git, 'fsck', '--strict', self.base)
+
+    def test_what_a_killed_import_left_goes_before_anything_else(self):
+        packs = self.pilot_git / 'objects/pack'
+        names = {'tmp_pack_a1', 'tmp_idx_b2', 'pack-1234.pack', 'pack-1234.rev'}
+        for name in names:
+            (packs / name).write_bytes(b'left')
+        self.program.JUDGE.write_text('')  # Even if this seed is refused in its turn.
+        self.assertEqual(self.add(self.bundle)[0], 3)
+        self.assertEqual(os.listdir(packs), [])
+        # One that cannot be removed. The seed is good.
+        self.setUp()
+        (self.pilot_git / 'objects/pack/tmp_pack_a1').mkdir()
+        before = self.objects()
+        status, out, err = self.add(self.bundle)
+        self.assertEqual((status, out, self.objects()), (3, '', before))
+        self.assertIn('tmp_pack_a1', err)
+        (self.pilot_git / 'objects/pack/tmp_pack_a1').rmdir()
+        self.assertEqual(self.add(self.bundle)[0], 0)
+        # A complete pack stays.
+        held = self.objects()
+        self.assertTrue(any(path.suffix == '.pack' for path in held[1]))
+        self.assertEqual((self.add(self.bundle)[0], self.objects()), (0, held))
+
+    def test_refuses_a_seed_that_the_judge_would_refuse_as_a_base(self):
+        """With the real judge, because the rules are its own."""
+        self.program.JUDGE = REAL_JUDGE
+        path = mock.patch.dict(self.program.batch_stage.ENV, PATH=os.environ['PATH'])
+        path.start()
+        self.addCleanup(path.stop)
+        repo = self.copy_source()
+        readme = self.git(repo, 'rev-parse', f'{self.base}:README.md')
+        self.git(repo, 'cat-file', '-e', readme)
+        for name, files, reason in (
+                ('an executable file', {'README.md': ('100755', readme)}, 'input:base: file-mode'),
+                ('an empty file', {'notes.txt': b''}, 'input:base: object-size'),
+                ('a large file', {'notes.txt': b'x' * 70000}, 'input:base: object-size'),
+                ('a format character', {'notes.txt': '\ufeffnotes\n'.encode()}, 'input:base: text'),
+                ('a Go file that is not ASCII', {'notes.go': '// caf\u00e9\npackage main\n'.encode()}, 'input:base: text'),
+                ('a Go file that is not formatted', {'notes.go': b'package  main\n'}, 'input:parent: format')):
+            with self.subTest(name):
+                commit = self.commit(repo, files, tree=self.tree)
+                before = self.objects()
+                status, out, err = self.add(self.bundle_of(repo, commit), self.plan_on(commit))
+                self.assertEqual((status, out, self.objects()), (3, '', before))
+                self.assertIn(f'the seed is refused: the judge does not take it as a base: {reason}', err)
+        self.assertEqual(self.add(self.bundle), (0, '', ''))  # Control.
+
+    def test_only_the_judges_refusal_of_the_lineage_lets_a_seed_in(self):
+        for answer, status in (('{"check": "red:lineage"}', 0), ('{"check": "red:pass"}', 10), ('{}', 10), ('', 10),
+                               ('no JSON', 10), ('[]', 10), ('{"check": "red:scope"}', 10)):
+            with self.subTest(answer):
+                before = self.objects()
+                self.program.JUDGE.write_text(f'import sys\nprint({answer!r})\nsys.exit({status})\n')
+                self.assertEqual((self.add(self.bundle)[0], self.objects()), (3, before))
 
     def test_take_copies_one_regular_file_within_its_limit(self):
         source, copy = self.root / 'given', self.root / 'taken'

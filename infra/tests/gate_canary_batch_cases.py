@@ -197,7 +197,7 @@ class BatchRun:
         """What the program under test appended. ValueError unless batch-stage accepts the ledger it left."""
         def read(data):
             try:
-                return self.batch_stage.read_records(data, self.identity)
+                return self.batch_stage.read_records(data, self.identity, (ledger.COMMANDS['set'], None))
             except self.batch_stage.Infrastructure as refused:
                 raise ValueError(f'batch-stage refuses it: {refused.reason}') from None
         return ledger.added(LEDGER, before, read)
