@@ -581,14 +581,13 @@ class BatchOutcomeTests(unittest.TestCase):
 
     def test_a_launch_is_accepted_only_with_its_own_pack(self):
         run, test = self.batch_run(), b'package main\n'
-        run.consumes = {'C2': [{'from': 'C1', 'package': '.', 'declaration': text} for text in ('func f()', 'func planned(int)')]}
+        run.consumes = {'C2': [{'from': 'C1', 'package': '.', 'declaration': text} for text in ('func f()', 'func g(n int) error')]}
         interfaces = [{'from': 'C1', 'package': '.', 'path': 'code.go', 'declaration': 'func f()'},
-                      {'from': 'C1', 'package': '.', 'path': 'code.go', 'declaration': 'func planned(n int)',
-                       'planned_declaration': 'func planned(int)'}]
+                      {'from': 'C1', 'package': '.', 'path': 'code.go', 'declaration': 'func g(n int) error'}]
         good = {'run_id': 'run-canary', 'bead_id': 'C2', 'role': 'implementer', 'parent_commit': '2' * 40,
                 'plan_sha256': 'd' * 64, 'interfaces': {'available': interfaces},
                 'excerpts': [{'path': 'catalog_c2_test.go', 'symbol': '', 'text': test.decode()}]}
-        blobs = {'code.go': b'func f() {}\n\nfunc planned(n int) {}\n', 'catalog_c2_test.go': test}
+        blobs = {'code.go': b'func f() {}\n\nfunc g(n int) error { return nil }\n', 'catalog_c2_test.go': test}
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             run_directory = directory / 'run-canary'
@@ -616,13 +615,14 @@ class BatchOutcomeTests(unittest.TestCase):
                        for key in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')},
                     'no accepted test': ({'change': {'excerpts': []}}, 'it does not show the accepted test'),
                     'a declaration that is not there': (
-                        showing(*interfaces, {**interfaces[0], 'declaration': 'func g()'}), "code.go of its parent commit does not"),
+                        showing(*interfaces, {**interfaces[0], 'declaration': 'func h()'}), "code.go of its parent commit does not"),
                     'no interfaces': (showing(), "it does not show 'func f()' of C1"),
-                    'one interface': (showing(interfaces[0]), "it does not show 'func planned(int)' of C1"),
-                    'only the planned text': (
-                        showing(interfaces[0], {**interfaces[1], 'declaration': ''}), "it does not show 'func planned(int)' of C1"),
-                    'another function for it': (
-                        showing(interfaces[0], {**interfaces[1], 'declaration': 'func f()'}), "it does not show 'func planned(int)'"),
+                    'one interface': (showing(interfaces[0]), "it does not show 'func g(n int) error' of C1"),
+                    # Each of these is in the source too, and the planned text beside it does not make up for it.
+                    **{f'only {text!r}': (showing(interfaces[0], {**interfaces[1], 'declaration': text,
+                                                                  'planned_declaration': 'func g(n int) error'}),
+                                          "it does not show 'func g(n int) error' of C1")
+                       for text in ('', 'func g', 'func g(n int)', 'func f()')},
                     'an interface of another bead': (showing({**interfaces[0], 'from': 'C3'}, interfaces[1]), 'it does not show'),
                     'an interface of another package': (showing({**interfaces[0], 'package': 'x'}, interfaces[1]), 'it does not show'),
                     'too large': ({'change': {'keep': 'x' * 32 * 1024}}, size),

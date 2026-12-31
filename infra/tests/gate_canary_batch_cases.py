@@ -328,14 +328,11 @@ class BatchRun:
             if [pack[key] for key in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')] != [
                     RUN.name, bead, role, parent, self.identity['plan_sha256']]:
                 return 'it is for another launch'
-            for consumed in self.consumes[bead]:
-                planned, symbol = consumed['declaration'], declared_symbol(consumed['declaration'])
-                # The commit's own declaration of that symbol, whatever the pack says that the plan has.
-                if not symbol or not any(
-                        (item['from'], item['package']) == (consumed['from'], consumed['package'])
-                        and planned in (item['declaration'], item.get('planned_declaration'))
-                        and declared_symbol(item['declaration']) == symbol for item in pack['interfaces']['available']):
-                    return f'it does not show {planned!r} of {consumed["from"]}'
+            # The reference code declares what a bead consumes exactly as the plan writes it, so the pack must too.
+            shown = [(item['from'], item['package'], item['declaration']) for item in pack['interfaces']['available']]
+            for item in self.consumes[bead]:
+                if (item['from'], item['package'], item['declaration']) not in shown:
+                    return f'it does not show {item["declaration"]!r} of {item["from"]}'
             for item in pack['interfaces']['available']:
                 if item['declaration'] not in blob(parent, item['path']).decode():
                     return f'{item["path"]} of its parent commit does not have {item["declaration"]!r}'
@@ -365,12 +362,6 @@ class BatchRun:
         if done.returncode == 3 and not done.stdout and len(lines) == 1:
             return normalized(lines[0].removeprefix('pilot-batch: '))
         return f'inconsistent verify: exit {done.returncode}, {done.stdout[:200]!r}, {done.stderr[-500:]!r}'
-
-
-def declared_symbol(declaration):
-    """The keyword and name of a declaration outside a group, or None. No bead of the Catalog plan consumes a method."""
-    match = re.match(r'(func|type|var|const) (\w+)', declaration)
-    return match and match.groups()
 
 
 def commands_run():
