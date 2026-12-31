@@ -131,7 +131,7 @@ SHIM
 # Kills prepare as it publishes the run, on request.
 cat > "$scratch/bin/mv" <<'SHIM'
 #!/bin/bash
-[[ -z ${KILL_PUBLISH:-} || $1 != -T || $* != */pilot-runs/run-* ]] || kill -KILL $PPID
+[[ -z ${KILL_PUBLISH:-} || $1 != -T || $* != */pilot-runs/run-* ]] || { kill -KILL $PPID; exit 1; }
 exec /usr/bin/mv "$@"
 SHIM
 chmod +x "$scratch/bin/gc" "$scratch/bin/mv"
