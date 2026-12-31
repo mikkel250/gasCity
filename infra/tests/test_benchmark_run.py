@@ -3,14 +3,14 @@
 
 `approve` runs for real against the dev tasks, so it needs Git, Go and infra/planner/requirements.txt. For `collect`
 and `score` a fake `docker` on PATH plays the factory, and fake programs stand in for the snapshot, the exporter,
-lineage, the oracle and the experiment ledger. The fake lineage has the `--spec` and `commands` that unit S5 of
-docs/plans/frontier/stockroom-dispatch.md promises. Nothing here reaches a factory.
+lineage, the oracle and the experiment ledger. Nothing here reaches a factory.
 
     python3 -B -m unittest infra/tests/test_benchmark_run.py
 
 BENCHMARK_RUN_DOCKER=1 adds one run with a disposable Compose project, in which the volumes, the stop, the snapshot,
-the export and the oracle are real, on D1's reference solution.
+the export, lineage and the oracle are real, on D1's reference solution and a real test of it.
 """
+import ast
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import importlib.machinery
@@ -56,7 +56,7 @@ home = Path(os.environ['FAKE'])
 state = json.loads((home / 'state.json').read_text())
 args = sys.argv[1:]
 real = os.environ.get('REAL_DOCKER')
-if real and args[0] != '--context':  # The oracle's own calls.
+if real and args[0] != '--context':  # The calls of lineage and the oracle.
     os.execv(real, [real, *args])
 assert args[:2] == ['--context', 'test-context'], args
 args = args[2:]
@@ -530,7 +530,8 @@ class Approve(Case):
         (package / name).write_text(json.dumps({**value, **changes}))
 
     def test_a_package_that_is_not_what_it_says(self):
-        self.refused('there is no plan.json in ', 'approve', DEV / 'D10')
+        self.refused('the task package is not valid', 'approve', DEV / 'D10')
+        self.assertIn('there is no plan.json in ', self.details())
         package = self.package()
         self.passes('approve', package)
         self.assertFalse(json.loads((self.state / 'tasks/T1/approval.json').read_text())['dev'])
@@ -589,8 +590,8 @@ class Approve(Case):
         bundle = self.state / 'tasks/D2/seed.bundle'
         data = bundle.read_bytes()
         bundle.write_bytes(data + b'x')
-        self.refused('seed.bundle ', 'approve', DEV / 'D2')
-        self.refused('seed.bundle ', *self.bind())
+        self.refused('seed.bundle', 'approve', DEV / 'D2')
+        self.refused('seed.bundle', *self.bind())
         bundle.write_bytes(data)
         path = self.state / 'tasks/D2/approval.json'
         path.write_text(json.dumps({**self.task, 'beads': ['B1']}))
@@ -739,16 +740,19 @@ class Approve(Case):
 
         package = self.package()
         answer = self.passes(*self.bind(self.RUN, None, '--experiment', 'E9-test'))
-        self.assertEqual(answer.keys(), {'run', 'task', 'approved_at', 'directory'})
+        self.assertEqual(answer.keys(), {'run', 'task', 'project', 'approved_at', 'directory'})
         shutil.rmtree(self.state / 'runs' / self.RUN)
         with patch.object(program.preflight, 'preflight_schema2', warned):
-            self.assertIn('preflight warning: TestSecretName is long', self.call('approve', DEV / 'D1')[2])
-            answer = self.passes('approve', package)  # Nothing on stderr.
+            self.assertIn('preflight has a warning: TestSecretName is long', self.call('approve', DEV / 'D1')[2])
+            code, out, err = self.call('approve', package)
+        self.assertEqual((code, err), (0, 'benchmark-run: preflight has a warning (see the end of details.jsonl in the '
+                                          'state directory)\n'))
+        answer = json.loads(out)
         self.assertEqual(answer.keys(), {'task', 'approved_at', 'directory'})
         self.task = json.loads((self.state / 'tasks/T1/approval.json').read_text())
         self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest()})
         answer = self.passes(*self.bind(self.RUN, package, '--experiment', 'E9-test'))
-        self.assertEqual(answer.keys(), {'run', 'task', 'approved_at', 'directory'})
+        self.assertEqual(answer.keys(), {'run', 'task', 'project', 'approved_at', 'directory'})
         self.edit(package, 'task.json', suite_sha256='x', title='TestSecretName')
         self.edit(package, 'plan.json', beads=[{'id': 'TestSecretName'}])
         self.assertNotIn('Secret', self.refused('the task package is not valid', 'approve', package))
@@ -802,8 +806,9 @@ class Collect(Case):
         self.assertEqual(len(receipt['attempts']), 6)
         self.assertEqual((self.evidence() / 'ledger.jsonl').read_text(), self.fake['ledger'])
         self.assertEqual(set(receipt['files']), {'approval.json', *(f'collect.1/{name}' for name in (
-            'candidate.bundle', 'chain.json', 'export.err', 'export.out', 'launch.txt', 'ledger.jsonl', 'lineage.err',
-            'lineage.out', 'report.txt', 'snapshot.err', 'snapshot.out', 'workflow.json'))})
+            'candidate.bundle', 'chain.json', 'export.err', 'export.json', 'export.out', 'launch.txt', 'ledger.jsonl',
+            'lineage.err', 'lineage.json', 'lineage.out', 'report.txt', 'snapshot.err', 'snapshot.json', 'snapshot.out',
+            'workflow.json'))})
         for name, digest in receipt['files'].items():
             self.assertEqual(SHA((self.directory / name).read_bytes()).hexdigest(), digest)
         self.assertTrue(self.reread()['running'], 'the factory runs again')
@@ -825,7 +830,8 @@ class Collect(Case):
         self.refused('the run was not approved', 'collect', 'run-Unknown', '--end', 'gates_passed')
         self.refused('the run ID, project name', 'collect', '../x', '--end', 'gates_passed')
         (self.directory / 'approval.json').write_text(json.dumps({**self.approval, 'run': 'run-Other'}))
-        self.refused('the approval is for another run', *self.PASS)
+        self.refused('a kept file changed', *self.PASS)
+        self.assertEqual(self.details(), 'the approval is for another run')
 
     def test_the_launch_must_be_the_approved_one(self):
         launch = self.approval['launch']
@@ -1030,8 +1036,40 @@ class Collect(Case):
         kinds = [('lock' if call[1] == '-i' else 'list' if 'list' in call else None) if call[0] == 'exec' else call[0]
                  for call in self.calls()]
         lock = len(kinds) - 1 - kinds[::-1].index('lock')
-        self.assertEqual(kinds[lock:lock + 3], ['lock', 'list', 'stop'], 'the look at the workflows is under the lock')
+        self.assertEqual(kinds[lock:lock + 4], ['lock', 'list', 'inspect', 'stop'], 'the look at the workflows is under the lock')
         self.assertFalse((self.home / 'lock-held').exists())
+
+    def test_a_launch_lock_that_is_lost_stops_nothing(self):
+        """Its holder dies while the workflows are listed, and a launch could begin."""
+        self.write(lock_dies=True)
+        self.refused('the launch lock was lost, so nothing was stopped', *self.PASS)
+        self.assertEqual((self.called('stop'), self.called('start')), (0, 0))
+        self.assertTrue(self.reread()['running'])
+        self.assertEqual(list((self.state / 'stopped').iterdir()), [])
+        self.nothing_exported()
+        self.write(lock_dies=False)
+        self.passes(*self.PASS)
+
+    def test_the_run_must_be_among_the_workflows_that_are_closed(self):
+        self.write(show=self.fake['workflows'], workflows=[])
+        self.refused('or this one is not listed', *self.PASS)
+        self.nothing_exported()
+
+    def test_main_must_be_the_approved_commit_every_time_it_is_read(self):
+        approved, other = 'a' * 40, '9' * 40
+        for told in ([other, approved], [approved, other]):
+            self.write(main=told)
+            self.refused(f'main is not the approved commit: {other}', *self.PASS)
+        self.nothing_exported()
+        self.write(main=[other, approved])
+        self.passes(*self.end('infra', '--reason', 'main moved and came back'))
+        self.assertEqual(self.receipt()['main'], None)
+        self.assertIn(f'main is not the approved commit: {other}', self.receipt()['problems'])
+        self.start_again()
+        self.tell([('B1', 'red', 1, 'red:compile'), ('B1', 'red', 2, 'red:compile')])
+        self.close('fail')
+        self.write(main=other)
+        self.refused('main is not the approved commit', *self.end('capped'))
 
     def test_a_snapshot_that_fails_or_does_not_match(self):
         self.write(snapshot='fail')
@@ -1086,29 +1124,42 @@ class Collect(Case):
         self.refused('records why it was infrastructure: collect.2: lineage', *self.PASS)
         self.refused('there is no refusal to --retry', *self.end('capped', '--retry', 'x'))
         self.passes(*self.PASS, '--retry', 'the disk was full')
-        self.assertEqual(self.receipt()['refusals'], [
-            {'collection': 'collect.1', 'tool': 'lineage', 'infrastructure': 'Docker had crashed'},
-            {'collection': 'collect.2', 'tool': 'lineage', 'infrastructure': 'the disk was full'}])
+        refusals = self.receipt()['refusals']
+        self.assertEqual([(old['collection'], old['tool'], old['infrastructure']) for old in refusals], [
+            ('collect.1', 'lineage', 'Docker had crashed'), ('collect.2', 'lineage', 'the disk was full')])
+        self.assertIn('green_failed', refusals[0]['reason'])
         self.assertEqual(self.receipt()['evidence'], 'collect.3')
 
-    def test_a_refusal_counts_when_the_command_was_killed_before_it_wrote_it_down(self):
-        self.write(lineage='fail')
-        self.refused('green_failed', *self.PASS)
-        (self.evidence() / 'refused.json').unlink()
-        self.write(lineage='ok')
-        self.refused('records why it was infrastructure: collect.1: lineage', *self.PASS)
-        # One that was cut off by a stop signal gave no answer.
-        (self.evidence() / 'lineage.out').write_text('{"reason": "interrupted"}\n')
-        self.passes(*self.PASS)
-        # Lineage outlives the command, and answers later.
-        self.start_again()
-        self.write(lineage='fail', kill_driver=True)
-        with self.run_apart(*self.PASS) as process:
-            self.assertEqual(process.wait(timeout=30), -signal.SIGKILL)
-        self.write(lineage='ok', kill_driver=False)
-        self.refused('collect.1/lineage.out is still running', *self.PASS)
-        self.finished(self.evidence() / 'lineage.out')
-        self.refused('records why it was infrastructure: collect.1: lineage', *self.PASS)
+    def test_a_refusal_counts_from_the_moment_it_is_on_record(self):
+        """The command is cut off right after the decision of a step, or right before. The next evidence is good."""
+        real = program.save
+        for step, change in (('snapshot', {'snapshot': 'fail'}), ('snapshot', {'snapshot_manifest': {'compose_project': 'x'}}),
+                             ('export', {'export': 'fail'}), ('export', {'export_receipt': {'base': '9' * 40}}),
+                             ('lineage', {'lineage': 'fail'}), ('lineage', {'commands': {'compared': 43}})):
+            for recorded in (True, False):
+                with self.subTest(step=step, change=change, recorded=recorded):
+                    self.start_again()
+                    self.write(**change)
+
+                    def save(path, data, **options):
+                        if path.name != f'{step}.json':
+                            return real(path, data, **options)
+                        if recorded:
+                            real(path, data, **options)
+                        raise SystemExit(143)
+
+                    with patch.object(program, 'save', save), self.assertRaises(SystemExit):
+                        self.call(*self.PASS)
+                    self.assertTrue(self.reread()['running'])
+                    self.write(snapshot='ok', snapshot_manifest={}, export='ok', export_receipt={}, lineage='ok', commands={})
+                    if recorded:
+                        for path in self.evidence().glob('*.out'):
+                            path.write_text('{"reason": "pass"}')  # Nobody asks the raw answer again.
+                        self.refused(f'records why it was infrastructure: collect.1: {program.REASONS[step]}', *self.PASS)
+                        self.passes(*self.RETRY)
+                    else:
+                        self.passes(*self.PASS)
+                    self.assertEqual(self.receipt()['evidence'], 'collect.2')
 
     def test_a_retry_never_uses_the_evidence_of_an_earlier_one(self):
         """The workflow passes and lineage breaks. Then the factory says that the run failed, and lineage works."""
@@ -1135,7 +1186,8 @@ class Collect(Case):
             path = self.state / 'tasks/D2' / name
             data = path.read_bytes()
             path.write_bytes(data + b' ')
-            self.refused(f'{name} ', *self.PASS)
+            self.refused('a kept file changed', *self.PASS)
+            self.assertIn(name, self.details())
             path.write_bytes(data)
         self.nothing_exported()
 
@@ -1147,7 +1199,8 @@ class Collect(Case):
         self.passes(*self.end('infra', '--reason', 'lineage does not run'))
         receipt = self.receipt()
         self.assertIn('docker ps exited 1: ps is broken', receipt['problems'][0])
-        self.assertEqual(receipt['refusals'], [{'collection': 'collect.1', 'tool': 'lineage'}])
+        self.assertEqual([(old['collection'], old['tool']) for old in receipt['refusals']], [('collect.1', 'lineage')])
+        self.assertNotIn('infrastructure', receipt['refusals'][0])
         self.assertNotIn('candidate', receipt)
 
     def test_an_interrupted_collection_starts_afresh(self):
@@ -1161,7 +1214,7 @@ class Collect(Case):
         with patch.object(program, 'save', spy):
             self.passes(*self.PASS)
         self.assertEqual(names, ['launch.txt', 'workflow.json', 'ledger.jsonl', 'report.txt', 'chain.json', 'bench-1.json',
-                                 'receipt.json'])
+                                 'snapshot.json', 'export.json', 'lineage.json', 'receipt.json'])
         whole = self.receipt()
         for cut in names:
             with self.subTest(cut=cut):
@@ -1229,27 +1282,57 @@ class Collect(Case):
         self.passes(*self.PASS)
         self.assertEqual(list((self.state / 'stopped').iterdir()), [])
 
+    NOTICE = f'and Docker does not show that it was started again: bench-1, by {Case.RUN}. If it is stopped, start it ' \
+             f'with: docker --context test-context start {"c" * 64}'
+
     def test_a_stop_that_fails(self):
+        """Docker may still be stopping the container, however long it goes on running."""
         self.write(broken=['stop'])
-        self.refused('docker stop exited 1: stop is broken', *self.PASS)
+        err = self.refused('docker stop exited 1: stop is broken', *self.PASS)
+        self.assertIn(self.NOTICE, err)
         self.assertEqual(self.called('start'), 1, 'it may have stopped all the same')
-        self.assertTrue((self.state / 'stopped/bench-1.json').exists(), 'Docker may still be stopping it')
         self.write(broken=[])
+        for _ in range(2):
+            self.assertIn(self.NOTICE, self.refused('an earlier stop of this factory is not settled', *self.PASS))
+        self.assertEqual(self.called('stop'), 1)
+        self.refused('no stop of this factory is on record', 'clear-stop', 'bench-2')
+        self.refused('the run ID, project name', 'clear-stop', '../runs/x')
+        code, out, _ = self.call('clear-stop', 'bench-1')
+        self.assertEqual((code, json.loads(out)), (0, {'project': 'bench-1'}))
         self.passes(*self.PASS)
-        self.assertFalse((self.state / 'stopped/bench-1.json').exists())
+
+    def test_a_stop_that_goes_on_after_the_command_was_killed(self):
+        """The next command comes while the container still runs, and Docker stops it only then."""
+        marker = self.state / 'stopped/bench-1.json'
+        self.write(slow_stop=True)
+        with self.run_apart(*self.PASS) as process:
+            self.wait_for('stopping')
+            process.kill()
+        self.assertTrue(self.reread()['running'])
+        self.assertIn(self.NOTICE, self.call('approve', DEV / 'D1')[2])
+        self.assertTrue(marker.exists())
+        time.sleep(1.5)
+        self.assertFalse(self.reread()['running'])
+        self.assertIn(self.NOTICE, self.call('approve', DEV / 'D1')[2])
+        # Only a start after the stop clears it. Docker drops the zeros at the end of a fraction.
+        for since, over in (('2026-12-30T10:00:00.5Z', False), ('2026-12-30T10:00:00.49Z', False), ('2026-12-30T10:00:00Z', False),
+                            ('0001-01-01T00:00:00Z', False), ('yesterday', False), ('2026-12-30T10:00:00.51Z', True)):
+            with self.subTest(since=since):
+                self.write(running=True, started_at=since, slow_stop=False)
+                self.assertEqual(self.NOTICE in self.call('approve', DEV / 'D1')[2], not over)
+                self.assertEqual(marker.exists(), not over)
+        self.passes(*self.PASS)
 
     def test_a_factory_left_stopped_is_noticed(self):
-        """By every later command, whatever it is for, until the factory runs."""
-        notice = f'the factory bench-1 was left stopped by {self.RUN}. Start it with: docker --context test-context ' \
-                 f'start {"c" * 64}'
+        """By every later command, whatever it is for, until the factory was started."""
         self.write(broken=['start'])
         code, _, err = self.call(*self.PASS)
         self.assertEqual(code, 0, 'the evidence is whole')
-        self.assertIn(notice, err)
+        self.assertIn(self.NOTICE, err)
         self.start_again()
         self.write(broken=[], running=False)
-        self.assertIn(notice, self.call('approve', DEV / 'D1')[2])
-        self.write(running=True)
+        self.assertIn(self.NOTICE, self.call('approve', DEV / 'D1')[2])
+        self.write(running=True, started_at='2026-12-30T12:00:00Z')
         self.passes('approve', DEV / 'D1')
         self.write(running=False)
         self.passes('approve', DEV / 'D1')  # Stopped by someone else, later on.
@@ -1261,9 +1344,9 @@ class Collect(Case):
         self.assertFalse(self.reread()['running'])
         code, _, err = self.call(*self.end('infra', '--reason', 'the host died'))
         self.assertEqual(code, 0)
-        self.assertIn(notice, err)
+        self.assertIn(self.NOTICE, err)
         self.write(broken=['inspect'])
-        self.assertIn(notice, self.call(*self.end('infra', '--reason', 'the host died'))[2])
+        self.assertIn(self.NOTICE, self.call(*self.end('infra', '--reason', 'the host died'))[2])
 
     def test_output_without_end(self):
         with patch.object(program, 'OUTPUT_LIMIT', 200_000):
@@ -1289,45 +1372,94 @@ class Collect(Case):
         self.assertTrue(err.removesuffix('\n').isprintable())
         self.assertLess(len(err), 1300)
 
+    def withheld(self, code, detail, *args):
+        """Refused with this entry of the program's list and nothing else. The detail is in the file."""
+        status, out, err = self.call(*args)
+        self.assertEqual((status, out), (3, ''))
+        self.assertEqual(err, f'benchmark-run: refused: {program.REASONS[code]} (see the end of details.jsonl in the state directory)\n')
+        self.assertIn(detail, self.details())
+
     def test_a_private_run_and_a_sealed_one_show_nothing_of_the_plan(self):
+        secret = 'TestSecretName'
         first = [('B1', 'red', 1, 'red:pass')]
-        lost = [*first, ('B1', 'green', 1, 'green:test:TestSecretName'), ('B1', 'green', 2, 'green:test:TestSecretName')]
+        lost = [*first, ('B1', 'green', 1, f'green:test:{secret}'), ('B1', 'green', 2, f'green:test:{secret}')]
         for dev, experiment in ((False, 'E9-test'), (True, 'E9-test'), (False, None)):
             with self.subTest(dev=dev):
                 approval = {**self.approval, 'experiment': experiment, 'task': {**self.task, 'dev': dev}}
                 (self.directory / 'approval.json').write_text(json.dumps(approval))
-
-                def withheld(reason, *args):
-                    code, out, err = self.call(*args)
-                    self.assertEqual((code, out), (3, ''))
-                    self.assertIn(reason, err)
-                    self.assertIn(f'(details withheld, in {self.evidence() / "refused.json"})', err)
-                    for word in ('TestSecretName', 'B1', 'because of', 'green', 'verify', ': pass', ': fail'):
-                        self.assertNotIn(word, err)
-                    self.assertTrue(json.loads((self.evidence() / 'refused.json').read_text())['detail'])
-
                 self.start_again()
                 self.tell_pass()
+                self.save_launch({**self.approval['launch'], secret: 1})
+                self.withheld('launch', secret, *self.PASS)
+                self.save_launch(self.approval['launch'])
+                self.close(secret)
+                self.withheld('workflow', secret, *self.PASS)
                 self.close('fail')
-                withheld('how Gas City closed the workflow does not fit gates_passed', *self.PASS)
+                self.withheld('end', 'ended as fail', *self.PASS)
                 self.close('pass')
-                self.write(chain=None)
-                withheld('docker exec exited 1', *self.PASS)
+                self.write(main=secret)
+                self.withheld('main', secret, *self.PASS)
+                self.write(main='a' * 40, ledger=f'{secret}\n')
+                self.withheld('ledger', 'damaged', *self.PASS)
+                self.write(show=[{'id': secret}])
+                self.withheld('workflow', 'does not show', *self.PASS)
+                self.write(show=[{secret: 1}])
+                self.withheld('unexpected', 'KeyError', *self.PASS)
+                self.tell_pass()
+                self.write(show=None, chain=None)
+                self.withheld('tool', 'did not verify', *self.PASS)
                 self.tell_pass()
                 self.write(lineage='fail')
-                withheld('lineage did not pass (exit 1)', *self.PASS)
+                self.withheld('lineage', secret, *self.PASS)
+                self.withheld('stands', secret, *self.PASS)
                 self.write(lineage='ok')
-                self.tell(lost)
+                # An attempt without a verdict, whose ledger ID or native bead has the name.
+                self.tell([*first, ('B1', 'green', 1, 'green:compile'), ('B1', 'green', 2, None)])
                 self.close('fail')
-                withheld('it shows capped:', *self.end('blocked'))
+                launch = {key: self.approval['launch'][key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')}
+                self.records[-1]['attempt'] = secret
+                self.write(ledger=with_digests(self.records, launch), attempts=[])
+                self.withheld('workflow', secret, *self.end('capped'))
+                self.write(attempts=[{'id': secret, 'status': 'closed', 'metadata': {'factory.bead': secret}}])
+                self.withheld('attempt', secret, *self.end('capped'))
+                self.tell(lost)
+                self.withheld('end', secret, *self.end('blocked'))
                 answer = self.passes(*self.end('capped'))
                 self.assertEqual(answer.keys(), {'run', 'end', 'receipt', 'receipt_sha256'})
-                self.assertIn('TestSecretName', self.receipt()['reason'])
-                code, out, err = self.call(*self.PASS)
-                self.assertNotIn('TestSecretName', out + err)
+                self.assertIn(secret, self.receipt()['reason'])
+                self.withheld('collected', 'capped', *self.PASS)
                 (self.directory / 'receipt.json').unlink()
-                self.assertEqual(self.passes(*self.end('infra', '--reason', 'my own words'))['reason'], 'my own words')
+                self.assertEqual(self.passes(*self.end('infra', '--reason', 'my own words')).keys(), answer.keys())
+                self.assertEqual(self.receipt()['reason'], 'my own words')
                 (self.directory / 'receipt.json').unlink()
+                # The notice of a stopped factory names its container and project.
+                self.tell_pass()
+                self.close('pass')
+                self.start_again()
+                self.write(broken=['start'])
+                self.assertEqual(self.call(*self.PASS)[2], f'benchmark-run: {program.REASONS["stopped"]} (see the end of '
+                                 'details.jsonl in the state directory)\n')
+                self.assertIn('docker --context test-context start', self.details())
+                self.write(broken=[], running=True, started_at='2030-01-01T00:00:00Z')
+
+    def test_one_function_prints(self):
+        """And what it prints for a private run does not depend on the detail, so no call can leak one."""
+        tree = ast.parse((ROOT / 'infra/operator/benchmark-run').read_text())
+        printing = {function.name for function in ast.walk(tree) if isinstance(function, ast.FunctionDef)
+                    for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == 'print'
+                    or isinstance(node, ast.Attribute) and node.attr in ('stdout', 'stderr')
+                    and isinstance(node.value, ast.Name) and node.value.id == 'sys'}
+        self.assertEqual(printing, {'show'})
+        for code in program.REASONS:
+            said = []
+            for detail in ('one', 'TestSecretName'):
+                with redirect_stderr(StringIO()) as err:
+                    program.show(self.state, False, code, detail)
+                said.append(err.getvalue())
+            self.assertEqual(said[0], said[1])
+        with redirect_stdout(StringIO()) as out:
+            program.show(self.state, False, answer={'run': self.RUN, 'reason': 'TestSecretName', 'TestSecretName': 1})
+        self.assertEqual(json.loads(out.getvalue()), {'run': self.RUN})
 
     def test_blocked_and_capped_follow_the_ledger(self):
         first = [('B1', 'red', 1, 'red:pass'), ('B1', 'green', 1, 'green:pass')]
@@ -1375,10 +1507,14 @@ class Collect(Case):
                 self.refused('it shows infra:', *self.end('capped'))
                 self.refused('it shows infra:', *self.end('blocked'))
                 self.passes(*infra)
-        for told in (('closed', None), ('closed', 'odd'), ('closed', 'fail', 'ff-other'), ('odd', 'pass')):
-            with self.subTest(told=told):
+        for *told, changed in (('closed', None, {}), ('closed', 'odd', {}), ('closed', 'fail', 'ff-other', {}), ('odd', 'pass', {}),
+                               # Another bead, stage or attempt than the ledger has.
+                               ('closed', 'fail', {'gc.iteration': '1'}), ('closed', 'fail', {'gc.iteration': 2}),
+                               ('closed', 'fail', {'factory.stage': 'green'}), ('closed', 'fail', {'factory.bead': 'B1'}),
+                               ('closed', 'pass', {'gc.iteration': None})):
+            with self.subTest(told=told, changed=changed):
                 self.start_again()
-                bead(*told)
+                bead(*told, **changed)
                 for args in (self.end('capped'), infra):
                     self.refused('do not agree on what became of it', *args)
         self.write(attempts=[])
@@ -1488,7 +1624,8 @@ class Collect(Case):
         self.fake['workflows'][0]['closed_at'] = 'yesterday'
         self.write()
         self.passes(*self.end('infra', '--reason', 'the clock is wrong'))
-        self.assertIn("not a UTC time: 'yesterday'", self.receipt()['problems'])
+        self.assertIn("not a UTC time: 'yesterday'", self.receipt()['problems'][0])
+        self.assertEqual((self.receipt()['started_at'], self.receipt()['ended_at']), (None, None))
         self.start_again()
         self.write(show=[7])
         self.passes(*self.end('infra', '--reason', 'Gas City answers nonsense'))
@@ -1602,7 +1739,8 @@ class Score(Case):
                     self.due(slot=2, rows=[{'number': 1, 'run_id': 'run-Other', 'candidate_sha': self.candidate}])
                     answer = self.passes(*unseal, status={'pass': 0, 'fail': 1}[result])
                     self.assertEqual(answer['oracle'], result)
-                    self.assertEqual('reason' in answer['verdict'], package is None)
+                    self.assertEqual(answer.keys(), {'run', 'oracle', 'receipt', 'receipt_sha256'})
+                    self.assertIn(result, Path(answer['receipt']).read_text())
 
     def test_an_infrastructure_failure_is_reported_at_once_and_can_be_repeated(self):
         """Without a reason that tells how far the oracle came: it tries the base only after the candidate passed."""
@@ -1614,45 +1752,59 @@ class Score(Case):
                 self.write(launched=[], workflows=[], manifest={'sha256': 'b' * 64, 'value': self.manifest(task=task)})
                 self.collected('--experiment', 'E9-test', task=package)
                 self.write(oracle='infra', oracle_verdict={'reason': 'base_inconclusive', 'base_tree': '1' * 40})
-                for number in (1, 2):
-                    answer = self.passes(*self.SCORE, status=3)
-                    self.assertEqual((answer['oracle'], answer['reason'], Path(answer['receipt']).name),
-                                     ('infra', None, f'{number}.json'))
+                asked = self.called('oracle')
+                for number, more in ((1, ()), (1, ()), (2, ('--reconcile', 'the disk was full')), (2, ())):
+                    answer = self.passes(*self.SCORE, *more, status=3)
+                    self.assertEqual((answer.keys(), answer['oracle'], Path(answer['receipt']).name),
+                                     ({'run', 'oracle', 'receipt', 'receipt_sha256'}, 'infra', f'{number}.json'))
+                    self.assertEqual(self.called('oracle'), asked + number)
                     kept = Path(answer['receipt']).read_bytes()
                     self.assertEqual(SHA(kept).hexdigest(), answer['receipt_sha256'])
                     self.assertEqual({**json.loads(kept), 'at': 0}, {'schema': 1, 'result': 'infra', 'reason': None, 'at': 0})
                 self.write(oracle='pass', oracle_verdict={})
-                self.assertEqual(self.passes(*self.SCORE), {'run': self.RUN, 'oracle': 'ran'})
+                self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'x'), {'run': self.RUN, 'oracle': 'ran'})
                 self.assertEqual(self.passes('collect', self.RUN, '--end', 'gates_passed')['end'], 'gates_passed')
 
     def test_a_dev_infrastructure_failure_says_why(self):
         self.collected()
         self.write(oracle='infra')
-        self.assertEqual(self.passes(*self.SCORE, status=3)['reason'], 'why infra')
-        # One that ends with the status for infrastructure and says nothing judged nothing.
-        self.write(oracle='silent', oracle_exit=3)
-        self.assertEqual(self.passes(*self.SCORE, status=3)['reason'], 'no verdict')
+        self.assertEqual(self.passes(*self.SCORE, status=3)['verdict']['reason'], 'why infra')
 
     def test_an_unclear_answer_is_not_asked_again(self):
         """It may have been a fail. Only the operator can say that there was no answer."""
         self.collected('--experiment', 'E9-test')
+        silent = [{'oracle': 'silent', 'oracle_exit': status} for status in (0, 1, 2, 3, 143)]
         for change in ({'oracle_verdict': {'result': 'pass'}}, {'oracle_verdict': {'candidate': '9' * 40}},
                        {'oracle_verdict': {'base': '9' * 40}}, {'oracle_verdict': {'suite_sha256': '9' * 64}},
-                       {'oracle_exit': 0}, {'oracle_exit': 3}, {'oracle': 'silent', 'oracle_exit': 1},
-                       {'oracle': 'silent', 'oracle_exit': 0}, {'oracle': 'infra', 'oracle_exit': 1}):
+                       {'oracle_exit': 0}, {'oracle_exit': 3}, {'oracle': 'infra', 'oracle_exit': 1}, *silent):
             with self.subTest(change=change):
                 shutil.rmtree(self.state / 'sealed')
                 self.write(**{'oracle': 'fail', 'oracle_verdict': {}, 'oracle_exit': None, **change})
                 for _ in range(2):
-                    err = self.refused('gave no whole verdict', *self.SCORE)
-                    self.assertNotIn('fail', err)
+                    self.assertNotIn('fail', self.refused('the oracle gave no whole verdict', *self.SCORE))
                 self.write(oracle='pass', oracle_verdict={}, oracle_exit=None)
                 self.refused('is not asked again', *self.SCORE)
                 asked = self.called('oracle')
                 self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'the disk was full')['oracle'], 'ran')
                 self.assertEqual(self.called('oracle'), asked + 1)
-                first = json.loads((self.state / 'sealed' / self.RUN / '1.json').read_text())
-                self.assertEqual((first['result'], first['reason']), ('infra', 'the disk was full'))
+                note = json.loads((self.state / 'sealed' / self.RUN / '1.reconciled.json').read_text())
+                self.assertEqual(note['reason'], 'the disk was full')
+                self.refused('there is nothing to --reconcile', *self.SCORE, '--reconcile', 'again')
+
+    def test_an_oracle_that_never_started_is_asked_again(self):
+        self.collected()
+        with patch.object(program.sys, 'executable', '/nonexistent/python'):
+            self.refused('/nonexistent/python did not start', *self.SCORE)
+        self.assertEqual(list((self.directory / 'score').iterdir()), [])
+        self.assertEqual(self.passes(*self.SCORE)['oracle'], 'pass')
+        # The operator's word is on record, and the command was cut off before it asked again.
+        shutil.rmtree(self.directory / 'score')
+        self.write(oracle='silent', oracle_exit=3)
+        self.refused('the oracle gave no whole verdict', *self.SCORE)
+        self.write(oracle='pass', oracle_exit=None)
+        with patch.object(program.Oracle, 'ask', side_effect=SystemExit(143)), self.assertRaises(SystemExit):
+            self.call(*self.SCORE, '--reconcile', 'the disk was full')
+        self.assertEqual(self.passes(*self.SCORE)['oracle'], 'pass')
 
     def test_a_verdict_survives_a_command_that_was_killed_after_it(self):
         self.collected()
@@ -1696,8 +1848,8 @@ class Score(Case):
         # The oracle answers a stop signal, even if this command is gone by then.
         with (self.directory / 'score/1.out').open('w') as out:
             out.write('{"schema": 1, "result": "infra", "reason": "interrupted"}\n')
-        self.refused('there is nothing to --reconcile', *self.SCORE, '--reconcile', 'x')
-        self.assertEqual(self.passes(*self.SCORE)['oracle'], 'pass')
+        self.assertEqual(self.passes(*self.SCORE, status=3)['oracle'], 'infra')
+        self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'it was stopped')['oracle'], 'pass')
         # A new unclear try is not covered by the note on the last one.
         shutil.rmtree(self.directory / 'score')
         self.write(oracle='silent', oracle_exit=1)
@@ -1712,7 +1864,7 @@ class Score(Case):
 
 @unittest.skipUnless(os.environ.get('BENCHMARK_RUN_DOCKER') == '1', 'set BENCHMARK_RUN_DOCKER=1')
 class DockerRun(Case):
-    """The real volumes, stop, snapshot, export and oracle, on D1's reference solution. Lineage stays a fake."""
+    """The real volumes, stop, snapshot, export, lineage and oracle, on D1's reference solution."""
 
     def docker(self, *args, **options):
         return subprocess.run([self.real, *args], check=True, capture_output=True, text=True, **options).stdout.strip()
@@ -1726,7 +1878,7 @@ class DockerRun(Case):
         docker.write_text(docker.read_text().replace("'test-context'", repr(context)))
         self.enterContext(patch.dict(os.environ, {'REAL_DOCKER': self.real}))
         for name, value in (('SNAPSHOT', 'infra/operator/volume-snapshot.sh'), ('EXPORT', 'infra/oracle/export_candidate.py'),
-                            ('ORACLE', 'infra/oracle/bench.py')):
+                            ('LINEAGE', 'infra/lineage/catalog.py'), ('ORACLE', 'infra/oracle/bench.py')):
             self.enterContext(patch.object(program, name, ROOT / value))
 
         self.task = json.loads((self.state / 'tasks/D1/approval.json').read_text())
@@ -1740,7 +1892,7 @@ class DockerRun(Case):
         subprocess.run(['git', 'clone', '--quiet', '--branch', 'seed', str(self.state / 'tasks/D1/seed.bundle'), str(repo)],
                        env=env, check=True, capture_output=True)
         test = repo / json.loads((DEV / 'D1/plan.json').read_text())['beads'][0]['test_files'][0]
-        test.write_text(f'package {test.parent.name}\n')
+        shutil.copyfile(ROOT / 'infra/tests/stockroom' / f'{test.name}.fixture', test)
         git('add', '--all')
         git('commit', '--quiet', '-m', 'red')
         red = git('rev-parse', 'HEAD')
@@ -1791,9 +1943,26 @@ class DockerRun(Case):
             self.assertEqual(other.stdout.readline(), b'held\n')
             self.refused('a launch is in progress', 'collect', self.RUN, '--end', 'gates_passed')
             self.docker('restart', '-t', '0', f'{project}-city-1')
+        # The operator's `docker restart` settles a stop, and a container that only runs does not.
+        marker, since = self.state / 'stopped' / f'{project}.json', program.running_since(context, factory.container)
+        for started, settled in ((since, False), (since[:-1] + '/', True)):  # '/' sorts before every digit.
+            marker.write_text(json.dumps({'project': project, 'context': context, 'container': factory.container,
+                                          'run': self.RUN, 'shown': True, 'running_since': started}))
+            self.call('approve', DEV / 'D1')
+            self.assertEqual(marker.exists(), not settled)
+
         self.passes('collect', self.RUN, '--end', 'gates_passed')
         self.assertEqual(self.receipt()['candidate'], green)
         self.assertEqual(self.docker('inspect', '--format', '{{.State.Running}}', f'{project}-city-1'), 'true')
+        self.assertGreater(program.running_since(context, factory.container), since)
+        self.assertEqual(list(marker.parent.iterdir()), [], 'Docker itself showed the restart')
+        # What the real lineage says is what the fake one says above.
+        said = json.loads((self.evidence() / 'lineage.out').read_text())
+        self.assertEqual({key: said[key] for key in ('reason', 'base', 'candidate', 'plan_sha256', 'bundle_sha256', 'beads', 'judged')},
+                         {'reason': 'pass', 'base': self.task['base'], 'candidate': green, 'plan_sha256': self.task['plan_sha256'],
+                          'bundle_sha256': self.receipt()['bundle_sha256'], 'beads': 1, 'judged': 2})
+        self.assertEqual([(entry['stage'], entry['check'], entry.get('commands')) for entry in said['commits']],
+                         [('red', 'red:pass', None), ('green', 'green:pass', program.COMMANDS)])
         verdict = self.passes('score', self.RUN)['verdict']
         self.assertEqual((verdict['result'], verdict['passed'], verdict['total']), ('pass', 16, 16))
 
