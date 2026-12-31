@@ -819,7 +819,7 @@ func (s *Store) Add() {}
         # A pack that is full without any excerpt. The check and the task stay, and the output keeps both ends.
         beads = two_beads()
         beads[0]['reads'] = []
-        room = 1000
+        room = 3000  # More than half of the output.
         self.fill(beads, LIMIT - room)
         data, pack = self.render('B1', 'test-author', self.base, more=self.retry(output))
         cut = pack['previous_attempt'].pop('output')

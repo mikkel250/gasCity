@@ -461,6 +461,7 @@ class BatchOutcomeTests(unittest.TestCase):
 
     def test_answer_is_accepted_only_with_a_ledger_that_the_next_stage_reads(self):
         run, ledger, parent = self.batch_run(), batch_cases.ledger, '1' * 40
+        run.pack_problem = lambda *_args: None
         child = mock.Mock(returncode=0, **{'poll.return_value': 0})
         answer = subprocess.CompletedProcess([], 0, b'run\n', b'')
         launch, judging, verdict = ledger.passed(run.identity, 'C2', 'red', parent, parent)
@@ -517,6 +518,7 @@ class BatchOutcomeTests(unittest.TestCase):
     def test_prepare_answer_must_be_the_exact_bytes_the_guard_accepts(self):
         guard = (TESTS.parent / 'experimental/cursor-guard').read_text()
         run, parent = self.batch_run(), '1' * 40
+        run.pack_problem = lambda *_args: None
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             (directory / 'C2/red').mkdir(parents=True)
@@ -539,6 +541,45 @@ class BatchOutcomeTests(unittest.TestCase):
                             outcome = run.prepare('C2', 'red')
                             self.assertEqual(outcome == expected, stdout == answer, outcome)
                             self.assertEqual(outcome.startswith('inconsistent prepare'), stdout != answer, outcome)
+
+    def test_a_launch_is_accepted_only_with_its_own_pack(self):
+        run, test = self.batch_run(), b'package main\n'
+        good = {'run_id': 'run-canary', 'bead_id': 'C2', 'role': 'implementer', 'parent_commit': '2' * 40,
+                'plan_sha256': 'd' * 64, 'interfaces': {'available': [{'path': 'code.go', 'declaration': 'func f()'}]},
+                'excerpts': [{'path': 'catalog_c2_test.go', 'symbol': '', 'text': test.decode()}]}
+        blobs = {'code.go': b'func f() {}\n', 'catalog_c2_test.go': test}
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            run_directory = directory / 'run-canary'
+            packs = run_directory / 'packs'
+            given = packs / 'C2.implementer.json'
+
+            def problem(change=None, after=lambda _digest: None, stage='green'):
+                shutil.rmtree(run_directory, ignore_errors=True)
+                packs.mkdir(parents=True)
+                data = json.dumps({**good, **(change or {})}).encode()
+                digest = sha256(data).hexdigest()
+                for path in (given, packs / f'{digest}.json'):
+                    path.write_bytes(data)
+                after(digest)
+                return run.pack_problem('C2', stage, '2' * 40, {'pack_sha256': digest})
+
+            with mock.patch.multiple(batch_cases, RUN=run_directory, blob=lambda _oid, path: blobs[path]):
+                self.assertIsNone(problem())
+                for name, fault in {
+                    **{key: {'change': {key: 'other'}} for key in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')},
+                    'no accepted test': {'change': {'excerpts': []}},
+                    'another declaration': {'change': {'interfaces': {'available': [
+                        {'path': 'code.go', 'declaration': 'func g()'}]}}},
+                    'too large': {'change': {'keep': 'x' * 32 * 1024}},
+                    'changed after the hash': {'after': lambda digest: [
+                        path.write_text('{}') for path in (given, packs / f'{digest}.json')]},
+                    'no copy': {'after': lambda digest: (packs / f'{digest}.json').unlink()},
+                    'a link': {'after': lambda digest: (given.unlink(), given.symlink_to(packs / f'{digest}.json'))},
+                    'no pack': {'after': lambda _digest: given.unlink()},
+                }.items():
+                    with self.subTest(name):
+                        self.assertIsNotNone(problem(**fault))
 
     def test_hold_that_spent_the_attempt_or_the_ledger_is_not_credited(self):
         run, ledger = self.batch_run(), batch_cases.ledger
