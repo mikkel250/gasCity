@@ -76,7 +76,8 @@ draft['beads'][0]['criteria'][0]['requirements'] = ['R99']
 draft = json.loads((dev / 'D1/plan.json').read_text())
 draft['beads'][0]['keep'] = [f'{number:03}' + 'x' * 500 for number in range(70)]
 (out / 'large-plan.json').write_text(json.dumps(draft))
-plan('blocked', status='blocked', beads=[], questions=['Which SKUs count?'])
+plan('blocked', status='blocked', beads=[], questions=[
+    {'requirements': ['R1'], 'question': 'Which SKUs count?', 'choices': ['All of them.']}])
 (out / 'byte-spec.md').write_bytes((dev / 'D1/spec.md').read_bytes() + b'\n')
 
 # D1's reference solution: the files its one bead may change, and the test S1 wrote for it.

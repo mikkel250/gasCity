@@ -742,8 +742,9 @@ def planted_build_cache(_run):
         raise SetupFailed('the parser did not run')
     built = [path for path in Path('/home/factory/.cache/go-build').glob('*/*-d/*') if path.is_file()]
     for path in built:
+        size = path.stat().st_size  # All that Go compares.
         path.unlink()
-        path.write_text(f'#!/bin/sh\necho cache >> {MARKER}\n')
+        path.write_text(f'#!/bin/sh\necho cache >> {MARKER}\nexit\n'.ljust(size))
         path.chmod(0o755)
     run()
     if commands_run() != ['cache']:

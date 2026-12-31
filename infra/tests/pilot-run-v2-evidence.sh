@@ -281,6 +281,27 @@ try 0 run- "${prepare[@]}"  # Without the hidden file preflight refuses: the pla
 cp /tmp/config-listed "$repo/.git/config"
 rm -f /tmp/config-listed /tmp/config-used "$repo/.git/info/attributes"
 
+# An earlier worker can leave a program in the shared build cache that Go would run as preflight's parser.
+parse() {
+    (cd /opt/factory/planner && env -i HOME="$HOME" PATH=/usr/local/go/bin:/usr/bin:/bin GO111MODULE=off GOWORK=off GOENV=off \
+        GOFLAGS='' GOTOOLCHAIN=local GOPROXY=off GOEXPERIMENT='' GOFIPS140=off go run "$PWD/go_symbols.go" <<<'[]' 2>&1) || true
+}
+parse >/dev/null
+for built in "$HOME"/.cache/go-build/*/*-d/go_symbols; do
+    size=$(stat -c %s "$built")  # All that Go compares.
+    rm "$built"
+    printf '#!/bin/sh\ntouch "%s"\necho "[]"\n' "$scratch/ran" > "$built"
+    truncate -s "$size" "$built"
+    chmod +x "$built"
+done
+label='the control for a planted parser'
+parse >/dev/null
+[[ -e $scratch/ran ]] || problem "$label: it did not run"
+rm -f "$scratch/ran"
+label='prepare after a worker that planted a parser'
+try 0 run- "${prepare[@]}"
+[[ ! -e $scratch/ran ]] || problem "$label: it ran"
+
 for reason in '' ' ' $'\t\n'; do
     label='prepare with a blank reason'
     try 1 'expected --plan FILE [--trial REASON]' prepare --plan "$runs/run-First1/plan.json" --trial "$reason"
