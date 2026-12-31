@@ -59,9 +59,9 @@ git(repo, f'--work-tree={out / "D1-tree"}', 'add', '--all', '--force')
 agents = git(repo, 'commit-tree', '-m', 'seed', git(repo, 'write-tree'))
 bundle('agents', repo, agents)
 plan('agents', base_commit=agents)
-git(repo, 'read-tree', base)
-git(repo, 'update-index', '--chmod=+x', 'README.md')
-executable = git(repo, 'commit-tree', '-m', 'seed', git(repo, 'write-tree'))
+files = git(repo, 'ls-tree', base).splitlines()
+files = [line.replace('100644', '100755') if line.endswith('\tREADME.md') else line for line in files]
+executable = git(repo, 'commit-tree', '-m', 'seed', git(repo, 'mktree', data=''.join(f'{line}\n' for line in files).encode()))
 bundle('executable', repo, executable)
 plan('executable', base_commit=executable)
 extra = git(repo, 'hash-object', '-w', '--stdin', data=b'the fix\n')
@@ -128,7 +128,13 @@ case "\$1 \$2" in
 esac
 exec "$(command -v gc)" "\$@"
 SHIM
-chmod +x "$scratch/bin/gc"
+# Kills prepare as it publishes the run, on request.
+cat > "$scratch/bin/mv" <<'SHIM'
+#!/bin/bash
+[[ -z ${KILL_PUBLISH:-} || $1 != -T || $* != */pilot-runs/run-* ]] || kill -KILL $PPID
+exec /usr/bin/mv "$@"
+SHIM
+chmod +x "$scratch/bin/gc" "$scratch/bin/mv"
 export PATH=$scratch/bin:$PATH
 
 objects() { git -C "$repo" cat-file --batch-all-objects --batch-check; }
@@ -209,7 +215,7 @@ refuse_upload() {
     [[ $status == 1 && ! -s $scratch/out ]] && grep -Fq -- "$text" "$scratch/err" ||
         problem "$label: exit $status without \"$text\": $(tail -n 3 "$scratch/err")"
 }
-objects > "$scratch/before"
+objects > "$scratch/unseeded"  # refuse has its own file.
 NO_FORMULA=1 refuse_upload 'an upload' 'no protected formula'
 ! seeds_left || problem 'a refused prepare left the upload'
 guard=/factory/city/.gc/runtime/cursor-guard
@@ -217,29 +223,44 @@ mkdir -p "$guard/inflight"
 refuse_upload 'an upload beside a worker' 'a worker is running and could read the seed'
 rmdir "$guard/inflight"
 ! seeds_left || problem 'a prepare refused beside a worker left the upload'
-exec 7>"$runs/seed.lock"
-flock 7
-refuse_upload 'an upload beside another prepare' 'another seed is being prepared'
-[[ -e $uploaded/seed.bundle ]] || problem 'a prepare without the seed lock removed files that may be in use'
-exec 7>&-
-# What this one left goes with the next prepare. If it cannot, nothing is prepared.
+upload D1  # Never prepared.
+# What an upload left goes with the next prepare. If it cannot, nothing is prepared.
 mkdir "$uploaded/kept"
 touch "$uploaded/kept/file"
 chmod 500 "$uploaded/kept"
 refuse 'files that cannot be removed' 'cannot remove the seed files in' "${good[@]}"
 chmod 700 "$uploaded/kept"
-# Killed while the seed is unpacked. Nothing reaches the repository, and the next prepare below cleans up.
-setsid pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 &
-victim=$!
-for _ in {1..600}; do
-    ! compgen -G "$runs/.seed-*/checkout/go.mod" >/dev/null || break
-    sleep .05
+# Killed while the seed is unpacked, and while the judge looks at it. Everything is still in .seed-*, and the next
+# prepare cleans up.
+for sight in 'checkout/go.mod' 'bead-judge-*/work'; do
+    setsid pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 &
+    victim=$!
+    for _ in {1..1200}; do
+        ! compgen -G "$runs/.seed-*/$sight" >/dev/null || break
+        sleep .05
+    done
+    kill -KILL -- "-$victim" || problem "$sight: prepare had ended before it was killed"
+    wait "$victim" 2>/dev/null || true
+    compgen -G "$runs/.seed-*/seed.bundle" >/dev/null || problem "$sight: nothing was left, so this proves nothing"
+    ! compgen -G '/tmp/pilot-seed-*' >/dev/null && ! compgen -G '/tmp/bead-judge-*' >/dev/null ||
+        problem "$sight: a killed prepare left the seed where nothing looks for it"
+    for _ in {1..200}; do  # The judge stops by itself, and removes its own files.
+        compgen -G "$runs/.seed-*/bead-judge-*" >/dev/null || break
+        sleep .05
+    done
 done
-kill -KILL -- "-$victim" || problem 'prepare had ended before it was killed'
-wait "$victim" 2>/dev/null || true
-compgen -G "$runs/.seed-*/seed.bundle" >/dev/null || problem 'the killed prepare left nothing, so this proves nothing'
 [[ -z $(compgen -G "$runs/run-*") ]] || problem 'a killed prepare made a run'
-objects | cmp -s - "$scratch/before" || problem 'a refused or killed prepare added an object'
+objects | cmp -s - "$scratch/unseeded" && [[ ! -e $runs/seed.claim ]] ||
+    problem 'a prepare that was refused, or killed during its checks, added an object or claimed the volumes'
+# Killed after the import. The volumes are D1's now, for the retry below, and D5 stays out.
+status=0
+KILL_PUBLISH=1 pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 || status=$?
+[[ $status == 137 && $(<"$runs/seed.claim") == "$(jq -r .base_commit /seeds/D1-plan.json)" ]] ||
+    problem "not killed as it published: exit $status: $(tail -n 2 "$scratch/out")"
+[[ -z $(compgen -G "$runs/run-*") ]] || problem 'a prepare killed as it published made a run'
+rm -rf "$runs"/.seed-*  # Else the next refusal would remove them, and this would look like a change.
+refuse 'D5 after a killed prepare of D1' 'another stockroom seed' \
+    --plan /seeds/D5-plan.json --spec /seeds/D5-spec.md --seed /seeds/D5.bundle
 
 # prepared TASK FORMULA BEADS: prepare it, and compare the run with the task. Sets run.
 prepared() {
@@ -260,7 +281,7 @@ prepared() {
         "$directory/manifest.json" >/dev/null || problem "$label: unexpected manifest: $(<"$directory/manifest.json")"
     [[ $(ls "$directory/packs" | wc -l) -eq $((2 * $(jq length <<<"$3"))) ]] || problem "$label: not two packs for each bead"
 }
-objects | LC_ALL=C sort > "$scratch/before"
+LC_ALL=C sort "$scratch/unseeded" > "$scratch/before"
 git -C "$repo" for-each-ref > "$scratch/refs"
 prepared D1 catalog-batch-1 '["B1"]'
 ! seeds_left || problem 'prepare left seed files behind'
@@ -296,6 +317,29 @@ pilot-run launch "$first" > "$scratch/out" 2> "$scratch/err" || status=$?
 pilot-run prepare "${arguments[@]}" --trial upload > "$scratch/out" 2> "$scratch/err" ||
     problem "an upload was not prepared: $(tail -n 3 "$scratch/err")"
 ! seeds_left || problem 'prepare left the upload'
+# Two at once: the second refuses, and leaves its upload alone because the first may be reading there.
+pilot-run prepare --plan /seeds/D8-plan.json --spec /seeds/D8-spec.md --seed /seeds/D8.bundle --trial both \
+    > "$scratch/both" 2>&1 &
+other=$!
+for _ in {1..1200}; do
+    ! compgen -G "$runs/.seed-*/checkout/go.mod" >/dev/null || break
+    sleep .05
+done
+refuse_upload 'a second prepare at once' 'a seed is already being prepared'
+[[ -e $uploaded/seed.bundle ]] || problem 'a prepare without the seed lock removed files that may be in use'
+wait "$other" || problem "the first of two prepares failed: $(tail -n 3 "$scratch/both")"
+! seeds_left || problem 'the first of two prepares left seed files'
+# A stockroom run needs the claim of its own seed.
+mv "$runs/seed.claim" "$scratch/claim"
+for claim in '' eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee; do
+    [[ -z $claim ]] || echo "$claim" > "$runs/seed.claim"
+    status=0
+    pilot-run launch "$first" > "$scratch/out" 2> "$scratch/err" || status=$?
+    [[ $status == 1 && ! -e $runs/$first/dispatch.json ]] &&
+        grep -Fq "these volumes are not claimed for the seed of $first" "$scratch/err" ||
+        problem "launched with the claim '$claim': exit $status: $(tail -n 2 "$scratch/err")"
+done
+mv -f "$scratch/claim" "$runs/seed.claim"
 launched "$first" catalog-batch-1 '--var bead_1=B1'
 launched "$second" catalog-batch-4 '--var bead_1=B1 --var bead_2=B2 --var bead_3=B3 --var bead_4=B4'
 refuse 'a second run of a launched plan' "was already launched by $first" "${good[@]}"
@@ -305,6 +349,7 @@ pilot-run prepare --plan /plan.json > "$scratch/out" 2> "$scratch/err" ||
     problem "Catalog was not prepared: $(tail -n 3 "$scratch/err")"
 cmp -s "$runs/$(<"$scratch/out")/spec.md" "$catalog" || problem 'the Catalog run has another spec'
 [[ $(jq -r .formula "$runs/$(<"$scratch/out")/manifest.json") == catalog-batch-6 ]] || problem 'not the Catalog formula'
+[[ $(<"$runs/seed.claim") == "$base" ]] || problem 'a Catalog prepare changed the claim'
 
 # D1's reference solution through the installed stage code, judge and verify. Only Gas City is a stand-in.
 python3 -I - "$tools/batch-stage" "$runs/$first" <<'PY' || problem 'the gate did not accept the reference solution of D1'

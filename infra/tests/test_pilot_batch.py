@@ -87,6 +87,22 @@ sys.exit(module.main(['verify', directory, parent]))
 '''.replace('@REAL@', str(REAL_JUDGE))
 
 
+# Runs import-seed as its own process, which a test can kill.
+IMPORTER = '''import importlib.machinery, importlib.util, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+program, factory, judge, shims, *arguments = sys.argv[1:]
+loader = importlib.machinery.SourceFileLoader('pilot_batch', program)
+module = importlib.util.module_from_spec(importlib.util.spec_from_loader('pilot_batch', loader))
+loader.exec_module(module)
+module.FACTORY, module.JUDGE = Path(factory), Path(judge)
+module.batch_stage.GIT_ENV['PATH'] = shims + ':' + os.environ['PATH']
+if sys.platform != 'linux':
+    module.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
+sys.exit(module.main(['import-seed', *arguments]))
+'''
+
+
 def load(path, name):
     loader = importlib.machinery.SourceFileLoader(name, str(path))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
@@ -976,7 +992,7 @@ class Seed(unittest.TestCase):
         if sys.platform != 'linux':
             self.program.batch_stage.LIBC = SimpleNamespace(prctl=lambda *_: 0)
         # The factory's repository, with a root of its own on main.
-        self.pilot = self.root / 'pilot'
+        self.pilot, self.claim = self.root / 'pilot', self.root / 'seed.claim'
         self.git(None, 'init', '-q', '-b', 'main', '--object-format=sha1', self.pilot)
         self.pilot_git = self.pilot / '.git'
         self.git(self.pilot_git, 'update-ref', 'refs/heads/main', self.commit(self.pilot_git, {'go.mod': b'module x\n'}))
@@ -1039,7 +1055,7 @@ class Seed(unittest.TestCase):
         return target, self.call('checkout-seed', bundle, plan or self.plan, spec or self.spec, target)
 
     def add(self, bundle, plan=None, spec=None):
-        return self.call('import-seed', bundle, plan or self.plan, spec or self.spec, self.pilot)
+        return self.call('import-seed', bundle, plan or self.plan, spec or self.spec, self.pilot, self.claim)
 
     def refused(self, reason, bundle, plan=None, spec=None):
         """Neither command takes it, and the pilot repository is as it was."""
@@ -1070,9 +1086,9 @@ class Seed(unittest.TestCase):
                          set(self.git(self.source, 'rev-list', '--objects', '--no-object-names', self.base).split()))
         self.assertEqual(self.git(self.pilot_git, 'for-each-ref'), main)
         self.git(self.pilot_git, 'fsck', '--strict', self.base)
-        # A second run on this seed adds nothing.
-        held = self.objects()
-        self.assertEqual((self.add(self.bundle), self.objects()), ((0, '', ''), held))
+        # A second run on this seed adds no object.
+        held = self.objects()[0]
+        self.assertEqual((self.add(self.bundle), self.objects()[0]), ((0, '', ''), held))
 
     def test_refuses_a_bundle_that_is_not_the_plans_base(self):
         repo = self.copy_source()
@@ -1186,8 +1202,8 @@ class Seed(unittest.TestCase):
         files = self.objects()[1]
         status, out, err = self.add(self.bundle)
         self.assertEqual((status, out), (3, ''))
-        self.assertIn(f'the pilot repository holds something else under the ID of {self.tree}', err)
-        self.assertEqual(self.objects()[1], files)
+        self.assertIn('index-pack', err)
+        self.assertLessEqual(files.items(), self.objects()[1].items())
 
     def git_that(self, index_pack):
         """Put a Git first on the path of the pilot repository's commands that does this instead of index-pack."""
@@ -1205,53 +1221,99 @@ packs={self.pilot_git}/objects/pack
         path.start()
         self.addCleanup(path.stop)
 
-    def test_a_failed_import_leaves_nothing(self):
-        for name, index_pack in {
-                'cut short': 'head -c 3000 | git "$@"',
-                'no room': 'trap "" XFSZ; ulimit -f 2; git "$@"',
-                'killed while it writes': 'head -c 3000 > "$packs/tmp_pack_x"; kill -KILL $$',
-                'killed before the index is there': 'git "$@" && rm -f "$packs"/*.idx && kill -KILL $$',
-                'out of time': 'head -c 3000 > "$packs/tmp_pack_x"; exec sleep 30'}.items():
+    def another_seed(self):
+        """(bundle, plan) of the same program under another commit, as if one of the two had a planted fault."""
+        repo = self.copy_source()
+        other = self.commit(repo, {}, tree=self.tree, message='another seed')
+        return self.bundle_of(repo, other), self.plan_on(other)
+
+    def imported_by_a_process(self):
+        """Run import-seed as pilot-run does, in a process that can be killed. Returns how it ended."""
+        run = subprocess.run([sys.executable, '-c', IMPORTER, self.root / 'tools/pilot-batch', ROOT / 'infra',
+                              self.program.JUDGE, self.root / 'bin', self.bundle, self.plan, self.spec, self.pilot,
+                              self.claim], capture_output=True, timeout=60, check=False)
+        return run.returncode
+
+    def test_a_killed_import_is_completed_by_the_next_one_and_shuts_out_every_other_seed(self):
+        """Killed at each step. A second seed gets in only if the first had not claimed the volumes."""
+        steps = {'before the claim': None,
+                 'after the claim': 'kill -KILL $PPID',
+                 'while it writes': 'head -c 3000 > "$packs/tmp_pack_x"; kill -KILL $PPID',
+                 'before the index is there': 'git "$@"; rm -f "$packs"/*.idx; kill -KILL $PPID',
+                 'after the import': 'git "$@"; kill -KILL $PPID'}
+        for name, index_pack in steps.items():
+            with self.subTest(name):
+                self.setUp()
+                before = self.objects()
+                self.git_that(index_pack or 'exit 1')
+                good = self.program.JUDGE.read_text()
+                if index_pack is None:
+                    self.program.JUDGE.write_text('import os, signal\nos.kill(os.getppid(), signal.SIGKILL)\n')
+                self.assertEqual(self.imported_by_a_process(), -signal.SIGKILL)
+                self.program.JUDGE.write_text(good)
+                self.assertEqual(self.claim.exists(), index_pack is not None)
+                left = self.objects()[1]
+                self.git_that('git "$@"')
+                other = self.another_seed()
+                if index_pack is None:
+                    self.assertEqual(self.objects(), before)
+                    self.assertEqual(self.add(*other), (0, '', ''))
+                    continue
+                status, _, err = self.add(*other)
+                self.assertEqual(status, 3)
+                self.assertRegex(err, f'(belong to|already holds) another (stockroom )?seed, {self.base}')
+                self.assertEqual(self.objects()[1], left)
+                self.assertEqual(self.add(self.bundle), (0, '', ''))
+                self.git(self.pilot_git, 'fsck', '--strict', self.base)
+                self.assertLessEqual(left.keys(), self.objects()[1].keys())  # Nothing in there is ever removed.
+
+    def test_an_import_that_fails_can_be_repeated(self):
+        for name, index_pack in {'cut short': 'head -c 3000 | git "$@"', 'no room': 'trap "" XFSZ; ulimit -f 2; git "$@"',
+                                 'out of time': 'git "$@"; exec sleep 30'}.items():
             with self.subTest(name):
                 self.setUp()
                 self.program.batch_stage.TOOL_LIMIT = 3
-                before = self.objects()
                 self.git_that(index_pack)
-                status, out, err = self.add(self.bundle)
-                self.assertEqual((status, out), (3, ''))
-                self.assertIn('the seed is refused: ', err)
-                self.assertEqual(self.objects(), before)
-                self.git_that('git "$@"')  # Control: only that was wrong.
+                self.assertEqual(self.add(self.bundle)[:2], (3, ''))
+                self.assertEqual(self.claim.read_text(), f'{self.base}\n')
+                self.git_that('git "$@"')
                 self.assertEqual(self.add(self.bundle), (0, '', ''))
-                self.assertNotEqual(self.objects(), before)
 
-    def test_an_import_that_ran_out_of_time_after_its_last_step_counts(self):
-        self.program.batch_stage.TOOL_LIMIT = 3
-        self.git_that('git "$@"; exec sleep 30')
+    def test_the_claim_is_there_before_the_repository_changes(self):
+        self.git_that(f'cp {self.claim} {self.root}/seen; git "$@"')
         self.assertEqual(self.add(self.bundle), (0, '', ''))
-        self.git(self.pilot_git, 'fsck', '--strict', self.base)
+        self.assertEqual((self.root / 'seen').read_text(), f'{self.base}\n')
 
-    def test_what_a_killed_import_left_goes_before_anything_else(self):
-        packs = self.pilot_git / 'objects/pack'
-        names = {'tmp_pack_a1', 'tmp_idx_b2', 'pack-1234.pack', 'pack-1234.rev'}
-        for name in names:
-            (packs / name).write_bytes(b'left')
-        self.program.JUDGE.write_text('')  # Even if this seed is refused in its turn.
-        self.assertEqual(self.add(self.bundle)[0], 3)
-        self.assertEqual(os.listdir(packs), [])
-        # One that cannot be removed. The seed is good.
-        self.setUp()
-        (self.pilot_git / 'objects/pack/tmp_pack_a1').mkdir()
+    def test_a_refused_seed_claims_nothing(self):
         before = self.objects()
-        status, out, err = self.add(self.bundle)
-        self.assertEqual((status, out, self.objects()), (3, '', before))
-        self.assertIn('tmp_pack_a1', err)
-        (self.pilot_git / 'objects/pack/tmp_pack_a1').rmdir()
+        self.program.JUDGE.write_text('')
+        self.assertEqual((self.add(self.bundle)[0], self.claim.exists(), self.objects()), (3, False, before))
+
+    def test_only_the_claimed_seed_gets_in(self):
+        for name, claim in {'another seed': 'e' * 40 + '\n', 'an empty claim': '', 'damage': self.base[:20]}.items():
+            with self.subTest(name):
+                self.claim.write_text(claim)
+                before = self.objects()
+                status, _, err = self.add(self.bundle)
+                self.assertEqual((status, self.objects(), self.claim.read_text()), (3, before, claim))
+                self.assertIn('these volumes belong to another seed', err)
+                self.assertEqual(self.call('claimed', self.claim, self.base)[0], 3)
+        self.claim.unlink()
+        self.assertEqual(self.call('claimed', self.claim, self.base)[0], 3)
+        self.claim.symlink_to(self.root / 'nowhere')
+        self.assertEqual((self.add(self.bundle)[0], self.call('claimed', self.claim, self.base)[0]), (3, 3))
+        self.claim.unlink()
         self.assertEqual(self.add(self.bundle)[0], 0)
-        # A complete pack stays.
-        held = self.objects()
-        self.assertTrue(any(path.suffix == '.pack' for path in held[1]))
-        self.assertEqual((self.add(self.bundle)[0], self.objects()), (0, held))
+        self.assertEqual(self.call('claimed', self.claim, self.base), (0, '', ''))
+        self.assertEqual(self.call('claimed', self.claim, 'e' * 40)[0], 3)
+
+    def test_no_file_of_the_repository_is_ever_removed(self):
+        packs = self.pilot_git / 'objects/pack'
+        for name in ('tmp_pack_a1', 'pack-1234.pack', 'pack-1234.rev', 'notes'):  # Such as a pack that lost its index.
+            (packs / name).write_bytes(b'left')
+        before = self.objects()[1]
+        self.assertEqual(self.add(self.bundle), (0, '', ''))
+        self.assertLessEqual(before.items(), self.objects()[1].items())
 
     def test_refuses_a_seed_that_the_judge_would_refuse_as_a_base(self):
         """With the real judge, because the rules are its own."""

@@ -35,10 +35,12 @@ Only `import-seed`, and `git` when pilot-run makes a worktree, write to the pilo
   pilot-batch checkout-seed BUNDLE PLAN SPEC DIR
       Unpack the bundle in a private repository. Write the files of its commit into the new directory DIR if the
       bundle holds that commit alone, and it is the plan's base and a stockroom seed for this spec.
-  pilot-batch import-seed BUNDLE PLAN SPEC REPO
-      Check the bundle in a private repository again, and that the judge takes its commit as a base. Then add all its
-      objects to REPO in one step. Refuse if REPO holds the seed of another stockroom task, or what an earlier import
-      left cannot be removed. The caller holds the seed lock.
+  pilot-batch import-seed BUNDLE PLAN SPEC REPO CLAIM
+      Check the bundle in a private repository again, and that the judge takes its commit as a base. Refuse if REPO or
+      the file CLAIM shows the seed of another stockroom task. Otherwise write the claim, then add the seed's objects
+      to REPO. This can be repeated after any interruption. The caller holds the seed lock.
+  pilot-batch claimed CLAIM COMMIT
+      Refuse unless the volumes are claimed for the seed with this commit.
   pilot-batch export REPO COMMIT DIR
       Write exactly the files of COMMIT into the existing directory DIR.
   pilot-batch git -C DIR ARGUMENT...
@@ -54,11 +56,9 @@ Exit 3 means the run's records are missing, damaged or do not hold up.
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
-from functools import partial
 import hashlib
 import importlib.machinery
 import importlib.util
-import io
 import json
 import os
 from pathlib import Path
@@ -716,78 +716,59 @@ def require_judgeable(repo, base, plan, spec):
         raise ValueError(f"the judge does not take it as a base: {verdict.get('check')}: {verdict.get('reason')}")
 
 
-def read_objects(git, names):
-    """{ID: (its type and size, its content)} for those of these objects that a repository holds."""
-    output = io.BytesIO(git('cat-file', '--batch', stdin=b''.join(name + b'\n' for name in names)))
-    found = {}
-    for name in names:
-        header = output.readline().split()
-        if header != [name, b'missing']:
-            found[name] = header[1:], output.read(int(header[2]))
-            output.read(1)
-    return found
+def read_claim(claim):
+    """The base commit of the one seed that these volumes are for, or None before the first."""
+    try:
+        return batch_stage.read_file(claim, 64).decode('ascii', 'replace').strip()
+    except FileNotFoundError:
+        return None
 
 
-def clear_unfinished_packs(packs):
-    """Remove what a killed or failed import left, or raise.
+def import_seed(bundle, plan, spec, repo, claim):
+    """Claim these volumes for the seed, and add its objects to the pilot repository.
 
-    Git reads a pack only through its index, which index-pack puts in place last. A pack without one is not in the
-    repository, but anyone can still unpack the file.
-    """
-    names = set(os.listdir(packs)) if packs.is_dir() else set()
-    for name in names:
-        if name.startswith('tmp_') or name.startswith('pack-') and f"{name.partition('.')[0]}.idx" not in names:
-            (packs / name).unlink()
-
-
-def import_seed(bundle, plan, spec, repo):
-    """Add the seed's objects to the pilot repository, unless it holds another task's seed.
-
-    Two seeds can be one program with and without a planted fault, so a worker who finds the other sees the fix.
-    So every check comes before the first write, and index-pack then adds all the objects or none.
+    Two seeds can be one program with and without a planted fault, so a worker who finds the other sees the fix. The
+    claim is on disk before the repository gets anything. So whatever a killed import leaves there belongs to the one
+    seed that these volumes will ever hold, and repeating the import completes it.
     """
     _, runner = planner()
     try:
         base = plan_base(plan)
         shared = repository_git(repo)
-        packs = shared('rev-parse', '--path-format=absolute', '--git-path', 'objects/pack')
-        packs = Path(os.fsdecode(packs.rstrip(b'\n')))
-        clear_unfinished_packs(packs)
         with seed_repository(bundle, base) as (private, objects):
             require_judgeable(private, base, plan, spec)
             module = runner.git(private, 'rev-parse', '--verify', f'{base}:go.mod').strip()
             if found := other_seed(shared, base, module):
                 raise ValueError(f'the pilot repository already holds another stockroom seed, {found}. '
                                  'Use fresh volumes for this task')
-            names = sorted(objects)
-            seed = read_objects(partial(runner.git, private), names)
-            held = read_objects(shared, names)
-            if damaged := [name.decode() for name in held if held[name] != seed[name]]:
-                # Git keeps an object that it already has.
-                raise ValueError(f'the pilot repository holds something else under the ID of {damaged[0]}')
-            if held == seed:
-                return
             pack = runner.git(private, 'pack-objects', '--stdout', '--quiet',
-                              stdin=b''.join(name + b'\n' for name in names))
-            try:
-                shared('index-pack', '--stdin', '--strict', stdin=pack, preexec_fn=batch_stage.die_with_parent)
-            except (OSError, subprocess.SubprocessError):
-                clear_unfinished_packs(packs)
-                # The time limit can strike after Git's last step. The whole seed is there then, and that is a success.
-                if read_objects(shared, names) != seed:
-                    raise
+                              stdin=b''.join(name + b'\n' for name in sorted(objects)))
+        if (claimed := read_claim(claim)) not in (None, base):
+            raise ValueError(f'these volumes belong to another seed, {claimed}. Use fresh volumes for this task')
+        batch_stage.write_file(claim, f'{base}\n'.encode())  # Again, in case its first writer died before the sync.
+        # Refuses an object that the repository holds with other content.
+        shared('index-pack', '--stdin', '--strict', stdin=pack)
     except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError, subprocess.SubprocessError,
             runner.Refused, batch_stage.Infrastructure) as exc:
         raise refused_seed(exc) from None
+
+
+def require_claim(claim, base):
+    try:
+        claimed = read_claim(claim)
+    except OSError as exc:
+        raise Invalid(f'cannot read the claim: {exc!r}') from None
+    if claimed != base:
+        raise Invalid(f'these volumes are for the seed {claimed}, not {base}')
 
 
 def repository_git(repo):
     """A function that runs one Git command in a repository whose config workers can write, and returns its output."""
     env = batch_stage.git_env(repo)
 
-    def git(*args, stdin=b'', **options):
+    def git(*args, stdin=b''):
         done = subprocess.run(['git', '-C', repo, *args], input=stdin, capture_output=True, check=True,
-                              timeout=batch_stage.TOOL_LIMIT, env=env, **options)
+                              timeout=batch_stage.TOOL_LIMIT, env=env)
         return done.stdout
     return git
 
@@ -857,8 +838,10 @@ def main(args):
             take(args[1], args[2], Path(args[3]))
         elif len(args) == 5 and args[0] == 'checkout-seed':
             checkout_seed(*map(Path, args[1:]))
-        elif len(args) == 5 and args[0] == 'import-seed':
-            import_seed(*map(Path, args[1:4]), args[4])
+        elif len(args) == 6 and args[0] == 'import-seed':
+            import_seed(*map(Path, args[1:4]), args[4], Path(args[5]))
+        elif len(args) == 3 and args[0] == 'claimed':
+            require_claim(Path(args[1]), args[2])
         elif len(args) == 4 and args[0] == 'export':
             export(args[1], args[2], Path(args[3]))
         elif len(args) > 3 and args[:2] == ['git', '-C']:
@@ -871,7 +854,8 @@ def main(args):
                   'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR | '
                   'replay RUNS TEST_COMMIT PLAN_COPY PARENT_PID | seed RUN_DIR | '
                   'recheck RECORDS SECONDS PARENT_PID | spec RUN_DIR PLAN_SHA256 | take spec|seed FILE COPY | '
-                  'checkout-seed BUNDLE PLAN SPEC DIR | import-seed BUNDLE PLAN SPEC REPO | '
+                  'checkout-seed BUNDLE PLAN SPEC DIR | import-seed BUNDLE PLAN SPEC REPO CLAIM | '
+                  'claimed CLAIM COMMIT | '
                   'export REPO COMMIT DIR | git -C DIR ARGUMENT...', file=sys.stderr)
             return 2
     except Invalid as exc:
