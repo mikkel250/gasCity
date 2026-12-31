@@ -90,11 +90,18 @@ func TestHelp(t *testing.T) {
 }
 EOF
 git -C "$dir/tests" commit -qam test
+# A killed gate leaves its scratch directory. The next gate removes it once no gate can still be using it.
+mkdir /tmp/pilot-check-{killed,running}
+touch -d '2 hours ago' /tmp/pilot-check-killed
 (cd "$dir/tests" && "$gates/check-red") > "$scratch/red.log" 2>&1 || { cat "$scratch/red.log" >&2; exit 1; }
 sed -i '/if len(args) != 1 {/i\	if len(args) == 1 \&\& args[0] == "--help" { fmt.Fprintln(out, "usage: catalog-check CODE"); return 0 }' \
     "$dir/implementation/main.go"
 git -C "$dir/implementation" commit -qam implementation
 (cd "$dir/implementation" && "$gates/check-green") > "$scratch/green.log" 2>&1 || { cat "$scratch/green.log" >&2; exit 1; }
+[[ $(cd /tmp && echo pilot-check-*) == pilot-check-running ]] ||
+    problem "the gates left or removed the wrong scratch directories: $(cd /tmp && echo pilot-check-*)"
+rmdir /tmp/pilot-check-running
+[[ ! -e ~/.cache/go-build ]] || problem 'a gate used the build cache that workers can write'
 good=$(git -C "$dir/implementation" rev-parse HEAD)
 evidence() { (cd "$dir/artifacts" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
 
@@ -236,12 +243,12 @@ children() { [[ -e /tmp/hung-child && -e /tmp/detached-child ]]; }
 program 'time.Sleep(time.Hour)'
 # The scratch directory of the recheck, which holds the gate's own.
 recheck_scratch() { find /tmp -mindepth 1 -maxdepth 1 -name 'pilot-recheck-*'; }
-export PILOT_RECHECK_LIMIT=20
+export PILOT_RECHECK_LIMIT=40 # The gate first compiles with an empty cache.
 for action in review wait; do
     SECONDS=0
-    expect 'a program that never ends' "$action" 3 'the green recheck gave no answer: check did not finish within 20 seconds' \
+    expect 'a program that never ends' "$action" 3 'the green recheck gave no answer: check did not finish within 40 seconds' \
         "green gate rejected implementation worktree for $run"
-    ((SECONDS >= 20 && SECONDS < 60)) || problem "a program that never ends: $action took ${SECONDS}s; the limit is 20s"
+    ((SECONDS >= 40 && SECONDS < 80)) || problem "a program that never ends: $action took ${SECONDS}s; the limit is 40s"
     children || problem "a program that never ends: $action was stopped before it ran the program"
     rm -f /tmp/{hung,detached}-child
     left=$(running)

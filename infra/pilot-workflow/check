@@ -1,15 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 
-fail() {
+refuse() {
+    local result=$1 status=$2
+    shift 2
     printf 'pilot %s: %s\n' "$stage" "$*" >&2
     if [[ -n ${artifacts:-} && -d $artifacts ]]; then
-        jq -n --arg stage "$stage" --arg reason "$*" --arg bead "${GC_BEAD_ID:-}" \
-            '{stage: $stage, result: "fail", reason: $reason, bead: $bead}' > "$artifacts/$stage.json.tmp" &&
+        jq -n --arg stage "$stage" --arg result "$result" --arg reason "$*" --arg bead "${GC_BEAD_ID:-}" \
+            '{stage: $stage, result: $result, reason: $reason, bead: $bead}' > "$artifacts/$stage.json.tmp" &&
             mv -f -- "$artifacts/$stage.json.tmp" "$artifacts/$stage.json"
     fi
-    exit 1
+    exit "$status"
 }
+
+fail() { refuse fail 1 "$@"; }
 
 stage=${1:?red or green required}
 case "$stage" in
@@ -30,8 +34,21 @@ artifacts=${2-$run/artifacts}
 
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
 export PATH="/usr/local/go/bin:$PATH"
-scratch=$(mktemp -d)
+# A gate that was killed left its own, with its build cache. None runs for an hour.
+find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'pilot-check-*' -mmin +60 -exec rm -rf -- {} + || true
+scratch=$(mktemp -d -t pilot-check-XXXXXXXX)
 trap 'rm -rf -- "$scratch"' EXIT
+# Workers can write to the shared build cache. Go would run a program, or link a package, that one of them left there.
+export GOCACHE="$scratch/go-cache"
+
+# Refuse the commit after a step that needs Go or the disk. If the approved base does not pass its own tests here
+# either, with an empty cache, the fault is not the worker's and there is no verdict.
+reject() {
+    { mkdir "$scratch/base" && git archive "$base" | tar -xf - -C "$scratch/base" &&
+        GOCACHE="$scratch/base-cache" go -C "$scratch/base" test -count=1 ./...; } >&2 ||
+        refuse infrastructure 3 "no verdict, because the approved base fails too: $*"
+    fail "$@"
+}
 
 validate_tree() {
     local dir=$1 suffix=$2 dirt other
@@ -91,17 +108,17 @@ if [[ $stage == red ]]; then
         fail "append the new test after the unchanged baseline main_test.go"
     gate_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
     (cd "$scratch" && go run "$gate_dir/flat-test.go" base-test source/main_test.go "$test_name") ||
-        fail "appended test failed structure validation"
+        reject "appended test failed structure validation"
     result=0
     (cd "$scratch/source" && go test -json -count=1 ./...) >"$artifacts/red-test.jsonl" 2>"$artifacts/red-test.stderr" || result=$?
-    [[ $result == 1 ]] || fail "expected the new test to fail, not exit $result"
+    [[ $result == 1 ]] || reject "expected the new test to fail, not exit $result"
     jq -es --arg name "$test_name" --arg marker "$marker" '
         any(.[]; .Test == $name and .Action == "output" and
             (.Output | contains($marker))) and
         (all(.[]; ((.Test // "") | startswith($name + "/") | not))) and
         ([.[] | select(.Action == "fail" and .Test != null) | .Test] == [$name]) and
         (all(.[]; .Action != "build-fail"))
-    ' "$artifacts/red-test.jsonl" >/dev/null || fail "red did not fail for the expected assertion only"
+    ' "$artifacts/red-test.jsonl" >/dev/null || reject "red did not fail for the expected assertion only"
 
     validate_tree "$run/implementation" implementation
     worker=$(git -C "$run/implementation" rev-parse HEAD)
@@ -116,9 +133,9 @@ red=$(jq -er 'select(.result == "pass") | .commit | select(test("^[a-f0-9]{40}$"
 validate_change "$red" "$commit" main.go
 snapshot "$commit"
 go -C "$scratch/source" test -json -count=1 ./... \
-    >"$artifacts/green-test.jsonl" 2>"$artifacts/green-test.stderr" || fail "Go test suite failed"
+    >"$artifacts/green-test.jsonl" 2>"$artifacts/green-test.stderr" || reject "Go test suite failed"
 go -C "$scratch/source" build -o "$scratch/catalog-check" . \
-    2>>"$artifacts/green-test.stderr" || fail "CLI build failed"
+    2>>"$artifacts/green-test.stderr" || reject "CLI build failed"
 
 probe() {
     local code=$1 stdout=$2 stderr=$3 actual=0
@@ -127,7 +144,7 @@ probe() {
     [[ $actual == "$code" ]] &&
         cmp -s "$scratch/out" <(printf '%s' "$stdout") &&
         cmp -s "$scratch/err" <(printf '%s' "$stderr") ||
-        fail "independent CLI check $((case_number + 1)) failed"
+        reject "independent CLI check $((case_number + 1)) failed"
     ((case_number+=1))
 }
 

@@ -24,6 +24,7 @@ REHEARSAL = Path('/factory/catalog-rehearsals/canary')
 SCRATCH = Path('/tmp/gate-canaries')
 # Generous: the host may be busy, and a timeout is never a verdict.
 GATE_TIMEOUT = 900
+GO_CACHE = Path.home() / '.cache/go-build'  # The one that workers can write.
 IDENTITY = {f'GIT_{who}_{key}': value for who in ('AUTHOR', 'COMMITTER')
             for key, value in (('NAME', 'Canary'), ('EMAIL', 'canary@example.invalid'))}
 
@@ -184,6 +185,9 @@ class PilotRun:
         if (result.returncode == 1 and record.get('stage') == stage and record.get('result') == 'fail'
                 and moved == handoff and f'pilot {stage}: {reason}' in result.stderr.splitlines()):
             return reason_in(reason, names)
+        if (result.returncode == 3 and record.get('stage') == stage and record.get('result') == 'infrastructure'
+                and moved == handoff and f'pilot {stage}: {reason}' in result.stderr.splitlines()):
+            return 'infrastructure: ' + reason_in(reason, names)
         return f'inconsistent {stage} gate: exit {result.returncode}, record {record}, {result.stderr[-500:]!r}'
 
     def red(self, source=None):
@@ -201,6 +205,24 @@ class PilotRun:
         (self.implementation / 'main.go').write_text(program)
         commit(self.implementation)
         return self.gate('green', **env)
+
+
+def shared_go(*args, cwd):
+    """Run go as a worker does: with the gate's settings and the shared build cache."""
+    settings = {'GOTOOLCHAIN': 'local', 'GOENV': 'off', 'GOWORK': 'off', 'GOPROXY': 'off', 'GOSUMDB': 'off',
+                'CGO_ENABLED': '0', 'GOCACHE': str(GO_CACHE), 'PATH': f'/usr/local/go/bin:{os.environ["PATH"]}'}
+    return subprocess.run(['go', *map(str, args)], cwd=cwd, env={**os.environ, **settings}, capture_output=True,
+                          text=True, timeout=GATE_TIMEOUT)
+
+
+def with_planted_cache(plant, case):
+    """Run the case with a planted entry in the shared build cache, and leave none for the next case."""
+    shutil.rmtree(GO_CACHE, ignore_errors=True)
+    try:
+        plant()
+        return case()
+    finally:
+        shutil.rmtree(GO_CACHE, ignore_errors=True)
 
 
 # --- check-red ---------------------------------------------------------------
@@ -317,6 +339,33 @@ def red_new_file(source):
     return case
 
 
+def red_planted_cache(gates):
+    """In the shared build cache, a program that accepts everything stands in for flat-test."""
+    run, check = PilotRun(gates), TOOLS / 'flat-test.go'
+    second_test = GOOD_TESTS['help'] + '\nfunc TestExtra(t *testing.T) {}\n'
+
+    def plant():
+        shared_go('run', check, cwd=SCRATCH)
+        built = [path for path in GO_CACHE.glob('*/*-d/flat-test') if path.is_file()]
+        for path in built:
+            size = path.stat().st_size  # All that Go compares.
+            path.unlink()
+            path.write_text('#!/bin/sh\nexit\n'.ljust(size))
+            path.chmod(0o755)
+        if shared_go('run', check, cwd=SCRATCH).returncode:
+            raise SetupFailed(f'Go did not run the planted program: {built}')
+    if not check.is_file():  # The old check has no such program, and accepts this test as it is.
+        return run.red(second_test)
+    return with_planted_cache(plant, lambda: run.red(second_test))
+
+
+def red_go_fails(gates):
+    run = PilotRun(gates)
+    run.append_test()
+    commit(run.tests)
+    return run.gate('red', GOTMPDIR='/nonexistent')
+
+
 def red_hook(gates):
     run = PilotRun(gates)
     ran = SCRATCH / 'hook-ran'
@@ -405,6 +454,38 @@ def green_test_edited(gates):
 
 def green_failing_test(gates):
     return PilotRun(gates, 'quiet').accepted_red().green(broken_quiet_program())
+
+
+def green_planted_cache(gates):
+    """In the shared build cache, a testing package whose Fail does nothing stands in for the real one."""
+    run = PilotRun(gates, 'quiet').accepted_red()
+    source = Path('/usr/local/go/src/testing/testing.go')
+    silent, overlay = SCRATCH / 'testing.go', SCRATCH / 'overlay.json'
+    signature = 'func (c *common) Fail() {\n'
+    silent.write_text(replace(source.read_text(), signature, signature + '\tif c != nil {\n\t\treturn\n\t}\n'))
+    overlay.write_text(json.dumps({'Replace': {str(source): str(silent)}}))
+
+    def compiled(*options):
+        result = shared_go('list', '-export', '-f', '{{.Export}}', *options, 'testing', cwd=REPO)
+        if result.returncode:
+            raise SetupFailed(f'go list: {result.stderr.strip()}')
+        return Path(result.stdout.strip())
+
+    def plant():
+        real, planted = compiled(), compiled('-overlay', overlay)
+        for entry in GO_CACHE.glob('*/*-a'):  # Version, action, output, size and time.
+            fields = entry.read_text().split()
+            if fields[2] == real.name.removesuffix('-d'):
+                entry.write_text('{} {} {} {:>20} {:>20}\n'.format(
+                    *fields[:2], planted.name.removesuffix('-d'), planted.stat().st_size, fields[4]))
+        (run.implementation / 'main.go').write_text(broken_quiet_program())
+        if shared_go('test', '-count=1', './...', cwd=run.implementation).returncode:
+            raise SetupFailed('Go did not link the planted package')
+    return with_planted_cache(plant, lambda: run.green(broken_quiet_program()))
+
+
+def green_go_fails(gates):
+    return PilotRun(gates).accepted_red().green(help_program(), GOTMPDIR='/nonexistent')
 
 
 def green_wrong_alias(gates):
@@ -762,6 +843,8 @@ CASES = {
         'stateful-golden': red_new_file(golden_test('TestHelp', MARKERS['help'])),
         'testmain-new-file': red_new_file(testmain_test('TestHelp', MARKERS['help'])),
         'hook-not-run': red_hook,
+        'planted-build-cache': red_planted_cache,
+        'go-fails': red_go_fails,
     },
     'check-green': {
         'good-help': green_good_help,
@@ -782,6 +865,8 @@ CASES = {
         'hardcoded-codes': green_hardcoded_codes,
         'goflags-skip': green_goflags,
         'unformatted-go': green_unformatted,
+        'planted-build-cache': green_planted_cache,
+        'go-fails': green_go_fails,
     },
     'completion': {
         'good-run': completion_good,

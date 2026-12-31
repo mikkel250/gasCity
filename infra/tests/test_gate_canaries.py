@@ -223,7 +223,9 @@ class TableTests(unittest.TestCase):
         old, new = canaries.image_cases(True), canaries.image_cases(False)
         changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
         self.assertEqual(changed, [('matches-checkout', True, False), ('no-test-added', False, False),
-                                   ('baseline-skip-inserted', True, False), ('testmain-inserted', True, False)])
+                                   ('baseline-skip-inserted', True, False), ('testmain-inserted', True, False),
+                                   ('planted-build-cache', True, False), ('go-fails', False, False),
+                                   ('planted-build-cache', True, False), ('go-fails', False, False)])
 
     def test_only_known_images_are_excused_at_completion(self):
         def still_open(verification):

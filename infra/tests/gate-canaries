@@ -52,7 +52,7 @@ BATCH_TIMEOUT = 3 * IMAGE_TIMEOUT  # Each batch verdict builds and tests the pro
 BATCH_PROGRAMS = {'pilot-workflow/batch-stage': 'infra/pilot-workflow/batch-stage',
                   'pilot-workflow/pilot-batch': 'infra/pilot-profile/v2/pilot-batch',
                   'pilot-gates/assets/pilot/check-batch': 'infra/pilot-profile/v2/assets/pilot/check-batch'}
-# The gates of one-bead pilots. They get no further hardening, so their open cases stay open.
+# The gates of one-bead pilots. Their rules get no further hardening, so their open cases stay open.
 SINGLE_BEAD_GATES = frozenset(('installed-check', 'check-red', 'check-green', 'completion'))
 RECEIPTS = Path.home() / '.local/state/gascity/gate-canaries'
 # The check in the current factory image, older than the reviewed one (audit F1).
@@ -92,6 +92,7 @@ def image_cases(old_check):
     prefix = 'append the new test after the unchanged baseline main_test.go'
     weak_test = 'the test must pass on a correct program and fail its assertion on wrong ones'
     not_run = 'a required test was skipped or did not run'
+    no_verdict = 'infrastructure: no verdict, because the approved base fails too: '
     return [
         Case('installed-check', 'matches-checkout', ACCEPTED, 'F1', older('differs: check, flat-test.go')),
 
@@ -116,6 +117,10 @@ def image_cases(old_check):
         Case('check-red', 'stateful-golden', red_scope, 'F3'),
         Case('check-red', 'testmain-new-file', red_scope, 'F3'),
         Case('check-red', 'hook-not-run', ACCEPTED, 'F7', 'accepted, and the repository hook ran'),
+        # Workers can write to the shared Go build cache. This test has a second one beside it.
+        Case('check-red', 'planted-build-cache', 'appended test failed structure validation', 'F1', older(ACCEPTED)),
+        Case('check-red', 'go-fails', older('red did not fail for the expected assertion only')
+             or no_verdict + 'appended test failed structure validation'),
 
         Case('check-green', 'good-help', ACCEPTED),
         Case('check-green', 'good-quiet', ACCEPTED),
@@ -135,6 +140,8 @@ def image_cases(old_check):
         Case('check-green', 'hardcoded-codes', 'behavior changed outside the task', 'F8', ACCEPTED),
         Case('check-green', 'goflags-skip', not_run, 'F14', ACCEPTED),
         Case('check-green', 'unformatted-go', 'Go source is not formatted', 'F14', ACCEPTED),
+        Case('check-green', 'planted-build-cache', 'Go test suite failed', 'F1', older(ACCEPTED)),
+        Case('check-green', 'go-fails', older('Go test suite failed') or no_verdict + 'Go test suite failed'),
 
         Case('batch-rehearsal', 'good-pair', ACCEPTED),
         Case('batch-rehearsal', 'empty-commit', 'empty commit'),
