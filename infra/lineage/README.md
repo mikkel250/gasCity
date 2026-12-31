@@ -1,14 +1,17 @@
 # Host lineage verifier
 
-`catalog.py` confirms on the host, before publishing, that each bead's tests came first, stayed unchanged and pass. It reads an [exported bundle](../oracle/README.md#export-from-an-existing-snapshot) and the operator's accepted plan. It takes no ledger, manifest, `red.json` or commit list, so nothing written inside the factory can steer it (audit F6). It publishes nothing and makes no network calls.
+`catalog.py` confirms on the host, before publishing, that each bead's tests came first, stayed unchanged and pass. It reads an [exported bundle](../oracle/README.md#export-from-an-existing-snapshot) and the operator's accepted plan and spec. It takes no ledger, manifest, `red.json` or commit list, so nothing written inside the factory can steer it (audit F6). It publishes nothing and makes no network calls.
 
 ```sh
 python3 -I infra/lineage/catalog.py --bundle-sha256 "$bundle_sha256" \
   --plan-sha256 "$plan_sha256" "$bundle" "$plan" "$candidate"
 ```
 
+For a `stockroom` plan, add `--spec "$spec"`.
+
 - `--bundle-sha256` is the digest in the exporter's receipt.
 - `--plan-sha256` is the digest of the plan the operator accepted, recorded outside the factory. The plan file is refused before the bundle is opened if it differs.
+- `--spec` is the operator's own copy of the plan's spec, never one from the run. It must be a regular file, not a link, of at most 64 KiB. It is read once, and its digest must be the plan's `spec_sha256`, or the run ends before the bundle is opened. Every judgement gets those bytes. Without `--spec`, the plan must name the approved Catalog spec in this checkout; any other plan is refused as `spec_required`.
 - The base commit comes from the plan's `base_commit`.
 
 It needs Python 3.11, Git and a local Docker daemon with the pinned Go image in `../oracle/catalog.py` already cached. A full run of the six-bead reference plan took 272 s on a ten-core host that other containers kept at a load average of 14 to 30; [timings](#measurements) depend heavily on that load.
@@ -19,7 +22,7 @@ It needs Python 3.11, Git and a local Docker daemon with the pinned Go image in 
 2. **Bundle.** The publisher's import: the bundle is unpacked only inside a networkless container, each object is rebuilt on the host and must hash to its ID, and strict `git fsck` must find nothing wrong or unreachable. Host Git never reads the bundle.
 3. **History.** The commits from the base to the candidate form one chain with no merges.
 4. **Commits.** For each bead in order there is exactly one test commit and then one implementation commit, with none missing or left over. The test commit adds exactly the bead's test files, as new regular files. The implementation commit changes only the bead's `Files` and deletes none. Every file either commit adds or changes has mode `100644`, so a symbolic link or an executable is refused here instead of by the judge after earlier beads' code has run. A commit may list at most 999 files and directories, the judge's limit, and 1 MiB of paths. Directories are listed one at a time and each entry is counted before it is kept, so a few small trees that list each other many times are refused without being written out. Every accepted test file has the same mode and blob in every later commit, including the candidate. Paths are whole byte strings from NUL-delimited `git ls-tree`, so a newline in a name can't imitate two declared names (audit F13).
-5. **Judgements.** The [bead judge](../bead_judge/README.md) runs red and then green on each pair in the pinned image. This module holds no red or green rules of its own. A pass needs exit status 0 and a verdict for the same plan digest, bead, stage, parent and commit. Exit status 10 refuses the candidate. Anything else is an infrastructure failure.
+5. **Judgements.** The [bead judge](../bead_judge/README.md) runs red and then green on each pair in the pinned image. This module holds no red or green rules of its own. A pass needs exit status 0 and a verdict for the same plan digest, bead, stage, parent and commit. A green pass must also say that the judge compared the whole [command set](../bead_judge/README.md#command-sets) of the spec's program. Exit status 10 refuses the candidate. Anything else is an infrastructure failure.
 
 Steps 1 to 4 finish for the whole chain before anything from the candidate runs. A run that judged fewer than two commits per bead never passes.
 
@@ -41,17 +44,20 @@ One JSON object on stdout. This is the "lineage verdict" contract in the [roadma
 | `base`, `candidate`, `tree` | The plan's base, the candidate commit and its tree |
 | `beads`, `judged` | Beads in the plan, and judgements that passed |
 | `commits` | Only on a pass: every commit from base to candidate, oldest first |
-| `bead`, `stage`, `commit`, `check`, `seed`, `path` | On a refusal, where it happened. `check` and `seed` come from the judge |
+| `bead`, `stage`, `commit`, `check`, `seed`, `path` | On a refusal, where it happened. `check` and `seed` come from the judge. With `judge_infrastructure`, `check` can be `green:pass`: the judge said so, but its verdict was not one this gate accepts |
 | `image` | The pinned Go image |
 | `helper` | Only with `cleanup_failed`: the container to remove by hand |
 
 Each `commits` entry uses the factory ledger's field names so the two can be compared, though the verifier never reads the ledger:
 
 ```json
-{"bead": "C2", "stage": "green", "parent": "<red commit>", "commit": "<green commit>", "check": "green:pass", "seed": 123}
+{"bead": "C2", "stage": "green", "parent": "<red commit>", "commit": "<green commit>", "check": "green:pass", "seed": 123,
+ "commands": {"set": "catalog-v1", "compared": 248, "complete": true}}
 ```
 
 A red entry's `parent` is the commit the bead starts from. A green entry's `parent` is its red commit.
+
+`commands` is the judge's record of the calls it compared between the bead's parent and the green commit. `set` is `catalog-v1` or `stockroom-v1`, `compared` is at least 1, and `complete` is always `true`, because a green pass without a complete comparison is `judge_infrastructure`. The number isn't checked further: Catalog's depends on the seed, and `stockroom`'s is 44 today. Red entries have no `commands`.
 
 | Reason | Exit | Meaning |
 |---|---:|---|
@@ -66,17 +72,20 @@ A red entry's `parent` is the commit the bead starts from. A green entry's `pare
 | `red_failed`, `green_failed` | 1 | The judge refused the commit; see `check` |
 | `invalid_arguments`, `invalid_sha` | 3 | Bad command line |
 | `invalid_plan`, `plan_mismatch`, `empty_plan`, `bead_without_tests`, `protected_path` | 3 | The plan is not one this gate accepts |
+| `invalid_spec` | 3 | The `--spec` file is missing, over 64 KiB, or not a regular file |
+| `spec_mismatch` | 3 | The `--spec` file is not the one the plan names |
+| `spec_required` | 3 | There is no `--spec`, and the plan does not name the approved Catalog spec |
 | `invalid_bundle` | 3 | The bundle is damaged, or the candidate's history is over the [import limits](#gaps). The second is the candidate's doing, but the import can't tell the two apart |
 | `bundle_hash_mismatch`, `sha_mismatch` | 3 | The bundle is not the exported one, or lacks the base or candidate |
 | `base_too_large` | 3 | The plan's base commit is over the limits of `tree_too_large`. The operator accepted it, so the candidate isn't blamed |
 | `judge_file_missing` | 3 | A file the judge needs is missing from this checkout or isn't a regular file; see `path` |
-| `judge_infrastructure` | 3 | The judge gave no clear verdict: timeout, out of memory or space, a Docker error, or its own infrastructure result |
+| `judge_infrastructure` | 3 | The judge gave no clear verdict: timeout, out of memory or space, a Docker error, its own infrastructure result, or a green pass without a complete command comparison |
 | `nothing_judged` | 3 | The run ended without a judgement for every commit |
 | `bundle_timeout`, `bundle_failed`, `cleanup_failed`, `interrupted`, `infra_error` | 3 | Docker, a signal or the host failed |
 
 ## The judge's container
 
-The judge runs with the same isolation as the publisher's integration sandbox: no network, read-only root, no capabilities, `no-new-privileges`, user 65534, no image pull, no log driver, proxies cleared, a `noexec` `/tmp`, 1 CPU, 128 processes and no swap. Inputs arrive as a tar on stdin; nothing is mounted. The tar holds the bundle, the plan and the eight files the judge reads (`JUDGE_FILES`), and nothing else from this checkout: the candidate's tests run in that container and could read whatever is sent. A stop signal removes the container before the command exits.
+The judge runs with the same isolation as the publisher's integration sandbox: no network, read-only root, no capabilities, `no-new-privileges`, user 65534, no image pull, no log driver, proxies cleared, a `noexec` `/tmp`, 1 CPU, 128 processes and no swap. Inputs arrive as a tar on stdin; nothing is mounted. The tar holds the bundle, the plan, its spec and the eight files the judge reads (`JUDGE_FILES`), and nothing else from this checkout: the candidate's tests run in that container and could read whatever is sent. A stop signal removes the container before the command exits.
 
 **It differs from the publisher sandbox only in executable scratch (512 MB instead of 128 MB), memory (1 GB instead of 512 MB) and the time limit (150 s instead of 100 s).** This is a deviation from "reuse the existing sandbox" for the owner to judge at merge:
 
@@ -112,7 +121,8 @@ A container in which the kernel killed any process for memory gives no verdict, 
 - **The judge's file list is written by hand** in `JUDGE_FILES`. If the judge starts reading another file, add it there; until then a judgement that needs it gives no verdict. An offline test runs the real judge from that list alone.
 - **A hostile candidate can attack its own judgement.** Test code from the commit runs as the judge's user inside the container and could forge that judgement's output. The commit checks in steps 2 to 4 run on the host and can't be reached this way. The charter accepts this until Phase 4.
 - **Bead order is the planner's order.** Where `needs` leaves two beads unordered, the factory must run them in the order preflight writes, or the candidate is refused as `bead_out_of_order`.
-- **Only Catalog plans work**, because the judge checks every plan against the approved Catalog spec.
+- **Only Catalog and `stockroom` plans work**, because the judge accepts no other program. Any other plan with its own spec ends as `judge_infrastructure` with the check `input:plan`.
+- **The judge's search for Catalog in a `stockroom` spec is looser than preflight's title scan** ([run mode](../planner/README.md#run-mode)). This command does not run the title scan. Run full preflight on the host before a plan is approved.
 - **No retries.** One unclear judgement ends the run with exit 3; run it again.
 - **A slow host can be blamed on the candidate.** The judge runs on 1 CPU. If its test suite times out twice for lack of CPU, the judge reports a quality failure and the candidate is refused as `green_failed`. This was not seen, but the margin is thin on a busy host: at a load average of about 44, three of the twelve reference judgements took more than half of the judge's 110 s (63 to 72 s by its own clock).
 - **Out-of-memory detection rests on Docker's `OOMKilled` flag.** It was set in every kill tried here (a child, a test binary and a program a test started), on one Docker version. If a runtime did not set it, a memory-killed program that a test runs would be refused as `green_failed`.
@@ -125,4 +135,4 @@ python3 -m unittest infra.tests.test_catalog_lineage
 CATALOG_LINEAGE_DOCKER=1 python3 -m unittest infra.tests.test_catalog_lineage.DockerCanaries
 ```
 
-The first command uses real Git commits with the bundle import and the judge modelled. The second imports real bundles and runs the real judge in the pinned image; it took 427 s on the loaded host described above, before the tree-size and mode checks were added and not measured since. The first takes about 180 s. Both build the reference chain from the bead judge's tests.
+The first command uses real Git commits with the bundle import and the judge modelled. The second imports real bundles and runs the real judge in the pinned image; both together took 1,099 s on a host at a load average of about 22. The first alone took 390 s at a load average of about 120. Both build the Catalog reference chain and the chains of the `stockroom` tasks D1 and D7 from the bead judge's tests.

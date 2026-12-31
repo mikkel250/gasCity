@@ -1,7 +1,7 @@
 """Lineage verifier canaries on real Git commits.
 
 Set CATALOG_LINEAGE_DOCKER=1 to also import real bundles and run the bead judge
-in the pinned Go image. The reference chain comes from the bead judge's tests.
+in the pinned Go image. The reference chains come from the bead judge's tests.
 """
 import argparse
 from contextlib import redirect_stdout
@@ -31,6 +31,7 @@ with mock.patch.object(sys, 'path', [str(ROOT / 'infra'), *sys.path]):
 
 VERIFIER = ROOT / 'infra/lineage/catalog.py'
 PLAN = reference.PLAN.read_bytes()
+CATALOG_SPEC = reference.CATALOG_SPEC.read_bytes()
 SEED = reference.SEED
 BEADS = reference.BEADS
 STAGES = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
@@ -38,6 +39,8 @@ STAGES = [(bead, stage) for bead in BEADS for stage in ('red', 'green')]
 JUDGE_NEEDS = {'infra/bead_judge/judge.py', 'infra/bead_judge/gosource.go', 'infra/bead_judge/record-status.py',
                'infra/planner/preflight.py', 'infra/planner/scope.py', 'infra/planner/context_packs.py',
                'infra/planner/go_symbols.go', 'infra/planner/specs/catalog-batch-v1.md'}
+COMPARED = {'catalog': dict(set='catalog-v1', compared=248, complete=True),
+            'stockroom': dict(set='stockroom-v1', compared=44, complete=True)}
 REAL_JUDGE_SANDBOX = lineage.judge_sandbox
 
 
@@ -93,14 +96,15 @@ class Fixture(unittest.TestCase):
             commits.append(parent)
         return commits
 
-    def arguments(self, candidate, plan=PLAN, plan_sha256=None, bundle_sha256=None, bundled=None):
+    def arguments(self, candidate, plan=PLAN, plan_sha256=None, bundle_sha256=None, bundled=None, spec=None):
         self.bundled = bundled or candidate
         self.repo.git('update-ref', 'refs/heads/candidate', self.bundled)
         self.repo.git('bundle', 'create', '--quiet', '--version=2', str(self.bundle), 'refs/heads/candidate')
         path = self.root / 'plan.json'
         path.write_bytes(plan)
         return ['--bundle-sha256', bundle_sha256 or digest(self.bundle.read_bytes()),
-                '--plan-sha256', plan_sha256 or digest(plan), str(self.bundle), str(path), candidate]
+                '--plan-sha256', plan_sha256 or digest(plan), str(self.bundle), str(path), candidate,
+                *(['--spec', str(spec)] if spec else [])]
 
     def verify(self, candidate, **kwargs):
         status, verdict = lineage.run(self.arguments(candidate, **kwargs))
@@ -203,6 +207,36 @@ class Fixture(unittest.TestCase):
         return [dict(item, check=f'{item["stage"]}:pass') for item in commits] if check else commits
 
 
+class StockroomChains(Fixture):
+    """The reference solutions of D1, which has one bead, and of D7, which has three in three packages."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        temp = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.chains = {task: reference.StockroomChain(temp / f'{task}.git', task) for task in ('D1', 'D7')}
+
+    def use(self, task):
+        """Work on one task's repository. Returns its chain and the arguments that verify() needs for it."""
+        chain = self.chains[task]
+        self.repo, self.tip = chain.repo, list(chain.beads.values())[-1][2]
+        self.spec = chain.spec.read_bytes()
+        return chain, dict(plan=chain.plan.read_bytes(), spec=chain.spec)
+
+    def edited_accepted_test(self):
+        """D7 with an earlier bead's test edited in the last implementation commit."""
+        chain, inputs = self.use('D7')
+        first, last = json.loads(inputs['plan'])['beads'][0], list(chain.beads)[-1]
+        test, = first['test_files']
+        self.assertTrue(test.startswith('internal/'), test)
+        _, red, green = chain.beads[last]
+        names = self.repo.git('diff-tree', '-r', '--no-commit-id', '--name-only', red, green).split()
+        changes = {name: self.repo.read(green, name) for name in names}
+        changes[test] = self.repo.read(green, test) + b'\n// Edited.\n'
+        commit = self.repo.commit([red], changes)
+        return commit, inputs, dict(bead=last, stage='green', commit=commit, judged=0)
+
+
 class Offline(Fixture):
     """The bundle import and the judge are modelled, so these run without Docker."""
 
@@ -210,7 +244,7 @@ class Offline(Fixture):
         super().setUp()
         self.imports = self.enterContext(mock.patch.object(pub, 'sandbox', side_effect=self.bundle_sandbox))
         self.judge = self.enterContext(mock.patch.object(lineage, 'judge_sandbox', side_effect=self.judge_sandbox))
-        self.requests = []
+        self.requests, self.spec = [], CATALOG_SPEC
         self.answer = lambda request, verdict: (0, verdict)
 
     def bundle_sandbox(self, files, image, script, gate):
@@ -225,19 +259,24 @@ class Offline(Fixture):
 
     def judge_sandbox(self, files, script):
         self.assertEqual(files['input.bundle'], self.bundle.read_bytes())
-        self.assertEqual(files.keys(), JUDGE_NEEDS | {'input.bundle', 'plan.json'})
+        self.assertEqual(files.keys(), JUDGE_NEEDS | {'input.bundle', 'plan.json', 'spec.md'})
+        self.assertEqual(files['spec.md'], self.spec)
         self.assertEqual(files['infra/bead_judge/judge.py'], (ROOT / 'infra/bead_judge/judge.py').read_bytes())
         self.assertTrue(script.startswith(lineage.JUDGE))
         parser = argparse.ArgumentParser(allow_abbrev=False)
-        for option in ('--bead', '--stage', '--parent', '--commit', '--test-commit'):
+        for option in ('--git-dir', '--plan', '--spec', '--bead', '--stage', '--parent', '--commit', '--test-commit'):
             parser.add_argument(option)
-        request = parser.parse_args(shlex.split(script[len(lineage.JUDGE):]))
+        request = parser.parse_args(shlex.split(script.partition('infra/bead_judge/judge.py ')[2]))
+        # Where the script puts the bundle's objects and the tar's files.
+        self.assertEqual((request.git_dir, request.plan, request.spec), ('/tmp/repo', '/tmp/plan.json', '/tmp/spec.md'))
         self.requests.append(request)
         verdict = dict(schema=1, plan_sha256=digest(files['plan.json']), bead=request.bead, stage=request.stage,
                        parent=request.parent, commit=request.commit, seed=len(self.requests), result='pass',
                        check=f'{request.stage}:pass', reason='every check passed', seconds=0.1)
         if request.test_commit:
             verdict['test_commit'] = request.test_commit
+        if request.stage == 'green':
+            verdict['commands'] = dict(COMPARED['catalog' if self.spec == CATALOG_SPEC else 'stockroom'])
         status, verdict = self.answer(request, verdict)
         return status, verdict if isinstance(verdict, bytes) else json.dumps(verdict).encode(), b''
 
@@ -254,7 +293,9 @@ class Offline(Fixture):
 class Control(Offline):
     def test_reference_chain_passes_with_its_commit_map(self):
         status, verdict = self.verify(self.tip)
-        expected = [dict(item, seed=index) for index, item in enumerate(self.reference_map(), 1)]
+        # Only a green entry says what was compared.
+        expected = [dict(item, seed=index, **({'commands': COMPARED['catalog']} if item['stage'] == 'green' else {}))
+                    for index, item in enumerate(self.reference_map(), 1)]
         self.assertEqual((status, verdict['reason'], verdict['commits']), (0, 'pass', expected), verdict)
         self.assertEqual(verdict, dict(
             schema=1, reason='pass', image=lineage.IMAGE, base=SEED, candidate=self.tip, beads=6, judged=12,
@@ -287,6 +328,7 @@ class Control(Offline):
             self.assertEqual(lineage.main(self.arguments(self.tip)), 0)
         record = self.root / 'lineage.json'
         record.write_text(stdout.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())['commits'][-1]['commands'], COMPARED['catalog'])
         request = argparse.Namespace(lineage=record, candidate=self.tip, plan_sha256=digest(PLAN),
                                      bundle_sha256=digest(self.bundle.read_bytes()))
         chain = [dict(bead=item['bead'], stage=item['stage'], commit=item['commit'])
@@ -407,6 +449,9 @@ class Inputs(Offline):
             'short base': lambda plan, beads: plan.update(base_commit=SEED[:12]),
             'base with more after it': lambda plan, beads: plan.update(base_commit=SEED + '\n'),
             'not ready': lambda plan, beads: plan.update(status='blocked'),
+            'no spec digest': lambda plan, beads: plan.pop('spec_sha256'),
+            'short spec digest': lambda plan, beads: plan.update(spec_sha256=plan['spec_sha256'][:63]),
+            'spec digest that is not text': lambda plan, beads: plan.update(spec_sha256=None),
             'beads not a list': lambda plan, beads: plan.update(beads={'C1': {}}),
             'beads an empty object': lambda plan, beads: plan.update(beads={}),
             'bead not an object': lambda plan, beads: plan['beads'].append('C7'),
@@ -1036,10 +1081,19 @@ class Judgements(Offline):
             'other commit': (0, lambda v: dict(v, commit=CHAIN.beads['C4'][2])),
             'other test commit': (0, lambda v: dict(v, test_commit=CHAIN.beads['C2'][1])),
             'no test commit': (0, lambda v: [v.pop('test_commit'), v][1]),
+            'pass without commands': (0, lambda v: [v.pop('commands'), v][1]),
+            **{f'pass whose commands are {commands!r}': (0, lambda v, commands=commands: dict(v, commands=commands))
+               for commands in (None, [], True, {}, {'complete': True},
+                                *(COMPARED['catalog'] | change for change in (
+                                    dict(complete=False), dict(complete=None), dict(complete=1), dict(complete='true'),
+                                    dict(compared=0), dict(compared=-1), dict(compared=True), dict(compared=248.0),
+                                    dict(compared='248'), dict(set=None), dict(set='stockroom-v1'), dict(set=['catalog-v1']),
+                                    dict(skipped=1))))},
         }
         parent, red, green = CHAIN.beads['C3']
         self.arguments(self.tip)
-        files = {'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN, **lineage.judge_files({})}
+        files = {'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN, 'spec.md': CATALOG_SPEC,
+                 **lineage.judge_files({})}
         for name, (status, change) in cases.items():
             with self.subTest(name=name):
                 self.answer_at('C3', 'green', status, change)
@@ -1059,7 +1113,7 @@ class Judgements(Offline):
         self.answer_at('C3', 'green', 0, lambda v: None)
         item, result = dict(bead='C3', stage='green', parent=red, commit=green), dict(judged=5)
         lineage.judge(files, digest(PLAN), parent, red, item, result)  # The unchanged verdict is accepted.
-        self.assertEqual((item['check'], result['judged']), ('green:pass', 6))
+        self.assertEqual((item['check'], item['commands'], result['judged']), ('green:pass', COMPARED['catalog'], 6))
         self.requests.clear()
         self.answer_at('C3', 'green', 0, lambda v: b'')
         self.refused('judge_infrastructure', 3, self.tip,
@@ -1068,10 +1122,20 @@ class Judgements(Offline):
         self.requests.clear()
         self.answer_at('C3', 'red', 0, lambda v: dict(v, test_commit=v['commit']))
         self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
+        self.answer_at('C3', 'red', 0, lambda v: dict(v, commands=COMPARED['catalog']))  # Red compares nothing.
+        self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
         for check in ('green:test:Test' + 'X' * 200, 'green:scope'):  # Only the stage asked for can fail.
             with self.subTest(red_check=check):
                 self.answer_at('C3', 'red', 10, lambda v: dict(v, result='quality', check=check))
                 self.refused('judge_infrastructure', 3, self.tip, dict(bead='C3', stage='red', judged=4))
+
+    def test_pass_with_an_unfinished_comparison_is_neither_a_pass_nor_the_candidates_fault(self):
+        unfinished = dict(set='catalog-v1', compared=7, complete=False)
+        self.answer_at('C6', 'green', 0, lambda v: dict(v, commands=unfinished))
+        self.refused('judge_infrastructure', 3, self.tip, dict(bead='C6', stage='green', check='green:pass', judged=11))
+        # A commit that failed before the comparison ended is still refused for what it did.
+        self.answer_at('C6', 'green', 10, lambda v: dict(v, result='quality', check='green:cli-changed', commands=unfinished))
+        self.refused('green_failed', 1, self.tip, dict(bead='C6', stage='green', check='green:cli-changed', judged=11))
 
     def test_infrastructure_verdict_keeps_the_judges_check(self):
         self.answer_at('C1', 'red', 3, lambda v: dict(v, result='infrastructure', check='input:plan'))
@@ -1133,7 +1197,8 @@ class Judgements(Offline):
         self.assertNotIn(b'CANARY', archive)
         with tarfile.open(fileobj=io.BytesIO(archive)) as sent:
             self.assertEqual({entry.name: sent.extractfile(entry).read() for entry in sent},
-                             {**files, 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN})
+                             {**files, 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN,
+                              'spec.md': CATALOG_SPEC})
 
     def test_missing_judge_file_is_named(self):
         self.checkout_copy()
@@ -1171,16 +1236,17 @@ class Judgements(Offline):
         for name, content in lineage.judge_files({}).items():
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_bytes(content)
-        plan = self.root / 'plan.json'
+        plan, spec = self.root / 'plan.json', self.root / 'spec.md'
         plan.write_bytes(PLAN)
+        spec.write_bytes(CATALOG_SPEC)
         parent, red, green = CHAIN.beads['C1']
         # Both stages: only green runs the planned tests against an implementation.
         for stage, commit, more in (('red', red, []), ('green', green, ['--test-commit', red])):
             with self.subTest(stage=stage):
                 done = subprocess.run(
                     [sys.executable, '-I', '-B', str(self.root / 'infra/bead_judge/judge.py'),
-                     '--git-dir', str(self.repo.path), '--plan', str(plan), '--bead', 'C1', '--stage', stage,
-                     '--parent', parent, '--commit', commit, *more],
+                     '--git-dir', str(self.repo.path), '--plan', str(plan), '--spec', str(spec), '--bead', 'C1',
+                     '--stage', stage, '--parent', parent, '--commit', commit, *more],
                     cwd=self.root, capture_output=True, text=True, timeout=300, check=False)
                 verdict = json.loads(done.stdout)
                 self.assertEqual((done.returncode, verdict['check'], verdict['plan_sha256']),
@@ -1224,6 +1290,111 @@ class Judgements(Offline):
         other_tip[-1]['commit'] = CHAIN.beads['C5'][2]
         with mock.patch.object(lineage, 'bead_commits', return_value=other_tip):
             self.refused('nothing_judged', 3, self.tip)
+
+
+class Spec(Offline, StockroomChains):
+    """Which spec a plan is judged against, and what is refused before the bundle is opened."""
+
+    def spec_refused(self, reason, **inputs):
+        # The bundle's digest is wrong too, and is never the complaint.
+        verdict = self.refused(reason, 3, self.tip, dict(judged=0), bundle_sha256='0' * 64, **inputs)
+        self.imports.assert_not_called()
+        self.judge.assert_not_called()
+        return verdict
+
+    def write(self, content):
+        path = Path(tempfile.mkdtemp(dir=self.root)) / 'spec.md'
+        path.write_bytes(content)
+        return path
+
+    def test_catalog_result_is_the_same_with_its_spec_or_without(self):
+        without = self.verify(self.tip)
+        self.requests.clear()
+        self.assertEqual(self.verify(self.tip, spec=self.write(CATALOG_SPEC)), without)
+        self.assertEqual((without[0], without[1]['reason']), (0, 'pass'))
+
+    def test_stockroom_chains_pass_with_their_spec(self):
+        for task, beads in (('D1', 1), ('D7', 3)):
+            with self.subTest(task=task):
+                chain, inputs = self.use(task)
+                self.assertEqual(len(chain.beads), beads)
+                status, verdict = self.verify(self.tip, **inputs)
+                self.assertEqual((status, verdict['reason'], verdict['base'], verdict['judged']),
+                                 (0, 'pass', chain.base, 2 * beads), verdict)
+                self.assertEqual(
+                    [(item['bead'], item['stage'], item['commit'], item.get('commands')) for item in verdict['commits']],
+                    [entry for bead, (_, red, green) in chain.beads.items()
+                     for entry in ((bead, 'red', red, None), (bead, 'green', green, COMPARED['stockroom']))])
+
+    def test_plan_outside_catalog_without_its_spec(self):
+        _, inputs = self.use('D1')
+        self.spec_refused('spec_required', plan=inputs['plan'])
+        # What the plan says of its base does not make it a Catalog plan.
+        plan = json.dumps(json.loads(inputs['plan']) | dict(base_commit=SEED)).encode()
+        self.spec_refused('spec_required', plan=plan)
+        self.assertEqual(self.verify(self.tip, **inputs)[0], 0)
+
+    def test_spec_that_is_not_the_plans(self):
+        _, inputs = self.use('D1')
+        spec = self.spec
+        for name, other in (('one byte more', spec + b'\n'), ('one byte changed', spec.replace(b'e', b'a', 1)), ('empty', b''),
+                            ("Catalog's", CATALOG_SPEC), ("another task's", self.chains['D7'].spec.read_bytes())):
+            with self.subTest(name=name):
+                self.spec_refused('spec_mismatch', plan=inputs['plan'], spec=self.write(other))
+        self.spec_refused('spec_mismatch', spec=self.write(spec))  # A Catalog plan with another spec.
+        # The plan is checked first: a changed plan can't vouch for a spec.
+        self.spec_refused('plan_mismatch', plan=inputs['plan'], plan_sha256='0' * 64, spec=self.write(b''))
+        self.assertEqual(self.verify(self.tip, plan=inputs['plan'], spec=self.write(spec))[0], 0)
+
+    def test_spec_must_be_a_regular_file_of_limited_size(self):
+        _, inputs = self.use('D1')
+        good = self.write(self.spec)
+
+        def fresh(make):
+            path = Path(tempfile.mkdtemp(dir=self.root)) / 'spec.md'
+            make(path)
+            return path
+        # Each would do if it were followed: the link leads to the plan's own spec.
+        for name, path in (('missing', fresh(lambda path: None)), ('link', fresh(lambda path: path.symlink_to(good))),
+                           ('directory', fresh(Path.mkdir)), ('FIFO', fresh(os.mkfifo))):
+            # Opening a FIFO must not wait for a writer.
+            with self.subTest(name=name), reference.time_limit(60):
+                self.spec_refused('invalid_spec', plan=inputs['plan'], spec=path)
+        for size, reason in ((64 * 1024, 'pass'), (64 * 1024 + 1, 'invalid_spec')):
+            with self.subTest(size=size):
+                self.spec = self.spec.ljust(size, b' ')[:size]
+                # The plan names these very bytes, so only their number can be wrong.
+                plan = json.dumps(json.loads(inputs['plan']) | dict(spec_sha256=digest(self.spec))).encode()
+                if reason == 'pass':
+                    self.assertEqual(self.verify(self.tip, plan=plan, spec=self.write(self.spec))[1]['reason'], 'pass')
+                    self.imports.reset_mock()
+                    self.judge.reset_mock()
+                else:
+                    self.spec_refused(reason, plan=plan, spec=self.write(self.spec))
+
+    def test_spec_is_read_once(self):
+        _, inputs = self.use('D7')
+        inputs['spec'] = self.write(self.spec)
+
+        def replaced(*arguments):
+            inputs['spec'].write_bytes(b'Another spec.\n')
+            return self.bundle_sandbox(*arguments)
+        self.imports.side_effect = replaced
+        # judge_sandbox checks that every judgement gets the bytes that were compared with the plan.
+        self.assertEqual(self.verify(self.tip, **inputs)[0], 0)
+        self.assertEqual((len(self.requests), inputs['spec'].read_bytes()), (6, b'Another spec.\n'))
+
+    def test_comparison_must_be_of_the_programs_own_set(self):
+        _, inputs = self.use('D1')
+        self.answer = lambda request, verdict: (0, dict(verdict, commands=COMPARED['catalog'])
+                                                if request.stage == 'green' else verdict)
+        self.refused('judge_infrastructure', 3, self.tip, dict(bead='B1', stage='green', judged=1), **inputs)
+
+    def test_accepted_test_edited_in_internal(self):
+        commit, inputs, expect = self.edited_accepted_test()
+        self.refused('accepted_test_changed', 1, commit, expect, **inputs)
+        self.judge.assert_not_called()
+        self.assertEqual(self.verify(self.tip, **inputs)[0], 0)
 
 
 class Sandbox(unittest.TestCase):
@@ -1430,7 +1601,7 @@ def containers(label):
 
 
 @unittest.skipUnless(os.getenv('CATALOG_LINEAGE_DOCKER') == '1', 'opt-in Docker canaries')
-class DockerCanaries(Fixture):
+class DockerCanaries(StockroomChains):
     def command(self, candidate, **kwargs):
         return [sys.executable, '-I', str(VERIFIER), *self.arguments(candidate, **kwargs)]
 
@@ -1443,6 +1614,36 @@ class DockerCanaries(Fixture):
         self.assertEqual([{key: item[key] for key in ('bead', 'stage', 'parent', 'commit', 'check')}
                           for item in verdict['commits']], self.reference_map())
         self.assertEqual((verdict['plan_sha256'], verdict['candidate']), (digest(PLAN), self.tip))
+        for item in verdict['commits']:
+            commands = item.get('commands')
+            if item['stage'] == 'red':
+                self.assertIsNone(commands)
+            else:  # How many calls are generated depends on the seed.
+                self.assertGreater(commands['compared'], 200)
+                self.assertEqual(commands, COMPARED['catalog'] | dict(compared=commands['compared']))
+
+    def test_stockroom_chains_pass_with_their_spec(self):
+        for task, judged in (('D1', 2), ('D7', 6)):
+            with self.subTest(task=task):
+                started = time.monotonic()
+                _, inputs = self.use(task)
+                done = subprocess.run(self.command(self.tip, **inputs), capture_output=True, text=True, timeout=900, check=False)
+                verdict = json.loads(done.stdout)
+                print(f'{task}: {verdict["reason"]} in {time.monotonic() - started:.0f} s', file=sys.stderr)
+                self.assertEqual((done.returncode, verdict['reason'], verdict['judged']), (0, 'pass', judged), verdict)
+                self.assertEqual([(item['stage'], item['check'], item.get('commands')) for item in verdict['commits']],
+                                 [('red', 'red:pass', None), ('green', 'green:pass', COMPARED['stockroom'])] * (judged // 2))
+
+    def test_stockroom_refusals(self):
+        commit, inputs, expect = self.edited_accepted_test()
+        self.refused('accepted_test_changed', 1, commit, expect, **inputs)
+        chain, inputs = self.use('D1')
+        _, red, green = chain.beads['B1']
+        # Without its change, the implementation can't pass the accepted test.
+        names = self.repo.git('diff-tree', '-r', '--no-commit-id', '--name-only', red, green).split()
+        commit = self.repo.commit([red], {names[0]: self.repo.read(red, names[0]) + b'\n// Unchanged behavior.\n'})
+        verdict = self.refused('green_failed', 1, commit, dict(bead='B1', stage='green', commit=commit, judged=1), **inputs)
+        self.assertRegex(verdict['check'], r'^green:test:')
 
     def test_structure_refusals_through_the_real_import(self):
         steps = self.steps()
@@ -1506,7 +1707,8 @@ class DockerCanaries(Fixture):
                b'\t\t\thog = append(hog, block)\n\t\t}\n')
         commit = self.repo.commit([red], {'main.go': main.replace(entry, hog + entry)})
         self.arguments(commit)
-        files = {**lineage.judge_files({}), 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN}
+        files = {**lineage.judge_files({}), 'input.bundle': self.bundle.read_bytes(), 'plan.json': PLAN,
+                 'spec.md': CATALOG_SPEC}
         started, result, bounded_output = [], dict(judged=0), lineage.bounded_output
 
         def start(*arguments):
