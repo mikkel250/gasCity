@@ -102,6 +102,11 @@ stored_plan_matches() {
     jq -e --arg hash "$hash" '.plan_sha256 == $hash' <<<"$1" >/dev/null
 }
 
+# stored_spec RECORD: print the hash of spec.md, if it is the spec of the plan that this binding or snapshot names.
+stored_spec() {
+    batch spec "$dir" "$(jq -er .plan_sha256 <<<"$1")"
+}
+
 verify_completion() {
     local snapshot expected_hash main hash identity binding
     snapshot=$(evidence dispatch.json | jq -ces --arg run "$id" '
@@ -116,6 +121,7 @@ verify_completion() {
         die "manifest changed since launch for $id (base, task, plan hash, bead order or another field)"
     if jq -e 'has("plan_sha256")' <<<"$binding" >/dev/null; then
         stored_plan_matches "$snapshot" || die "stored plan is missing or changed since launch for $id"
+        stored_spec "$snapshot" >/dev/null || die "stored spec is missing or changed since launch for $id"
     fi
     manifest_matches_config "$expected_hash" || die "prepared config_sha256 disagrees with launch snapshot for $id"
     main=$(main_ref) || die "could not read current refs/heads/main for $id"

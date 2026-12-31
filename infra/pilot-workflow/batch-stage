@@ -17,7 +17,10 @@ import ctypes
 from datetime import datetime, timezone
 import errno
 import fcntl
+import functools
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -84,6 +87,7 @@ HELD_CLAIM_LIMIT = 3
 # REOPEN_WAIT: a step with no accepted commit before it is declined or fails here.
 SKIP_WAIT = 10
 OUTPUT_LIMIT = 4096
+SPEC_LIMIT = 64 * 1024  # As much as the judge reads of a spec. A test compares this with preflight.
 RETRY_PAUSES = (0, 5, 20)
 JUDGE_LIMIT = 240  # A rerun after a native stop must finish inside GC's 5-minute drain limit.
 TOOL_LIMIT = 20
@@ -178,9 +182,13 @@ def regular(path, flags):
     return fd
 
 
-def read_file(path):
+def read_file(path, limit=None):
+    """The bytes of a regular file, read once. One over the limit is refused."""
     with open(path, 'rb', opener=regular) as source:
-        return source.read()
+        data = source.read(-1 if limit is None else limit + 1)
+    if limit is not None and len(data) > limit:
+        raise OSError(errno.EFBIG, f'over {limit} bytes', str(path))
+    return data
 
 
 def marker(path):
@@ -376,7 +384,58 @@ def verdict_fits(stage, result, check, commit):
                                result == 'quality' and rule not in ('', 'pass', *NO_VERDICT))
 
 
-def check_ledger(records, identity):
+@functools.cache
+def judge_module():
+    """The judge as a module, for definitions that must not have a second copy. It judges nothing here.
+
+    Loaded on first use, not at the top: a gate that dies while it starts exits 1, which spends an attempt.
+    """
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader('judge', JUDGE)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('judge', loader))
+    sys.modules['judge'] = module  # Its data classes look themselves up here.
+    loader.exec_module(module)
+    return module
+
+
+def command_set(spec):
+    """(name, number of calls) of the commands that the judge compares in a run with this spec.
+
+    The number is None for Catalog, whose calls depend on the seed. The judge knows a Catalog run by its spec too.
+    """
+    try:
+        judge = judge_module()
+        planner = judge.preflight
+        if spec == planner.CATALOG_SPEC.read_bytes():
+            return judge.COMMAND_SETS[planner.CATALOG], None
+        return judge.COMMAND_SETS[planner.STOCKROOM], len(judge.STOCKROOM_CALLS)
+    except Exception as exc:
+        raise Infrastructure('infra:toolchain', f'cannot read the command sets of the judge: {exc!r}') from None
+
+
+def commands_fit(stage, result, check, commands, compared_set):
+    """Whether a verdict may have this `commands` field, from the judge as in the ledger.
+
+    It says what the judge compared of the parent's and the candidate's commands. Every judged green commit has one,
+    and passes only if that comparison ran to its end. No other verdict has one. compared_set is the run's own
+    command_set: another set is refused, and so is a complete comparison with another number of calls.
+    """
+    if stage != 'green' or check in UNJUDGED:
+        return commands is None
+    if not (isinstance(commands, dict) and commands.keys() == {'set', 'compared', 'complete'}
+            and commands['set'] in (None, compared_set[0])
+            and type(commands['compared']) is int and commands['compared'] >= 0
+            and type(commands['complete']) is bool):
+        return False
+    _, calls = compared_set
+    if calls is not None and commands['compared'] > calls:
+        return False
+    if commands['complete']:
+        return bool(commands['set'] and commands['compared']) and calls in (None, commands['compared'])
+    return result != 'pass'
+
+
+def check_ledger(records, identity, compared_set):
     """Refuse records that are damaged, or that prepare and the gate could not have written in this order.
 
     Every read and every append passes here, so nothing uses or writes a record that a later read
@@ -408,6 +467,10 @@ def check_ledger(records, identity):
                 problem = 'does not match the judging record of its attempt'
             elif kind == 'verdict' and record['class'] == 'pass' and step in passed:
                 problem = 'is a second pass for its bead and stage'
+            elif kind == 'verdict' and not commands_fit(record['stage'], record['class'], record['check'],
+                                                        record.get('commands'), compared_set):
+                problem = (f'is a {record["stage"]} {record["class"]} verdict that cannot have commands '
+                           f'{shorten(json.dumps(record.get("commands")), 200)}')
             else:
                 problem = None
         except (KeyError, TypeError, AttributeError) as exc:
@@ -420,7 +483,7 @@ def check_ledger(records, identity):
             passed.add(step)
 
 
-def read_records(data, identity):
+def read_records(data, identity, compared_set):
     """The checked records in the complete lines of a ledger. pilot-batch reads through this too."""
     try:
         lines = data.split(b'\n')[:-1]
@@ -429,7 +492,7 @@ def read_records(data, identity):
             raise ValueError('not written by this program')
     except ValueError as exc:
         raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
-    check_ledger(records, identity)
+    check_ledger(records, identity, compared_set)
     return records
 
 
@@ -451,7 +514,7 @@ class Run:
         self.suspect = None
 
     def load(self):
-        """Read the manifest again on every use, so a damaged one never yields a verdict."""
+        """Read the manifest, the plan and the spec again on every use, so a damaged one never yields a verdict."""
         try:
             manifest = json.loads(read_file(self.directory / 'manifest.json'))
             plan_bytes = read_file(self.directory / 'plan.json')
@@ -463,7 +526,7 @@ class Run:
                      and isinstance(manifest['profile'], str) and manifest['profile']
                      and isinstance(beads, list) and beads and len(set(beads)) == len(beads)
                      and all(isinstance(bead, str) and BEAD_ID.fullmatch(bead) for bead in beads)
-                     and plan['base_commit'] == manifest['base']
+                     and plan['base_commit'] == manifest['base'] and SHA256.fullmatch(plan['spec_sha256'])
                      and sorted(bead['id'] for bead in plan['beads']) == sorted(beads))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise Infrastructure('infra:manifest', f'cannot read the run manifest or plan: {exc!r}') from None
@@ -471,6 +534,17 @@ class Run:
             raise Infrastructure('infra:manifest', 'the run manifest is not a valid batch manifest')
         if hashlib.sha256(plan_bytes).hexdigest() != manifest['plan_sha256']:
             raise Infrastructure('infra:manifest', 'plan.json does not match the manifest plan_sha256')
+        try:
+            spec = read_file(self.directory / 'spec.md', SPEC_LIMIT)
+        except FileNotFoundError:
+            raise Infrastructure('infra:spec', 'the run has no spec.md: it was removed, or an older image prepared '
+                                               'the run') from None
+        except OSError as exc:
+            raise Infrastructure('infra:spec', f'cannot read spec.md: {exc!r}') from None
+        self.spec_sha256 = hashlib.sha256(spec).hexdigest()
+        if self.spec_sha256 != plan['spec_sha256']:
+            raise Infrastructure('infra:spec', 'spec.md does not match the spec_sha256 of the plan')
+        self.command_set = command_set(spec)
         self.base, self.beads = manifest['base'], beads
         self.plan_sha256 = manifest['plan_sha256']
         self.identity = {'run': self.name, 'profile': manifest['profile'],
@@ -507,7 +581,7 @@ class Run:
                     except OSError as exc:
                         self.suspect = f'a ledger sync failed, so its records may not be on disk: {exc}'
                         raise
-                    yield ledger, read_records(data, self.identity)
+                    yield ledger, read_records(data, self.identity, self.command_set)
             except FileNotFoundError:
                 raise Infrastructure('infra:ledger', 'the run has no ledger') from None
             except OSError as exc:
@@ -523,7 +597,7 @@ class Run:
             record = dict(type=kind, **self.identity, **fields)
             record['digest'] = chain_digest(records[-1]['digest'] if records else chain_digest('', self.identity),
                                             record)
-            check_ledger([*records, record], self.identity)
+            check_ledger([*records, record], self.identity, self.command_set)
             line = canonical(record) + b'\n'
             tick()  # The last look at a stop before the record exists. wait_lock looks only while it waits.
             size = ledger.seek(0, os.SEEK_END)
@@ -1044,14 +1118,15 @@ class Gate:
         else:
             seed = secrets.randbits(48)
             run.append('judging', self.tick, **common, commit=head, seed=seed, at=started)
-        result, check, reason, detail = self.judge(run, start, red, head, seed)
+        result, check, reason, detail, commands = self.judge(run, start, red, head, seed)
         return self.finish(common, started, result, check, reason, detail, commit=head, seed=seed,
-                           **({'test_commit': red, 'bead_parent': start} if red else {}))
+                           **({'test_commit': red, 'bead_parent': start, 'commands': commands} if red else {}))
 
     def judge(self, run, start, red, commit, seed):
         """Ask the judging module. Only its own pass or quality verdict for this request counts."""
         argv = ['/usr/bin/python3', '-I', JUDGE, '--git-dir', GIT_DIR, '--plan', run.directory / 'plan.json',
-                '--bead', self.bead, '--stage', self.stage, '--parent', start, '--commit', commit, '--seed', seed]
+                '--spec', run.directory / 'spec.md', '--bead', self.bead, '--stage', self.stage,
+                '--parent', start, '--commit', commit, '--seed', seed]
         if red:
             argv += ['--test-commit', red]
         self.log('judging', commit=commit, seed=seed)
@@ -1080,7 +1155,11 @@ class Gate:
             raise Infrastructure('infra:plan-mismatch', 'the judge read a different plan')
         if not verdict_fits(self.stage, result, check, commit):
             raise Infrastructure('infra:judge-output', f'result {result} with check {check}')
-        return result, check, reason, verdict.get('detail') or ''
+        commands = verdict.get('commands')
+        if not commands_fit(self.stage, result, check, commands, run.command_set):
+            raise Infrastructure('infra:judge-output', f'{self.stage} {result} with commands '
+                                 f'{shorten(json.dumps(commands), 200)}')
+        return result, check, reason, verdict.get('detail') or '', commands
 
     def finish(self, common, started, result, check, reason, detail='', commit=None, **fields):
         self.run.append('verdict', self.tick, **common, commit=commit, check=check, reason=shorten(reason, 600),

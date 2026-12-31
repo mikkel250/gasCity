@@ -36,6 +36,8 @@ RUN = Path('/factory/pilot-runs/r1')
 GC_STATE, JUDGE_MODE, JUDGE_CALLS = Path('/tmp/gc-state.json'), Path('/tmp/judge-mode'), Path('/tmp/judge-calls')
 GIT = ['/usr/bin/git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
 DIFF_MARKER = 'EARLIER_DIFF_MARKER'
+SPEC = b'- **R1.** The stand-in spec of these runs.\n'
+COMMANDS = {'set': 'stand-in', 'compared': 3, 'complete': True}  # As the stand-in judge gives them.
 ROLE = {'red': 'pilot-test-author', 'green': 'pilot-implementer'}
 PROFILES = Path('/profiles')
 # Profiles as ./run has root write them: name, text, mode, and the longest reservation in seconds.
@@ -238,8 +240,10 @@ def new_run(name, base, count=3):
     RUN = Path('/factory/pilot-runs') / name
     names = [f'C{n}' for n in range(1, count + 1)]
     (RUN / 'packs').mkdir(parents=True)
-    plan = json.dumps({'schema': 2, 'base_commit': base, 'beads': [{'id': bead} for bead in names]}).encode()
+    plan = json.dumps({'schema': 2, 'base_commit': base, 'spec_sha256': hashlib.sha256(SPEC).hexdigest(),
+                       'beads': [{'id': bead} for bead in names]}).encode()
     (RUN / 'plan.json').write_bytes(plan)
+    (RUN / 'spec.md').write_bytes(SPEC)
     (RUN / 'manifest.json').write_text(json.dumps({
         'schema': 1, 'kind': 'batch', 'run': name, 'base': base, 'profile': 'test-profile',
         'config_sha256': 'c' * 64, 'plan_sha256': hashlib.sha256(plan).hexdigest(), 'beads': names}))
@@ -320,6 +324,7 @@ def one_verdict_per_attempt(base):
     assert (call['bead'], call['stage'], call['parent'], call['commit'], call['test_commit'], call['seed']) == (
         'C1', 'red', base, bad, None, judging['seed']), call
     assert call['git_dir'] == str(REPO / '.git') and call['plan'] == str(RUN / 'plan.json')
+    assert call['spec'] == str(RUN / 'spec.md')
     # Python adds LC_CTYPE itself when it coerces the C locale; nothing else may reach the judge.
     assert call['sid'] == call['pid'] and set(call['environment']) - {'LC_CTYPE'} == {'HOME', 'PATH'}, call
     # Gas City reruns the check after a crash between our write and its own: same verdict, nothing new.
@@ -353,6 +358,7 @@ def one_verdict_per_attempt(base):
     assert (call['stage'], call['parent'], call['test_commit'], call['commit']) == ('green', base, red, green), call
     verdict = ledger('verdict')[-1]
     assert (verdict['parent'], verdict['test_commit'], verdict['commit']) == (red, red, green), verdict
+    assert verdict['commands'] == COMMANDS and not any('commands' in row for row in ledger() if row['stage'] == 'red')
     # The next bead starts from the accepted green commit.
     beads(['c2-red'], **{'c2-red': ('open', attempt('C2', 'red', 1))})
     assert prepare('pilot-test-author')[0] == 'run\n'
@@ -739,6 +745,7 @@ def never_a_guess(parent):
         ({'result': 'pass', 'change': {'bead': 'C2'}}, 'infra:judge-output'),
         ({'result': 'pass', 'change': {'seed': 6}}, 'infra:judge-output'),
         ({'result': 'pass', 'change': {'plan_sha256': 'd' * 64}}, 'infra:plan-mismatch'),
+        ({'result': 'pass', 'commands': COMMANDS}, 'infra:judge-output'),  # Only a green commit has any.
         ({'result': 'infrastructure', 'check': 'infra:toolchain'}, 'infra:toolchain'),
         ({'result': 'infrastructure', 'check': 'input:plan', 'exit': 0}, 'input:plan'),
         ({'raw': 'PASS\n'}, 'infra:judge-output'),
@@ -748,7 +755,7 @@ def never_a_guess(parent):
         JUDGE_MODE.write_text(json.dumps(mode))
         refused(module, check, lambda: gate_.judge(run, parent, None, head, 5))
     judge('pass')
-    assert gate_.judge(run, parent, None, head, 5) == ('pass', 'red:pass', 'stand-in reason', '')
+    assert gate_.judge(run, parent, None, head, 5) == ('pass', 'red:pass', 'stand-in reason', '', None)
     judge('pass', sleep=30)
     with patched(module, JUDGE_LIMIT=1):
         refused(module, 'infra:judge-timeout', lambda: gate_.judge(run, parent, None, head, 5))
@@ -929,7 +936,7 @@ def seeded_ledger(base):
         run.append('launch', **origin)
         run.append('judging', **origin, commit=head, seed=7)
         run.append('verdict', **origin, commit=head, seed=7, check=f'{stage}:pass', reason='accepted in run source',
-                   **{'class': 'pass'})
+                   **{'class': 'pass'}, **({'commands': COMMANDS} if stage == 'green' else {}))
         parent = head
     assert ledger() == sealed(*ledger())
     launch('C2', 'red', 'q1')
@@ -1102,7 +1109,8 @@ def ledger_order(base):
         'a blocked worker with a commit': [started, dict(unjudged, check='worker:blocked', commit=head)],
         'a blocked worker that passes': [started, dict(unjudged, check='worker:blocked', **{'class': 'pass'})],
         'another bead, consistently': every(started, judged, passed, bead='C2'),
-        'another stage, consistently': every(started, judged, passed, stage='green', check='green:pass'),
+        'another stage, consistently': every(started, judged, passed, stage='green', check='green:pass',
+                                               commands=COMMANDS),
         'another iteration, consistently': every(started, judged, passed, iteration=2),
         'another parent, consistently': every(started, judged, passed, parent=head),
         # A failure whose check name says that there is no verdict, or belongs to another stage.
@@ -1202,6 +1210,122 @@ def verdict_names(base):
     for name in sorted(no_verdict):
         assert not module.verdict_fits(name.partition(':')[0], 'quality', name, head), f'{name} is no verdict'
     assert {name.partition(':')[2] for name in no_verdict} == set(module.NO_VERDICT)
+
+
+@contextmanager
+def spoilt_spec(make):
+    """The run's spec moved away and replaced by what make(path, the right one) leaves, until the body ends."""
+    spec, kept = RUN / 'spec.md', RUN / 'spec.kept'
+    spec.rename(kept)
+    make(spec, kept)
+    try:
+        yield
+    finally:
+        spec.unlink(missing_ok=True)
+        kept.rename(spec)
+
+
+BAD_SPECS = {
+    'missing': (lambda spec, kept: None, 'no spec.md: it was removed, or an older image prepared the run'),
+    'changed': (lambda spec, kept: spec.write_bytes(SPEC + b'\n'), 'spec.md does not match the spec_sha256'),
+    'a link to the right one': (lambda spec, kept: spec.symlink_to(kept), 'cannot read spec.md'),
+    'a FIFO': (fifo, 'cannot read spec.md'),
+    'too large': (lambda spec, kept: spec.write_bytes(b'x' * (64 * 1024 + 1)), 'over 65536 bytes'),
+}
+
+
+def spec_reads(base):
+    """Without the plan's own spec prepare launches nothing, and the gate judges nothing and replays no verdict."""
+    module = stage_module()
+    new_run('r-spec', base)
+    beads(['p1'], p1=('open', attempt('C1', 'red', 1)))
+    for name, (make, reason) in BAD_SPECS.items():
+        with limited(45), spoilt_spec(make):
+            prepare('pilot-test-author', expected=1)
+        fault = events('prepare-failed')[-1]
+        assert fault['check'] == 'infra:spec' and reason in fault['reason'], (name, fault)
+        assert not ledger() and not (RUN / 'C1').exists(), name
+    launch('C1', 'red', 'p1')
+    head = commit('C1', 'red', 'catalog_c1_test.go', 'package main // p1\n')
+    gate_ = in_stage('C1', 'red', 'p1')
+    judge('pass')
+
+    def nothing_decided():
+        before, calls = (RUN / 'ledger.jsonl').read_bytes(), len(judge_calls())
+        for name, (make, reason) in BAD_SPECS.items():
+            with limited(45), spoilt_spec(make):
+                refused(module, 'infra:spec', gate_.judge_once)
+                try:
+                    module.Run(RUN).load()
+                except module.Infrastructure as exc:
+                    assert reason in exc.reason, (name, exc.reason)
+            assert (RUN / 'ledger.jsonl').read_bytes() == before and len(judge_calls()) == calls, name
+
+    nothing_decided()
+    assert gate_.judge_once() == 0 and ledger('verdict')[-1]['commit'] == head
+    # Now the verdict is on record. The gate checks the spec before it repeats that.
+    nothing_decided()
+    replays = len(events('replay'))
+    assert gate_.judge_once() == 0 and len(events('replay')) == replays + 1 and len(ledger('verdict')) == 1
+    # Through the command: a hold that spends nothing, and one verdict once the operator has put the spec back.
+    launch('C1', 'green', 'p2')
+    commit('C1', 'green', 'code.go', 'package main // p2\n')
+    gate_ = in_stage('C1', 'green', 'p2')
+    kept = RUN / 'spec.kept'
+    (RUN / 'spec.md').rename(kept)
+
+    def restored():
+        kept.rename(RUN / 'spec.md')
+        shutil.rmtree(HOLD)
+
+    with patched(module, RETRY_PAUSES=(0, 0, 0)):
+        person = Operator(restored)
+        assert gate_.decide() == 0
+    held = person.held()
+    assert (held['class'], held['check'], held['attempt']) == ('gate_infrastructure', 'infra:spec', 'p2'), held
+    assert [(row['class'], row['attempt']) for row in ledger('verdict')] == [('pass', 'p1'), ('pass', 'p2')]
+
+
+def comparison(base):
+    """A green pass counts only if the judge compared every command, and no other answer costs an attempt."""
+    module = stage_module()
+    new_run('r-commands', base)
+    judge('pass')
+    launch('C1', 'red', 'm1')
+    commit('C1', 'red', 'catalog_c1_test.go', 'package main // m1\n')
+    gate('C1', 'red', 'm1', 1, 0)
+    launch('C1', 'green', 'm2')
+    commit('C1', 'green', 'code.go', 'package main // m2\n')
+    gate_ = in_stage('C1', 'green', 'm2')
+    for commands in (None, {**COMMANDS, 'complete': False}, {**COMMANDS, 'complete': 'true'},
+                     {**COMMANDS, 'compared': 0}, {**COMMANDS, 'set': None}, {'set': 'stand-in', 'compared': 3}, {**COMMANDS, 'more': 1}, [COMMANDS],
+                     {**COMMANDS, 'compared': 2}, {**COMMANDS, 'compared': 4}, {**COMMANDS, 'set': 'stand-in-catalog'}):
+        judge('pass', commands=commands)
+        refused(module, 'infra:judge-output', gate_.judge_once)
+        assert len(ledger('verdict')) == 1, commands
+    judge('quality', 'green:scope', commands=None)
+    refused(module, 'infra:judge-output', gate_.judge_once)
+    # A failed verdict says how far the comparison got. Attempt 2 passes.
+    unfinished = {'set': 'stand-in', 'compared': 0, 'complete': False}
+    judge('quality', 'green:scope', commands=unfinished)
+    assert gate_.judge_once() == 1 and ledger('verdict')[-1]['commands'] == unfinished
+    beads(['m3'], m2=('closed', attempt('C1', 'green', 1)), m3=('open', attempt('C1', 'green', 2)))
+    assert prepare('pilot-implementer')[0] == 'run\n'
+    commit('C1', 'green', 'code.go', 'package main // m3\n')
+    judge('pass')
+    gate('C1', 'green', 'm3', 2, 0)
+    assert ledger('verdict')[-1]['commands'] == COMMANDS
+    # A pass on record without one is damage: nobody builds on it.
+    rows = [{key: value for key, value in row.items() if key != 'digest'} for row in ledger()]
+    beads(['m4'], m4=('open', attempt('C2', 'red', 1)))
+    for commands in (None, unfinished, {**COMMANDS, 'compared': 2}, {**COMMANDS, 'set': 'stand-in-catalog'}):
+        write_ledger(*rows[:-1], {**rows[-1], 'commands': commands})
+        prepare('pilot-test-author', expected=1)
+        assert events('prepare-failed')[-1]['check'] == 'infra:ledger' and not (RUN / 'C2').exists()
+        refused(module, 'infra:ledger', in_stage('C1', 'green', 'm3', 2).judge_once)
+    write_ledger(*rows)
+    assert in_stage('C1', 'green', 'm3', 2).judge_once() == 0
+    assert prepare('pilot-test-author')[0] == 'run\n'
 
 
 def native_stop(base):
@@ -1456,7 +1580,7 @@ def gate_setup(base):
         fresh, gate_ = (RUN / 'ledger.jsonl').read_bytes(), in_stage('C1', 'green', 'g2')
         files = ((lock, 'infra:lock'), (RUN / 'ledger.lock', 'infra:lock'), (STATE / 'lock', 'infra:error'),
                  (RUN / 'ledger.jsonl', 'infra:ledger'), (RUN / 'manifest.json', 'infra:manifest'),
-                 (RUN / 'plan.json', 'infra:manifest'))
+                 (RUN / 'plan.json', 'infra:manifest'), (RUN / 'spec.md', 'infra:spec'))
         for put, (path, check) in ((put, file) for put in (fifo, Path.symlink_to) for file in files):
             tries = len(events('infrastructure'))
             with limited(45), replaced(path, put) as restore:
@@ -1654,11 +1778,11 @@ def competing_gates(base):
         # lock. It judges and replays nothing and uses up no try until the operator clears it.
         real_read, unread = module.read_file, {'left': 0}
 
-        def read_file(path):
+        def read_file(path, *limit):
             if path == HOLD / 'incident.json' and HOLD.exists() and unread['left']:
                 unread['left'] -= 1
                 raise OSError(errno.EIO, 'injected read failure')
-            return real_read(path)
+            return real_read(path, *limit)
 
         def counts():
             return len(judge_calls()), len(events('replay')), len(events('infrastructure'))
@@ -2375,8 +2499,8 @@ def gate_killed_after_pass(base):
 
 
 GROUPS = {group.__name__: group for group in (
-    batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, native_stop, stale_blocked,
-    skipped_step, killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, configured_commands,
+    batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, spec_reads, comparison, native_stop,
+    stale_blocked, skipped_step, killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, configured_commands,
     pilot_run_git, fail_closed_rules, gate_killed_after_pass)}
 
 

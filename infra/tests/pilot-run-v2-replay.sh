@@ -87,7 +87,9 @@ expect 'a longer ID' 1 "$full" prepare --from-test-commit "${commit}0" --trial r
 model=$(pilot-run prepare --task help "$base" 2>/dev/null)
 batch() {
     mkdir -p "$runs/$1/packs"
-    jq -nc --arg base "$base" '{base_commit: $base, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
+    cp /opt/factory/planner/specs/catalog-batch-v1.md "$runs/$1/spec.md"
+    jq -nc --arg base "$base" --arg spec "$(sha256sum "$runs/$1/spec.md" | cut -d ' ' -f 1)" \
+        '{base_commit: $base, spec_sha256: $spec, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
     : > "$runs/$1/ledger.jsonl"
     jq --arg run "$1" --arg formula "$2" --argjson trial "$3" --argjson replay "$4" \
         --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" \
@@ -103,7 +105,9 @@ jq -n --arg base "$base" --arg red "$commit" --slurpfile manifest "$runs/$model/
      ledger: [["C1", "red", $base, $c1], ["C1", "green", $c1, $start], ["C2", "red", $start, $red] |
         {bead: .[0], stage: .[1], attempt: "\($source.run)/ff-\(.[0])-\(.[1])", iteration: 1, parent: .[2], $source} as $of |
         .[3] as $commit | {type: "launch"} + $of, {type: "judging", $commit, seed: 7} + $of,
-        {type: "verdict", $commit, seed: 7, class: "pass", check: "\($of.stage):pass"} + $of]}' > "$scratch/source.json"
+        {type: "verdict", $commit, seed: 7, class: "pass", check: "\($of.stage):pass"} + $of +
+        if $of.stage == "green" then {commands: {set: "catalog-v1", compared: 248, complete: true}} else {} end]}
+    ' > "$scratch/source.json"
 replay=$(jq -c .replay "$scratch/source.json")
 batch run-Source1 catalog-batch-5 null null
 batch run-Batch01 catalog-batch-5 '"again"' null

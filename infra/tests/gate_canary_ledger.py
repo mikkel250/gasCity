@@ -9,6 +9,8 @@ import hashlib
 import json
 
 IDENTITY = ('run', 'profile', 'config_sha256', 'plan_sha256')
+# What a judged green commit's verdict says of the comparison of its commands.
+COMMANDS = {'set': 'catalog-v1', 'compared': 248, 'complete': True}
 
 
 def launch(identity, bead, stage, parent):
@@ -26,7 +28,8 @@ def decided(launched, commit, result, check, reason):
     common = {key: launched.get(key) for key in (*IDENTITY, 'bead', 'stage', 'attempt', 'iteration', 'parent')}
     common.update(commit=commit, seed=7)
     return [{'type': 'judging', **common},
-            {'type': 'verdict', **common, 'class': result, 'check': check, 'reason': reason}]
+            {'type': 'verdict', **common, 'class': result, 'check': check, 'reason': reason,
+             **({'commands': COMMANDS} if common['stage'] == 'green' else {})}]
 
 
 def _row(kind, identity, bead, stage, parent, **fields):

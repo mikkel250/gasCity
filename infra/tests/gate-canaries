@@ -181,6 +181,10 @@ def batch_cases():
     broken_reader = 'green:test:TestCatalogC2: failed: TestCatalogC2'
     no_record = "cannot read the run manifest or plan: FileNotFoundError(2, 'No such file or directory')"
     other_plan = 'plan.json does not match the manifest plan_sha256'
+    no_spec = 'the run has no spec.md: it was removed, or an older image prepared the run'
+    other_spec = 'spec.md does not match the spec_sha256 of the plan'
+    # The ledger's lines have sorted keys, and the refusal quotes one.
+    unfinished = json.dumps({'set': 'catalog-v1', 'compared': 248, 'complete': False}, sort_keys=True)
     no_ledger = 'the run has no ledger'
     altered = 'ledger record 1 does not continue the digest chain'
     return [
@@ -243,6 +247,12 @@ def batch_cases():
         Case('batch-gate', 'empty-plan', 'hold infra:manifest: cannot read the run manifest or plan: '
              "JSONDecodeError('Expecting value: line 1 column 1 (char 0)')"),
         Case('batch-gate', 'changed-plan', f'hold infra:manifest: {other_plan}'),
+        Case('batch-gate', 'missing-spec', f'hold infra:spec: {no_spec}'),
+        Case('batch-gate', 'changed-spec', f'hold infra:spec: {other_spec}'),
+        Case('batch-gate', 'linked-spec',
+             "hold infra:spec: cannot read spec.md: OSError(40, 'Too many levels of symbolic links')"),
+        Case('batch-gate', 'fifo-spec', "hold infra:spec: cannot read spec.md: OSError(22, 'not a regular file')"),
+        Case('batch-gate', 'changed-spec-after-the-verdict', f'hold infra:spec: {other_spec}'),
         Case('batch-gate', 'missing-ledger', f'hold infra:ledger: {no_ledger}'),
         Case('batch-gate', 'no-launch-record', 'hold infra:ledger: the ledger has no matching launch for this attempt'),
         Case('batch-gate', 'altered-ledger-record', f'hold infra:ledger: {altered}'),
@@ -258,6 +268,8 @@ def batch_cases():
         Case('batch-prepare', 'filter-not-run', ACCEPTED, 'F7'),
         Case('batch-prepare', 'nothing-ready', 'decline'),
         Case('batch-prepare', 'missing-manifest', f'refused infra:manifest: {no_record}'),
+        Case('batch-prepare', 'missing-spec', f'refused infra:spec: {no_spec}'),
+        Case('batch-prepare', 'changed-spec', f'refused infra:spec: {other_spec}'),
         Case('batch-prepare', 'missing-ledger', f'refused infra:ledger: {no_ledger}'),
         Case('batch-prepare', 'altered-ledger-record', f'refused infra:ledger: {altered}'),
         Case('batch-prepare', 'bead-commits-out-of-order', 'refused infra:ledger: C1 has no accepted green commit',
@@ -271,6 +283,9 @@ def batch_cases():
         Case('batch-verify', 'good-chain', ACCEPTED),
         Case('batch-verify', 'forged-green-record',
              'the judging rules no longer accept: C6 green (green:scope)', 'F1'),
+        Case('batch-verify', 'changed-spec', f'run-canary: unusable: {other_spec}'),
+        Case('batch-verify', 'unfinished-comparison', 'run-canary: the ledger is DAMAGED and none of its verdicts '
+             f'count: ledger record 36 is a green pass verdict that cannot have commands {unfinished}'),
         Case('batch-verify', 'missing-stage', 'run-canary: C6 has no accepted green commit'),
         Case('batch-verify', 'empty-ledger', 'run-canary: C1 has no accepted red commit'),
         Case('batch-verify', 'missing-ledger', 'run-canary: cannot read the ledger: '

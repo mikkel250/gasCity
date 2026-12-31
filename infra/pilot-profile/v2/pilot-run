@@ -10,6 +10,8 @@ formula='catalog-whitespace'
 recheck_limit=${PILOT_RECHECK_LIMIT:-150}
 catalog="$tools/catalog-v1.json"
 spec=/opt/factory/planner/specs/catalog-batch-v1.md
+guard_state=$city/.gc/runtime/cursor-guard
+claim=$runs/seed.claim
 
 fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
 die() { printf 'pilot-run: %s\n' "$1" >&2; exit "${2:-3}"; }
@@ -101,7 +103,15 @@ install_config() {
 }
 
 # prepare --plan FILE [--trial REASON]: an accepted schema 2 plan becomes a run directory with the
-# plan, its context packs, an empty ledger and the manifest that makes it launchable.
+# plan, its spec, its context packs, an empty ledger and the manifest that makes it launchable. The spec is the
+# installed Catalog one, and the base is Catalog's.
+#
+# prepare --plan FILE --spec FILE --seed BUNDLE [--trial REASON]: the same for a stockroom plan. The bundle holds
+# the plan's base commit, which joins the pilot repository last, when nothing else can refuse the run.
+# Just before that, the file seed.claim binds these volumes to that commit for good: no other seed ever gets in, and
+# launch wants the claim for every stockroom run. Before the claim a seed exists only in directories .seed-* under
+# $runs: the one it is uploaded to, and the one it is unpacked and checked in. One prepare at a time holds the seed
+# lock and removes them, a killed one's too. launch starts no worker beside one.
 #
 # prepare --from-test-commit SHA --trial REASON: the same run directory for the plan of the run that
 # accepted SHA as a bead's tests, to rerun that bead's green step alone. Its ledger starts with that
@@ -109,17 +119,28 @@ install_config() {
 # would in the batch. Nothing else names the source: the run, bead and plan are the ones on record.
 # That run launched the plan, so a replay is always a repeat and always needs the reason.
 prepare_batch() {
-    local plan=$1 trial=$2 commit=${3:-} base plan_hash beads count identity hash dir id replay=null
-    base=$(jq -er .base "$catalog")
-    [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
-        fail "the pilot repository does not have base $base"
+    local plan=$1 trial=$2 commit=$3 plan_spec=$4 seed=$5 base plan_hash beads count identity hash dir id replay=null
+    if [[ -z $seed ]]; then
+        base=$(jq -er .base "$catalog")
+        [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
+            fail "the pilot repository does not have base $base"
+    fi
     require_layout
     identity=$(profile_identity) || fail "could not validate pilot profile"
     hash=$(config_hash) || fail "could not compute prepared config_sha256"
     mkdir -p "$runs"
     # Not a local: the exit trap removes it after a refusal, when this function has gone.
-    staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
-    trap 'rm -rf -- "$staged"' EXIT
+    if [[ -n $seed ]]; then
+        exec 8>"$runs/seed.lock"
+        flock -n 8 || fail "a seed is already being prepared"
+        trap 'rm -rf -- "$runs"/.seed-*' EXIT
+        [[ ! -e $guard_state/inflight && ! -L $guard_state/inflight ]] ||
+            fail "a worker is running and could read the seed; nothing was prepared"
+        staged=$(mktemp -d "$runs/.seed-XXXXXXXX")
+    else
+        staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
+        trap 'rm -rf -- "$staged"' EXIT
+    fi
     # Read the plan once: every later step sees these bytes.
     if [[ -n $commit ]]; then
         # Finds the one run with a passing red verdict for the commit and reruns the judging rules
@@ -132,13 +153,28 @@ prepare_batch() {
     else
         cat -- "$plan" > "$staged/plan.json" || fail "cannot read the plan: $plan"
     fi
-    mkdir "$staged/checkout"
-    batch export "$repo" "$base" "$staged/checkout"
-    # The planner's own checks again, on this base; they also render the workers' context packs.
-    planner render_packs --checkout "$staged/checkout" --spec "$spec" --output "$staged/packs" "$staged/plan.json" ||
-        fail "the plan did not pass preflight; nothing was prepared"
+    # Read once too: preflight, the gate and verify all judge against this copy.
+    batch take spec "$plan_spec" "$staged/spec.md" || fail "cannot read the spec: $plan_spec"
+    if [[ -n $seed ]]; then
+        batch take seed "$seed" "$staged/seed.bundle" || fail "cannot read the seed: $seed"
+        # What is left is the upload, which has been read, and what a killed prepare or upload left.
+        for dir in "$runs"/.seed-*; do
+            [[ $dir == "$staged" ]] || rm -rf -- "$dir" || fail "cannot remove the seed files in $dir"
+        done
+        TMPDIR=$staged batch checkout-seed "$staged/seed.bundle" "$staged/plan.json" "$staged/spec.md" \
+            "$staged/checkout" || fail "the plan, its spec and its seed do not fit; nothing was prepared"
+        base=$(jq -er .base_commit "$staged/plan.json")
+    else
+        mkdir "$staged/checkout"
+        batch export "$repo" "$base" "$staged/checkout"
+    fi
+    # The planner's own checks again, on this base and as the judge applies them; they also render the workers'
+    # context packs.
+    planner render_packs --run-mode --checkout "$staged/checkout" --spec "$staged/spec.md" --output "$staged/packs" \
+        "$staged/plan.json" || fail "the plan did not pass preflight; nothing was prepared"
     # The run follows preflight's dependency order. The stored plan keeps its own bytes and may list beads otherwise.
-    beads=$(planner preflight --checkout "$staged/checkout" --spec "$spec" "$staged/plan.json" 2>/dev/null |
+    beads=$(planner preflight --run-mode --checkout "$staged/checkout" --spec "$staged/spec.md" \
+        "$staged/plan.json" 2>/dev/null |
         jq -ce '[.beads[].id] | select(length > 0)') || fail "preflight gave no bead order; nothing was prepared"
     rm -rf -- "$staged/checkout"
     jq -e --arg base "$base" '.base_commit == $base' "$staged/plan.json" >/dev/null ||
@@ -149,11 +185,11 @@ prepare_batch() {
     [[ -z $commit ]] || formula='catalog-replay'
     gc_city formula show "$formula" >/dev/null || fail "no protected formula $formula for $count beads"
     refuse_repeat "$plan_hash" "$trial"
-    chmod 0444 "$staged/plan.json"
+    chmod 0444 "$staged/plan.json" "$staged/spec.md"
     # The run is built under its final name, which every ledger record repeats, and appears whole or not at all.
     dir=$(mktemp -d "$staged/run-XXXXXXXX")
     id=${dir##*/}
-    mv -- "$staged/plan.json" "$staged/packs" "$dir/"
+    mv -- "$staged/plan.json" "$staged/spec.md" "$staged/packs" "$dir/"
     : > "$dir/ledger.jsonl"
     jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg plan "$plan_hash" \
         --arg trial "$trial" --argjson beads "$beads" \
@@ -166,22 +202,36 @@ prepare_batch() {
     if [[ -n $commit ]]; then
         batch seed "$dir" < "$staged/source.json" || fail "cannot start a ledger from $commit; nothing was prepared"
     fi
+    # Last, so that a refused run adds no object to the repository that workers share.
+    [[ -z $seed ]] ||
+        TMPDIR=$staged batch import-seed "$staged/seed.bundle" "$dir/plan.json" "$dir/spec.md" \
+            "$repo" "$claim" ||
+        fail "the pilot repository did not take the seed; nothing was prepared"
     mv -T -- "$dir" "$runs/$id"
     printf '%s\n' "$id"
 }
 
 prepare() {
-    local ref=refs/heads/main base dir id hash identity task=whitespace plan='' trial=''
+    local ref=refs/heads/main base dir id hash identity task=whitespace plan='' trial='' plan_spec=$spec seed=''
     if [[ ${1:-} == --plan ]]; then
-        [[ $# == 2 || ($# == 4 && $3 == --trial && $4 == *[![:space:]]*) ]] || fail "expected --plan FILE [--trial REASON]"
-        plan=$2 trial=${4:-}
-        prepare_batch "$plan" "$trial"
+        local expected='expected --plan FILE [--trial REASON], or --plan FILE --spec FILE --seed BUNDLE [--trial REASON]'
+        [[ $# -ge 2 ]] || fail "$expected"
+        plan=$2
+        shift 2
+        if [[ ${1:-} == --spec ]]; then
+            [[ $# -ge 4 && -n $2 && $3 == --seed && -n $4 ]] || fail "$expected"
+            plan_spec=$2 seed=$4
+            shift 4
+        fi
+        [[ $# == 0 || ($# == 2 && $1 == --trial && $2 == *[![:space:]]*) ]] || fail "$expected"
+        trial=${2:-}
+        prepare_batch "$plan" "$trial" '' "$plan_spec" "$seed"
         return
     fi
     if [[ ${1:-} == --from-test-commit ]]; then
         [[ $# == 4 && $3 == --trial && $4 == *[![:space:]]* ]] || fail "expected --from-test-commit SHA --trial REASON"
         [[ $2 =~ ^[0-9a-f]{40}$ ]] || fail "name the accepted test commit by its full 40-character ID"
-        prepare_batch '' "$4" "$2"
+        prepare_batch '' "$4" "$2" "$spec" ''
         return
     fi
     if [[ ${1:-} == --task ]]; then
@@ -238,22 +288,24 @@ record_launch() {
 }
 
 launch() {
-    local launches earlier root state hash main identity task binding bead trial snapshot record
+    local launches earlier root state hash main identity task binding bead trial snapshot record spec_hash
     local -a task_vars=()
     use_run "$@"
     exec 9>"$runs/launch.lock"
     flock -n 9 || fail "launch already in progress"
     ! was_launched || fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
     # Do not enqueue a fresh pilot while the model route is active or held.
-    guard_state="$city/.gc/runtime/cursor-guard"
     # A link to nothing counts too: batch-stage takes any marker it cannot read for a hold.
     [[ ! -e $guard_state/hold && ! -L $guard_state/hold && ! -e $guard_state/inflight && ! -L $guard_state/inflight ]] ||
         fail "guard active or held; no pilot dispatched"
+    ! compgen -G "$runs/.seed-*" >/dev/null ||
+        fail "a seed is being prepared, or an interrupted upload or prepare left one. If none is running, remove" \
+            "$runs/.seed-* before any worker starts"
     formula=$(jq -er .formula <<<"$manifest")
     task=$(jq -er 'if .kind == "batch" then "batch" else .task // "whitespace" end' <<<"$manifest")
     case "$formula:$task" in
         catalog-whitespace:whitespace) ;;
-        catalog-batch-[5-8]:batch)
+        catalog-batch-[1-8]:batch)
             # The formula is fixed by the bead count. The plan supplies only these values.
             task_vars=(--var "plan_sha256=$(jq -er .plan_sha256 <<<"$manifest")")
             while IFS= read -r bead; do
@@ -319,6 +371,15 @@ launch() {
         fail "the manifest changed during the launch; prepare a new run"
     ! is_batch || stored_plan_matches "$binding" ||
         fail "stored plan is missing or changed since prepare; prepare a new run"
+    if is_batch; then
+        spec_hash=$(stored_spec "$binding") ||
+            fail "stored spec is missing or changed since prepare; prepare a new run"
+        # Preflight holds Catalog to these counts, and the judge would refuse every commit of a shorter plan.
+        [[ $formula != catalog-batch-[1-4] || $spec_hash != "$(sha256_of "$spec")" ]] ||
+            fail "a Catalog plan has 5 to 8 beads, and the manifest names $formula; prepare a new run"
+        [[ $spec_hash == "$(sha256_of "$spec")" ]] || batch claimed "$claim" "$(jq -er .base <<<"$binding")" ||
+            fail "these volumes are not claimed for the seed of $id"
+    fi
     record_launch "$snapshot"
     if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
         ! record=$(evidence cook.json | jq -ce --arg formula "$formula" --argjson dispatch "$snapshot" '
@@ -631,5 +692,5 @@ case "$action" in
     report) report "$@" ;;
     verify) verify "$@" ;;
     wait) wait_run "$@" ;;
-    *) fail "usage: pilot-run {install-config|prepare [--task whitespace|help|quiet] [base-ref]|prepare --plan FILE [--trial REASON]|prepare --from-test-commit SHA --trial REASON|launch RUN|status RUN|wait RUN [--timeout DURATION]|review RUN|report RUN|verify RUN}" ;;
+    *) fail "usage: pilot-run {install-config|prepare [--task whitespace|help|quiet] [base-ref]|prepare --plan FILE [--spec FILE --seed BUNDLE] [--trial REASON]|prepare --from-test-commit SHA --trial REASON|launch RUN|status RUN|wait RUN [--timeout DURATION]|review RUN|report RUN|verify RUN}" ;;
 esac
