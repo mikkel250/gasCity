@@ -14,7 +14,8 @@ COMMANDS = {'set': 'catalog-v1', 'compared': 248, 'complete': True}
 
 
 def launch(identity, bead, stage, parent):
-    return _row('launch', identity, bead, stage, parent, n=1, launch='canary-launch')
+    return _row('launch', identity, bead, stage, parent, n=1, launch='canary-launch',
+                pack_sha256='5' * 64)
 
 
 def passed(identity, bead, stage, parent, commit):
@@ -117,6 +118,12 @@ def added(path, before, read):
 
 def without_launch(records, attempt):
     return [row for row in records if (row['type'], row['attempt']) != ('launch', attempt)]
+
+
+def without_pack_hash(records):
+    """The records with a last launch that does not say what its worker was given."""
+    *rest, last = records
+    return [*rest, {key: value for key, value in last.items() if key != 'pack_sha256'}]
 
 
 def naming(records, bead, stage, commit):

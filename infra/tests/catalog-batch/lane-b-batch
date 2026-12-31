@@ -1166,8 +1166,7 @@ class Rehearsal:
                         and row['source'] == {'run': source, 'profile': self.profile,
                                               'config_sha256': source_manifest['config_sha256']} for row in seeds),
                 f'the replay ledger does not start with the accepted stages up to the tests: {seeds}')
-        pack = json.loads(self.x('cat', f'{directory}/packs/C2.implementer.json'))
-        require('previous_attempt' not in pack, 'the replay inherited the retry context of the source run')
+        require('packs' not in self.x('ls', directory).split(), 'the replay had a pack before its launch')
 
         # A prepared replay blocks no other run, unless its ledger holds more than its seeds. Without its trial it is
         # a repeat like any other.

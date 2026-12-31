@@ -256,6 +256,8 @@ def batch_cases():
         Case('batch-gate', 'missing-ledger', f'hold infra:ledger: {no_ledger}'),
         Case('batch-gate', 'no-launch-record', 'hold infra:ledger: the ledger has no matching launch for this attempt'),
         Case('batch-gate', 'altered-ledger-record', f'hold infra:ledger: {altered}'),
+        Case('batch-gate', 'launch-without-pack-hash',
+             "hold infra:ledger: ledger record 7 is incomplete: KeyError('pack_sha256')"),
         Case('batch-gate', 'forged-ledger-red-record', 'hold input:test-commit: judge exit 3, result infrastructure: '
              'lineage: expected exactly one commit on {commit}', 'F6'),
         Case('batch-gate', 'reservation-left-behind', 'hold infra:barrier: a reservation remains without its guard'),
@@ -272,6 +274,18 @@ def batch_cases():
         Case('batch-prepare', 'changed-spec', f'refused infra:spec: {other_spec}'),
         Case('batch-prepare', 'missing-ledger', f'refused infra:ledger: {no_ledger}'),
         Case('batch-prepare', 'altered-ledger-record', f'refused infra:ledger: {altered}'),
+        # An accepted launch also has a pack whose bytes, hash and parent commit agree with its record.
+        Case('batch-prepare', 'good-implementer', ACCEPTED),
+        Case('batch-prepare', 'good-with-interfaces', ACCEPTED),
+        Case('batch-prepare', 'interface-drift', 'refused infra:interface-drift: the renderer exited 3: commit packs: '
+             "interface_drift: C3: package '.' does not declare func 'readRecords' in a file that workers build, "
+             "but C2 was to produce 'func readRecords(input io.Reader) ([]string, error)'"),
+        Case('batch-prepare', 'fetch-not-run', 'refused infra:pack: the renderer exited 2: commit packs: '
+             'not enough values to unpack (expected 3, got 2)', 'F7'),
+        Case('batch-prepare', 'planted-build-cache', ACCEPTED),
+        Case('batch-prepare', 'planted-pack-links', ACCEPTED),
+        Case('batch-prepare', 'linked-packs-directory', 'refused infra:pack: cannot write the pack: '
+             "[Errno 40] a link, not a directory: '/factory/pilot-runs/run-canary/packs'"),
         Case('batch-prepare', 'bead-commits-out-of-order', 'refused infra:ledger: C1 has no accepted green commit',
              'F6'),
         Case('batch-prepare', 'seat-not-held',

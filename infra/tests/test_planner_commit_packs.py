@@ -263,8 +263,8 @@ class CommitPacks(Case):
              str(self.plan)], capture_output=True, text=True, check=False)
         return done, output
 
-    def render(self, bead_id, role, at, **options):
-        done, output = self.run_render(bead_id, role, at, **options)
+    def render(self, bead_id, role, at, more=(), **options):
+        done, output = self.run_render(bead_id, role, at, *more, **options)
         self.assertEqual((done.returncode, done.stderr), (0, ''))
         data = output.read_bytes()
         self.assertLessEqual(len(data), LIMIT)
@@ -793,6 +793,75 @@ func (s *Store) Add() {}
         beads[0]['keep'][-1] += 'x'
         self.save(beads)
         self.refused(2, 'B1: test-author context pack exceeds 32 KiB without excerpts', 'B1', 'test-author', self.base)
+
+    def retry(self, output, check='red:scope', **more):
+        """Options for a pack that tells of a failed attempt."""
+        path = self.work / 'previous.json'
+        path.write_text(json.dumps({'check': check, 'output': output, **more}), encoding='utf-8')
+        return '--previous-attempt', str(path)
+
+    def test_a_retry_drops_excerpts_first_and_then_the_middle_of_the_output(self):
+        output = 'the first line\n' + ''.join(chr(33 + number % 90) for number in range(4060)) + '\nthe last line'
+        told = {'check': 'red:scope', 'output': output}
+        red = commit(self.repo, {'store/count_test.go': COUNT_TEST + f'// {"y" * 24000}\n'})
+        plain = self.render('B1', 'implementer', red)[1]
+        self.assertEqual((plain['omitted'], 'previous_attempt' in plain), ([], False))
+        # A large accepted test with all of the output: only a pack without this test holds the output whole.
+        huge = commit(self.repo, {'store/count_test.go': COUNT_TEST + f'// {"y" * 28000}\n'})
+        self.assertEqual(self.render('B1', 'implementer', huge)[1]['omitted'], [])
+        data, pack = self.render('B1', 'implementer', huge, more=self.retry(output))
+        self.assertEqual((pack['previous_attempt'], pack['excerpts'][:1], pack['omitted'][0]),
+                         (told, [], 'store/count_test.go: whole file'))
+        # With room for it, the pack only gains the text.
+        _, pack = self.render('B1', 'implementer', red, more=self.retry('short'))
+        self.assertEqual(pack, {**plain, 'previous_attempt': {'check': 'red:scope', 'output': 'short'}})
+
+        # A pack that is full without any excerpt. The check and the task stay, and the output keeps both ends.
+        beads = two_beads()
+        beads[0]['reads'] = []
+        room = 1000
+        self.fill(beads, LIMIT - room)
+        data, pack = self.render('B1', 'test-author', self.base, more=self.retry(output))
+        cut = pack['previous_attempt'].pop('output')
+        self.assertLessEqual(LIMIT - 2, len(data))  # A quote or a backslash takes two bytes.
+        self.assertEqual(pack.pop('previous_attempt'), {'check': 'red:scope'})
+        self.assertEqual(pack, self.render('B1', 'test-author', self.base)[1])
+        head, tail = cut.split('\n[...]\n')
+        self.assertTrue(output.startswith(head) and output.endswith(tail) and 0 <= len(head) - len(tail) <= 1, cut)
+        self.assertIn('the first line', head)
+        # Control characters take six bytes each, so 4 KiB of them can be most of a pack.
+        data, pack = self.render('B1', 'test-author', self.base, more=self.retry('\x01' * 4096))
+        self.assertLess(LIMIT - 6, len(data))
+        # Not even the name of the check fits: the bead is too big for a retry, and nothing is written.
+        self.fill(beads, LIMIT)
+        self.render('B1', 'test-author', self.base)
+        self.refused(2, 'B1: test-author context pack exceeds 32 KiB without excerpts', 'B1', 'test-author', self.base,
+                     *self.retry(output))
+
+    def test_a_retry_is_the_name_of_a_check_and_a_text(self):
+        for name, arguments, fields in (('an extra field', ('x',), {'diff': '+x'}), ('no check', ('x', ''), {}),
+                                        ('no text', (None,), {})):
+            with self.subTest(name):
+                self.refused(2, 'the previous attempt must be a JSON object', 'B1', 'test-author', self.base,
+                             *self.retry(*arguments, **fields))
+        self.render('B1', 'test-author', self.base, more=self.retry(''))
+
+    def test_a_missing_object_is_not_fetched(self):
+        """The repository's configuration, which workers can write, names the command that a fetch would run."""
+        marker = self.work / 'fetched'
+        for name, value in (('core.repositoryFormatVersion', '1'), ('extensions.partialClone', 'o'),
+                            ('remote.o.promisor', 'true'), ('remote.o.url', str(self.repo)),
+                            ('remote.o.uploadpack', f'touch {marker}; false')):
+            git(self.repo, 'config', name, value)
+        self.render('B1', 'test-author', self.base)
+        blob = git(self.repo, 'rev-parse', f'{self.base}:main.go').decode().strip()
+        (self.repo / '.git/objects' / blob[:2] / blob[2:]).unlink()
+        # Git says that the object is missing, in place of its three fields.
+        self.refused(2, 'not enough values to unpack', 'B1', 'test-author', self.base)
+        self.assertFalse(marker.exists())
+        environment = {key: value for key, value in os.environ.items() if key != 'GIT_NO_LAZY_FETCH'}
+        subprocess.run(['git', '-C', str(self.repo), 'cat-file', 'blob', blob], env=environment, capture_output=True)
+        self.assertTrue(marker.exists(), 'the control fetched nothing')
 
     def test_refused_inputs(self):
         outside = subprocess.run(['git', '-C', str(self.repo), 'commit-tree', '-m', 'other', f'{self.base}^{{tree}}'],

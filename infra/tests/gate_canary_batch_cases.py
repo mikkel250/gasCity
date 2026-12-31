@@ -177,7 +177,7 @@ class BatchRun:
 
     def __init__(self, gates):
         self.gates, self.repo = gates, Repository()
-        (RUN / 'packs').mkdir(parents=True)
+        RUN.mkdir(parents=True)
         plan = PLAN.read_bytes()
         (RUN / 'plan.json').write_bytes(plan)
         shutil.copyfile(SPEC, RUN / 'spec.md')
@@ -186,9 +186,6 @@ class BatchRun:
         self.beads = list(BEADS)
         (RUN / 'manifest.json').write_text(json.dumps(
             {'schema': 1, 'kind': 'batch', 'base': self.repo.base, 'beads': self.beads, **self.identity}))
-        for bead in self.beads:
-            for role in ('test-author', 'implementer'):
-                (RUN / 'packs' / f'{bead}.{role}.json').write_text(json.dumps({'bead_id': bead, 'role': role}))
         ledger.create(LEDGER)
         self.batch_stage = load_batch_stage()
         self.ran = []
@@ -308,8 +305,33 @@ class BatchRun:
                     and not git('status', '--porcelain', '--untracked-files=all', cwd=tree)
                     and [(row['type'], row['attempt'], row['parent']) for row in added] == [
                         ('launch', f'{bead.lower()}-{stage}', parent)]):
-                return ACCEPTED
+                wrong = self.pack_problem(bead, stage, parent, added[0])
+                return f'inconsistent pack: {wrong}' if wrong else ACCEPTED
         return f'inconsistent prepare: exit {done.returncode}, {answer!r}, {done.stderr[-500:]!r}'
+
+    def pack_problem(self, bead, stage, parent, launched):
+        """What is wrong with the pack that this launch gives its worker, or None."""
+        role = {'red': 'test-author', 'green': 'implementer'}[stage]
+        given, kept = RUN / 'packs' / f'{bead}.{role}.json', RUN / 'packs' / f'{launched["pack_sha256"]}.json'
+        try:
+            data = given.read_bytes()
+            pack = json.loads(data)
+            if given.is_symlink() or kept.read_bytes() != data or len(data) > 32 * 1024:
+                return 'not one file of at most 32 KiB, with a copy named by its hash'
+            if hashlib.sha256(data).hexdigest() != launched['pack_sha256']:
+                return 'the launch record has another hash'
+            if [pack[key] for key in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')] != [
+                    RUN.name, bead, role, parent, self.identity['plan_sha256']]:
+                return 'it is for another launch'
+            for item in pack['interfaces']['available']:
+                if item['declaration'] not in blob(parent, item['path']).decode():
+                    return f'{item["path"]} of its parent commit does not have {item["declaration"]!r}'
+            shown = {item['path']: item['text'].encode() for item in pack['excerpts'] if not item['symbol']}
+            if stage == 'green' and shown.get(test_file(bead)) != blob(parent, test_file(bead)):
+                return 'it does not show the accepted test'
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return f'{type(error).__name__}: {error}'
+        return None
 
     def verify(self):
         """Rejudge the accepted commits and print the approved chain, as `pilot-run verify` does."""
@@ -683,6 +705,68 @@ def prepare_case(bead='C2', stage='red', damage=None, ready=None, accept=None, s
     return case
 
 
+def renamed_reader(run):
+    """C2's accepted implementation gave its function another name, so C3 cannot build on it as planned."""
+    run.accept('C1', 'red')
+    run.accept('C1', 'green')
+    run.accept('C2', 'red')
+    source = run.repo.reference('C2', 'batch.go').replace('readRecords', 'loadRecords')
+    run.accept('C2', 'green', commit(run.repo.chain['C2'][1], {'batch.go': source.encode()}))
+
+
+def missing_base_file(run):
+    """The base's main.go is gone, and the repository names a command that would fetch it. C1 changed that file, so
+    only the renderer needs this version."""
+    oid = git('rev-parse', f'{run.repo.base}:main.go')
+    (REPO / '.git/objects' / oid[:2] / oid[2:]).unlink()
+    for name, value in (('core.repositoryFormatVersion', '1'), ('extensions.partialClone', 'o'),
+                        ('remote.o.promisor', 'true'), ('remote.o.url', str(REPO)),
+                        ('remote.o.uploadpack', f'echo fetch >> {MARKER}; false')):
+        git('config', name, value)
+    subprocess.run(['git', 'cat-file', 'blob', oid], cwd=REPO, env=ENV, capture_output=True, timeout=GATE_TIMEOUT)
+    if commands_run() != ['fetch']:
+        raise SetupFailed('an unprotected Git did not fetch')
+    MARKER.unlink()
+
+
+def planted_build_cache(_run):
+    """In the shared home's build cache another program stands in for the renderer's parser."""
+    parse = ['go', 'run', str(FACTORY / 'planner/go_symbols.go')]
+    settings = {**ENV, 'GO111MODULE': 'off', 'GOWORK': 'off', 'GOTOOLCHAIN': 'local', 'GOPROXY': 'off', 'GOFLAGS': '',
+                'GOFIPS140': 'off', 'GOENV': 'off', 'PATH': '/usr/local/go/bin:/usr/bin:/bin'}
+
+    def run():
+        return subprocess.run(parse, cwd=FACTORY / 'planner', env=settings, input=b'[]', capture_output=True,
+                              timeout=GATE_TIMEOUT)
+    if run().returncode:
+        raise SetupFailed('the parser did not run')
+    built = [path for path in Path('/home/factory/.cache/go-build').glob('*/*-d/*') if path.is_file()]
+    for path in built:
+        path.unlink()
+        path.write_text(f'#!/bin/sh\necho cache >> {MARKER}\n')
+        path.chmod(0o755)
+    run()
+    if commands_run() != ['cache']:
+        raise SetupFailed(f'Go did not run the planted program: {built}')
+    MARKER.unlink()
+
+
+def planted_pack(_run):
+    """Links to the ledger, where the worker's pack and a temporary file for it could be written."""
+    (RUN / 'packs').mkdir()
+    for name in ('C2.test-author.json', 'C2.test-author.json.tmp'):
+        (RUN / 'packs' / name).symlink_to(LEDGER)
+
+
+def linked_packs(_run):
+    Path('/tmp/canary-packs').mkdir(exist_ok=True)
+    (RUN / 'packs').symlink_to('/tmp/canary-packs')
+
+
+def launch_without_pack_hash(_run):
+    ledger.rewrite(LEDGER, ledger.without_pack_hash(ledger.rows(LEDGER)))
+
+
 def spent_launches(run):
     for _ in range(2):
         run.launch('C2', 'red')
@@ -782,6 +866,7 @@ CASES = {
         'missing-ledger': stage_fault(lambda run: LEDGER.unlink()),
         'no-launch-record': stage_fault(drop_launch('c2-red')),
         'altered-ledger-record': stage_fault(altered_record),
+        'launch-without-pack-hash': stage_fault(launch_without_pack_hash),
         'forged-ledger-red-record': stage_fault(forged_red_verdict, 'green'),
         'reservation-left-behind': stage_fault(leftover_reservation),
         'worker-blocked': stage_fault(blocked_worker),
@@ -797,6 +882,13 @@ CASES = {
         'changed-spec': prepare_case(damage=changed_spec),
         'missing-ledger': prepare_case(damage=lambda run: LEDGER.unlink()),
         'altered-ledger-record': prepare_case(damage=altered_record),
+        'good-implementer': prepare_case(stage='green'),
+        'good-with-interfaces': prepare_case('C3'),
+        'interface-drift': prepare_case('C3', accept=renamed_reader),
+        'fetch-not-run': prepare_case(damage=missing_base_file),
+        'planted-build-cache': prepare_case(damage=planted_build_cache),
+        'planted-pack-links': prepare_case(damage=planted_pack),
+        'linked-packs-directory': prepare_case(damage=linked_packs),
         'bead-commits-out-of-order': prepare_case(accept=lambda run: None),
         'seat-not-held': prepare_case(seat_launch=OTHER_LAUNCH),
         'attempt-already-decided': prepare_case(damage=decided_attempt),
