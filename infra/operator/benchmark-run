@@ -746,7 +746,8 @@ def check_ledger(run, raw):
     launch, rules = run.approval['launch'], gate_rules()
     try:
         records = rules.read_records(raw, {key: launch[key] for key in ('run', 'profile', 'config_sha256',
-                                                                        'plan_sha256')})
+                                                                        'plan_sha256')},
+                                     (COMMANDS['set'], COMMANDS['compared']))
     except rules.Infrastructure as exc:
         raise Refused('ledger', exc.reason) from None
     due, parent, tried, judged = iter(run.steps), run.task['base'], [], False
