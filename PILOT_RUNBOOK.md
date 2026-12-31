@@ -159,7 +159,7 @@ python3 -B -m unittest infra/tests/test_pilot_replay.py
 
 The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes and links, root-owned. The three `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, one single-bead `help` pilot, and one [replay](#replay-one-implementation-step) of a failed green step. For a single-bead run, `review` and `wait` rerun the green gate, for at most 150 seconds and leaving none of its processes, and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
 
-**Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID. This image's active profile is v2, so where that procedure compares `profile_sha256`, use `shasum -a 256 profiles/composer-pilot-v2.json`. Qualify it with a single-bead pilot, which `review` accepts. Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
+**Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID. This image's active profile is v2, so where that procedure compares `profile_sha256`, use `shasum -a 256 profiles/composer-pilot-v2.json`. Qualify it with a single-bead pilot, which `review` accepts. For benchmark runs, qualify the image in a project of its own: a pilot makes a volume [unusable for them](#run-a-stockroom-task). Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
 
 **Roll back** in this order:
 
@@ -366,18 +366,20 @@ Workers share a user with the controller and can write the whole run directory. 
 
 **Upload only while no worker is running, and only to volumes that hold no other seed.** Workers share a user with `prepare`, so they can read an upload before `prepare` can refuse it, and two seeds can be one program with and without a planted fault. If another task's seed ever entered a container whose volume already held one, discard that volume and its runs, even if `prepare` refused the seed.
 
+Set `PROJECT` to the new factory's Compose project. Without `-p`, these commands go to the [current factory](FACTORY_SETUP.md#current-factory). Run no other pilot in these volumes first, not even `help`: `benchmark-run` then refuses them for good.
+
 The spec and the bundle must be regular files in the container. A pipe such as `/dev/stdin` is refused for these two. Copy them into a new directory named `.seed-*` beside the runs:
 
 ```sh
 RUN=$(
     set -e
-    UPLOAD=$(docker compose exec -T city sh -c 'mkdir -p /factory/pilot-runs && mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
-    trap 'docker compose exec -T city rm -rf -- "$UPLOAD"' EXIT
+    UPLOAD=$(docker compose -p "$PROJECT" exec -T city sh -c 'mkdir -p /factory/pilot-runs && mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
+    trap 'docker compose -p "$PROJECT" exec -T city rm -rf -- "$UPLOAD"' EXIT
     trap 'exit 130' INT TERM HUP
     for FILE in plan.json spec.md seed.bundle; do
-        docker compose exec -T city sh -c 'cat > "$1"' _ "$UPLOAD/$FILE" < "$FILE"
+        docker compose -p "$PROJECT" exec -T city sh -c 'cat > "$1"' _ "$UPLOAD/$FILE" < "$FILE"
     done
-    docker compose exec -T city pilot-run prepare --plan "$UPLOAD/plan.json" --spec "$UPLOAD/spec.md" --seed "$UPLOAD/seed.bundle"
+    docker compose -p "$PROJECT" exec -T city pilot-run prepare --plan "$UPLOAD/plan.json" --spec "$UPLOAD/spec.md" --seed "$UPLOAD/seed.bundle"
 )
 ```
 
