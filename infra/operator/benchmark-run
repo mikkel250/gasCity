@@ -3,12 +3,13 @@
 
     benchmark-run approve TASK_DIR
     benchmark-run approve TASK_DIR --project PROJECT --run RUN --wall-limit SECONDS [--experiment ID]
-    benchmark-run collect RUN --end END [--reason TEXT]
-    benchmark-run score RUN [--ledger EXPERIMENT_LEDGER]
+    benchmark-run collect RUN --end END [--reason TEXT] [--retry TEXT]
+    benchmark-run score RUN [--ledger EXPERIMENT_LEDGER] [--reconcile TEXT]
 
 Everything a run is compared with was written here, on the host, before its launch. Workers can write every record
 inside the container, so none of those is ever taken as an approved value. Missing or contradictory evidence is a
-refusal. See "Factory runs" in benchmark/README.md.
+refusal. Each collection keeps its evidence in a directory of its own, and only a whole one becomes the receipt.
+See "Factory runs" in benchmark/README.md.
 
 Exit status: 0 done (for a verdict that may be shown: pass), 1 a verdict that may be shown is fail, 2 bad usage,
 3 refused, or the oracle gave no answer.
@@ -24,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -34,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'benchmark'))
 import admit  # noqa: E402  the documented seed commit, and the oracle and planner modules behind it
 import bench  # noqa: E402
+from catalog import STOP_SIGNALS, bounded_output, defer_interrupts  # noqa: E402  the oracle's
 import preflight  # noqa: E402
 
 STATE = Path.home() / '.local/state/gascity/benchmark'
@@ -60,18 +63,45 @@ TOOLS = ('gas_city', 'worker_cli')
 STAGES = ('red', 'green')
 WRITTEN = ('infra', 'contaminated')  # The ends that rest on the operator's written reason.
 # How Gas City 1.5.1 closes a workflow: by its last step, by a step that failed, or by `gc convoy delete --force`.
-OUTCOMES = {'gates_passed': 'pass', 'blocked': 'fail', 'capped': 'fail', 'timeout': 'skipped'}
-COMMAND_SET = 'stockroom-v1'
-REPORTED = re.compile(r'(\S+) (red|green) attempt ([0-9]+): (no verdict|\w+ \([^)]*\)), [0-9]+ launch')
+OUTCOMES = {'gates_passed': 'pass', 'blocked': 'fail', 'capped': 'fail'}
+CLOSED = ('pass', 'fail', 'skipped')
+# What lineage must say it compared for every green commit.
+COMMANDS = {'set': 'stockroom-v1', 'compared': 44, 'complete': True}
+# The reason with which these host tools accept a candidate. Any other one is a refusal.
+ACCEPTED = {'export': 'exported', 'lineage': 'pass'}
+ATTEMPT_LINE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]* (red|green) attempt ')  # In `pilot-run report`.
+OUTPUT_LIMIT = 16 * 1024 * 1024  # For all that is read from the container or from a host tool.
+DOCKER_SECONDS = 60
 
 
 class Refused(Exception):
-    """The evidence is missing, contradictory or not what was approved."""
+    """The evidence is missing, contradictory or not what was approved.
+
+    `reason` may be printed for every run. `detail` can quote a plan, a worker or an outcome, so it is printed only
+    for a dev task outside an experiment. `tool` names the host tool that refused, if one did.
+    """
+
+    def __init__(self, reason, detail=None):
+        super().__init__(reason if detail is None else f'{reason}: {detail}')
+        self.reason, self.detail, self.tool, self.kept = reason, detail, None, None
 
 
-def require(condition, reason):
+def require(condition, reason, detail=None):
     if not condition:
-        raise Refused(reason)
+        raise Refused(reason, detail)
+
+
+def as_refusal(exc):
+    if isinstance(exc, Refused):
+        return exc
+    if isinstance(exc, admit.Problem):
+        return Refused('the task package is not valid', str(exc))
+    return Refused(f'unexpected {type(exc).__name__}', repr(exc))
+
+
+def say(text):
+    """One line for the operator. Workers wrote some of it: no control characters, and not all of it."""
+    print('benchmark-run: ' + ''.join(char if char.isprintable() else ' ' for char in text)[:1200], file=sys.stderr)
 
 
 def now():
@@ -91,29 +121,42 @@ def text_of(value):
     return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
 
 
-def save(path, data):
-    """Replace a file with these bytes. A reader, or a repeat after an interruption, sees all of them or none."""
+def sync(directory):
+    handle = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+
+
+def save(path, data, replace=False):
+    """Write a file whole or not at all. One that exists is evidence, and is never overwritten without `replace`."""
     staged = path.with_name(f'.{path.name}.tmp')
-    with staged.open('wb') as out:
+    staged.unlink(missing_ok=True)  # Not truncated: it can still be a second name of the file, after a kill.
+    with staged.open('xb') as out:
         out.write(data)
         out.flush()
         os.fsync(out.fileno())
-    staged.replace(path)
+    if replace:
+        staged.replace(path)
+    else:
+        os.link(staged, path)  # Fails if the name is taken.
+        staged.unlink()
+    sync(path.parent)
 
 
-def free_name(path):
-    """The first of NAME.1, NAME.2 and so on that does not exist."""
-    number = 1
-    while os.path.lexists(numbered := path.with_name(f'{path.name}.{number}')):
-        number += 1
-    return numbered
+def last_number(directory, prefix, suffix=''):
+    """The highest N of the entries named PREFIX N SUFFIX, or 0."""
+    name = re.compile(re.escape(prefix) + '([0-9]+)' + re.escape(suffix))
+    found = [name.fullmatch(entry) for entry in os.listdir(directory)] if directory.exists() else []
+    return max((int(match[1]) for match in found if match), default=0)
 
 
-def keep(path, data):
-    """Save evidence. What an earlier, interrupted command kept under this name is set aside, not lost."""
-    if path.exists() and path.read_bytes() != data:
-        path.rename(free_name(path))
-    save(path, data)
+def read_capped(path):
+    with path.open('rb') as handle:
+        data = handle.read(OUTPUT_LIMIT + 1)
+    require(len(data) <= OUTPUT_LIMIT, f'{path} is too large')
+    return data
 
 
 def parse(data, what):
@@ -130,7 +173,7 @@ def moment(value, what):
     try:
         return datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
-        raise Refused(f'{what} is not a UTC time: {value!r}') from None
+        raise Refused(f'{what} is not a UTC time', repr(value)) from None
 
 
 @contextmanager
@@ -140,7 +183,7 @@ def private_state(state):
     info = state.stat()
     require(info.st_uid == os.getuid() and not info.st_mode & 0o077, f'{state} must be yours alone (mode 0700)')
     require(not state.is_relative_to(ROOT), f'{state} must be outside the checkout')
-    for name in ('tasks', 'factories', 'runs', 'sealed'):
+    for name in ('tasks', 'factories', 'runs', 'sealed', 'stopped'):
         (state / name).mkdir(exist_ok=True)
     with (state / 'lock').open('a') as lock:
         try:
@@ -150,21 +193,104 @@ def private_state(state):
         yield
 
 
-def tool(*argv, context=None):
-    """Run one of the checkout's own programs, each of which bounds its own time. Return (status, stdout, stderr).
+@contextmanager
+def allow_interrupts():
+    """Inside defer_interrupts: a stretch in which a stop signal does interrupt."""
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, STOP_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, STOP_SIGNALS)
 
-    A stop reaches the program as TERM, and it gets to remove its containers before this command ends.
+
+def run_tool(out, *argv, context, keep_errors=True):
+    """Run one of the checkout's own programs, each of which bounds its own time. Return its exit status.
+
+    Its output goes straight to the new file `out`. So that file shows that the program was started, and has the
+    answer even if this command is killed. The program shares the lock on it, so read_answer can tell that it still
+    runs. A stop reaches the program as TERM, and it gets to remove its containers.
     """
-    env = os.environ if context is None else {**os.environ, 'DOCKER_CONTEXT': context}
-    with subprocess.Popen([str(arg) for arg in argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=env, start_new_session=True) as process:
+    errors = out.with_suffix('.err') if keep_errors else Path(os.devnull)
+    with out.open('xb') as answer, errors.open('ab') as err:
+        fcntl.flock(answer, fcntl.LOCK_EX)
+        sync(out.parent)
+        with subprocess.Popen([str(arg) for arg in argv], stdin=subprocess.DEVNULL, stdout=answer, stderr=err,
+                              env={**os.environ, 'DOCKER_CONTEXT': context}, start_new_session=True) as process:
+            try:
+                return process.wait()
+            except BaseException:
+                process.terminate()
+                process.wait()
+                raise
+
+
+def read_answer(out):
+    """What a program of an earlier command printed. That command may have been killed, and the program not."""
+    with out.open('rb') as answer:
         try:
-            out, err = process.communicate()
-        except BaseException:
-            process.terminate()
-            process.communicate()
-            raise
-    return process.returncode, out, err
+            fcntl.flock(answer, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused(f'the program that writes {out} is still running') from None
+    return read_capped(out)
+
+
+@contextmanager
+def answer_of(tool):
+    """What is refused in here is this host tool's refusal. A repeat does not get past it (see refusals)."""
+    try:
+        yield
+    except Refused as exc:
+        exc.tool = tool
+        raise
+
+
+def host_tool(evidence, name, *argv, context):
+    """Run a host tool for this collection and return what it printed, if it passed."""
+    status = run_tool(evidence / f'{name}.out', *argv, context=context)
+    said = read_capped(evidence / f'{name}.out')
+    if status:
+        raise Refused(f'{name} did not pass (exit {status})', (
+            said + read_capped(evidence / f'{name}.err')).decode(errors='replace').strip()[-600:])
+    return said
+
+
+def bounded(argv, what, seconds):
+    """The output of a program that may print too much or never end."""
+    try:
+        status, out, err = bounded_output(argv, subprocess.DEVNULL, seconds, OUTPUT_LIMIT,
+                                          (f'{what} did not answer in {seconds} seconds',),
+                                          (f'{what} printed more than {OUTPUT_LIMIT} bytes',))
+    except bench.Refused as exc:
+        raise Refused(exc.reason) from None
+    require(status == 0, f'{what} exited {status}', err.decode(errors='replace').strip()[-600:])
+    return out
+
+
+def docker(context, *args, seconds=None):
+    return bounded(['docker', '--context', context, *args], f'docker {args[0]}', seconds or DOCKER_SECONDS)
+
+
+def is_running(context, container):
+    return docker(context, 'inspect', '--format', '{{json .State.Running}}', container).strip() == b'true'
+
+
+def restart_notice(left):
+    return (f'the factory {left["project"]} was left stopped by {left["run"]}. Start it with: '
+            f'docker --context {left["context"]} start {left["container"]}')
+
+
+def notice_stopped(state):
+    """Say which factories an earlier command stopped and could not start again."""
+    for marker in sorted((state / 'stopped').glob('*.json')):
+        left = parse(marker.read_bytes(), 'the record of a stopped factory')
+        try:
+            running = is_running(left['context'], left['container'])
+        except Refused:
+            running = False
+        if running:
+            marker.unlink()
+        else:
+            say(f'{restart_notice(left)} (if that factory is gone, delete {marker})')
 
 
 class Factory:
@@ -183,17 +309,10 @@ class Factory:
         self.volume = {'name': volume.get('Name'), 'created_at': volume.get('CreatedAt')}
         require(all(self.volume.values()), 'the data volume has no name or creation time')
 
-    def docker(self, *args, seconds=60):
-        try:
-            done = subprocess.run(['docker', '--context', self.context, *args], stdin=subprocess.DEVNULL,
-                                  capture_output=True, timeout=seconds)
-        except subprocess.TimeoutExpired:
-            raise Refused(f'docker {args[0]} did not answer in {seconds} seconds') from None
-        detail = done.stderr.decode(errors='replace').strip()[-600:]
-        require(done.returncode == 0, f'docker {args[0]} exited {done.returncode}: {detail}')
-        return done.stdout
+    def docker(self, *args, seconds=None):
+        return docker(self.context, *args, seconds=seconds)
 
-    def inside(self, *argv, seconds=60):
+    def inside(self, *argv, seconds=None):
         return self.docker('exec', '-w', '/factory/city', self.container, *argv, seconds=seconds)
 
     def bead(self, bead):
@@ -219,6 +338,63 @@ class Factory:
     def main(self):
         return self.inside(*PILOT_BATCH, 'git', '-C', '/factory/pilot', 'rev-parse', '--verify',
                            'refs/heads/main').decode().strip()
+
+    @contextmanager
+    def launch_lock(self):
+        """Hold the lock that `pilot-run launch` takes. It ends with this process or with the container."""
+        with subprocess.Popen(['docker', '--context', self.context, 'exec', '-i', self.container, 'flock', '-n',
+                               f'{RUNS}/launch.lock', 'sh', '-c', 'echo held; exec cat'], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as holder:
+            try:
+                ready, _, _ = select.select([holder.stdout], [], [], DOCKER_SECONDS)
+                require(ready and holder.stdout.readline(16) == b'held\n',
+                        'a launch is in progress, or the launch lock cannot be taken')
+                yield
+            finally:
+                holder.stdin.close()
+                try:
+                    holder.wait(10)
+                except subprocess.TimeoutExpired:
+                    holder.kill()
+
+    def switch(self, *args, seconds):
+        """Stop or start the container. A Ctrl-C at the terminal does not reach this Docker client."""
+        try:
+            done = subprocess.run(['docker', '--context', self.context, *args, self.container], capture_output=True,
+                                  stdin=subprocess.DEVNULL, timeout=seconds, start_new_session=True)
+        except subprocess.TimeoutExpired:
+            raise Refused(f'docker {args[0]} did not answer in {seconds} seconds') from None
+        require(done.returncode == 0, f'docker {args[0]} exited {done.returncode}',
+                done.stderr.decode(errors='replace').strip()[-600:])
+
+    @contextmanager
+    def stopped(self, state, run):
+        """The factory at rest, for a snapshot. Whatever happens after the stop, this tries to start it again.
+
+        No launch can begin between the look at the workflows and the end of the container, which the lock spans.
+        """
+        marker = state / 'stopped' / f'{self.project}.json'
+        left = {'project': self.project, 'context': self.context, 'container': self.container, 'run': run}
+        with self.launch_lock(), defer_interrupts():
+            require(all(workflow.get('status') == 'closed' for workflow in self.workflows()),
+                    'another workflow is open, so the factory cannot be stopped for a snapshot')
+            save(marker, text_of(left), replace=True)
+            at_rest = False
+            try:
+                self.switch('stop', '-t', '60', seconds=120)
+                at_rest = True
+                with allow_interrupts():
+                    yield
+            finally:
+                try:
+                    self.switch('start', seconds=60)
+                    started = is_running(self.context, self.container)
+                except Refused:
+                    started = False
+                if not started:
+                    say(restart_notice(left))
+                elif at_rest:  # Else Docker may still be stopping it, and the next command looks again.
+                    marker.unlink()
 
 
 # approve
@@ -250,16 +426,16 @@ def check_task_files(directory, approval):
         require(file_sha256(directory / name) == approval[digest], f'{directory / name} is not the approved file')
 
 
-def approve_task(state, task_dir):
-    """Check a task package and write its approval, or confirm the one that exists. Return it."""
-    task_dir = task_dir.resolve(strict=True)
+def approve_task(state, task_dir, dev, shown):
+    """Check a task package and write its approval, or confirm the one that exists. Return it.
+
+    The approval names the contents and not where they are: another checkout has the same task.
+    """
     task = parse((task_dir / 'task.json').read_bytes(), 'task.json')
     admit.check_fields(task, task_dir)
     require(admit.ID.fullmatch(task['id']), 'the task ID is not a plain name')
-    require((task_dir / 'plan.json').exists(), f'{task["id"]} has no plan, so no factory can run it')
-    suite = task_dir / 'suite.json'
-    place, _ = bench.locate_suite(suite)
-    require(sha256(admit.read_suite(suite)) == task.get('suite_sha256'), 'suite.json is not the suite task.json names')
+    require(sha256(admit.read_suite(task_dir / 'suite.json')) == task.get('suite_sha256'),
+            'suite.json is not the suite task.json names')
     with tempfile.TemporaryDirectory(prefix='.approve-', dir=state / 'tasks') as scratch:
         work, staged = Path(scratch), Path(scratch) / 'task'
         staged.mkdir()
@@ -274,17 +450,15 @@ def approve_task(state, task_dir):
             draft, plan_sha256 = preflight.read_plan(staged / 'plan.json')
             plan, _, warnings = preflight.preflight_schema2(draft, tree_dir, spec, plan_sha256=plan_sha256)
         except (ValueError, RecursionError) as exc:
-            # The reason can quote the spec and the plan, which are private outside benchmark/dev.
-            raise Refused('preflight refused the plan' + (f': {exc}' if place == 'dev' else '')) from None
+            raise Refused('preflight refused the plan', str(exc)) from None
         require(plan['status'] == 'ready', 'the plan is not ready')
         require(plan['base_commit'] == commit, f'the seed commit is {commit}, and the plan names {plan["base_commit"]}')
-        if place == 'dev':
-            for warning in warnings:
-                print(f'benchmark-run: preflight warning: {warning}', file=sys.stderr)
-        approval = {'schema': 1, 'task': task['id'], 'package': str(task_dir), 'dev': place == 'dev', 'base': commit,
-                    'spec_sha256': sha256(spec), 'plan_sha256': plan_sha256,
-                    'beads': [bead['id'] for bead in plan['beads']], 'suite_sha256': task['suite_sha256'],
-                    'bundle_sha256': file_sha256(staged / 'seed.bundle'), 'approved_at': now()}
+        for warning in warnings if shown else ():
+            say(f'preflight warning: {warning}')
+        approval = {'schema': 1, 'task': task['id'], 'dev': dev, 'base': commit, 'spec_sha256': sha256(spec),
+                    'plan_sha256': plan_sha256, 'beads': [bead['id'] for bead in plan['beads']],
+                    'suite_sha256': task['suite_sha256'], 'bundle_sha256': file_sha256(staged / 'seed.bundle'),
+                    'approved_at': now()}
         final = state / 'tasks' / task['id']
         if final.exists():
             earlier = parse((final / 'approval.json').read_bytes(), 'the approval')
@@ -293,9 +467,13 @@ def approve_task(state, task_dir):
             require(earlier == {**approval, **first},
                     f'{task["id"]} was approved before with other contents, in {final}')
             check_task_files(final, earlier)
-            return earlier
-        save(staged / 'approval.json', text_of(approval))
-        staged.rename(final)
+            approval = earlier
+        else:
+            save(staged / 'approval.json', text_of(approval))
+            staged.rename(final)
+            sync(final.parent)
+        if not dev:  # Where to find the suite, which is never copied. Its digest is what counts.
+            save(final / 'source.txt', f'{task_dir}\n'.encode(), replace=True)
     return approval
 
 
@@ -321,6 +499,16 @@ def factory_record(state, factory, manifest):
     return record
 
 
+def check_unused(state, volume, task, launched):
+    """Two runs of one task never share a volume: the second could read the first one's solution."""
+    here = {path.parent.name: approval for path in sorted((state / 'runs').glob('*/approval.json'))
+            if (approval := parse(path.read_bytes(), 'an approval'))['volume'] == volume}
+    require(launched <= here.keys(), 'a run that was not approved here was launched on this volume')
+    for name, other in here.items():
+        require(all(other['task'][key] != task[key] for key in ('task', 'spec_sha256')),
+                f'{name} was approved for the same task on this volume. Use fresh volumes')
+
+
 def approve_run(state, task, args):
     """Bind a prepared run to its task before its launch. Return the run's approval."""
     require(RUN.fullmatch(args.run) and PROJECT.fullmatch(args.project), 'invalid run ID or project name')
@@ -340,7 +528,9 @@ def approve_run(state, task, args):
     manifest = record.get('value')
     require(isinstance(manifest, dict), 'the manifest is not a JSON object')
     pins = factory_record(state, factory, manifest)
-    require(args.run not in factory.launched(), f'{args.run} was already launched. Approve a run before its launch')
+    launched = factory.launched()
+    require(args.run not in launched, f'{args.run} was already launched. Approve a run before its launch')
+    check_unused(state, pins['volume'], task, launched)
     require('replay' not in manifest, f'{args.run} is a replay')
     prepared = {'kind': 'batch', 'run': args.run, 'base': task['base'], 'plan_sha256': task['plan_sha256'],
                 'beads': task['beads'], 'config_sha256': pins['config_sha256'], **pins['identity'], **pins['tools']}
@@ -361,11 +551,18 @@ def approve_run(state, task, args):
 def approve(args):
     given = [args.project is not None, args.run is not None, args.wall_limit is not None]
     require(all(given) or not any([*given, args.experiment]), 'give --project, --run and --wall-limit together')
-    task = approve_task(args.state, args.task)
-    if not any(given):
-        return {**task, 'directory': str(args.state / 'tasks' / task['task'])}, 0
-    approval = approve_run(args.state, task, args)
-    return {**approval, 'directory': str(args.state / 'runs' / args.run)}, 0
+    task_dir = args.task.resolve()
+    require((task_dir / 'task.json').is_file(), f'there is no task.json in {task_dir}')
+    require((task_dir / 'plan.json').is_file(), f'{task_dir.name} has no plan, so no factory can run it')
+    dev = bench.locate_suite(task_dir / 'suite.json')[0] == 'dev'
+    args.shown = dev and not args.experiment
+    task = approve_task(args.state, task_dir, dev, args.shown)
+    approval, directory = task, args.state / 'tasks' / task['task']
+    if any(given):
+        approval, directory = approve_run(args.state, task, args), args.state / 'runs' / args.run
+    if not args.shown:  # The rest shows how the plan is built.
+        approval = {key: approval[key] for key in ('run', 'approved_at') if key in approval} | {'task': task['task']}
+    return {**approval, 'directory': str(directory)}, 0
 
 
 # collect
@@ -376,16 +573,16 @@ class Run:
 
     def __init__(self, state, name):
         require(RUN.fullmatch(name), 'invalid run ID')
-        self.name, self.directory = name, state / 'runs' / name
+        self.state, self.name, self.directory = state, name, state / 'runs' / name
         path = self.directory / 'approval.json'
         require(path.is_file(), f'{name} was not approved before its launch')
         self.approval = parse(path.read_bytes(), 'the approval')
         require(self.approval.get('run') == name, 'the approval is for another run')
-        self.task = self.approval['task']
+        self.task, self.experiment = self.approval['task'], self.approval['experiment']
+        self.shown = self.task['dev'] and not self.experiment
         self.task_dir = state / 'tasks' / self.task['task']
         check_task_files(self.task_dir, self.task)
         self.steps = [(bead, stage) for bead in self.task['beads'] for stage in STAGES]
-        self.sealed = state / 'sealed' / f'{name}.json'
         self.receipt = self.directory / 'receipt.json'
 
     def factory(self):
@@ -393,24 +590,39 @@ class Run:
         require(factory.volume == self.approval['volume'], 'the data volume is not the one this run was approved on')
         return factory
 
-    def files(self):
-        """The digest of every file kept for this run, except the receipt that lists them."""
-        return {path.name: file_sha256(path) for path in sorted(self.directory.iterdir())
-                if path.is_file() and not path.name.startswith('.') and path != self.receipt}
+    def refusals(self):
+        """Every refusal by a host tool, with the operator's word that it was infrastructure if there is one."""
+        found = []
+        for number in range(1, last_number(self.directory, 'collect.') + 1):
+            evidence = self.directory / f'collect.{number}'
+            if (evidence / 'retry.json').exists():
+                note = parse((evidence / 'retry.json').read_bytes(), 'retry.json')['reason']
+                for refusal in found:
+                    refusal.setdefault('infrastructure', note)
+            if (evidence / 'refused.json').exists():
+                refused = parse((evidence / 'refused.json').read_bytes(), 'refused.json')
+                if refused['tool']:
+                    found.append({'collection': evidence.name, 'tool': refused['tool']})
+                continue
+            for tool, accepted in ACCEPTED.items():  # Killed after the tool answered and before that was recorded.
+                out = evidence / f'{tool}.out'
+                said = read_answer(out) if out.exists() else b''
+                try:
+                    reason = parse(said, tool).get('reason')
+                except Refused:
+                    continue
+                if reason not in (accepted, 'interrupted'):
+                    found.append({'collection': evidence.name, 'tool': tool})
+        return found
 
-    def failed(self, step, status, out, err):
-        """Keep what a program said when it did not pass. Every try adds a line."""
-        line = {'at': now(), 'step': step, 'exit': status, 'stdout': out.decode(errors='replace')[-4000:],
-                'stderr': err.decode(errors='replace')[-4000:]}
-        with (self.directory / 'failures.jsonl').open('a') as log:
-            log.write(json.dumps(line, sort_keys=True) + '\n')
 
-
-def read_launch(run):
+def read_launch(run, evidence):
     """The workflow ID that the launch printed, after checking the operator's copy against the approval."""
     path = run.directory / 'launch.txt'
     require(path.is_file(), f'{path} is missing: it must hold what `pilot-run launch` printed')
-    lines = path.read_text(encoding='utf-8').splitlines()
+    data = read_capped(path)
+    save(evidence / 'launch.txt', data)
+    lines = data.decode().splitlines()
     snapshot = parse(lines[-1] if lines else '', 'the launch snapshot')
     approved = run.approval['launch']
     wrong = sorted(key for key in approved.keys() | snapshot.keys()
@@ -422,14 +634,20 @@ def read_launch(run):
     return roots[0]
 
 
-def read_workflow(run, factory, root):
+def read_workflow(run, factory, root, evidence):
     """The workflow of this run as Gas City has it."""
     workflow = factory.bead(root)
+    save(evidence / 'workflow.json', text_of(workflow))
     metadata = workflow['metadata']
     require((metadata.get('gc.kind'), metadata.get('gc.var.run'), metadata.get('gc.var.plan_sha256'))
             == ('workflow', run.name, run.task['plan_sha256']), f'{root} is not the workflow of this run and plan')
-    keep(run.directory / 'workflow.json', text_of(workflow))
     return workflow
+
+
+def wall_seconds(workflow):
+    seconds = moment(workflow['closed_at'], 'closed_at') - moment(workflow['created_at'], 'created_at')
+    require(seconds.total_seconds() >= 0, 'the workflow closed before it was created')
+    return int(seconds.total_seconds())
 
 
 def gate_rules():
@@ -441,207 +659,214 @@ def gate_rules():
 
 
 def check_ledger(run, raw):
-    """The records of a ledger that holds under the gate's rules and belongs to what was approved."""
-    launch = run.approval['launch']
-    rules = gate_rules()
+    """The records of a ledger that holds under the gate's rules and is what the approved run can have written.
+
+    The gate's rules cover one attempt at a time. These cover the run: the steps in their order, each on the commit
+    accepted before it, with its attempts numbered from 1 up to the approved limit. A second launch record of one
+    attempt is a relaunch. Another attempt ID is another attempt, and needs the verdict on the one before it.
+    """
+    launch, rules = run.approval['launch'], gate_rules()
     try:
-        return rules.read_records(raw, {key: launch[key] for key in ('run', 'profile', 'config_sha256',
-                                                                     'plan_sha256')})
+        records = rules.read_records(raw, {key: launch[key] for key in ('run', 'profile', 'config_sha256',
+                                                                        'plan_sha256')})
     except rules.Infrastructure as exc:
-        raise Refused(f'the ledger is not a sound one of the approved run: {exc.reason}') from None
-
-
-def read_ledger(run, factory):
-    # `timeout`, because a worker could leave a FIFO there.
-    raw = factory.inside('timeout', '20', 'cat', '--', f'{RUNS}/{run.name}/ledger.jsonl')
-    try:
-        records = check_ledger(run, raw)
-    except Refused:
-        keep(run.directory / 'ledger-refused.jsonl', raw)
-        raise
-    keep(run.directory / 'ledger.jsonl', raw)
+        raise Refused('the ledger is not a sound one of the approved run', exc.reason) from None
+    due, parent, tried, judged = iter(run.steps), run.task['base'], [], False
+    step = next(due)
+    for number, record in enumerate(records, 1):
+        what = f'the ledger is not one of the approved run: record {number}'
+        require('source' not in record, f'{what} is of a replay')
+        require((record['bead'], record['stage']) == step, f'{what} is not of the step that is due')
+        require(record['parent'] == parent, f'{what} does not start from the commit accepted before it')
+        if record['attempt'] not in tried:
+            require(judged or not tried, f'{what} starts another attempt before the last one has a verdict')
+            tried.append(record['attempt'])
+            judged = False
+            require(type(record['iteration']) is int and record['iteration'] == len(tried),
+                    f'{what} does not have the next attempt number')
+            require(len(tried) <= run.approval['max_attempts'], f'{what} is over the approved number of attempts')
+        if record['type'] == 'verdict':
+            judged = True
+            if record['class'] == 'pass':
+                step, parent, tried, judged = next(due, None), record['commit'], [], False
     return records
 
 
+def read_ledger(run, factory, evidence):
+    # `timeout`, because a worker could leave a FIFO there.
+    raw = factory.inside('timeout', '20', 'cat', '--', f'{RUNS}/{run.name}/ledger.jsonl')
+    save(evidence / 'ledger.jsonl', raw)
+    return check_ledger(run, raw)
+
+
 def attempts_of(records):
-    """[(bead, stage, iteration, verdict or None)] for every launched attempt, in the order of the launches."""
+    """Every launched attempt, in order, as (launch record, number of launches, verdict record or None)."""
+    launches = [record for record in records if record['type'] == 'launch']
     verdicts = {record['attempt']: record for record in records if record['type'] == 'verdict'}
-    launched = {record['attempt']: record for record in records if record['type'] == 'launch'}
-    return [(launch['bead'], launch['stage'], launch['iteration'], verdicts.get(attempt))
-            for attempt, launch in launched.items()]
+    first = {launch['attempt']: launch for launch in reversed(launches)}
+    return [(launch, sum(other['attempt'] == launch['attempt'] for other in launches), verdicts.get(launch['attempt']))
+            for launch in launches if launch is first[launch['attempt']]]
 
 
-def read_report(run, factory, records):
+def attempt_line(launch, launches, verdict):
+    """The line that pilot-batch reports for this attempt."""
+    start = f"{launch['bead']} {launch['stage']} attempt {launch['iteration']}: "
+    times = f"{launches} launch{'' if launches == 1 else 'es'}"
+    if verdict is None:
+        return f'{start}no verdict, {times}'
+    commit = f", commit {verdict['commit']}" if verdict['class'] == 'pass' else ''
+    return (f"{start}{verdict['class']} ({verdict['check']}), {times}{commit}, "
+            f"{verdict.get('started_at')} to {verdict.get('ended_at')}")
+
+
+def read_report(run, factory, records, evidence):
     """The attempt lines of `pilot-run report`, which must tell the same story as the ledger."""
     text = factory.inside('pilot-run', 'report', run.name)
-    keep(run.directory / 'report.txt', text)
-    lines = [line for line in text.decode().splitlines() if REPORTED.match(line)]
-    told = sorted(REPORTED.match(line).groups() for line in lines)
-    kept = sorted((bead, stage, str(iteration), f'{verdict["class"]} ({verdict["check"]})' if verdict else 'no verdict')
-                  for bead, stage, iteration, verdict in attempts_of(records))
-    require(told == kept, 'the report and the ledger do not list the same attempts')
+    save(evidence / 'report.txt', text)
+    lines = [line for line in text.decode().splitlines() if ATTEMPT_LINE.match(line)]
+    require(lines == [attempt_line(*attempt) for attempt in attempts_of(records)],
+            'the report and the ledger do not list the same attempts')
     return lines
 
 
-def why_failed(run, records):
-    """(end, reason) of a batch that a step ended, from its ledger.
+def failed_step(run, factory, root, records, evidence):
+    """(end, reason) of a run whose last step is out of attempts, or None if the ledger does not show that.
 
-    A worker that sets gc.outcome=fail on its last attempt leaves a launch without a verdict, because Gas City then
-    skips the gate. Gas City closed that workflow as failed, so the step is out of attempts all the same.
+    Gas City skips the gate of a worker that sets gc.outcome=fail, and still spends the attempt. So a last attempt
+    without a verdict is the worker's doing if its own bead says `fail`. If that says `pass`, the worker submitted
+    and the gate was lost, which is infrastructure. The gate makes the same distinction for an earlier attempt.
     """
     attempts = attempts_of(records)
-    require(attempts, 'the ledger does not show why the run ended: it has no attempt')
-    bead, stage, iteration, verdict = attempts[-1]
-    tried = [row for row in attempts if row[:2] == (bead, stage)]
-    require(not any(row[3] and row[3]['class'] == 'pass' for row in tried)
-            and len(tried) == run.approval['max_attempts'],
-            f'the ledger does not show why the run ended: {bead} {stage} did not fail every attempt it may have')
-    where = f'{bead} {stage} attempt {iteration}'
+    if not attempts:
+        return None
+    launch, _, verdict = attempts[-1]
+    if launch['iteration'] != run.approval['max_attempts'] or verdict and verdict['class'] == 'pass':
+        return None
+    where = f"{launch['bead']} {launch['stage']} attempt {launch['iteration']}"
     if verdict is None:
-        return 'capped', f'{where}: no verdict'
-    end = 'blocked' if verdict['check'] == 'worker:blocked' else 'capped'
-    return end, f'{where}: {verdict["check"]}: {verdict["reason"]}'
+        native = factory.bead(launch['attempt'])
+        save(evidence / 'last-attempt.json', text_of(native))
+        metadata = native.get('metadata') or {}
+        state = native.get('status'), metadata.get('gc.outcome')
+        require(root in (None, metadata.get('gc.root_bead_id')) and
+                (state[0] in ('open', 'in_progress') or state in [('closed', outcome) for outcome in CLOSED]),
+                'the last attempt has no verdict, and its bead does not tell whether the worker skipped the gate')
+        if state == ('closed', 'fail'):
+            return 'capped', f'{where}: no verdict, because the worker set gc.outcome=fail'
+        return 'infra', f'{where}: no verdict, and the worker did not skip the gate'
+    reason = f"{where}: {verdict['check']}: {verdict['reason']}"
+    if verdict['check'] == 'worker:blocked':
+        return 'blocked', reason
+    lost = [other for other, _, earlier in attempts if (other['bead'], other['stage']) == (
+        launch['bead'], launch['stage']) and earlier and earlier['check'] == 'gate:missing-verdict']
+    if lost:
+        return 'infra', f"{reason}. The gate of attempt {lost[0]['iteration']} was lost"
+    return 'capped', reason
 
 
-def read_chain(run, factory, records):
+def read_chain(run, factory, records, evidence):
     """Have the factory judge every accepted commit again, and check the chain it approves."""
     out = factory.inside('pilot-run', 'verify', run.name, seconds=4 * 3600)
+    save(evidence / 'chain.json', out)
     chain = parse(out, 'the approved chain')
     launch = run.approval['launch']
     approved = {'schema': 1, **{key: launch[key] for key in ('base', 'plan_sha256', 'profile', 'config_sha256')}}
     require({key: value for key, value in chain.items() if key != 'commits'} == approved,
             'the chain does not match the approval, or is a replay')
-    commits = chain.get('commits')
-    require(all(entry.keys() == {'bead', 'stage', 'commit'} and SHA.fullmatch(entry['commit']) for entry in commits)
-            and [(entry['bead'], entry['stage']) for entry in commits] == run.steps,
-            'the chain does not hold one commit for every approved step, in order')
-    accepted = {(record['bead'], record['stage']): record['commit'] for record in records
-                if record['type'] == 'verdict' and record['class'] == 'pass'}
-    require(accepted == {(entry['bead'], entry['stage']): entry['commit'] for entry in commits},
-            'the chain and the ledger do not accept the same commits')
+    accepted = [{key: record[key] for key in ('bead', 'stage', 'commit')} for record in records
+                if record['type'] == 'verdict' and record['class'] == 'pass']
+    require([(entry['bead'], entry['stage']) for entry in accepted] == run.steps,
+            'the ledger does not accept one commit for every approved step')
+    require(chain['commits'] == accepted, 'the chain and the ledger do not accept the same commits')
     require(factory.main() == launch['main'], 'main moved during the run')
     return chain
 
 
-def take_snapshot(run, factory):
-    """Stop the factory, archive its data volume through volume-snapshot.sh and start it again.
-
-    An archive that an interrupted command finished is used. An unfinished one stays where it is, because backups
-    are never deleted here, and the next try takes the next number.
-    """
-    number, target = 1, BACKUPS / f'{run.name}-{factory.project}-1'
-    while target.exists() and not (target / 'manifest.json').exists():
-        number += 1
-        target = BACKUPS / f'{run.name}-{factory.project}-{number}'
-    try:
-        if not target.exists():
-            running = json.loads(factory.docker('inspect', '--format', '{{json .State.Running}}', factory.container))
-            require(not running or all(workflow.get('status') == 'closed' for workflow in factory.workflows()),
-                    'another workflow is open, so the factory cannot be stopped for a snapshot')
-            image = factory.docker('inspect', '--format', '{{.Image}}', factory.container).decode().strip()
-            factory.docker('stop', '-t', '60', factory.container, seconds=120)
-            BACKUPS.mkdir(parents=True, exist_ok=True)
-            done = tool('bash', SNAPSHOT, '--context', factory.context, '--project', factory.project,
-                        '--archive-image', image, '--backup-dir', target)
-            if done[0]:
-                run.failed('snapshot', *done)
-                raise Refused(f'the snapshot failed: {done[2].decode(errors="replace").strip()[-600:]}')
-    finally:
-        # Also after a repeat that found the archive finished: the command before it may have died before this line.
-        factory.docker('start', factory.container)
-    manifest = parse((target / 'manifest.json').read_bytes(), 'the snapshot manifest')
-    volume = (manifest.get('volumes') or {}).get('data') or {}
-    require((manifest.get('compose_project'), {key: volume.get(key) for key in ('name', 'created_at')})
-            == (factory.project, run.approval['volume']), 'the snapshot is of another factory')
-    digest = file_sha256(target / 'city-data.tar.gz')
-    require((manifest.get('archive_sha256') or {}).get('data') == digest, 'the snapshot does not match its manifest')
+def take_snapshot(run, factory, evidence):
+    """Stop the factory, archive its data volume through volume-snapshot.sh and start it again."""
+    BACKUPS.mkdir(parents=True, exist_ok=True)
+    prefix = f'{run.name}-{factory.project}-'
+    target = BACKUPS / f'{prefix}{last_number(BACKUPS, prefix) + 1}'
+    image = factory.docker('inspect', '--format', '{{.Image}}', factory.container).decode().strip()
+    with factory.stopped(run.state, run.name), answer_of('snapshot'):
+        host_tool(evidence, 'snapshot', 'bash', SNAPSHOT, '--context', factory.context, '--project', factory.project,
+                  '--archive-image', image, '--backup-dir', target, context=factory.context)
+    with answer_of('snapshot'):
+        manifest = parse((target / 'manifest.json').read_bytes(), 'the snapshot manifest')
+        volume = (manifest.get('volumes') or {}).get('data') or {}
+        require((manifest.get('compose_project'), {key: volume.get(key) for key in ('name', 'created_at')})
+                == (factory.project, run.approval['volume']), 'the snapshot is of another factory')
+        digest = file_sha256(target / 'city-data.tar.gz')
+        require((manifest.get('archive_sha256') or {}).get('data') == digest,
+                'the snapshot does not match its manifest')
     return {'directory': str(target), 'data_sha256': digest}
 
 
-def export(run, snapshot, candidate):
-    """Get the candidate out of the snapshot. Return the exporter's receipt."""
-    with tempfile.TemporaryDirectory(prefix='.export-', dir=run.directory) as scratch:
-        staged = Path(scratch).resolve() / 'candidate.bundle'
-        status, out, err = tool(sys.executable, '-I', EXPORT, '--context', run.approval['context'],
-                                '--snapshot-sha256', snapshot['data_sha256'],
-                                Path(snapshot['directory']) / 'city-data.tar.gz', staged, run.task['base'], candidate)
-        if status:
-            run.failed('export', status, out, err)
-            raise Refused(f'the export failed: {out.decode(errors="replace").strip()[-600:]}')
-        receipt = parse(out, 'the export receipt')
-        approved = {'reason': 'exported', 'base': run.task['base'], 'candidate': candidate,
-                    'snapshot_sha256': snapshot['data_sha256'], 'bundle_sha256': file_sha256(staged)}
+def export(run, snapshot, candidate, evidence):
+    """Get the candidate out of the snapshot. Return the digest of its bundle."""
+    bundle = evidence.resolve() / 'candidate.bundle'
+    with answer_of('export'):
+        receipt = parse(host_tool(
+            evidence, 'export', sys.executable, '-I', EXPORT, '--context', run.approval['context'],
+            '--snapshot-sha256', snapshot['data_sha256'], Path(snapshot['directory']) / 'city-data.tar.gz', bundle,
+            run.task['base'], candidate, context=run.approval['context']), 'the export receipt')
+        approved = {'reason': ACCEPTED['export'], 'base': run.task['base'], 'candidate': candidate,
+                    'snapshot_sha256': snapshot['data_sha256'], 'bundle_sha256': file_sha256(bundle)}
         require(all(receipt.get(key) == value for key, value in approved.items()),
                 'the export receipt is for another candidate, snapshot or bundle')
-        staged.replace(run.directory / 'candidate.bundle')
-    return receipt
+    return approved['bundle_sha256']
 
 
-def check_lineage(run, chain, bundle_sha256):
+def check_lineage(run, chain, bundle_sha256, evidence):
     """Judge every commit again on the host, with the approved plan and spec."""
     candidate = chain['commits'][-1]['commit']
-    status, out, err = tool(sys.executable, '-I', LINEAGE, '--bundle-sha256', bundle_sha256,
-                            '--plan-sha256', run.task['plan_sha256'], '--spec', run.task_dir / 'spec.md',
-                            run.directory / 'candidate.bundle', run.task_dir / 'plan.json', candidate,
-                            context=run.approval['context'])
-    if status:
-        run.failed('lineage', status, out, err)
-        raise Refused(f'lineage did not pass (exit {status}): {out.decode(errors="replace").strip()[-600:]}')
-    result = parse(out, 'the lineage verdict')
-    approved = {'reason': 'pass', 'base': run.task['base'], 'candidate': candidate, 'bundle_sha256': bundle_sha256,
-                'plan_sha256': run.task['plan_sha256'], 'beads': len(run.task['beads']), 'judged': len(run.steps)}
-    commits = result.get('commits')
-    require(all(result.get(key) == value for key, value in approved.items()) and isinstance(commits, list)
-            and [{key: entry.get(key) for key in ('bead', 'stage', 'commit')} for entry in commits] == chain['commits'],
-            'lineage passed something other than the approved chain')
-    for entry in commits:
-        commands = entry.get('commands') or {}
-        require(entry['stage'] != 'green' or commands.get('set') == COMMAND_SET and commands.get('complete') is True,
-                f'lineage did not compare the whole {COMMAND_SET} command set for {entry["bead"]}')
-    return result
+    with answer_of('lineage'):
+        result = parse(host_tool(
+            evidence, 'lineage', sys.executable, '-I', LINEAGE, '--bundle-sha256', bundle_sha256,
+            '--plan-sha256', run.task['plan_sha256'], '--spec', run.task_dir / 'spec.md',
+            evidence / 'candidate.bundle', run.task_dir / 'plan.json', candidate,
+            context=run.approval['context']), 'the lineage verdict')
+        approved = {'reason': ACCEPTED['lineage'], 'base': run.task['base'], 'candidate': candidate,
+                    'bundle_sha256': bundle_sha256, 'plan_sha256': run.task['plan_sha256'],
+                    'beads': len(run.task['beads']), 'judged': len(run.steps)}
+        commits = result.get('commits')
+        require(all(result.get(key) == value for key, value in approved.items()) and isinstance(commits, list)
+                and [{key: entry.get(key) for key in ('bead', 'stage', 'commit')} for entry in commits]
+                == chain['commits'], 'lineage passed something other than the approved chain')
+        for entry in commits:
+            # As text, because 1 equals True and 44.0 equals 44.
+            require(entry['stage'] != 'green' or text_of(entry.get('commands')) == text_of(COMMANDS),
+                    f'lineage did not compare all {COMMANDS["compared"]} {COMMANDS["set"]} commands for every bead')
 
 
-def collect_candidate(run, factory, chain):
-    """Snapshot, export and lineage. Each keeps its result, so a repeat goes on where the last command stopped."""
-    def step(name, work):
-        path = run.directory / f'{name}.json'
-        if not path.exists():
-            save(path, text_of(work()))
-        return parse(path.read_bytes(), path.name)
-
+def collect_candidate(run, factory, chain, evidence):
+    """Snapshot, export and lineage, all of this one collection."""
     candidate = chain['commits'][-1]['commit']
-    snapshot = step('snapshot', lambda: take_snapshot(run, factory))
-    bundle_sha256 = step('export', lambda: export(run, snapshot, candidate)).get('bundle_sha256')
-    require(file_sha256(run.directory / 'candidate.bundle') == bundle_sha256,
-            'candidate.bundle is not what was exported')
-    step('lineage', lambda: check_lineage(run, chain, bundle_sha256))
+    snapshot = take_snapshot(run, factory, evidence)
+    bundle_sha256 = export(run, snapshot, candidate, evidence)
+    check_lineage(run, chain, bundle_sha256, evidence)
     return {'candidate': candidate, 'bundle_sha256': bundle_sha256, 'snapshot': snapshot}
 
 
 def collected(run):
     """The receipt of a run that was collected, if every file it lists is still the same."""
     receipt = parse(run.receipt.read_bytes(), 'the receipt')
-    files = run.files()
-    changed = sorted(name for name, digest in receipt['files'].items() if files.get(name) != digest)
+    changed = sorted(name for name, digest in receipt['files'].items()
+                     if not (run.directory / name).is_file() or file_sha256(run.directory / name) != digest)
     require(not changed, f'a file changed after it was collected: {", ".join(changed)}')
     return receipt
 
 
 def answer(run, receipt):
-    return {'run': run.name, 'end': receipt['end'], 'reason': receipt['reason'], 'receipt': str(run.receipt),
-            'receipt_sha256': file_sha256(run.receipt)}, 0
+    result = {'run': run.name, 'end': receipt['end'], 'receipt': str(run.receipt),
+              'receipt_sha256': file_sha256(run.receipt)}
+    if run.shown or receipt['end'] in WRITTEN:  # Else the reason can quote the plan or a worker.
+        result['reason'] = receipt['reason']
+    return result, 0
 
 
-def collect(args):
-    run, end = Run(args.state, args.run), args.end
-    given = (args.reason or '').strip()
-    require(bool(given) == (end in WRITTEN),
-            'infra and contaminated need a written --reason, and no other end takes one')
-    if run.receipt.exists():
-        receipt = collected(run)
-        require(receipt['end'] == end and (end not in WRITTEN or receipt['reason'] == given),
-                f'{run.name} was already collected as {receipt["end"]}: {receipt["reason"]}')
-        return answer(run, receipt)
+def examine(run, evidence, end, given):
+    """The receipt for this end, from evidence that this one collection reads. Refuses if the end lacks its evidence."""
     problems = []
 
     def look(work, *needed):
@@ -653,105 +878,191 @@ def collect(args):
         try:
             return work()
         except Exception as exc:  # Whatever is wrong with it, the operator's reason stands.
-            problems.append(str(exc) if isinstance(exc, Refused) else repr(exc))
+            problems.append(str(as_refusal(exc)))
             return None
 
-    saved, candidate = run.directory / 'chain.json', {}
-    root = look(lambda: read_launch(run))
+    root = look(lambda: read_launch(run, evidence))
     factory = look(run.factory)
-    if end == 'gates_passed' and saved.exists():
-        # An earlier command got this far, and may have died with the factory stopped. chain.json was saved last.
-        workflow = parse((run.directory / 'workflow.json').read_bytes(), 'workflow.json')
-        records = check_ledger(run, (run.directory / 'ledger.jsonl').read_bytes())
-        lines = [line for line in (run.directory / 'report.txt').read_text().splitlines() if REPORTED.match(line)]
-        main = run.approval['launch']['main']
-    else:
-        workflow = look(lambda: read_workflow(run, factory, root), factory, root)
-        if end not in WRITTEN:
-            outcome = workflow['metadata'].get('gc.outcome')
-            require(workflow.get('status') == 'closed', 'the workflow is not closed')
-            require(outcome == OUTCOMES[end], f'Gas City closed the workflow as {outcome}, which is not {end}')
-        records = look(lambda: read_ledger(run, factory), factory)
-        lines = look(lambda: read_report(run, factory, records), factory, records)
-        main = look(lambda: factory.main(), factory)
-    started, ended = (workflow or {}).get('created_at'), (workflow or {}).get('closed_at')
-    seconds = look(lambda: int((moment(ended, 'closed_at') - moment(started, 'created_at')).total_seconds()),
-                   started, ended)
-    reason, limit = given or None, run.approval['wall_limit_seconds']
+    workflow = look(lambda: read_workflow(run, factory, root, evidence), factory, root)
+    closed = workflow is not None and workflow.get('status') == 'closed'
+    require(closed or end in WRITTEN, 'the workflow is not closed')
+    outcome = workflow and workflow['metadata'].get('gc.outcome')
+    seconds, limit = look(lambda: wall_seconds(workflow), closed or None), run.approval['wall_limit_seconds']
+    if end not in WRITTEN:
+        late = seconds > limit
+        require(late == (end == 'timeout'), f'the workflow ran for {seconds} seconds and may take {limit}, so it '
+                f'{"ended as timeout" if late else "is no timeout"}')
+        require(outcome in (CLOSED if late else (OUTCOMES[end],)),
+                f'how Gas City closed the workflow does not fit {end}', str(outcome))
+    records = look(lambda: read_ledger(run, factory, evidence), factory)
+    lines = look(lambda: read_report(run, factory, records, evidence), factory, records)
+    last = attempts_of(records or [])[-1:]
+    main = look(lambda: factory.main(), factory)
+    reason, candidate = given or None, {}
     if end == 'timeout':
-        require(seconds >= limit, f'the workflow was cancelled after {seconds} of the {limit} seconds it may take')
-        reason = f'cancelled after {seconds} seconds, past the limit of {limit}'
+        reason = f'ran for {seconds} seconds, over the limit of {limit}'
     elif end in ('blocked', 'capped'):
-        shown, reason = why_failed(run, records)
-        require(shown == end, f'the ledger shows {shown}, not {end}: {reason}')
+        shown = failed_step(run, factory, root, records, evidence)
+        require(shown, 'the ledger does not show why the run ended: no step failed every attempt it may have')
+        require(shown[0] == end, f'the evidence shows {shown[0]}, not {end}', shown[1])
+        reason = shown[1]
+    elif end == 'infra' and last and last[0][2] is None:
+        shown = failed_step(run, factory, root, records, evidence)
+        require(not shown or shown[0] == 'infra', 'the worker skipped the gate of its last attempt. That is capped, '
+                'and earns no other run')
     elif end == 'gates_passed':
-        if not saved.exists():
-            save(saved, text_of(read_chain(run, factory, records)))
-        candidate = collect_candidate(run, factory, parse(saved.read_bytes(), 'chain.json'))
-    save(run.receipt, text_of({
-        'schema': 1, 'run': run.name, 'task': run.task['task'], 'experiment': run.approval['experiment'], 'end': end,
-        'reason': reason, 'outcome': workflow and workflow['metadata'].get('gc.outcome'), 'started_at': started,
-        'ended_at': ended, 'wall_seconds': seconds, 'wall_limit_seconds': limit, 'attempts': lines or [], 'main': main,
-        'problems': problems, **candidate, 'files': run.files(), 'collected_at': now()}))
+        candidate = collect_candidate(run, factory, read_chain(run, factory, records, evidence), evidence)
+    return {'schema': 1, 'run': run.name, 'task': run.task['task'], 'experiment': run.experiment, 'end': end,
+            'reason': reason, 'outcome': outcome, 'started_at': workflow and workflow.get('created_at'),
+            'ended_at': workflow and workflow.get('closed_at'), 'wall_seconds': seconds, 'wall_limit_seconds': limit,
+            'attempts': lines or [], 'main': main, 'problems': problems, **candidate}
+
+
+def collect(args):
+    run, end = Run(args.state, args.run), args.end
+    args.shown = run.shown
+    given, retry = (args.reason or '').strip(), (args.retry or '').strip()
+    require(bool(given) == (end in WRITTEN),
+            'infra and contaminated need a written --reason, and no other end takes one')
+    if run.receipt.exists():
+        receipt = collected(run)
+        require(receipt['end'] == end and (end not in WRITTEN or receipt['reason'] == given),
+                f'{run.name} was already collected as {receipt["end"]}')
+        return answer(run, receipt)
+    standing = [refusal for refusal in run.refusals() if 'infrastructure' not in refusal]
+    require(not retry or end == 'gates_passed' and standing, 'there is no refusal to --retry')
+    if end == 'gates_passed' and standing and not retry:
+        raise Refused(f'{standing[-1]["tool"]} refused this run in {standing[-1]["collection"]}. That stands, unless '
+                      '--retry TEXT records why it was infrastructure')
+    evidence = run.directory / f'collect.{last_number(run.directory, "collect.") + 1}'
+    evidence.mkdir()
+    if retry:
+        save(evidence / 'retry.json', text_of({'reason': retry, 'at': now()}))
+    try:
+        receipt = examine(run, evidence, end, given)
+    except Exception as exc:
+        refusal = as_refusal(exc)
+        refusal.kept = evidence / 'refused.json'
+        save(refusal.kept, text_of({'at': now(), 'end': end, 'tool': refusal.tool, 'reason': refusal.reason,
+                                    'detail': refusal.detail}))
+        raise refusal from None
+    files = {str(path.relative_to(run.directory)): file_sha256(path)
+             for path in [run.directory / 'approval.json', *sorted(evidence.iterdir())]}
+    save(run.receipt, text_of({**receipt, 'refusals': run.refusals(), 'evidence': evidence.name, 'files': files,
+                               'collected_at': now()}))
     return answer(run, collected(run))
 
 
 # score
 
 
-def ask_oracle(run, receipt):
-    """One oracle run. Return its verdict, with result `infra` for anything that is not a clear pass or fail."""
-    reveal = ['--reveal', 'dev'] if run.task['dev'] else []
-    status, out, _ = tool(sys.executable, '-I', ORACLE, 'score', *reveal, '--suite-sha256', run.task['suite_sha256'],
-                          run.directory / 'candidate.bundle', Path(run.task['package']) / 'suite.json',
-                          run.task['base'], receipt['candidate'], context=run.approval['context'])
-    try:
-        verdict = parse(out, 'the verdict')
-        clear = {'result': {0: 'pass', 1: 'fail'}.get(status), 'base': run.task['base'],
-                 'candidate': receipt['candidate'], 'suite_sha256': run.task['suite_sha256']}
-        if all(value and verdict.get(key) == value for key, value in clear.items()):
+class Oracle:
+    """The oracle's tries on one candidate. An answer stands: a second one could replace a fail with a pass.
+
+    N.out has what try N printed, and shows from before its start that there was one. N.exit is its exit status.
+    N.json is what came of it: `pass`, `fail` or `infra`. It is written once.
+    """
+
+    def __init__(self, run, receipt):
+        self.run, self.candidate = run, receipt['candidate']
+        self.bundle = run.directory / receipt['evidence'] / 'candidate.bundle'
+        # Nothing here may be seen before an experiment's round ends.
+        self.directory = run.state / 'sealed' / run.name if run.experiment else run.directory / 'score'
+        self.directory.mkdir(exist_ok=True)
+
+    def path(self, number, kind='json'):
+        return self.directory / f'{number}.{kind}'
+
+    def read(self, number):
+        """What try N answered, or None if that is not clear: it may have judged the candidate all the same."""
+        said, exited = read_answer(self.path(number, 'out')), self.path(number, 'exit')
+        status = int(exited.read_text()) if exited.exists() else None  # None if this command was killed.
+        try:
+            verdict = parse(said, 'the verdict')
+        except Refused:
+            verdict = {}
+        result = verdict.get('result')
+        expected = {'base': self.run.task['base'], 'candidate': self.candidate,
+                    'suite_sha256': self.run.task['suite_sha256']}
+        if result in ('pass', 'fail') and status in (None, {'pass': 0, 'fail': 1}[result]) and all(
+                verdict.get(key) == value for key, value in expected.items()):
             return verdict
-        reason = verdict.get('reason') if verdict.get('result') == 'infra' else 'contradictory verdict'
-    except Refused:
-        reason = 'no verdict'
-    # Only for a dev suite does the oracle itself give a reason.
-    return {'schema': 1, 'result': 'infra', 'reason': reason if run.task['dev'] else None, 'at': now()}
+        if result == 'infra' and status in (None, 3) or not said and status == 3:
+            # The oracle's reason can tell that the candidate passed: it tries the base only after that.
+            return {'schema': 1, 'result': 'infra', 'at': now(),
+                    'reason': verdict.get('reason', 'no verdict') if self.run.shown else None}
+        return None
+
+    def settle(self, number, note=None):
+        """What came of try N. If that is not clear, it takes the operator's note that there was no answer."""
+        if self.path(number).exists():
+            require(not note, 'there is nothing to --reconcile')
+            return parse(self.path(number).read_bytes(), 'the verdict')
+        verdict = self.read(number)
+        require(not (verdict and note), 'there is nothing to --reconcile')
+        require(verdict or note, f'try {number} of the oracle was cut off or gave no clear answer. It may have judged '
+                'the candidate, so it is not asked again unless --reconcile TEXT records why there was no answer')
+        verdict = verdict or {'schema': 1, 'result': 'infra', 'reason': note, 'at': now()}
+        save(self.path(number), text_of(verdict))
+        return verdict
+
+    def ask(self, number):
+        task, context = self.run.task, self.run.approval['context']
+        # The oracle takes a dev suite only from its own checkout.
+        package = bench.DEV / task['task'] if task['dev'] else Path(
+            (self.run.task_dir / 'source.txt').read_text().removesuffix('\n'))
+        suite = package / 'suite.json'
+        require(suite.is_file() and file_sha256(suite) == task['suite_sha256'],
+                'the approved suite is not where the task was. Approve the task again from where it is')
+        status = run_tool(self.path(number, 'out'), sys.executable, '-I', ORACLE, 'score',
+                          *(['--reveal', 'dev'] if task['dev'] else []), '--suite-sha256', task['suite_sha256'],
+                          self.bundle, suite, task['base'], self.candidate, context=context, keep_errors=False)
+        save(self.path(number, 'exit'), f'{status}\n'.encode())
+        return self.settle(number)
 
 
 def round_ended(run, ledger, candidate):
-    """Whether experiment.py asks for this candidate's oracle verdict now. It does so only after the round's runs."""
-    status, out, err = tool(sys.executable, '-I', EXPERIMENT, 'analyze', run.approval['experiment'], ledger)
-    require(status == 0, f'the experiment ledger was refused: {err.decode(errors="replace").strip()[-600:]}')
-    due = parse(out, 'the experiment report').get('next') or {}
-    require((due.get('event'), due.get('candidate_sha')) == ('oracle', candidate),
-            'the verdict stays sealed: the experiment does not ask for it yet')
+    """Whether experiment.py asks for this very run's oracle verdict now. It does so only after the round's runs."""
+    report = parse(bounded([sys.executable, '-I', str(EXPERIMENT), 'analyze', run.experiment, str(ledger)],
+                           'the check of the experiment ledger', 600), 'the experiment report')
+    due = report.get('next') or {}
+    # Two runs can end in the same commit. The slot that is due names the run, too.
+    rows = [row for unit in report.get('paired_outcomes') or [] for runs in unit.values() if isinstance(runs, list)
+            for row in runs if row.get('number') == due.get('slot')]
+    require(due.get('event') == 'oracle' and due.get('candidate_sha') == candidate
+            and [(row.get('run_id'), row.get('candidate_sha')) for row in rows] == [(run.name, candidate)],
+            'the verdict stays sealed: the experiment does not ask for the verdict of this run now')
 
 
 def score(args):
-    run = Run(args.state, args.run)
+    run, note = Run(args.state, args.run), (args.reconcile or '').strip()
+    args.shown = run.shown
     require(run.receipt.exists(), f'{run.name} was not collected')
-    receipt, experiment = collected(run), run.approval['experiment']
+    receipt = collected(run)
     require(receipt['end'] == 'gates_passed', f'{run.name} ended as {receipt["end"]}, so there is nothing to score')
-    require(experiment or args.ledger is None, f'{run.name} is not part of an experiment')
-    verdict_file = run.sealed if experiment else run.directory / 'oracle.json'
-    # An answer stands: a second run could replace a fail with a pass.
-    if not verdict_file.exists():
-        verdict = ask_oracle(run, receipt)
-        if verdict['result'] == 'infra':
-            path = free_name(run.directory / 'oracle-infra.json')
-            save(path, text_of(verdict))
-            return {'run': run.name, 'oracle': 'infra', 'reason': verdict['reason'], 'receipt': str(path),
-                    'receipt_sha256': file_sha256(path)}, 3
-        save(verdict_file, text_of(verdict))
-    if experiment and args.ledger is None:
+    require(run.experiment or args.ledger is None, f'{run.name} is not part of an experiment')
+    oracle = Oracle(run, receipt)
+    number = last_number(oracle.directory, '', '.out')
+    require(number or not note, 'there is nothing to --reconcile')
+    verdict = oracle.settle(number, note) if number else None
+    if verdict is None or verdict['result'] == 'infra':
+        number += 1
+        verdict = oracle.ask(number)
+    if verdict['result'] == 'infra':
+        path = oracle.path(number)
+        return {'run': run.name, 'oracle': 'infra', 'reason': verdict['reason'], 'receipt': str(path),
+                'receipt_sha256': file_sha256(path)}, 3
+    if run.experiment and args.ledger is None:
         return {'run': run.name, 'oracle': 'ran'}, 0
-    if experiment:
+    if run.experiment:
         round_ended(run, args.ledger, receipt['candidate'])
-    verdict = parse(verdict_file.read_bytes(), 'the verdict')
     return {'run': run.name, 'oracle': verdict['result'], 'verdict': verdict}, {'pass': 0, 'fail': 1}[verdict['result']]
 
 
 def stop(signum, _frame):
+    # Only the first signal raises. What then cleans up, and starts a stopped factory again, runs undisturbed.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, lambda *_: None)
     raise SystemExit(128 + signum)
 
 
@@ -768,25 +1079,31 @@ def main(argv=None):
     cmd.add_argument('--experiment', metavar='ID', help='the registered experiment this run belongs to')
     cmd = commands.add_parser('collect', allow_abbrev=False, help='write the receipt of a run that ended')
     cmd.add_argument('run')
-    cmd.add_argument('--end', required=True, choices=[*OUTCOMES, *WRITTEN])
+    cmd.add_argument('--end', required=True, choices=[*OUTCOMES, 'timeout', *WRITTEN])
     cmd.add_argument('--reason', help='for infra and contaminated: what happened')
+    cmd.add_argument('--retry', metavar='TEXT', help='why an earlier refusal by a host tool was infrastructure')
     cmd = commands.add_parser('score', allow_abbrev=False, help='run the oracle on a collected candidate')
     cmd.add_argument('run')
     cmd.add_argument('--ledger', type=Path, help="the experiment's ledger, to show a sealed verdict after the round")
+    cmd.add_argument('--reconcile', metavar='TEXT', help='why an interrupted try of the oracle gave no answer')
     args = parser.parse_args(argv)
+    args.shown = False  # Until the command knows that this is a dev task outside an experiment.
     os.umask(0o077)
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(sig, stop)  # So that a stopped factory is started again.
+    for sig in STOP_SIGNALS:
+        signal.signal(sig, stop)
     try:
         args.state = args.state.resolve()
         with private_state(args.state):
+            notice_stopped(args.state)
             result, status = {'approve': approve, 'collect': collect, 'score': score}[args.command](args)
     except bench.Refused as exc:
-        print(f'benchmark-run: refused: {exc.reason}', file=sys.stderr)
+        say(f'refused: {exc.reason}')
         return 3
     except Exception as exc:  # Python's own status for a crash is 1, which here is a failed candidate.
-        detail = exc if isinstance(exc, (Refused, admit.Problem)) else repr(exc)
-        print(f'benchmark-run: refused: {detail}', file=sys.stderr)
+        refusal = as_refusal(exc)
+        withheld = refusal.reason if refusal.detail is None else (
+            f'{refusal.reason} (details withheld' + (f', in {refusal.kept})' if refusal.kept else ')'))
+        say(f'refused: {refusal if args.shown else withheld}')
         return 3
     print(json.dumps(result, indent=2, sort_keys=True))
     return status

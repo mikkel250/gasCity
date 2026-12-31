@@ -121,29 +121,43 @@ run score "$RUN"   # straight after collect
 planner's whole preflight and writes the approval. Nothing private to the task is in the bundle.
 
 **`approve` with `--run`** ties a prepared run to its task. Do it after `prepare` and before `launch`; a launched run
-is refused. The first time on a data volume it also records `config_sha256`, the profile, the tool versions and `main`.
-It does that only if no workflow has ever run there, single-bead runs included, and later runs on that volume are held
-to the same values. `--wall-limit` is the most seconds the workflow may take. `--experiment ID` names the
-[registration](../docs/experiments/README.md) the run belongs to, and a task outside `benchmark/dev` needs one.
+is refused. **A data volume serves one run of a task.** Another run of the same task there is refused, even if the first
+was never launched, and so is any run once an unapproved one was launched there. The first time on a data volume it also
+records `config_sha256`, the profile, the tool versions and `main`. It does that only if no workflow has ever run there,
+single-bead runs included, and later runs on that volume are held to the same values.
+
+`--wall-limit` is the most seconds the workflow may take. `--experiment ID` names the
+[registration](../docs/experiments/README.md) the run belongs to. **A task outside `benchmark/dev` needs one**, so that a
+held-out task isn't spent by accident.
+
+An approval names contents, not places, so any checkout with the same files can go on with it. If a private package
+moves, approve it again from its new place; `score` looks for the suite there.
 
 **`collect RUN --end END`** checks the evidence and writes `receipt.json` in the run's directory: the end, its reason,
-the times, every attempt, and the hash of each file kept, the whole ledger among them.
+the times, every attempt, and the hash of each file kept, the whole ledger among them. Every try reads everything again
+into a directory of its own (`collect.1`, `collect.2` and so on), and only a whole one becomes the receipt.
 
 | END | What it needs |
 |---|---|
-| `gates_passed` | A workflow that passed. `verify` passes, and its chain matches the approval, the ledger and `main`. Then the snapshot, the export and lineage agree on one candidate and one bundle |
-| `blocked` | A workflow that failed, whose last step used all its attempts. The last one was reported blocked by its worker |
-| `capped` | The same, and the last attempt failed a check or ended without a verdict |
-| `timeout` | A workflow cancelled with `gc convoy delete WORKFLOW --force` after it had run for the wall-time limit |
+| `gates_passed` | A workflow that passed within the wall-time limit. `verify` passes, and its chain matches the approval, the ledger and `main`. Then the snapshot, the export and lineage agree on one candidate and one bundle, with all 44 `stockroom-v1` commands compared for every bead |
+| `blocked` | A workflow that failed within the limit, whose last step used all its attempts. The last one was reported blocked by its worker |
+| `capped` | The same, and the last attempt failed a check, or its worker skipped the gate by setting `gc.outcome=fail` |
+| `timeout` | A closed workflow that ran for longer than the limit, whether it was cancelled (`gc convoy delete WORKFLOW --force`) or finished late |
 | `infra`, `contaminated` | `--reason TEXT`. What else is missing or doesn't match is listed under `problems` |
 
+- **All but the last two need a ledger that fits the approval:** the steps in their order, each on the commit accepted
+  before it, no more attempts than the profile allows, and the same attempts in the report.
+- **A gate that was lost is `infra`, not `capped`.** If the last attempt has no verdict, its bead in Gas City decides. If
+  the worker skipped the gate, `infra` is refused, because it would earn another run. If the bead doesn't tell, both are.
 - **`gates_passed` stops the factory** for the [snapshot](../docs/OPERATOR_POLICY.md) and starts it again. It refuses
-  while another workflow is open. No other end stops or exports anything.
+  while any other workflow is open or a launch is in progress. No other end stops or exports anything.
+- **If the factory could not be started again**, or the command was killed, every later command says so and gives the
+  `docker start` command.
+- **A refusal by the snapshot, the export or lineage stands.** `--retry TEXT` tries again, and records in the receipt why
+  it was infrastructure. After any other refusal or an interruption, repeat the command. That takes a new snapshot; the
+  earlier ones stay in the backups directory.
 - `receipt_sha256` in the output is the hash that [`experiment.py`](../infra/pilot-telemetry/README.md#phase-2-experiments)
   asks for.
-- **Every command can be repeated.** `collect` goes on from the last step it finished. If it was killed while the
-  factory was stopped, repeat it: that starts the factory. A snapshot it could not finish stays in the backups
-  directory, and the next one gets another number.
 - A receipt is final. A repeat prints it again, and refuses if a kept file has changed.
 
 **`score RUN`** runs the [benchmark oracle](../infra/oracle/README.md#benchmark-oracle) on a `gates_passed` candidate.
@@ -151,8 +165,13 @@ the times, every attempt, and the hash of each file kept, the whole ledger among
 - A dev task outside an experiment: it prints the whole verdict.
 - **In an experiment: it prints only that the oracle ran.** The verdict goes to `sealed/`; don't open it. Once the
   round's runs and quota are recorded, `score RUN --ledger LEDGER` shows it, if `experiment.py` asks for that
-  candidate's verdict next.
-- `infra` is reported at once, with a receipt, and can be run again. A pass or a fail is never run again.
+  very run's verdict next.
+- `infra` is reported at once, with the hash of its receipt, and can be run again. **A pass or a fail is never run
+  again**, even if the command was killed right after the oracle answered. If it can't tell whether the oracle answered,
+  it refuses until `--reconcile TEXT` records why there was no answer.
+
+For a task outside `benchmark/dev` and for every run of an experiment, the commands print no reason that could show the
+plan or how the oracle got on. They name the file that has the details.
 
 It exits 0 when done, 1 if the verdict it shows is `fail`, and 3 if it refused or the oracle gave no answer.
 
