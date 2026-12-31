@@ -91,6 +91,8 @@ elif args[0] == 'stop':
         sys.exit()
     if state['slow_stop']:
         os.setsid()
+        for stream in range(3):  # The daemon does not have the client's pipes.
+            os.dup2(os.open(os.devnull, os.O_RDWR), stream)
         (home / 'stopping').touch()
         time.sleep(1)
     change(running=False)
@@ -1193,14 +1195,16 @@ class Collect(Case):
                 time.sleep(1.5)  # A stop that the daemon still carries on would show now.
                 self.assertTrue(self.reread()['running'])
                 self.assertFalse((self.directory / 'receipt.json').exists())
-        # A second signal does not cut the snapshot's cleanup short: the factory starts only after that.
+        # More signals do not cut the snapshot's cleanup short: the factory starts only after that.
         (self.home / 'hanging').unlink()
         self.write(snapshot='slow cleanup', slow_stop=False)
         with self.run_apart(*self.PASS) as process:
             self.wait_for('hanging')
             process.send_signal(signal.SIGTERM)
             self.wait_for('cleaning')
-            process.send_signal(signal.SIGTERM)
+            for _ in range(2):
+                process.send_signal(signal.SIGTERM)
+                time.sleep(.2)
             self.assertEqual(process.wait(timeout=30), 143)
         self.assertEqual([call[0] for call in self.calls() if call[0] in ('cleaned', 'start')][-2:], ['cleaned', 'start'])
         self.write(snapshot='ok')
@@ -1257,6 +1261,8 @@ class Collect(Case):
         self.write(floods=None, hangs='ps')
         with patch.object(program, 'DOCKER_SECONDS', .5):
             self.refused('docker ps did not answer in 0.5 seconds', *self.PASS)
+            self.passes(*self.end('infra', '--reason', 'Docker hangs'))
+        self.assertEqual(self.receipt()['problems'], ['docker ps did not answer in 0.5 seconds'])
 
     def test_worker_text_cannot_write_to_the_terminal(self):
         self.close('\x1b[2K\rbenchmark-run: collected\u202e' + 'x' * 9999)
@@ -1268,7 +1274,7 @@ class Collect(Case):
     def test_a_private_run_and_a_sealed_one_show_nothing_of_the_plan(self):
         first = [('B1', 'red', 1, 'red:pass')]
         lost = [*first, ('B1', 'green', 1, 'green:test:TestSecretName'), ('B1', 'green', 2, 'green:test:TestSecretName')]
-        for dev, experiment in ((False, 'E9-test'), (True, 'E9-test')):
+        for dev, experiment in ((False, 'E9-test'), (True, 'E9-test'), (False, None)):
             with self.subTest(dev=dev):
                 approval = {**self.approval, 'experiment': experiment, 'task': {**self.task, 'dev': dev}}
                 (self.directory / 'approval.json').write_text(json.dumps(approval))
