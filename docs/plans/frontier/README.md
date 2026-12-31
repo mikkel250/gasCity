@@ -15,7 +15,7 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 30, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated December 31, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
@@ -34,15 +34,15 @@ Updated December 30, 2026. Update this section in the PR that changes an item's 
 | 11 (A2) | Host lineage verifier merged in [PR #89](https://github.com/mikkel250/gasCity/pull/89) |
 | 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
 | 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |
-| 20 (U1 to U4) | [Stronger worker tests](worker-test-strength.md). U1, the mutant report, is merged in [PR #128](https://github.com/mikkel250/gasCity/pull/128), and U2 and U3, the planner and implementer rules, in [PR #127](https://github.com/mikkel250/gasCity/pull/127). U4 needs a rebuilt image |
+| 20 (U1 to U4) | [Stronger worker tests](worker-test-strength.md). U1, the mutant report, is merged in [PR #128](https://github.com/mikkel250/gasCity/pull/128), and U2 and U3, the planner and implementer rules, in [PR #127](https://github.com/mikkel250/gasCity/pull/127). U4 is installed: [three batches](../../evidence/2026-12-30-auto-batches.md) on the rebuilt image passed the gates and the oracle, and one of them had a test that rejects correct code. Its blinded assessment of untested cases is still to do, before E0 |
 | 20 (P2-P4) | Merged in [PR #126](https://github.com/mikkel250/gasCity/pull/126): packs from a commit, and plans for D1 to D9. Nothing calls the renderer at dispatch yet, and the bead judge can't take `stockroom` plans yet |
 | 20 (P2-P5) | Scoring merged in [PR #129](https://github.com/mikkel250/gasCity/pull/129). The first live section 5.7 run on Auto was `not_ready`: 7 of 10 specs passed preflight, and D4 blocked in every run. After [PR #130](https://github.com/mikkel250/gasCity/pull/130) it was `ready` on Auto: 10 of 10 passed, D10 blocked in 2 of 3 runs (the minimum), and D3 and D8 blocked once each. D4's three runs were repeated after its spec's last wording change |
-| 20 (S1 to S8) | [Planned](stockroom-dispatch.md). E0 needs all of them; one live D1 run needs S1, S2 and S4 to S7. S4 merges after U4's image is built |
+| 20 (S1 to S8) | [Planned](stockroom-dispatch.md). E0 needs all of them; one live D1 run needs S1, S2 and S4 to S7. S4 is merged in [PR #133](https://github.com/mikkel250/gasCity/pull/133) |
 | G8 (Restart script) | Merged in [PR #73](https://github.com/mikkel250/gasCity/pull/73). It resumes nothing until the operator writes `STATE_DIR/same-account-PROVIDER` |
 | H1 (Haiku provider probe) | Passed offline with a fake CLI: Gas City runs a wrapped Claude worker pinned to Haiku. [Results, unproven points and what H2 to H4 must change](../../evidence/2026-12-25-haiku-h1-provider-probe.md) |
 | H3 (Guard for either CLI) | Merged in [PR #77](https://github.com/mikkel250/gasCity/pull/77). Tested offline with fake CLIs. Factory-image rehearsals are H2 and H4 |
 | H5 (Claude telemetry) | Merged in [PR #66](https://github.com/mikkel250/gasCity/pull/66). Collecting transcripts from the container is left for the wiring |
-| 16 (W9) | Done. `gascity-factory-luna-v2` runs the batch image with `luna-pilot-v1` ([record](../../../FACTORY_SETUP.md#current-factory)). It replaced the [Auto factory](../../evidence/2026-12-29-auto-factory-install.md) the same day |
+| 16 (W9) | Done. `gascity-factory-luna-v2` ran the batch image with `luna-pilot-v1`, after the [first Auto factory](../../evidence/2026-12-29-auto-factory-install.md). Since U4 the [current factory](../../../FACTORY_SETUP.md#current-factory) is `gascity-factory-auto-v3`, with `auto-pilot-v1` |
 | 17 (W10) | Done. Run A passed the oracle and is an [open Catalog PR](https://github.com/mikkel250/gascity-catalog-pilot/pull/1); run B failed one oracle case; run C passed on the live planner's plan ([evidence](../../evidence/2026-12-29-phase-1b-live-batches.md)) |
 | 19 (W12) | Done. [Exit gates](../../../gas_city_software_factory_setup_brief.md#13-phases-and-exit-gates) recorded in the charter |
 | 14 (Lane B slice 3) | Merged in [PR #93](https://github.com/mikkel250/gasCity/pull/93) |
