@@ -389,8 +389,9 @@ if "${D[@]}" container inspect "$(<cancel.job)" >/dev/null 2>&1; then
 fi
 
 reject source-target 'invalid clone destination' --skip-archive --archive-image "$image" --clone-data-to "$data"
-# Neither factory's live volumes may be a destination. The helper refuses the name before it looks for the volume.
-for live in gascity-factory-clean-v1 gascity-factory-auto-v1 gascity-factory-luna-v2; do
+# No kept factory's volumes may be a destination. The helper refuses the name before it looks for the volume.
+for live in gascity-factory-clean-v1 gascity-factory-auto-v1 gascity-factory-luna-v2 \
+    gascity-factory-auto-v2 gascity-factory-auto-v3; do
     for role in data home; do
         reject "live-target-$live-$role" 'invalid clone destination' --skip-archive --archive-image "$image" \
             --clone-$role-to "${live}_city-$role"
