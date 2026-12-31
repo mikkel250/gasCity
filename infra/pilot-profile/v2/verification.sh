@@ -6,7 +6,7 @@
 gate_pack=/opt/factory/pilot-gates
 profile_path=/opt/factory/profiles/active.json
 judging=(/opt/factory/bead_judge /opt/factory/planner)
-formulas=(catalog-batch-{5,6,7,8} catalog-cli catalog-replay catalog-whitespace)
+formulas=(catalog-batch-{1..8} catalog-cli catalog-replay catalog-whitespace)
 
 profile_identity() (
     cd "$city" && python3 -I "$tools/validate-profile.py"
