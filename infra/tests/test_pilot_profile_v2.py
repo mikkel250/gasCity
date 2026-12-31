@@ -1304,27 +1304,63 @@ class StockroomRehearsal(unittest.TestCase):
         rehearsal.state, rehearsal.container = self.temp / 'state', None
         return rehearsal
 
-    def torn_down(self, evidence=None, fault=None, case=lambda _image: None):
-        """Run a case that left a factory, its two volumes and a snapshot job. Returns (result, left, output)."""
+    def torn_down(self, evidence=None, fault=None, case=lambda _image: None, snapshot='good'):
+        """Run a case that left a factory, its two volumes and a snapshot job. Returns (result, left, output).
+
+        `self.calls` gets each command of the teardown that changes something."""
         rehearsal = self.rehearsal('good')
         rehearsal.project, rehearsal.container = 'case-1', 'case-1-city-1'
         rehearsal.case_good = case
         rehearsal.save_evidence = evidence or (lambda: None)
         project = 'label=com.docker.compose.project=case-1'
         # Each container, and the filters that find it. The job of a snapshot has no Compose label.
-        containers = {'case-1-city-1': {project}, 'snapshot-job': {'volume=case-1_city-data'}}
+        city = {project, 'label=com.docker.compose.service=city', 'volume=case-1_city-data', 'volume=case-1_city-home'}
+        containers = {'case-1-city-1': city, 'snapshot-job': {'volume=case-1_city-data'}}
         volumes = ['case-1_city-data', 'case-1_city-home', 'gascity-factory-auto-v3_city-data']
+        running, self.calls = {'case-1-city-1', 'snapshot-job'}, []
+
+        def take_snapshot(argv):
+            """volume-snapshot.sh, which wants the city's container stopped and no other on its volumes."""
+            self.calls.append(['snapshot'])
+            if snapshot == 'timeout':
+                raise subprocess.TimeoutExpired(argv, 900)
+            if snapshot == 'fails' or running or set(containers) != {'case-1-city-1'}:
+                return subprocess.CompletedProcess(argv, 1)
+            given = dict(zip(argv[2::2], argv[3::2]))
+            self.assertEqual((given['--project'], given['--archive-image'], argv[-1]), ('case-1', 'image', '--archive-home'))
+            target = Path(given['--backup-dir'])
+            self.assertEqual(target, self.temp / 'volumes-snapshot')
+            target.mkdir(exist_ok=True)
+            manifest = {'volumes': {}, 'archive_sha256': {}}
+            for role in ('data', 'home'):
+                (target / f'city-{role}.tar.gz').write_bytes(role.encode())
+                manifest['volumes'][role] = {'name': f'case-1_city-{role}'}
+                manifest['archive_sha256'][role] = hashlib.sha256(role.encode()).hexdigest()
+            if snapshot == 'wrong hash':
+                (target / 'city-home.tar.gz').write_bytes(b'cut short')
+            if snapshot == 'another volume':
+                manifest['volumes']['home']['name'] = 'case-2_city-home'
+            (target / 'manifest.json').write_text(json.dumps(manifest))
+            return subprocess.CompletedProcess(argv, 0)
 
         def docker(argv, **_kwargs):
+            if argv[0] == 'bash':
+                return take_snapshot(argv)
             args, out = argv[1:], []
+            if args[0] == 'stop' or 'rm' in args:
+                self.calls.append(args)
             if fault and (failed := fault(args)):
                 if failed == 'timeout':
                     raise subprocess.TimeoutExpired(argv, 180)
                 return subprocess.CompletedProcess(argv, 1, b'', b'no')
             if args[0] == 'ps':
-                out = [name for name, filters in containers.items() if args[-1] in filters]
+                wanted = {value for flag, value in zip(args, args[1:]) if flag == '--filter'}
+                out = [name for name, filters in containers.items() if wanted <= filters]
+            elif args[0] == 'stop':
+                running.discard(args[1])
             elif args[:2] == ['rm', '-f']:
                 containers.pop(args[2], None)
+                running.discard(args[2])
             elif args[:2] == ['volume', 'ls']:
                 out = volumes
             elif args[:3] == ['volume', 'rm', '-f']:
@@ -1373,7 +1409,7 @@ class StockroomRehearsal(unittest.TestCase):
         finally:
             signal.signal(signal.SIGTERM, before)
         self.assertEqual([args[-1] for args in removed],
-                         ['case-1-city-1', 'snapshot-job', 'case-1_city-data', 'case-1_city-home'])
+                         ['snapshot-job', 'case-1-city-1', 'case-1_city-data', 'case-1_city-home'])
 
     def test_a_leftover_fails_the_case_and_is_named_with_its_removal(self):
         for label, fault, words in (
@@ -1381,8 +1417,8 @@ class StockroomRehearsal(unittest.TestCase):
              ['case-1-city-1', 'com.docker.compose.project=case-1', 'rm -f case-1-city-1']),
             ('a volume that stays', lambda args: args[:4] == ['volume', 'rm', '-f', 'case-1_city-home'] and 'failed',
              ["volumes ['case-1_city-home']", 'volume rm case-1_city-home']),
-            ('containers not listed', lambda args: args[0] == 'ps' and 'failed', ['containers unknown',
-              'ps -aq --filter label=com.docker.compose.project=case-1']),
+            ('containers not listed', lambda args: args[0] == 'ps' and 'failed',
+             ['are kept', 'ps -aq --filter label=com.docker.compose.project=case-1']),
             ('volumes not listed', lambda args: args[:2] == ['volume', 'ls'] and 'timeout',
              ['volumes unknown', 'volume rm case-1_city-data case-1_city-home']),
         ):
@@ -1393,7 +1429,23 @@ class StockroomRehearsal(unittest.TestCase):
                     self.assertIn(word, said)
         # One removal that does not answer leaves the others to be tried.
         _result, left, _said = self.torn_down(fault=lambda args: args[:3] == ['rm', '-f', 'case-1-city-1'] and 'timeout')
-        self.assertEqual(left, ['case-1-city-1'])
+        self.assertEqual(left, ['case-1-city-1', 'case-1_city-data', 'case-1_city-home'])
+
+    def test_a_volume_goes_only_after_its_verified_snapshot(self):
+        self.assertEqual(self.torn_down()[:2], ('pass', []))
+        self.assertEqual([args[:2] for args in self.calls],
+                         [['rm', '-f'], ['stop', 'case-1-city-1'], ['snapshot'], ['rm', '-f'],
+                          ['volume', 'rm'], ['volume', 'rm']])
+        for snapshot, why in (('fails', 'volume-snapshot.sh exit 1'), ('timeout', 'TimeoutExpired'),
+                              ('wrong hash', 'city-home.tar.gz does not match'), ('another volume', 'other volumes')):
+            with self.subTest(snapshot):
+                result, left, said = self.torn_down(snapshot=snapshot)
+                self.assertEqual((result, left), ('fail', ['case-1-city-1', 'case-1_city-data', 'case-1_city-home']))
+                self.assertNotIn(['volume', 'rm'], [args[:2] for args in self.calls])
+                for word in (why, "['case-1_city-data', 'case-1_city-home']", 'stop case-1-city-1 && bash',
+                             'volume-snapshot.sh', '--project case-1 --archive-image image --archive-home',
+                             'volume rm case-1_city-data case-1_city-home'):
+                    self.assertIn(word, said)
 
     def test_a_stopped_benchmark_run_is_given_time_to_clean_up(self):
         program = self.temp / 'benchmark-run'
@@ -1486,6 +1538,26 @@ time.sleep(60)
             rehearsal.worker = lambda event, bad=bad: [first, bad]
             with self.subTest(label), self.assertRaises(self.batch.Failure):
                 rehearsal.stockroom_retries(verdicts)
+
+    def test_a_catalog_word_in_what_a_stockroom_worker_received_fails(self):
+        run, batch = self.batch.RUN, self.batch
+        rows = []
+        for stage, role, files, rule in (
+            ('red', 'test-author', [batch.D1_TEST], 'use the package name of the directory your file goes in'),
+            ('green', 'implementer', batch.D1_CODE, '`may_edit` lists the only files you may change or create'),
+        ):
+            rows.append({'key': f'B1/{stage}/1', 'prompt': rule, 'context': '', 'title': stage, 'shown': '',
+                         'description': f'Read {run}/packs/B1.{role}.json. Work only in {run}/B1/{stage}.',
+                         'pack': {'role': role, 'may_edit': list(files)}})
+        rehearsal = self.rehearsal()
+        rehearsal.x = lambda *_args: 'package cli\n'
+        rehearsal.worker = lambda event: rows
+        rehearsal.stockroom_received('base')
+        for label, row in (('the pack', {**rows[1], 'pack': {**rows[1]['pack'], 'note': 'as in Catalog'}}),
+                           ('the bead', {**rows[1], 'title': 'catalog B1'})):
+            rehearsal.worker = lambda event, row=row: [rows[0], row]
+            with self.subTest(label), self.assertRaisesRegex(batch.Failure, 'was told of Catalog'):
+                rehearsal.stockroom_received('base')
 
     def test_launch_txt_holds_what_launch_printed(self):
         printed = subprocess.CompletedProcess([], 0, b'Workflow bead: x\n{}\n\n', b'')

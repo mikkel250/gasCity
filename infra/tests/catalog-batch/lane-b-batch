@@ -94,6 +94,8 @@ OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
 # How long a stopped benchmark-run gets to end its snapshot job and start the factory again before it is killed.
 STOP_SECONDS = 300
 REMOVAL_SECONDS = 180  # For each Docker command of a case's teardown.
+SNAPSHOT = ROOT / 'infra/operator/volume-snapshot.sh'
+SNAPSHOT_SECONDS = 900
 LOGIN_VARIABLE = 'CLAUDE_CODE_OAUTH_TOKEN'
 # Run in the container as the workers' user: every file below ROOT that it can read and that holds one of the texts
 # on stdin, and every directory it can't list. UNLISTED are the exceptions: the image's own directories that only
@@ -563,8 +565,31 @@ class Rehearsal:
             return None
         return done.stdout.decode().split() if done.returncode == 0 else None
 
-    def teardown(self):
-        """Remove this case's containers and volumes, every step whatever the others did. Returns what went wrong."""
+    def snapshot_volumes(self, image, volumes):
+        """Archive both volumes of the stopped factory into the case's evidence and check the hashes, which AGENTS.md
+        wants before any factory volume is deleted, a rehearsal's too. Returns why that failed, or None."""
+        target = self.evidence / 'volumes-snapshot'
+        try:
+            with (self.evidence / 'volumes-snapshot.log').open('ab') as log:  # A file: no pipe for a child to hold.
+                done = subprocess.run(
+                    ['bash', str(SNAPSHOT), '--context', os.environ.get('DOCKER_CONTEXT', 'desktop-linux'),
+                     '--project', self.project, '--backup-dir', str(target), '--archive-image', image, '--archive-home'],
+                    stdout=log, stderr=subprocess.STDOUT, timeout=SNAPSHOT_SECONDS, start_new_session=True)
+            require(done.returncode == 0, f'volume-snapshot.sh exit {done.returncode}, see volumes-snapshot.log')
+            manifest = json.loads((target / 'manifest.json').read_bytes())
+            require([manifest['volumes'][role]['name'] for role in ('data', 'home')] == volumes,
+                    'the manifest names other volumes')
+            for role in ('data', 'home'):
+                with (target / f'city-{role}.tar.gz').open('rb') as archive:
+                    require(hashlib.file_digest(archive, 'sha256').hexdigest() == manifest['archive_sha256'][role],
+                            f'city-{role}.tar.gz does not match its hash in the manifest')
+        except Exception as error:
+            return f'{type(error).__name__}: {error}'
+        return None
+
+    def teardown(self, image):
+        """Remove this case's containers, and its volumes once they have a verified snapshot, every step whatever the
+        others did. Returns what went wrong."""
         label = f'com.docker.compose.project={self.project}' if self.project else f'{OWNER_LABEL}={self.name}'
         volumes = [f'{self.project}_city-data', f'{self.project}_city-home'] if self.project else []
 
@@ -574,18 +599,39 @@ class Rehearsal:
                      for which in (f'label={label}', *(f'volume={volume}' for volume in volumes))]
             return None if None in found else sorted({name for names in found for name in names})
 
-        # The case's container by itself too, in case the list fails.
-        for name in sorted({self.container, *(containers() or [])} - {None}):
+        def volumes_there():
+            there = self.teardown_docker('volume', 'ls', '--format', '{{.Name}}') if volumes else []
+            return None if there is None else [volume for volume in volumes if volume in there]
+
+        unsaved, city = None, []
+        if volumes_there() != []:
+            city = self.teardown_docker('ps', '-a', '--format', '{{.Names}}', '--filter', f'label={label}',
+                                        '--filter', 'label=com.docker.compose.service=city')
+            for name in sorted(set(containers() or []) - set(city or [])) if city is not None else []:
+                self.teardown_docker('rm', '-f', name)  # A snapshot's job may still hold a volume.
+            for name in city or []:
+                self.teardown_docker('stop', name)
+            unsaved = self.snapshot_volumes(image, volumes)
+        if not unsaved:  # The case's container by itself too, in case the list fails.
+            doomed = {self.container, *(containers() or [])} - {None}
+        else:  # volume-snapshot.sh needs the city's stopped container, so that stays. Any other goes.
+            doomed = set(containers() or []) - {self.container, *city} if city else set()
+        for name in sorted(doomed):
             self.teardown_docker('rm', '-f', name)
-        for volume in volumes:
-            self.teardown_docker('volume', 'rm', '-f', volume)
-        left = containers()
-        there = self.teardown_docker('volume', 'ls', '--format', '{{.Name}}') if volumes else []
-        kept = None if there is None else [volume for volume in volumes if volume in there]
-        if left == [] and kept == []:
-            return None
         engine = os.environ.get('DOCKER_CONTEXT')
         docker = f'docker --context {engine}' if engine else 'docker'
+        if unsaved:
+            stopped = ' '.join(city or []) or f'$({docker} ps -aq --filter label={label})'
+            return (f"volumes {volumes} and the container of {label} are kept, because there is no verified snapshot: "
+                    f"{unsaved}. Take one with: {docker} stop {stopped} && bash {SNAPSHOT} --context "
+                    f"{engine or 'desktop-linux'} --project {self.project} --archive-image {image} --archive-home "
+                    f"--backup-dir {self.evidence}/volumes-snapshot-by-hand . Check the hashes in its manifest.json, "
+                    f"then remove with: {docker} rm -f {stopped} && {docker} volume rm {' '.join(volumes)}")
+        for volume in volumes:
+            self.teardown_docker('volume', 'rm', '-f', volume)
+        left, kept = containers(), volumes_there()
+        if left == [] and kept == []:
+            return None
         those = ' '.join(left) if left is not None else f'$({docker} ps -aq --filter label={label})'
         command_line = [f'{docker} rm -f {those}'] if left != [] else []
         if kept != [] and volumes:
@@ -611,7 +657,7 @@ class Rehearsal:
             try:
                 if self.container:
                     self.save_evidence()
-                if found := self.evidence_leaks():  # Searched as it is kept: nothing is saved after this.
+                if found := self.evidence_leaks():  # Searched as it is kept: only the volume archives come after this.
                     result = 'fail'
                     print(f'{self.case}: FAILED: the login was written to {found}', flush=True)
             except Exception as error:
@@ -621,7 +667,7 @@ class Rehearsal:
                 if self.container or self.project:  # Otherwise nothing was made.
                     held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
                     try:
-                        if problem := self.teardown():
+                        if problem := self.teardown(image):
                             result = 'fail'
                             print(f'{self.case}: FAILED: {problem}', flush=True)
                     finally:
