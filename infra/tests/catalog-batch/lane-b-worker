@@ -4,7 +4,9 @@
 The real guard starts it as /opt/cursor-agent/cursor-agent or, in the Haiku image, as
 /opt/claude/claude. It claims its bead through
 Gas City, changes the worktree prepare made, and lingers after the drain like the real CLI.
-/tmp/lane-b/script.json maps "BEAD/STAGE/ITERATION" to an action; the default is "good".
+/tmp/lane-b/script.json maps "BEAD/STAGE/ITERATION" to an action; the default is "good". "solution:NAME" is the
+change in the fixture directory NAME of the bead. While /tmp/lane-b/keep-received exists, the worker also records
+the prompt, session context, bead and context pack it was given.
 """
 import json
 import os
@@ -47,10 +49,10 @@ def shown(args):
 
 
 def start_session(comm, args):
-    """Run the session-start hook the way this CLI does."""
+    """Run the session-start hook the way this CLI does. Returns the context it gives Cursor."""
     if comm != 'claude':
-        gc('prime', '--hook', input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
-        return
+        return gc('prime', '--hook',
+                  input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
     # Claude Code: Gas City passes the session-start hooks in --settings, and the CLI runs them.
     if '--settings' not in args:
         raise ValueError('started as Claude without --settings')
@@ -82,7 +84,8 @@ def commit(tree, message, *, allow_empty=False):
 
 def change(action, tree, bead, stage):
     """Leave the worktree as this scripted worker would."""
-    solution = SOLUTIONS / bead / stage
+    named = action.removeprefix('solution:') if action.startswith('solution:') else None
+    solution = SOLUTIONS / bead / (named or stage)
     test = f'catalog_{bead.lower()}_test.go'
     if action == 'empty-commit':
         return commit(tree, 'Nothing', allow_empty=True)
@@ -97,7 +100,7 @@ def change(action, tree, bead, stage):
         elif action == 'edit-test':  # A green commit that also changes the accepted test.
             with (tree / test).open('a') as out:
                 out.write('\n// Edited by the implementer.\n')
-        elif action not in ('good', 'overstay', 'kill-guard'):
+        elif not named and action not in ('good', 'overstay', 'kill-guard'):
             raise ValueError(f'unknown action: {action}')
     commit(tree, f'{bead} {stage} ({action})')
 
@@ -138,6 +141,7 @@ def survivor(guard):
 
 def main():
     if sys.argv[1:2] in (['--help'], ['--version']):
+        print('offline-rehearsal')  # benchmark-run approves no factory whose worker CLI names no version.
         return 0
     if sys.argv[1:2] in (['status'], ['models'], ['login']):
         print(f'offline-account:{sys.argv[1]}')
@@ -150,7 +154,7 @@ def main():
            argv=shown(args),
            credentials=sorted(set(CREDENTIALS) & os.environ.keys()),
            effort_variable=os.environ.get('CLAUDE_CODE_EFFORT_LEVEL'))
-    start_session(comm, args)
+    context = start_session(comm, args)
     print('❯ ', flush=True)
     hook = json.loads(gc('hook', '--claim', '--drain-ack', '--json'))
     name = hook.get('bead_id')
@@ -169,6 +173,11 @@ def main():
     record('work', attempt=name, key=key, action=action,
            pack_retry=json.loads((tree.parents[1] / 'packs' / f"{bead}.{os.environ['GC_TEMPLATE'].removeprefix('pilot-')}"
                                   '.json').read_text()).get('previous_attempt'))
+    if (CONTROL / 'keep-received').exists():
+        named = re.search(r'/factory/pilot-runs/\S+\.json', source['description'])
+        record('received', key=key, prompt=args[-1], context=context, title=source['title'],
+               description=source['description'], shown=gc('bd', 'show', name),
+               pack=json.loads(Path(named[0]).read_text()) if named else None)
     if action == 'hang':  # Until the guard's wall-time limit or Gas City stops it.
         (tree / 'half-written.go').write_text('package main\n')
         while True:
