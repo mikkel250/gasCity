@@ -1105,6 +1105,86 @@ class GreenRules(JudgeCase):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
 
+    def test_type_planned_as_an_empty_struct_must_be_a_struct(self):
+        def change(plan):
+            plan['beads'][1]['produces'].append({'package': '.', 'declaration': 'type (\n\tMarker struct{}\n\tOther struct{}\n)'})
+            # contract can set no blank field either. A generic type is not checked.
+            plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in (
+                'type Blank struct{ _, _ int }', 'type Set[T any] struct{}')]
+            plan['beads'][1]['red']['missing_symbols'] += ['Marker', 'Other', 'Blank', 'Set']
+        plan, parent = changed_plan(self, change), CHAIN.beads['C2'][0]
+        test = RedRules.c2(self, 'if records, err := readRecords(strings.NewReader("a\\n")); err != nil || len(records) != 1 {\n'
+                           '\t\tt.Fatal(records, err, Marker{}, Other{})\n\t}', '"strings"\n\t"testing"')
+        red = self.repo.commit([parent], {'catalog_c2_test.go': test.encode()})
+        # At red the types exist only in the judge's stubs.
+        self.assertEqual(self.judge('C2', 'red', red, plan=plan)['check'], 'red:pass')
+
+        def implementation(marker, other='type Other struct{}', blank='type Blank struct {\n\t_, _ int\n}', bead='C2'):
+            source = edit(self.reference(bead, 'batch.go'), '\t"io"\n', '\t"io"\n\t"net/url"\n')
+            return {'batch.go': f'{source}\nvar _ url.URL\n\n{marker}\n\n{other}\n\n{blank}\n\ntype Set[T any] struct{{}}\n'.encode()}
+
+        def green(*types):
+            return self.green('C2', implementation(*types), on=red, test_commit=red, plan=plan)
+        for name, marker in (
+            ('fields', 'type Marker struct {\n\tcount int\n}'),
+            ('alias', 'type Marker = marker\n\ntype marker struct {\n\tcount int\n}'),
+            ('named-type-of-another-package', 'type Marker url.URL'),
+            ('alias-of-another-package', 'type Marker = url.URL'),
+        ):
+            with self.subTest(name):
+                verdict = green(marker)
+                self.assertEqual(verdict['check'], 'green:pass', verdict)
+        for name, types, refused in (
+            ('map', ['type Marker map[string]int'], 'Marker'),
+            ('slice', ['type Marker []int'], 'Marker'),
+            ('array', ['type Marker [2]int'], 'Marker'),
+            ('empty-array', ['type Marker [0]int'], 'Marker'),
+            ('alias', ['type Marker = marker\n\ntype marker []struct{}'], 'Marker'),
+            ('named-type-of-another-package', ['type Marker url.Values'], 'Marker'),
+            ('alias-of-another-package', ['type Marker = url.Values'], 'Marker'),
+            ('second-type-of-a-group', ['type Marker struct{}', 'type Other []int'], 'Other'),
+            ('map-for-blank-fields', ['type Marker struct{}', 'type Other struct{}', 'type Blank map[string]int'], 'Blank'),
+            ('slice-for-blank-fields', ['type Marker struct{}', 'type Other struct{}', 'type Blank []int'], 'Blank'),
+        ):
+            with self.subTest(name):
+                self.refused(green(*types), 'green:produces', detail=f'^{refused} is planned as a struct')
+
+        original = bead_judge.run
+        for name, result, reason in (('killed', (-9, b'', b''), 'signal 9 killed go and said nothing'),
+                                     ('full-disk', (1, b'', b'write /tmp/x: no space left on device\n'), 'did not say')):
+            def fake(command, result=result, **kwargs):
+                return result if Path(kwargs['cwd']).name.endswith('-produced-range') else original(command, **kwargs)
+            with self.subTest(name), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                self.refused(green('type Marker struct{}'), 'infra:build', reason, 'infrastructure')
+
+        # A later bead may not change the type either, and is not charged when an accepted commit already did.
+        for name, before, after, check, result in (
+            ('kept', 'struct{}', 'struct{}', 'green:pass', 'pass'),
+            ('changed-later', 'struct{}', '[]int', 'green:produces', 'quality'),
+            ('wrong-at-the-parent', '[]int', '[]int', 'input:parent', 'infrastructure'),
+        ):
+            with self.subTest(name):
+                accepted = self.repo.commit([red], implementation(f'type Marker {before}'))
+                later = self.repo.commit([accepted], {'catalog_c3_test.go': fixture_test('C3')})
+                changes = implementation(f'type Marker {after}', bead='C3')
+                self.refused(self.green('C3', changes, on=later, parent=accepted, test_commit=later, plan=plan), check, result=result)
+
+    def test_type_inside_a_planned_initializer_is_not_a_planned_type(self):
+        hook = 'var Hook func() = func() {\n\ttype local struct{}\n\t_ = local{}\n}'
+
+        def change(plan):
+            plan['beads'][1]['produces'].append({'package': '.', 'declaration': hook})
+            plan['beads'][1]['red']['missing_symbols'].append('Hook')
+        plan = changed_plan(self, change)
+        red = self.repo.commit([CHAIN.beads['C2'][0]], {
+            'catalog_c2_test.go': RedRules.c2(self, 'if Hook == nil {\n\t\tt.Fatal("no hook")\n\t}').encode()})
+        self.assertEqual(self.judge('C2', 'red', red, plan=plan)['check'], 'red:pass')
+        for name, unrelated in (('alone', ''), ('beside-a-slice-of-that-name', '\ntype local []int\n')):
+            with self.subTest(name):
+                code = f'{self.reference("C2", "batch.go")}\n{hook}\n{unrelated}'
+                verdict = self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
+                self.assertEqual(verdict['check'], 'green:pass', verdict)
+
     def test_skip_after_red_is_refused(self):  # Audit F2.
         # Red refuses the selector, so reach Skip by reflection on a hand-made accepted test.
         source = """package main
@@ -1782,6 +1862,31 @@ class Stockroom(JudgeCase):
                     verdict = self.judge('green', green, chain=chain, bead=bead)
                     self.assertEqual((verdict['result'], verdict['check']), ('pass', 'green:pass'), verdict)
                     self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': 44, 'complete': True})
+
+    def test_totals_planned_as_an_empty_struct_must_be_a_struct(self):
+        # D7 plans type Totals struct{}, and its third bead uses the type. Every version here passes the accepted test.
+        chain = self.chains['D7']
+        _, red, green = chain.beads['B1']
+        path, groups = 'internal/query/report.go', 'map[reportKey]*reportGroup'
+        reference = chain.repo.read(green, path).decode()
+
+        def judge(declaration, value, index):
+            code = edit(reference, f'type Totals struct {{\n\tindex {groups}\n}}', declaration)
+            code = edit(code, f'&Totals{{index: {groups}{{}}}}', value).replace('t.index', index)
+            code = subprocess.run(['gofmt'], input=code.encode(), check=True, capture_output=True).stdout
+            return self.judge('green', chain.repo.commit([red], {path: code}), chain=chain)
+        for name, container, value, index in (
+            ('map', groups, '{}', ''),
+            ('slice', f'[]{groups}', '{{}}', '[0]'),
+            ('array', f'[1]{groups}', '{{}}', '[0]'),
+        ):
+            with self.subTest(name):
+                self.refused(judge(f'type Totals {container}', f'&Totals{value}', f'(*t){index}'), 'green:produces',
+                             detail='^Totals is planned as a struct')
+            with self.subTest(f'struct-that-holds-the-{name}'):
+                verdict = judge(f'type Totals struct {{\n\tindex {container}\n}}',
+                                f'&Totals{{index: {container}{value}}}', f't.index{index}')
+                self.assertEqual(verdict['check'], 'green:pass', verdict)
 
     def test_every_dev_reference_keeps_the_fixed_commands(self):
         calls = bead_judge.STOCKROOM_CALLS
