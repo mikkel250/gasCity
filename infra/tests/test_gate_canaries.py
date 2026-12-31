@@ -669,7 +669,8 @@ class DockerStubTests(StubChecks):
         # false passes show up as these inconsistencies.
         false_pass = (ACCEPTED, "inconsistent prepare: exit 0, b'run\\n'", 'inconsistent verify: exit 0')
         # A stub's verdict cannot make these ledgers usable, whatever it says.
-        unusable = {('batch-gate', name) for name in ('missing-ledger', 'no-launch-record', 'altered-ledger-record')}
+        unusable = {('batch-gate', name) for name in (
+            'missing-ledger', 'no-launch-record', 'altered-ledger-record', 'changed-spec-after-the-verdict')}
         for gate in batch_cases.CASES:
             cases = [case for case in canaries.batch_cases() if case.gate == gate]
             for mode in ('accept', 'refuse', 'nonsense'):

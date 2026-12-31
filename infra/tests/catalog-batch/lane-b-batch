@@ -240,6 +240,7 @@ class Rehearsal:
             sed -i '/^base = "builtin:cursor"$/a command = "/opt/factory/pilot-workflow/cursor-guard"' "$city/city.toml"
             mkdir -p "$run" /tmp/lane-b
             cp /opt/factory/planner/catalog-batch-v2.json "$run/plan.json"
+            cp /opt/factory/planner/specs/catalog-batch-v1.md "$run/spec.md"
             cp -r /rehearsal/packs "$run/packs"
             : > "$run/ledger.jsonl"
             base=$(jq -er .base_commit "$run/plan.json")
@@ -783,7 +784,8 @@ class Rehearsal:
                 and manifest['profile'] == identity['profile'] == self.profile and manifest['trial'] is None
                 and identity['provider'] == manifest['provider'] == PROFILES[self.profile]['provider']
                 and identity['profile_sha256'] == self.sha256('/opt/factory/profiles/active.json')
-                and self.x('stat', '-c', '%a', f'{RUN}/plan.json') == '444'
+                and self.x('stat', '-c', '%a', f'{RUN}/plan.json', f'{RUN}/spec.md').split() == ['444'] * 2
+                and self.sha256(f'{RUN}/spec.md') == hashlib.sha256(SPEC.read_bytes()).hexdigest()
                 and self.x('cat', f'{RUN}/ledger.jsonl') == '', f'unexpected prepared run: {manifest}')
 
         # What prepare fixed must still hold at launch. Each change is refused before anything is dispatched.
@@ -794,6 +796,11 @@ class Rehearsal:
             # Nobody will ever write to this one, and a launch that waits for it blocks every other launch.
             ('a FIFO as the plan', f'{RUN}/plan.json', 'rm -f "$1"; mkfifo "$1"',
              'stored plan is missing or changed since prepare'),
+            ('a missing spec', f'{RUN}/spec.md', None, 'lacks something that prepare writes'),
+            ('a changed spec', f'{RUN}/spec.md', 'chmod u+w "$1"; echo >> "$1"',
+             'stored spec is missing or changed since prepare'),
+            ('a FIFO as the spec', f'{RUN}/spec.md', 'rm -f "$1"; mkfifo "$1"',
+             'stored spec is missing or changed since prepare'),
             ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since prepare'),
         ):
             with self.changed(path, edit):
@@ -887,6 +894,10 @@ class Rehearsal:
                 and results['ok'] and [(r['bead'], r['stage'], r['ok'], r['exit']) for r in results['results']]
                 == [(bead, stage, True, 0) for bead in BEADS for stage in ('red', 'green')],
                 'verify did not rejudge the twelve commits apart from the ledger')
+        compared = [row.get('commands') for row in self.ledger('verdict') if row['class'] == 'pass']
+        require(compared == [r.get('commands') for r in results['results']] and compared[::2] == [None] * 6
+                and all(row['set'] == 'catalog-v1' and row['compared'] > 200 and row['complete'] is True
+                        for row in compared[1::2]), f'the records do not say what was compared: {compared}')
         (self.evidence / 'approved-chain.json').write_text(out + '\n')
 
         # A ledger that batch-stage would refuse is damaged for every reader, and nothing in it is judged.
@@ -962,6 +973,13 @@ class Rehearsal:
              'stored plan is missing or changed since launch'),
             ('a FIFO as the plan', f'{RUN}/plan.json', 'rm -f "$1"; mkfifo "$1"',
              'stored plan is missing or changed since launch'),
+            ('a missing spec', f'{RUN}/spec.md', None, 'stored spec is missing or changed since launch'),
+            ('a changed spec', f'{RUN}/spec.md', 'chmod u+w "$1"; echo >> "$1"',
+             'stored spec is missing or changed since launch'),
+            ('a link as the spec', f'{RUN}/spec.md', 'ln -sf /tmp/lane-b/changed "$1"',
+             'stored spec is missing or changed since launch'),
+            ('a FIFO as the spec', f'{RUN}/spec.md', 'rm -f "$1"; mkfifo "$1"',
+             'stored spec is missing or changed since launch'),
             ('a changed configuration', CONFIG_FILE, 'echo >> "$1"', 'configuration changed since launch'),
         ):
             with self.changed(path, edit):

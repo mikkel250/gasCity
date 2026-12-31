@@ -2,6 +2,7 @@
 """What pilot-run reads from its run directories, under batch-stage's own rules.
 
 It writes a ledger only in `seed`, before the run exists for anyone else, and through batch-stage's own append.
+Only `import-seed` writes to the pilot repository.
 
   pilot-batch read FILE
       Print {"sha256": ..., "value": ...} for a JSON file in a run directory.
@@ -27,6 +28,16 @@ It writes a ledger only in `seed`, before the run exists for anyone else, and th
   pilot-batch recheck RECORDS SECONDS PARENT_PID
       Run the single-bead green gate again in the current worktree, with its records in RECORDS, and exit as it
       does. No process it started is left after its end, after SECONDS, or once the parent is gone.
+  pilot-batch spec RUN_DIR PLAN_SHA256
+      Print the SHA-256 of the run's spec. Refuse unless the run's plan has this hash and was written for this spec.
+  pilot-batch take spec|seed FILE COPY
+      Copy a spec or a seed bundle to the new file COPY, read once. Refuse a link, a FIFO and one that is too large.
+  pilot-batch checkout-seed BUNDLE PLAN SPEC DIR
+      Unpack the bundle in a private repository. Write the files of its commit into the new directory DIR if the
+      bundle holds that commit alone, and it is the plan's base and a stockroom seed for this spec.
+  pilot-batch import-seed BUNDLE PLAN REPO LOCK
+      Check the bundle in a private repository again and add its objects to REPO, under the lock file LOCK. Refuse if
+      REPO holds the seed of another stockroom task.
   pilot-batch export REPO COMMIT DIR
       Write exactly the files of COMMIT into the existing directory DIR.
   pilot-batch git -C DIR ARGUMENT...
@@ -39,7 +50,7 @@ accepted. That is not an approved chain, and no record with a `source` ever beco
 
 Exit 3 means the run's records are missing, damaged or do not hold up.
 """
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
 import hashlib
@@ -56,12 +67,17 @@ import tempfile
 
 GIT_DIR = Path('/factory/pilot/.git')
 JUDGE = Path('/opt/factory/bead_judge/judge.py')
+FACTORY = Path('/opt/factory')  # Holds the package `planner`.
+CATALOG_SPEC = FACTORY / 'planner/specs/catalog-batch-v1.md'
+SEED_LIMIT = 8 * 1024 * 1024  # As many bytes of objects as the judge reads of a trusted commit.
+# A bundle of one ref that needs no commit from elsewhere. Its pack follows.
+BUNDLE = re.compile(rb'# v2 git bundle\n([0-9a-f]{40}) refs/[!-~]+\n\n')
 STAGES = ('red', 'green')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 SEED_KINDS = ('launch', 'judging', 'verdict')  # The records of one accepted attempt, in order.
 REPLAY_KEYS = {'source_run', 'bead', 'test_commit', 'start', 'source_profile', 'source_config_sha256'}
 # All that prepare writes in the directory of a batch, and of a single-bead run. The manifest comes last.
-BATCH_ENTRIES = {'plan.json', 'packs', 'ledger.jsonl', 'manifest.json'}
+BATCH_ENTRIES = {'plan.json', 'spec.md', 'packs', 'ledger.jsonl', 'manifest.json'}
 SINGLE_ENTRIES = {'artifacts', 'tests', 'implementation', 'manifest.json'}
 PACK = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*\.(test-author|implementer)\.json')  # As the planner names them.
 
@@ -153,8 +169,10 @@ def launch_record(directory, names):
             check_seeds(directory)  # The one ledger that is not empty before the launch.
         if 'manifest.json' in names:  # Without one, prepare was interrupted.
             plan, _ = subject(manifest, directory.name)
-            if names != (BATCH_ENTRIES if plan else SINGLE_ENTRIES):
-                raise ValueError('it has no launch record, and lacks something that prepare writes')
+            expected = BATCH_ENTRIES if plan else SINGLE_ENTRIES
+            if names != expected:
+                raise ValueError(' '.join(('it has no launch record, and lacks something that prepare writes',
+                                           *sorted(expected - names))))
         return None
     except (Invalid, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Invalid(f'{directory.name} may have been launched, and its records do not tell: {exc}') from None
@@ -197,6 +215,12 @@ def read_run(directory, tick=lambda: None, launched=True):
         raise Invalid(f'{directory.name}: cannot read the ledger: {exc!r}') from None
 
 
+def require_catalog(run):
+    """Only steps of a Catalog plan can be replayed."""
+    if run.spec_sha256 != hashlib.sha256(CATALOG_SPEC.read_bytes()).hexdigest():
+        raise Invalid(f'{run.name}: its spec is not the Catalog spec, and only a Catalog run can be replayed')
+
+
 def replay_of(run, records):
     """What this run replays, as its manifest records it, or None for a whole batch.
 
@@ -213,6 +237,7 @@ def replay_of(run, records):
             and batch_stage.SHA.fullmatch(replay['test_commit']) and batch_stage.SHA.fullmatch(replay['start'])
             and SHA256.fullmatch(replay['source_config_sha256'])):
         raise Invalid(f'{run.name}: no valid replay record in the manifest')
+    require_catalog(run)
     source = {'run': replay['source_run'], 'profile': replay['source_profile'],
               'config_sha256': replay['source_config_sha256']}
     steps = [(bead, stage) for bead in run.beads for stage in STAGES]
@@ -308,14 +333,14 @@ def accepted_result(run, records):
     return chain, replayed(run, replay, chain), True
 
 
-def rejudge(run, plan, entry, tick):
+def rejudge(run, plan, spec, entry, tick):
     """One accepted commit through the judging rules again, with the arguments of its verdict.
 
     batch_stage.call bounds the judge and, on a timeout or a stop, sends it TERM before KILL. The judge needs
     the TERM to stop its own children, which run in other sessions.
     """
     argv = ['/usr/bin/python3', '-I', str(JUDGE), '--git-dir', str(GIT_DIR), '--plan', str(plan),
-            '--bead', entry['bead'], '--stage', entry['stage'], '--parent', entry['start'],
+            '--spec', str(spec), '--bead', entry['bead'], '--stage', entry['stage'], '--parent', entry['start'],
             '--commit', entry['commit'], '--seed', str(entry['seed'])]
     expected = dict(stage=entry['stage'], bead=entry['bead'], parent=entry['start'], commit=entry['commit'],
                     seed=entry['seed'], plan_sha256=run.plan_sha256, result='pass',
@@ -337,6 +362,11 @@ def rejudge(run, plan, entry, tick):
     result.update(exit=status, result=verdict.get('result'), check=verdict.get('check'),
                   reason=verdict.get('reason'))
     result['ok'] = status == 0 and all(verdict.get(key) == value for key, value in expected.items())
+    if entry['stage'] == 'green':
+        result['commands'] = verdict.get('commands')
+    if result['ok'] and not batch_stage.commands_fit(entry['stage'], 'pass', result['check'], verdict.get('commands')):
+        result.update(ok=False, result='infrastructure', check='infra:judge-output',
+                      reason='the judge passed the commit without a complete comparison of its commands')
     return result
 
 
@@ -353,11 +383,11 @@ def stop_check(parent):
     return tick
 
 
-def rejudge_all(run, plan, chain, tick):
+def rejudge_all(run, plan, spec, chain, tick):
     results = []
     for entry in chain:
         tick()
-        results.append(rejudge(run, plan, entry, tick))
+        results.append(rejudge(run, plan, spec, entry, tick))
     return results
 
 
@@ -368,7 +398,7 @@ def verify(directory, parent):
     try:
         run, records, _ = read_run(directory, tick)
         chain, answer, is_replay = accepted_result(run, records)
-        results = rejudge_all(run, directory / 'plan.json', chain, tick)
+        results = rejudge_all(run, directory / 'plan.json', directory / 'spec.md', chain, tick)
     except (batch_stage.Stopped, batch_stage.Orphaned):
         raise Invalid(f'{directory.name}: stopped before every commit was judged again; nothing was recorded') from None
     ok = all(result['ok'] for result in results)
@@ -482,6 +512,7 @@ def replay_source(runs, commit, plan_copy, parent):
     tick = stop_check(parent)
     try:
         run, records, bead, chain = accepting_run(runs, commit, tick)
+        require_catalog(run)
         try:
             plan = batch_stage.read_file(run.directory / 'plan.json')
             if hashlib.sha256(plan).hexdigest() != run.plan_sha256:
@@ -492,7 +523,7 @@ def replay_source(runs, commit, plan_copy, parent):
             raise Invalid(f'cannot write the plan copy {plan_copy}: {exc}') from None
         # The rules of this image, not those of the source run, decide. A batch would have judged
         # these commits with them before it reached this green step.
-        refused = [result for result in rejudge_all(run, plan_copy, chain, tick) if not result['ok']]
+        refused = [result for result in rejudge_all(run, plan_copy, CATALOG_SPEC, chain, tick) if not result['ok']]
     except (batch_stage.Stopped, batch_stage.Orphaned):
         raise Invalid(f'stopped before every commit up to {commit} was judged again') from None
     if refused:
@@ -556,6 +587,152 @@ def recheck(records, seconds, parent):
     return status
 
 
+def spec_of(directory, plan_sha256):
+    """The digest of the run's spec, read under the gate's rules."""
+    run = batch_stage.Run(directory)
+    try:
+        run.load()
+    except batch_stage.Infrastructure as exc:
+        raise Invalid(f'{directory.name}: {exc.reason}') from None
+    if run.plan_sha256 != plan_sha256:
+        raise Invalid(f'{directory.name}: the plan is not {plan_sha256}')
+    return run.spec_sha256
+
+
+def take(kind, source, copy):
+    try:
+        data = batch_stage.read_file(source, {'spec': batch_stage.SPEC_LIMIT, 'seed': SEED_LIMIT}[kind])
+        with copy.open('xb') as out:
+            out.write(data)
+    except OSError as exc:
+        raise Invalid(f'cannot copy the {kind}: {exc!r}') from None
+
+
+def planner():
+    """The planner's preflight and runner, as modules."""
+    if str(FACTORY) not in sys.path:
+        sys.path.insert(0, str(FACTORY))
+    from planner import preflight, runner
+    return preflight, runner
+
+
+def plan_base(plan):
+    draft, _ = planner()[0].read_plan(plan)
+    base = draft.get('base_commit') if isinstance(draft, dict) else None
+    if not isinstance(base, str) or not batch_stage.SHA.fullmatch(base):
+        raise ValueError('the plan names no base commit')
+    return base
+
+
+def has_parent(commit):
+    return b'\nparent ' in commit.partition(b'\n\n')[0]
+
+
+@contextmanager
+def seed_repository(bundle, base):
+    """(directory, IDs of the objects) of a private repository with the bundle's commit and nothing else.
+
+    The commit must be `base` and have no parent. The bundle's own bytes never reach another repository.
+    """
+    git = planner()[1].git
+    data = batch_stage.read_file(bundle, SEED_LIMIT)
+    header = BUNDLE.match(data)
+    if not header:
+        raise ValueError('it is not a version 2 bundle with exactly one ref and no prerequisite')
+    if header[1].decode() != base:
+        raise ValueError(f'it holds commit {header[1].decode()}, and the base_commit of the plan is {base}')
+    with tempfile.TemporaryDirectory(prefix='pilot-seed-') as repo:
+        git(repo, 'init', '--quiet', '--bare', '--object-format=sha1', '--template=')
+        pack = Path(repo) / 'objects/pack/pack-seed.pack'
+        pack.write_bytes(data[header.end():])
+        git(repo, 'index-pack', str(pack))
+        if has_parent(git(repo, 'cat-file', 'commit', base)):
+            raise ValueError('its commit has a parent')
+        reached = set(git(repo, 'rev-list', '--objects', '--no-object-names', base).split())
+        if set(git(repo, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').split()) != reached:
+            raise ValueError('it holds an object that its commit does not reach')
+        git(repo, 'fsck', '--strict', '--full', '--no-progress', base)
+        yield repo, reached
+
+
+def refused_seed(exc):
+    return Invalid(f'the seed is refused: {exc} {git_error(exc)}'.rstrip())
+
+
+def checkout_seed(bundle, plan, spec, target):
+    preflight, runner = planner()
+    try:
+        base = plan_base(plan)
+        with seed_repository(bundle, base) as (repo, _):
+            runner.export_commit(repo, base, target)
+        if preflight.run_target(preflight.read_spec(spec), base, target) != preflight.STOCKROOM:
+            raise ValueError('only a stockroom plan takes a seed; Catalog has its base in the pilot repository')
+    except (OSError, ValueError, RecursionError, runner.Refused) as exc:
+        raise refused_seed(exc) from None
+
+
+def other_seed(git, base, module):
+    """A commit without a parent, other than base, whose go.mod is the blob `module`. No ref needs to reach it."""
+    commits = []
+    for line in git('cat-file', '--batch-all-objects', '--batch-check=%(objecttype) %(objectname)').splitlines():
+        kind, _, name = line.partition(b' ')
+        if kind not in (b'commit', b'tree', b'blob', b'tag'):
+            raise ValueError(f'the pilot repository has an unreadable object: {batch_stage.shorten(line, 200)}')
+        if kind == b'commit' and name.decode() != base:
+            commits.append(name)
+    contents = git('cat-file', '--batch', stdin=b''.join(name + b'\n' for name in commits))
+    for name in commits:
+        header, _, contents = contents.partition(b'\n')
+        size = int(header.split(b' ')[2])
+        commit, contents = contents[:size], contents[size + 1:]
+        if has_parent(commit):
+            continue
+        entry = git('ls-tree', '-z', name.decode(), '--', 'go.mod')
+        if entry and entry.split(b'\t')[0].split(b' ')[2] == module:
+            return name.decode()
+    return None
+
+
+def import_seed(bundle, plan, repo, lock):
+    """Add the seed's objects to the pilot repository, unless it holds another task's seed.
+
+    Two seeds can be one program with and without a planted fault, so a worker who finds the other sees the fix.
+    """
+    _, runner = planner()
+    try:
+        base = plan_base(plan)
+        shared = repository_git(repo)
+        with seed_repository(bundle, base) as (private, objects), \
+                batch_stage.wait_lock(lock, lambda: None, batch_stage.TOOL_LIMIT):
+            module = runner.git(private, 'rev-parse', '--verify', f'{base}:go.mod').strip()
+            if found := other_seed(shared, base, module):
+                raise ValueError(f'the pilot repository already holds another stockroom seed, {found}. '
+                                 'Use fresh volumes for this task')
+            pack = runner.git(private, 'pack-objects', '--stdout', '--quiet',
+                              stdin=b''.join(name + b'\n' for name in sorted(objects)))
+            shared('unpack-objects', '-q', '--strict', stdin=pack)
+            if set(shared('rev-list', '--objects', '--no-object-names', base).split()) != objects:
+                raise ValueError('the pilot repository does not hold the whole seed')
+    except (OSError, ValueError, IndexError, RecursionError, subprocess.SubprocessError, runner.Refused,
+            batch_stage.Infrastructure) as exc:
+        raise refused_seed(exc) from None
+
+
+def repository_git(repo):
+    """A function that runs one Git command in a repository whose config workers can write, and returns its output."""
+    env = batch_stage.git_env(repo)
+
+    def git(*args, stdin=b''):
+        done = subprocess.run(['git', '-C', repo, *args], input=stdin, capture_output=True, check=True,
+                              timeout=batch_stage.TOOL_LIMIT, env=env)
+        return done.stdout
+    return git
+
+
+def git_error(exc):
+    return batch_stage.shorten(getattr(exc, 'stderr', None) or b'', 300)
+
+
 def export(repo, commit, target):
     """Write the files of a commit without starting a program, even if a worker changes the config meanwhile.
 
@@ -563,13 +740,8 @@ def export(repo, commit, target):
     after that. `git archive` and a checkout would run it. These two commands never run a filter, and read no
     attributes, which could leave files out or change them.
     """
-    def git(*args, stdin=b''):
-        done = subprocess.run(['git', '-C', repo, *args], input=stdin, capture_output=True, check=True,
-                              timeout=batch_stage.TOOL_LIMIT, env=env)
-        return done.stdout
-
     try:
-        env = batch_stage.git_env(repo)
+        git = repository_git(repo)
         files = []
         for entry in git('ls-tree', '-r', '-z', '--full-tree', commit).split(b'\0')[:-1]:
             fields, _, name = entry.partition(b'\t')
@@ -591,8 +763,7 @@ def export(repo, commit, target):
                 (target / path).chmod(0o755)
             contents = contents[int(size) + 1:]
     except (OSError, ValueError, subprocess.SubprocessError, batch_stage.Infrastructure) as exc:
-        detail = batch_stage.shorten(getattr(exc, 'stderr', None) or b'', 300)
-        raise Invalid(f'cannot export {commit}: {exc} {detail}'.rstrip()) from None
+        raise Invalid(f'cannot export {commit}: {exc} {git_error(exc)}'.rstrip()) from None
 
 
 def main(args):
@@ -617,6 +788,14 @@ def main(args):
             print('\n'.join(report(Path(args[1]))))
         elif len(args) == 4 and args[0] == 'recheck' and args[2].isdecimal() and args[3].isdecimal():
             return recheck(Path(args[1]), int(args[2]), int(args[3]))
+        elif len(args) == 3 and args[0] == 'spec':
+            print(spec_of(Path(args[1]), args[2]))
+        elif len(args) == 4 and args[0] == 'take' and args[1] in ('spec', 'seed'):
+            take(args[1], args[2], Path(args[3]))
+        elif len(args) == 5 and args[0] == 'checkout-seed':
+            checkout_seed(*map(Path, args[1:]))
+        elif len(args) == 5 and args[0] == 'import-seed':
+            import_seed(Path(args[1]), Path(args[2]), args[3], Path(args[4]))
         elif len(args) == 4 and args[0] == 'export':
             export(args[1], args[2], Path(args[3]))
         elif len(args) > 3 and args[:2] == ['git', '-C']:
@@ -628,7 +807,9 @@ def main(args):
             print('usage: pilot-batch read FILE | workflows RUNS | launched RUNS PLAN_SHA256 | '
                   'chain RUN_DIR | verify RUN_DIR PARENT_PID | report RUN_DIR | '
                   'replay RUNS TEST_COMMIT PLAN_COPY PARENT_PID | seed RUN_DIR | '
-                  'recheck RECORDS SECONDS PARENT_PID | export REPO COMMIT DIR | git -C DIR ARGUMENT...', file=sys.stderr)
+                  'recheck RECORDS SECONDS PARENT_PID | spec RUN_DIR PLAN_SHA256 | take spec|seed FILE COPY | '
+                  'checkout-seed BUNDLE PLAN SPEC DIR | import-seed BUNDLE PLAN REPO LOCK | '
+                  'export REPO COMMIT DIR | git -C DIR ARGUMENT...', file=sys.stderr)
             return 2
     except Invalid as exc:
         print(f'pilot-batch: {exc}', file=sys.stderr)

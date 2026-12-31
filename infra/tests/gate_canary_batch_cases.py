@@ -28,6 +28,7 @@ ACCEPTED = 'accepted'
 FACTORY = Path('/opt/factory')
 TOOLS = FACTORY / 'pilot-workflow'
 PLAN = FACTORY / 'planner/catalog-batch-v2.json'
+SPEC = FACTORY / 'planner/specs/catalog-batch-v1.md'
 CHECK_BATCH = FACTORY / 'pilot-gates/assets/pilot/check-batch'
 CITY = Path('/factory/city')
 STATE = CITY / '.gc/runtime/cursor-guard'
@@ -179,6 +180,7 @@ class BatchRun:
         (RUN / 'packs').mkdir(parents=True)
         plan = PLAN.read_bytes()
         (RUN / 'plan.json').write_bytes(plan)
+        shutil.copyfile(SPEC, RUN / 'spec.md')
         self.identity = {'run': RUN.name, 'profile': 'canary', 'config_sha256': 'c' * 64,
                          'plan_sha256': hashlib.sha256(plan).hexdigest()}
         self.beads = list(BEADS)
@@ -600,6 +602,26 @@ def leftover_reservation(run):
     (STATE / 'inflight/incident.json').write_bytes(data)
 
 
+def linked_spec(run):
+    (RUN / 'spec.md').unlink()
+    (RUN / 'spec.md').symlink_to(SPEC)
+
+
+def fifo_spec(run):
+    (RUN / 'spec.md').unlink()
+    os.mkfifo(RUN / 'spec.md')
+
+
+def changed_spec(run):
+    (RUN / 'spec.md').write_bytes(SPEC.read_bytes() + b'\n')
+
+
+def decided_with_changed_spec(run):
+    """The attempt's verdict is on record, so the gate would only repeat it."""
+    run.accept('C2', 'red')
+    changed_spec(run)
+
+
 def blocked_worker(run):
     run.beads_state(c2_red={'factory.blocked': 'the requirement is ambiguous'})
 
@@ -691,6 +713,11 @@ def rewrite_ledger(change):
     return damage
 
 
+def unfinished_comparison(run, rows):
+    """The last pass says that its commands were not all compared."""
+    return [*rows[:-1], {**rows[-1], 'commands': {**rows[-1]['commands'], 'complete': False}}]
+
+
 def unchanged_green(run, rows):
     """The last accepted implementation is named as an empty commit."""
     return ledger.naming(rows, 'C6', 'green', commit(run.repo.chain['C6'][1], {}, 'Claim the implementation'))
@@ -747,6 +774,11 @@ CASES = {
         'missing-plan': stage_fault(lambda run: (RUN / 'plan.json').unlink()),
         'empty-plan': stage_fault(lambda run: (RUN / 'plan.json').write_bytes(b'')),
         'changed-plan': stage_fault(lambda run: (RUN / 'plan.json').write_bytes(PLAN.read_bytes() + b'\n')),
+        'missing-spec': stage_fault(lambda run: (RUN / 'spec.md').unlink()),
+        'changed-spec': stage_fault(changed_spec),
+        'linked-spec': stage_fault(linked_spec),
+        'fifo-spec': stage_fault(fifo_spec),
+        'changed-spec-after-the-verdict': stage_fault(decided_with_changed_spec),
         'missing-ledger': stage_fault(lambda run: LEDGER.unlink()),
         'no-launch-record': stage_fault(drop_launch('c2-red')),
         'altered-ledger-record': stage_fault(altered_record),
@@ -761,6 +793,8 @@ CASES = {
         'filter-not-run': prepare_case(damage=filters),
         'nothing-ready': prepare_case(ready=()),
         'missing-manifest': prepare_case(damage=lambda run: (RUN / 'manifest.json').unlink()),
+        'missing-spec': prepare_case(damage=lambda run: (RUN / 'spec.md').unlink()),
+        'changed-spec': prepare_case(damage=changed_spec),
         'missing-ledger': prepare_case(damage=lambda run: LEDGER.unlink()),
         'altered-ledger-record': prepare_case(damage=altered_record),
         'bead-commits-out-of-order': prepare_case(accept=lambda run: None),
@@ -771,6 +805,8 @@ CASES = {
     'batch-verify': {
         'good-chain': verify_case(),
         'forged-green-record': verify_case(rewrite_ledger(unchanged_green)),
+        'changed-spec': verify_case(changed_spec),
+        'unfinished-comparison': verify_case(rewrite_ledger(unfinished_comparison)),
         'missing-stage': verify_case(rewrite_ledger(lambda run, rows: rows[:-1])),
         'empty-ledger': verify_case(rewrite_ledger(lambda run, rows: [])),
         'missing-ledger': verify_case(lambda run: LEDGER.unlink()),

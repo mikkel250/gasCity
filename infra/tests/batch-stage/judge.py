@@ -2,7 +2,8 @@
 
 It records each request in /tmp/judge-calls and answers as /tmp/judge-mode says:
 {"result": "pass" | "quality" | "infrastructure", "check": ..., "exit": N, "sleep": SECONDS,
- "change": {FIELD: VALUE}, "raw": TEXT}
+ "commands": VALUE, "change": {FIELD: VALUE}, "raw": TEXT}
+A green verdict has the commands of a complete comparison unless the mode names others.
 """
 import argparse
 import hashlib
@@ -17,6 +18,7 @@ EXIT = {'pass': 0, 'quality': 10, 'infrastructure': 3}
 parser = argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--git-dir', required=True)
 parser.add_argument('--plan', type=Path, required=True)
+parser.add_argument('--spec', type=Path, required=True)
 parser.add_argument('--bead', required=True)
 parser.add_argument('--stage', choices=('red', 'green'), required=True)
 parser.add_argument('--parent', required=True)
@@ -26,7 +28,7 @@ parser.add_argument('--seed', type=int, required=True)
 request = parser.parse_args()
 mode = json.loads(Path('/tmp/judge-mode').read_text())
 with Path('/tmp/judge-calls').open('a') as out:
-    out.write(json.dumps(dict(vars(request), plan=str(request.plan), pid=os.getpid(), sid=os.getsid(0),
+    out.write(json.dumps(dict(vars(request), plan=str(request.plan), spec=str(request.spec), pid=os.getpid(), sid=os.getsid(0),
                               environment=sorted(os.environ))) + '\n')
 
 
@@ -47,6 +49,10 @@ verdict = {'schema': 1, 'stage': request.stage, 'bead': request.bead, 'parent': 
            'plan_sha256': hashlib.sha256(request.plan.read_bytes()).hexdigest(), 'seconds': 0.0}
 if request.test_commit is not None:
     verdict['test_commit'] = request.test_commit
+if request.stage == 'green':
+    verdict['commands'] = {'set': 'stand-in', 'compared': 3, 'complete': True}
+if 'commands' in mode:
+    verdict['commands'] = mode['commands']
 if result != 'pass':
     verdict['detail'] = mode.get('detail', '')
 verdict.update(mode.get('change', {}))

@@ -140,14 +140,19 @@ cp "$scratch/dispatch" "$runs/$run/dispatch.json"
 label='the restored run'
 try 1 "Run $run: fail (workflow ff-$run)" wait "$run" --timeout 2s
 
-# Runs of one plan, by hand, so that the cases know their names. batch RUN TRIAL, as JSON.
+# Runs of one plan, by hand, so that the cases know their names. batch RUN TRIAL [BEADS [SPEC]], the trial as JSON.
+catalog=/opt/factory/planner/specs/catalog-batch-v1.md
 batch() {
+    local count=${3:-5} spec=${4:-$catalog}
     mkdir -p "$runs/$1/packs"
-    jq -nc --arg base "$base" '{base_commit: $base, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
+    cp "$spec" "$runs/$1/spec.md"
+    jq -nc --arg base "$base" --argjson count "$count" --arg spec "$(sha256sum "$spec" | cut -d ' ' -f 1)" \
+        '{base_commit: $base, spec_sha256: $spec, beads: [range(1; $count + 1) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
     : > "$runs/$1/ledger.jsonl"
-    jq --argjson trial "$2" --arg run "$1" --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" \
-        'del(.task) + {run: $run, kind: "batch", formula: "catalog-batch-5", beads: [range(1; 6) | "C\(.)"],
-            plan_sha256: $plan, trial: $trial}' \
+    jq --argjson trial "$2" --arg run "$1" --argjson count "$count" \
+        --arg plan "$(sha256sum "$runs/$1/plan.json" | cut -d ' ' -f 1)" \
+        'del(.task) + {run: $run, kind: "batch", formula: "catalog-batch-\($count)",
+            beads: [range(1; $count + 1) | "C\(.)"], plan_sha256: $plan, trial: $trial}' \
         "$runs/$run/manifest.json" > "$runs/$1/manifest.json"
 }
 batch run-First1 null
@@ -160,13 +165,24 @@ repeat='Change the plan, or repeat it on purpose with prepare --plan FILE --tria
 try 1 "was already launched by run-First1. $repeat" launch run-Third1
 undispatched run-Third1
 second=(launch run-Second1)
-plan=$runs/run-Second1/plan.json manifest=$runs/run-Second1/manifest.json
+plan=$runs/run-Second1/plan.json manifest=$runs/run-Second1/manifest.json spec=$runs/run-Second1/spec.md
 not_missing=1 spoilt "$plan" 1 'stored plan is missing or changed since prepare' "${second[@]}"
+not_missing=1 spoilt "$spec" 1 'stored spec is missing or changed since prepare' "${second[@]}"
+# Prepare writes one in every batch, so a run without it is damaged or was prepared by an older image.
+mv "$spec" "$scratch/kept"
+label='no spec'
+try 1 'lacks something that prepare writes spec.md' "${second[@]}"
+mv "$scratch/kept" "$spec"
+undispatched run-Second1
 spoilt "$runs/run-Second1/ledger.jsonl" 1 'run-Second1 may have been launched' "${second[@]}"
 during 'a batch manifest removed during the launch' "$manifest" "rm '$manifest'" \
     'the manifest changed during the launch' run-Second1
 during 'a plan edited during the launch' "$plan" "echo >> '$plan'" \
     'stored plan is missing or changed since prepare' run-Second1
+during 'a spec edited during the launch' "$spec" "echo >> '$spec'" \
+    'stored spec is missing or changed since prepare' run-Second1
+during 'a spec removed during the launch' "$spec" "rm '$spec'" \
+    'stored spec is missing or changed since prepare' run-Second1
 # A trial repeats a launched plan, but does not pass over a damaged run.
 spoilt "$runs/run-First1/manifest.json" 1 'run-First1 may have been launched' "${second[@]}"
 cp "$runs/run-First1/manifest.json" "$scratch/manifest"
@@ -203,6 +219,30 @@ undispatched run-Second1
 cp "$scratch/manifest" "$runs/run-Second1/manifest.json"
 label='a trial with a reason'
 try 0 'Workflow bead: ff-run-Second1' "${second[@]}"
+# The same record must still hold after the launch. These come before verify looks at how the workflow ended.
+spoilt "$plan" 3 'stored plan is missing or changed since launch' verify run-Second1
+for command in 'verify run-Second1' 'wait run-Second1 --timeout 2s'; do
+    read -ra words <<<"$command"
+    spoilt "$spec" 3 'stored spec is missing or changed since launch' "${words[@]}"
+    cp -p "$spec" "$scratch/before"
+    echo >> "$spec"
+    label="$command with one byte more in the spec"
+    try 3 'spec.md does not match the spec_sha256 of the plan' "${words[@]}"
+    mv -f "$scratch/before" "$spec"
+done
+label='the restored second run'
+try 1 'workflow has not passed' verify run-Second1
+# Formulas exist for 1 to 8 beads. Catalog still has 5 to 8, and the judge would refuse every commit of a shorter plan.
+printf -- '- **R1.** Another program.\n' > "$scratch/other-spec"
+for count in 1 2 3 4; do
+    batch "run-Short$count" null "$count"
+    label="a Catalog plan of $count beads"
+    try 1 "a Catalog plan has 5 to 8 beads, and the manifest names catalog-batch-$count" launch "run-Short$count"
+    undispatched "run-Short$count"
+    batch "run-Other$count" null "$count" "$scratch/other-spec"
+    label="another plan of $count beads"
+    try 0 "Workflow bead: ff-run-Other$count" launch "run-Other$count"
+done
 label='a run without a trial after two launches'
 try 1 'was already launched by run-First1, run-Second1.' launch run-Third1
 undispatched run-Third1
@@ -212,6 +252,9 @@ prepare=(prepare --plan /plan.json --trial again)
 spoilt "$runs/run-First1/manifest.json" 1 'could not tell whether this plan was launched before' "${prepare[@]}"
 label='prepare of a trial beside the restored run'
 try 0 run- "${prepare[@]}"
+prepared=$runs/$(<"$scratch/out")
+cmp -s "$prepared/spec.md" "$catalog" && [[ $(stat -c %a "$prepared/spec.md") == 444 ]] ||
+    problem "$label: spec.md is not a read-only copy of the Catalog spec"
 
 # prepare --plan reads the base without the attributes and filters of the repository, which workers can write: also
 # those that a live worker adds just after a listing of the config (see batch-stage/git).

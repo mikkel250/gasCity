@@ -44,6 +44,7 @@ verdict = dict(stage=args['--stage'], bead=args['--bead'], parent=args['--parent
                result='pass', check=args['--stage'] + ':pass', reason='pass')
 if '--test-commit' in args:
     verdict['test_commit'] = args['--test-commit']
+    verdict['commands'] = {'set': 'catalog-v1', 'compared': 248, 'complete': True}
 if args['--commit'] in mode.get('refuse', []):
     verdict.update(result='quality', check=args['--stage'] + ':tests', reason='a test failed')
 print(json.dumps(verdict))
@@ -51,7 +52,10 @@ sys.exit(0 if verdict['result'] == 'pass' else 10)
 '''
 BASE = '0' * 40
 BEADS = ['C1', 'C2', 'C3']
-PLAN = json.dumps({'schema': 2, 'base_commit': BASE, 'beads': [{'id': bead} for bead in BEADS]}).encode()
+# Only Catalog plans can be replayed.
+SPEC = ROOT / 'infra/planner/specs/catalog-batch-v1.md'
+PLAN = json.dumps({'schema': 2, 'base_commit': BASE, 'spec_sha256': hashlib.sha256(SPEC.read_bytes()).hexdigest(),
+                   'beads': [{'id': bead} for bead in BEADS]}).encode()
 PLAN_SHA256 = hashlib.sha256(PLAN).hexdigest()
 PROFILE = 'composer-pilot-v2'
 SOURCE, REPLAY = 'run-source', 'run-replay'
@@ -92,6 +96,7 @@ class Case(unittest.TestCase):
         self.batch.JUDGE = self.root / 'judge.py'
         self.batch.JUDGE.write_text(JUDGE)
         self.batch.GIT_DIR = self.root / 'git'
+        self.batch.CATALOG_SPEC = SPEC
         self.judge()
         # The source run accepted C1 and the tests of C2, then failed C2 green twice.
         self.c1_red, self.c1_green, self.c2_red = sha('c1 red'), sha('c1 green'), sha('c2 red')
@@ -121,6 +126,7 @@ class Case(unittest.TestCase):
         directory = self.runs / name
         (directory / 'packs').mkdir(parents=True, exist_ok=True)
         (directory / 'plan.json').write_bytes(PLAN)
+        (directory / 'spec.md').write_bytes(SPEC.read_bytes())
         (directory / 'manifest.json').write_text(json.dumps({
             'schema': 1, 'kind': 'batch', 'run': name, 'base': BASE, 'beads': beads, 'plan_sha256': PLAN_SHA256,
             'profile': PROFILE, 'config_sha256': config, 'trial': None, **manifest}))
@@ -151,7 +157,8 @@ class Case(unittest.TestCase):
         run.append('judging', **origin, commit=commit, seed=7, at='2026-12-27T10:00:00Z')
         run.append('verdict', **origin, commit=commit, seed=7, reason='stand-in', detail='',
                    check=f'{stage}:pass' if result == 'pass' else f'{stage}:scope',
-                   started_at='2026-12-27T10:00:00Z', ended_at='2026-12-27T10:01:00Z', **{'class': result}, **fields)
+                   started_at='2026-12-27T10:00:00Z', ended_at='2026-12-27T10:01:00Z', **{'class': result}, **fields,
+                   **({'commands': {'set': 'catalog-v1', 'compared': 248, 'complete': True}} if stage == 'green' else {}))
 
     def ledger(self, name):
         return [json.loads(line) for line in (self.runs / name / 'ledger.jsonl').read_text().splitlines()]
@@ -250,8 +257,9 @@ class ReplaySource(Case):
     def test_reruns_the_judging_rules_on_every_commit_up_to_the_tests(self):
         copy = self.copy()
         self.answer('replay', self.runs, self.c2_red, copy)
-        # Judged against the copy the replay run will use, not a second read of the source run's file.
-        common = {'--git-dir': str(self.batch.GIT_DIR), '--plan': str(copy), '--seed': '7'}
+        # Judged against the copy the replay run will use, not a second read of the source run's file, and against the
+        # installed spec, which no worker can change.
+        common = {'--git-dir': str(self.batch.GIT_DIR), '--plan': str(copy), '--spec': str(SPEC), '--seed': '7'}
         self.assertEqual(self.judged(), [
             {**common, '--bead': 'C1', '--stage': 'red', '--parent': BASE, '--commit': self.c1_red},
             {**common, '--bead': 'C1', '--stage': 'green', '--parent': BASE, '--commit': self.c1_green,
@@ -280,6 +288,35 @@ class ReplaySource(Case):
         self.assertEqual(status, 3)
         self.assertIn(f'the judging rules no longer accept, in {SOURCE}: C2 red (red:tests: a test failed)', err)
         self.assertNotIn('rerun prepare', err)
+
+    def use_spec(self, name, spec):
+        """Have this run, its plan and its records speak of another spec."""
+        directory = self.runs / name
+        rows = self.ledger(name)
+        plan = json.dumps({**json.loads(PLAN), 'spec_sha256': hashlib.sha256(spec).hexdigest()}).encode()
+        digest = hashlib.sha256(plan).hexdigest()
+        (directory / 'spec.md').write_bytes(spec)
+        (directory / 'plan.json').write_bytes(plan)
+        manifest = json.loads((directory / 'manifest.json').read_text())
+        (directory / 'manifest.json').write_text(json.dumps({**manifest, 'plan_sha256': digest}))
+        if (directory / 'dispatch.json').exists():
+            self.dispatch(name)
+        self.edit_ledger(name, lambda _: [{**row, 'plan_sha256': digest} for row in rows])
+
+    def test_only_a_catalog_run_can_be_replayed(self):
+        self.use_spec(SOURCE, SPEC.read_bytes())  # Control: the same edit with the same spec.
+        self.answer('replay', self.runs, self.c2_red, self.copy())
+        calls = len(self.judged())
+        self.use_spec(SOURCE, b'- **R1.** Another program.\n')
+        copy = self.copy()
+        self.refused(f'{SOURCE}: its spec is not the Catalog spec, and only a Catalog run can be replayed',
+                     'replay', self.runs, self.c2_red, copy)
+        self.assertEqual((copy.exists(), len(self.judged())), (False, calls))
+
+    def test_a_judge_that_did_not_compare_every_command_decides_nothing(self):
+        self.batch.JUDGE.write_text(JUDGE.replace("'complete': True", "'complete': False"))
+        self.refused(f'the judge could not decide, rerun prepare, in {SOURCE}: C1 green (infra:judge-output',
+                     'replay', self.runs, self.c2_red, self.copy())
 
     def test_refuses_a_source_ledger_with_records_of_a_run_its_manifest_does_not_name(self):
         """The source's own tests still pass the chain's rules, so only this check sees it."""
@@ -525,7 +562,8 @@ class ReplayRun(Case):
         result = self.answer('verify', self.directory)
         self.assertEqual((result['kind'], result['commit']), ('replay', self.c2_green))
         self.assertEqual(self.judged(), [{
-            '--git-dir': str(self.batch.GIT_DIR), '--plan': str(self.directory / 'plan.json'), '--bead': 'C2',
+            '--git-dir': str(self.batch.GIT_DIR), '--plan': str(self.directory / 'plan.json'),
+            '--spec': str(self.directory / 'spec.md'), '--bead': 'C2',
             '--stage': 'green', '--parent': self.c1_green, '--test-commit': self.c2_red, '--commit': self.c2_green,
             '--seed': '7'}])
         record, = (json.loads(path.read_text()) for path in self.directory.glob('verify-*.json'))
@@ -775,6 +813,13 @@ class RunDirectory(Case):
         self.blocks('plan.json does not match the manifest plan_sha256')
         plan.write_bytes(PLAN)
         self.assertEqual(self.launched(), [SOURCE])
+
+    def test_refuses_a_replay_of_another_program(self):
+        """Prepare makes none. This one was rewritten as a whole since."""
+        ReplaySource.use_spec(self, REPLAY, SPEC.read_bytes())
+        self.assertEqual(self.launched(), [SOURCE])
+        ReplaySource.use_spec(self, REPLAY, b'- **R1.** Another program.\n')
+        self.blocks('only a Catalog run can be replayed')
 
     def test_only_a_manifest_with_a_replay_excuses_a_ledger_with_records(self):
         path = self.directory / 'manifest.json'
