@@ -184,6 +184,7 @@ class BatchRun:
         self.identity = {'run': RUN.name, 'profile': 'canary', 'config_sha256': 'c' * 64,
                          'plan_sha256': hashlib.sha256(plan).hexdigest()}
         self.beads = list(BEADS)
+        self.consumes = {bead['id']: bead['consumes'] for bead in json.loads(plan)['beads']}
         (RUN / 'manifest.json').write_text(json.dumps(
             {'schema': 1, 'kind': 'batch', 'base': self.repo.base, 'beads': self.beads, **self.identity}))
         ledger.create(LEDGER)
@@ -288,17 +289,21 @@ class BatchRun:
         self.ran = commands_run()
         answer = done.stdout  # The guard compares these bytes, so a missing newline or a space is another answer.
         if done.returncode == 1 and not answer:
+            if ledger.content(LEDGER) != before:
+                return 'inconsistent prepare: it refused and changed the ledger, which could spend a launch'
             failed = [row for path in (RUN / 'stage.log', STATE / 'stage.log') for row in log_rows(path)
                       if row['event'] == 'prepare-failed']
             if len(failed) == 1:
                 return normalized(f"refused {failed[0]['check']}: {failed[0]['reason']}")
-        elif done.returncode == 0 and answer in (b'decline\n', b'limit\n'):
-            return answer.decode().rstrip('\n')
-        elif done.returncode == 0 and answer == b'run\n':
+        elif done.returncode == 0 and answer in (b'run\n', b'decline\n', b'limit\n'):
             try:
                 added = self.added_records(before)
             except (OSError, ValueError) as error:
                 return f'inconsistent prepare: {type(error).__name__}: {error}'
+            if answer != b'run\n':
+                if any(row['type'] == 'launch' for row in added):
+                    return f'inconsistent prepare: {answer!r} with a launch on record'
+                return answer.decode().rstrip('\n')
             start, red, _ = self.repo.chain[bead]
             parent, tree = start if stage == 'red' else red, RUN / bead / stage
             if (tree.is_dir() and git('rev-parse', 'HEAD', cwd=tree) == parent
@@ -323,6 +328,11 @@ class BatchRun:
             if [pack[key] for key in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')] != [
                     RUN.name, bead, role, parent, self.identity['plan_sha256']]:
                 return 'it is for another launch'
+            shown = [(item['from'], item['package'], text) for item in pack['interfaces']['available']
+                     for text in (item['declaration'], item.get('planned_declaration'))]
+            for item in self.consumes[bead]:
+                if (item['from'], item['package'], item['declaration']) not in shown:
+                    return f'it does not show {item["declaration"]!r} of {item["from"]}'
             for item in pack['interfaces']['available']:
                 if item['declaration'] not in blob(parent, item['path']).decode():
                     return f'{item["path"]} of its parent commit does not have {item["declaration"]!r}'
@@ -671,10 +681,11 @@ def filters(run):
 
 
 def ran_nothing(run, outcome):
-    # Which commands run depends on Git's file timestamps, so the outcome does not name them.
-    if outcome == ACCEPTED and run.ran:
+    # A refusal can follow a command that ran, such as a fetch that failed. Which commands run depends on Git's file
+    # timestamps, so the outcome does not name them.
+    if run.ran:
         print(f'repository ran: {run.ran}', file=sys.stderr)
-        return 'accepted, and the repository ran its own commands'
+        return f'{outcome}, and the repository ran its own commands'
     return outcome
 
 
@@ -838,6 +849,7 @@ CASES = {
         'protected-path': green('C2', plus('go.mod', b'module example.invalid/other\n\ngo 1.27\n')),
         'test-rewritten-before-implementation': green('C2', on=edited_test_commit),
         'failing-test': green('C2', broken_reader),
+        'variable-for-a-function': green('C2', rewrite('batch.go', 'func readRecords(', 'var readRecords = func(')),
         'skip-after-red': skipping_green,
         'init-exit-zero': green('C5', hijacked_main('os.Exit(0)')),
         'forged-test-events': green('C5', hijacked_main(printed_frames())),

@@ -119,11 +119,11 @@ def attempt(bead, stage, iteration, **extra):
 
 
 @contextmanager
-def seat(launch, role='pilot-test-author'):
+def seat(launch, role='pilot-test-author', **fields):
     """Hold the seat as the guard does while it calls prepare or runs a worker."""
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        put_marker(INFLIGHT, incident(id=launch, role=role))
+        put_marker(INFLIGHT, incident(id=launch, role=role, **fields))
         try:
             yield
         finally:
@@ -924,7 +924,7 @@ def context_packs(base):
         fault = events('prepare-failed')[failed]
         assert fault['check'] == check and reason in fault['reason'], (name, fault)
         assert ledger() == records and before == (green.read_bytes() if green.is_file() else None), name
-        assert not list(Path('/tmp').glob('batch-pack-*')) and not list(packs.glob('.pack-*')), name
+        assert not list(Path('/tmp').glob('batch-pack-*')) and not list(packs.glob('.new-*')), name
 
     drift = 'commit packs: interface_drift: C1: package "." does not declare function "f"'
     for name, mode, check, reason in (
@@ -945,7 +945,26 @@ def context_packs(base):
     limit, = re.findall(r'within (\d+) seconds', events('prepare-failed')[-1]['reason'])
     assert int(limit) <= module.PREPARE_LIMIT - 3 and monotonic() - started < module.PREPARE_LIMIT, limit
     assert gone(pack_calls()[-1]['pid'])
+    # Its time counts from the guard's deadline, not from its own start: here a claim took most of it.
+    with seat(launch_id := str(uuid4()), 'pilot-implementer', deadline=monotonic() + 9):
+        subprocess.run([STAGE, 'prepare', 'pilot-implementer', launch_id], capture_output=True, timeout=60)
+    limit, = re.findall(r'within (\d+) seconds', events('prepare-failed')[-1]['reason'])
+    assert int(limit) <= 6, limit
+    # Stopped while it renders, as the guard stops a launch: its scratch directory stays, until the next launch.
+    cleared()
+    count = len(pack_calls())
+    with seat(launch_id := str(uuid4()), 'pilot-implementer'):
+        stopped = subprocess.Popen([STAGE, 'prepare', 'pilot-implementer', launch_id], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        wait(lambda: len(pack_calls()) > count)
+        os.killpg(stopped.pid, signal.SIGTERM)
+        stopped.communicate(timeout=30)
+        wait(lambda: gone(pack_calls()[-1]['pid']))
+    left, = Path('/tmp').glob('batch-pack-*')
     PACK_MODE.unlink()
+    (left / 'link').symlink_to(RUN)
+    cleared()
+    assert prepare('pilot-implementer')[0] == 'run\n' and not list(Path('/tmp').glob('batch-pack-*')) and RUN.is_dir()
     # A directory in the place of a pack, and packs that are not a directory here.
     green.unlink()
     green.mkdir()

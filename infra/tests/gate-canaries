@@ -224,6 +224,9 @@ def batch_cases():
         Case('batch-green', 'test-rewritten-before-implementation',
              'green:lineage: expected exactly one commit on the accepted test commit {commit}', 'F6'),
         Case('batch-green', 'failing-test', broken_reader),
+        # The next bead's pack could not show it, and its launch would stop the run.
+        Case('batch-green', 'variable-for-a-function',
+             'green:produces: a planned declaration is missing or has another type or kind'),
         Case('batch-green', 'skip-after-red', 'green:test-skipped: skipped: TestCatalogC2', 'F2'),
         Case('batch-green', 'init-exit-zero', 'green:test-not-run: not exactly one run and one pass event: '
              'TestCatalogC1, TestCatalogC2, TestCatalogC3, TestCatalogC4, TestCatalogC5, TestRun', 'F2'),
@@ -274,14 +277,15 @@ def batch_cases():
         Case('batch-prepare', 'changed-spec', f'refused infra:spec: {other_spec}'),
         Case('batch-prepare', 'missing-ledger', f'refused infra:ledger: {no_ledger}'),
         Case('batch-prepare', 'altered-ledger-record', f'refused infra:ledger: {altered}'),
-        # An accepted launch also has a pack whose bytes, hash and parent commit agree with its record.
+        # An accepted launch also has a pack whose bytes, hash and parent commit agree with its record, and that shows
+        # every declaration its bead consumes.
         Case('batch-prepare', 'good-implementer', ACCEPTED),
         Case('batch-prepare', 'good-with-interfaces', ACCEPTED),
         Case('batch-prepare', 'interface-drift', 'refused infra:interface-drift: the renderer exited 3: commit packs: '
              "interface_drift: C3: package '.' does not declare func 'readRecords' in a file that workers build, "
              "but C2 was to produce 'func readRecords(input io.Reader) ([]string, error)'"),
         Case('batch-prepare', 'fetch-not-run', 'refused infra:pack: the renderer exited 2: commit packs: '
-             'not enough values to unpack (expected 3, got 2)', 'F7'),
+             "invalid_base: cannot read 'main.go' from the base commit", 'F7'),
         Case('batch-prepare', 'planted-build-cache', ACCEPTED),
         Case('batch-prepare', 'planted-pack-links', ACCEPTED),
         Case('batch-prepare', 'linked-packs-directory', 'refused infra:pack: cannot write the pack: '

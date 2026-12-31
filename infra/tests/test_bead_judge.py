@@ -2015,7 +2015,7 @@ class Stockroom(JudgeCase):
                     missing.setdefault(task, set()).update(packages.declares(item['package'], planned)[1])
         # D2's reference is older than its plan and has these under other names, so no judge ever accepted it for that plan.
         self.assertEqual({task: names for task, names in missing.items() if names}, {'D2': {'ParsePacks', 'Event.WrittenQty'}})
-        self.assertGreater(len(missing), 5)
+        self.assertEqual(len(missing), 5, 'the tasks whose plans name a declaration')
 
     def test_undeclared_command_change_is_refused(self):
         start = '\tcmd, err := parseArgs(args)\n'

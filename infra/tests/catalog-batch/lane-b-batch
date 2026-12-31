@@ -184,7 +184,7 @@ def profile_archive(wall_time):
 
 
 def build_inputs(work, dependencies):
-    """Everything a case mounts read-only: the programs under test, reference changes, packs and the formula."""
+    """Everything a case mounts read-only: the programs under test, reference changes and the formula."""
     # A copy, so an edit in the checkout cannot change or unmount a program under a running case.
     for name in ('experimental/cursor-guard', 'pilot-workflow/batch-stage', 'tests/catalog-batch/lane-b-worker',
                  'tests/catalog-batch/lane-b-judge', 'tests/catalog-batch/lane-b-git'):
@@ -206,8 +206,6 @@ def build_inputs(work, dependencies):
         shutil.copytree(source, work / 'solutions' / bead / 'green')
     stockroom_solutions(work / 'stockroom')
     planner = ROOT / 'infra/planner'
-    command(sys.executable, str(planner / 'render_packs.py'), '--checkout', str(ROOT / 'pilot'), '--spec', str(SPEC),
-            '--output', str(work / 'packs'), str(PLAN))
     with tempfile.TemporaryDirectory() as checkout:
         packs = json.loads(command(sys.executable, str(planner / 'preflight.py'), '--checkout', checkout,
                                    str(planner / 'catalog-batch.json')))
@@ -312,7 +310,6 @@ class Rehearsal:
             (self.dependencies / 'mdurl', '/usr/local/lib/python3.11/dist-packages/mdurl'),
             (self.work / 'lane-b-worker', '/opt/cursor-agent/cursor-agent'),
             (self.work / 'solutions', '/rehearsal/solutions'),
-            (self.work / 'packs', '/rehearsal/packs'),
             (self.work / f'formula-{beads}.toml', '/rehearsal/formula.toml'),
         ]
         if slow_judge:
@@ -331,7 +328,6 @@ class Rehearsal:
             mkdir -p "$run" /tmp/lane-b
             cp /opt/factory/planner/catalog-batch-v2.json "$run/plan.json"
             cp /opt/factory/planner/specs/catalog-batch-v1.md "$run/spec.md"
-            cp -r /rehearsal/packs "$run/packs"
             : > "$run/ledger.jsonl"
             base=$(jq -er .base_commit "$run/plan.json")
             test "$(git -C /factory/pilot rev-parse "$base^{commit}")" = "$base"

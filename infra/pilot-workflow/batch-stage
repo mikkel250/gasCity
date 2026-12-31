@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -157,17 +158,22 @@ def sync_dir(path):
         os.close(fd)
 
 
-def write_file(path, data):
-    """Replace path with data, durably. A reader sees the old or the new bytes."""
-    tmp = path.with_name(path.name + '.tmp')
+def write_file(path, data, mode=0o600):
+    """Replace path with data, durably. A reader sees the old or the new bytes.
+
+    A worker may have left anything under a name it knows, such as a link to the ledger. So the bytes go to a new
+    file with a random name, and a rename puts them in place without opening what is there.
+    """
+    fd, staged = tempfile.mkstemp(prefix='.new-', dir=path.parent)
     try:
-        with tmp.open('wb') as out:
+        with open(fd, 'wb') as out:
             out.write(data)
+            os.fchmod(fd, mode)
             out.flush()
-            os.fsync(out.fileno())
-        tmp.replace(path)
+            os.fsync(fd)
+        os.replace(staged, path)
     except OSError:
-        tmp.unlink(missing_ok=True)
+        Path(staged).unlink(missing_ok=True)
         raise
     sync_dir(path.parent)
 
@@ -844,6 +850,9 @@ def render_pack(run, bead, stage, parent, retry, seconds):
     The renderer gets a home, build cache and temporary directory that no worker has seen. In the shared ones a
     worker could leave a program that Go would run instead of the renderer's parser.
     """
+    # A launch that was stopped while it rendered left its own, of about 50 MB. The seat lock allows one at a time.
+    for stale in Path(tempfile.gettempdir()).glob('batch-pack-*'):
+        shutil.rmtree(stale, ignore_errors=True)
     with tempfile.TemporaryDirectory(prefix='batch-pack-', ignore_cleanup_errors=True) as scratch:
         output, previous = Path(scratch, 'pack.json'), Path(scratch, 'previous.json')
         argv = ['/usr/bin/python3', '-I', '-c', RENDER, '--run-mode', '--repo', REPO, '--commit', parent, '--bead', bead,
@@ -874,10 +883,8 @@ def render_pack(run, bead, stage, parent, retry, seconds):
 def publish_pack(run, bead, stage, data):
     """Put the pack where the bead tells its worker to look. Return its SHA-256, for the launch record.
 
-    An earlier worker may have left anything under a name it knows, such as a link to the ledger. So the bytes go to
-    a new file with a random name, and a rename puts them in place without opening what is there. No worker is alive
-    under the seat lock to change them before the launch. The worker can change its own copy later, and a retry
-    replaces it, so each launch also leaves a copy that is named by its hash.
+    No worker is alive under the seat lock to change it before the launch. The worker can change its own copy later,
+    and a retry replaces it, so each launch also leaves a copy that is named by its hash.
     """
     packs, digest = run.directory / 'packs', hashlib.sha256(data).hexdigest()
     try:
@@ -885,18 +892,7 @@ def publish_pack(run, bead, stage, data):
         if packs.is_symlink():
             raise OSError(errno.ELOOP, 'a link, not a directory', str(packs))
         for name in (f'{digest}.json', f'{bead}.{PACK_ROLE[stage]}.json'):
-            fd, staged = tempfile.mkstemp(prefix='.pack-', dir=packs)
-            try:
-                with open(fd, 'wb') as out:
-                    out.write(data)
-                    os.fchmod(fd, 0o444)
-                    out.flush()
-                    os.fsync(fd)
-                os.replace(staged, packs / name)
-            except OSError:
-                Path(staged).unlink(missing_ok=True)
-                raise
-        sync_dir(packs)
+            write_file(packs / name, data, 0o444)
     except OSError as exc:
         raise Infrastructure('infra:pack', f'cannot write the pack: {exc}') from None
     return digest
