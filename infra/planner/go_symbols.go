@@ -20,8 +20,8 @@ type request struct {
 	Declaration string
 	// Sources asks for the place in Path of every declaration, imports aside.
 	Sources bool
-	// Print asks for the kind of Declaration and for its text in the layout of Go's own printer. Printing
-	// nested code can take far longer than parsing it, so the caller limits the length.
+	// Print asks for the text of Declaration in the layout of Go's own printer. Printing nested code can
+	// take far longer than parsing it, so the caller limits the length.
 	Print bool
 }
 
@@ -233,8 +233,10 @@ func inspect(req request) result {
 	if req.Sources {
 		found.Sources = sources(files, file)
 	}
-	if req.Print {
+	if req.Path == "" {
 		found.Kind = declarationKind(file.Decls[0])
+	}
+	if req.Print {
 		if found.Printed, err = printed(file.Decls[0]); err != nil {
 			return result{Error: err.Error()}
 		}

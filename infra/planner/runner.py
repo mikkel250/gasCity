@@ -140,10 +140,11 @@ def export_commit(repo, commit, target):
     offset = 0
     for path, mode, blob in entries:
         end = blobs.index(b'\n', offset)
-        name, kind, size = blobs[offset:end].decode('ascii').split(' ')
-        if name != blob or kind != 'blob':
+        # Of a missing object Git writes only the ID and that it is missing.
+        fields = blobs[offset:end].decode('ascii').split(' ')
+        if len(fields) != 3 or fields[:2] != [blob, 'blob']:
             raise Refused('invalid_base', f'cannot read {path!r} from the base commit')
-        offset = end + 1 + int(size) + 1
+        offset = end + 1 + int(fields[2]) + 1
         destination = target / path
         try:
             destination.parent.mkdir(parents=True, exist_ok=True)
