@@ -90,11 +90,25 @@ func TestHelp(t *testing.T) {
 }
 EOF
 git -C "$dir/tests" commit -qam test
+# A killed gate leaves its scratch directory. The next gate removes it once no gate can still be using it, and nothing
+# else: not a file, a link, a longer or shorter name, or the directory that it searches.
+tmp=/tmp/gascity-pilot-check-tmpdir01
+mkdir -p "$tmp"/{gascity-pilot-check-{killed01,running1,logs,killed01-logs},pilot-check-killed01}
+touch "$tmp/gascity-pilot-check-file0001"
+ln -s "$tmp/gascity-pilot-check-logs" "$tmp/gascity-pilot-check-link0001"
+touch -h -d '2 hours ago' "$tmp"/{gascity-pilot-check-{killed01,logs,killed01-logs,file0001,link0001},pilot-check-killed01} "$tmp"
+entries() { find "$tmp" -mindepth 1 -maxdepth 1 ! -name "${1:-}" -printf '%f\n' | sort; }
+kept=$(entries gascity-pilot-check-killed01)
+export TMPDIR=$tmp
 (cd "$dir/tests" && "$gates/check-red") > "$scratch/red.log" 2>&1 || { cat "$scratch/red.log" >&2; exit 1; }
 sed -i '/if len(args) != 1 {/i\	if len(args) == 1 \&\& args[0] == "--help" { fmt.Fprintln(out, "usage: catalog-check CODE"); return 0 }' \
     "$dir/implementation/main.go"
 git -C "$dir/implementation" commit -qam implementation
 (cd "$dir/implementation" && "$gates/check-green") > "$scratch/green.log" 2>&1 || { cat "$scratch/green.log" >&2; exit 1; }
+unset TMPDIR
+[[ $(entries) == "$kept" ]] || problem "the gates left or removed the wrong scratch directories: $(entries)"
+rm -rf "$tmp"
+[[ ! -e ~/.cache/go-build ]] || problem 'a gate used the build cache that workers can write'
 good=$(git -C "$dir/implementation" rev-parse HEAD)
 evidence() { (cd "$dir/artifacts" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum); }
 
@@ -127,6 +141,17 @@ rechecks=("$dir"/green-recheck-*/green.json)
 [[ ${#rechecks[@]} == 2 && -f ${rechecks[0]} ]] &&
     jq -es --arg commit "$good" 'all(.[]; .result == "pass" and .commit == $commit)' "${rechecks[@]}" >/dev/null ||
     problem 'good run: review and wait did not each record a passing rerun of their own'
+
+# A rerun that gives no verdict says so, and why. It does not blame the commit.
+export GOTMPDIR=/nonexistent
+for action in review wait; do
+    expect 'Go fails in the rerun' "$action" 3 \
+        "green recheck of $run: no verdict, because the approved base fails too: Go test suite failed"
+    ! grep -q 'green gate rejected' "$scratch/out" "$scratch/err" || problem "Go fails in the rerun: $action blamed the commit"
+done
+unset GOTMPDIR
+grep -q /nonexistent "$dir"/green-recheck-*/green-base.log || problem 'the rerun kept no output of the approved base'
+accepted 'Go works again'
 
 # The diff that review prints is Git's own, whatever diff command the repository names.
 git -C "$repo" config diff.external "$scratch/bin/external"
@@ -236,12 +261,12 @@ children() { [[ -e /tmp/hung-child && -e /tmp/detached-child ]]; }
 program 'time.Sleep(time.Hour)'
 # The scratch directory of the recheck, which holds the gate's own.
 recheck_scratch() { find /tmp -mindepth 1 -maxdepth 1 -name 'pilot-recheck-*'; }
-export PILOT_RECHECK_LIMIT=20
+export PILOT_RECHECK_LIMIT=40 # The gate first compiles with an empty cache.
 for action in review wait; do
     SECONDS=0
-    expect 'a program that never ends' "$action" 3 'the green recheck gave no answer: check did not finish within 20 seconds' \
+    expect 'a program that never ends' "$action" 3 'the green recheck gave no answer: check did not finish within 40 seconds' \
         "green gate rejected implementation worktree for $run"
-    ((SECONDS >= 20 && SECONDS < 60)) || problem "a program that never ends: $action took ${SECONDS}s; the limit is 20s"
+    ((SECONDS >= 40 && SECONDS < 80)) || problem "a program that never ends: $action took ${SECONDS}s; the limit is 40s"
     children || problem "a program that never ends: $action was stopped before it ran the program"
     rm -f /tmp/{hung,detached}-child
     left=$(running)

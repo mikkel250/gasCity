@@ -203,6 +203,36 @@ class JudgeTests(unittest.TestCase):
                 self.assertEqual(canaries.main(argv), 2)
 
 
+class SingleBeadGateTests(unittest.TestCase):
+    """The canaries read exit status, result and reason apart, so no refusal can pass for "no verdict"."""
+
+    def outcome(self, status, result, reason):
+        with tempfile.TemporaryDirectory() as scratch:
+            run = object.__new__(image_cases.PilotRun)
+            run.dir, run.base = Path(scratch), 'a' * 40
+            run.tests = run.implementation = run.dir
+            run.artifacts.mkdir()
+            gate, record = run.dir / 'gate', json.dumps({'stage': 'green', 'result': result, 'reason': reason})
+            gate.write_text(f"#!/bin/sh\necho '{record}' > artifacts/green.json\n"
+                            f"echo 'pilot green: {reason}' >&2\nexit {status}\n")
+            gate.chmod(0o755)
+            run.gates = {'check-green': str(gate)}
+            with mock.patch.object(image_cases, 'command', return_value='a' * 40):
+                return run.gate('green')
+
+    def test_exit_status_result_and_reason_must_all_match(self):
+        want = canaries.no_verdict('the approved base fails too: Go test suite failed')
+        case = Case('check-green', 'go-fails', want)
+        self.assertEqual(canaries.problem(case, self.outcome(*want)), '')
+        self.assertEqual(self.outcome(1, 'fail', want[2]), want[2])
+        for status, result, reason in ((1, 'fail', want[2]), (1, 'fail', f'infrastructure: {want[2]}'),
+                                       (1, 'fail', str(want)), (1, 'infrastructure', want[2]),
+                                       (3, 'fail', want[2]), (3, 'infrastructure', 'another reason')):
+            with self.subTest(status=status, result=result, reason=reason):
+                # A shell word in single quotes cannot hold one.
+                self.assertTrue(canaries.problem(case, self.outcome(status, result, reason.replace("'", ''))))
+
+
 class TableTests(unittest.TestCase):
     def test_every_written_case_is_listed_once(self):
         listed = [(case.gate, case.name) for case in ALL_CASES if not case.test and case.gate != 'installed-check']
@@ -222,8 +252,15 @@ class TableTests(unittest.TestCase):
     def test_only_f1_and_its_side_effect_differ_on_the_old_check(self):
         old, new = canaries.image_cases(True), canaries.image_cases(False)
         changed = [(a.name, bool(a.today), bool(b.today)) for a, b in zip(old, new, strict=True) if a != b]
-        self.assertEqual(changed, [('matches-checkout', True, False), ('no-test-added', False, False),
-                                   ('baseline-skip-inserted', True, False), ('testmain-inserted', True, False)])
+        self.assertEqual([name for name, was_open, _ in changed if was_open],
+                         ['matches-checkout', 'baseline-skip-inserted', 'testmain-inserted', 'planted-build-cache',
+                          'planted-build-cache', 'repository-in-tmp', 'planted-repository-in-tmp'])
+        self.assertEqual([name for name, was_open, _ in changed if not was_open],
+                         ['no-test-added', 'go-fails', 'go-fails-after-a-passing-test',
+                          'go-fails-after-a-wrong-failure', 'no-room-for-the-base', 'test-log-is-a-directory',
+                          'go-fails', 'go-fails-at-the-build', 'build-cannot-write', 'go-fails-at-a-probe',
+                          'test-log-is-a-directory', 'error-log-is-read-only', 'repository-in-tmp-wrong-alias'])
+        self.assertFalse(any(still_open for _, _, still_open in changed))
 
     def test_only_known_images_are_excused_at_completion(self):
         def still_open(verification):

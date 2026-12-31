@@ -141,7 +141,7 @@ verify_completion() {
 # log in its own directory: the original evidence must survive, and must name the same commit.
 # A batch has no green.json; verify reruns its judging rules instead.
 verify_green_gate() {
-    local worktree=$dir/implementation recheck head commit status=0
+    local worktree=$dir/implementation recheck reason head commit status=0
     [[ -e $worktree/.git ]] || die "missing implementation worktree for $id"
     # The gate opens this one itself, and would follow a link or wait for a FIFO.
     evidence artifacts/red.json >/dev/null || die "no readable red record for $id"
@@ -150,7 +150,14 @@ verify_green_gate() {
     # with us, so it needs our own process ID as its parent.
     (cd "$worktree" && exec python3 -I "$tools/pilot-batch" recheck "$recheck" "$recheck_limit" "$$") >&2 &
     wait "$!" || status=$?
-    [[ $status == 0 ]] || die "green gate rejected implementation worktree for $id"
+    if [[ $status != 0 ]]; then
+        # Its own record tells a gate without a verdict from one that refused the commit. The status does not: it is
+        # also 3 when the gate never finished.
+        reason=$(evidence "${recheck##*/}/green.json" 2>/dev/null |
+            jq -er 'select(.result == "infrastructure") | .reason | strings') || reason=
+        [[ -z $reason ]] || die "green recheck of $id: $reason"
+        die "green gate rejected implementation worktree for $id"
+    fi
     head=$(git -C "$worktree" rev-parse HEAD) || die "could not read implementation worktree HEAD for $id"
     commit=$(evidence "${recheck##*/}/green.json" | jq -er 'select(.result == "pass") | .commit') ||
         die "green gate did not record a passing commit for $id"

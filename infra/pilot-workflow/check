@@ -1,15 +1,19 @@
 #!/bin/bash
 set -euo pipefail
 
-fail() {
+refuse() {
+    local result=$1 status=$2
+    shift 2
     printf 'pilot %s: %s\n' "$stage" "$*" >&2
     if [[ -n ${artifacts:-} && -d $artifacts ]]; then
-        jq -n --arg stage "$stage" --arg reason "$*" --arg bead "${GC_BEAD_ID:-}" \
-            '{stage: $stage, result: "fail", reason: $reason, bead: $bead}' > "$artifacts/$stage.json.tmp" &&
+        jq -n --arg stage "$stage" --arg result "$result" --arg reason "$*" --arg bead "${GC_BEAD_ID:-}" \
+            '{stage: $stage, result: $result, reason: $reason, bead: $bead}' > "$artifacts/$stage.json.tmp" &&
             mv -f -- "$artifacts/$stage.json.tmp" "$artifacts/$stage.json"
     fi
-    exit 1
+    exit "$status"
 }
+
+fail() { refuse fail 1 "$@"; }
 
 stage=${1:?red or green required}
 case "$stage" in
@@ -30,8 +34,46 @@ artifacts=${2-$run/artifacts}
 
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
 export PATH="/usr/local/go/bin:$PATH"
-scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+# A gate that was killed left its own, with its build cache. None runs for an hour.
+find "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 -type d -user "$(id -u)" -name 'gascity-pilot-check-????????' \
+    -mmin +60 -exec rm -rf -- {} + || true
+new_scratch() { mktemp -d -t gascity-pilot-check-XXXXXXXX; }
+scratch=$(new_scratch)
+control=
+# A failed clean-up must not turn "no verdict" into a failed commit, nor may it end in a pass.
+trap 'status=$?; rm -rf -- "$scratch" ${control:+"$control"} || exit "$((status ? status : 1))"' EXIT
+# Workers can write to the shared build cache. Go would run a program, or link a package, that one of them left there.
+export GOCACHE="$scratch/go-cache"
+gate_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+no_verdict() { refuse infrastructure 3 "no verdict, because $*"; }
+
+# Go's output goes to these files. If they can't be written, that is not the commit's fault.
+start_logs() {
+    { : > "$artifacts/$stage-test.jsonl" && : > "$artifacts/$stage-test.stderr"; } ||
+        no_verdict "the gate cannot write its test logs"
+}
+
+# The control takes the steps that the gate took, so that it needs as much room.
+control_passes() {
+    local -x GOCACHE="$control/go-cache"
+    { [[ $stage == green ]] || (cd "$control" && go build -o flat-test "$gate_dir/flat-test.go"); } &&
+        go -C "$control/source" test -count=1 ./... &&
+        go -C "$control/source" build -buildvcs=false -o "$control/catalog-check" .
+}
+
+# Refuse the commit after a step that needs Go or the disk. If the approved base does not pass its own tests and build
+# here either, there is no verdict. The commit's own code may have run by now, so the control gets a directory that it
+# could not know of.
+reject() {
+    local log="$artifacts/$stage-base.log"
+    rm -rf -- "$GOCACHE" || true # Room for the control's.
+    { control=$(new_scratch) && mkdir "$control/source" &&
+        git archive "$base" | tar -xf - -C "$control/source"; } > "$log" 2>&1 ||
+        no_verdict "the approved base could not be prepared for comparison: $*"
+    control_passes >> "$log" 2>&1 || no_verdict "the approved base fails too: $*"
+    fail "$@"
+}
 
 validate_tree() {
     local dir=$1 suffix=$2 dirt other
@@ -89,19 +131,19 @@ if [[ $stage == red ]]; then
     git cat-file blob "$base:main_test.go" > "$scratch/base-test"
     cmp -s -n "$(wc -c < "$scratch/base-test")" "$scratch/base-test" "$scratch/source/main_test.go" ||
         fail "append the new test after the unchanged baseline main_test.go"
-    gate_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    start_logs
     (cd "$scratch" && go run "$gate_dir/flat-test.go" base-test source/main_test.go "$test_name") ||
-        fail "appended test failed structure validation"
+        reject "appended test failed structure validation"
     result=0
     (cd "$scratch/source" && go test -json -count=1 ./...) >"$artifacts/red-test.jsonl" 2>"$artifacts/red-test.stderr" || result=$?
-    [[ $result == 1 ]] || fail "expected the new test to fail, not exit $result"
+    [[ $result == 1 ]] || reject "expected the new test to fail, not exit $result"
     jq -es --arg name "$test_name" --arg marker "$marker" '
         any(.[]; .Test == $name and .Action == "output" and
             (.Output | contains($marker))) and
         (all(.[]; ((.Test // "") | startswith($name + "/") | not))) and
         ([.[] | select(.Action == "fail" and .Test != null) | .Test] == [$name]) and
         (all(.[]; .Action != "build-fail"))
-    ' "$artifacts/red-test.jsonl" >/dev/null || fail "red did not fail for the expected assertion only"
+    ' "$artifacts/red-test.jsonl" >/dev/null || reject "red did not fail for the expected assertion only"
 
     validate_tree "$run/implementation" implementation
     worker=$(git -C "$run/implementation" rev-parse HEAD)
@@ -115,10 +157,11 @@ red=$(jq -er 'select(.result == "pass") | .commit | select(test("^[a-f0-9]{40}$"
     fail "missing passing red gate"
 validate_change "$red" "$commit" main.go
 snapshot "$commit"
+start_logs
 go -C "$scratch/source" test -json -count=1 ./... \
-    >"$artifacts/green-test.jsonl" 2>"$artifacts/green-test.stderr" || fail "Go test suite failed"
-go -C "$scratch/source" build -o "$scratch/catalog-check" . \
-    2>>"$artifacts/green-test.stderr" || fail "CLI build failed"
+    >"$artifacts/green-test.jsonl" 2>"$artifacts/green-test.stderr" || reject "Go test suite failed"
+go -C "$scratch/source" build -buildvcs=false -o "$scratch/catalog-check" . \
+    2>>"$artifacts/green-test.stderr" || reject "CLI build failed"
 
 probe() {
     local code=$1 stdout=$2 stderr=$3 actual=0
@@ -127,7 +170,7 @@ probe() {
     [[ $actual == "$code" ]] &&
         cmp -s "$scratch/out" <(printf '%s' "$stdout") &&
         cmp -s "$scratch/err" <(printf '%s' "$stderr") ||
-        fail "independent CLI check $((case_number + 1)) failed"
+        reject "independent CLI check $((case_number + 1)) failed"
     ((case_number+=1))
 }
 

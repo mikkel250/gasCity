@@ -52,7 +52,7 @@ BATCH_TIMEOUT = 3 * IMAGE_TIMEOUT  # Each batch verdict builds and tests the pro
 BATCH_PROGRAMS = {'pilot-workflow/batch-stage': 'infra/pilot-workflow/batch-stage',
                   'pilot-workflow/pilot-batch': 'infra/pilot-profile/v2/pilot-batch',
                   'pilot-gates/assets/pilot/check-batch': 'infra/pilot-profile/v2/assets/pilot/check-batch'}
-# The gates of one-bead pilots. They get no further hardening, so their open cases stay open.
+# The gates of one-bead pilots. Their rules get no further hardening, so their open cases stay open.
 SINGLE_BEAD_GATES = frozenset(('installed-check', 'check-red', 'check-green', 'completion'))
 RECEIPTS = Path.home() / '.local/state/gascity/gate-canaries'
 # The check in the current factory image, older than the reviewed one (audit F1).
@@ -69,7 +69,7 @@ UNBOUND_VERIFICATIONS = (OLD_VERIFICATION, '0ea9ebd379980417ad9140d1c744d79fb19e
 class Case:
     gate: str
     name: str
-    want: str  # The right outcome: ACCEPTED or the gate's exact reason.
+    want: str | tuple  # The right outcome: ACCEPTED, the gate's exact reason or no_verdict().
     audit: str = ''
     today: str = ''  # Set only while open: the wrong outcome that still reproduces.
     test: str = ''  # An existing host test that asserts `want` itself, exactly.
@@ -83,6 +83,12 @@ class Case:
         return bool(self.today) and self.gate in SINGLE_BEAD_GATES
 
 
+def no_verdict(reason):
+    """What check-red or check-green reports without a verdict: exit status, result and reason. A refusal is only a
+    reason, so it never matches this, whatever the reason says."""
+    return 3, 'infrastructure', f'no verdict, because {reason}'
+
+
 def image_cases(old_check):
     """Cases for the gates in the image. The older check differs only where marked."""
     def older(reason):
@@ -92,6 +98,11 @@ def image_cases(old_check):
     prefix = 'append the new test after the unchanged baseline main_test.go'
     weak_test = 'the test must pass on a correct program and fail its assertion on wrong ones'
     not_run = 'a required test was skipped or did not run'
+    no_logs = no_verdict('the gate cannot write its test logs')
+
+    def base_fails(reason):
+        return no_verdict(f'the approved base fails too: {reason}')
+
     return [
         Case('installed-check', 'matches-checkout', ACCEPTED, 'F1', older('differs: check, flat-test.go')),
 
@@ -116,6 +127,19 @@ def image_cases(old_check):
         Case('check-red', 'stateful-golden', red_scope, 'F3'),
         Case('check-red', 'testmain-new-file', red_scope, 'F3'),
         Case('check-red', 'hook-not-run', ACCEPTED, 'F7', 'accepted, and the repository hook ran'),
+        # Workers can write to the shared Go build cache. This test has a second one beside it.
+        Case('check-red', 'planted-build-cache', 'appended test failed structure validation', 'F1', older(ACCEPTED)),
+        Case('check-red', 'go-fails', older('red did not fail for the expected assertion only')
+             or base_fails('appended test failed structure validation')),
+        Case('check-red', 'go-fails-after-a-passing-test', older('expected the new test to fail, not exit 0')
+             or base_fails('expected the new test to fail, not exit 0')),
+        Case('check-red', 'go-fails-after-a-wrong-failure', older('red did not fail for the expected assertion only')
+             or base_fails('red did not fail for the expected assertion only')),
+        Case('check-red', 'no-room-for-the-base', older('expected the new test to fail, not exit 0') or no_verdict(
+            'the approved base could not be prepared for comparison: expected the new test to fail, not exit 0')),
+        Case('check-red', 'test-log-is-a-directory', older('red did not fail for the expected assertion only')
+             or no_logs),
+        Case('check-red', 'base-needs-the-same-room', 'expected the new test to fail, not exit 0'),
 
         Case('check-green', 'good-help', ACCEPTED),
         Case('check-green', 'good-quiet', ACCEPTED),
@@ -135,6 +159,23 @@ def image_cases(old_check):
         Case('check-green', 'hardcoded-codes', 'behavior changed outside the task', 'F8', ACCEPTED),
         Case('check-green', 'goflags-skip', not_run, 'F14', ACCEPTED),
         Case('check-green', 'unformatted-go', 'Go source is not formatted', 'F14', ACCEPTED),
+        Case('check-green', 'planted-build-cache', 'Go test suite failed', 'F1', older(ACCEPTED)),
+        Case('check-green', 'go-fails', older('Go test suite failed') or base_fails('Go test suite failed')),
+        Case('check-green', 'go-fails-at-the-build', older('CLI build failed') or base_fails('CLI build failed')),
+        Case('check-green', 'build-cannot-write', older('CLI build failed') or base_fails('CLI build failed')),
+        Case('check-green', 'go-fails-at-a-probe', older('independent CLI check 8 failed')
+             or base_fails('independent CLI check 8 failed')),
+        Case('check-green', 'test-log-is-a-directory', older('Go test suite failed') or no_logs),
+        Case('check-green', 'error-log-is-read-only', older('Go test suite failed') or no_logs),
+        # What a failing commit does, or finds, must not turn its failure into "no verdict".
+        Case('check-green', 'makes-a-base-directory', 'Go test suite failed'),
+        Case('check-green', 'locks-the-gate-cache', 'Go test suite failed'),
+        Case('check-green', 'base-needs-the-same-room', 'Go test suite failed'),
+        # go build asks Git about a repository that contains the source, and workers can make one in /tmp.
+        Case('check-green', 'repository-in-tmp', ACCEPTED, 'F1', older('CLI build failed')),
+        Case('check-green', 'repository-in-tmp-wrong-alias', older('CLI build failed')
+             or 'independent CLI check 3 failed'),
+        Case('check-green', 'planted-repository-in-tmp', 'independent CLI check 3 failed', 'F1', older(ACCEPTED)),
 
         Case('batch-rehearsal', 'good-pair', ACCEPTED),
         Case('batch-rehearsal', 'empty-commit', 'empty commit'),
@@ -481,7 +522,7 @@ def problem(case, outcome):
         return ''
     if outcome == NOT_RUN:
         return NOT_RUN
-    if case.today and outcome.startswith(('no verdict', 'host test failed', 'inconsistent')):
+    if case.today and str(outcome).startswith(('no verdict', 'host test failed', 'inconsistent')):
         return f'expected the known false pass {case.today!r}, got {outcome!r}'
     if case.today:
         return (f'{case.audit} no longer reproduces: got {outcome!r}, not {case.today!r}. '
@@ -575,7 +616,8 @@ def run_in_image(image, cases, stubs=None, batch=False):
         raise RuntimeError(records[0]['error'] if records and 'error' in records[0]
                            else f'the canary container exited {result.returncode}')
     details, *observed = records
-    outcomes = {(record['gate'], record['case']): record['outcome'] for record in observed}
+    outcomes = {(record['gate'], record['case']): tuple(outcome) if isinstance(outcome := record['outcome'], list)
+                else outcome for record in observed}
     if len(outcomes) != len(observed):
         raise RuntimeError('the canary container reported a case twice')
     return details, outcomes
