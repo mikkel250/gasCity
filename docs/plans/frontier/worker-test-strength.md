@@ -1,6 +1,6 @@
 # Stronger worker tests
 
-**Date:** December 30, 2026 · **Status:** U1 to U3 done. U4 is installed and its batches have run, but its blinded assessment of untested cases is still to do, before E0. U4's target that no test rejects correct code was missed in 1 of its 3 batches ([evidence](../../evidence/2026-12-30-auto-batches.md)). Revised after an Astra consult · **Base:** `a80722c` · **Charter:** §4.1, §8, §11.4, §13 Phase 2
+**Date:** December 30, 2026 · **Status:** U1 to U3 done. U4 is done, its blinded assessment included. U4's target that no test rejects correct code was missed in 1 of its 3 batches ([evidence](../../evidence/2026-12-30-auto-batches.md)). Revised after an Astra consult · **Base:** `a80722c` · **Charter:** §4.1, §8, §11.4, §13 Phase 2
 
 Run B passed every gate and failed the held-out oracle, because no test covered a rule its code broke ([evidence](../../evidence/2026-12-29-phase-1b-live-batches.md#why-run-b-failed)). This plan says why the tests were thin and what to change.
 
@@ -126,7 +126,7 @@ There were 274 mutants. 19 did not build, 218 were caught (5 of those by a crash
 |---|---|---|---|
 | Gates passed, oracle failed | 1 of 3 batches | 0 of 3 | 0 of 3 |
 | Survivors among mutants that built (U1) | 44 of 256 | 10 of 217 | 15 of 241 |
-| Distinct untested cases, noise removed | About 6 over three runs | To do before E0 | To do before E0 |
+| Distinct untested cases, noise removed | 7, 6 and 6 (blinded) | 4, 2 and 1 (blinded) | 5, 2 and 1 (blinded) |
 | Tests that reject the correct reference | 1 criterion in each run | **Target missed:** 1 criterion in G (B3.4). None in H or I | None |
 | Beads that ignore a function they `consume` | 1 in each run | None | None |
 | Batches stopped on a test or plan nobody could satisfy | 0 of 3 since #121. The 4 earlier stops had causes that are already fixed, so they are not the baseline | 0 of 3 | 0 of 3 |

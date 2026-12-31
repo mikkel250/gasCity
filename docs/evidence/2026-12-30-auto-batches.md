@@ -66,7 +66,7 @@ So one of the three U4 batches missed "no test rejects correct code". The diagno
 
 ## Mutant survivors
 
-From `infra/oracle/mutants.py` ([U1](../plans/frontier/worker-test-strength.md#u1-mutant-report-host-only-independent-of-the-rest)), with its reports in `host-notes/mutants/`. "Built" is the mutants made less those that didn't build. A crash or timeout is listed apart and is neither caught nor survived. Survivors were not checked against the specification. A to C are the [December 29 and 30 batches](2026-12-29-phase-1b-live-batches.md) on Luna, listed for U4's "before" figure.
+From `infra/oracle/mutants.py` ([U1](../plans/frontier/worker-test-strength.md#u1-mutant-report-host-only-independent-of-the-rest)), with its reports in `host-notes/mutants/`. "Built" is the mutants made less those that didn't build. A crash or timeout is listed apart and is neither caught nor survived. Survivors are judged in the [blinded assessment](#blinded-assessment). A to C are the [December 29 and 30 batches](2026-12-29-phase-1b-live-batches.md) on Luna, listed for U4's "before" figure.
 
 | Run | Made | Not built | Built | Caught | Crash or timeout | Survived | Survivors by bead |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -83,6 +83,27 @@ From `infra/oracle/mutants.py` ([U1](../plans/frontier/worker-test-strength.md#u
 A to C: 44 of 256 built mutants survived. D to F: 15 of 241. G to I: 10 of 217.
 
 In G no mutant of bead B1 built, so B1 is unjudged. Every report also names `validCatalogCode` as a function without a verdict.
+
+## Blinded assessment
+
+On December 31, Astra judged the survivors of all nine batches, in random order and without run names, dates, prompts or bead IDs. It read only the specification, the code, the tests and the survivor lists. "Distinct cases" are inputs whose result the specification fixes and that no test of the bead covered. Noise can't change such a result.
+
+| | A | B | C | D | E | F | G | H | I |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Survivors | 16 | 14 | 14 | 9 | 5 | 1 | 6 | 3 | 1 |
+| Noise | 0 | 0 | 5 | 2 | 2 | 0 | 1 | 0 | 0 |
+| **Distinct untested cases** | **7** | **6** | **6** | **5** | **2** | **1** | **4** | **2** | **1** |
+| Tests that demand too much | 1? | 1? | 3 | 0 | 0 | 1? | 3 | 0 | 1? |
+
+- **It found run B's known bug** (a CR removed from a final line without LF) by reading the code, without being told of it.
+- A later bead's test sometimes covers a counted case. Counts are per bead.
+- "?" marks a judgement the assessor was unsure of. Three of G's tests and three of C's demand more than the specification says; the diagnostic had flagged one test in each.
+- In every sample it could still name three fixed behaviors that no test covers, its limit per sample.
+- Run D's plan was hand-written.
+
+Fewer untested cases go with the newer batches, but they also differ in model, plan and image, and there are three batches in each group. This isn't evidence that the prompt rules caused the drop.
+
+The assessment and the key are in `host-notes/blind/assessment.md` and `host-notes/blind-key.json`.
 
 ## Quota and tokens
 
