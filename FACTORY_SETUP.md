@@ -13,13 +13,13 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 ## Current factory
 
-On the `desktop-linux` Docker context, project `gascity-factory-luna-v2` runs service `city` with the batch image and [`luna-pilot-v1`](profiles/luna-pilot-v1.json) on a normal Compose network. It was installed on December 29, 2026 on fresh volumes; only Cursor's `auth.json` was copied from the previous factory, volume to volume. The first accepted live batch, `run-cUl6bVFV`, ran on it and ended at an open pull request ([record](docs/evidence/2026-12-29-phase-1b-live-batches.md)).
+On the `desktop-linux` Docker context, project `gascity-factory-auto-v3` runs service `city` with the batch image and [`auto-pilot-v1`](profiles/auto-pilot-v1.json) on a normal Compose network. It was installed on December 30, 2026 on fresh volumes. A single-bead `help` pilot, `run-GD60CKVu`, and then three live batches passed on it ([record](docs/evidence/2026-12-30-auto-batches.md)).
 
-Both worker roles and the planner ask for `gpt-6-luna-medium` (GPT-6 Luna through Cursor), which draws on Cursor's third-party pool. Don't pool its results with those of another profile ([Luna batch image](PILOT_RUNBOOK.md#luna-batch-image)).
+Both worker roles and the planner ask for `auto`: Cursor picks the model for each call, so results name no model. Don't pool them with those of another profile ([Auto batch image](PILOT_RUNBOOK.md#auto-batch-image)). Auto is third in the [model order](AGENTS.md#model-runs-and-dispatch); both Cursor pools read 100% for these runs.
 
-Compose defaults to the local image ID `sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb`. It was built offline from commit `f639302` (no image input differs from `main` at `b720ab1`) on the pinned Option C image. `main` has since changed the test author's prompt ([#121](https://github.com/mikkel250/gasCity/pull/121)); that prompt is not in this image and needs a rebuilt, requalified one on fresh volumes. On the factory host it is tagged `gascity-factory-batch:luna-pilot-v1`. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
+Compose defaults to the local image ID `sha256:31f1bfc9c1b33d39e4044aa972587271b5a40dfc21798cb2a91ca49a458630c6`. It was built from commit `76c9a1e` on the pinned Option C image, and no image input differs from `main` at `c26fca8`. On the factory host it is tagged `gascity-factory-batch:auto-pilot-v1-u4`. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
 
-SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `b720ab1`:
+SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `76c9a1e`:
 
 | File | Source | SHA-256 |
 | --- | --- | --- |
@@ -33,6 +33,8 @@ All are stopped, with their volumes kept. To go back to one, follow [the batch i
 
 | Project | Profile | Image |
 | --- | --- | --- |
+| `gascity-factory-luna-v2` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) ([record](docs/evidence/2026-12-29-phase-1b-live-batches.md)) | `sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb` (`gascity-factory-batch:luna-pilot-v1`), built from `f639302`. It lacks [#121](https://github.com/mikkel250/gasCity/pull/121)'s test-author prompt and the later implementer prompt. For new Luna runs, build and qualify a new `--luna` image on fresh volumes |
+| `gascity-factory-auto-v2` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-30-auto-batches.md)) | `sha256:508244620f0f6f57dac1ce5c1e520a530194d3fdd429e82dddd7977ebe005681` (`gascity-factory-batch:auto-pilot-v1-auto-v2`) |
 | `gascity-factory-luna-v1` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) | `sha256:131534231038cf3ac0e1f2fda3f6b167b569591b4e44c5b61c36bba17d673ae5`; its workers can't find `go` in a login shell |
 | `gascity-factory-auto-v1` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-29-auto-factory-install.md)) | `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0` (`gascity-factory-batch:auto-pilot-v1`) |
 | `gascity-factory-clean-v1` | [`composer-pilot-v1`](profiles/composer-pilot-v1.json) | `sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9` (`gascity-factory-option-c:composer-pilot-v1`) |
@@ -46,12 +48,12 @@ Export from the factory host. `docker save` does not include live volumes or Cur
 ```sh
 (
   set -eu
-  recorded=sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb
+  recorded=sha256:31f1bfc9c1b33d39e4044aa972587271b5a40dfc21798cb2a91ca49a458630c6
   unset GASCITY_FACTORY_IMAGE COMPOSE_FILE
   image=$(docker compose --env-file /dev/null -f compose.yaml config --images)
   test "$image" = "$recorded" || { echo "compose.yaml does not pin $recorded" >&2; exit 1; }
-  docker image tag "$recorded" gascity-factory-batch:luna-pilot-v1
-  docker image save -o gascity-luna-image.tar gascity-factory-batch:luna-pilot-v1
+  docker image tag "$recorded" gascity-factory-batch:auto-pilot-v1-u4
+  docker image save -o gascity-auto-image.tar gascity-factory-batch:auto-pilot-v1-u4
 )
 ```
 
@@ -60,17 +62,17 @@ Transfer the archive privately to the new Linux ARM64 Docker host. From the chec
 ```sh
 (
   set -eu
-  recorded=sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb
+  recorded=sha256:31f1bfc9c1b33d39e4044aa972587271b5a40dfc21798cb2a91ca49a458630c6
   unset GASCITY_FACTORY_IMAGE COMPOSE_FILE
   image=$(docker compose --env-file /dev/null -f compose.yaml config --images)
   test "$image" = "$recorded" || { echo "compose.yaml does not pin $recorded" >&2; exit 1; }
-  docker image load -i gascity-luna-image.tar
-  loaded=$(docker image inspect --format '{{.Id}}' gascity-factory-batch:luna-pilot-v1)
+  docker image load -i gascity-auto-image.tar
+  loaded=$(docker image inspect --format '{{.Id}}' gascity-factory-batch:auto-pilot-v1-u4)
   test "$loaded" = "$recorded" || { echo "loaded image is $loaded, not $recorded" >&2; exit 1; }
 )
 ```
 
-A checkout alone cannot reproduce the qualified image. [`build-image.sh --luna`](PILOT_RUNBOOK.md#luna-batch-image) needs the pinned local Option C image as its parent ([build evidence](docs/evidence/suspended-profile-rollout/README.md)), and a rebuild from the same tree gets a different image ID, so it is a new candidate to qualify. A stock build or a passing stock rehearsal does not qualify a live image.
+A checkout alone cannot reproduce the qualified image. [`build-image.sh --auto`](PILOT_RUNBOOK.md#auto-batch-image) needs the pinned local Option C image as its parent ([build evidence](docs/evidence/suspended-profile-rollout/README.md)), and a rebuild from the same tree gets a different image ID, so it is a new candidate to qualify. A stock build or a passing stock rehearsal does not qualify a live image.
 
 ### Start and verify
 
@@ -98,7 +100,7 @@ docker compose exec -e NO_OPEN_BROWSER=1 city cursor-agent login
 docker compose exec city cursor-agent status
 ```
 
-Open the login URL printed by the CLI in your browser. The login lives in the container’s `city-home` volume; do not copy it from another host. Use included Cursor allowance only, per `AGENTS.md`. The current factory's profile asks for `gpt-6-luna-medium`; never change the profile inside a run or batch. The [README](README.md#connect-composer) has the Composer CLI probe and the Gas City-managed probe (which asks for `gpt-6-luna-medium` on this image). Each probe sends a real model request; neither is needed for infrastructure verification.
+Open the login URL printed by the CLI in your browser. The login lives in the container’s `city-home` volume; do not copy it from another host. Use included Cursor allowance only, per `AGENTS.md`. The current factory's profile asks for `auto`; never change the profile inside a run or batch. The [README](README.md#connect-composer) has the Composer CLI probe and the Gas City-managed probe (which asks for `auto` on this image). Each probe sends a real model request; neither is needed for infrastructure verification.
 
 ## Phase 1a acceptance
 
@@ -112,7 +114,7 @@ Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_PO
 
 - `city-data` holds `/factory/city` (live config and Beads data), `/factory/pilot` (the pilot’s Git repo and working tree), and `/factory/pilot-runs` (the workflow worktrees and artifacts). `city-home` holds `/home/factory` (supervisor registry, caches, and Cursor login). A restart preserves both. `docker compose stop` pauses the factory; `docker compose up -d --wait` resumes it. `docker compose down --volumes` deletes both volumes for the selected project, including pilot history and login.
 - `city/` and `pilot/` are image inputs, not live bind mounts. First boot seeds them into the volumes. Rebuilding the image does **not** overwrite the live copies. Record config changes in the source files for future boots and apply them separately to an existing city. Review the live copy first: it may have its own rig entries or operator edits.
-- For a template-only change, stage the changed files inside the container and replace only those files under `/factory/city/agents/<template>/` as `factory`. Install prompt files before config that references them. Reload with `docker compose exec -T -w /factory/city city gc reload`, then check `gc config show` and `gc doctor` in that directory. Reload can restart sessions whose config changed. Use `gc prime --strict <template>` to check the resolved prompt without starting a session. Do not copy the seed `city.toml` wholesale onto an existing city. On the current factory, the two workers' prompts come from [`infra/pilot-profile/v2/agents/`](infra/pilot-profile/v2/agents/). The city config and `agent.toml` files come from [`infra/pilot-profile/v2/auto/`](infra/pilot-profile/v2/auto/), but [`build-image.sh --luna`](infra/pilot-profile/v2/build-image.sh) rewrites their model to `gpt-6-luna-medium`. Take the rewritten files from `/opt/factory/city-template/` in a Luna image, never the source files in `auto/` or `city/agents/`: those ask for `auto` or `composer-2.5`, which the validator and `cursor-guard` refuse beside the Luna profile. Before resuming dispatch, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` in `/factory/city`.
+- For a template-only change, stage the changed files inside the container and replace only those files under `/factory/city/agents/<template>/` as `factory`. Install prompt files before config that references them. Reload with `docker compose exec -T -w /factory/city city gc reload`, then check `gc config show` and `gc doctor` in that directory. Reload can restart sessions whose config changed. Use `gc prime --strict <template>` to check the resolved prompt without starting a session. Do not copy the seed `city.toml` wholesale onto an existing city. On the current factory, the two workers' prompts come from [`infra/pilot-profile/v2/agents/`](infra/pilot-profile/v2/agents/). The city config and `agent.toml` files come from [`infra/pilot-profile/v2/auto/`](infra/pilot-profile/v2/auto/). Take them from there or from `/opt/factory/city-template/` in the image, never from `city/agents/`: those ask for `composer-2.5`, which the validator and `cursor-guard` refuse beside the Auto profile. Before resuming dispatch, run `python3 -I /opt/factory/pilot-workflow/validate-profile.py` in `/factory/city`.
 - To start fresh in the cloud, bring the source checkout, load the qualified image, and sign in again. To move the existing factory, follow the [backup and restore policy](docs/OPERATOR_POLICY.md). Cross-host restore has not been tested; treat backups as same-machine recovery until verified.
 
 ## What we learned and verified
@@ -130,7 +132,7 @@ Factory state is disposable. Follow [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_PO
 - The [comparison workload](PILOT_RUNBOOK.md#frozen-comparison-workload) uses the disposable catalog CLI, not a product repository. Prepare `whitespace`, `help`, and `quiet` independently from the pinned seed. On an existing city, run `pilot-run install-config` after rebuilding to install the additional `catalog-cli` formula; the original bare `prepare` still runs the whitespace exercise from `main`.
 - The first live `help` (`run-oF5PgGek`) and `quiet` (`run-F0EVhmfk`) runs used the same seed and configuration; each passed both gates on its first attempt and left `main` unchanged. The run IDs locate their manifests, accepted commits, and gate evidence on `city-data`.
 
-**Review fixes:** Docker build inputs now exclude `.env`, `.env.*` and `.config/cursor/` at any depth (a build-input rule, not a file in an image). The bootstrap and red-check fixes are installed with the current batch image; the previous factory's image lacks them. Fresh bootstrap preserves the frozen seed commit and verifies `.beads/config.yaml` is trackable after rig registration. `bash infra/tests/red-contract.sh` verifies the append-only, flat-test contract; `bash infra/tests/rehearse-pilot.sh gates` passed all five cases. The paired cook candidate also recovered the original `help` workflow `ff-1d3` across a synthetic quota failure and restart with the revised check and prompt (`bash infra/tests/rehearse-cursor-guard.sh quota command restart cook help`).
+**Review fixes:** Docker build inputs now exclude `.env`, `.env.*` and `.config/cursor/` at any depth (a build-input rule, not a file in an image). The bootstrap and red-check fixes are installed with the current batch image; the image of `gascity-factory-clean-v1` lacks them. Fresh bootstrap preserves the frozen seed commit and verifies `.beads/config.yaml` is trackable after rig registration. `bash infra/tests/red-contract.sh` verifies the append-only, flat-test contract; `bash infra/tests/rehearse-pilot.sh gates` passed all five cases. The paired cook candidate also recovered the original `help` workflow `ff-1d3` across a synthetic quota failure and restart with the revised check and prompt (`bash infra/tests/rehearse-cursor-guard.sh quota command restart cook help`).
 
 <a name="current-phase-1-blocker-provider-error-stopping"></a>
 

@@ -1,6 +1,6 @@
 # Stronger worker tests
 
-**Date:** December 30, 2026 · **Status:** U1 to U3 in progress, revised after an Astra consult · **Base:** `a80722c` · **Charter:** §4.1, §8, §11.4, §13 Phase 2
+**Date:** December 30, 2026 · **Status:** U1 to U3 done. U4 is installed and its batches have run, but its blinded assessment of untested cases is still to do, before E0. U4's target that no test rejects correct code was missed in 1 of its 3 batches ([evidence](../../evidence/2026-12-30-auto-batches.md)). Revised after an Astra consult · **Base:** `a80722c` · **Charter:** §4.1, §8, §11.4, §13 Phase 2
 
 Run B passed every gate and failed the held-out oracle, because no test covered a rule its code broke ([evidence](../../evidence/2026-12-29-phase-1b-live-batches.md#why-run-b-failed)). This plan says why the tests were thin and what to change.
 
@@ -34,7 +34,7 @@ These are three runs, and A and B shared a plan but only B was wrong. They show 
 - With C3.3 and B3.3 loosened to accept either outcome R5 allows, the tests catch 27, 27 and 25 of 32.
 - Each judge result comes from one run's code: A for the flag, write-error and CR faults, C for the other two. One planted fault stood for both write-error faults.
 - None of these faults is invisible to a per-bead test. Each needed one more criterion, or a corrected one.
-- The test author's prompt caused none of them. The installed image predates [#121](https://github.com/mikkel250/gasCity/pull/121)'s change to that prompt, so its effect is unmeasured.
+- The test author's prompt caused none of them. The image of runs A to C predates [#121](https://github.com/mikkel250/gasCity/pull/121)'s change to that prompt, so those runs don't measure it.
 
 ### 1.2 Why run B's code was wrong
 
@@ -122,17 +122,19 @@ There were 274 mutants. 19 did not build, 218 were caught (5 of those by a crash
 
 ## 4. Measuring before and after
 
-| Measure | Before (runs A, B, C) | After |
-|---|---|---|
-| Gates passed, oracle failed | 1 of 3 batches | Count per batch |
-| Survivors among mutants that built | 37 of 255 | Rerun with U1, same operators for both |
-| Distinct untested cases, noise removed | About 6 over three runs | Judged by someone who doesn't know which prompt was used |
-| Tests that reject the correct reference | 1 criterion in each run | Target: none |
-| Beads that ignore a function they `consume` | 1 in each run | Target: none |
-| Batches stopped on a test or plan nobody could satisfy | 0 of 4 since #121 (runs A to D). The 4 earlier stops had causes that are already fixed, so they are not the baseline | 0 |
-| Public faults caught | 25, 25, 23 of 32 | Regression only |
+| Measure | Before (runs A, B, C) | After: U4 (G, H, I) | Apart: D, E, F (no U3 line) |
+|---|---|---|---|
+| Gates passed, oracle failed | 1 of 3 batches | 0 of 3 | 0 of 3 |
+| Survivors among mutants that built (U1) | 44 of 256 | 10 of 217 | 15 of 241 |
+| Distinct untested cases, noise removed | About 6 over three runs | To do before E0 | To do before E0 |
+| Tests that reject the correct reference | 1 criterion in each run | **Target missed:** 1 criterion in G (B3.4). None in H or I | None |
+| Beads that ignore a function they `consume` | 1 in each run | None | None |
+| Batches stopped on a test or plan nobody could satisfy | 0 of 3 since #121. The 4 earlier stops had causes that are already fixed, so they are not the baseline | 0 of 3 | 0 of 3 |
+| Public faults caught (regression check only) | 25, 25, 23 of 32, all lower bounds (27, 27, 25 with C3.3 and B3.3 loosened) | 27, 29, 27 of 32. G's is a lower bound | 27, 28, 29 of 32 |
 
-1. **Recompute "before" with U1.** My figures came from a throwaway script, and U1's operators may differ slightly.
+Measured on December 30 on `auto-pilot-v1` ([evidence](../../evidence/2026-12-30-auto-batches.md)). Runs A to C used `luna-pilot-v1`, so the columns differ in model as well as prompts, and the table doesn't show which change caused what. Survivors were not triaged. In G no mutant of bead B1 built, so B1 is unjudged.
+
+1. **Recompute "before" with U1.** Done. Section 1.3's figures came from a throwaway script with slightly different operators (37 of 255); the table uses U1's.
 2. **Catalog:** three batches with live planner plans on the new image. The hand-written v3 plan already contains the fix, so it can't show whether the prompt works.
 3. **`stockroom`:** run U1 on every E0 candidate, which costs no extra model quota. Also run the worker tests against the 59 public `wrong/*.patch` solutions wherever they compile together.
 
@@ -161,4 +163,5 @@ A pass mark would refuse correct beads that score below run B's 82%, and a retry
 1. **Tool (host):** charter §11.4 suggests Gremlins. I propose a small Go program instead: it needs no download or pinning, and it can mutate each bead's own commit. If the reviewer prefers Gremlins, U1's contract stays the same.
 2. **Planner samples (December 30, on Auto):** the merged wording gave four accepted Catalog plans out of four, each on the first answer and each citing R3 again for `runBatch`. It blocked D10, whose R2 and R5 conflict, in three runs of three, as `main`'s prompt did. Two earlier wordings failed: one produced criteria needing an `os.Stdin` that fails partway, and one planned D10 instead of blocking it, twice in two runs. Rerun D10 after any change to the blocking rules.
 3. **First batch on a U2 plan (`run-PmdRLyms`, Auto):** 10 of 10 stages on the first attempt, oracle 24 of 24, 28 of 32 public faults caught, and no test rejected correct code. It used an earlier wording and an image without U3, and it is one run.
-4. **Unproven:** whether Luna follows the U2 rules without writing criteria that no code can pass. Only live plans will show that.
+4. **The open-result rule did not hold every time.** Batch G's plan (made during [#130](https://github.com/mikkel250/gasCity/pull/130)'s planner checks) has B3.4, which demands output for the records before a read error. R5 leaves that open. It is the same fault as C3.3 and B3.3 in runs A to C. The batch passed, because the workers' code did what the test asked. Whether to change the wording or check for this another way is not decided.
+5. **Unproven:** whether Luna follows the U2 rules without writing criteria that no code can pass. The U4 batches ran on Auto, so they don't show it.
