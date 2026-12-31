@@ -401,7 +401,7 @@ class Case(unittest.TestCase):
         for number, (bead, stage, iteration, check, *launches) in enumerate(attempts, 1):
             origin = {'bead': bead, 'stage': stage, 'iteration': iteration, 'parent': parent, 'attempt': f'ff-a{number}'}
             launches = launches[0] if launches else 1
-            records += [{'type': 'launch', **origin, 'n': n} for n in range(1, launches + 1)]
+            records += [{'type': 'launch', **origin, 'n': n, 'pack_sha256': '5' * 64} for n in range(1, launches + 1)]
             times = '1 launch' if launches == 1 else f'{launches} launches'
             if check is None:
                 lines.append(f'{bead} {stage} attempt {iteration}: no verdict, {times}')

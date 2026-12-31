@@ -72,6 +72,12 @@ pack = subprocess.run(['git', f'--git-dir={repo}', 'pack-objects', '--stdout', '
 draft = json.loads((dev / 'D1/plan.json').read_text())
 draft['beads'][0]['criteria'][0]['requirements'] = ['R99']
 (out / 'preflight-plan.json').write_text(json.dumps(draft))
+# Plans without a pack for every worker: one with a pack over 32 KiB, and one with a question instead of beads.
+draft = json.loads((dev / 'D1/plan.json').read_text())
+draft['beads'][0]['keep'] = [f'{number:03}' + 'x' * 500 for number in range(70)]
+(out / 'large-plan.json').write_text(json.dumps(draft))
+plan('blocked', status='blocked', beads=[], questions=[
+    {'requirements': ['R1'], 'question': 'Which SKUs count?', 'choices': ['All of them.']}])
 (out / 'byte-spec.md').write_bytes((dev / 'D1/spec.md').read_bytes() + b'\n')
 
 # D1's reference solution: the files its one bead may change, and the test S1 wrote for it.
@@ -202,6 +208,10 @@ refuse 'a plan that fails preflight' 'the plan did not pass preflight; nothing w
     --plan /seeds/preflight-plan.json --spec /seeds/D1-spec.md --seed /seeds/D1.bundle
 refuse 'a seed with an executable file' 'the judge does not take it as a base: input:base: file-mode' \
     --plan /seeds/executable-plan.json --spec /seeds/D1-spec.md --seed /seeds/executable.bundle
+refuse 'a plan with a pack over the limit' 'context pack exceeds 32 KiB' \
+    --plan /seeds/large-plan.json --spec /seeds/D1-spec.md --seed /seeds/D1.bundle
+refuse 'a plan without beads' 'the plan has no beads to run; nothing was prepared' \
+    --plan /seeds/blocked-plan.json --spec /seeds/D1-spec.md --seed /seeds/D1.bundle
 NO_FORMULA=1 refuse 'a city without the formula' 'no protected formula catalog-batch-1 for 1 beads' "${good[@]}"
 
 # A seed is uploaded to a directory .seed-* beside the runs. upload TASK sets uploaded, and arguments for prepare.
@@ -284,7 +294,7 @@ prepared() {
         > "$scratch/out" 2> "$scratch/err" || problem "$label was not prepared: $(tail -n 3 "$scratch/err")"
     run=$(<"$scratch/out")
     directory=$runs/$run
-    [[ $(ls -A "$directory" | LC_ALL=C sort | tr '\n' ' ') == 'ledger.jsonl manifest.json packs plan.json spec.md ' ]] ||
+    [[ $(ls -A "$directory" | LC_ALL=C sort | tr '\n' ' ') == 'ledger.jsonl manifest.json plan.json spec.md ' ]] ||
         problem "$label: unexpected files: $(ls -A "$directory")"
     cmp -s "$directory/spec.md" "/seeds/$1-spec.md" && cmp -s "$directory/plan.json" "/seeds/$1-plan.json" &&
         [[ $(stat -c %a "$directory/spec.md" "$directory/plan.json" | tr '\n' ' ') == '444 444 ' ]] ||
@@ -294,7 +304,6 @@ prepared() {
         .run == $run and .kind == "batch" and .formula == $formula and .beads == $beads and .plan_sha256 == $hash and
         .base == $plan[0].base_commit and .trial == null and (has("replay") or has("spec_sha256") | not)' \
         "$directory/manifest.json" >/dev/null || problem "$label: unexpected manifest: $(<"$directory/manifest.json")"
-    [[ $(ls "$directory/packs" | wc -l) -eq $((2 * $(jq length <<<"$3"))) ]] || problem "$label: not two packs for each bead"
 }
 LC_ALL=C sort "$scratch/unseeded" > "$scratch/before"
 git -C "$repo" for-each-ref > "$scratch/refs"
@@ -366,9 +375,10 @@ cmp -s "$runs/$(<"$scratch/out")/spec.md" "$catalog" || problem 'the Catalog run
 [[ $(jq -r .formula "$runs/$(<"$scratch/out")/manifest.json") == catalog-batch-6 ]] || problem 'not the Catalog formula'
 [[ $(<"$runs/seed.claim") == "$base" ]] || problem 'a Catalog prepare changed the claim'
 
-# D1's reference solution through the installed stage code, judge and verify. Only Gas City is a stand-in.
+# D1's reference solution through the installed stage code, renderer, judge and verify. Only Gas City and the guard,
+# whose seat is held here, are stand-ins. The first test commit has a file too many, so the test author gets a retry.
 python3 -I - "$tools/batch-stage" "$runs/$first" <<'PY' || problem 'the gate did not accept the reference solution of D1'
-import importlib.machinery, importlib.util, json, os, pathlib, shutil, subprocess, sys
+import fcntl, hashlib, importlib.machinery, importlib.util, json, os, pathlib, shutil, subprocess, sys, time, uuid
 sys.dont_write_bytecode = True
 loader = importlib.machinery.SourceFileLoader('batch_stage', sys.argv[1])
 stage = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
@@ -376,26 +386,62 @@ loader.exec_module(stage)
 directory = pathlib.Path(sys.argv[2])
 stage.GC = '/fixture-gc'
 stage.STATE.mkdir(parents=True, exist_ok=True)
+ROLES = {'red': 'pilot-test-author', 'green': 'pilot-implementer'}
+
+def prepare(name, attempt, iteration):
+    """What the guard does for one launch, up to the start of the worker. Returns the launch record and the pack."""
+    pathlib.Path('/tmp/gc-state.json').write_text(json.dumps({'ready': [attempt], 'beads': {attempt: {
+        'status': 'open', 'metadata': {'gc.routed_to': ROLES[name], 'gc.iteration': str(iteration),
+                                       'gc.work_dir': f'{directory}/B1/{name}'}}}}))
+    launch = str(uuid.uuid4())
+    with open(stage.STATE / 'lock', 'a') as seat:
+        fcntl.flock(seat, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stage.INFLIGHT.mkdir()
+        (stage.INFLIGHT / 'incident.json').write_text(json.dumps({
+            'id': launch, 'class': 'reservation', 'incarnation': stage.incarnation(), 'reaped_all': False,
+            'deadline': time.monotonic() + stage.PREPARE_LIMIT}))
+        assert stage.prepare(ROLES[name], launch) == 'run'
+        shutil.rmtree(stage.INFLIGHT)
+    record = run.records()[-1]
+    data = (directory / f'packs/B1.{stage.PACK_ROLE[name]}.json').read_bytes()
+    assert (record['type'], record['launch'], record['pack_sha256']) == (
+        'launch', launch, hashlib.sha256(data).hexdigest()), record
+    log = (directory / 'stage.log').read_text().splitlines()
+    print('prepared', name, iteration, json.loads(log[-1]), len(data), 'bytes', file=sys.stderr)
+    return record, json.loads(data)
+
 run = stage.Run(directory)
 run.load()
-parent = run.base
-for name in ('red', 'green'):
-    attempt = f'ff-{name}'
-    pathlib.Path('/tmp/gc-state.json').write_text(json.dumps(
-        {'ready': [], 'beads': {attempt: {'status': 'closed', 'metadata': {}}}}))
-    (directory / 'B1').mkdir(exist_ok=True)
-    stage.fresh_tree(run, 'B1', name, parent, 'test')
-    run.append('launch', bead='B1', stage=name, attempt=attempt, iteration=1, parent=parent)
+parent, (test,) = run.base, json.loads((directory / 'plan.json').read_text())['beads'][0]['test_files']
+packs = []
+for name, iteration in (('red', 1), ('red', 2), ('green', 1)):
+    attempt = f'ff-{name}-{iteration}'
+    record, pack = prepare(name, attempt, iteration)
+    packs.append((record, pack))
+    assert record['parent'] == pack['parent_commit'] == parent and pack['run_id'] == run.name, pack
     tree = directory / 'B1' / name
     shutil.copytree(f'/seeds/solution/{name}', tree, dirs_exist_ok=True)
+    if (name, iteration) == ('red', 1):
+        (tree / 'extra.go').write_text('package main\n')
     subprocess.run(['sh', '-ec', 'git add --all && git commit -qm "Change the balance command"'], cwd=tree, check=True)
     os.chdir(tree)
-    os.environ.update(GC_BEAD_ID=attempt, GC_ITERATION='1')
+    os.environ.update(GC_BEAD_ID=attempt, GC_ITERATION=str(iteration))
     status = stage.Gate(os.getppid()).judge_once()
     verdict = run.records()[-1]
     print(name, status, verdict['check'], verdict['reason'], verdict.get('commands'), file=sys.stderr)
-    assert status == 0
-    parent = verdict['commit']
+    assert (status, verdict['check']) == ((1, 'red:scope') if 'extra.go' in os.listdir(tree) else (0, f'{name}:pass'))
+    if not status:
+        parent = verdict['commit']
+(_, first), (_, retry), (_, implementer) = packs
+assert 'previous_attempt' not in first and retry['previous_attempt']['check'] == 'red:scope', retry
+assert {**first, 'previous_attempt': retry['previous_attempt']} == retry and 'extra.go' in str(retry['previous_attempt'])
+assert implementer['excerpts'][0]['path'] == test and 'previous_attempt' not in implementer
+assert implementer['excerpts'][0]['text'] == pathlib.Path(f'/seeds/solution/red/{test}').read_text()
+# Every launch still has its own pack, named by its hash.
+hashes = [record['pack_sha256'] for record, _ in packs]
+assert len(set(hashes)) == 3
+for digest in hashes:
+    assert hashlib.sha256((directory / f'packs/{digest}.json').read_bytes()).hexdigest() == digest
 assert verdict['commands'] == {'set': 'stockroom-v1', 'compared': 44, 'complete': True}
 PY
 pilot-run verify "$first" > "$scratch/out" 2> "$scratch/err" || problem "verify: $(tail -n 3 "$scratch/err")"
@@ -404,6 +450,9 @@ jq -e --arg base "$base" '(keys == ["base", "commits", "config_sha256", "plan_sh
     problem "not the approved chain: $(<"$scratch/out")"
 jq -e '.ok and (.results | map(.commands)) == [null, {set: "stockroom-v1", compared: 44, complete: true}]' \
     "$runs/$first"/verify-*.json >/dev/null || problem 'the verify file does not say what was compared'
+jq -e --slurpfile ledger "$runs/$first/ledger.jsonl" '.packs == ($ledger | map(select(.type == "launch") |
+    {bead, stage, iteration, attempt, pack_sha256})) and (.packs | length) == 3' \
+    "$runs/$first"/verify-*.json >/dev/null || problem 'the verify file does not have the hash of every pack'
 # A run's gate and verify know no other program: the plan and spec of this run with Catalog's spec in its place.
 cp -f "$catalog" "$scratch/other"
 mv "$runs/$first/spec.md" "$scratch/kept"

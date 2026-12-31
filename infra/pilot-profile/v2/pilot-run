@@ -103,8 +103,8 @@ install_config() {
 }
 
 # prepare --plan FILE [--trial REASON]: an accepted schema 2 plan becomes a run directory with the
-# plan, its spec, its context packs, an empty ledger and the manifest that makes it launchable. The spec is the
-# installed Catalog one, and the base is Catalog's.
+# plan, its spec, an empty ledger and the manifest that makes it launchable. The spec is the installed Catalog
+# one, and the base is Catalog's. batch-stage renders the context packs, each just before its worker starts.
 #
 # prepare --plan FILE --spec FILE --seed BUNDLE [--trial REASON]: the same for a stockroom plan. The bundle holds
 # the plan's base commit, which joins the pilot repository last, when nothing else can refuse the run.
@@ -119,7 +119,7 @@ install_config() {
 # would in the batch. Nothing else names the source: the run, bead and plan are the ones on record.
 # That run launched the plan, so a replay is always a repeat and always needs the reason.
 prepare_batch() {
-    local plan=$1 trial=$2 commit=$3 plan_spec=$4 seed=$5 base plan_hash beads count identity hash dir id replay=null
+    local plan=$1 trial=$2 commit=$3 plan_spec=$4 seed=$5 base plan_hash checked beads count identity hash dir id replay=null
     if [[ -z $seed ]]; then
         base=$(jq -er .base "$catalog")
         [[ $(git -C "$repo" rev-parse --verify --quiet "$base^{commit}") == "$base" ]] ||
@@ -168,14 +168,14 @@ prepare_batch() {
         mkdir "$staged/checkout"
         batch export "$repo" "$base" "$staged/checkout"
     fi
-    # The planner's own checks again, on this base and as the judge applies them; they also render the workers'
-    # context packs.
-    planner render_packs --run-mode --checkout "$staged/checkout" --spec "$staged/spec.md" --output "$staged/packs" \
-        "$staged/plan.json" || fail "the plan did not pass preflight; nothing was prepared"
+    # The planner's own checks again, on this base and as the judge applies them. They refuse a plan with a pack over
+    # the size limit. The build cache is new: from the shared one Go could run what an earlier worker left there,
+    # and that program could still be alive when this run gets its packs.
+    checked=$(GOCACHE=$staged/go-cache planner preflight --run-mode --checkout "$staged/checkout" \
+        --spec "$staged/spec.md" "$staged/plan.json") || fail "the plan did not pass preflight; nothing was prepared"
     # The run follows preflight's dependency order. The stored plan keeps its own bytes and may list beads otherwise.
-    beads=$(planner preflight --run-mode --checkout "$staged/checkout" --spec "$staged/spec.md" \
-        "$staged/plan.json" 2>/dev/null |
-        jq -ce '[.beads[].id] | select(length > 0)') || fail "preflight gave no bead order; nothing was prepared"
+    beads=$(jq -ce '[.beads[].id] | select(length > 0)' <<<"$checked") ||
+        fail "the plan has no beads to run; nothing was prepared"
     rm -rf -- "$staged/checkout"
     jq -e --arg base "$base" '.base_commit == $base' "$staged/plan.json" >/dev/null ||
         fail "the plan is not on base $base"
@@ -189,7 +189,7 @@ prepare_batch() {
     # The run is built under its final name, which every ledger record repeats, and appears whole or not at all.
     dir=$(mktemp -d "$staged/run-XXXXXXXX")
     id=${dir##*/}
-    mv -- "$staged/plan.json" "$staged/spec.md" "$staged/packs" "$dir/"
+    mv -- "$staged/plan.json" "$staged/spec.md" "$dir/"
     : > "$dir/ledger.jsonl"
     jq -n --arg run "$id" --arg base "$base" --arg formula "$formula" --arg config "$hash" --arg plan "$plan_hash" \
         --arg trial "$trial" --argjson beads "$beads" \

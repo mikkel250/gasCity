@@ -461,6 +461,7 @@ class BatchOutcomeTests(unittest.TestCase):
 
     def test_answer_is_accepted_only_with_a_ledger_that_the_next_stage_reads(self):
         run, ledger, parent = self.batch_run(), batch_cases.ledger, '1' * 40
+        run.pack_problem = lambda *_args: None
         child = mock.Mock(returncode=0, **{'poll.return_value': 0})
         answer = subprocess.CompletedProcess([], 0, b'run\n', b'')
         launch, judging, verdict = ledger.passed(run.identity, 'C2', 'red', parent, parent)
@@ -517,6 +518,7 @@ class BatchOutcomeTests(unittest.TestCase):
     def test_prepare_answer_must_be_the_exact_bytes_the_guard_accepts(self):
         guard = (TESTS.parent / 'experimental/cursor-guard').read_text()
         run, parent = self.batch_run(), '1' * 40
+        run.pack_problem = lambda *_args: None
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
             (directory / 'C2/red').mkdir(parents=True)
@@ -530,7 +532,8 @@ class BatchOutcomeTests(unittest.TestCase):
                     word = answer.strip()
                     for stdout in (answer, word, b' ' + answer, word + b' \n', answer + b'\n', word + b'\r\n'):
                         def prepared(*_args, **_options):
-                            batch_cases.ledger.append(path, launch)
+                            if word == b'run':
+                                batch_cases.ledger.append(path, launch)
                             return subprocess.CompletedProcess([], 0, stdout, b'')
 
                         path.write_bytes(b'')
@@ -539,6 +542,100 @@ class BatchOutcomeTests(unittest.TestCase):
                             outcome = run.prepare('C2', 'red')
                             self.assertEqual(outcome == expected, stdout == answer, outcome)
                             self.assertEqual(outcome.startswith('inconsistent prepare'), stdout != answer, outcome)
+
+    def test_a_refusal_with_a_launch_on_record_is_not_credited(self):
+        run, ledger = self.batch_run(), batch_cases.ledger
+        launch = ledger.launch(run.identity, 'C2', 'red', '1' * 40)
+        refused = {**{key: value for key, value in launch.items() if key != 'pack_sha256'},
+                   'type': 'refused', 'class': 'relaunch_limit'}
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            path, log = directory / 'ledger.jsonl', directory / 'stage.log'
+            with mock.patch.multiple(batch_cases, RUN=directory, STATE=directory / 'state', LEDGER=path,
+                                     commands_run=lambda: [], seat=lambda *args: nullcontext()):
+                for name, status, answer, records, expected in (
+                        ('refused', 1, b'', [], 'refused infra:pack: why'),
+                        ('refused after a launch', 1, b'', [launch], 'inconsistent prepare: it refused and changed the ledger'),
+                        ('refused after another record', 1, b'', [refused], 'inconsistent prepare: it refused and changed'),
+                        ('limit', 0, b'limit\n', [refused], 'limit'),
+                        ('limit after a launch', 0, b'limit\n', [launch], "inconsistent prepare: b'limit\\n' with a launch"),
+                        ('decline', 0, b'decline\n', [], 'decline'),
+                        ('decline after a launch', 0, b'decline\n', [launch], "inconsistent prepare: b'decline\\n' with")):
+                    def prepared(*_args, **_options):
+                        if records:
+                            ledger.append(path, *records)
+                        if status:
+                            log.write_text(json.dumps({'event': 'prepare-failed', 'check': 'infra:pack', 'reason': 'why'}) + '\n')
+                        return subprocess.CompletedProcess([], status, answer, b'')
+                    path.write_bytes(b'')
+                    log.unlink(missing_ok=True)
+                    with self.subTest(name), mock.patch.object(batch_cases.subprocess, 'run', prepared):
+                        outcome = run.prepare('C2', 'red')
+                        self.assertTrue(outcome.startswith(expected), outcome)
+
+    def test_an_outcome_after_a_command_of_the_repository_is_never_the_expected_one(self):
+        for outcome in (ACCEPTED, 'decline', 'refused infra:pack: why'):
+            self.assertEqual(batch_cases.ran_nothing(SimpleNamespace(ran=[]), outcome), outcome)
+            self.assertEqual(batch_cases.ran_nothing(SimpleNamespace(ran=['fetch']), outcome),
+                             f'{outcome}, and the repository ran its own commands')
+
+    def test_a_launch_is_accepted_only_with_its_own_pack(self):
+        run, test = self.batch_run(), b'package main\n'
+        run.consumes = {'C2': [{'from': 'C1', 'package': '.', 'declaration': text} for text in ('func f()', 'func g(n int) error')]}
+        interfaces = [{'from': 'C1', 'package': '.', 'path': 'code.go', 'declaration': 'func f()'},
+                      {'from': 'C1', 'package': '.', 'path': 'code.go', 'declaration': 'func g(n int) error'}]
+        good = {'run_id': 'run-canary', 'bead_id': 'C2', 'role': 'implementer', 'parent_commit': '2' * 40,
+                'plan_sha256': 'd' * 64, 'interfaces': {'available': interfaces},
+                'excerpts': [{'path': 'catalog_c2_test.go', 'symbol': '', 'text': test.decode()}]}
+        blobs = {'code.go': b'func f() {}\n\nfunc g(n int) error { return nil }\n', 'catalog_c2_test.go': test}
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            run_directory = directory / 'run-canary'
+            packs = run_directory / 'packs'
+            given = packs / 'C2.implementer.json'
+
+            def problem(change=None, after=lambda _digest: None, stage='green'):
+                shutil.rmtree(run_directory, ignore_errors=True)
+                packs.mkdir(parents=True)
+                data = json.dumps({**good, **(change or {})}).encode()
+                digest = sha256(data).hexdigest()
+                for path in (given, packs / f'{digest}.json'):
+                    path.write_bytes(data)
+                after(digest)
+                return run.pack_problem('C2', stage, '2' * 40, {'pack_sha256': digest})
+
+            with mock.patch.multiple(batch_cases, RUN=run_directory, blob=lambda _oid, path: blobs[path]):
+                self.assertIsNone(problem())
+
+                def showing(*available):
+                    return {'change': {'interfaces': {'available': list(available)}}}
+                size, missing = 'not one file of at most 32 KiB', 'FileNotFoundError'
+                for name, (fault, reason) in {
+                    **{key: ({'change': {key: 'other'}}, 'it is for another launch')
+                       for key in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')},
+                    'no accepted test': ({'change': {'excerpts': []}}, 'it does not show the accepted test'),
+                    'a declaration that is not there': (
+                        showing(*interfaces, {**interfaces[0], 'declaration': 'func h()'}), "code.go of its parent commit does not"),
+                    'no interfaces': (showing(), "it does not show 'func f()' of C1"),
+                    'one interface': (showing(interfaces[0]), "it does not show 'func g(n int) error' of C1"),
+                    # Each of these is in the source too, and the planned text beside it does not make up for it.
+                    **{f'only {text!r}': (showing(interfaces[0], {**interfaces[1], 'declaration': text,
+                                                                  'planned_declaration': 'func g(n int) error'}),
+                                          "it does not show 'func g(n int) error' of C1")
+                       for text in ('', 'func g', 'func g(n int)', 'func f()')},
+                    'an interface of another bead': (showing({**interfaces[0], 'from': 'C3'}, interfaces[1]), 'it does not show'),
+                    'an interface of another package': (showing({**interfaces[0], 'package': 'x'}, interfaces[1]), 'it does not show'),
+                    'too large': ({'change': {'keep': 'x' * 32 * 1024}}, size),
+                    # Still the same pack to a JSON reader, so only the hash can tell.
+                    'changed after the hash': ({'after': lambda digest: [
+                        path.write_bytes(path.read_bytes() + b'\n') for path in (given, packs / f'{digest}.json')]},
+                        'the launch record has another hash'),
+                    'no copy': ({'after': lambda digest: (packs / f'{digest}.json').unlink()}, missing),
+                    'a link': ({'after': lambda digest: (given.unlink(), given.symlink_to(packs / f'{digest}.json'))}, size),
+                    'no pack': ({'after': lambda _digest: given.unlink()}, missing),
+                }.items():
+                    with self.subTest(name):
+                        self.assertTrue((problem(**fault) or '').startswith(reason), problem(**fault))
 
     def test_hold_that_spent_the_attempt_or_the_ledger_is_not_credited(self):
         run, ledger = self.batch_run(), batch_cases.ledger
@@ -670,7 +767,8 @@ class DockerStubTests(StubChecks):
         false_pass = (ACCEPTED, "inconsistent prepare: exit 0, b'run\\n'", 'inconsistent verify: exit 0')
         # A stub's verdict cannot make these ledgers usable, whatever it says.
         unusable = {('batch-gate', name) for name in (
-            'missing-ledger', 'no-launch-record', 'altered-ledger-record', 'changed-spec-after-the-verdict')}
+            'missing-ledger', 'no-launch-record', 'altered-ledger-record', 'launch-without-pack-hash',
+            'changed-spec-after-the-verdict')}
         for gate in batch_cases.CASES:
             cases = [case for case in canaries.batch_cases() if case.gate == gate]
             for mode in ('accept', 'refuse', 'nonsense'):

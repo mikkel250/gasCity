@@ -264,6 +264,7 @@ class Commit:
     files: dict = field(default_factory=dict)    # path: bytes
     go: dict = field(default_factory=dict)       # path: package name and declared symbols
     functions: dict = field(default_factory=dict)  # path: top-level function names
+    source: Path = None                          # export that inspect() parsed, in which nothing has run
 
     def changes(self, other):
         return {path for path in self.entries.keys() | other.entries.keys()
@@ -535,10 +536,10 @@ class Judge:
                 'GOCACHE': str(self.cache), 'GOTOOLCHAIN': 'local', 'GOENV': 'off', 'GOWORK': 'off',
                 'GOPROXY': 'off', 'GOSUMDB': 'off', 'GOFLAGS': '', 'CGO_ENABLED': '0'}
 
-    def tool(self, *command, check, refusals=(), cwd=None, stdin=b'', modules=True):
+    def tool(self, *command, check, refusals=(), cwd=None, stdin=b'', modules=True, settings=None):
         """Run a command that does not execute code from a commit. See run_tool for what it returns."""
         # Without modules, a go.mod left above the scratch directory is not read.
-        env = self.tool_env if modules else {**self.tool_env, 'GO111MODULE': 'off'}
+        env = {**self.tool_env, **({} if modules else {'GO111MODULE': 'off'}), **(settings or {})}
         return run_tool([str(part) for part in command], check=check, refusals=refusals, cwd=cwd or self.work, env=env,
                         seconds=100, stdin=stdin, until=self.until)
 
@@ -547,9 +548,12 @@ class Judge:
                                     stdin=json.dumps(request).encode())[1])
 
     def parse_go(self, requests):
-        """Parse with preflight's parser, run as every other tool is: inside the deadline, and stopped with its group."""
-        return preflight.parse_go(requests, lambda command, stdin: self.tool(
-            *command, check='infra:gosource', stdin=stdin.encode(), modules=False)[1])
+        """Parse with preflight's parser."""
+        return preflight.parse_go(requests, self.run_for_preflight)
+
+    def run_for_preflight(self, command, stdin='', cwd=None, settings=None):
+        """Run a command of preflight's as every other tool is: inside the deadline, and stopped with its group."""
+        return self.tool(*command, check='infra:gosource', stdin=stdin.encode(), cwd=cwd, modules=False, settings=settings)[1]
 
     def compile(self, source, command, packages='./...', program=None):
         """Return the go command's output if the source does not build, or None if it does.
@@ -753,9 +757,9 @@ class Judge:
             if not self.findings[path]['formatted']:
                 refuse('format', f'{path!r} is not formatted with gofmt')
         commit.functions = {path: self.findings[path]['functions'] for path in paths}
-        source = self.export(commit, commit.owner)
+        commit.source = self.export(commit, commit.owner)
         try:
-            commit.go = self.parse_go({path: {'Path': str(source / path)} for path in paths})
+            commit.go = self.parse_go({path: {'Path': str(commit.source / path)} for path in paths})
         except (ValueError, OSError) as exc:
             raise Infrastructure('infra:gosource', f'cannot list declarations: {exc}') from None
 
@@ -1103,17 +1107,33 @@ class Judge:
                           f'the plan gives these declarations to other beads: {", ".join(early)}')
 
     def check_produced(self):
-        """Refuse a commit in which a declaration the plan says exists by now is missing or has another type.
+        """Refuse a commit in which a declaration the plan says exists by now is missing or has another type or kind.
 
         Those are the bead's own, and every other bead's that the parent declares. Later tests and
-        code are written against the plan, so their authors would be blamed. One comparison, the
-        contract that gosource writes, serves both. A declaration that is already wrong at the
-        parent is not this commit's fault.
+        code are written against the plan, so their authors would be blamed. The contract that gosource
+        writes compares the types. What compiles against it can still be declared in another way, or only
+        in a file that some builds leave out, and then the renderer of a later bead's pack would stop the
+        run, so its rule applies here too. A declaration that is already wrong at the parent is not this
+        commit's fault.
         """
         others = [item for bead in self.beads if bead is not self.bead for item in bead['produces']]
         symbols = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for item in others})
         existing = self.declared_symbols(self.parent)
         inherited = [item for item in others if self.planned_symbols(item, symbols) <= existing]
+
+        def undeclared(commit, produced):
+            packages = preflight.GoPackages(commit.source, commit.entries, self.run_for_preflight)
+            plans = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for item in produced})
+            for item in produced:
+                planned = plans[item['declaration']]
+                try:
+                    missing = packages.declares(item['package'], planned)[1]
+                except ValueError as exc:  # What could not be inspected shows nothing about the commit.
+                    raise Infrastructure('infra:gosource', f'cannot tell what package {item["package"]!r} declares: {exc}') from None
+                if missing:
+                    return (f'package {item["package"]!r} does not declare {planned["kind"]} {min(missing)!r} in a file that '
+                            f'workers build, but the plan says {item["declaration"]!r}')
+            return None
 
         def differs(commit, label, produced):
             known = self.known_packages(commit)
@@ -1134,11 +1154,12 @@ class Judge:
                         return f'{name} is planned as a struct, but it is a map, a slice or an array'
                     if 'cannot range over' not in output:
                         raise Infrastructure('infra:build', f'go build did not say whether {name} is a struct', output)
-            return None
+            return undeclared(commit, produced)
         if inherited and (output := differs(self.parent, 'inherited', inherited)):
-            raise Infrastructure('input:parent', 'a declaration of an earlier bead has another type at the parent', output)
+            raise Infrastructure('input:parent', 'a declaration of an earlier bead has another type or kind at the parent',
+                                 output)
         if (planned := inherited + self.bead['produces']) and (output := differs(self.candidate, 'produced', planned)):
-            raise Quality('green:produces', 'a planned declaration is missing or has another type', output)
+            raise Quality('green:produces', 'a planned declaration is missing or has another type or kind', output)
 
     def check_control(self, expected):
         """Prove the suite can still report a failure, by adding a test that must fail."""

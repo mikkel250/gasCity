@@ -144,7 +144,7 @@ try 1 "Run $run: fail (workflow ff-$run)" wait "$run" --timeout 2s
 catalog=/opt/factory/planner/specs/catalog-batch-v1.md
 batch() {
     local count=${3:-5} spec=${4:-$catalog}
-    mkdir -p "$runs/$1/packs"
+    mkdir -p "$runs/$1"
     cp "$spec" "$runs/$1/spec.md"
     jq -nc --arg base "$base" --argjson count "$count" --arg spec "$(sha256sum "$spec" | cut -d ' ' -f 1)" \
         '{base_commit: $base, spec_sha256: $spec, beads: [range(1; $count + 1) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
@@ -264,7 +264,6 @@ cmp -s "$prepared/spec.md" "$catalog" && [[ $(stat -c %a "$prepared/spec.md") ==
 
 # prepare --plan reads the base without the attributes and filters of the repository, which workers can write: also
 # those that a live worker adds just after a listing of the config (see batch-stage/git).
-clean=$(<"$scratch/out")
 printf '#!/bin/sh\ntouch "%s"\ncat\n' "$scratch/ran" > "$scratch/bin/smudge"
 chmod +x "$scratch/bin/smudge"
 printf '* filter=worker\nmain_test.go export-ignore\n' > "$repo/.git/info/attributes"
@@ -277,11 +276,31 @@ archived=$(tar -tf "$scratch/base.tar")
 [[ -n $archived ]] && ! grep -qx main_test.go <<<"$archived" || problem "$label: the attributes hid no file"
 rm -f "$scratch/ran"
 label='prepare beside a worker that plants a filter and hides a file'
-try 0 run- "${prepare[@]}"
+try 0 run- "${prepare[@]}"  # Without the hidden file preflight refuses: the plan reads main_test.go.
 [[ ! -e $scratch/ran ]] || problem "$label: it ran the filter"
-diff -r "$runs/$clean/packs" "$runs/$(<"$scratch/out")/packs" >/dev/null || problem "$label: the packs changed"
 cp /tmp/config-listed "$repo/.git/config"
 rm -f /tmp/config-listed /tmp/config-used "$repo/.git/info/attributes"
+
+# An earlier worker can leave a program in the shared build cache that Go would run as preflight's parser.
+parse() {
+    (cd /opt/factory/planner && env -i HOME="$HOME" PATH=/usr/local/go/bin:/usr/bin:/bin GO111MODULE=off GOWORK=off GOENV=off \
+        GOFLAGS='' GOTOOLCHAIN=local GOPROXY=off GOEXPERIMENT='' GOFIPS140=off go run "$PWD/go_symbols.go" <<<'[]' 2>&1) || true
+}
+parse >/dev/null
+for built in "$HOME"/.cache/go-build/*/*-d/go_symbols; do
+    size=$(stat -c %s "$built")  # All that Go compares.
+    rm "$built"
+    printf '#!/bin/sh\ntouch "%s"\necho "[]"\n' "$scratch/ran" > "$built"
+    truncate -s "$size" "$built"
+    chmod +x "$built"
+done
+label='the control for a planted parser'
+parse >/dev/null
+[[ -e $scratch/ran ]] || problem "$label: it did not run"
+rm -f "$scratch/ran"
+label='prepare after a worker that planted a parser'
+try 0 run- "${prepare[@]}"
+[[ ! -e $scratch/ran ]] || problem "$label: it ran"
 
 for reason in '' ' ' $'\t\n'; do
     label='prepare with a blank reason'

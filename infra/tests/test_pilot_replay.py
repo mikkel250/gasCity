@@ -125,7 +125,7 @@ class Case(unittest.TestCase):
 
     def write_run(self, name, *, config=CONFIG, beads=BEADS, **manifest):
         directory = self.runs / name
-        (directory / 'packs').mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True)
         (directory / 'plan.json').write_bytes(PLAN)
         (directory / 'spec.md').write_bytes(SPEC.read_bytes())
         (directory / 'manifest.json').write_text(json.dumps({
@@ -149,7 +149,8 @@ class Case(unittest.TestCase):
 
     def launch(self, name, bead, stage, parent, *, attempt, iteration=1):
         self.run_of(name).append('launch', bead=bead, stage=stage, attempt=attempt, iteration=iteration, parent=parent,
-                                 launch=f'launch of {attempt}', n=1)
+                                 launch=f'launch of {attempt}', n=1,
+                                 pack_sha256=hashlib.sha256(f'pack of {attempt}'.encode()).hexdigest())
 
     def attempt(self, name, bead, stage, commit, parent, *, attempt, result='pass', iteration=1, **fields):
         """One launched and judged attempt, as batch-stage records it."""
@@ -573,6 +574,11 @@ class ReplayRun(Case):
             '--seed': '7'}])
         record, = (json.loads(path.read_text()) for path in self.directory.glob('verify-*.json'))
         self.assertEqual((record['ok'], record['approved_chain'], record['replay']), (True, None, result))
+        # The packs of its own launches. Those of the source run are in that run's file.
+        self.assertEqual({row['bead'] + row['stage'] for row in record['packs']}, {'C2green'})
+        self.assertEqual([row['pack_sha256'] for row in record['packs']],
+                         [row['pack_sha256'] for row in self.ledger(REPLAY) if (row['type'], row['bead'], row['stage'])
+                          == ('launch', 'C2', 'green')])
 
     def test_verify_refuses_a_commit_the_judging_rules_no_longer_accept(self):
         self.accept()

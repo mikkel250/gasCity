@@ -263,8 +263,8 @@ class CommitPacks(Case):
              str(self.plan)], capture_output=True, text=True, check=False)
         return done, output
 
-    def render(self, bead_id, role, at, **options):
-        done, output = self.run_render(bead_id, role, at, **options)
+    def render(self, bead_id, role, at, more=(), **options):
+        done, output = self.run_render(bead_id, role, at, *more, **options)
         self.assertEqual((done.returncode, done.stderr), (0, ''))
         data = output.read_bytes()
         self.assertLessEqual(len(data), LIMIT)
@@ -355,12 +355,16 @@ class CommitPacks(Case):
                         self.assertEqual([item['path'] for item in pack['excerpts']], ['q/moved.go'])
                         continue
                     self.refused(2, f"B1: unknown reads symbol 'Moved' in '{prefix}q/named.go'", 'B1', 'test-author', self.base)
-                    # The refusal is needed: the renderer refuses the same reads of the same tree.
+                    # The refusal is needed: the renderer doesn't find the symbol in the same tree either.
                     export = self.work / f'export-{self.renders}'
                     commit_packs.export_commit(self.repo, self.base, export)
                     source = commit_packs.CommitSource(export, commit_packs.commit_blobs(self.repo, self.base))
-                    with self.assertRaises((commit_packs.InterfaceDrift, ValueError)):
-                        commit_packs.read_excerpts(beads[0], source)
+                    if name in ('another package', 'a third file of another package', 'a third file that does not parse'):
+                        with self.assertRaisesRegex(ValueError, 'files of several packages|cannot parse'):
+                            commit_packs.read_excerpts(beads[0], source)
+                    else:
+                        self.assertEqual(commit_packs.read_excerpts(beads[0], source),
+                                         ([], [f'{prefix}q/named.go: Moved (gone at this commit)']))
 
     def test_identical_inputs_give_identical_bytes(self):
         _, green = self.finish_first_bead()
@@ -532,6 +536,38 @@ class CommitPacks(Case):
                 self.refused(2, "cannot parse 'store/broken.go'", 'B2', 'test-author',
                              commit(self.repo, {'store/broken.go': broken}))
 
+    def test_a_package_that_go_could_not_inspect_is_no_drift(self):
+        """go list -e exits 0 and leaves out what it could not read, so a declaration there would seem to be missing."""
+        _, green = self.finish_first_bead()
+        go, tools = preflight.go_tool()[0], self.work / 'tools'
+        tools.mkdir()
+        denied = {'Incomplete': True, 'Error': {'Err': 'permission denied'}}
+        for found in (denied, {**denied, 'GoFiles': ['store.go'], 'TestGoFiles': ['store_test.go', 'count_test.go'],
+                               'InvalidGoFiles': ['count.go']},
+                      {**denied, 'GoFiles': ['store.go', 'count.go'], 'TestGoFiles': ['store_test.go', 'count_test.go']}):
+            for builds in ('amd64', 'arm64', 'amd64|arm64'):
+                (tools / 'go').write_text(f'#!/bin/sh\nif [ "$1" = list ]; then case "$GOARCH" in {builds}) '
+                                          f"echo '{json.dumps(found)}'; exit;; esac; fi\nexec {go} \"$@\"\n")
+                (tools / 'go').chmod(0o755)
+                with self.subTest(found=found, builds=builds), \
+                        unittest.mock.patch.dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'):
+                    self.refused(2, 'commit packs: go list did not inspect', 'B2', 'test-author', green)
+
+    def test_what_go_leaves_out_on_purpose_is_inspected(self):
+        """Go sets Error for these too. Each file is in one of its lists, so the answer counts."""
+        for name, files in {
+            'all excluded': {'a.go': '//go:build windows\n\npackage p\n', 'b_darwin.go': 'package p\n'},
+            'cgo': {'a.go': 'package p\n\nimport "C"\n'}, 'documentation': {'a.go': 'package documentation\n'},
+            'only tests': {'a_test.go': 'package p\n', 'b_test.go': 'package p_test\n'}, 'only hidden': {'_a.go': 'package p\n'},
+            'no Go files': {'a.txt': 'text\n'},
+        }.items():
+            with self.subTest(name):
+                directory = self.work / name.replace(' ', '-')
+                write(directory, files)
+                packages = preflight.GoPackages(directory, set(files))
+                planned = preflight.parse_go({0: {'Declaration': 'func F()'}})[0]
+                self.assertEqual(packages.declares('.', planned), ([], {'F'}))
+
     def test_neither_the_module_nor_the_environment_picks_the_files(self):
         _, green = self.finish_first_bead()
         data, _ = self.render('B2', 'test-author', green)
@@ -544,7 +580,7 @@ class CommitPacks(Case):
             'GOEXPERIMENT': 'fieldtrack', 'GOFIPS140': 'v1.26.0', 'GOROOT': str(self.work), 'GOCACHE': 'relative',
         }.items():
             with self.subTest(setting=name), unittest.mock.patch.dict(os.environ, {name: value}):
-                self.assertEqual(commit_packs.worker_files(self.repo / 'store'), {'store.go', 'count.go'})
+                self.assertEqual(preflight.worker_files(self.repo / 'store', ['store.go', 'count.go']), {'store.go', 'count.go'})
                 self.assertEqual(preflight.parse_go({0: {'Declaration': 'var W int'}})[0]['symbols'], ['W'])
         git(self.repo, 'clean', '--quiet', '--force')
         # Go would refuse to work in a module for a later version.
@@ -577,7 +613,7 @@ class CommitPacks(Case):
             self.assertTrue(all(map(os.path.isabs, options['env']['PATH'].split(':'))), options['env']['PATH'])
         with unittest.mock.patch.dict(os.environ, PATH=f'.::{self.work / "none"}'), \
                 self.assertRaisesRegex(preflight.CheckUnavailable, 'no go command in an absolute PATH directory'):
-            commit_packs.worker_files(self.repo / 'store')
+            preflight.worker_files(self.repo / 'store', ['store.go'])
         self.assertFalse((self.work / 'ran').exists())
 
     def test_go_is_named_without_links(self):
@@ -621,25 +657,43 @@ class CommitPacks(Case):
         for files in (code, {'sub/Go.mod': 'module example.invalid/n\n'}):
             self.assertEqual(len(self.available('', commit(self.repo, files))), 1)
 
-    def test_a_read_that_left_the_commit_is_drift(self):
+    def test_a_read_that_left_the_commit_is_named_and_stops_nothing(self):
+        """An accepted commit may rename or remove what no plan entry protects. Only a consumed name must be there."""
         _, green = self.finish_first_bead()
+        _, whole = self.render('B2', 'test-author', green)
+        self.assertEqual(whole['omitted'], [])
+
+        def lacks(at, *names):
+            """Only these reads are missing, and the rest of the pack is as before."""
+            _, pack = self.render('B2', 'test-author', at)
+            self.assertEqual(pack['omitted'], [f'{name} (gone at this commit)' for name in names])
+            paths = {name.partition(': ')[::2] for name in names}
+            self.assertEqual([(item['symbol'], item['text']) for item in pack['excerpts']], [
+                (item['symbol'], item['text']) for item in whole['excerpts']
+                if (item['path'], item['symbol'] or 'whole file') not in paths])
+            self.assertEqual(pack['interfaces'], whole['interfaces'])
         # Neither test package may stand in for the other, and tests don't move between files.
         for helper in ('package store_test\n\nfunc newStore() int { return 0 }\n',
                        'package store\n\nfunc newStore() *Store { return nil }\n'):
             with self.subTest(helper=helper):
-                gone = commit(self.repo, {'store/store_test.go': 'package store\n', 'store/other_test.go': helper})
-                self.refused(3, "reads symbol 'newStore' of 'store/store_test.go' is not declared", 'B2', 'test-author', gone)
+                lacks(commit(self.repo, {'store/store_test.go': 'package store\n', 'store/other_test.go': helper}),
+                      'store/store_test.go: newStore')
         git(self.repo, 'rm', '--quiet', 'store/store_test.go')
-        self.refused(3, "reads symbol 'newStore' of 'store/store_test.go' is not declared", 'B2', 'test-author',
-                     commit(self.repo, {'store/new.go': 'package store\n\nfunc newStore() *Store { return nil }\n'}))
-        git(self.repo, 'checkout', '--quiet', green)
+        lacks(commit(self.repo, {'store/new.go': 'package store\n\nfunc newStore() *Store { return nil }\n'}),
+              'store/store_test.go: newStore')
         git(self.repo, 'rm', '--quiet', 'go.mod')
-        self.refused(3, "reads path 'go.mod' is not in the commit", 'B2', 'test-author', commit(self.repo, {}))
+        lacks(commit(self.repo, {}), 'go.mod: whole file', 'store/store_test.go: newStore')
         # Code that workers don't build can't stand in for a symbol either.
         git(self.repo, 'checkout', '--quiet', green)
         store = STORE.replace('type Store struct', 'type Shop struct').replace('*Store', '*Shop')
-        self.refused(3, "reads symbol 'Store' of 'store/store.go' is not declared", 'B2', 'test-author', commit(self.repo, {
-            'store/store.go': store, 'store/store_windows.go': 'package store\n\ntype Store struct{}\n'}))
+        lacks(commit(self.repo, {'store/store.go': store, 'store/store_windows.go': 'package store\n\ntype Store struct{}\n'}),
+              'store/store.go: Store')
+        # What is gone is named before what the size rule drops, and a consumed name is still required.
+        big = commit(self.repo, {'go.mod': FILES['go.mod'] + f'// {"x" * LIMIT}\n'})
+        self.assertEqual(self.render('B2', 'test-author', big)[1]['omitted'], [
+            'store/store.go: Store (gone at this commit)', 'go.mod: whole file', 'store/store_test.go: newStore'])
+        self.refused(3, "does not declare type 'Totals'", 'B2', 'test-author',
+                     commit(self.repo, {'store/count.go': 'package store\n' + COUNT.replace('type Totals', 'type Sums')}))
 
     def test_a_symbol_that_moved_out_of_a_file_that_is_no_longer_built(self):
         self.finish_first_bead()
@@ -657,8 +711,9 @@ class CommitPacks(Case):
         beads[0]['reads'] = [{'path': 'store/gen.go', 'symbols': ['render']}]
         self.save(beads)
         self.render('B1', 'test-author', self.base)
-        self.refused(3, "reads symbol 'render' of 'store/gen.go' is not declared", 'B1', 'test-author', commit(self.repo, {
+        _, pack = self.render('B1', 'test-author', commit(self.repo, {
             'store/gen.go': generator, 'store/render.go': 'package store\n\nfunc render() {}\n'}))
+        self.assertEqual((pack['excerpts'], pack['omitted']), ([], ['store/gen.go: render (gone at this commit)']))
 
     def test_a_rename_that_changes_only_case(self):
         """The host may find a file by its old name, but the commit has no such path."""
@@ -668,7 +723,8 @@ class CommitPacks(Case):
         self.assertIn(('store/Store.go', 'Store'), [(item['path'], item['symbol']) for item in pack['excerpts']])
         git(self.repo, 'checkout', '--quiet', green)
         git(self.repo, 'mv', 'go.mod', 'Go.mod')
-        self.refused(3, "reads path 'go.mod' is not in the commit", 'B2', 'test-author', commit(self.repo, {}))
+        _, pack = self.render('B2', 'test-author', commit(self.repo, {}))
+        self.assertEqual(pack['omitted'], ['go.mod: whole file (gone at this commit)'])
         git(self.repo, 'checkout', '--quiet', green)
         git(self.repo, 'mv', 'store', 'moved')
         git(self.repo, 'mv', 'moved', 'Store')
@@ -794,6 +850,86 @@ func (s *Store) Add() {}
         self.save(beads)
         self.refused(2, 'B1: test-author context pack exceeds 32 KiB without excerpts', 'B1', 'test-author', self.base)
 
+    def retry(self, output, check='red:scope', **more):
+        """Options for a pack that tells of a failed attempt."""
+        path = self.work / 'previous.json'
+        path.write_text(json.dumps({'check': check, 'output': output, **more}), encoding='utf-8')
+        return '--previous-attempt', str(path)
+
+    def test_a_retry_drops_excerpts_first_and_then_the_middle_of_the_output(self):
+        output = 'the first line\n' + ''.join(chr(33 + number % 90) for number in range(4060)) + '\nthe last line'
+        told = {'check': 'red:scope', 'output': output}
+        red = commit(self.repo, {'store/count_test.go': COUNT_TEST + f'// {"y" * 24000}\n'})
+        plain = self.render('B1', 'implementer', red)[1]
+        self.assertEqual((plain['omitted'], 'previous_attempt' in plain), ([], False))
+        # A large accepted test with all of the output: only a pack without this test holds the output whole.
+        huge = commit(self.repo, {'store/count_test.go': COUNT_TEST + f'// {"y" * 28000}\n'})
+        self.assertEqual(self.render('B1', 'implementer', huge)[1]['omitted'], [])
+        data, pack = self.render('B1', 'implementer', huge, more=self.retry(output))
+        self.assertEqual((pack['previous_attempt'], pack['excerpts'][:1], pack['omitted'][0]),
+                         (told, [], 'store/count_test.go: whole file'))
+        # With room for it, the pack only gains the text.
+        _, pack = self.render('B1', 'implementer', red, more=self.retry('short'))
+        self.assertEqual(pack, {**plain, 'previous_attempt': {'check': 'red:scope', 'output': 'short'}})
+
+        # A pack that is full without any excerpt. The check and the task stay, and the output keeps both ends.
+        beads = two_beads()
+        beads[0]['reads'] = []
+        room = 3000  # More than half of the output.
+        self.fill(beads, LIMIT - room)
+        data, pack = self.render('B1', 'test-author', self.base, more=self.retry(output))
+        cut = pack['previous_attempt'].pop('output')
+        self.assertLessEqual(LIMIT - 2, len(data))  # A quote or a backslash takes two bytes.
+        self.assertEqual(pack.pop('previous_attempt'), {'check': 'red:scope'})
+        self.assertEqual(pack, self.render('B1', 'test-author', self.base)[1])
+        head, tail = cut.split('\n[...]\n')
+        self.assertTrue(output.startswith(head) and output.endswith(tail) and 0 <= len(head) - len(tail) <= 1, cut)
+        self.assertIn('the first line', head)
+        # The same with an accepted test, which every implementer's pack has: it goes before any of the output does.
+        _, pack = self.render('B1', 'implementer', red, more=self.retry(output))
+        self.assertEqual((pack['excerpts'], pack['omitted']), ([], ['store/count_test.go: whole file']))
+        head, tail = pack['previous_attempt']['output'].split('\n[...]\n')
+        self.assertTrue(output.startswith(head) and output.endswith(tail) and len(head) + len(tail) > 2000, len(head))
+        # Control characters take six bytes each, so 4 KiB of them can be most of a pack.
+        data, pack = self.render('B1', 'test-author', self.base, more=self.retry('\x01' * 4096))
+        self.assertLess(LIMIT - 6, len(data))
+        # The check fits with no output, and the mark of a cut would not.
+        room = len(self.render('B1', 'test-author', self.base, more=self.retry(''))[0]) - len(
+            self.render('B1', 'test-author', self.base)[0])
+        for spare, told in ((0, ''), (8, ''), (9, '\n[...]\n')):  # A line end takes two bytes.
+            self.fill(beads, LIMIT - room - spare)
+            _, pack = self.render('B1', 'test-author', self.base, more=self.retry(output))
+            self.assertEqual(pack['previous_attempt'], {'check': 'red:scope', 'output': told})
+        # Not even the name of the check fits: the bead is too big for a retry, and nothing is written.
+        self.fill(beads, LIMIT)
+        self.render('B1', 'test-author', self.base)
+        self.refused(2, 'B1: test-author context pack exceeds 32 KiB without excerpts', 'B1', 'test-author', self.base,
+                     *self.retry(output))
+
+    def test_a_retry_is_the_name_of_a_check_and_a_text(self):
+        for name, arguments, fields in (('an extra field', ('x',), {'diff': '+x'}), ('no check', ('x', ''), {}),
+                                        ('no text', (None,), {})):
+            with self.subTest(name):
+                self.refused(2, 'the previous attempt must be a JSON object', 'B1', 'test-author', self.base,
+                             *self.retry(*arguments, **fields))
+        self.render('B1', 'test-author', self.base, more=self.retry(''))
+
+    def test_a_missing_object_is_not_fetched(self):
+        """The repository's configuration, which workers can write, names the command that a fetch would run."""
+        marker = self.work / 'fetched'
+        for name, value in (('core.repositoryFormatVersion', '1'), ('extensions.partialClone', 'o'),
+                            ('remote.o.promisor', 'true'), ('remote.o.url', str(self.repo)),
+                            ('remote.o.uploadpack', f'touch {marker}; false')):
+            git(self.repo, 'config', name, value)
+        self.render('B1', 'test-author', self.base)
+        blob = git(self.repo, 'rev-parse', f'{self.base}:main.go').decode().strip()
+        (self.repo / '.git/objects' / blob[:2] / blob[2:]).unlink()
+        self.refused(2, "commit packs: invalid_base: cannot read 'main.go' from the base commit", 'B1', 'test-author', self.base)
+        self.assertFalse(marker.exists())
+        environment = {key: value for key, value in os.environ.items() if key != 'GIT_NO_LAZY_FETCH'}
+        subprocess.run(['git', '-C', str(self.repo), 'cat-file', 'blob', blob], env=environment, capture_output=True)
+        self.assertTrue(marker.exists(), 'the control fetched nothing')
+
     def test_refused_inputs(self):
         outside = subprocess.run(['git', '-C', str(self.repo), 'commit-tree', '-m', 'other', f'{self.base}^{{tree}}'],
                                  env=admit.COMMIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
@@ -875,6 +1011,7 @@ class DevPlans(Case):
             return commit_packs.commit_pack(plan, packs, bead_id, role, 'run-1', at, source)[1]
         for item in plan['beads']:
             self.assertEqual(item['cli_changes'], [])
+            # A `reads` symbol that is gone would be named as omitted too.
             self.assertEqual(omitted(item['id'], 'test-author', commit(repo, {})), [])
             red = commit(repo, {path: f'package {Path(path).parent.name}\n' for path in item['test_files']})
             self.assertEqual(omitted(item['id'], 'implementer', red), [])

@@ -115,6 +115,11 @@ def overdue(_sig, _frame):
     raise AssertionError('still running after 10 seconds')
 
 
+def pack_of(attempt):
+    """A hash for the context pack of this attempt."""
+    return hashlib.sha256(attempt.encode()).hexdigest()
+
+
 class Ledger(unittest.TestCase):
     def setUp(self):
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, overdue))
@@ -151,7 +156,7 @@ class Ledger(unittest.TestCase):
 
     def new_run(self, name):
         directory = self.root / 'runs' / name
-        (directory / 'packs').mkdir(parents=True)
+        directory.mkdir(parents=True)
         plan = json.dumps({'base_commit': BASE, 'spec_sha256': hashlib.sha256(SPEC).hexdigest(),
                            'beads': [{'id': bead} for bead in BEADS]}).encode()
         self.plan_sha256 = hashlib.sha256(plan).hexdigest()
@@ -186,7 +191,7 @@ class Ledger(unittest.TestCase):
 
     def attempt(self, run, bead, stage, iteration, parent, commit, result, check):
         origin = dict(bead=bead, stage=stage, attempt=f'{bead}-{stage}-{iteration}', iteration=iteration, parent=parent)
-        run.append('launch', **origin)
+        run.append('launch', **origin, pack_sha256=pack_of(origin['attempt']))
         run.append('judging', **origin, commit=commit, seed=7)
         run.append('verdict', **origin, commit=commit, seed=7, check=check, reason='test', started_at='s', ended_at='e',
                    **{'class': result}, **({'commands': COMMANDS} if stage == 'green' else {}))
@@ -524,6 +529,31 @@ class Ledger(unittest.TestCase):
         self.assertEqual(['commands' in row for row in json.loads(record.read_text())['results']],
                          [False, True] * 2)
 
+    def test_verify_keeps_the_hash_of_every_launchs_pack(self):
+        """Also of an attempt that failed, whether or not the commits still pass."""
+        launched = [{'bead': 'C1', 'stage': 'red', 'iteration': 1, 'attempt': 'C1-red-1', 'pack_sha256': pack_of('C1-red-1')}]
+        for number, (bead, stage) in enumerate(STEPS, 1):
+            iteration = 2 if number == 1 else 1
+            attempt = f'{bead}-{stage}-{iteration}'
+            launched.append({'bead': bead, 'stage': stage, 'iteration': iteration, 'attempt': attempt,
+                             'pack_sha256': pack_of(attempt)})
+        for commands, status in ((COMMANDS, 0), ({**COMMANDS, 'complete': False}, 3)):
+            (self.root / 'commands').write_text(json.dumps(commands))
+            self.assertEqual(self.call('verify', self.batch.directory)[0], status)
+            path, = self.batch.directory.glob('verify-*.json')
+            self.assertEqual(json.loads(path.read_text())['packs'], launched)
+            path.unlink()
+
+    def test_a_launch_names_its_pack(self):
+        for name, change in (('none', {}), ('null', {'pack_sha256': None}), ('half', {'pack_sha256': 'a' * 32}),
+                             ('text', {'pack_sha256': 'g' * 64})):
+            with self.subTest(name):
+                first = {key: value for key, value in self.rows[0].items() if key != 'pack_sha256'}
+                self.path.write_bytes(self.sealed([{**first, **change}, *self.rows[1:]]))
+                self.assert_refused('ledger record 1 ')
+        self.path.write_bytes(self.sealed(self.rows))
+        self.assertTrue(self.gate_accepts())
+
     def test_verify_refuses_a_judge_that_passes_without_a_complete_comparison(self):
         for name, commands in self.BAD_COMMANDS.items():
             with self.subTest(name):
@@ -554,7 +584,8 @@ class Ledger(unittest.TestCase):
         # No attempt yet, one that failed or has no verdict, a ledger that lost its last record or all of them.
         self.assertEqual(self.launched()[:2], (0, 'run-good\nrun-repeat'))
         self.attempt(repeat, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
-        repeat.append('launch', bead='C1', stage='red', attempt='C1-red-2', iteration=2, parent=BASE)
+        repeat.append('launch', bead='C1', stage='red', attempt='C1-red-2', iteration=2, parent=BASE,
+                      pack_sha256=pack_of('C1-red-2'))
         whole = repeat.ledger.read_bytes()
         for data in (whole, whole[:-1], whole[:len(whole) // 2], b'', b'no ledger\n'):
             repeat.ledger.write_bytes(data)
@@ -687,7 +718,7 @@ class Ledger(unittest.TestCase):
     def test_every_stage_of_prepare_can_be_interrupted(self):
         directory = self.root / 'runs/run-half'
         directory.mkdir()
-        for steps in (('plan.json', 'spec.md', 'packs', 'ledger.jsonl', '.manifest.tmp'),
+        for steps in (('plan.json', 'spec.md', 'ledger.jsonl', '.manifest.tmp'),
                       ('artifacts', 'tests', 'implementation', '.manifest.tmp')):
             for number in range(len(steps) + 1):
                 with self.subTest(steps[:number]):
@@ -696,31 +727,28 @@ class Ledger(unittest.TestCase):
                     self.assertEqual(self.launched()[:2], (0, 'run-good'))
                     self.assertEqual(self.call('workflows', self.root / 'runs')[:2], (0, 'run-good root-1\n'))
                     # The same with anything that only a launch leaves.
-                    for name in ('ledger.lock', 'stage.log', 'cook.json', 'C1'):
+                    for name in ('ledger.lock', 'stage.log', 'cook.json', 'packs', 'C1'):
                         with self.damaged(directory, name, b''):
                             self.assertEqual(self.launched()[:2], self.REFUSED, name)
                     for name in steps[:number]:
                         (directory / name).unlink() if '.' in name else (directory / name).rmdir()
 
-    def test_packs_may_hide_no_launch(self):
-        """The trees of a bead named packs are in there too. They count with and without a manifest."""
+    def test_a_run_with_packs_was_launched(self):
+        """Packs are rendered as each worker starts, so prepare leaves none. An empty directory counts too."""
         prepared = self.new_run('run-prepared')
         packs, manifest = prepared.directory / 'packs', prepared.directory / 'manifest.json'
-        kept, pack = manifest.read_bytes(), packs / 'C1.implementer.json'
-        for name in ('C1.test-author.json', 'C1.implementer.json', 'packs.implementer.json'):
-            (packs / name).write_text('{}')
+        kept = manifest.read_bytes()
         for present in (True, False):
             manifest.write_bytes(kept) if present else manifest.unlink()
             self.assertEqual((self.launched()[:2], self.other_plan()[:2]), ((0, 'run-good'), (0, '')))
-            for name, make in (('red', Path.mkdir), ('green', Path.mkdir), ('attempts', Path.mkdir),
-                               ('C2.implementer.json', Path.mkdir), ('C2.implementer.json', os.mkfifo),
-                               ('C2.implementer.json', lambda path: path.symlink_to(pack)),
-                               ('notes.json', Path.touch)):
+            packs.mkdir()
+            for name in (None, 'C1.implementer.json'):
                 with self.subTest(name, manifest=present):
-                    make(packs / name)
+                    if name:
+                        (packs / name).write_text('{}')
                     self.assertEqual((self.launched()[:2], self.other_plan()[:2]), (self.REFUSED,) * 2)
-                    (packs / name).rmdir() if (packs / name).is_dir() else (packs / name).unlink()
-        self.assertEqual(self.launched()[:2], (0, 'run-good'))
+            (packs / name).unlink()
+            packs.rmdir()
 
     def test_refuses_a_run_that_cannot_be_listed(self):
         run = self.new_run('run-launched')
@@ -795,7 +823,8 @@ class Ledger(unittest.TestCase):
         run = self.new_run('run-open')
         self.attempt(run, 'C1', 'red', 1, BASE, 'f' * 40, 'quality', 'red:scope')
         for _ in range(2):
-            run.append('launch', bead='C1', stage='red', attempt='C1-red-2', iteration=2, parent=BASE)
+            run.append('launch', bead='C1', stage='red', attempt='C1-red-2', iteration=2, parent=BASE,
+                       pack_sha256=pack_of('C1-red-2'))
         status, out, err = self.call('report', run.directory)
         self.assertEqual(status, 0, err)
         lines = out.splitlines()

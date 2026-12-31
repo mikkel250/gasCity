@@ -86,7 +86,7 @@ expect 'a longer ID' 1 "$full" prepare --from-test-commit "${commit}0" --trial r
 # Runs of one plan, by hand, so that the cases know their names. batch RUN FORMULA TRIAL REPLAY, the last two as JSON.
 model=$(pilot-run prepare --task help "$base" 2>/dev/null)
 batch() {
-    mkdir -p "$runs/$1/packs"
+    mkdir -p "$runs/$1"
     cp /opt/factory/planner/specs/catalog-batch-v1.md "$runs/$1/spec.md"
     jq -nc --arg base "$base" --arg spec "$(sha256sum "$runs/$1/spec.md" | cut -d ' ' -f 1)" \
         '{base_commit: $base, spec_sha256: $spec, beads: [range(1; 6) | {id: "C\(.)"}]}' > "$runs/$1/plan.json"
@@ -104,7 +104,7 @@ jq -n --arg base "$base" --arg red "$commit" --slurpfile manifest "$runs/$model/
         source_config_sha256: $source.config_sha256},
      ledger: [["C1", "red", $base, $c1], ["C1", "green", $c1, $start], ["C2", "red", $start, $red] |
         {bead: .[0], stage: .[1], attempt: "\($source.run)/ff-\(.[0])-\(.[1])", iteration: 1, parent: .[2], $source} as $of |
-        .[3] as $commit | {type: "launch"} + $of, {type: "judging", $commit, seed: 7} + $of,
+        .[3] as $commit | {type: "launch", pack_sha256: ("5" * 64)} + $of, {type: "judging", $commit, seed: 7} + $of,
         {type: "verdict", $commit, seed: 7, class: "pass", check: "\($of.stage):pass"} + $of +
         if $of.stage == "green" then {commands: {set: "catalog-v1", compared: 248, complete: true}} else {} end]}
     ' > "$scratch/source.json"
@@ -152,7 +152,8 @@ gate = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_st
 loader.exec_module(gate)
 run = gate.Run(pathlib.Path(sys.argv[2]))
 run.load()
-run.append('launch', bead='C2', stage='green', attempt='ff-1', iteration=1, parent=sys.argv[3])
+run.append('launch', bead='C2', stage='green', attempt='ff-1', iteration=1, parent=sys.argv[3],
+           pack_sha256='5' * 64)
 PY
 rm "$directory/ledger.lock"
 for run in run-Replay1 run-Batch01; do

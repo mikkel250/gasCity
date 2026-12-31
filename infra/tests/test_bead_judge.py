@@ -30,6 +30,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'infra/tests/catalog-c1'), str(ROOT / 'inf
 from benchmark import admit  # noqa: E402
 from infra.bead_judge import judge as bead_judge  # noqa: E402
 from infra.oracle.catalog import IMAGE  # noqa: E402
+from infra.planner import commit_packs, preflight  # noqa: E402
 from infra.publisher import catalog as publisher  # noqa: E402
 import replay  # noqa: E402
 
@@ -1105,6 +1106,123 @@ class GreenRules(JudgeCase):
             with self.subTest(name):
                 self.refused(green(edit(good, old, new)), 'green:produces')
 
+    def test_a_commit_is_accepted_only_if_a_later_pack_can_show_its_declarations(self):
+        """The renderer stops the run at a consumed name that it calls missing, so green refuses exactly those commits.
+
+        Every version here has the planned types, and passes the accepted test and the types' contract.
+        """
+        declarations = ('type Tally struct { Count int }', 'func (t *Tally) Add(code string) int', 'func (t Tally) Total() int',
+                        'const (\n\tLow = 1\n\tHigh = 9\n)', 'var Limit int', 'func Pick[T any](item T) T')
+
+        def change(plan):
+            plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in declarations]
+            plan['beads'][1]['red']['missing_symbols'] += [
+                'Tally', 'Tally.Add', 'Tally.Total', 'Low', 'High', 'Limit', 'Pick']
+        plan, parent = changed_plan(self, change), CHAIN.beads['C2'][0]
+        test = RedRules.c2(self, 'var tally Tally\n\tif tally.Add("a") != 1 || tally.Total() != 1 || Low+High != 10 || Limit != 0 {\n'
+                           '\t\tt.Fatal(tally)\n\t}')
+        red = self.repo.commit([parent], {'catalog_c2_test.go': test.encode()})
+        add = 'func (t *Tally) Add(code string) int {\n\tt.Count++\n\treturn t.Count\n}\n'
+        total, pick = 'func (t Tally) Total() int { return t.Count }\n', 'func Pick[T any](item T) T { return item }\n'
+        tally, group = 'type Tally struct {\n\tCount int\n}\n', 'const (\n\tLow  = 1\n\tHigh = 9\n)\n'
+        read = 'func readRecords(input io.Reader) ([]string, error) {'
+        good = '\n'.join((self.reference('C2', 'batch.go'), tally, add, total, group, 'var Limit int\n', pick))
+
+        def drifts(commit):
+            """Whether the renderer finds a planned declaration missing, as it would for a bead that consumes them all."""
+            with tempfile.TemporaryDirectory() as temp:
+                export = Path(temp).resolve() / 'export'
+                commit_packs.export_commit(self.repo.path, commit, export)
+                source = commit_packs.CommitSource(export, commit_packs.commit_blobs(self.repo.path, commit))
+                produced = json.loads(plan.read_text())['beads'][1]['produces']
+                try:
+                    commit_packs.available_interfaces(
+                        {'id': 'C3', 'consumes': [{'from': 'C2', **item} for item in produced]}, source)
+                except commit_packs.InterfaceDrift:
+                    return True
+                return False
+
+        def judged(changes, on=red, **options):
+            commit = self.repo.commit([on], {path: code.encode() for path, code in changes.items()})
+            verdict = self.judge('C2', 'green', commit, test_commit=red, plan=plan, **options)
+            self.assertEqual(verdict['check'] != 'green:pass', drifts(commit), verdict)
+            return commit, verdict
+        for name, changes in {
+            'as planned': {},
+            'a type alias': {tally: 'type Tally = tally\n\ntype tally struct {\n\tCount int\n}\n'},
+            'grouped types': {tally: 'type (\n\tTally struct {\n\t\tCount int\n\t}\n\tother int\n)\n'},
+            'constants apart': {group: 'const Low = 1\n\nconst High = 9\n'},
+            'a grouped variable': {'var Limit int\n': 'var (\n\tLimit int\n\tother int\n)\n'},
+        }.items():
+            code = good
+            for old, new in changes.items():
+                code = edit(code, old, new)
+            with self.subTest(name):
+                self.assertEqual(judged({'batch.go': code})[1]['check'], 'green:pass')
+        variable = edit(good, read, 'var readRecords = func(input io.Reader) ([]string, error) {')
+        promoted = edit(good, tally, 'type Tally struct {\n\tCount int\n\tadder\n}\n\ntype adder struct{ n int }\n').replace(
+            add, 'func (a *adder) Add(code string) int {\n\ta.n++\n\treturn a.n\n}\n')
+        promoted = edit(promoted, 'Total() int { return t.Count }', 'Total() int { return t.n }')
+        for name, code, missing in (
+            ('a variable for a function', variable, "func 'readRecords'"),
+            ('a promoted method', promoted, "func 'Tally.Add'"),
+            ('a method of an alias\'s type', edit(good, tally, 'type Tally = tally\n\ntype tally struct {\n\tCount int\n}\n')
+             .replace('(t *Tally)', '(t *tally)'), "func 'Tally.Add'"),
+            ('no generic function', edit(good, f'\n{pick}', ''), "func 'Pick'"),
+        ):
+            with self.subTest(name):
+                self.refused(judged({'batch.go': code})[1], 'green:produces', 'missing or has another type or kind',
+                             detail=f"^package '.' does not declare {missing} in a file that workers build, but the plan says 'func ")
+        # The go command here builds this file, but a worker on the other processor would not.
+        machine = subprocess.run(['go', 'env', 'GOARCH'], check=True, capture_output=True, text=True).stdout.strip()
+        constrained = edit(good, 'package main\n', f'//go:build {machine}\n\npackage main\n')
+        self.refused(judged({'batch.go': constrained})[1], 'green:produces', detail='in a file that workers build')
+
+        # C3 may not change the way either. When an accepted C2 commit already did, nobody is charged.
+        for name, before, after, check, result in (
+            ('kept', good, good, 'green:pass', 'pass'),
+            ('changed later', good, variable, 'green:produces', 'quality'),
+            ('wrong at the parent', variable, variable, 'input:parent', 'infrastructure'),
+            ('repaired', variable, good, 'input:parent', 'infrastructure'),
+        ):
+            with self.subTest(name):
+                accepted = self.repo.commit([red], {'batch.go': before.encode()})
+                later = self.repo.commit([accepted], {'catalog_c3_test.go': fixture_test('C3')})
+                reference, written = self.reference('C3', 'batch.go'), self.reference('C2', 'batch.go')
+                body = after.removeprefix(written if after is good else written.replace(
+                    read, 'var readRecords = func(input io.Reader) ([]string, error) {'))
+                code = reference if after is good else reference.replace(
+                    read, 'var readRecords = func(input io.Reader) ([]string, error) {')
+                verdict = self.green('C3', {'batch.go': (code + body).encode()}, on=later, parent=accepted, test_commit=later,
+                                     plan=plan)
+                self.refused(verdict, check, result=result, detail="func 'readRecords'" if check != 'green:pass' else None)
+
+    def test_a_package_that_go_could_not_inspect_is_not_charged(self):
+        # go list -e exits 0 and leaves out what it could not read, so a correct commit would seem to declare nothing.
+        original = bead_judge.run
+        denied = {'Error': {'Err': 'open batch.go: permission denied'}, 'Incomplete': True}
+        for name, answer, reason in (
+            ('directory', (0, denied, b''), 'did not inspect batch.go'),
+            ('file', (0, {**denied, 'GoFiles': ['main.go'], 'InvalidGoFiles': ['batch.go']}, b''), 'did not inspect batch.go'),
+            ('no reason', (0, {'GoFiles': ['main.go']}, b''), 'did not inspect batch.go'),
+            ('no answer', (1, None, b'no space left on device\n'), 'go exited 1'),
+        ):
+            for builds in (('amd64',), ('arm64',), ('amd64', 'arm64')):
+                listed = []
+
+                def fake(command, answer=answer, builds=builds, listed=listed, **kwargs):
+                    if '-find' not in command:
+                        return original(command, **kwargs)
+                    place, build = Path(kwargs['cwd']).name.partition('-')[2], kwargs['env']['GOARCH']
+                    listed.append((place, build))
+                    if place != 'commit' or build not in builds:
+                        return original(command, **kwargs)
+                    status, found, err = answer
+                    return status, b'' if found is None else json.dumps(found).encode(), err
+                with self.subTest(name, builds=builds), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                    self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'infra:gosource', reason, 'infrastructure')
+                    self.assertIn(('parent', builds[0]), listed)
+
     def test_type_planned_as_an_empty_struct_must_be_a_struct(self):
         def change(plan):
             plan['beads'][1]['produces'].append({'package': '.', 'declaration': 'type (\n\tMarker struct{}\n\tOther struct{}\n)'})
@@ -1909,6 +2027,21 @@ class Stockroom(JudgeCase):
                 self.assertEqual(before, answers(f'{task}-solved', [*seed, DEV / task / 'reference.patch']))
                 # The log gives no diagnostic, so only a usage error and an unknown SKU have a status of their own.
                 self.assertEqual([status for status, _, _ in before], [0] + 31 * [2] + 5 * [0] + [3] + 6 * [0])
+
+    def test_every_dev_reference_declares_what_its_plan_says(self):
+        # The part of green:produces that a later bead's pack relies on. Only D1 and D7 have a judged chain here.
+        missing = {}
+        for task in sorted(path.parent.name for path in DEV.glob('*/reference.patch')):
+            seed = [path for path in [DEV / task / 'seed.patch'] if path.exists()]
+            admit.make_tree(self.temp / task, [*seed, DEV / task / 'reference.patch'])
+            packages = preflight.GoPackages(self.temp / task, tree_files(self.temp / task))
+            for bead in json.loads((DEV / task / 'plan.json').read_text())['beads']:
+                for item in bead['produces']:
+                    planned = preflight.parse_go({0: {'Declaration': item['declaration']}})[0]
+                    missing.setdefault(task, set()).update(packages.declares(item['package'], planned)[1])
+        # D2's reference is older than its plan and has these under other names, so no judge ever accepted it for that plan.
+        self.assertEqual({task: names for task, names in missing.items() if names}, {'D2': {'ParsePacks', 'Event.WrittenQty'}})
+        self.assertEqual(len(missing), 5, 'the tasks whose plans name a declaration')
 
     def test_undeclared_command_change_is_refused(self):
         start = '\tcmd, err := parseArgs(args)\n'

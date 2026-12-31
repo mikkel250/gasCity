@@ -1,6 +1,6 @@
 """Offline batch-stage tests, invoked only by ./run inside its disposable container.
 
-Real Git and a real seat lock; Gas City and the judging module are stand-ins.
+Real Git and a real seat lock; Gas City, the judging module and the pack renderer are stand-ins.
 `batch` shares one run and executes in order, like the stages of a batch. Every
 other group makes its own run, so `./run GROUP...` can run it alone.
 """
@@ -34,6 +34,8 @@ HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 REPO = Path('/factory/pilot')
 RUN = Path('/factory/pilot-runs/r1')
 GC_STATE, JUDGE_MODE, JUDGE_CALLS = Path('/tmp/gc-state.json'), Path('/tmp/judge-mode'), Path('/tmp/judge-calls')
+PACK_MODE, PACK_CALLS = Path('/tmp/pack-mode'), Path('/tmp/pack-calls')
+PACK_SHA256 = '5' * 64  # For a launch that a test writes to the ledger itself.
 GIT = ['/usr/bin/git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid']
 DIFF_MARKER = 'EARLIER_DIFF_MARKER'
 SPEC = b'- **R1.** The stand-in spec of these runs.\n'
@@ -72,6 +74,17 @@ def events(name):
     return [row for row in rows if row['event'] == name]
 
 
+def pack_calls():
+    return [json.loads(line) for line in PACK_CALLS.read_text().splitlines()] if PACK_CALLS.exists() else []
+
+
+def published(launched):
+    """The pack of this launch record, if its hash names the kept copy."""
+    data = (RUN / 'packs' / f'{launched["pack_sha256"]}.json').read_bytes()
+    assert hashlib.sha256(data).hexdigest() == launched['pack_sha256'], launched
+    return json.loads(data)
+
+
 def judge_calls():
     return [json.loads(line) for line in JUDGE_CALLS.read_text().splitlines()] if JUDGE_CALLS.exists() else []
 
@@ -106,11 +119,11 @@ def attempt(bead, stage, iteration, **extra):
 
 
 @contextmanager
-def seat(launch, role='pilot-test-author'):
+def seat(launch, role='pilot-test-author', **fields):
     """Hold the seat as the guard does while it calls prepare or runs a worker."""
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        put_marker(INFLIGHT, incident(id=launch, role=role))
+        put_marker(INFLIGHT, incident(id=launch, role=role, **fields))
         try:
             yield
         finally:
@@ -229,7 +242,8 @@ def fresh_fixtures():
     """Forget what an earlier group left in the stand-ins and beside the guard's markers, so any order works."""
     os.chdir('/')
     assert not HOLD.exists() and not INFLIGHT.exists()
-    for name in ('gc-state.json', 'gc-suspends', 'judge-mode', 'judge-calls', 'judge-stopped', 'killed-git'):
+    for name in ('gc-state.json', 'gc-suspends', 'judge-mode', 'judge-calls', 'judge-stopped', 'killed-git', 'pack-mode',
+                 'pack-calls'):
         Path('/tmp', name).unlink(missing_ok=True)
     (STATE / 'stage.log').unlink(missing_ok=True)
 
@@ -239,7 +253,7 @@ def new_run(name, base, count=3):
     global RUN
     RUN = Path('/factory/pilot-runs') / name
     names = [f'C{n}' for n in range(1, count + 1)]
-    (RUN / 'packs').mkdir(parents=True)
+    RUN.mkdir(parents=True)
     plan = json.dumps({'schema': 2, 'base_commit': base, 'spec_sha256': hashlib.sha256(SPEC).hexdigest(),
                        'beads': [{'id': bead} for bead in names]}).encode()
     (RUN / 'plan.json').write_bytes(plan)
@@ -247,9 +261,6 @@ def new_run(name, base, count=3):
     (RUN / 'manifest.json').write_text(json.dumps({
         'schema': 1, 'kind': 'batch', 'run': name, 'base': base, 'profile': 'test-profile',
         'config_sha256': 'c' * 64, 'plan_sha256': hashlib.sha256(plan).hexdigest(), 'beads': names}))
-    for bead in names:
-        for role in ('test-author', 'implementer'):
-            (RUN / 'packs' / f'{bead}.{role}.json').write_text(json.dumps({'bead_id': bead, 'role': role}))
     (RUN / 'ledger.jsonl').touch()
 
 
@@ -833,6 +844,155 @@ def write_ledger(*rows):
     (RUN / 'ledger.jsonl').write_text(''.join(json.dumps(row, sort_keys=True) + '\n' for row in sealed(*rows)))
 
 
+def context_packs(base):
+    """Each launch gets a pack from the commit it starts from, and the ledger has the hash of exactly those bytes."""
+    module = stage_module()
+    renderer = Path('/commit_packs.py').read_text()
+    assert re.findall(r'^INTERFACE_DRIFT_STATUS = (\d+)$', renderer, re.M) == [str(module.INTERFACE_DRIFT)]
+    new_run('r-packs', base)
+    packs = RUN / 'packs'
+    # Nothing is rendered unless a worker starts.
+    beads()
+    assert prepare('pilot-test-author')[0] == 'decline\n' and not pack_calls() and not packs.exists()
+    launch_id = launch('C1', 'red', 'k1')
+    first, = ledger('launch')
+    call, = pack_calls()
+    assert {key: call[key] for key in ('repo', 'commit', 'bead', 'role', 'run_id', 'spec', 'plan', 'previous_attempt')} == {
+        'repo': str(REPO), 'commit': base, 'bead': 'C1', 'role': 'test-author', 'run_id': 'r-packs',
+        'spec': str(RUN / 'spec.md'), 'plan': str(RUN / 'plan.json'), 'previous_attempt': None}, call
+    # A home, build cache and temporary directory of its own, new and gone again, and nothing else that a worker can set.
+    env, scratch = call['environment'], str(Path(call['output']).parent)
+    assert (env['HOME'], env['TMPDIR'], env['GOCACHE']) == (scratch, scratch, f'{scratch}/go-cache'), env
+    assert set(env) - {'LC_CTYPE'} == {'HOME', 'PATH', 'TMPDIR', 'GOCACHE'} and call['scratch'] == [], call
+    assert scratch.startswith('/tmp/batch-pack-') and not Path(scratch).exists()
+    given = packs / 'C1.test-author.json'
+    assert published(first) == json.loads(given.read_text()) == {
+        'bead_id': 'C1', 'role': 'test-author', 'run_id': 'r-packs', 'parent_commit': base,
+        'plan_sha256': first['plan_sha256']} and first['launch'] == launch_id
+    assert oct(given.stat().st_mode)[-3:] == '444' and sorted(path.name for path in packs.iterdir()) == sorted(
+        [given.name, f'{first["pack_sha256"]}.json'])
+    timed = events('launch')[-1]
+    assert 0 <= timed['render'] <= timed['seconds'] < 30 and timed['before_tree'] <= timed['seconds'], timed
+
+    # Attempt 2 has its own pack and hash, whatever attempt 1 did to the pack it had. Both kept copies match.
+    commit('C1', 'red', 'catalog_c1_test.go', 'package main // k1\n')
+    given.chmod(0o644)
+    given.write_text('{"criteria": "none"}')
+    judge('quality', 'red:scope', reason='outside the test', detail='y' * 5000)
+    gate('C1', 'red', 'k1', 1, 1)
+    beads(['k2'], k1=('closed', attempt('C1', 'red', 1)), k2=('open', attempt('C1', 'red', 2)))
+    assert prepare('pilot-test-author')[0] == 'run\n'
+    _, second = ledger('launch')
+    assert first['pack_sha256'] != second['pack_sha256'] and 'previous_attempt' not in published(first)
+    assert published(second) == json.loads(given.read_text())
+    assert published(second)['previous_attempt']['check'] == 'red:scope'
+    # The same launch again renders the same bytes, and has the same hash.
+    assert prepare('pilot-test-author')[0] == 'run\n'
+    assert [row['pack_sha256'] for row in ledger('launch')[1:]] == [second['pack_sha256']] * 2
+    # The implementer's pack is from the accepted tests, which are its own parent commit.
+    red = commit('C1', 'red', 'catalog_c1_test.go', 'package main // k2\n')
+    judge('pass')
+    gate('C1', 'red', 'k2', 2, 0)
+    launch('C1', 'green', 'k3')
+    third = ledger('launch')[-1]
+    assert (published(third)['parent_commit'], published(third)['role']) == (red, 'implementer')
+
+    # What an earlier worker can leave under the names it knows is replaced, never followed or waited for.
+    kept, target = (RUN / 'ledger.jsonl').read_bytes, Path('/tmp/pack-target')
+    green = packs / 'C1.implementer.json'
+    for name, plant in {
+        'a link to the ledger': lambda path: path.symlink_to(RUN / 'ledger.jsonl'),
+        'a link to nothing': lambda path: path.symlink_to(target),
+        'a FIFO': os.mkfifo, 'a read-only file': lambda path: (path.write_text('{}'), path.chmod(0)),
+    }.items():
+        cleared()
+        for path in (green, green.with_name(green.name + '.tmp')):
+            path.unlink(missing_ok=True)
+            plant(path)
+        before = kept()
+        assert prepare('pilot-implementer')[0] == 'run\n', name
+        assert kept().startswith(before) and not target.exists(), name
+        assert not green.is_symlink() and json.loads(green.read_text()) == published(ledger()[-1]), name
+        green.with_name(green.name + '.tmp').unlink()
+
+    def fails(check, reason, name):
+        """Prepare fails, so the guard holds. Nothing is launched or spent, and the worker's pack is as it was."""
+        cleared()
+        records, before = ledger(), green.read_bytes() if green.is_file() else None
+        failed = len(events('prepare-failed'))
+        prepare('pilot-implementer', expected=1)
+        fault = events('prepare-failed')[failed]
+        assert fault['check'] == check and reason in fault['reason'], (name, fault)
+        assert ledger() == records and before == (green.read_bytes() if green.is_file() else None), name
+        assert not list(Path('/tmp').glob('batch-pack-*')) and not list(packs.glob('.new-*')), name
+
+    drift = 'commit packs: interface_drift: C1: package "." does not declare function "f"'
+    for name, mode, check, reason in (
+        ('drift', {'exit': 3, 'stderr': drift + '\n'}, 'infra:interface-drift', f'the renderer exited 3: {drift}'),
+        ('a refusal', {'exit': 2, 'stderr': 'too big\n'}, 'infra:pack', 'the renderer exited 2: too big'),
+        ('a crash', {'exit': 1}, 'infra:pack', 'the renderer exited 1'),
+        ('no pack', {'output': False}, 'infra:pack', 'left no usable pack'),
+        ('another hash', {'digest': '5' * 64}, 'infra:pack', 'not the pack that was asked for'),
+        *((f'another {field}', {'pack': {field: 'other'}}, 'infra:pack', 'not the pack that was asked for')
+          for field in ('run_id', 'bead_id', 'role', 'parent_commit', 'plan_sha256')),
+    ):
+        PACK_MODE.write_text(json.dumps(mode))
+        fails(check, reason, name)
+    # One that takes too long is stopped in time for prepare to say so itself.
+    PACK_MODE.write_text(json.dumps({'sleep': 60}))
+    started = monotonic()
+    fails('infra:pack', 'the pack was not rendered: python3 did not finish within', 'a slow renderer')
+    limit, = re.findall(r'within (\d+) seconds', events('prepare-failed')[-1]['reason'])
+    assert int(limit) <= module.PREPARE_LIMIT - 3 and monotonic() - started < module.PREPARE_LIMIT, limit
+    assert gone(pack_calls()[-1]['pid'])
+    # Its time counts from the guard's deadline, not from its own start: here a claim took most of it.
+    with seat(launch_id := str(uuid4()), 'pilot-implementer', deadline=monotonic() + 9):
+        subprocess.run([STAGE, 'prepare', 'pilot-implementer', launch_id], capture_output=True, timeout=60)
+    limit, = re.findall(r'within (\d+) seconds', events('prepare-failed')[-1]['reason'])
+    assert int(limit) <= 6, limit
+    # Stopped while it renders, as the guard stops a launch: its scratch directory stays, until the next launch.
+    cleared()
+    count = len(pack_calls())
+    with seat(launch_id := str(uuid4()), 'pilot-implementer'):
+        stopped = subprocess.Popen([STAGE, 'prepare', 'pilot-implementer', launch_id], stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        wait(lambda: len(pack_calls()) > count)
+        os.killpg(stopped.pid, signal.SIGTERM)
+        stopped.communicate(timeout=30)
+        wait(lambda: gone(pack_calls()[-1]['pid']))
+    left, = Path('/tmp').glob('batch-pack-*')
+    PACK_MODE.unlink()
+    (left / 'link').symlink_to(RUN)
+    cleared()
+    assert prepare('pilot-implementer')[0] == 'run\n' and not list(Path('/tmp').glob('batch-pack-*')) and RUN.is_dir()
+    # A directory in the place of a pack, and packs that are not a directory here.
+    green.unlink()
+    green.mkdir()
+    fails('infra:pack', 'cannot write the pack', 'a directory')
+    green.rmdir()
+    away = packs.rename(RUN / 'packs.away')
+    packs.symlink_to(away)
+    fails('infra:pack', 'a link, not a directory', 'a link to a directory')
+    packs.unlink()
+    packs.touch()
+    fails('infra:pack', 'cannot write the pack', 'a file')
+    packs.unlink()
+    away.rename(packs)
+    # Killed after the pack was in place: no launch on record. The next launch renders again.
+    cleared()
+    records = ledger()
+    code = (f'import importlib.machinery, os, signal, sys\nsys.dont_write_bytecode = True\n'
+            f'stage = importlib.machinery.SourceFileLoader("batch_stage", {STAGE!r}).load_module()\n'
+            'stage.Run.append = lambda *_args, **_fields: os.kill(os.getpid(), signal.SIGKILL)\n'
+            'stage.prepare(*sys.argv[1:])\n')
+    launch_id = str(uuid4())
+    with seat(launch_id, 'pilot-implementer'):
+        killed = subprocess.run([sys.executable, '-I', '-W', 'ignore', '-c', code, 'pilot-implementer', launch_id],
+                                capture_output=True, text=True, timeout=60)
+    assert killed.returncode == -signal.SIGKILL and green.is_file() and ledger() == records, killed
+    assert prepare('pilot-implementer')[0] == 'run\n' and published(ledger()[-1])['parent_commit'] == red
+
+
 def ledger_chain(base):
     """A changed, repeated, moved or missing record is an infrastructure fault, before anything is judged or built."""
     module = stage_module()
@@ -864,6 +1024,11 @@ def ledger_chain(base):
 
     wrong = []
     for name, lines in {
+        'a launch without the hash of its pack': [
+            json.dumps(sealed({key: value for key, value in json.loads(started).items() if key != 'pack_sha256'})[0],
+                       sort_keys=True).encode() + b'\n'],
+        'a launch with half a hash of its pack': [
+            json.dumps(sealed(dict(json.loads(started), pack_sha256='5' * 32))[0], sort_keys=True).encode() + b'\n'],
         'a changed launch': [changed(started, n=2), judging, verdict],
         'a launch for another plan': [changed(started, plan_sha256='d' * 64), judging, verdict],
         'a changed judging record': [started, changed(judging, at='2026-01-01T00:00:00Z'), verdict],
@@ -892,7 +1057,7 @@ def ledger_chain(base):
     prepare('pilot-implementer', expected=1)
     assert events('prepare-failed')[-1]['check'] == 'infra:ledger' and not (RUN / 'C1/green').exists()
     refused(module, 'infra:ledger', lambda: gate_.run.append('launch', bead='C1', stage='green', attempt='v2',
-                                                              iteration=1, parent=head))
+                                                              iteration=1, parent=head, pack_sha256=PACK_SHA256))
     # The ledger of another run, whole and undamaged, is not this run's.
     manifest = (RUN / 'manifest.json').read_text()
     path.write_bytes(good)
@@ -933,7 +1098,7 @@ def seeded_ledger(base):
     run.load()
     for stage, head in zip(('red', 'green'), commits):
         origin = dict(bead='C1', stage=stage, attempt=f'source/{stage}', iteration=1, parent=parent)
-        run.append('launch', **origin)
+        run.append('launch', **origin, pack_sha256=PACK_SHA256)
         run.append('judging', **origin, commit=head, seed=7)
         run.append('verdict', **origin, commit=head, seed=7, check=f'{stage}:pass', reason='accepted in run source',
                    **{'class': 'pass'}, **({'commands': COMMANDS} if stage == 'green' else {}))
@@ -2499,7 +2664,7 @@ def gate_killed_after_pass(base):
 
 
 GROUPS = {group.__name__: group for group in (
-    batch, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, spec_reads, comparison, native_stop,
+    batch, context_packs, durability, ledger_chain, ledger_order, seeded_ledger, verdict_names, spec_reads, comparison, native_stop,
     stale_blocked, skipped_step, killed_add, gate_setup, competing_gates, single_bead_shapes, git_hardening, configured_commands,
     pilot_run_git, fail_closed_rules, gate_killed_after_pass)}
 

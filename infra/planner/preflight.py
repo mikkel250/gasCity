@@ -93,6 +93,8 @@ GO_PLATFORM_SUFFIXES = frozenset('''
     386 amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le
     ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm
 '''.split())
+# Workers build for Linux without cgo, on either processor. go_tool() sets the rest.
+WORKER_BUILDS = [{'GOOS': 'linux', 'GOARCH': processor, 'CGO_ENABLED': '0'} for processor in ('amd64', 'arm64')]
 PLAN_SHA256 = re.compile(r'[0-9a-f]{64}')
 
 
@@ -751,6 +753,107 @@ def parse_go(requests, run=None):
         detail = (exc.stderr or '').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
         raise CheckUnavailable(f'Go syntax checker unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
     return dict(zip(requests, json.loads(result.stdout), strict=True))
+
+
+# The lists in which `go list` puts a file that it could read. It puts one that it couldn't only in InvalidGoFiles.
+INSPECTED_GO_FILES = ('GoFiles', 'CgoFiles', 'IgnoredGoFiles', 'TestGoFiles', 'XTestGoFiles')
+
+
+def worker_files(directory, names, run=None):
+    """Return the names of the directory's non-test Go files that Go includes in all of WORKER_BUILDS.
+
+    names are the Go files that must be there. If Go did not inspect each of them, its answer says nothing about what
+    the directory declares: CheckUnavailable. run(command, cwd=DIRECTORY, settings=ENVIRONMENT) returns the command's
+    stdout, as for parse_go.
+    """
+    # -find only reads the files in the directory, and no go.mod. It compiles nothing and looks up no import. With -e
+    # the command exits 0 whatever it finds, and Error says what was wrong.
+    arguments = ['list', '-find', '-e', f'-json={",".join(INSPECTED_GO_FILES)},InvalidGoFiles,Error', '.']
+    included = []
+    for build in WORKER_BUILDS:
+        if run:
+            listed = run(['go', *arguments], cwd=directory, settings=build)
+        else:
+            go, env = go_tool()
+            try:
+                listed = subprocess.run([go, *arguments], cwd=directory, env={**env, **build}, capture_output=True, check=True,
+                                        timeout=60).stdout
+            except (OSError, subprocess.SubprocessError) as exc:
+                detail = exc.stderr.decode('utf-8', 'replace').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
+                raise CheckUnavailable(f'go list unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
+        found = json.loads(listed)
+        unread = set(names).difference(*(found.get(kind, ()) for kind in INSPECTED_GO_FILES))
+        # Go also sets Error when it inspected everything: no file is in this build, or one of those it lists as invalid
+        # too has bad syntax or another package, which the caller finds for itself.
+        unexplained = found.get('Error') and found.get('GoFiles') and not found.get('InvalidGoFiles')
+        if unread or unexplained:
+            reason = (found.get('Error') or {}).get('Err', 'it gave no reason')
+            raise CheckUnavailable(f'go list did not inspect {", ".join(sorted(unread)) or "the package"} for '
+                                   f'{build["GOARCH"]}: {reason}')
+        included.append(set(found.get('GoFiles', ())))
+    return set.intersection(*included)
+
+
+class GoPackages:
+    """What the Go files of one exported commit declare, in the packages that workers build.
+
+    commit_packs.py shows a worker the declarations it consumes, and stops the run if one is not there. The bead judge
+    accepts a commit only if they are, by the same rule, so an accepted commit can't stop a later launch that way.
+    """
+
+    def __init__(self, export, paths, run=None):
+        """paths are the commit's own. run replaces subprocess.run, as for parse_go and worker_files."""
+        self.export, self.paths, self.run = export, paths, run
+        self.parsed, self.packages = {}, {}
+
+    def exists(self, path):
+        # The host's file system may ignore case, but the commit doesn't.
+        return path in self.paths
+
+    def in_worker_package(self, path):
+        """Return whether `go test ./...` at the root looks for packages in the file's directory."""
+        nested_module = any(self.exists((parent / 'go.mod').as_posix()) for parent in Path(path).parents
+                            if parent != Path('.'))
+        return not nested_module and not go_ignores_path(path)
+
+    def package_files(self, directory):
+        """Return the paths of the non-test files that workers build of the directory's Go package."""
+        if directory not in self.packages:
+            # Start from the commit's own paths. A host that ignores case may find the directory under another
+            # spelling, or show the files of two directories as one.
+            committed = {path for path in self.paths
+                         if Path(path).parent.as_posix() == directory and self.in_worker_package(path)}
+            expected = [Path(path).name for path in committed if path.endswith('.go')]
+            names = worker_files(self.export / directory, expected, self.run) if expected else ()
+            paths = sorted(committed.intersection((Path(directory) / name).as_posix() for name in names))
+            self.parse(paths)
+            packages = {self.parsed[path]['package'] for path in paths}
+            if len(packages) > 1:
+                raise ValueError(f'directory {directory!r} has files of several packages: {", ".join(sorted(packages))}')
+            self.packages[directory] = paths
+        return self.packages[directory]
+
+    def parse(self, paths):
+        requests = {path: {'Path': str(self.export / path), 'Sources': True}
+                    for path in paths if path not in self.parsed}
+        self.parsed.update(parse_go(requests, self.run))
+        for path in paths:
+            if error := self.parsed[path].get('error'):
+                raise ValueError(f'cannot parse {path!r}: {error}')
+
+    def declarations(self, path):
+        return [(path, source) for source in self.parsed[path].get('sources', ())]
+
+    def declares(self, package, planned):
+        """Return where the package declares any name of a planned declaration, and the names that it doesn't declare.
+
+        planned is what parse_go found in the plan's text. A name counts only if it has the same keyword there and here:
+        a variable that holds a function is not that function, nor is a promoted method one of the outer type's own.
+        """
+        names = {name for name in planned['symbols'] if not is_repeatable_go_name(name)}
+        found = [(path, place) for built in self.package_files(package) for path, place in self.declarations(built)
+                 if place['kind'] == planned['kind'] and not names.isdisjoint(place['symbols'])]
+        return found, names.difference(*(place['symbols'] for _, place in found))
 
 
 def base_test_files(checkout, directories):

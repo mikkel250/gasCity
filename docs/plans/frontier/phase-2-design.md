@@ -596,17 +596,17 @@ Risk flags stay informational. Path words alone will miss most `stockroom` risk,
   "interfaces": {"available": ["verbatim declarations at parent_commit"], "must_provide": []},
   "excerpts": [{"path": "...", "symbol": "...", "lines": "12-58", "blob": "sha", "text": "verbatim"}],
   "commands": ["go test ./..."],
-  "omitted": ["excerpts dropped for size, by name"],
+  "omitted": ["excerpts that are gone at parent_commit or dropped for size, by name"],
   "risk": {"tier": "complex", "flags": ["shared-files"]}
 }
 ```
 
 - **Role split.** The test author's `may_edit` holds `test_files`; the implementer's holds `files`. Both see the same criteria. The implementer also gets the accepted test files as excerpts.
 - **Whole requirements.** Include the exact text of each referenced requirement, not the planner's paraphrase.
-- **Interface check.** Before rendering, confirm that each consumed name is declared at `parent_commit`, as the same kind, in a file that workers build. If not, stop with `interface_drift` and return to the planner. It is not a worker failure and does not use an attempt.
+- **Interface check.** Before rendering, confirm that each consumed name is declared at `parent_commit`, as the same kind, in a file that workers build. If not, stop with `interface_drift` and return to the planner. It is not a worker failure and does not use an attempt. The bead judge requires the same of a commit before it accepts it, so accepted code can't make a later launch impossible. A `reads` file or symbol that is gone is not drift: `omitted` names it, and rendering goes on.
 - **Size.** At most 32 KiB. Drop `reads` excerpts last-listed first and name them in `omitted`. Never drop requirements, criteria, `keep` or interfaces. If those alone exceed the limit, the bead is too big and preflight fails.
 - **Retry.** Attempts after the first add the failed check identifier and at most 4 KiB of gate output. They never include the previous diff.
-- **Hash.** Record the pack hash in the bead and run manifest. The gate uses its own trusted copy of `may_edit`, not the bead text.
+- **Hash.** Record the hash of the pack's final bytes in the launch record of its attempt. `verify` copies it. The manifest has none, because its own hash is bound at launch, before any pack exists. The gate uses its own trusted copy of `may_edit`, not the bead text.
 
 ### 5.7 Judging the planner
 

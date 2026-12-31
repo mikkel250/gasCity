@@ -1,6 +1,6 @@
 # Running stockroom tasks through the factory
 
-**Date:** December 30, 2026 · **Status:** built except S3. [D1 passed live](../../evidence/2026-12-31-first-live-stockroom-run.md) on December 31, 2026 · **Base:** `90883ec` · **Charter:** §2, §4.1, §11 · **Wins on:** units S1 to S8 below. [`phase-2-design.md`](phase-2-design.md) still decides the experiments.
+**Date:** December 30, 2026 · **Status:** built. [D1 passed live](../../evidence/2026-12-31-first-live-stockroom-run.md) on December 31, 2026 · **Base:** `90883ec` · **Charter:** §2, §4.1, §11 · **Wins on:** units S1 to S8 below. [`phase-2-design.md`](phase-2-design.md) still decides the experiments.
 
 E0 to E4 need the live factory to run `benchmark/stockroom` tasks. Today it can run only Catalog plans. This plan gets one dev task, D1, through prepare, red, green, verify, lineage, export and the benchmark oracle. Then it gets E0 ready.
 
@@ -214,7 +214,7 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 - **Contract:** for every batch, the pack is rendered at each launch, after the clean tree and before the launch record.
   - **Size:** the retry text goes in before the pack is fitted to 32 KiB. Excerpts are dropped first, then the retry output is cut. The failed check's name, requirements and criteria always stay. An accepted test that doesn't fit is named in `omitted`, as today.
   - **Hash:** the final bytes are hashed into that attempt's launch record, and `verify` copies each attempt's hash into its file. The manifest isn't touched, because its own hash is bound at launch.
-  - A missing name (`interface_drift`) or a failed render makes prepare fail. The guard holds the seat and no attempt is spent. Go helpers use a private build cache, and Git may not fetch.
+  - A missing name (`interface_drift`) or a failed render makes prepare fail. The guard holds the seat and no attempt is spent. Nobody could retry the accepted code then, so the bead judge refuses such a commit first, by the same rule (`green:produces`). A `reads` name that is gone only goes to `omitted`. Go helpers use a private build cache, and Git may not fetch.
 - **Accept when:** the implementer's pack holds the accepted test or names it as omitted, and shows declarations at its own parent commit; attempt 2 with full retry text and a large test stays within 32 KiB; two attempts have two hashes that match their files; and prepare stays under 15 s of its 30, not counting the wait for a claim. Rendering D7's largest pack took 4.6 s with an empty cache.
 
 **S8. An empty struct must be a struct**
