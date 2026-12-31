@@ -66,6 +66,7 @@ python3 -I -B benchmark/admit.py benchmark/dev/D2                 # one task, in
 python3 -I -B benchmark/admit.py benchmark/dev/D*                 # all ten
 python3 -I -B benchmark/admit.py --sandbox host benchmark/dev/D2  # local Go toolchain
 python3 -B -m unittest benchmark/test_admit.py infra/tests/test_benchmark_isolation.py
+python3 -B -m unittest infra/tests/test_benchmark_run.py          # BENCHMARK_RUN_DOCKER=1 adds a run with Docker
 (cd benchmark/stockroom && go test ./...)
 ```
 
@@ -86,6 +87,101 @@ cut off is ended with every process it started. Go's scratch files go in the tas
 Removing a container has a time limit of its own, which the deadline does not cut short. The task's clock runs on
 meanwhile, so a slow removal can make the task run out of time. A container that the oracle could not remove is
 reported as `cleanup_failed` whether or not the time has run out.
+
+## Factory runs
+
+[`infra/operator/benchmark-run`](../infra/operator/benchmark-run) prepares a task for the factory, records how a run
+ended and scores its candidate. It decides whether a run counts as verified. **What a run is compared with is written
+on the host before the launch**, because workers can write every record inside the container. If evidence is missing or
+contradicts the approval, the command refuses.
+
+**Not usable end to end yet.** `pilot-run prepare` takes a spec and a seed only once unit S2 of the
+[plan](../docs/plans/frontier/stockroom-dispatch.md) is merged. `approve TASK_DIR` works today.
+
+It needs a Python with [`infra/planner/requirements.txt`](../infra/planner/requirements.txt), Git, Go and Docker. Its
+files are in `~/.local/state/gascity/benchmark` (`--state` picks another private directory outside the checkout).
+
+```sh
+run() { python3 -I infra/operator/benchmark-run "$@"; }
+city() { docker --context desktop-linux exec -i "$PROJECT-city-1" "$@"; }
+
+directory=$(run approve benchmark/dev/D1 | jq -r .directory)   # seed.bundle, spec.md, plan.json and approval.json
+for file in seed.bundle spec.md plan.json; do city sh -c "cat > /tmp/$file" < "$directory/$file"; done
+RUN=$(city pilot-run prepare --plan /tmp/plan.json --spec /tmp/spec.md --seed /tmp/seed.bundle)
+
+run approve benchmark/dev/D1 --project "$PROJECT" --run "$RUN" --wall-limit 3300   # before the launch
+city pilot-run launch "$RUN" | tee ~/.local/state/gascity/benchmark/runs/"$RUN"/launch.txt
+city pilot-run wait "$RUN" --timeout 55m
+
+run collect "$RUN" --end gates_passed
+run score "$RUN"   # straight after collect
+```
+
+**`approve TASK_DIR`** makes the seed commit described above, checks it against `task.json` and the plan, runs the
+planner's whole preflight and writes the approval. Nothing private to the task is in the bundle.
+
+**`approve` with `--run`** ties a prepared run to its task. Do it after `prepare` and before `launch`; a launched run
+is refused. **A data volume serves one run of a task.** Another run of the same task there is refused, even if the first
+was never launched, and so is any run once an unapproved one was launched there. The first time on a data volume it also
+records `config_sha256`, the profile, the tool versions and `main`. It does that only if no workflow has ever run there,
+single-bead runs included, and later runs on that volume are held to the same values.
+
+`--wall-limit` is the most seconds the workflow may take. `--experiment ID` names the
+[registration](../docs/experiments/README.md) the run belongs to. **A task outside `benchmark/dev` needs one**, so that a
+held-out task isn't spent by accident.
+
+An approval names contents, not places, so any checkout with the same files can go on with it. If a private package
+moves, approve it again from its new place; `score` looks for the suite there.
+
+**`collect RUN --end END`** checks the evidence and writes `receipt.json` in the run's directory: the end, its reason,
+the times, every attempt, and the hash of each file kept, the whole ledger among them. Every try reads everything again
+into a directory of its own (`collect.1`, `collect.2` and so on), and only a whole one becomes the receipt.
+
+| END | What it needs |
+|---|---|
+| `gates_passed` | A workflow that passed within the wall-time limit. `verify` passes, and its chain matches the approval, the ledger and `main`. Then the snapshot, the export and lineage agree on one candidate and one bundle, with all 44 `stockroom-v1` commands compared for every bead |
+| `blocked` | A workflow that failed within the limit, whose last step used all its attempts. The last one was reported blocked by its worker |
+| `capped` | The same, and the last attempt failed a check, or its worker skipped the gate by setting `gc.outcome=fail` |
+| `timeout` | A closed workflow that ran for longer than the limit, whether it was cancelled (`gc convoy delete WORKFLOW --force`) or finished late |
+| `infra`, `contaminated` | `--reason TEXT`. What else is missing or doesn't match is listed under `problems` |
+
+- **All but the last two need a ledger that fits the approval:** the steps in their order, each on the commit accepted
+  before it, no more attempts than the profile allows, and the same attempts in the report. `main` must be the approved
+  commit every time it is read.
+- **A gate that was lost is `infra`, not `capped`.** If the last attempt has no verdict, its bead in Gas City decides. If
+  the worker skipped the gate, `infra` is refused, because it would earn another run. If that bead is not of the bead,
+  stage and attempt number in the ledger, or doesn't tell, both are.
+- **`gates_passed` stops the factory** for the [snapshot](../docs/OPERATOR_POLICY.md) and starts it again. It refuses
+  while any other workflow is open or a launch is in progress, or if it loses the launch lock before the stop. No other
+  end stops or exports anything.
+- **A stop is on record before it happens.** The record goes only when Docker shows that the container was started again
+  after it. Until then every later command says so, and `gates_passed` is refused for that factory. A container that still
+  runs settles nothing, because Docker may be about to stop it. Start the factory if it is stopped. If it runs or is gone,
+  check it and use `benchmark-run clear-stop PROJECT`.
+- **A refusal by the snapshot, the export or lineage stands** from the moment it is on record (`snapshot.json`,
+  `export.json`, `lineage.json`). `--retry TEXT` tries again, and records in the receipt why it was infrastructure. After
+  any other refusal or an interruption, repeat the command. That takes a new snapshot; the earlier ones stay in the
+  backups directory.
+- `receipt_sha256` in the output is the hash that [`experiment.py`](../infra/pilot-telemetry/README.md#phase-2-experiments)
+  asks for.
+- A receipt is final. A repeat prints it again, and refuses if a kept file has changed.
+
+**`score RUN`** runs the [benchmark oracle](../infra/oracle/README.md#benchmark-oracle) on a `gates_passed` candidate.
+
+- A dev task outside an experiment: it prints the whole verdict.
+- **In an experiment: it prints only that the oracle ran.** The verdict goes to `sealed/`; don't open it. Once the
+  round's runs and quota are recorded, `score RUN --ledger LEDGER` shows whether it is a pass or a fail, if
+  `experiment.py` asks for that very run's verdict next.
+- `infra` is reported at once, with the hash of its receipt. **A pass or a fail is never run again**, even if the command
+  was killed right after the oracle answered.
+- **After anything else, `infra` included, the oracle runs again only with `--reconcile TEXT`**, which records why there
+  was no pass or fail. An oracle that never started is the one exception: repeat the command.
+
+For a task outside `benchmark/dev` and for every run of an experiment, **the commands print only sentences from a fixed
+list in the program**, and the few fields they make themselves: the run, task, end, paths and hashes. Everything that came
+from the container or a tool goes to `details.jsonl` in the state directory. Don't paste from it.
+
+It exits 0 when done, 1 if the verdict it shows is `fail`, and 3 if it refused or the oracle gave no answer.
 
 ## Admission rules
 
