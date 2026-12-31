@@ -160,12 +160,18 @@ def show(state, shown, code=None, detail=None, answer=None):
     The detail can quote a plan, a worker or a tool. It is kept in the state directory, if that is known to be sound.
     """
     if answer is not None:
-        print(json.dumps({key: answer[key] for key in answer if shown or key in PUBLIC}, indent=2, sort_keys=True))
+        if not shown:  # A run's approval holds the task's, of which only the ID may be printed.
+            answer = {key: value['task'] if isinstance(value, dict) else value
+                      for key, value in answer.items() if key in PUBLIC}
+        print(json.dumps(answer, indent=2, sort_keys=True), flush=True)
         return
     line = ('' if code in NOTICES else 'refused: ') + REASONS[code]
     if detail and state:
-        with (state / DETAILS).open('a') as kept:
-            kept.write(json.dumps({'at': now(), 'reason': line, 'detail': detail}) + '\n')
+        try:
+            with (state / DETAILS).open('a') as kept:
+                kept.write(json.dumps({'at': now(), 'reason': line, 'detail': detail}) + '\n')
+        except OSError:  # Such as a full disk, which may be what is being reported.
+            state = None
     if detail and shown:  # Workers wrote some of it: no control characters, and not all of it.
         line = f'{line}: ' + ''.join(char if char.isprintable() else ' ' for char in detail)[:1000]
     elif detail and state:
@@ -1169,9 +1175,15 @@ def main(argv=None):
                               'clear-stop': clear_stop}[args.command](args)
     except Exception as exc:  # Python's own status for a crash is 1, which here is a failed candidate.
         refusal = as_refusal(exc)
-        show(sound, args.shown, refusal.code, refusal.detail)
+        try:
+            show(sound, args.shown, refusal.code, refusal.detail)
+        except Exception:  # A second error must not end in status 1, nor in a traceback that shows the first.
+            pass
         return 3
-    show(sound, args.shown, answer=result)
+    try:
+        show(sound, args.shown, answer=result)
+    except OSError:  # The answer is saved, but nobody saw it.
+        return 3
     return status
 
 

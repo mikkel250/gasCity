@@ -743,6 +743,7 @@ class Approve(Case):
         package = self.package()
         answer = self.passes(*self.bind(self.RUN, None, '--experiment', 'E9-test'))
         self.assertEqual(answer.keys(), {'run', 'task', 'project', 'approved_at', 'directory'})
+        self.assertEqual(answer['task'], self.task['task'])  # Not the task's approval, which names the beads.
         shutil.rmtree(self.state / 'runs' / self.RUN)
         with patch.object(program.preflight, 'preflight_schema2', warned):
             self.assertIn('preflight has a warning: TestSecretName is long', self.call('approve', DEV / 'D1')[2])
@@ -755,9 +756,24 @@ class Approve(Case):
         self.write(manifest={'sha256': 'b' * 64, 'value': self.manifest()})
         answer = self.passes(*self.bind(self.RUN, package, '--experiment', 'E9-test'))
         self.assertEqual(answer.keys(), {'run', 'task', 'project', 'approved_at', 'directory'})
+        self.assertEqual(answer['task'], 'T1')
         self.edit(package, 'task.json', suite_sha256='x', title='TestSecretName')
         self.edit(package, 'plan.json', beads=[{'id': 'TestSecretName'}])
         self.assertNotIn('Secret', self.refused('the task package is not valid', 'approve', package))
+
+    def test_an_error_that_cannot_be_kept_is_still_no_verdict(self):
+        """A full disk fails the command and then its note of why. Status 1 would say that the candidate failed."""
+        self.state.mkdir(mode=0o700, exist_ok=True)
+        (self.state / 'details.jsonl').unlink(missing_ok=True)
+        (self.state / 'details.jsonl').mkdir()  # Nothing can be appended to it.
+        with patch.object(program, 'approve', side_effect=OSError('TestSecretName: no space left')):
+            code, out, err = self.call('approve', DEV / 'D1')
+        self.assertEqual((code, out, err), (3, '', 'benchmark-run: refused: unexpected error\n'))
+        with patch.object(program, 'approve', side_effect=OSError('TestSecretName')), \
+                patch.object(program, 'show', side_effect=OSError('no terminal')):
+            self.assertEqual(self.call('approve', DEV / 'D1'), (3, '', ''))
+        with patch.object(program, 'approve', return_value=({}, 0)), patch.object(program, 'show', side_effect=OSError('pipe')):
+            self.assertEqual(self.call('approve', DEV / 'D1'), (3, '', ''))
 
     def test_what_a_run_needs(self):
         self.refused('give --project, --run and --wall-limit together', 'approve', DEV / 'D2', '--run', self.RUN)
