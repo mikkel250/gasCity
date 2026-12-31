@@ -95,8 +95,8 @@ ended and scores its candidate. It decides whether a run counts as verified. **W
 on the host before the launch**, because workers can write every record inside the container. If evidence is missing or
 contradicts the approval, the command refuses.
 
-**Not usable end to end yet.** `pilot-run prepare` takes a spec and a seed, and lineage takes `--spec`, only once units
-S2 and S5 of the [plan](../docs/plans/frontier/stockroom-dispatch.md) are merged. `approve TASK_DIR` works today.
+**Not usable end to end yet.** `pilot-run prepare` takes a spec and a seed only once unit S2 of the
+[plan](../docs/plans/frontier/stockroom-dispatch.md) is merged. `approve TASK_DIR` works today.
 
 It needs a Python with [`infra/planner/requirements.txt`](../infra/planner/requirements.txt), Git, Go and Docker. Its
 files are in `~/.local/state/gascity/benchmark` (`--state` picks another private directory outside the checkout).
@@ -146,16 +146,22 @@ into a directory of its own (`collect.1`, `collect.2` and so on), and only a who
 | `infra`, `contaminated` | `--reason TEXT`. What else is missing or doesn't match is listed under `problems` |
 
 - **All but the last two need a ledger that fits the approval:** the steps in their order, each on the commit accepted
-  before it, no more attempts than the profile allows, and the same attempts in the report.
+  before it, no more attempts than the profile allows, and the same attempts in the report. `main` must be the approved
+  commit every time it is read.
 - **A gate that was lost is `infra`, not `capped`.** If the last attempt has no verdict, its bead in Gas City decides. If
-  the worker skipped the gate, `infra` is refused, because it would earn another run. If the bead doesn't tell, both are.
+  the worker skipped the gate, `infra` is refused, because it would earn another run. If that bead is not of the bead,
+  stage and attempt number in the ledger, or doesn't tell, both are.
 - **`gates_passed` stops the factory** for the [snapshot](../docs/OPERATOR_POLICY.md) and starts it again. It refuses
-  while any other workflow is open or a launch is in progress. No other end stops or exports anything.
-- **If the factory could not be started again**, or the command was killed, every later command says so and gives the
-  `docker start` command.
-- **A refusal by the snapshot, the export or lineage stands.** `--retry TEXT` tries again, and records in the receipt why
-  it was infrastructure. After any other refusal or an interruption, repeat the command. That takes a new snapshot; the
-  earlier ones stay in the backups directory.
+  while any other workflow is open or a launch is in progress, or if it loses the launch lock before the stop. No other
+  end stops or exports anything.
+- **A stop is on record before it happens.** The record goes only when Docker shows that the container was started again
+  after it. Until then every later command says so, and `gates_passed` is refused for that factory. A container that still
+  runs settles nothing, because Docker may be about to stop it. Start the factory if it is stopped. If it runs or is gone,
+  check it and use `benchmark-run clear-stop PROJECT`.
+- **A refusal by the snapshot, the export or lineage stands** from the moment it is on record (`snapshot.json`,
+  `export.json`, `lineage.json`). `--retry TEXT` tries again, and records in the receipt why it was infrastructure. After
+  any other refusal or an interruption, repeat the command. That takes a new snapshot; the earlier ones stay in the
+  backups directory.
 - `receipt_sha256` in the output is the hash that [`experiment.py`](../infra/pilot-telemetry/README.md#phase-2-experiments)
   asks for.
 - A receipt is final. A repeat prints it again, and refuses if a kept file has changed.
@@ -164,14 +170,16 @@ into a directory of its own (`collect.1`, `collect.2` and so on), and only a who
 
 - A dev task outside an experiment: it prints the whole verdict.
 - **In an experiment: it prints only that the oracle ran.** The verdict goes to `sealed/`; don't open it. Once the
-  round's runs and quota are recorded, `score RUN --ledger LEDGER` shows it, if `experiment.py` asks for that
-  very run's verdict next.
-- `infra` is reported at once, with the hash of its receipt, and can be run again. **A pass or a fail is never run
-  again**, even if the command was killed right after the oracle answered. If it can't tell whether the oracle answered,
-  it refuses until `--reconcile TEXT` records why there was no answer.
+  round's runs and quota are recorded, `score RUN --ledger LEDGER` shows whether it is a pass or a fail, if
+  `experiment.py` asks for that very run's verdict next.
+- `infra` is reported at once, with the hash of its receipt. **A pass or a fail is never run again**, even if the command
+  was killed right after the oracle answered.
+- **After anything else, `infra` included, the oracle runs again only with `--reconcile TEXT`**, which records why there
+  was no pass or fail. An oracle that never started is the one exception: repeat the command.
 
-For a task outside `benchmark/dev` and for every run of an experiment, the commands print no reason that could show the
-plan or how the oracle got on. They name the file that has the details.
+For a task outside `benchmark/dev` and for every run of an experiment, **the commands print only sentences from a fixed
+list in the program**, and the few fields they make themselves: the run, task, end, paths and hashes. Everything that came
+from the container or a tool goes to `details.jsonl` in the state directory. Don't paste from it.
 
 It exits 0 when done, 1 if the verdict it shows is `fail`, and 3 if it refused or the oracle gave no answer.
 

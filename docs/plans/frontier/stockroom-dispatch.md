@@ -168,7 +168,7 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 
 - **Needs:** nothing to start; S2 and S5 to finish. **Owner-merge**, because it decides whether a run counts as verified.
 - **Files:** new `infra/operator/benchmark-run` and `infra/tests/test_benchmark_run.py`; `benchmark/README.md`.
-- **Contract:** three commands, whose files stay on the host.
+- **Contract:** three commands, whose files stay on the host, and `clear-stop PROJECT` (below).
   - `approve TASK` builds the documented seed commit, runs full preflight with the title scan, and writes the seed bundle and the approval: base, spec digest, plan hash, bead order, bundle digest and suite hash. On fresh volumes, after the first `prepare` and before the first launch, it also records `config_sha256`, the profile and `main`. No worker has run there yet, so those values can be trusted.
   - `collect RUN --end END` compares the launch snapshot with the approval and writes one receipt: the end, the reason, start and end times, every attempt from `report`, and the hash of each file it kept. Each try keeps its evidence apart, and only a whole one becomes the receipt. It also keeps the validated raw ledger, because `report` leaves out native attempt IDs, parents, failed commits and reasons that the experiment's manifest needs. Each END needs its own evidence:
 
@@ -179,13 +179,17 @@ All are owner-merge unless the owner has said otherwise for the session, and all
     | `timeout` | A closed workflow that ran over the wall-time limit, whether it was cancelled or finished late. No other END but the last two is over the limit |
     | `infra`, `contaminated` | A written reason. The receipt's hash is the one `experiment.py` asks for |
 
-    Only `gates_passed` exports anything. It holds the launcher's `launch.lock` while it checks for open workflows and until the container has stopped.
-  - `score RUN` runs the oracle on a `gates_passed` candidate. It runs straight after `collect`, because an infrastructure failure must be retried in the same slot. For an experiment it prints only whether the oracle ran, and seals the quality result until the round ends.
+    Only `gates_passed` exports anything. It holds the launcher's `launch.lock` while it checks for open workflows and until the container has stopped, and confirms right before the stop that it still has it.
+  - `score RUN` runs the oracle on a `gates_passed` candidate. It runs straight after `collect`, because an infrastructure failure must be retried in the same slot, with `--reconcile`. For an experiment it prints only whether the oracle ran, and seals the quality result until the round ends.
 - **Rules that keep a result honest:**
   - A task outside `benchmark/dev` runs only as part of an experiment, so that a held-out task isn't spent by accident.
   - `gates_passed` is refused while any other workflow in the factory is open, because the snapshot stops the factory.
-  - The oracle never judges a candidate again once it has passed or failed it. After an unclear interruption the operator first records why there was no answer.
-  - A refusal by the snapshot, the export or lineage stands on a retry, unless the operator records why it was infrastructure.
+  - **Every value read from the factory again must match the approval again**, `main` included, and the receipt holds only checked values.
+  - **Only a pass or a fail ends the oracle's work, and it is never asked again after one.** After anything else, `infra` and an empty answer included, the operator first records why there was none. The one automatic retry is for an oracle that provably never started.
+  - **A refusal by the snapshot, the export or lineage stands on a retry**, unless the operator records why it was infrastructure. Each decision is on record before anything follows from it. A repeat reads that record, not the tool's raw answer, and a step without one runs again.
+  - **A stop of the factory is on record before it happens.** That record goes only when Docker shows a later start of the container, or by `clear-stop`.
+  - **A missing verdict is `capped` only if the ledger and Gas City's own bead agree** on the bead, stage and attempt number.
+  - **For a private task or an experiment, the command prints only sentences from a fixed list** and fields it makes itself. All else goes to a file in the state directory.
   - Two runs of one task never share a volume, and the ledger as a whole must fit the approval: step order, parents and the attempt limit.
   - If section 3 drops a call before the freeze, S6's count of 44 changes with it.
 - **Accept when:** D1 to D9 give exactly the bases their plans name; the bundle holds no `suite.json`, `reference.patch`, `seed.patch`, `wrong/` or `task.json`; a launch, chain and ledger rewritten together are refused, since they no longer match the approval; each END is refused without its evidence; an interrupted command can be repeated; no output for a suite outside `benchmark/dev` shows more than pass, fail or infra; and a sealed result can't be printed before the round ends, while an infrastructure failure is reported at once.
