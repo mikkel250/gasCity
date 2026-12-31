@@ -433,9 +433,9 @@ func stubs() (any, error) {
 // each planned name with the planned type, as a variable or constant where the
 // plan says so, so that code written against the plan compiles. A struct may
 // have more fields than planned, and a literal must be able to set the planned
-// ones. For a struct planned without fields, see also ranges. Any other type
-// must have the planned underlying type. Generic
-// declarations are not checked, and a value planned without a type may have any.
+// ones. If there are none to set, see also ranges. Any other type must have the
+// planned underlying type. Generic declarations are not checked, and a value
+// planned without a type may have any.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
 		if fn, ok := decl.(*ast.FuncDecl); ok {
@@ -512,8 +512,8 @@ func contract() (any, error) {
 	})
 }
 
-// ranges writes, for each type planned as a struct without fields, a file that
-// ranges over a value of it. No Go construct accepts every struct and nothing
+// ranges writes, for each type planned as a struct without fields or with only
+// blank ones, a file that ranges over a value of it. No Go construct accepts every struct and nothing
 // else, so contract cannot ask for one. Of the types that contract lets
 // through, a map, a slice and an array can be ranged over and a struct cannot:
 // the type is a struct if its file does not compile.
@@ -528,17 +528,39 @@ func ranges() (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			if spec, ok := n.(*ast.TypeSpec); ok && spec.TypeParams == nil {
-				if planned, ok := spec.Type.(*ast.StructType); ok && planned.Fields.NumFields() == 0 {
+		for _, decl := range file.Decls { // Not the types inside a function literal.
+			group, ok := decl.(*ast.GenDecl)
+			if !ok {
+				continue
+			}
+			for _, spec := range group.Specs {
+				spec, ok := spec.(*ast.TypeSpec)
+				if !ok || spec.TypeParams != nil {
+					continue
+				}
+				if planned, ok := spec.Type.(*ast.StructType); ok && onlyBlank(planned.Fields) {
 					sources[spec.Name.Name] = fmt.Sprintf("package %s\n\nfunc _(value %s) {\n\tfor range value {\n\t}\n}\n",
 						request.Package, spec.Name.Name)
 				}
 			}
-			return true
-		})
+		}
 	}
 	return sources, nil
+}
+
+// onlyBlank reports whether every field is named _, as it is when there are none.
+func onlyBlank(fields *ast.FieldList) bool {
+	for _, field := range fields.List {
+		if len(field.Names) == 0 { // An embedded field.
+			return false
+		}
+		for _, name := range field.Names {
+			if name.Name != "_" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // embedded returns the field name of an embedded type, or nil for a generic one.

@@ -1108,7 +1108,10 @@ class GreenRules(JudgeCase):
     def test_type_planned_as_an_empty_struct_must_be_a_struct(self):
         def change(plan):
             plan['beads'][1]['produces'].append({'package': '.', 'declaration': 'type (\n\tMarker struct{}\n\tOther struct{}\n)'})
-            plan['beads'][1]['red']['missing_symbols'] += ['Marker', 'Other']
+            # contract can set no blank field either. A generic type is not checked.
+            plan['beads'][1]['produces'] += [{'package': '.', 'declaration': item} for item in (
+                'type Blank struct{ _, _ int }', 'type Set[T any] struct{}')]
+            plan['beads'][1]['red']['missing_symbols'] += ['Marker', 'Other', 'Blank', 'Set']
         plan, parent = changed_plan(self, change), CHAIN.beads['C2'][0]
         test = RedRules.c2(self, 'if records, err := readRecords(strings.NewReader("a\\n")); err != nil || len(records) != 1 {\n'
                            '\t\tt.Fatal(records, err, Marker{}, Other{})\n\t}', '"strings"\n\t"testing"')
@@ -1116,9 +1119,9 @@ class GreenRules(JudgeCase):
         # At red the types exist only in the judge's stubs.
         self.assertEqual(self.judge('C2', 'red', red, plan=plan)['check'], 'red:pass')
 
-        def implementation(marker, other='type Other struct{}', bead='C2'):
+        def implementation(marker, other='type Other struct{}', blank='type Blank struct {\n\t_, _ int\n}', bead='C2'):
             source = edit(self.reference(bead, 'batch.go'), '\t"io"\n', '\t"io"\n\t"net/url"\n')
-            return {'batch.go': f'{source}\nvar _ url.URL\n\n{marker}\n\n{other}\n'.encode()}
+            return {'batch.go': f'{source}\nvar _ url.URL\n\n{marker}\n\n{other}\n\n{blank}\n\ntype Set[T any] struct{{}}\n'.encode()}
 
         def green(*types):
             return self.green('C2', implementation(*types), on=red, test_commit=red, plan=plan)
@@ -1140,6 +1143,8 @@ class GreenRules(JudgeCase):
             ('named-type-of-another-package', ['type Marker url.Values'], 'Marker'),
             ('alias-of-another-package', ['type Marker = url.Values'], 'Marker'),
             ('second-type-of-a-group', ['type Marker struct{}', 'type Other []int'], 'Other'),
+            ('map-for-blank-fields', ['type Marker struct{}', 'type Other struct{}', 'type Blank map[string]int'], 'Blank'),
+            ('slice-for-blank-fields', ['type Marker struct{}', 'type Other struct{}', 'type Blank []int'], 'Blank'),
         ):
             with self.subTest(name):
                 self.refused(green(*types), 'green:produces', detail=f'^{refused} is planned as a struct')
@@ -1163,6 +1168,22 @@ class GreenRules(JudgeCase):
                 later = self.repo.commit([accepted], {'catalog_c3_test.go': fixture_test('C3')})
                 changes = implementation(f'type Marker {after}', bead='C3')
                 self.refused(self.green('C3', changes, on=later, parent=accepted, test_commit=later, plan=plan), check, result=result)
+
+    def test_type_inside_a_planned_initializer_is_not_a_planned_type(self):
+        hook = 'var Hook func() = func() {\n\ttype local struct{}\n\t_ = local{}\n}'
+
+        def change(plan):
+            plan['beads'][1]['produces'].append({'package': '.', 'declaration': hook})
+            plan['beads'][1]['red']['missing_symbols'].append('Hook')
+        plan = changed_plan(self, change)
+        red = self.repo.commit([CHAIN.beads['C2'][0]], {
+            'catalog_c2_test.go': RedRules.c2(self, 'if Hook == nil {\n\t\tt.Fatal("no hook")\n\t}').encode()})
+        self.assertEqual(self.judge('C2', 'red', red, plan=plan)['check'], 'red:pass')
+        for name, unrelated in (('alone', ''), ('beside-a-slice-of-that-name', '\ntype local []int\n')):
+            with self.subTest(name):
+                code = f'{self.reference("C2", "batch.go")}\n{hook}\n{unrelated}'
+                verdict = self.green('C2', {'batch.go': code.encode()}, on=red, test_commit=red, plan=plan)
+                self.assertEqual(verdict['check'], 'green:pass', verdict)
 
     def test_skip_after_red_is_refused(self):  # Audit F2.
         # Red refuses the selector, so reach Skip by reflection on a hand-made accepted test.
