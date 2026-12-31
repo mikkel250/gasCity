@@ -755,13 +755,20 @@ def parse_go(requests, run=None):
     return dict(zip(requests, json.loads(result.stdout), strict=True))
 
 
-def worker_files(directory, run=None):
+# The lists in which `go list` puts a file that it could read. It puts one that it couldn't only in InvalidGoFiles.
+INSPECTED_GO_FILES = ('GoFiles', 'CgoFiles', 'IgnoredGoFiles', 'TestGoFiles', 'XTestGoFiles')
+
+
+def worker_files(directory, names, run=None):
     """Return the names of the directory's non-test Go files that Go includes in all of WORKER_BUILDS.
 
-    run(command, cwd=DIRECTORY, settings=ENVIRONMENT) returns the command's stdout, as for parse_go.
+    names are the Go files that must be there. If Go did not inspect each of them, its answer says nothing about what
+    the directory declares: CheckUnavailable. run(command, cwd=DIRECTORY, settings=ENVIRONMENT) returns the command's
+    stdout, as for parse_go.
     """
-    # -find only reads the files in the directory, and no go.mod. It compiles nothing and looks up no import.
-    arguments = ['list', '-find', '-e', '-json=GoFiles', '.']
+    # -find only reads the files in the directory, and no go.mod. It compiles nothing and looks up no import. With -e
+    # the command exits 0 whatever it finds, and Error says what was wrong.
+    arguments = ['list', '-find', '-e', f'-json={",".join(INSPECTED_GO_FILES)},InvalidGoFiles,Error', '.']
     included = []
     for build in WORKER_BUILDS:
         if run:
@@ -774,7 +781,16 @@ def worker_files(directory, run=None):
             except (OSError, subprocess.SubprocessError) as exc:
                 detail = exc.stderr.decode('utf-8', 'replace').strip() if isinstance(exc, subprocess.CalledProcessError) else ''
                 raise CheckUnavailable(f'go list unavailable: {exc}' + (f': {detail}' if detail else '')) from exc
-        included.append(set(json.loads(listed).get('GoFiles', ())))
+        found = json.loads(listed)
+        unread = set(names).difference(*(found.get(kind, ()) for kind in INSPECTED_GO_FILES))
+        # Go also sets Error when it inspected everything: no file is in this build, or one of those it lists as invalid
+        # too has bad syntax or another package, which the caller finds for itself.
+        unexplained = found.get('Error') and found.get('GoFiles') and not found.get('InvalidGoFiles')
+        if unread or unexplained:
+            reason = (found.get('Error') or {}).get('Err', 'it gave no reason')
+            raise CheckUnavailable(f'go list did not inspect {", ".join(sorted(unread)) or "the package"} for '
+                                   f'{build["GOARCH"]}: {reason}')
+        included.append(set(found.get('GoFiles', ())))
     return set.intersection(*included)
 
 
@@ -807,7 +823,8 @@ class GoPackages:
             # spelling, or show the files of two directories as one.
             committed = {path for path in self.paths
                          if Path(path).parent.as_posix() == directory and self.in_worker_package(path)}
-            names = worker_files(self.export / directory, self.run) if committed else ()
+            expected = [Path(path).name for path in committed if path.endswith('.go')]
+            names = worker_files(self.export / directory, expected, self.run) if expected else ()
             paths = sorted(committed.intersection((Path(directory) / name).as_posix() for name in names))
             self.parse(paths)
             packages = {self.parsed[path]['package'] for path in paths}

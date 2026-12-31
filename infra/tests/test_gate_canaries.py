@@ -619,6 +619,10 @@ class BatchOutcomeTests(unittest.TestCase):
                         showing(*interfaces, {**interfaces[0], 'declaration': 'func g()'}), "code.go of its parent commit does not"),
                     'no interfaces': (showing(), "it does not show 'func f()' of C1"),
                     'one interface': (showing(interfaces[0]), "it does not show 'func planned(int)' of C1"),
+                    'only the planned text': (
+                        showing(interfaces[0], {**interfaces[1], 'declaration': ''}), "it does not show 'func planned(int)' of C1"),
+                    'another function for it': (
+                        showing(interfaces[0], {**interfaces[1], 'declaration': 'func f()'}), "it does not show 'func planned(int)'"),
                     'an interface of another bead': (showing({**interfaces[0], 'from': 'C3'}, interfaces[1]), 'it does not show'),
                     'an interface of another package': (showing({**interfaces[0], 'package': 'x'}, interfaces[1]), 'it does not show'),
                     'too large': ({'change': {'keep': 'x' * 32 * 1024}}, size),

@@ -1197,6 +1197,32 @@ class GreenRules(JudgeCase):
                                      plan=plan)
                 self.refused(verdict, check, result=result, detail="func 'readRecords'" if check != 'green:pass' else None)
 
+    def test_a_package_that_go_could_not_inspect_is_not_charged(self):
+        # go list -e exits 0 and leaves out what it could not read, so a correct commit would seem to declare nothing.
+        original = bead_judge.run
+        denied = {'Error': {'Err': 'open batch.go: permission denied'}, 'Incomplete': True}
+        for name, answer, reason in (
+            ('directory', (0, denied, b''), 'did not inspect batch.go'),
+            ('file', (0, {**denied, 'GoFiles': ['main.go'], 'InvalidGoFiles': ['batch.go']}, b''), 'did not inspect batch.go'),
+            ('no reason', (0, {'GoFiles': ['main.go']}, b''), 'did not inspect batch.go'),
+            ('no answer', (1, None, b'no space left on device\n'), 'go exited 1'),
+        ):
+            for builds in (('amd64',), ('arm64',), ('amd64', 'arm64')):
+                listed = []
+
+                def fake(command, answer=answer, builds=builds, listed=listed, **kwargs):
+                    if '-find' not in command:
+                        return original(command, **kwargs)
+                    place, build = Path(kwargs['cwd']).name.partition('-')[2], kwargs['env']['GOARCH']
+                    listed.append((place, build))
+                    if place != 'commit' or build not in builds:
+                        return original(command, **kwargs)
+                    status, found, err = answer
+                    return status, b'' if found is None else json.dumps(found).encode(), err
+                with self.subTest(name, builds=builds), mock.patch.object(bead_judge, 'run', side_effect=fake):
+                    self.refused(self.judge('C2', 'green', CHAIN.beads['C2'][2]), 'infra:gosource', reason, 'infrastructure')
+                    self.assertIn(('parent', builds[0]), listed)
+
     def test_type_planned_as_an_empty_struct_must_be_a_struct(self):
         def change(plan):
             plan['beads'][1]['produces'].append({'package': '.', 'declaration': 'type (\n\tMarker struct{}\n\tOther struct{}\n)'})

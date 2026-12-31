@@ -536,6 +536,38 @@ class CommitPacks(Case):
                 self.refused(2, "cannot parse 'store/broken.go'", 'B2', 'test-author',
                              commit(self.repo, {'store/broken.go': broken}))
 
+    def test_a_package_that_go_could_not_inspect_is_no_drift(self):
+        """go list -e exits 0 and leaves out what it could not read, so a declaration there would seem to be missing."""
+        _, green = self.finish_first_bead()
+        go, tools = preflight.go_tool()[0], self.work / 'tools'
+        tools.mkdir()
+        denied = {'Incomplete': True, 'Error': {'Err': 'permission denied'}}
+        for found in (denied, {**denied, 'GoFiles': ['store.go'], 'TestGoFiles': ['store_test.go', 'count_test.go'],
+                               'InvalidGoFiles': ['count.go']},
+                      {**denied, 'GoFiles': ['store.go', 'count.go'], 'TestGoFiles': ['store_test.go', 'count_test.go']}):
+            for builds in ('amd64', 'arm64', 'amd64|arm64'):
+                (tools / 'go').write_text(f'#!/bin/sh\nif [ "$1" = list ]; then case "$GOARCH" in {builds}) '
+                                          f"echo '{json.dumps(found)}'; exit;; esac; fi\nexec {go} \"$@\"\n")
+                (tools / 'go').chmod(0o755)
+                with self.subTest(found=found, builds=builds), \
+                        unittest.mock.patch.dict(os.environ, PATH=f'{tools}:{os.environ["PATH"]}'):
+                    self.refused(2, 'commit packs: go list did not inspect', 'B2', 'test-author', green)
+
+    def test_what_go_leaves_out_on_purpose_is_inspected(self):
+        """Go sets Error for these too. Each file is in one of its lists, so the answer counts."""
+        for name, files in {
+            'all excluded': {'a.go': '//go:build windows\n\npackage p\n', 'b_darwin.go': 'package p\n'},
+            'cgo': {'a.go': 'package p\n\nimport "C"\n'}, 'documentation': {'a.go': 'package documentation\n'},
+            'only tests': {'a_test.go': 'package p\n', 'b_test.go': 'package p_test\n'}, 'only hidden': {'_a.go': 'package p\n'},
+            'no Go files': {'a.txt': 'text\n'},
+        }.items():
+            with self.subTest(name):
+                directory = self.work / name.replace(' ', '-')
+                write(directory, files)
+                packages = preflight.GoPackages(directory, set(files))
+                planned = preflight.parse_go({0: {'Declaration': 'func F()'}})[0]
+                self.assertEqual(packages.declares('.', planned), ([], {'F'}))
+
     def test_neither_the_module_nor_the_environment_picks_the_files(self):
         _, green = self.finish_first_bead()
         data, _ = self.render('B2', 'test-author', green)
@@ -548,7 +580,7 @@ class CommitPacks(Case):
             'GOEXPERIMENT': 'fieldtrack', 'GOFIPS140': 'v1.26.0', 'GOROOT': str(self.work), 'GOCACHE': 'relative',
         }.items():
             with self.subTest(setting=name), unittest.mock.patch.dict(os.environ, {name: value}):
-                self.assertEqual(preflight.worker_files(self.repo / 'store'), {'store.go', 'count.go'})
+                self.assertEqual(preflight.worker_files(self.repo / 'store', ['store.go', 'count.go']), {'store.go', 'count.go'})
                 self.assertEqual(preflight.parse_go({0: {'Declaration': 'var W int'}})[0]['symbols'], ['W'])
         git(self.repo, 'clean', '--quiet', '--force')
         # Go would refuse to work in a module for a later version.
@@ -581,7 +613,7 @@ class CommitPacks(Case):
             self.assertTrue(all(map(os.path.isabs, options['env']['PATH'].split(':'))), options['env']['PATH'])
         with unittest.mock.patch.dict(os.environ, PATH=f'.::{self.work / "none"}'), \
                 self.assertRaisesRegex(preflight.CheckUnavailable, 'no go command in an absolute PATH directory'):
-            preflight.worker_files(self.repo / 'store')
+            preflight.worker_files(self.repo / 'store', ['store.go'])
         self.assertFalse((self.work / 'ran').exists())
 
     def test_go_is_named_without_links(self):

@@ -1126,7 +1126,11 @@ class Judge:
             plans = self.parse_go({item['declaration']: {'Declaration': item['declaration']} for item in produced})
             for item in produced:
                 planned = plans[item['declaration']]
-                if missing := packages.declares(item['package'], planned)[1]:
+                try:
+                    missing = packages.declares(item['package'], planned)[1]
+                except ValueError as exc:  # What could not be inspected shows nothing about the commit.
+                    raise Infrastructure('infra:gosource', f'cannot tell what package {item["package"]!r} declares: {exc}') from None
+                if missing:
                     return (f'package {item["package"]!r} does not declare {planned["kind"]} {min(missing)!r} in a file that '
                             f'workers build, but the plan says {item["declaration"]!r}')
             return None
