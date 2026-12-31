@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Confirm on the host that each bead's tests came first, stayed unchanged and pass.
 
-Reads an exported Git bundle and the operator's accepted plan, and nothing the
-factory wrote. Prints one JSON verdict. Exit status 0 is a pass, 1 a refused
+Reads an exported Git bundle and the operator's accepted plan and spec, and nothing
+the factory wrote. Prints one JSON verdict. Exit status 0 is a pass, 1 a refused
 candidate and 3 a bad input or an infrastructure failure.
 """
 from collections import namedtuple
@@ -42,7 +42,7 @@ from oracle.catalog import (  # noqa: E402
     IMAGE, PROXIES, SHA, STOP_SIGNALS, Refused, VerdictParser,
     bounded_output, defer_interrupts, interrupted, open_regular, unique_object,
 )
-from planner.preflight import BEAD_ID, MAX_TEXT, ordered_ancestors  # noqa: E402
+from planner.preflight import BEAD_ID, CATALOG, MAX_TEXT, STOCKROOM, ordered_ancestors, read_spec  # noqa: E402
 from planner.scope import protected_path_reason, protected_test_path_reason  # noqa: E402
 from publisher import catalog as publisher  # noqa: E402
 from publisher.catalog import CleanupFailed  # noqa: E402
@@ -65,11 +65,16 @@ TREE_LIMIT = 1000
 # entries reaches it only with paths that average more than a kilobyte.
 TREE_PATH_BYTES = 1024 * 1024
 # Everything the judge reads from this checkout: itself, its two helpers, the planner modules it
-# imports, the planner's Go parser and the approved spec. Nothing else is sent to the container,
-# where the candidate's code could read it.
+# imports, the planner's Go parser and the approved Catalog spec, by which the judge recognizes a
+# Catalog run. Beside the bundle, the plan and the plan's spec, nothing else is sent to the
+# container, where the candidate's code could read it.
+CATALOG_SPEC = 'planner/specs/catalog-batch-v1.md'
 JUDGE_FILES = ('bead_judge/judge.py', 'bead_judge/gosource.go', 'bead_judge/record-status.py',
                'planner/preflight.py', 'planner/scope.py', 'planner/context_packs.py',
-               'planner/go_symbols.go', 'planner/specs/catalog-batch-v1.md')
+               'planner/go_symbols.go', CATALOG_SPEC)
+# The command set the judge compares for each program, and how many calls it holds: Catalog's number depends
+# on the seed. Stated here because the host must never import the judge, which is data for the container.
+COMMAND_SETS = {CATALOG: ('catalog-v1', None), STOCKROOM: ('stockroom-v1', 44)}
 # The judge's container differs from the publisher's integration sandbox in
 # these two sizes and in the time limit above. Its green stage keeps the Go
 # build cache in executable scratch and needs up to 163 MB there, so the
@@ -87,7 +92,7 @@ tar -xf - || exit 3
 git init --bare --template= --object-format=sha1 -q repo || exit 3
 (cd repo && git bundle unbundle ../input.bundle >/dev/null 2>&1) || exit 3
 export TMPDIR=/exec
-exec /usr/bin/python3 -I infra/bead_judge/judge.py --git-dir /tmp/repo --plan /tmp/plan.json '''
+exec /usr/bin/python3 -I infra/bead_judge/judge.py --git-dir /tmp/repo --plan /tmp/plan.json --spec /tmp/spec.md '''
 
 Bead = namedtuple('Bead', 'id tests files')  # Paths are bytes, compared whole.
 
@@ -108,7 +113,7 @@ def path_bytes(value):
 
 
 def read_plan(path, approved_sha256, result):
-    """Return the raw plan and its beads in the planner's order."""
+    """Return the raw plan, its base, its spec's digest and its beads in the planner's order."""
     try:
         with open_regular(path) as handle:
             raw = handle.read(PLAN_LIMIT + 1)
@@ -123,6 +128,8 @@ def read_plan(path, approved_sha256, result):
         plan = json.loads(raw.decode('utf-8'), object_pairs_hook=unique_object)
         if type(plan['schema']) is not int or plan['schema'] != 2 or not SHA.fullmatch(plan['base_commit']):
             raise ValueError('not a schema 2 plan')
+        if not re.fullmatch(r'[0-9a-f]{64}', plan['spec_sha256']):
+            raise ValueError('invalid spec digest')
         result['base'] = plan['base_commit']
         items = plan['beads']
         if not isinstance(items, list):
@@ -162,7 +169,21 @@ def read_plan(path, approved_sha256, result):
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise Refused('invalid_plan') from None
     result['beads'] = len(ordered)
-    return raw, plan['base_commit'], ordered
+    return raw, plan['base_commit'], plan['spec_sha256'], ordered
+
+
+def plan_spec(path, spec_sha256, installed):
+    """Return the spec that the plan names: the operator's file, or without one the installed Catalog spec."""
+    if path is None:
+        spec, mismatch = installed, 'spec_required'
+    else:
+        try:
+            spec, mismatch = read_spec(path), 'spec_mismatch'
+        except (OSError, ValueError):
+            raise Refused('invalid_spec') from None
+    if hashlib.sha256(spec).hexdigest() != spec_sha256:
+        raise Refused(mismatch)
+    return spec
 
 
 def import_bundle(data, repo):
@@ -289,20 +310,31 @@ def bead_commits(repo, base, beads, commits, result):
     return chain
 
 
+def judge_file(name, result):
+    path = INFRA / name
+    try:
+        # open_regular refuses a link as the file itself, not as one of its directories.
+        if path.parent.resolve() != (INFRA.resolve() / name).parent:
+            raise ValueError('linked directory')
+        with open_regular(path) as handle:
+            return handle.read()
+    except (OSError, ValueError):
+        refuse(result, 'judge_file_missing', 3, path=f'infra/{name}')
+
+
 def judge_files(result):
     """Return the files the judge needs, as the container will see them."""
-    files = {}
-    for name in JUDGE_FILES:
-        path = INFRA / name
-        try:
-            # open_regular refuses a link as the file itself, not as one of its directories.
-            if path.parent.resolve() != (INFRA.resolve() / name).parent:
-                raise ValueError('linked directory')
-            with open_regular(path) as handle:
-                files[f'infra/{name}'] = handle.read()
-        except (OSError, ValueError):
-            refuse(result, 'judge_file_missing', 3, path=f'infra/{name}')
-    return files
+    return {f'infra/{name}': judge_file(name, result) for name in JUDGE_FILES}
+
+
+def complete_comparison(commands, files):
+    """Return whether a green verdict says that the whole command set of the spec's program was compared."""
+    # As in the judge, only the approved spec makes a Catalog run.
+    target = CATALOG if files['spec.md'] == files[f'infra/{CATALOG_SPEC}'] else STOCKROOM
+    name, calls = COMMAND_SETS[target]
+    return (isinstance(commands, dict) and commands.keys() == {'set', 'compared', 'complete'}
+            and commands['set'] == name and commands['complete'] is True and type(commands['compared']) is int
+            and (commands['compared'] > 0 if calls is None else commands['compared'] == calls))
 
 
 def judge_sandbox(files, script):
@@ -361,7 +393,7 @@ def judge_sandbox(files, script):
 
 
 def judge(files, plan_sha256, start, test, item, result):
-    """Run the bead judge on one commit and add its check and seed to the commit's entry."""
+    """Run the bead judge on one commit and add its check and seed, and at green its commands, to the commit's entry."""
     stage, commit = item['stage'], item['commit']
     expected = dict(schema=1, plan_sha256=plan_sha256, bead=item['bead'], stage=stage, parent=start, commit=commit)
     request = [f'--bead={item["bead"]}', '--stage', stage, '--parent', start, '--commit', commit]
@@ -386,19 +418,26 @@ def judge(files, plan_sha256, start, test, item, result):
         outcome = {0: 'pass', 10: 'quality'}[status]
         if (type(verdict['schema']) is not int or any(verdict[key] != value for key, value in expected.items())
                 or verdict['result'] != outcome or not verdict['check'].startswith(f'{stage}:')
-                or (stage == 'red' and 'test_commit' in verdict) or type(verdict['seed']) is not int
+                or (stage == 'red' and verdict.keys() & {'test_commit', 'commands'}) or type(verdict['seed']) is not int
                 or (verdict['check'] == f'{stage}:pass') is not (outcome == 'pass')):
             raise ValueError('not a verdict on this request')
+        if stage == 'green' and outcome == 'pass' and not complete_comparison(verdict['commands'], files):
+            raise ValueError('a pass without a complete command comparison')
     except (ValueError, KeyError, TypeError, RecursionError):
         refuse(result, 'judge_infrastructure', 3, **where)
     if outcome != 'pass':
         refuse(result, f'{stage}_failed', seed=verdict['seed'], **where)
     item.update(check=verdict['check'], seed=verdict['seed'])
+    if stage == 'green':
+        item['commands'] = verdict['commands']
     result['judged'] += 1
 
 
 def verify(args, scratch, result):
-    plan, base, beads = read_plan(args.plan, args.plan_sha256, result)
+    plan, base, spec_sha256, beads = read_plan(args.plan, args.plan_sha256, result)
+    # Read once: the spec that identifies a Catalog run must be the one the judge receives.
+    installed = judge_files(result)
+    spec = plan_spec(args.spec, spec_sha256, installed[f'infra/{CATALOG_SPEC}'])
     if not SHA.fullmatch(args.candidate):
         raise Refused('invalid_sha')
     result['candidate'] = args.candidate
@@ -408,7 +447,7 @@ def verify(args, scratch, result):
     import_bundle(data, repo)
     chain = bead_commits(repo, base, beads, linear_history(repo, base, args.candidate), result)
     result['tree'] = publisher.git(repo, 'rev-parse', args.candidate + '^{tree}').decode().strip()
-    files = {**judge_files(result), 'input.bundle': data, 'plan.json': plan}
+    files = {**installed, 'input.bundle': data, 'plan.json': plan, 'spec.md': spec}
     start = base
     for red, green in zip(chain[::2], chain[1::2]):
         for item in (red, green):
@@ -425,6 +464,8 @@ def run(argv):
     parser = VerdictParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--bundle-sha256', required=True, help="the exporter's digest of the bundle")
     parser.add_argument('--plan-sha256', required=True, help='digest of the accepted plan')
+    parser.add_argument('--spec', type=Path, help="the plan's spec, held by the operator (default: the installed "
+                                                  'Catalog spec, for a Catalog plan only)')
     parser.add_argument('bundle', type=Path, help='exported candidate bundle')
     parser.add_argument('plan', type=Path, help='accepted schema 2 plan, held by the operator')
     parser.add_argument('candidate', help='candidate commit SHA')
