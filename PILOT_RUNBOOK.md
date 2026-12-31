@@ -156,10 +156,19 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps installed-single
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps installed-replay
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps installed-planted
 python3 -B -m unittest infra/tests/test_pilot_replay.py
 ```
 
-The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes and links, root-owned. The three `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, one single-bead `help` pilot, and one [replay](#replay-one-implementation-step) of a failed green step. For a single-bead run, `review` and `wait` rerun the green gate, for at most 150 seconds and leaving none of its processes, and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to name the pinned image, uses no network, and fails unless the result holds exactly the staged bytes and links, root-owned. The four `installed-*` cases drive the image only through `pilot-run`, with a fake Cursor and no network: all of C1–C6 with one injected quality failure and one gate fault, one single-bead `help` pilot, one [replay](#replay-one-implementation-step) of a failed green step, and one `help` pilot beside [programs that a worker planted](#programs-planted-on-the-path). For a single-bead run, `review` and `wait` rerun the green gate, for at most 150 seconds and leaving none of its processes, and keep each rerun in its own `green-recheck-*` directory; the original `artifacts/green.json` must name the same commit and is never rewritten. A rerun that takes longer than 150 seconds is stopped and refused. See the [case list](infra/tests/catalog-batch/README.md#the-built-image).
+
+<a id="programs-planted-on-the-path"></a>
+**Programs planted on the PATH.** The first directory on the base image's PATH is `/go/bin`, where workers can write. On an image with that PATH, a program that a worker leaves there, such as `jq`, `python3`, `pilot-run` or `sh`, stands in for the real one in the single-bead gate, `pilot-run`, Gas City and, after a restart, the start command. With it the red and green gates accepted commits they otherwise refuse, and `pilot-run review` verified a forged record. The [Dockerfiles](infra/pilot-profile/v2/Dockerfile) of the batch images now set a PATH without `/go/bin`, and the gate sets its own.
+
+- A factory gets this only when it is recreated on an image built from a commit that has that line. A restart keeps the old PATH. `docker compose exec -T city /usr/bin/printenv PATH` must not show `/go/bin`; the image pinned in [`compose.yaml`](compose.yaml) still has it.
+- Still affected: the stock build ([`infra/Dockerfile`](infra/Dockerfile)), which also makes the rehearsal images, and the pinned Option C image under the batch images.
+- Not covered: a login shell of the `factory` user adds `~/bin` and `~/.local/bin` if a worker makes them. The workers' own CLIs use login shells; no gate, start script or command here does, except the `bash -lc` check for `go` above, which decides nothing. For a Claude worker, Gas City's session hook also puts `~/go/bin` and `~/.local/bin` first, so a `gc` planted there can put words in a later worker's prompt. No gate reads that.
 
 **Install** it as a new factory on fresh volumes: follow [Option C and Composer profile: fresh volumes](#option-c-and-composer-profile-fresh-volumes) with `QUALIFIED_IMAGE` set to the printed ID. This image's active profile is v2, so where that procedure compares `profile_sha256`, use `shasum -a 256 profiles/composer-pilot-v2.json`. Qualify it with a single-bead pilot, which `review` accepts. For benchmark runs, qualify the image in a project of its own: a pilot makes a volume [unusable for them](#run-a-stockroom-task). Existing volumes are not migrated: their worker prompts differ from the new template, so `prepare` and `launch` refuse with "protected pilot layout not in use". Run the [gate canaries](#gate-canaries) on the new image ID before the first batch.
 
@@ -191,7 +200,7 @@ infra/tests/start-city-v2.sh "$IMAGE"
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
     --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-full
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
-    --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-single
+    --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-single installed-planted
 ```
 
 The Haiku image is the same pinned Option C image plus three layers. The first holds the files of the Composer batch image with four differences: the guard is also installed as `claude-guard`, the city template routes the two worker roles to a `claude` provider that launches through that name with `--disallowedTools=Agent,Task,Workflow,Skill`, `haiku-pilot-v1` is `/opt/factory/profiles/active.json`, and the pilot's `.gitignore` also ignores `.claude/`. The second holds `/opt/claude/claude`, copied from `CLAUDE_IMAGE`; the build refuses it unless its SHA-256 is the one [`install-tools.sh`](infra/install-tools.sh) pins for the image's architecture. The third holds the `go` and `gofmt` links, as in the Composer batch image. The image sets `DISABLE_AUTOUPDATER=1` and `CLAUDE_CODE_EFFORT_LEVEL=low`, and the validator refuses to run without the second. The build itself uses no network.
@@ -280,7 +289,7 @@ infra/tests/pilot-run-v2-wait.sh "$IMAGE"
 infra/tests/pilot-run-v2-config-hash.sh "$IMAGE"
 infra/tests/start-city-v2.sh "$IMAGE"
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
-    --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-single
+    --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-single installed-planted
 ```
 
 Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated. The current factory's image is tagged `gascity-factory-batch:auto-pilot-v1-u4`; `gascity-factory-batch:auto-pilot-v1` still names `auto-v1`'s. Build under a candidate tag, and don't move the tag of a kept factory's image.
@@ -305,7 +314,7 @@ infra/tests/pilot-profile-v2-auto-image.sh   # Auto and Luna contents, and the d
 IMAGE=sha256:IMAGE_ID
 python3 -m pip install --target /tmp/lane-b-deps -r infra/planner/requirements.txt
 python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
-    --python-dependencies /tmp/lane-b-deps --profile luna-pilot-v1 installed-single
+    --python-dependencies /tmp/lane-b-deps --profile luna-pilot-v1 installed-single installed-planted
 ```
 
 The build takes the Auto city files and names Luna in them. The other checks, the install on fresh volumes and the warning against swapping images on existing volumes are as for the [Auto batch image](#auto-batch-image); compare `profile_sha256` with `shasum -a 256 profiles/luna-pilot-v1.json`. A city that a Composer or Auto image created is not migrated.

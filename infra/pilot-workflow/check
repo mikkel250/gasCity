@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+# Before the first command. Workers can write to /go/bin, which Gas City puts on this PATH once it finds a jq there.
+export PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin
 
 refuse() {
     local result=$1 status=$2
@@ -33,7 +35,6 @@ artifacts=${2-$run/artifacts}
 [[ $# == 1 || $stage == green ]] || fail "only the green check can be rerun into another directory"
 
 export GOTOOLCHAIN=local GOENV=off GOWORK=off GOPROXY=off GOSUMDB=off CGO_ENABLED=0
-export PATH="/usr/local/go/bin:$PATH"
 # A gate that was killed left its own, with its build cache. None runs for an hour.
 find "${TMPDIR:-/tmp}" -mindepth 1 -maxdepth 1 -type d -user "$(id -u)" -name 'gascity-pilot-check-????????' \
     -mmin +60 -exec rm -rf -- {} + || true

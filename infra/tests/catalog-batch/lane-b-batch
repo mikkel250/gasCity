@@ -124,6 +124,68 @@ for top, directories, files in os.walk(root, onerror=unlisted):
 print(read, *found, sep='\\n')
 '''
 
+# Set for what a Claude worker's session hook starts. Gas City puts ~/go/bin and ~/.local/bin on the PATH there, inside
+# that worker's own session, so a program that another worker planted can run in it. Nothing else may find one.
+WORKER_HOOK = 'GC_MANAGED_SESSION_HOOK'
+# Run in the container as the workers' user: every place where that user could put or change a program that a process
+# here finds by name. It looks at each directory on the PATH of each process, the directories above it, the programs in
+# it and what they link to. The first line says how many programs it looked at.
+FIND_WRITABLE = '''
+import os
+from pathlib import Path
+paths, writable, seen, programs = {os.environ['PATH']}, set(), set(), 0
+for process in Path('/proc').glob('[0-9]*'):
+    try:
+        entries = (process / 'environ').read_bytes().split(b'\\0')
+    except (PermissionError, FileNotFoundError, ProcessLookupError):
+        continue  # Root's, or gone.
+    if not any(entry.startswith(b'WORKER_HOOK=') for entry in entries):
+        paths.update(os.fsdecode(entry[5:]) for entry in entries if entry.startswith(b'PATH='))
+def look(path):
+    for place in (path, *path.parents, *(real := Path(os.path.realpath(path)), *real.parents)):
+        if place not in seen:
+            seen.add(place)
+            if os.path.exists(place):
+                # Its owner can make a file writable again. A release's files keep the owner its archive names.
+                owner, directory = os.stat(place).st_uid, os.path.isdir(place)
+                if os.access(place, os.W_OK) or owner == os.getuid() or directory and owner:
+                    writable.add(str(place))
+for name in {name for path in paths for name in path.split(':')}:
+    if not name.startswith('/'):
+        writable.add(f'the relative directory {name!r}')
+        continue
+    look(Path(name))
+    for program in Path(name).iterdir() if os.path.isdir(name) else ():
+        look(program)
+        programs += 1
+print(programs, *sorted(writable), sep='\\n')
+'''.replace('WORKER_HOOK', WORKER_HOOK)
+# Records the environment that Gas City gives each run of the single-bead gate: the PATH, and the names of the rest.
+WATCH_GATES = '''
+import json, os, time
+from pathlib import Path
+seen = set()
+while True:
+    for process in Path('/proc').glob('[0-9]*'):
+        try:
+            command = (process / 'cmdline').read_bytes().split(b'\\0')
+            if process.name in seen or b'/opt/factory/pilot-workflow/check' not in command:
+                continue
+            entries = os.fsdecode((process / 'environ').read_bytes()).split('\\0')
+            given = dict(entry.split('=', 1) for entry in entries if entry)
+        except (PermissionError, FileNotFoundError, ProcessLookupError):
+            continue
+        if 'GC_ITERATION' in given:  # pilot-run's own rerun of the gate has none.
+            seen.add(process.name)
+            with open('/tmp/lane-b/gates.jsonl', 'a') as out:
+                gate = {'stage': os.fsdecode(command[-2]), 'path': given['PATH'], 'names': sorted(given)}
+                print(json.dumps(gate), file=out)
+    time.sleep(0.02)
+'''
+# Where a worker can put a program: the base image's /go/bin, and what a login shell adds if it is there.
+PLANTED_IN = ('/go/bin', '/home/factory/bin', '/home/factory/.local/bin')
+PLANTED = ('sh', 'pilot-run', 'python3', 'bd', 'gc', 'dolt', 'jq', 'git', 'tar')
+
 
 class Failure(Exception):
     """The observation contradicts a pass condition."""
@@ -642,7 +704,7 @@ class Rehearsal:
             # Last, so that the workers of every later run in the case are checked too.
             if self.case in INSTALLED:
                 launches = (self.lines(f"/tmp/lane-b/{PROFILES[self.profile]['provider']}-launches.jsonl")
-                            if self.case in ('installed-single', 'installed-login') else self.worker('launch'))
+                            if self.case in SINGLE_BEAD_CASES else self.worker('launch'))
                 require(launches, 'no worker launch was recorded')
                 self.launched_by_profile(launches)
             result = 'pass'
@@ -1522,6 +1584,61 @@ class Rehearsal:
         status, out, err = self.pilot_run('status', run)
         require(status == 0 and 'reported blocked' not in out, f'status shows a block that no worker reported: {out!r}')
 
+    def case_installed_planted(self, image):
+        """No program that a worker leaves behind stands in for one of the factory's, on its two volumes."""
+        self.scratch = self.work / self.name
+        self.scratch.mkdir()
+        claude = self.profile == 'haiku-pilot-v1'
+        self.start_factory(image, CLAUDE_SINGLE_BEAD_WORKER if claude else SINGLE_BEAD_WORKER)
+        if claude:
+            self.docker('exec', '--user', 'root', self.container, 'mkdir', '-p', '/opt/guard-fixtures')
+            self.docker('cp', str(SINGLE_BEAD_WORKER), f'{self.container}:/opt/guard-fixtures/')
+        self.x('sh', '-ec', 'echo good > /tmp/lane-b/rehearsal-case')
+        # Each one records that it ran, and then runs the real one, so that a factory that finds it goes on as before.
+        self.x('/bin/sh', '-ec', '''directories=$1 hook=$2; shift 2
+            for name; do
+                real=$(PATH=/usr/local/bin:/usr/bin:/bin command -v "$name")
+                for directory in $directories; do
+                    mkdir -p "$directory"
+                    printf '#!/bin/sh\\n[ "$%s" ] || echo "$0" >> /tmp/lane-b/planted\\nexec %s "$@"\\n' \\
+                        "$hook" "$real" > "$directory/$name"
+                    chmod 755 "$directory/$name"
+                done
+            done''', '_', ' '.join(PLANTED_IN), WORKER_HOOK, *PLANTED)
+        # Once on a PATH, they do record it.
+        self.x('/bin/sh', '-ec', '''for directory in $1; do PATH=$directory:$PATH; jq --version; done
+            test "$(grep -c '/jq$' /tmp/lane-b/planted)" = 3; sed -i '/[/]jq$/d' /tmp/lane-b/planted''',
+               '_', ' '.join(PLANTED_IN))
+
+        def none_ran(when):
+            ran = self.x('/bin/sh', '-c', 'sort /tmp/lane-b/planted 2>/dev/null | uniq -c')
+            require(not ran, f'planted programs ran {when}: {ran}')
+
+        # By name, as an operator types them.
+        for name in ('sh', 'python3', 'bd', 'gc', 'dolt', 'jq', 'git', 'tar'):
+            self.x(name, *{'sh': ('-c', ':'), 'gc': ('version',), 'dolt': ('version',)}.get(name, ('--version',)))
+        status, run, err = self.pilot_run('prepare', '--task', 'help')
+        require(status == 0, f'prepare failed: {err}')
+        none_ran('for the operator')
+        self.docker('restart', '--timeout', '45', self.container, timeout=120)
+        self.wait_city()
+        none_ran('at the restart')
+        self.docker('exec', '-d', self.container, '/usr/bin/python3', '-I', '-c', WATCH_GATES)
+        for action in (('launch', run), ('wait', run, '--timeout', '20m')):
+            status, out, err = self.pilot_run(*action, timeout=1300)
+            require(status == 0, f'{action[0]} failed: {out} {err}')
+        # While the dispatcher, the bead store and the last worker's session still run.
+        programs, *writable = self.x('/usr/bin/python3', '-I', '-c', FIND_WRITABLE).splitlines()
+        require(int(programs) > 100 and not writable, f'workers can write to what is on a PATH: {writable}')
+        status, out, err = self.pilot_run('review', run)
+        require(status == 0, f'review failed: {out} {err}')
+        none_ran('during the run')
+        gates = self.lines('/tmp/lane-b/gates.jsonl')
+        (self.evidence / 'gates.json').write_text(json.dumps(gates, indent=1))
+        require([gate['stage'] for gate in gates] == ['red', 'green']
+                and not any(directory in gate['path'].split(':') for gate in gates for directory in PLANTED_IN),
+                f'Gas City gave the gates a PATH with a directory that workers can write: {gates}')
+
     def start_with_login(self, image, token):
         """Start a disposable factory with the operator's script, a stand-in for the Keychain, and no network."""
         self.check_image(image)
@@ -1558,7 +1675,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and f'{LOGIN_VARIABLE}={token}' in spec['Config']['Env'],
                 'not the isolated rehearsal factory, or it has no login')
 
-    def start_factory(self, image):
+    def start_factory(self, image, worker=None):
         """Start a factory as the runbook does, on fresh volumes of its own, with the scripted worker and no network.
 
         Copied, not mounted: volume-snapshot.sh accepts a factory with its two volumes and nothing else.
@@ -1579,7 +1696,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 'not the isolated rehearsal factory')
         cli = PROFILES[self.profile]['cli']
         self.docker('exec', '--user', 'root', self.container, 'sh', '-ec', 'rm "$1"; mkdir -p /rehearsal/solutions', '_', cli)
-        self.docker('cp', str(self.work / 'lane-b-worker'), f'{self.container}:{cli}')
+        self.docker('cp', str(worker or self.work / 'lane-b-worker'), f'{self.container}:{cli}')
         self.docker('cp', str(self.work / 'stockroom'), f'{self.container}:/rehearsal/solutions/B1')
         self.x('sh', '-ec', 'mkdir /tmp/lane-b; touch /tmp/lane-b/keep-received')
 
@@ -2205,6 +2322,8 @@ for pid in workers:
 CASES = tuple(name.removeprefix('case_').replace('_', '-') for name in vars(Rehearsal) if name.startswith('case_'))
 # These need --image to be the built factory image, so they run only when named.
 INSTALLED = tuple(case for case in CASES if case.startswith('installed-'))
+# Their worker is the scripted one of a single-bead pilot.
+SINGLE_BEAD_CASES = ('installed-single', 'installed-login', 'installed-planted')
 
 
 def main(argv=None):
@@ -2224,7 +2343,7 @@ def main(argv=None):
         parser.error('installed-* cases take the built factory image; run them apart from the others')
     if args.profile != parser.get_default('profile') and not set(args.cases) & set(INSTALLED):
         parser.error('--profile applies to the installed-* cases only')
-    if {'installed-login', *STOCKROOM_CASES} & set(args.cases):
+    if {'installed-login', 'installed-planted', *STOCKROOM_CASES} & set(args.cases):
         # The engine claude-factory-up and benchmark-run take, for every Docker command from here on, the image
         # lookup included. DOCKER_HOST would win.
         os.environ['DOCKER_CONTEXT'] = 'desktop-linux'
