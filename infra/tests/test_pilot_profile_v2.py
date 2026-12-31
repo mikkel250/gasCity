@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1022,9 +1023,10 @@ class RehearsalLaunchCheck(unittest.TestCase):
             with self.subTest(credentials=credentials), self.assertRaisesRegex(self.batch.Failure, 'not launched as'):
                 rehearsal.launched_by_profile([{**launch, 'credentials': credentials}])
 
-    def test_the_login_case_pins_every_docker_command_to_the_launchers_engine(self):
+    def test_the_login_and_stockroom_cases_pin_every_docker_command_to_their_engine(self):
         elsewhere = {'DOCKER_CONTEXT': 'elsewhere', 'DOCKER_HOST': 'tcp://example.invalid:2376'}
         for case, expected in (('installed-login', ('desktop-linux', None)),
+                               ('installed-stockroom-blocked', ('desktop-linux', None)),
                                ('installed-single', tuple(elsewhere.values()))):
             seen = []
 
@@ -1066,12 +1068,15 @@ class RehearsalLaunchCheck(unittest.TestCase):
             with self.subTest(late=late), tempfile.TemporaryDirectory() as evidence:
                 rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
                 rehearsal.case, rehearsal.profile, rehearsal.container = 'installed-login', 'haiku-pilot-v1', 'none'
+                rehearsal.name = 'none'
                 rehearsal.evidence, rehearsal.texts = Path(evidence), ('planted',)
                 rehearsal.case_installed_login = lambda _image: None
                 rehearsal.lines = lambda _path: [{'argv': self.SHOWN, **self.STARTED}]
                 # Written by the last save, after the case made its own searches.
                 rehearsal.save_evidence = lambda: Path(evidence, 'stage.log').write_text(late)
-                with unittest.mock.patch.object(self.batch.subprocess, 'run'), contextlib.redirect_stdout(io.StringIO()):
+                nothing = subprocess.CompletedProcess([], 0, b'', b'')  # Docker shows nothing left to remove.
+                with unittest.mock.patch.object(self.batch.subprocess, 'run', return_value=nothing), \
+                        contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(rehearsal.run('image'), result)
 
     def test_an_installed_case_checks_every_launch_after_its_last_run(self):
@@ -1276,6 +1281,220 @@ class RehearsalLaunchCheck(unittest.TestCase):
                 with self.subTest(name=name, settings='not passed'):
                     with self.assertRaises((ValueError, subprocess.CalledProcessError)):
                         start(args[:2])
+
+
+class StockroomRehearsal(unittest.TestCase):
+    """What lane-b-batch does around its cases, with stand-ins for Docker, benchmark-run and the worker."""
+
+    @classmethod
+    def setUpClass(cls):
+        loader = SourceFileLoader('lane_b_batch', str(ROOT / 'infra/tests/catalog-batch/lane-b-batch'))
+        cls.batch = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.batch)
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.temp = Path(scratch.name).resolve()
+
+    def rehearsal(self, case='installed-stockroom-pass', profile='auto-pilot-v1'):
+        rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+        rehearsal.case, rehearsal.profile, rehearsal.name = case, profile, 'case-1'
+        rehearsal.evidence = rehearsal.scratch = self.temp
+        rehearsal.state, rehearsal.container = self.temp / 'state', None
+        return rehearsal
+
+    def torn_down(self, evidence=None, fault=None, case=lambda _image: None):
+        """Run a case that left a factory, its two volumes and a snapshot job. Returns (result, left, output)."""
+        rehearsal = self.rehearsal('good')
+        rehearsal.project, rehearsal.container = 'case-1', 'case-1-city-1'
+        rehearsal.case_good = case
+        rehearsal.save_evidence = evidence or (lambda: None)
+        project = 'label=com.docker.compose.project=case-1'
+        # Each container, and the filters that find it. The job of a snapshot has no Compose label.
+        containers = {'case-1-city-1': {project}, 'snapshot-job': {'volume=case-1_city-data'}}
+        volumes = ['case-1_city-data', 'case-1_city-home', 'gascity-factory-auto-v3_city-data']
+
+        def docker(argv, **_kwargs):
+            args, out = argv[1:], []
+            if fault and (failed := fault(args)):
+                if failed == 'timeout':
+                    raise subprocess.TimeoutExpired(argv, 180)
+                return subprocess.CompletedProcess(argv, 1, b'', b'no')
+            if args[0] == 'ps':
+                out = [name for name, filters in containers.items() if args[-1] in filters]
+            elif args[:2] == ['rm', '-f']:
+                containers.pop(args[2], None)
+            elif args[:2] == ['volume', 'ls']:
+                out = volumes
+            elif args[:3] == ['volume', 'rm', '-f']:
+                self.assertRegex(args[3], r'\Acase-1_')
+                if not any(f'volume={args[3]}' in filters for filters in containers.values()):
+                    volumes.remove(args[3])
+            return subprocess.CompletedProcess(argv, 0, '\n'.join(out).encode(), b'')
+
+        said = io.StringIO()
+        with unittest.mock.patch.object(self.batch.subprocess, 'run', docker), contextlib.redirect_stdout(said):
+            result = rehearsal.run('image')
+        return result, sorted([*containers, *volumes[:-1]]), said.getvalue()
+
+    def test_teardown_removes_everything_whatever_the_evidence_does(self):
+        self.assertEqual(self.torn_down()[:2], ('pass', []))
+        for error in (subprocess.TimeoutExpired(['docker', 'cp'], 60), shutil.Error('No space left on device')):
+            def evidence(error=error):
+                raise error
+            with self.subTest(error=error):
+                result, left, said = self.torn_down(evidence)
+                self.assertEqual((result, left), ('fail', []), said)
+                self.assertIn('FAILED: evidence', said)
+
+        def stopped(*_args):
+            raise SystemExit(143)
+        for interrupted in ({'case': stopped}, {'evidence': stopped}):
+            removed = []
+            with self.subTest(interrupted=interrupted), self.assertRaises(SystemExit):
+                self.torn_down(fault=lambda args: removed.append(args) if 'rm' in args else None, **interrupted)
+            self.assertIn(['volume', 'rm', '-f', 'case-1_city-home'], removed)
+
+    def test_an_interrupt_during_teardown_waits_until_everything_is_removed(self):
+        def stop(*_args):
+            raise SystemExit(143)
+        removed = []
+
+        def fault(args):
+            if 'rm' in args:
+                removed.append(args)
+                if len(removed) == 1:
+                    os.kill(os.getpid(), signal.SIGTERM)
+        before = signal.signal(signal.SIGTERM, stop)
+        try:
+            with self.assertRaises(SystemExit):
+                self.torn_down(fault=fault)
+        finally:
+            signal.signal(signal.SIGTERM, before)
+        self.assertEqual([args[-1] for args in removed],
+                         ['case-1-city-1', 'snapshot-job', 'case-1_city-data', 'case-1_city-home'])
+
+    def test_a_leftover_fails_the_case_and_is_named_with_its_removal(self):
+        for label, fault, words in (
+            ('a container that stays', lambda args: args[:3] == ['rm', '-f', 'case-1-city-1'] and 'timeout',
+             ['case-1-city-1', 'com.docker.compose.project=case-1', 'rm -f case-1-city-1']),
+            ('a volume that stays', lambda args: args[:4] == ['volume', 'rm', '-f', 'case-1_city-home'] and 'failed',
+             ["volumes ['case-1_city-home']", 'volume rm case-1_city-home']),
+            ('containers not listed', lambda args: args[0] == 'ps' and 'failed', ['containers unknown',
+              'ps -aq --filter label=com.docker.compose.project=case-1']),
+            ('volumes not listed', lambda args: args[:2] == ['volume', 'ls'] and 'timeout',
+             ['volumes unknown', 'volume rm case-1_city-data case-1_city-home']),
+        ):
+            with self.subTest(label):
+                result, _left, said = self.torn_down(fault=fault)
+                self.assertEqual(result, 'fail', said)
+                for word in words:
+                    self.assertIn(word, said)
+        # One removal that does not answer leaves the others to be tried.
+        _result, left, _said = self.torn_down(fault=lambda args: args[:3] == ['rm', '-f', 'case-1-city-1'] and 'timeout')
+        self.assertEqual(left, ['case-1-city-1'])
+
+    def test_a_stopped_benchmark_run_is_given_time_to_clean_up(self):
+        program = self.temp / 'benchmark-run'
+        program.write_text('''import os, signal, sys, time
+from pathlib import Path
+here = Path(__file__).parent
+def stop(*_args):
+    time.sleep(1)
+    (here / 'restarted').touch()
+    sys.exit(143)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if (here / 'deaf').exists() else stop)
+(here / 'pid').write_text(str(os.getpid()))
+time.sleep(60)
+''')
+
+        def interrupted(rehearsal):
+            def stop(*_args):
+                raise SystemExit(143)
+            before = signal.signal(signal.SIGALRM, stop)
+            try:
+                signal.alarm(3)
+                rehearsal.benchmark_run('collect', timeout=50)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, before)
+
+        for label, call, raised in (
+            ('the time limit', lambda r: r.benchmark_run('collect', timeout=3), subprocess.TimeoutExpired),
+            ('an interrupt', interrupted, SystemExit),
+        ):
+            with self.subTest(label), unittest.mock.patch.object(self.batch, 'BENCHMARK_RUN', program), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(raised):
+                (self.temp / 'restarted').unlink(missing_ok=True)
+                call(self.rehearsal())
+            self.assertTrue((self.temp / 'restarted').exists(), f'{label}: it was killed before it could clean up')
+        # One that ignores the stop is killed, after the wait.
+        (self.temp / 'deaf').touch()
+        with unittest.mock.patch.object(self.batch, 'BENCHMARK_RUN', program), \
+                unittest.mock.patch.object(self.batch, 'STOP_SECONDS', 1), \
+                contextlib.redirect_stdout(io.StringIO()) as said, self.assertRaises(subprocess.TimeoutExpired):
+            self.rehearsal().benchmark_run('collect', timeout=3)
+        self.assertIn('killed benchmark-run collect', said.getvalue())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int((self.temp / 'pid').read_text()), 0)
+
+    def test_a_built_image_is_checked_before_anything_is_replaced_or_launched(self):
+        image = 'sha256:' + 'a' * 64
+        for start, extra in (('start_factory', ()), ('start_installed', ('worker',)), ('start_with_login', ('token',))):
+            rehearsal, calls = self.rehearsal(profile='composer-pilot-v2'), []
+
+            def docker(*args, **_kwargs):
+                calls.append(args[:2])
+                return json.dumps({'io.gascity.source-commit': 'c0ffee'} if args[0] == 'image'
+                                  else {'name': 'auto-pilot-v1'})
+
+            rehearsal.docker = docker
+            with self.subTest(start=start), contextlib.redirect_stdout(io.StringIO()) as said, \
+                    unittest.mock.patch.object(self.batch.subprocess, 'run', side_effect=AssertionError('started')), \
+                    self.assertRaisesRegex(self.batch.Failure, 'does not run composer-pilot-v2'):
+                getattr(rehearsal, start)(image, *extra)
+            self.assertEqual(calls, [('image', 'inspect'), ('run', '--rm')])
+            self.assertIn(f'image {image}, built from commit c0ffee', said.getvalue())
+
+    def test_the_copied_solutions_have_the_same_modes_under_any_umask(self):
+        before = os.umask(0o077)
+        try:
+            self.batch.stockroom_solutions(self.temp / 'stockroom')
+        finally:
+            os.umask(before)
+        paths = [self.temp / 'stockroom', *(self.temp / 'stockroom').rglob('*')]
+        self.assertEqual({(path.is_dir(), path.stat().st_mode & 0o777) for path in paths},
+                         {(True, 0o755), (False, 0o644)})
+
+    def test_the_retry_check_reads_the_pack_that_the_bead_names(self):
+        verdicts = [('B1', 'red', 1, 'quality', 'red:already-satisfied'), ('B1', 'red', 2, 'pass', 'red:pass')]
+        run = self.batch.RUN
+
+        def row(iteration, check, named=f'{run}/packs/B1.test-author.json'):
+            previous = {'previous_attempt': {'check': check}} if check else {}
+            return {'key': f'B1/red/{iteration}', 'description': f'Read {named}.', 'pack': named and previous or None}
+
+        first = {**row(1, None), 'pack': {'role': 'test-author'}}
+        second = {**row(2, 'red:already-satisfied'), 'pack': {'previous_attempt': {'check': 'red:already-satisfied'}}}
+        rehearsal = self.rehearsal()
+        rehearsal.worker = lambda event: [first, second]
+        rehearsal.stockroom_retries(verdicts)
+        for label, bad in (('the retry pack names no failure', {**second, 'pack': {'role': 'test-author'}}),
+                           ('the bead names no pack', {**second, 'description': 'Read it.', 'pack': None}),
+                           ('the bead names another pack', {**second, 'description': f'{run}/packs/B1.implementer.json'})):
+            rehearsal.worker = lambda event, bad=bad: [first, bad]
+            with self.subTest(label), self.assertRaises(self.batch.Failure):
+                rehearsal.stockroom_retries(verdicts)
+
+    def test_launch_txt_holds_what_launch_printed(self):
+        printed = subprocess.CompletedProcess([], 0, b'Workflow bead: x\n{}\n\n', b'')
+        rehearsal = self.rehearsal()
+        rehearsal.container = 'none'
+        with unittest.mock.patch.object(self.batch.subprocess, 'run', return_value=printed):
+            status, out, _err = rehearsal.pilot_run('launch', 'r', tee=self.temp / 'launch.txt')
+        self.assertEqual((status, out), (0, 'Workflow bead: x\n{}'))
+        self.assertEqual((self.temp / 'launch.txt').read_bytes(), printed.stdout)
 
 
 class ComposerCityWithClaude(ValidatorCase):

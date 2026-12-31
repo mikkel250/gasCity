@@ -91,6 +91,9 @@ STOCKROOM_CASES = {
         'end': 'blocked', 'reason': 'the criteria contradict each other'},
 }
 OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
+# How long a stopped benchmark-run gets to end its snapshot job and start the factory again before it is killed.
+STOP_SECONDS = 300
+REMOVAL_SECONDS = 180  # For each Docker command of a case's teardown.
 LOGIN_VARIABLE = 'CLAUDE_CODE_OAUTH_TOKEN'
 # Run in the container as the workers' user: every file below ROOT that it can read and that holds one of the texts
 # on stdin, and every directory it can't list. UNLISTED are the exceptions: the image's own directories that only
@@ -259,6 +262,9 @@ func TestBalanceNonzero(t *testing.T) {
         shutil.copy(reference / D1_CODE[1], helpful / D1_CODE[1])
         edit(STOCKROOM, 'green-breaks-ledger', 'internal/ledger/ledger.go',
              'range l.positions {\n', 'range l.positions {\n\t\tif pos.OnHand == 0 {\n\t\t\tcontinue\n\t\t}\n')
+    # docker cp keeps these modes and makes root the owner, so the workers' user needs them whatever the host's umask.
+    for path in (directory, *directory.rglob('*')):
+        path.chmod(0o755 if path.is_dir() else 0o644)
 
 
 class Rehearsal:
@@ -282,6 +288,16 @@ class Rehearsal:
 
     def gc(self, *args, **kwargs):
         return json.loads(self.x('gc', '--city', CITY, *args, '--json', **kwargs))
+
+    def check_image(self, image):
+        """Before a built image starts or anything in it is replaced: it runs the profile named. Says which it is."""
+        labels = json.loads(self.docker('image', 'inspect', '--format', '{{json .Config.Labels}}', image)) or {}
+        active = json.loads(self.docker('run', '--rm', '--pull', 'never', '--network', 'none', '--cap-drop', 'ALL',
+                                        '--label', f'{OWNER_LABEL}={self.name}', '--entrypoint', 'cat', image,
+                                        '/opt/factory/profiles/active.json'))['name']
+        print(f"{self.case}: image {image}, built from commit {labels.get('io.gascity.source-commit', 'unknown')}",
+              flush=True)
+        require(active == self.profile, f'the image does not run {self.profile}: its active profile is {active}')
 
     def start(self, image, beads=1, script=None, wall_time='10m', slow_judge=False):
         # The limit also covers a drained worker until Gas City stops it, which took 3 minutes under load.
@@ -334,6 +350,7 @@ class Rehearsal:
     def create(self, image, binds):
         mounts = [arg for path, target in binds
                   for arg in ('--mount', f'type=bind,source={path},target={target},readonly')]
+        self.container = self.name  # For the teardown, if `docker create` does not answer.
         self.container = self.docker('create', '--name', self.name, '--label', f'{OWNER_LABEL}={self.name}',
                                      '--pull', 'never', '--network', 'none', '--init', '--cap-drop', 'ALL',
                                      '--security-opt', 'no-new-privileges:true', *mounts, image)
@@ -351,6 +368,7 @@ class Rehearsal:
 
     def start_installed(self, image, worker, *extra):
         """The built factory image as it is. Only a fake CLI, and what that fake needs, is mounted."""
+        self.check_image(image)
         self.create(image, [(worker, PROFILES[self.profile]['cli']), *extra])
         self.boot()
         # The start script seeded the pilot's .gitignore and committed the rig's config, still trackable.
@@ -361,8 +379,6 @@ class Rehearsal:
             test "$rc" -eq 1
             git check-ignore -q --no-index -- .beads/local-state-probe''')
         self.x('mkdir', '-p', '/tmp/lane-b')
-        require(json.loads(self.x('cat', '/opt/factory/profiles/active.json'))['name'] == self.profile,
-                f'the image does not run {self.profile}')
 
     def launched_by_profile(self, launches):
         """Every worker started as the profile's CLI, with its model, nothing that selects another, and no credential
@@ -380,11 +396,13 @@ class Rehearsal:
                     and row['effort_variable'] == route['effort_variable'],
                     f'a worker was not launched as {self.profile} says: {row}')
 
-    def pilot_run(self, *args, stdin=b'', poll=None, timeout=180):
-        """One operator command. Returns (exit status, stdout, stderr)."""
+    def pilot_run(self, *args, stdin=b'', poll=None, timeout=180, tee=None):
+        """One operator command. Returns (exit status, stdout, stderr). `tee` gets stdout as it was printed."""
         env = ['--env', f'PILOT_WAIT_POLL={poll}'] if poll else []
         done = subprocess.run(['docker', 'exec', '-i', *env, self.container, 'pilot-run', *args], input=stdin,
                               capture_output=True, timeout=timeout)
+        if tee:
+            tee.write_bytes(done.stdout)
         (self.evidence / 'pilot-run.log').open('a').write(
             f'$ pilot-run {" ".join(args)}\nexit {done.returncode}\n{done.stdout.decode()}{done.stderr.decode()}\n')
         return done.returncode, done.stdout.decode().strip(), done.stderr.decode().strip()
@@ -537,6 +555,44 @@ class Rehearsal:
         except (subprocess.SubprocessError, ValueError, StopIteration):
             pass
 
+    def teardown_docker(self, *args):
+        """One Docker command of the teardown, which goes on whatever it does. Returns its words, or None."""
+        try:  # In its own session: a Ctrl-C at the terminal does not stop a removal half way.
+            done = subprocess.run(['docker', *args], capture_output=True, timeout=REMOVAL_SECONDS, start_new_session=True)
+        except (subprocess.SubprocessError, OSError):
+            return None
+        return done.stdout.decode().split() if done.returncode == 0 else None
+
+    def teardown(self):
+        """Remove this case's containers and volumes, every step whatever the others did. Returns what went wrong."""
+        label = f'com.docker.compose.project={self.project}' if self.project else f'{OWNER_LABEL}={self.name}'
+        volumes = [f'{self.project}_city-data', f'{self.project}_city-home'] if self.project else []
+
+        def containers():
+            # By label, and by volume: the job of a snapshot carries no Compose label.
+            found = [self.teardown_docker('ps', '-a', '--format', '{{.Names}}', '--filter', which)
+                     for which in (f'label={label}', *(f'volume={volume}' for volume in volumes))]
+            return None if None in found else sorted({name for names in found for name in names})
+
+        # The case's container by itself too, in case the list fails.
+        for name in sorted({self.container, *(containers() or [])} - {None}):
+            self.teardown_docker('rm', '-f', name)
+        for volume in volumes:
+            self.teardown_docker('volume', 'rm', '-f', volume)
+        left = containers()
+        there = self.teardown_docker('volume', 'ls', '--format', '{{.Name}}') if volumes else []
+        kept = None if there is None else [volume for volume in volumes if volume in there]
+        if left == [] and kept == []:
+            return None
+        engine = os.environ.get('DOCKER_CONTEXT')
+        docker = f'docker --context {engine}' if engine else 'docker'
+        those = ' '.join(left) if left is not None else f'$({docker} ps -aq --filter label={label})'
+        command_line = [f'{docker} rm -f {those}'] if left != [] else []
+        if kept != [] and volumes:
+            command_line.append(f"{docker} volume rm {' '.join(kept or volumes)}")
+        return (f"not removed, or not listed: containers {'unknown' if left is None else left} with {label}, "
+                f"volumes {'unknown' if kept is None else kept}. Remove with: {' && '.join(command_line)}")
+
     def run(self, image):
         result = 'fail'
         try:
@@ -552,17 +608,24 @@ class Rehearsal:
             detail = getattr(error, 'stderr', None) or getattr(error, 'output', None) or ''
             print(f'{self.case}: FAILED: {type(error).__name__}: {error} {detail}'.rstrip(), flush=True)
         finally:
-            if self.container:
-                self.save_evidence()
-                subprocess.run(['docker', 'rm', '-f', self.container], capture_output=True, timeout=60)
-            if found := self.evidence_leaks():  # Searched as it is kept: nothing is saved after this.
+            try:
+                if self.container:
+                    self.save_evidence()
+                if found := self.evidence_leaks():  # Searched as it is kept: nothing is saved after this.
+                    result = 'fail'
+                    print(f'{self.case}: FAILED: the login was written to {found}', flush=True)
+            except Exception as error:
                 result = 'fail'
-                print(f'{self.case}: FAILED: the login was written to {found}', flush=True)
-            if self.project:  # This case's own Compose project, also when its start failed half way.
-                left = self.docker('ps', '-aq', '--filter', f'label=com.docker.compose.project={self.project}').split()
-                subprocess.run(['docker', 'rm', '-f', *left], capture_output=True, timeout=60)
-                subprocess.run(['docker', 'volume', 'rm', '-f', f'{self.project}_city-data', f'{self.project}_city-home'],
-                               capture_output=True, timeout=60)
+                print(f'{self.case}: FAILED: evidence: {type(error).__name__}: {error}', flush=True)
+            finally:  # Also after an interrupt. A second one waits until everything is removed.
+                if self.container or self.project:  # Otherwise nothing was made.
+                    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+                    try:
+                        if problem := self.teardown():
+                            result = 'fail'
+                            print(f'{self.case}: FAILED: {problem}', flush=True)
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, held)
         print(f'{self.case}: {result} (evidence: {self.evidence})', flush=True)
         return result
 
@@ -1420,6 +1483,7 @@ class Rehearsal:
 
     def start_with_login(self, image, token):
         """Start a disposable factory with the operator's script, a stand-in for the Keychain, and no network."""
+        self.check_image(image)
         tools = self.work / 'login-tools'
         tools.mkdir(exist_ok=True)
         overlay = tools / 'isolate.yaml'
@@ -1458,6 +1522,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
 
         Copied, not mounted: volume-snapshot.sh accepts a factory with its two volumes and nothing else.
         """
+        self.check_image(image)
         self.project = self.name
         overlay = self.scratch / 'isolate.yaml'
         overlay.write_text(f'services: {{city: {{network_mode: none, labels: {{{OWNER_LABEL}: {self.name}}}}}}}\n')
@@ -1484,13 +1549,26 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         environment = dict(os.environ, HOME=str(home), DOCKER_CONFIG=os.environ.get('DOCKER_CONFIG',
                                                                                    str(Path.home() / '.docker')))
         started = monotonic()
-        done = subprocess.run([sys.executable, '-I', str(BENCHMARK_RUN), '--state', str(self.state), *map(str, args)],
-                              capture_output=True, text=True, timeout=timeout, env=environment)
+        # In its own session, so that a Ctrl-C reaches it only as the stop sent below.
+        with subprocess.Popen([sys.executable, '-I', str(BENCHMARK_RUN), '--state', str(self.state), *map(str, args)],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment,
+                              start_new_session=True) as done:
+            try:
+                out, err = done.communicate(timeout=timeout)
+            except BaseException:  # The time limit, or the interrupt of this driver.
+                done.terminate()
+                try:
+                    out, err = done.communicate(timeout=STOP_SECONDS)
+                    print(f'{self.case}: stopped benchmark-run {args[0]}: exit {done.returncode}: {out}{err}', flush=True)
+                except subprocess.TimeoutExpired:
+                    done.kill()
+                    print(f'{self.case}: killed benchmark-run {args[0]}, which did not stop in {STOP_SECONDS} s', flush=True)
+                raise
         with (self.evidence / 'benchmark-run.log').open('a') as log:
             log.write(f'$ benchmark-run {" ".join(map(str, args))}\nexit {done.returncode} after '
-                      f'{monotonic() - started:.0f} s\n{done.stdout}{done.stderr}\n')
-        require(done.returncode == status, f'benchmark-run {args[0]}: exit {done.returncode}: {done.stdout}{done.stderr}')
-        return done.stderr if status == 3 else json.loads(done.stdout)
+                      f'{monotonic() - started:.0f} s\n{out}{err}\n')
+        require(done.returncode == status, f'benchmark-run {args[0]}: exit {done.returncode}: {out}{err}')
+        return err if status == 3 else json.loads(out)
 
     def stockroom_received(self, base):
         """The prompt, bead and context pack of each role name D1's files and package, and never Catalog's."""
@@ -1517,9 +1595,24 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
             require('catalog' not in row['shown'].lower().replace('catalog-batch-1', ''),
                     f'the bead shows the {role} more of Catalog than the name of the formula: {row["shown"]}')
 
+    def stockroom_retries(self, verdicts):
+        """Each attempt's bead names its role's pack, and a second attempt's pack names the check the first failed."""
+        received = self.worker('received')
+        retries = {}
+        for row in received:
+            bead, stage, _iteration = row['key'].split('/')
+            role = {'red': 'test-author', 'green': 'implementer'}[stage]
+            require(f'{RUN}/packs/{bead}.{role}.json' in row['description'] and row['pack'],
+                    f"the bead of {row['key']} does not name its pack: {row['description']}")
+            retries[row['key']] = (row['pack'].get('previous_attempt') or {}).get('check')
+        failed = {f'{bead}/{stage}/{number + 1}': check for bead, stage, number, result, check in verdicts
+                  if result == 'quality' and number == 1}
+        require(len(received) == len(verdicts)
+                and retries == {f'{bead}/{stage}/{number}': failed.get(f'{bead}/{stage}/{number}')
+                                for bead, stage, number, *_ in verdicts}, f'the packs name other failed checks: {retries}')
+
     def stockroom_case(self, image):
-        """One D1 run, in the order of "Factory runs" in benchmark/README.md. Returns its receipt."""
-        os.environ['DOCKER_CONTEXT'] = 'desktop-linux'  # The one benchmark-run takes.
+        """One D1 run, in the order of "Factory runs" in benchmark/README.md. Returns (run approval, receipt)."""
         expected = STOCKROOM_CASES[self.case]
         self.scratch = self.work / self.name
         self.state = self.scratch / 'state'
@@ -1543,9 +1636,8 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         self.use_run(run)
         approval = self.benchmark_run('approve', D1, '--project', self.project, '--run', run, '--wall-limit', 3300)
         started = self.docker('inspect', '--format', '{{.State.StartedAt}}', self.container)
-        status, out, err = self.pilot_run('launch', run)
+        status, out, err = self.pilot_run('launch', run, tee=Path(approval['directory']) / 'launch.txt')
         require(status == 0, f'launch failed: {err}')
-        (Path(approval['directory']) / 'launch.txt').write_text(out + '\n')
         self.root = next(line for line in out.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
         passes = expected['end'] == 'gates_passed'
         status, out, err = self.pilot_run('wait', run, '--timeout', '55m', timeout=3400)
@@ -1558,11 +1650,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         require([(row['bead'], row['stage'], row['iteration']) for row in launches] == [row[:3] for row in verdicts]
                 and len(self.worker('launch')) == len(verdicts) and not self.held(),
                 f'not one launch for each attempt: {launches}')
-        retries = {row['key']: row['pack_retry'] and row['pack_retry']['check'] for row in self.worker('work')}
-        failed = {f'{bead}/{stage}/{number + 1}': check for bead, stage, number, result, check in verdicts
-                  if result == 'quality' and number == 1}
-        require(retries == {f'{bead}/{stage}/{number}': failed.get(f'{bead}/{stage}/{number}')
-                            for bead, stage, number, *_ in verdicts}, f'the packs name other failed checks: {retries}')
+        self.stockroom_retries(verdicts)
         require(passes or not self.exists('B1/green') or verdicts[0][3] == 'pass', 'green ran without an accepted test')
 
         # An end that the evidence doesn't show is refused, and nothing is stopped or kept for it.
@@ -2095,8 +2183,9 @@ def main(argv=None):
         parser.error('installed-* cases take the built factory image; run them apart from the others')
     if args.profile != parser.get_default('profile') and not set(args.cases) & set(INSTALLED):
         parser.error('--profile applies to the installed-* cases only')
-    if 'installed-login' in args.cases:
-        # The engine claude-factory-up starts it on, for every Docker command from here on. DOCKER_HOST would win.
+    if {'installed-login', *STOCKROOM_CASES} & set(args.cases):
+        # The engine claude-factory-up and benchmark-run take, for every Docker command from here on, the image
+        # lookup included. DOCKER_HOST would win.
         os.environ['DOCKER_CONTEXT'] = 'desktop-linux'
         os.environ.pop('DOCKER_HOST', None)
     args.evidence.mkdir(parents=True, exist_ok=True)
