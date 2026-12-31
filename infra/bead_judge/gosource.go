@@ -21,9 +21,9 @@ import (
 )
 
 func main() {
-	commands := map[string]func() (any, error){"inspect": inspect, "stubs": stubs, "contract": contract, "probe": probe}
+	commands := map[string]func() (any, error){"inspect": inspect, "stubs": stubs, "contract": contract, "ranges": ranges, "probe": probe}
 	if len(os.Args) != 2 || commands[os.Args[1]] == nil {
-		fatal(errors.New("usage: gosource inspect|stubs|contract|probe"))
+		fatal(errors.New("usage: gosource inspect|stubs|contract|ranges|probe"))
 	}
 	result, err := commands[os.Args[1]]()
 	if err == nil {
@@ -433,7 +433,8 @@ func stubs() (any, error) {
 // each planned name with the planned type, as a variable or constant where the
 // plan says so, so that code written against the plan compiles. A struct may
 // have more fields than planned, and a literal must be able to set the planned
-// ones. Any other type must have the planned underlying type. Generic
+// ones. For a struct planned without fields, see also ranges. Any other type
+// must have the planned underlying type. Generic
 // declarations are not checked, and a value planned without a type may have any.
 func contract() (any, error) {
 	return new(planned).write(func(decl ast.Decl, print func(string, ...any)) error {
@@ -489,7 +490,8 @@ func contract() (any, error) {
 					continue
 				}
 				// A literal cannot set a field promoted through an embedded pointer, nor, before Go 1.27,
-				// any promoted field. Without planned fields it still shows a type that takes a literal.
+				// any promoted field. Without planned fields it still shows a type that takes a literal:
+				// a struct, a map, a slice or an array.
 				literal, set := "var _ = %s{", []any{spec.Name}
 				for _, field := range planned.Fields.List {
 					names := field.Names
@@ -508,6 +510,35 @@ func contract() (any, error) {
 		}
 		return nil
 	})
+}
+
+// ranges writes, for each type planned as a struct without fields, a file that
+// ranges over a value of it. No Go construct accepts every struct and nothing
+// else, so contract cannot ask for one. Of the types that contract lets
+// through, a map, a slice and an array can be ranged over and a struct cannot:
+// the type is a struct if its file does not compile.
+func ranges() (any, error) {
+	var request planned
+	if err := input(&request); err != nil {
+		return nil, err
+	}
+	sources := map[string]string{} // by type name
+	for _, declaration := range request.Declarations {
+		file, err := parser.ParseFile(token.NewFileSet(), "", "package p\n"+declaration+"\n", parser.SkipObjectResolution)
+		if err != nil {
+			return nil, err
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			if spec, ok := n.(*ast.TypeSpec); ok && spec.TypeParams == nil {
+				if planned, ok := spec.Type.(*ast.StructType); ok && planned.Fields.NumFields() == 0 {
+					sources[spec.Name.Name] = fmt.Sprintf("package %s\n\nfunc _(value %s) {\n\tfor range value {\n\t}\n}\n",
+						request.Package, spec.Name.Name)
+				}
+			}
+			return true
+		})
+	}
+	return sources, nil
 }
 
 // embedded returns the field name of an embedded type, or nil for a generic one.
