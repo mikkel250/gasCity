@@ -47,7 +47,8 @@ for mode in append help insert subtest subtestlate unrelated extra wrong; do
         ! jq -e --arg r "$expected" '.stage=="red" and .result==$r' "$run/artifacts/red.json" >/dev/null; then
         echo "wrong red verdict or handoff: $mode" >&2; errors=$((errors+1))
     fi
-    if [[ $expected == fail && -e $run/artifacts/red-test.jsonl ]]; then
+    # The gate creates this log empty. go test -json writes to it whenever it runs a package, even one that does not build.
+    if [[ $expected == fail && -s $run/artifacts/red-test.jsonl ]]; then
         echo "invalid submission was executed: $mode" >&2; errors=$((errors+1))
     fi
 done
