@@ -97,6 +97,7 @@ class Case(unittest.TestCase):
         self.batch.JUDGE.write_text(JUDGE)
         self.batch.GIT_DIR = self.root / 'git'
         self.batch.CATALOG_SPEC = SPEC
+        self.gate.JUDGE = str(ROOT / 'infra/bead_judge/judge.py')  # Read for its command sets.
         self.judge()
         # The source run accepted C1 and the tests of C2, then failed C2 green twice.
         self.c1_red, self.c1_green, self.c2_red = sha('c1 red'), sha('c1 green'), sha('c2 red')
@@ -301,7 +302,11 @@ class ReplaySource(Case):
         (directory / 'manifest.json').write_text(json.dumps({**manifest, 'plan_sha256': digest}))
         if (directory / 'dispatch.json').exists():
             self.dispatch(name)
-        self.edit_ledger(name, lambda _: [{**row, 'plan_sha256': digest} for row in rows])
+        rows = [{**row, 'plan_sha256': digest} for row in rows]
+        if spec != SPEC.read_bytes():  # What the judge compares in any other run.
+            compared = {'commands': {'set': 'stockroom-v1', 'compared': 44, 'complete': True}}
+            rows = [{**row, **compared} if 'commands' in row else row for row in rows]
+        self.edit_ledger(name, lambda _: rows)
 
     def test_only_a_catalog_run_can_be_replayed(self):
         self.use_spec(SOURCE, SPEC.read_bytes())  # Control: the same edit with the same spec.

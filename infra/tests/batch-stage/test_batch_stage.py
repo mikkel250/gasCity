@@ -1298,7 +1298,8 @@ def comparison(base):
     commit('C1', 'green', 'code.go', 'package main // m2\n')
     gate_ = in_stage('C1', 'green', 'm2')
     for commands in (None, {**COMMANDS, 'complete': False}, {**COMMANDS, 'complete': 'true'},
-                     {**COMMANDS, 'compared': 0}, {**COMMANDS, 'set': None}, {'set': 'stand-in', 'compared': 3}, {**COMMANDS, 'more': 1}, [COMMANDS]):
+                     {**COMMANDS, 'compared': 0}, {**COMMANDS, 'set': None}, {'set': 'stand-in', 'compared': 3}, {**COMMANDS, 'more': 1}, [COMMANDS],
+                     {**COMMANDS, 'compared': 2}, {**COMMANDS, 'compared': 4}, {**COMMANDS, 'set': 'stand-in-catalog'}):
         judge('pass', commands=commands)
         refused(module, 'infra:judge-output', gate_.judge_once)
         assert len(ledger('verdict')) == 1, commands
@@ -1317,7 +1318,7 @@ def comparison(base):
     # A pass on record without one is damage: nobody builds on it.
     rows = [{key: value for key, value in row.items() if key != 'digest'} for row in ledger()]
     beads(['m4'], m4=('open', attempt('C2', 'red', 1)))
-    for commands in (None, unfinished):
+    for commands in (None, unfinished, {**COMMANDS, 'compared': 2}, {**COMMANDS, 'set': 'stand-in-catalog'}):
         write_ledger(*rows[:-1], {**rows[-1], 'commands': commands})
         prepare('pilot-test-author', expected=1)
         assert events('prepare-failed')[-1]['check'] == 'infra:ledger' and not (RUN / 'C2').exists()

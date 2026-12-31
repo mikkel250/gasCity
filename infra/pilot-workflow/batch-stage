@@ -17,7 +17,10 @@ import ctypes
 from datetime import datetime, timezone
 import errno
 import fcntl
+import functools
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -381,23 +384,58 @@ def verdict_fits(stage, result, check, commit):
                                result == 'quality' and rule not in ('', 'pass', *NO_VERDICT))
 
 
-def commands_fit(stage, result, check, commands):
+@functools.cache
+def judge_module():
+    """The judge as a module, for definitions that must not have a second copy. It judges nothing here.
+
+    Loaded on first use, not at the top: a gate that dies while it starts exits 1, which spends an attempt.
+    """
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader('judge', JUDGE)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('judge', loader))
+    sys.modules['judge'] = module  # Its data classes look themselves up here.
+    loader.exec_module(module)
+    return module
+
+
+def command_set(spec):
+    """(name, number of calls) of the commands that the judge compares in a run with this spec.
+
+    The number is None for Catalog, whose calls depend on the seed. The judge knows a Catalog run by its spec too.
+    """
+    try:
+        judge = judge_module()
+        planner = judge.preflight
+        if spec == planner.CATALOG_SPEC.read_bytes():
+            return judge.COMMAND_SETS[planner.CATALOG], None
+        return judge.COMMAND_SETS[planner.STOCKROOM], len(judge.STOCKROOM_CALLS)
+    except Exception as exc:
+        raise Infrastructure('infra:toolchain', f'cannot read the command sets of the judge: {exc!r}') from None
+
+
+def commands_fit(stage, result, check, commands, compared_set):
     """Whether a verdict may have this `commands` field, from the judge as in the ledger.
 
     It says what the judge compared of the parent's and the candidate's commands. Every judged green commit has one,
-    and passes only if that comparison ran to its end. No other verdict has one.
+    and passes only if that comparison ran to its end. No other verdict has one. compared_set is the run's own
+    command_set: another set is refused, and so is a complete comparison with another number of calls.
     """
     if stage != 'green' or check in UNJUDGED:
         return commands is None
     if not (isinstance(commands, dict) and commands.keys() == {'set', 'compared', 'complete'}
-            and (commands['set'] is None or isinstance(commands['set'], str) and commands['set'])
+            and commands['set'] in (None, compared_set[0])
             and type(commands['compared']) is int and commands['compared'] >= 0
             and type(commands['complete']) is bool):
         return False
-    return result != 'pass' or bool(commands['set'] and commands['compared'] and commands['complete'])
+    _, calls = compared_set
+    if calls is not None and commands['compared'] > calls:
+        return False
+    if commands['complete']:
+        return bool(commands['set'] and commands['compared']) and calls in (None, commands['compared'])
+    return result != 'pass'
 
 
-def check_ledger(records, identity):
+def check_ledger(records, identity, compared_set):
     """Refuse records that are damaged, or that prepare and the gate could not have written in this order.
 
     Every read and every append passes here, so nothing uses or writes a record that a later read
@@ -430,7 +468,7 @@ def check_ledger(records, identity):
             elif kind == 'verdict' and record['class'] == 'pass' and step in passed:
                 problem = 'is a second pass for its bead and stage'
             elif kind == 'verdict' and not commands_fit(record['stage'], record['class'], record['check'],
-                                                        record.get('commands')):
+                                                        record.get('commands'), compared_set):
                 problem = (f'is a {record["stage"]} {record["class"]} verdict that cannot have commands '
                            f'{shorten(json.dumps(record.get("commands")), 200)}')
             else:
@@ -445,7 +483,7 @@ def check_ledger(records, identity):
             passed.add(step)
 
 
-def read_records(data, identity):
+def read_records(data, identity, compared_set):
     """The checked records in the complete lines of a ledger. pilot-batch reads through this too."""
     try:
         lines = data.split(b'\n')[:-1]
@@ -454,7 +492,7 @@ def read_records(data, identity):
             raise ValueError('not written by this program')
     except ValueError as exc:
         raise Infrastructure('infra:ledger', f'the ledger has a damaged record: {exc}') from None
-    check_ledger(records, identity)
+    check_ledger(records, identity, compared_set)
     return records
 
 
@@ -506,6 +544,7 @@ class Run:
         self.spec_sha256 = hashlib.sha256(spec).hexdigest()
         if self.spec_sha256 != plan['spec_sha256']:
             raise Infrastructure('infra:spec', 'spec.md does not match the spec_sha256 of the plan')
+        self.command_set = command_set(spec)
         self.base, self.beads = manifest['base'], beads
         self.plan_sha256 = manifest['plan_sha256']
         self.identity = {'run': self.name, 'profile': manifest['profile'],
@@ -542,7 +581,7 @@ class Run:
                     except OSError as exc:
                         self.suspect = f'a ledger sync failed, so its records may not be on disk: {exc}'
                         raise
-                    yield ledger, read_records(data, self.identity)
+                    yield ledger, read_records(data, self.identity, self.command_set)
             except FileNotFoundError:
                 raise Infrastructure('infra:ledger', 'the run has no ledger') from None
             except OSError as exc:
@@ -558,7 +597,7 @@ class Run:
             record = dict(type=kind, **self.identity, **fields)
             record['digest'] = chain_digest(records[-1]['digest'] if records else chain_digest('', self.identity),
                                             record)
-            check_ledger([*records, record], self.identity)
+            check_ledger([*records, record], self.identity, self.command_set)
             line = canonical(record) + b'\n'
             tick()  # The last look at a stop before the record exists. wait_lock looks only while it waits.
             size = ledger.seek(0, os.SEEK_END)
@@ -1117,7 +1156,7 @@ class Gate:
         if not verdict_fits(self.stage, result, check, commit):
             raise Infrastructure('infra:judge-output', f'result {result} with check {check}')
         commands = verdict.get('commands')
-        if not commands_fit(self.stage, result, check, commands):
+        if not commands_fit(self.stage, result, check, commands, run.command_set):
             raise Infrastructure('infra:judge-output', f'{self.stage} {result} with commands '
                                  f'{shorten(json.dumps(commands), 200)}')
         return result, check, reason, verdict.get('detail') or '', commands

@@ -10,6 +10,8 @@ formula='catalog-whitespace'
 recheck_limit=${PILOT_RECHECK_LIMIT:-150}
 catalog="$tools/catalog-v1.json"
 spec=/opt/factory/planner/specs/catalog-batch-v1.md
+guard_state=$city/.gc/runtime/cursor-guard
+claim=$runs/seed.claim
 
 fail() { printf 'pilot-run: %s\n' "$*" >&2; exit 1; }
 die() { printf 'pilot-run: %s\n' "$1" >&2; exit "${2:-3}"; }
@@ -106,6 +108,10 @@ install_config() {
 #
 # prepare --plan FILE --spec FILE --seed BUNDLE [--trial REASON]: the same for a stockroom plan. The bundle holds
 # the plan's base commit, which joins the pilot repository last, when nothing else can refuse the run.
+# Just before that, the file seed.claim binds these volumes to that commit for good: no other seed ever gets in, and
+# launch wants the claim for every stockroom run. Before the claim a seed exists only in directories .seed-* under
+# $runs: the one it is uploaded to, and the one it is unpacked and checked in. One prepare at a time holds the seed
+# lock and removes them, a killed one's too. launch starts no worker beside one.
 #
 # prepare --from-test-commit SHA --trial REASON: the same run directory for the plan of the run that
 # accepted SHA as a bead's tests, to rerun that bead's green step alone. Its ledger starts with that
@@ -124,8 +130,17 @@ prepare_batch() {
     hash=$(config_hash) || fail "could not compute prepared config_sha256"
     mkdir -p "$runs"
     # Not a local: the exit trap removes it after a refusal, when this function has gone.
-    staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
-    trap 'rm -rf -- "$staged"' EXIT
+    if [[ -n $seed ]]; then
+        exec 8>"$runs/seed.lock"
+        flock -n 8 || fail "a seed is already being prepared"
+        trap 'rm -rf -- "$runs"/.seed-*' EXIT
+        [[ ! -e $guard_state/inflight && ! -L $guard_state/inflight ]] ||
+            fail "a worker is running and could read the seed; nothing was prepared"
+        staged=$(mktemp -d "$runs/.seed-XXXXXXXX")
+    else
+        staged=$(mktemp -d "$runs/.prepare-XXXXXXXX")
+        trap 'rm -rf -- "$staged"' EXIT
+    fi
     # Read the plan once: every later step sees these bytes.
     if [[ -n $commit ]]; then
         # Finds the one run with a passing red verdict for the commit and reruns the judging rules
@@ -142,8 +157,12 @@ prepare_batch() {
     batch take spec "$plan_spec" "$staged/spec.md" || fail "cannot read the spec: $plan_spec"
     if [[ -n $seed ]]; then
         batch take seed "$seed" "$staged/seed.bundle" || fail "cannot read the seed: $seed"
-        batch checkout-seed "$staged/seed.bundle" "$staged/plan.json" "$staged/spec.md" "$staged/checkout" ||
-            fail "the plan, its spec and its seed do not fit; nothing was prepared"
+        # What is left is the upload, which has been read, and what a killed prepare or upload left.
+        for dir in "$runs"/.seed-*; do
+            [[ $dir == "$staged" ]] || rm -rf -- "$dir" || fail "cannot remove the seed files in $dir"
+        done
+        TMPDIR=$staged batch checkout-seed "$staged/seed.bundle" "$staged/plan.json" "$staged/spec.md" \
+            "$staged/checkout" || fail "the plan, its spec and its seed do not fit; nothing was prepared"
         base=$(jq -er .base_commit "$staged/plan.json")
     else
         mkdir "$staged/checkout"
@@ -184,7 +203,9 @@ prepare_batch() {
         batch seed "$dir" < "$staged/source.json" || fail "cannot start a ledger from $commit; nothing was prepared"
     fi
     # Last, so that a refused run adds no object to the repository that workers share.
-    [[ -z $seed ]] || batch import-seed "$staged/seed.bundle" "$dir/plan.json" "$repo" "$runs/seed.lock" ||
+    [[ -z $seed ]] ||
+        TMPDIR=$staged batch import-seed "$staged/seed.bundle" "$dir/plan.json" "$dir/spec.md" \
+            "$repo" "$claim" ||
         fail "the pilot repository did not take the seed; nothing was prepared"
     mv -T -- "$dir" "$runs/$id"
     printf '%s\n' "$id"
@@ -274,10 +295,12 @@ launch() {
     flock -n 9 || fail "launch already in progress"
     ! was_launched || fail "launch already attempted; inspect $dir/dispatch.json and the bead list"
     # Do not enqueue a fresh pilot while the model route is active or held.
-    guard_state="$city/.gc/runtime/cursor-guard"
     # A link to nothing counts too: batch-stage takes any marker it cannot read for a hold.
     [[ ! -e $guard_state/hold && ! -L $guard_state/hold && ! -e $guard_state/inflight && ! -L $guard_state/inflight ]] ||
         fail "guard active or held; no pilot dispatched"
+    ! compgen -G "$runs/.seed-*" >/dev/null ||
+        fail "a seed is being prepared, or an interrupted upload or prepare left one. If none is running, remove" \
+            "$runs/.seed-* before any worker starts"
     formula=$(jq -er .formula <<<"$manifest")
     task=$(jq -er 'if .kind == "batch" then "batch" else .task // "whitespace" end' <<<"$manifest")
     case "$formula:$task" in
@@ -354,6 +377,8 @@ launch() {
         # Preflight holds Catalog to these counts, and the judge would refuse every commit of a shorter plan.
         [[ $formula != catalog-batch-[1-4] || $spec_hash != "$(sha256_of "$spec")" ]] ||
             fail "a Catalog plan has 5 to 8 beads, and the manifest names $formula; prepare a new run"
+        [[ $spec_hash == "$(sha256_of "$spec")" ]] || batch claimed "$claim" "$(jq -er .base <<<"$binding")" ||
+            fail "these volumes are not claimed for the seed of $id"
     fi
     record_launch "$snapshot"
     if ! gc_city formula cook "$formula" --var "run=$id" "${task_vars[@]}" --json > "$dir/cook.json" ||
