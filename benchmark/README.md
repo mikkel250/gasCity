@@ -95,7 +95,7 @@ ended and scores its candidate. It decides whether a run counts as verified. **W
 on the host before the launch**, because workers can write every record inside the container. If evidence is missing or
 contradicts the approval, the command refuses.
 
-**Rehearsed end to end without a model, on D1. It has not run live.** Use a new Compose project on fresh volumes, and run
+**Run live once, on D1 ([evidence](../docs/evidence/2026-12-31-first-live-stockroom-run.md)).** Use a new Compose project on fresh volumes, and run
 no other pilot there first, not even `help`. The seed goes into a directory named `.seed-*`, which `prepare` removes; see
 [Run a stockroom task](../PILOT_RUNBOOK.md#run-a-stockroom-task) for the rules and for cleaning up a failed upload.
 
