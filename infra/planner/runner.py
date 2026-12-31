@@ -142,7 +142,7 @@ def export_commit(repo, commit, target):
         end = blobs.index(b'\n', offset)
         # Of a missing object Git writes only the ID and that it is missing.
         fields = blobs[offset:end].decode('ascii').split(' ')
-        if len(fields) != 3 or fields[:2] != [blob, 'blob']:
+        if fields[:2] != [blob, 'blob']:
             raise Refused('invalid_base', f'cannot read {path!r} from the base commit')
         offset = end + 1 + int(fields[2]) + 1
         destination = target / path
