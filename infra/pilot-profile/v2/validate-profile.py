@@ -34,6 +34,11 @@ INSTALLED_BATCH_COUNTS = range(1, 9)
 # One bead's green step alone (pilot-run prepare --from-test-commit). The profile's table does not
 # list it: it has no limits of its own, only the batch's, so a profile need not change to allow it.
 REPLAY_FORMULA = 'catalog-replay'
+# The keys a generated formula, its scope step and a worker step have. Anything else is refused: Gas City takes
+# a step's description_file over its description, and other keys can add or rewrite steps.
+FORMULA_KEYS = {'formula', 'description', 'requires', 'vars', 'steps'}
+SCOPE_KEYS = {'id', 'title', 'needs', 'metadata'}
+WORKER_KEYS = {'id', 'title', 'needs', 'description', 'metadata', 'check'}
 # The four approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
 # Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
 # defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
@@ -124,6 +129,23 @@ def check_single_bead(formula, document, limits):
         require_equal(f'{formula}/{step["id"]} gate', gate('check-' + stage, limits), step['check'])
 
 
+def check_worker_text(formula, document, workers):
+    """Each worker step must name its own bead, stage, context pack and worktree, and no formula may carry other keys.
+
+    workers lists (bead, stage) in step order. The text is render-batch-formulas.py's, which the image does not have.
+    """
+    steps = document['steps']
+    require_equal(formula + ' keys', [sorted(FORMULA_KEYS), sorted(SCOPE_KEYS), *[sorted(WORKER_KEYS)] * len(workers)],
+                  [sorted(document), *map(sorted, steps)])
+    for step, (bead, stage) in zip(steps[1:], workers):
+        pack = f'{RUN}packs/{bead}.{ROLES[stage].removeprefix("pilot-")}.json'
+        require_equal(f'{formula}/{step["id"]} text', [
+            f'{bead} {stage}',
+            f'Bead {bead}, {stage} stage, of batch {{{{run}}}}.\nYour task is the context pack {pack}.\n'
+            f'Work only in {RUN}{bead}/{stage}.\n',
+        ], [step['title'], step['description']])
+
+
 def check_batch(formula, count, document, limits):
     """One bead at a time, red then green: each step waits for the one before it."""
     variables = ['run', 'plan_sha256', *(f'bead_{index}' for index in range(1, count + 1))]
@@ -142,6 +164,7 @@ def check_batch(formula, count, document, limits):
                       routing(step))
         require_equal(f'{formula}/{name} gate', gate('check-batch', limits), step['check'])
         previous = [name]
+    check_worker_text(formula, document, [(bead, stage) for _, bead, stage in expected])
 
 
 def check_replay(formula, document, limits):
@@ -156,6 +179,7 @@ def check_replay(formula, document, limits):
     require_equal(formula + '/green routing',
                   [ROLES['green'], RUN + '{{bead}}/green', 'abort_scope', 'replay', 'member', []], routing(steps[1]))
     require_equal(formula + '/green gate', gate('check-batch', limits), steps[1]['check'])
+    check_worker_text(formula, document, [('{{bead}}', 'green')])
 
 
 def validate():

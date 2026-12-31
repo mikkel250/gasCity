@@ -32,10 +32,19 @@ while IFS= read -r -d '' file; do
     [[ $file == /* ]] || file=$city/$file
     listed+=("$file")
 done < /tmp/listed
+# The formulas are named here, not read from the image: an image that lacks one, or has one more, must fail,
+# and so must a hash that lists another set.
+formula_dir=/opt/factory/pilot-gates/formulas
+formula_files=("$formula_dir"/catalog-{batch-{1..8},cli,replay,whitespace}.formula.toml)
+expected=$(printf '%s\n' "${formula_files[@]}" | LC_ALL=C sort)
+installed=$(find "$formula_dir" -mindepth 1 | LC_ALL=C sort)
+[[ $installed == "$expected" ]] || fail "the image does not hold exactly the eleven formulas: $installed"
+hashed=$(printf '%s\n' "${listed[@]}" | sed -n "\\,^$formula_dir/,p" | LC_ALL=C sort)
+[[ $hashed == "$expected" ]] || fail "config_hash does not list exactly the eleven formulas: $hashed"
 # What it must cover, whatever it lists.
 covered=("$tools"/{batch-stage,pilot-run,pilot-batch,verification.sh,cursor-guard,check,flat-test.go,validate-profile.py}
     /opt/factory/profiles/active.json /opt/factory/pilot-gates/assets/pilot/check-batch
-    /opt/factory/pilot-gates/formulas/*.formula.toml "$city"/agents/pilot-{test-author,implementer}/prompt.md)
+    "${formula_files[@]}" "$city"/agents/pilot-{test-author,implementer}/prompt.md)
 # Every file of the judging module, whatever it is called.
 while IFS= read -r -d '' file; do
     covered+=("$file")
@@ -52,7 +61,7 @@ case "$(jq -er .name /opt/factory/profiles/active.json)" in
 esac
 # Where the city routes its workers.
 covered+=("$city"/city.toml "$city"/agents/pilot-{test-author,implementer}/agent.toml)
-[[ ${#covered[@]} -ge 30 && " ${covered[*]} " == *"/catalog-replay.formula.toml "* ]] ||
+[[ ${#covered[@]} -ge 30 ]] ||
     fail "expected the launcher, gates, eleven formulas and the judging module, found ${#covered[@]} files"
 for file in "${covered[@]}"; do
     [[ $'\n'$(printf '%s\n' "${listed[@]}")$'\n' == *$'\n'"$file"$'\n'* ]] || fail "config_hash does not list $file"

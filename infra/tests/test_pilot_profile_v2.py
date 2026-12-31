@@ -315,6 +315,49 @@ class Validator(ValidatorCase):
         path.write_text(path.read_text() + '\n[[steps]]\n' + step.replace('id = "green"', 'id = "red"', 1))
         self.refused('profile/config mismatch: catalog-replay step IDs')
 
+    def test_rejects_worker_text_that_is_not_the_steps_own(self):
+        """Step IDs, routing and gates stay right, so only the text check can refuse these."""
+        # Every installed count and the replay, each edited in its last green step, so that no step goes uncompared.
+        formulas = [(f'catalog-batch-{count}', f'b{count}-green', f'{{{{bead_{count}}}}}') for count in range(1, 9)]
+        for name, step, bead in [*formulas, ('catalog-replay', 'green', '{{bead}}')]:
+            path = self.root / f'pack/formulas/{name}.formula.toml'
+            text = path.read_text()
+            self.validate(PROFILE.read_bytes())
+            for kind, old, new in (
+                    ('context-pack role', f'packs/{bead}.implementer.json', f'packs/{bead}.test-author.json'),
+                    ('context-pack bead', f'packs/{bead}.implementer.json', 'packs/{{bead_9}}.implementer.json'),
+                    ('bead', f'Bead {bead}, green', 'Bead {{bead_9}}, green'),
+                    ('stage', f'Bead {bead}, green stage', f'Bead {bead}, red stage'),
+                    ('worktree bead', f'Work only in /factory/pilot-runs/{{{{run}}}}/{bead}/green.',
+                     'Work only in /factory/pilot-runs/{{run}}/{{bead_9}}/green.'),
+                    ('worktree stage', f'Work only in /factory/pilot-runs/{{{{run}}}}/{bead}/green.',
+                     f'Work only in /factory/pilot-runs/{{{{run}}}}/{bead}/red.'),
+                    ('title', f'title = "{bead} green"', f'title = "{bead} red"')):
+                with self.subTest(name=name, kind=kind):
+                    path.write_text(text)
+                    self.formula(name, old, new)
+                    self.refused(f'profile/config mismatch: {name}/{step} text')
+            path.write_text(text)
+            self.validate(PROFILE.read_bytes())
+
+    def test_rejects_a_key_the_generator_does_not_write(self):
+        """Gas City 1.5.1 gives the worker a step's description_file instead of its description."""
+        for name in ('catalog-batch-1', 'catalog-batch-8', 'catalog-replay'):
+            path = self.root / f'pack/formulas/{name}.formula.toml'
+            text = path.read_text()
+            for where, old, new in (
+                    ('worker step', 'description = """', 'description_file = "other.md"\ndescription = """'),
+                    ('worker step, other case', 'description = """',
+                     'Description_File = "other.md"\ndescription = """'),
+                    ('scope step', 'needs = [', 'description_file = "other.md"\nneeds = ['),
+                    ('formula', '[requires]', 'extends = ["other"]\n\n[requires]')):
+                with self.subTest(name=name, where=where):
+                    path.write_text(text)
+                    self.formula(name, old, new)
+                    self.refused(f'profile/config mismatch: {name} keys')
+            path.write_text(text)
+            self.validate(PROFILE.read_bytes())
+
     def test_rejects_auto_reap_closed_bead_worktrees(self):
         self.daemon = '[daemon]\nauto_reap_closed_bead_worktrees = false\n'
         self.validate()
