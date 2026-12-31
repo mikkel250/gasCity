@@ -1009,7 +1009,8 @@ class Collect(Case):
         run = self.work / self.RUN
         run.mkdir()
         (run / 'manifest.json').write_text(json.dumps(self.manifest()))
-        shutil.copy(self.state / 'tasks/D2/plan.json', run)
+        for name in ('plan.json', 'spec.md'):
+            shutil.copy(self.state / 'tasks/D2' / name, run)
         (run / 'ledger.jsonl').write_text(self.fake['ledger'])
         self.write(report='\n'.join(batch.report(run)))
         self.close('skipped', seconds=3301)
