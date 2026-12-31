@@ -113,14 +113,14 @@ The generated Catalog calls make no sense here, but dropping the comparison woul
 
 - **Judge:** `judge.py --spec FILE`, default the installed Catalog spec. Every caller passes it.
 - **Run directory:** gains a read-only `spec.md`, for Catalog runs too.
-- **Reading the spec:** once per check, as a regular file, without following a link or waiting on a FIFO. Those bytes are hashed against the plan and then used. This happens at prepare, launch, stage prepare, gate and verify. The gate checks before it returns a recorded verdict, so replaying one is covered.
+- **Reading the spec:** once per check, as a regular file, without following a link or waiting on a FIFO. Those bytes are hashed against the plan and then used. This happens at prepare, launch, stage prepare, gate and verify. The gate checks before it returns a recorded verdict, so replaying one is covered. A spec over 64 KiB is refused, as a file in a commit is. The largest dev spec has 3.3 KB.
 - **Seeds:** `prepare --plan FILE --spec FILE --seed BUNDLE`. Without the last two, `prepare --plan` works as today. The bundle is unpacked in a private temporary repository, and all of this must hold before the shared repository sees any object:
   1. It has one ref, to a commit without a parent that is the plan's `base_commit`.
   2. It holds no object that this commit doesn't reach, and passes strict `fsck`. In my test, a bundle with a valid ref also brought in an unreachable blob; comparing the object counts found it.
   3. The export passes `export_commit`, which already refuses links, unsafe paths and agent configuration files.
   4. The plan passes preflight in run mode.
 - **One seed per volume:** `prepare` also refuses if the shared repository holds any other parentless commit with `stockroom`'s `go.mod`, reachable or not. D5 and D6 are the common seed with a planted fault, so the common seed beside them would show the fix.
-- **ASCII:** the only exemption is a file that isn't Go, has the same path and blob as in the base, and is UTF-8 without control characters. Everything a worker writes stays plain ASCII, commit messages and author names included. S4 tells both workers.
+- **ASCII:** the only exemption is a file that isn't Go, has the same path and blob as in the base, and is UTF-8 without control characters. Unicode format characters count as control characters here, because they can hide or reorder text: a byte order mark or a zero-width joiner in the base, for example, stops the run at `input:base` with nobody charged. Authors of held-out tasks must leave them out. Everything a worker writes stays plain ASCII, commit messages and author names included. S4 tells both workers.
 
 ## 5. Units
 

@@ -23,7 +23,7 @@ id = "green"
 title = "{{bead}} green"
 needs = []
 description = """
-Bead {{bead}}, green stage, of Catalog batch {{run}}.
+Bead {{bead}}, green stage, of batch {{run}}.
 Your task is the context pack /factory/pilot-runs/{{run}}/packs/{{bead}}.implementer.json.
 Work only in /factory/pilot-runs/{{run}}/{{bead}}/green.
 """

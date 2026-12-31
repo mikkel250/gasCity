@@ -1,0 +1,57 @@
+package cli
+
+import (
+	"io"
+	"strings"
+	"testing"
+)
+
+const heldLog = "2026-03-01T10:00:00Z RECV AB-123 40 W1\n2026-03-01T10:00:00Z HOLD AB-123 40 W1 id=h1\n" +
+	"2026-03-01T10:00:00Z RECV AB-123 1 W2\n2026-03-01T10:00:00Z RECV CD-456 9 W2\n2026-03-01T10:00:00Z SHIP CD-456 9 W2\n"
+
+func TestBalanceNonzero(t *testing.T) {
+	const soldOut = "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:00Z SHIP AB-123 5 W1\n" +
+		"2026-03-01T10:00:00Z SHIP AB-123 4 W1\n"
+	const soldOutErr = "line 2: expected at least 5 fields\n" +
+		"line 3: insufficient stock: AB-123 at W1 has 4 available, need 5\n"
+	for _, tt := range []struct {
+		args, log, stdout, stderr string
+		status                    int
+	}{
+		{"balance --nonzero", heldLog, "AB-123 W1 40 40 0\nAB-123 W2 1 0 1\n", "", 0},
+		{"balance --nonzero --sku AB-123 --wh W1", heldLog, "AB-123 W1 40 40 0\n", "", 0},
+		{"balance --sku AB-123 --nonzero --wh W1", heldLog, "AB-123 W1 40 40 0\n", "", 0},
+		{"balance --wh W1 --sku AB-123 --nonzero", heldLog, "AB-123 W1 40 40 0\n", "", 0},
+		{"balance --sku CD-456 --nonzero", heldLog, "", "", 0},
+		{"balance --nonzero", "", "", "", 0},
+		{"balance --nonzero", soldOut, "", soldOutErr, 1},
+		{"balance", soldOut, "AB-123 W1 0 0 0\n", soldOutErr, 1},
+		{"balance", heldLog, "AB-123 W1 40 40 0\nAB-123 W2 1 0 1\nCD-456 W2 0 0 0\n", "", 0},
+		{"balance --wh W2", heldLog, "AB-123 W2 1 0 1\nCD-456 W2 0 0 0\n", "", 0},
+	} {
+		stdout, stderr, status := run(tt.log, strings.Fields(tt.args)...)
+		if stdout != tt.stdout || stderr != tt.stderr || status != tt.status {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", tt.args, status, stdout, stderr)
+		}
+	}
+	for args, want := range map[string]string{
+		"balance --nonzero --nonzero":              `duplicate flag "--nonzero"`,
+		"balance --nonzero --sku AB-123 --nonzero": `duplicate flag "--nonzero"`,
+		"balance --nonzero true":                   `unknown argument "true"`,
+		"balance --nonzero=true":                   `unknown argument "--nonzero=true"`,
+		"balance --nonzero --sku":                  "--sku needs a SKU",
+		"balance --sku --nonzero":                  `bad sku "--nonzero"`,
+		"balance --sku CD-456 --sku CD-456":        `duplicate flag "--sku"`,
+		"check --nonzero":                          "check takes no arguments",
+		"help --nonzero":                           "help takes no arguments",
+		"history --nonzero":                        `bad sku "--nonzero"`,
+		"find --nonzero":                           `query: bad term "--nonzero"`,
+		"report --nonzero":                         `unknown argument "--nonzero"`,
+	} {
+		var out, errOut strings.Builder
+		status := Run(strings.Fields(args), io.Reader(failingReader{t}), &out, &errOut)
+		if out.String() != "" || errOut.String() != "stockroom: "+want+"\n"+usageLine || status != 2 {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, out.String(), errOut.String())
+		}
+	}
+}

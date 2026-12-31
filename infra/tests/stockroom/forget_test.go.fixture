@@ -1,0 +1,102 @@
+package ledger
+
+import (
+	"fmt"
+	"reflect"
+	"runtime"
+	"testing"
+
+	"example.invalid/gascity/stockroom/internal/event"
+)
+
+func liveHeap() int64 {
+	var stats runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&stats)
+	return int64(stats.HeapAlloc)
+}
+
+// applyLine applies one line and returns the ledger's message, if it refuses it.
+func applyLine(t *testing.T, l *Ledger, number int, line string) string {
+	t.Helper()
+	ev, ok, diag := event.ParseLine(number, line)
+	if !ok {
+		t.Fatalf("%q does not parse: %v", line, diag)
+	}
+	if diag := l.Apply(ev); diag != nil {
+		return diag.Message
+	}
+	return ""
+}
+
+func forgotten(t *testing.T) *Ledger {
+	l, diags := apply(t, "2026-03-01T10:00:00Z RECV AB-123 40 W1\n2026-03-01T10:00:00Z HOLD AB-123 5 W1 id=h1\n")
+	if diags != nil {
+		t.Fatal(diags)
+	}
+	l.Forget()
+	l.Forget()
+	return l
+}
+
+func TestForget(t *testing.T) {
+	const at = "2026-03-01T10:00:00Z "
+	t.Run("empties the lists", func(t *testing.T) {
+		if l := forgotten(t); len(l.Journal()) != 0 || len(l.Applied()) != 0 {
+			t.Errorf("journal %v, applied %v", l.Journal(), l.Applied())
+		}
+	})
+	t.Run("keeps holds and positions", func(t *testing.T) {
+		l := forgotten(t)
+		if message := applyLine(t, l, 3, at+"RELEASE AB-123 2 W1 id=h1"); message != "" {
+			t.Error(message)
+		}
+		if got, want := l.Positions(), []Row{row("AB-123", "W1", 40, 3)}; !reflect.DeepEqual(got, want) {
+			t.Errorf("positions = %v, want %v", got, want)
+		}
+		if len(l.Journal()) != 1 || l.Journal()[0].Line != 3 || len(l.Applied()) != 1 || l.Applied()[0].Line != 3 {
+			t.Errorf("journal %v, applied %v", l.Journal(), l.Applied())
+		}
+	})
+	t.Run("still refuses", func(t *testing.T) {
+		l := forgotten(t)
+		for _, tt := range [][2]string{
+			{"2026-03-01T09:00:00Z RECV AB-123 1 W1", "timestamp before line 2"},
+			{at + "HOLD AB-123 1 W1 id=h1", `hold "h1" already open (line 2)`},
+			{at + "RELEASE AB-123 6 W1 id=h1", `hold "h1" has only 5 left`},
+			{at + "SHIP AB-123 36 W1", "insufficient stock: AB-123 at W1 has 35 available, need 36"},
+		} {
+			if got := applyLine(t, l, 3, tt[0]); got != tt[1] {
+				t.Errorf("%s: %q, want %q", tt[0], got, tt[1])
+			}
+		}
+		if len(l.Journal()) != 0 || len(l.Applied()) != 0 {
+			t.Errorf("journal %v, applied %v", l.Journal(), l.Applied())
+		}
+	})
+	t.Run("new ledger", func(t *testing.T) {
+		l, other := New(), New()
+		l.Forget()
+		applyLine(t, l, 1, at+"RECV AB-123 1 W1")
+		applyLine(t, other, 1, at+"RECV AB-123 1 W1")
+		if !reflect.DeepEqual(l.Positions(), other.Positions()) || !reflect.DeepEqual(l.Journal(), other.Journal()) ||
+			!reflect.DeepEqual(l.Applied(), other.Applied()) {
+			t.Errorf("%v differs from %v", l, other)
+		}
+	})
+	t.Run("memory", func(t *testing.T) {
+		l := New()
+		var early int64
+		for i := range 100_000 {
+			applyLine(t, l, i+1, fmt.Sprint(at, "RECV AB-123 1 W1"))
+			l.Forget()
+			if i == 1000 {
+				early = liveHeap()
+			}
+		}
+		if growth := liveHeap() - early; growth > 1<<20 {
+			t.Errorf("the heap grew by %d bytes", growth)
+		}
+		runtime.KeepAlive(l)
+	})
+}

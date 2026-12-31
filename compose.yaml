@@ -1,8 +1,8 @@
-name: gascity-factory-luna-v2
+name: gascity-factory-auto-v3
 
 services:
   city:
-    image: ${GASCITY_FACTORY_IMAGE:-sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb}
+    image: ${GASCITY_FACTORY_IMAGE:-sha256:31f1bfc9c1b33d39e4044aa972587271b5a40dfc21798cb2a91ca49a458630c6}
     pull_policy: never
     init: true
     stop_grace_period: 45s

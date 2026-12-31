@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decide whether one red or green commit is acceptable for a Catalog plan bead.
+"""Decide whether one red or green commit is acceptable for a bead of a Catalog or stockroom plan.
 
 Prints one JSON verdict. Exit status 0 is a pass, 10 a quality failure and 3 an
 infrastructure failure. Treat any other status, or a missing verdict, as an
@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,6 +53,38 @@ CLI_SLOWDOWN = 5
 DETAIL_LIMIT = 4096
 # The characters on each side of both ends of 0-9, A-Z and a-z, then a dash and a space.
 CODE_EDGES = '/09:@AZ[`az{- '
+# The command set of a stockroom plan, for every task alike. It comes from stockroom's README.md and its own tests, never
+# from an oracle case. A call that an admitted task's reference changes is dropped for all, and no plan can change the
+# set. This log uses each kind of event once or twice, at distinct times, and gives no diagnostic.
+STOCKROOM_LOG = b'''\
+# stock count, March
+2026-03-01T08:00:00Z RECV AB-123 40 W1 ref=po-7
+2026-03-01T09:30:00Z RECV CD-456 12 W2 ref=po-8 note="two boxes"
+2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2
+2026-03-02T09:00:00Z HOLD AB-123 5 W2 id=h1 note="check seal, box 3"
+2026-03-02T10:00:00Z ADJUST AB-123 -2 W1 note=recount
+2026-03-02T12:00:00Z SHIP CD-456 12 W2 ref=so-1
+2026-03-03T09:00:00Z RELEASE AB-123 2 W2 id=h1
+2026-03-03T10:00:00Z ADJUST AB-123 +1 W2
+'''
+# None of these may read standard input. It is empty and stays open, so a program that reads it is seen to wait.
+STOCKROOM_WITHOUT_LOG = (
+    'help',
+    # Options that stockroom doesn't have.
+    '--help', '-h', '-help', '--version', '--bogus', 'check --help', 'help --help', 'balance --help', 'history --help',
+    'report --help', 'balance --bogus', 'report --bogus',
+    # Usage errors. Malformed queries are left out, because D4 changes their messages.
+    '', 'stock', 'check now', 'help me', 'balance AB-123', 'balance --sku', 'balance --sku ab-1', 'balance --wh',
+    'balance --wh w1', 'balance --wh W1 --wh W2', 'history', 'history AB-123 CD-456', 'history widget', 'find',
+    'find --count', 'report --format', 'report --format xml', 'report --format=csv', 'report --format csv --format text')
+STOCKROOM_WITH_LOG = (
+    'check', 'balance', 'balance --sku AB-123', 'balance --wh W2', 'history AB-123', 'history ZZ-999', 'find kind=RECV',
+    'find wh=W2 qty>=12', 'find note~seal', 'find --count sku=AB-123', 'report', 'report --format text')
+# (arguments, stdin, held), as invocations() yields them.
+STOCKROOM_CALLS = (*((tuple(line.split()), b'', True) for line in STOCKROOM_WITHOUT_LOG),
+                   *((tuple(line.split()), STOCKROOM_LOG, False) for line in STOCKROOM_WITH_LOG))
+# The names that verdicts give the command sets. Change a name when its calls change.
+COMMAND_SETS = {preflight.CATALOG: 'catalog-v1', preflight.STOCKROOM: 'stockroom-v1'}
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 PR_SET_CHILD_SUBREAPER = 36
 # Set by main() on Linux: processes orphaned below the judge become its children, so run() can stop them.
@@ -379,6 +412,7 @@ class Judge:
         self.request, self.work, self.cache, self.until = request, work, cache, until
         self.stage, self.seed = request.stage, request.seed
         self.count = 0
+        self.commands = no_commands()
         self.go = shutil.which('go')
         if not self.go or not shutil.which('git'):
             raise Infrastructure('infra:toolchain', 'go and git must be on PATH')
@@ -445,11 +479,26 @@ class Judge:
         if commit.owner != 'commit' and sum(map(len, commit.files.values())) > STORE_LIMIT:
             refuse('tree-size', f'the files hold more than {STORE_LIMIT} bytes in all')
         for path, content in sorted(commit.files.items()):
-            if UNPUBLISHABLE.search(content):
+            if UNPUBLISHABLE.search(content) and not self.is_base_text(commit, path):
                 refuse('text', f'{path!r} is not plain ASCII text')
         findings = self.store.fsck(commit.oid, {self.base_oid, self.request.parent})
         if findings:
             refuse('git-object', 'git fsck --strict refused the commit', findings)
+
+    def is_base_text(self, commit, path):
+        """Return whether a file that is not ASCII is text the base already has, in a run that may keep such text.
+
+        Only stockroom's base has any. Go files, Catalog runs and everything a worker writes stay plain ASCII.
+        """
+        if (self.spec == preflight.CATALOG_SPEC.read_bytes() or path.endswith('.go')
+                or self.base.entries.get(path) != commit.entries[path]):
+            return False
+        try:
+            content = commit.files[path].decode('utf-8')
+        except UnicodeDecodeError:
+            return False
+        # Format characters (Cf) can hide or reorder text, so they count as control characters.
+        return not any(unicodedata.category(char) in ('Cc', 'Cf') for char in content if char not in '\t\n\r')
 
     def export(self, commit, label, extra=None):
         source = self.scratch(label)
@@ -646,16 +695,23 @@ class Judge:
                 raise ValueError('base_commit must be a full Git commit ID')
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
             raise Infrastructure('input:plan', f'cannot read the plan: {exc}') from None
+        try:
+            # The default makes a request that names no spec a Catalog run, which has the stricter rules.
+            self.spec = preflight.read_spec(getattr(self.request, 'spec', preflight.CATALOG_SPEC))
+        except (OSError, ValueError) as exc:
+            raise Infrastructure('input:spec', f'cannot read the spec: {exc}') from None
         self.base_oid = base
         self.base = self.commit(base, 'base')
         self.load_files(self.base)
-        spec = preflight.CATALOG_SPEC
         try:
+            checkout = self.export(self.base, 'base')
             plan, _, _ = preflight.preflight_schema2(
-                draft, self.export(self.base, 'base'), spec.read_bytes(), plan_sha256=self.plan_sha256,
-                input_paths=(spec, self.request.plan), parse=self.parse_go)
+                draft, checkout, self.spec, plan_sha256=self.plan_sha256, input_paths=(self.request.plan,),
+                parse=self.parse_go, run_mode=True)
+            self.target = preflight.run_target(self.spec, base, checkout)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
             raise Infrastructure('input:plan', f'preflight refused the plan: {exc}') from None
+        self.commands['set'] = COMMAND_SETS[self.target]
         self.beads = plan['beads']
         found = [bead for bead in self.beads if bead['id'] == self.request.bead]
         if len(found) != 1:
@@ -1111,7 +1167,9 @@ class Judge:
                 spent[index] += time.monotonic() - started
             return results
 
-        for args, stdin, held in invocations(self.beads, self.bead, random.Random(self.seed)):
+        fixed = self.target == preflight.STOCKROOM
+        for args, stdin, held in STOCKROOM_CALLS if fixed else invocations(
+                self.beads, self.bead, random.Random(self.seed)):
             expected, actual = both(args, stdin, held)
             if expected is not None and expected[0] < 0:
                 # Two killed programs would otherwise compare as equal.
@@ -1120,9 +1178,10 @@ class Judge:
                 raise Quality('green:cli-slow', f'the program took {spent[1]:.0f} seconds on calls that took the '
                               f"parent's {spent[0]:.0f}; the limit is {CLI_SECONDS} seconds or {CLI_SLOWDOWN} times")
             if expected is None:
-                if held:
+                if held and not fixed:
                     continue  # The parent waits for input here, so there is nothing to compare.
                 raise Infrastructure('green:cli-parent', f'the parent did not finish for {list(args)!r}')
+            self.commands['compared'] += 1
             if actual == expected:
                 continue
             # A parent that changes its answer, or a candidate that matches once, shows nothing about the commit.
@@ -1132,6 +1191,7 @@ class Judge:
             waiting = ', with stdin left open' if held else ''
             raise Quality('green:cli-changed', f'undeclared change for arguments {list(args)!r}{waiting}',
                           f'stdin {stdin!r}\n(status, stdout, stderr)\nexpected {expected!r}\nactual   {actual!r}\n')
+        self.commands['complete'] = True
 
     def invoke(self, program, args, stdin, held=False):
         """Return status and both streams, or None if the program did not finish.
@@ -1144,6 +1204,11 @@ class Judge:
                        limit=CLI_OUTPUT_LIMIT, stdin=stdin, hold_stdin=held, until=self.until)
         except (TimedOut, OutputLimit):
             return None
+
+
+def no_commands():
+    """What a verdict says of the command comparison before it starts. set is null until the plan is accepted."""
+    return {'set': None, 'compared': 0, 'complete': False}
 
 
 def names(tests):
@@ -1241,6 +1306,8 @@ def judge(request, work, cache):
                        reason=shorten(f'{type(exc).__name__}: {exc}', 600))
     if hasattr(judging, 'plan_sha256'):
         verdict['plan_sha256'] = judging.plan_sha256
+    if request.stage == 'green':
+        verdict['commands'] = judging.commands if judging else no_commands()
     verdict['seconds'] = round(time.monotonic() - started, 1)
     return verdict
 
@@ -1260,6 +1327,8 @@ def main(argv):
     parser = ArgumentParser(description=__doc__, allow_abbrev=False, add_help=False)
     parser.add_argument('--git-dir', type=Path, required=True, help='repository directory that holds objects/')
     parser.add_argument('--plan', type=Path, required=True, help='accepted schema 2 plan')
+    parser.add_argument('--spec', type=Path, default=preflight.CATALOG_SPEC,
+                        help='spec of the plan (default: the installed Catalog spec)')
     parser.add_argument('--bead', required=True)
     parser.add_argument('--stage', choices=('red', 'green'), required=True)
     parser.add_argument('--parent', required=True, help='accepted commit the bead starts from')
