@@ -51,6 +51,9 @@ GIT_ENV = dict(ENV, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_
                GIT_ALLOW_PROTOCOL='none')
 STAGE_OF_ROLE = {'pilot-test-author': 'red', 'pilot-implementer': 'green'}
 PACK_ROLE = {'red': 'test-author', 'green': 'implementer'}
+# Starts the planner's renderer, as pilot-run starts the planner's other programs.
+RENDER = 'import sys; sys.path.insert(0, "/opt/factory"); from planner.commit_packs import main; main()'
+INTERFACE_DRIFT = 3  # Its exit status when the commit lacks something the plan relies on. A test compares the two.
 # A batch step's gc.work_dir.
 STAGE_DIR = re.compile(r'/factory/pilot-runs/([A-Za-z0-9][A-Za-z0-9_-]{0,63})'
                        r'/([A-Za-z0-9][A-Za-z0-9_-]{0,127})/(red|green)')
@@ -95,6 +98,8 @@ TOOL_LIMIT = 20
 KILL_MARGIN = 20
 # The guard's own limit on this program's prepare, and so on a reservation in that phase.
 PREPARE_LIMIT = 30
+# What prepare keeps of that limit to stop a renderer that takes too long, and say so itself.
+RENDER_MARGIN = 3
 # A busy seat with no usable reservation: warm-up, a refusal or a clear in progress, or a damaged marker.
 UNRESERVED_LIMIT = 60
 # How long a gate waits for gate.lock, besides a worker's own deadline. Longer than one try can keep it:
@@ -456,6 +461,8 @@ def check_ledger(records, identity, compared_set):
                 problem = 'disagrees with the earlier records of its attempt'
             elif kind not in FOLLOWS[latest.get('type')]:
                 problem = f'cannot follow the {latest.get("type", "start")} of its attempt'
+            elif kind == 'launch' and not SHA256.fullmatch(record['pack_sha256']):
+                problem = 'does not give the SHA-256 of its context pack'
             elif kind == 'judging' and not (SHA.fullmatch(record['commit']) and type(record['seed']) is int):
                 problem = 'does not name a full commit and an integer seed'
             elif kind == 'verdict' and not verdict_fits(record['stage'], record['class'], record['check'],
@@ -821,27 +828,83 @@ def fresh_tree(run, bead, stage, parent, launch):
     return branch
 
 
-def add_retry_context(run, records, bead, stage, iteration):
-    """Tell attempt 2 which check failed and what the gate printed. Never the earlier diff."""
+def previous_attempt(records, bead, stage, iteration):
+    """What a retry is told: which check failed and what the gate printed. Never the earlier diff."""
     earlier = [record for record in records if record['type'] == 'verdict' and record.get('bead') == bead
                and record.get('stage') == stage and record.get('iteration') == iteration - 1]
     if len(earlier) != 1 or earlier[0].get('class') != 'quality':
         raise Infrastructure('infra:ledger', f'no single failed verdict for iteration {iteration - 1}')
-    path = run.directory / 'packs' / f'{bead}.{PACK_ROLE[stage]}.json'
-    try:
-        pack = json.loads(path.read_bytes())
-        if not isinstance(pack, dict):
-            raise ValueError('not an object')
-    except (OSError, ValueError) as exc:
-        raise Infrastructure('infra:pack', f'cannot read {path.name}: {exc}') from None
     output = '\n'.join(part for part in (earlier[0].get('reason'), earlier[0].get('detail')) if part)
-    pack['previous_attempt'] = {'check': earlier[0]['check'], 'output': shorten(output)}
-    write_file(path, (json.dumps(pack, indent=2, sort_keys=True) + '\n').encode())
+    return {'check': earlier[0]['check'], 'output': shorten(output)}
+
+
+def render_pack(run, bead, stage, parent, retry, seconds):
+    """The bytes of this launch's context pack, rendered from the commit that it starts from.
+
+    The renderer gets a home, build cache and temporary directory that no worker has seen. In the shared ones a
+    worker could leave a program that Go would run instead of the renderer's parser.
+    """
+    with tempfile.TemporaryDirectory(prefix='batch-pack-', ignore_cleanup_errors=True) as scratch:
+        output, previous = Path(scratch, 'pack.json'), Path(scratch, 'previous.json')
+        argv = ['/usr/bin/python3', '-I', '-c', RENDER, '--run-mode', '--repo', REPO, '--commit', parent, '--bead', bead,
+                '--role', PACK_ROLE[stage], '--run-id', run.name, '--spec', run.directory / 'spec.md', '--output', output]
+        if retry:
+            previous.write_text(json.dumps(retry))
+            argv += ['--previous-attempt', previous]
+        try:
+            status, out, err = call([*argv, run.directory / 'plan.json'], cwd='/', seconds=seconds,
+                                    env=dict(ENV, HOME=scratch, GOCACHE=f'{scratch}/go-cache', TMPDIR=scratch))
+        except Infrastructure as exc:
+            raise Infrastructure('infra:pack', f'the pack was not rendered: {exc.reason}') from None
+        if status:
+            raise Infrastructure('infra:interface-drift' if status == INTERFACE_DRIFT else 'infra:pack',
+                                 f'the renderer exited {status}: {shorten(err, 500).strip()}')
+        try:
+            data = read_file(output)
+            pack, digest = json.loads(data), json.loads(out)['pack_sha256']
+            asked = dict(run_id=run.name, bead_id=bead, role=PACK_ROLE[stage], parent_commit=parent,
+                         plan_sha256=run.plan_sha256)
+            if digest != hashlib.sha256(data).hexdigest() or any(pack[key] != value for key, value in asked.items()):
+                raise ValueError('it is not the pack that was asked for')
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise Infrastructure('infra:pack', f'the renderer left no usable pack: {exc!r}') from None
+    return data
+
+
+def publish_pack(run, bead, stage, data):
+    """Put the pack where the bead tells its worker to look. Return its SHA-256, for the launch record.
+
+    An earlier worker may have left anything under a name it knows, such as a link to the ledger. So the bytes go to
+    a new file with a random name, and a rename puts them in place without opening what is there. No worker is alive
+    under the seat lock to change them before the launch. The worker can change its own copy later, and a retry
+    replaces it, so each launch also leaves a copy that is named by its hash.
+    """
+    packs, digest = run.directory / 'packs', hashlib.sha256(data).hexdigest()
+    try:
+        packs.mkdir(exist_ok=True)
+        if packs.is_symlink():
+            raise OSError(errno.ELOOP, 'a link, not a directory', str(packs))
+        for name in (f'{digest}.json', f'{bead}.{PACK_ROLE[stage]}.json'):
+            fd, staged = tempfile.mkstemp(prefix='.pack-', dir=packs)
+            try:
+                with open(fd, 'wb') as out:
+                    out.write(data)
+                    os.fchmod(fd, 0o444)
+                    out.flush()
+                    os.fsync(fd)
+                os.replace(staged, packs / name)
+            except OSError:
+                Path(staged).unlink(missing_ok=True)
+                raise
+        sync_dir(packs)
+    except OSError as exc:
+        raise Infrastructure('infra:pack', f'cannot write the pack: {exc}') from None
+    return digest
 
 
 def prepare(role, launch):
     """Return run, decline or limit for one launch. Any exception means fail."""
-    run, attempt = Run(STATE), None
+    run, attempt, started = Run(STATE), None, monotonic()
     try:
         stage = STAGE_OF_ROLE.get(role)
         if stage is None or not seat_is_ours(launch):
@@ -898,12 +961,18 @@ def prepare(role, launch):
             return 'decline'
         if metadata.get('factory.blocked'):
             unblock(attempt)
+        waited = monotonic() - started
         branch = fresh_tree(run, bead, stage, parent, launch)
-        if iteration > 1:
-            add_retry_context(run, records, bead, stage, iteration)
+        retry = previous_attempt(records, bead, stage, iteration) if iteration > 1 else None
+        rendering = monotonic()
+        left = marker(INFLIGHT)['deadline'] - RENDER_MARGIN - rendering
+        data = render_pack(run, bead, stage, parent, retry, max(0, int(left)))
+        rendered = monotonic() - rendering
+        pack_sha256 = publish_pack(run, bead, stage, data)
         # Last, so a launch that was killed earlier leaves no record and costs no relaunch.
-        run.append('launch', **common, n=count + 1, branch=branch, at=now())
-        run.log('launch', attempt=attempt, launch=launch, parent=parent)
+        run.append('launch', **common, n=count + 1, branch=branch, pack_sha256=pack_sha256, at=now())
+        run.log('launch', attempt=attempt, launch=launch, parent=parent, seconds=round(monotonic() - started, 1),
+                before_tree=round(waited, 1), render=round(rendered, 1))
         return 'run'
     except (Infrastructure, OSError, ValueError, KeyError, TypeError) as exc:
         run.log('prepare-failed', attempt=attempt, launch=launch, check=getattr(exc, 'check', 'infra:error'),

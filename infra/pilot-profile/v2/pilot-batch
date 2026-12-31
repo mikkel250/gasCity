@@ -14,8 +14,9 @@ Only `import-seed`, and `git` when pilot-run makes a worktree, write to the pilo
   pilot-batch chain RUN_DIR
       Print the approved chain from the accepted verdicts. Judges nothing.
   pilot-batch verify RUN_DIR PARENT_PID
-      Rerun the judging rules on every accepted commit, write the results to a new
-      verify-*.json beside the ledger, and print the approved chain only if all pass.
+      Rerun the judging rules on every accepted commit, write the results and the
+      hash of the context pack of every launch to a new verify-*.json beside the ledger,
+      and print the approved chain only if all pass.
       Stop, and record nothing, once the process that started this is gone.
   pilot-batch report RUN_DIR
       Print every attempt and its verdict.
@@ -80,9 +81,8 @@ SHA256 = re.compile(r'[0-9a-f]{64}')
 SEED_KINDS = ('launch', 'judging', 'verdict')  # The records of one accepted attempt, in order.
 REPLAY_KEYS = {'source_run', 'bead', 'test_commit', 'start', 'source_profile', 'source_config_sha256'}
 # All that prepare writes in the directory of a batch, and of a single-bead run. The manifest comes last.
-BATCH_ENTRIES = {'plan.json', 'spec.md', 'packs', 'ledger.jsonl', 'manifest.json'}
+BATCH_ENTRIES = {'plan.json', 'spec.md', 'ledger.jsonl', 'manifest.json'}
 SINGLE_ENTRIES = {'artifacts', 'tests', 'implementation', 'manifest.json'}
-PACK = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]*\.(test-author|implementer)\.json')  # As the planner names them.
 
 
 class Invalid(Exception):
@@ -164,9 +164,7 @@ def launch_record(directory, names):
         manifest = read_object(directory / 'manifest.json')[1] if 'manifest.json' in names else {}
         is_replay = manifest.get('replay') is not None
         if ('ledger.jsonl' in names and not is_replay and batch_stage.read_file(directory / 'ledger.jsonl')
-                or 'artifacts' in names and os.listdir(directory / 'artifacts')
-                or 'packs' in names and not all(PACK.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)
-                                                for entry in os.scandir(directory / 'packs'))):
+                or 'artifacts' in names and os.listdir(directory / 'artifacts')):
             raise ValueError('it has no launch record, but holds the results of one')
         if is_replay:
             check_seeds(directory)  # The one ledger that is not empty before the launch.
@@ -409,6 +407,8 @@ def verify(directory, parent):
     at = datetime.now(timezone.utc)
     record = {'schema': 1, **run.identity, 'base': run.base,
               'at': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'ok': ok, 'results': results,
+              'packs': [{key: record[key] for key in ('bead', 'stage', 'iteration', 'attempt', 'pack_sha256')}
+                        for record in records if record['type'] == 'launch' and 'source' not in record],
               'approved_chain': answer if ok and not is_replay else None}
     if is_replay:
         record['replay'] = answer if ok else None

@@ -99,9 +99,10 @@ def tail(data):
 
 
 def git(repo, *args, stdin=None):
-    # No replace refs or user configuration; these plumbing commands run no hooks, filters or attributes.
+    # No replace refs or user configuration; these plumbing commands run no hooks, filters or attributes. A fetch
+    # of a missing object would run a command that the repository's own configuration names.
     env = {'PATH': os.environ.get('PATH', os.defpath), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull,
-           'LC_ALL': 'C'}
+           'GIT_NO_LAZY_FETCH': '1', 'GIT_ALLOW_PROTOCOL': 'none', 'GIT_TERMINAL_PROMPT': '0', 'LC_ALL': 'C'}
     try:
         return subprocess.run(['git', '--no-replace-objects', '-C', str(repo), *args], input=stdin,
                               capture_output=True, check=True, timeout=120, env=env).stdout

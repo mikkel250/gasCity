@@ -27,6 +27,7 @@ else:
 ROLES = ('test-author', 'implementer')
 COMMANDS = ['go test ./...']
 INTERFACE_DRIFT_STATUS = 3
+CUT = '\n[...]\n'
 # Go's printer can take minutes on nested code of the size a worker may commit, and well under a second on this much.
 PRINT_LIMIT_BYTES = 4096
 # Workers build for Linux without cgo, on either processor. preflight.go_tool() sets the rest.
@@ -218,21 +219,50 @@ def test_excerpts(bead, source):
     return [whole_file(source, path) for path in bead['test_files']]
 
 
+def cut(text, count):
+    """Return the text without its middle: `count` of its characters, and a mark where the others were."""
+    head = (count + 1) // 2
+    return text[:head] + CUT + text[len(text) - (count - head):]
+
+
 def fit_pack(pack, excerpts):
-    """Return the pack's bytes with as many leading excerpts as fit, naming the others in `omitted`."""
-    def fill(count):
+    """Return the pack's bytes with as many leading excerpts as fit, naming the others in `omitted`.
+
+    If it is too big without any, the middle of the previous attempt's output goes as well.
+    """
+    def fill(count, output=None):
         omitted = [f'{item["path"]}: {item["symbol"] or "whole file"}' for item in excerpts[count:]]
-        return (json.dumps({**pack, 'excerpts': excerpts[:count], 'omitted': omitted}, indent=2, sort_keys=True)
-                + '\n').encode('utf-8'), omitted
-    # An excerpt always takes more room than its name, so the size only grows with the count.
-    fitting = bisect_right(range(len(excerpts) + 1), PACK_LIMIT_BYTES, key=lambda count: len(fill(count)[0]))
-    if not fitting:
+        filled = {**pack, 'excerpts': excerpts[:count], 'omitted': omitted}
+        if output is not None:
+            filled['previous_attempt'] = {**pack['previous_attempt'], 'output': output}
+        return (json.dumps(filled, indent=2, sort_keys=True) + '\n').encode('utf-8'), omitted
+
+    def largest(counts, make):
+        """Return what make gives for the last of these counts that fits, or None. The size only grows with the count."""
+        fitting = bisect_right(counts, PACK_LIMIT_BYTES, key=lambda count: len(make(count)[0]))
+        return make(counts[fitting - 1]) if fitting else None
+
+    # An excerpt always takes more room than its name.
+    fitted = largest(range(len(excerpts) + 1), fill)
+    if fitted is None and 'previous_attempt' in pack:
+        output = pack['previous_attempt']['output']
+        fitted = largest(range(len(output)), lambda count: fill(0, cut(output, count)))
+    if fitted is None:
         raise ValueError(f'{pack["bead_id"]}: {pack["role"]} context pack exceeds 32 KiB without excerpts '
                          f'({len(fill(0)[0])} bytes); the bead is too big')
-    return fill(fitting - 1)
+    return fitted
 
 
-def commit_pack(plan, plain_packs, bead_id, role, run_id, commit, source):
+def read_previous_attempt(path):
+    """Return the failed check and the gate's output, as the caller took them from its records."""
+    previous = json.loads(path.read_bytes())
+    if not (isinstance(previous, dict) and previous.keys() == {'check', 'output'} and previous['check']
+            and all(isinstance(value, str) for value in previous.values())):
+        raise ValueError('the previous attempt must be a JSON object with the texts `check` and `output`')
+    return previous
+
+
+def commit_pack(plan, plain_packs, bead_id, role, run_id, commit, source, previous=None):
     """Return one pack's bytes and the names of the excerpts it had no room for."""
     bead = next((bead for bead in plan['beads'] if bead['id'] == bead_id), None)
     if bead is None:
@@ -241,6 +271,8 @@ def commit_pack(plan, plain_packs, bead_id, role, run_id, commit, source):
     pack = json.loads(plain_packs[f'{bead_id}.{role}.json'])
     pack['interfaces']['available'] = available_interfaces(bead, source)
     pack.update(run_id=run_id, parent_commit=commit, commands=COMMANDS)
+    if previous:
+        pack['previous_attempt'] = previous
     # Excerpts are dropped from the end, so the accepted tests go last of all.
     accepted_tests = test_excerpts(bead, source) if role == 'implementer' else []
     return fit_pack(pack, accepted_tests + read_excerpts(bead, source))
@@ -255,6 +287,8 @@ def main():
     parser.add_argument('--bead', required=True)
     parser.add_argument('--role', choices=ROLES, required=True)
     parser.add_argument('--run-id', required=True)
+    parser.add_argument('--previous-attempt', type=Path,
+                        help='JSON with the check that the last attempt failed and the output of the gate')
     parser.add_argument('--output', type=Path, required=True, help='new file for the pack')
     args = parser.parse_args()
     try:
@@ -265,6 +299,7 @@ def main():
         for name, commit in (('base_commit', base), ('--commit', args.commit)):
             if not isinstance(commit, str) or not re.fullmatch(r'[0-9a-f]{40}', commit):
                 raise ValueError(f'{name} must be a full Git commit ID')
+        previous = read_previous_attempt(args.previous_attempt) if args.previous_attempt else None
         with TemporaryDirectory(prefix='planner-commit-pack-') as temp:
             checkout, export = Path(temp).resolve() / 'base', Path(temp).resolve() / 'commit'
             export_commit(args.repo, base, checkout)
@@ -275,7 +310,7 @@ def main():
             if git(args.repo, 'merge-base', base, args.commit).strip() != base.encode():
                 raise ValueError(f'commit {args.commit} does not descend from the plan base {base}')
             source = CommitSource(export, commit_blobs(args.repo, args.commit))
-            data, omitted = commit_pack(plan, packs, args.bead, args.role, args.run_id, args.commit, source)
+            data, omitted = commit_pack(plan, packs, args.bead, args.role, args.run_id, args.commit, source, previous)
         with args.output.open('xb') as file:
             file.write(data)
     except InterfaceDrift as exc:
