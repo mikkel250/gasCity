@@ -169,6 +169,8 @@ if state['snapshot'] == 'hang':
     time.sleep(60)
 if state['snapshot'] == 'fail':
     sys.exit('volume-snapshot: no space')
+if state['snapshot'] == 'empty':
+    sys.exit()
 archive = b'the archived objects'
 (target / 'city-data.tar.gz').write_bytes(archive)
 (target / 'manifest.json').write_text(json.dumps({
@@ -1133,7 +1135,7 @@ class Collect(Case):
     def test_a_refusal_counts_from_the_moment_it_is_on_record(self):
         """The command is cut off right after the decision of a step, or right before. The next evidence is good."""
         real = program.save
-        for step, change in (('snapshot', {'snapshot': 'fail'}), ('snapshot', {'snapshot_manifest': {'compose_project': 'x'}}),
+        for step, change in (('snapshot', {'snapshot': 'fail'}), ('snapshot', {'snapshot': 'empty'}), ('snapshot', {'snapshot_manifest': {'compose_project': 'x'}}),
                              ('export', {'export': 'fail'}), ('export', {'export_receipt': {'base': '9' * 40}}),
                              ('lineage', {'lineage': 'fail'}), ('lineage', {'commands': {'compared': 43}})):
             for recorded in (True, False):
@@ -1440,7 +1442,8 @@ class Collect(Case):
                 self.assertEqual(self.call(*self.PASS)[2], f'benchmark-run: {program.REASONS["stopped"]} (see the end of '
                                  'details.jsonl in the state directory)\n')
                 self.assertIn('docker --context test-context start', self.details())
-                self.write(broken=[], running=True, started_at='2030-01-01T00:00:00Z')
+                self.write(broken=[], running=True)
+                self.assertEqual(self.call('clear-stop', 'bench-1')[0], 0)
 
     def test_one_function_prints(self):
         """And what it prints for a private run does not depend on the detail, so no call can leak one."""

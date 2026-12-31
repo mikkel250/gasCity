@@ -345,7 +345,7 @@ def running_since(context, container):
     """When Docker last started the container, as text that sorts by time. None if it doesn't run."""
     state = parse(docker(context, 'inspect', '--format', '{{json .State}}', container), 'tool')
     since = re.fullmatch(r'(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z', str(state.get('StartedAt')))
-    return f'{since[1]}.{(since[2] or "").ljust(9, "0")}' if since and state.get('Running') is True else None
+    return f'{since[1]}.{since[2] or ""}' if since and state.get('Running') is True else None
 
 
 def settle_stop(state, marker):
