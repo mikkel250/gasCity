@@ -1,0 +1,87 @@
+package query
+
+import (
+	"fmt"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+
+	"example.invalid/gascity/stockroom/internal/event"
+)
+
+func liveHeap() int64 {
+	var stats runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&stats)
+	return int64(stats.HeapAlloc)
+}
+
+func totalsOf(t *testing.T, log string) []ReportRow {
+	t.Helper()
+	events, syntax, err := event.ParseAll(strings.NewReader(log))
+	if err != nil || len(syntax) != 0 {
+		t.Fatalf("the log does not parse: %v %v", err, syntax)
+	}
+	totals := NewTotals()
+	for _, ev := range events {
+		totals.Add(ev)
+	}
+	return totals.Rows()
+}
+
+func TestTotals(t *testing.T) {
+	const at = "2026-03-01T10:00:00Z "
+	t.Run("sample", func(t *testing.T) {
+		if got, want := totalsOf(t, sample), Report(sampleLedger(t).Applied()); !reflect.DeepEqual(got, want) {
+			t.Errorf("Rows = %v, want %v", got, want)
+		}
+	})
+	t.Run("no movement", func(t *testing.T) {
+		for _, log := range []string{"", at + "HOLD AB-123 1 W1 id=h1\n" + at + "RELEASE AB-123 1 W1 id=h1\n"} {
+			if rows := totalsOf(t, log); len(rows) != 0 {
+				t.Errorf("Rows = %v, want none", rows)
+			}
+		}
+	})
+	t.Run("order and notes", func(t *testing.T) {
+		var got strings.Builder
+		for _, row := range totalsOf(t, at+"RECV AB-123 1 W1 note=b\n"+at+"RECV AB-123 1 W1 note=a\n"+
+			at+"SHIP AB-123 1 W1 note=b\n"+at+"RECV AB-123 1 W1 ref=x note=a\n"+
+			"2026-02-28T10:00:00Z RECV AB-123 1 W1\n"+at+"RECV AA-111 1 W1\n") {
+			fmt.Fprintln(&got, row.Period, row.SKU, row.Ref, row.Notes)
+		}
+		want := "2026-02-28 AB-123  []\n2026-03-01 AA-111  []\n2026-03-01 AB-123  [b a]\n2026-03-01 AB-123 x [a]\n"
+		if got.String() != want {
+			t.Errorf("got\n%swant\n%s", got.String(), want)
+		}
+	})
+	t.Run("exact", func(t *testing.T) {
+		rows := totalsOf(t, strings.Repeat(at+"RECV AB-123 9223372036854775807 W1\n", 2)+
+			at+"ADJUST AB-123 +5 W1\n"+at+"ADJUST AB-123 -7 W1\n")
+		if len(rows) != 1 || rows[0].Received.String() != "18446744073709551614" || rows[0].Adjusted.String() != "-2" {
+			t.Errorf("Rows = %v", rows)
+		}
+	})
+	t.Run("memory", func(t *testing.T) {
+		totals := NewTotals()
+		var early int64
+		for i := range 100_000 {
+			ev, ok, diag := event.ParseLine(i+1, fmt.Sprintf("%sRECV AB-123 1 W1 ref=x note=n%d", at, i%8))
+			if !ok {
+				t.Fatal(diag)
+			}
+			totals.Add(ev)
+			if i == 1000 {
+				early = liveHeap()
+			}
+		}
+		if growth := liveHeap() - early; growth > 1<<20 {
+			t.Errorf("the heap grew by %d bytes", growth)
+		}
+		rows := totals.Rows()
+		if len(rows) != 1 || strings.Join(rows[0].Notes, " ") != "n0 n1 n2 n3 n4 n5 n6 n7" {
+			t.Errorf("Rows = %v", rows)
+		}
+	})
+}

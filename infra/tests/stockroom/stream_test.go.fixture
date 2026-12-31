@@ -1,0 +1,102 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+const longLog = 200_000
+
+// longReader makes a long log line by line and measures the live heap near its start and its end.
+type longReader struct {
+	line    func(int) string
+	number  int
+	pending string
+	heap    []int64
+}
+
+func (r *longReader) Read(p []byte) (int, error) {
+	if r.pending == "" {
+		if r.number == longLog {
+			return 0, io.EOF
+		}
+		r.number++
+		if r.number == 20_000 || r.number == 199_000 {
+			var stats runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&stats)
+			r.heap = append(r.heap, int64(stats.HeapAlloc))
+		}
+		r.pending = r.line(r.number) + "\n"
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
+func TestLongLogUsesConstantMemory(t *testing.T) {
+	const at = "2026-03-01T10:00:00Z "
+	mixed := func(n int) string {
+		switch {
+		case n > 200 && n <= 300:
+			return fmt.Sprintf("%sHOLD AB-%03d 1 W1 id=h%d", at, n%100, n)
+		case n > 300 && n%2000 == 0 && n < longLog:
+			return "oops"
+		}
+		return fmt.Sprintf("%sRECV AB-%03d 5 W%d note=note-%03d", at, n%100, 1+n/100%2, n%8)
+	}
+	received := func(n int) string { return fmt.Sprintf("%sRECV AB-123 1 W%d", at, n%200) }
+	for _, tt := range []struct {
+		args   string
+		line   func(int) string
+		status int
+	}{
+		{"check", mixed, 1}, {"balance", mixed, 1}, {"history AB-023", mixed, 1}, {"find --count kind=RECV", mixed, 1},
+		{"report", mixed, 1}, {"find kind=RECV", received, 0}, {"history AB-123", received, 0},
+	} {
+		reader := &longReader{line: tt.line}
+		status := Run(strings.Fields(tt.args), reader, io.Discard, io.Discard)
+		if status != tt.status || len(reader.heap) != 2 {
+			t.Errorf("%s: status %d after %d lines", tt.args, status, reader.number)
+		} else if growth := reader.heap[1] - reader.heap[0]; growth > 4<<20 {
+			t.Errorf("%s: the heap grew by %d bytes", tt.args, growth)
+		}
+	}
+
+	const refused = at + "SHIP AB-123 1 W1\noops\n" + at + "RECV AB-123 5 W1\nbad\n" + at + "SHIP AB-123 9 W1\n"
+	const diagnostics = "line 2: expected at least 5 fields\nline 4: expected at least 5 fields\n" +
+		"line 1: insufficient stock: AB-123 at W1 has 0 available, need 1\n" +
+		"line 5: insufficient stock: AB-123 at W1 has 5 available, need 9\n"
+	const unended = "# count\r\n\r\n" + at + "RECV AB-123 5 W1"
+	const noted = at + "RECV AB-123 1 W1 note=b\n" + at + "RECV AB-123 1 W1 note=a\n" + at + "RECV AB-123 1 W1 note=b\n" +
+		"2026-03-02T10:00:00Z RECV AB-123 1 W1 ref=x\n"
+	for _, tt := range []struct {
+		args, log, stdout, stderr string
+		status                    int
+	}{
+		{"history ZZ-999", refused, "", diagnostics + "stockroom: no events for ZZ-999\n", 1},
+		{"check", refused, "applied=1 diagnostics=4\n", diagnostics, 1},
+		{"history ZZ-999", sample, "", "stockroom: no events for ZZ-999\n", 3},
+		{"check", "", "applied=0 diagnostics=0\n", "", 0},
+		{"balance", "", "", "", 0},
+		{"find kind=RECV", "", "", "", 0},
+		{"check", unended, "applied=1 diagnostics=0\n", "", 0},
+		{"balance", unended, "AB-123 W1 5 0 5\n", "", 0},
+		{"find kind=RECV", unended, "3: " + at + "RECV AB-123 5 W1\n", "", 0},
+		{"report --format csv", noted, "period,sku,ref,received,shipped,adjusted,moved,notes\n" +
+			"2026-03-01,AB-123,,3,0,0,0,b; a\n2026-03-02,AB-123,x,1,0,0,0,\n", "", 0},
+	} {
+		stdout, stderr, status := run(tt.log, strings.Fields(tt.args)...)
+		if stdout != tt.stdout || stderr != tt.stderr || status != tt.status {
+			t.Errorf("%s: status %d, stdout %q, stderr %q", tt.args, status, stdout, stderr)
+		}
+	}
+	var out, errOut strings.Builder
+	status := Run([]string{"report", "--format", "xml"}, failingReader{t}, &out, &errOut)
+	if out.String() != "" || errOut.String() != "stockroom: --format needs text or csv\n"+usageLine || status != 2 {
+		t.Errorf("status %d, stdout %q, stderr %q", status, out.String(), errOut.String())
+	}
+}
