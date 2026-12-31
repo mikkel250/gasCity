@@ -1319,7 +1319,7 @@ class StockroomRehearsal(unittest.TestCase):
         # Each container, and the filters that find it. The job of a snapshot has no Compose label.
         city = {project, 'label=com.docker.compose.service=city', 'volume=case-1_city-data', 'volume=case-1_city-home'}
         containers = {'case-1-city-1': city, 'snapshot-job': {'volume=case-1_city-data'}}
-        volumes = ['case-1_city-data', 'case-1_city-home', 'gascity-factory-auto-v3_city-data']
+        volumes = ['case-1_city-data', 'case-1_city-home', 'gascity-factory-auto-v4_city-data']
         running, self.calls = {'case-1-city-1', 'snapshot-job'}, []
 
         def take_snapshot(argv):
