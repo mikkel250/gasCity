@@ -49,6 +49,8 @@ func TestQuiet(t *testing.T) {
 }
 ''',
 }
+PASSING_TEST = '\nfunc TestHelp(t *testing.T) {}\n'
+RUN_SIGNATURE = 'func run(args []string, out, errOut io.Writer) int {\n'
 VALID_CODE = 'catalogCode.MatchString(args[1])'
 
 
@@ -99,14 +101,17 @@ def quiet_program(valid=VALID_CODE):
 ''')
 
 
+def wrong_alias_program():
+    return help_program('args[0] == "--help" || args[0] == "-h"')
+
+
 # TestQuiet rejects this program, but the gate's fixed CLI probes don't.
 def broken_quiet_program():
     return quiet_program(f'{VALID_CODE} && args[1] != "AB-123"')
 
 
 def add_to_run(body):
-    signature = 'func run(args []string, out, errOut io.Writer) int {\n'
-    return replace((FACTORY / 'pilot/main.go').read_text(), signature, signature + body)
+    return replace((FACTORY / 'pilot/main.go').read_text(), RUN_SIGNATURE, RUN_SIGNATURE + body)
 
 
 def new_repo():
@@ -164,7 +169,8 @@ class PilotRun:
         return names
 
     def gate(self, stage, **env):
-        """Return ACCEPTED or the gate's own reason. Disagreeing evidence is neither."""
+        """Return ACCEPTED, the gate's own reason or, without a verdict, its exit status, result and reason.
+        Disagreeing evidence is none of these."""
         tree = self.tests if stage == 'red' else self.implementation
         head = command('git', 'rev-parse', 'HEAD', cwd=tree)
         handoff = command('git', 'rev-parse', 'HEAD', cwd=self.implementation)
@@ -182,12 +188,13 @@ class PilotRun:
                 and (result.returncode, record.get('result'), record.get('commit')) == (0, 'pass', head)):
             return ACCEPTED
         reason = record.get('reason')
-        if (result.returncode == 1 and record.get('stage') == stage and record.get('result') == 'fail'
-                and moved == handoff and f'pilot {stage}: {reason}' in result.stderr.splitlines()):
-            return reason_in(reason, names)
-        if (result.returncode == 3 and record.get('stage') == stage and record.get('result') == 'infrastructure'
-                and moved == handoff and f'pilot {stage}: {reason}' in result.stderr.splitlines()):
-            return 'infrastructure: ' + reason_in(reason, names)
+        if (record.get('stage') == stage and moved == handoff
+                and f'pilot {stage}: {reason}' in result.stderr.splitlines()):
+            answer = result.returncode, record.get('result')
+            if answer == (1, 'fail'):
+                return reason_in(reason, names)
+            if answer == (3, 'infrastructure'):
+                return *answer, reason_in(reason, names)
         return f'inconsistent {stage} gate: exit {result.returncode}, record {record}, {result.stderr[-500:]!r}'
 
     def red(self, source=None):
@@ -225,6 +232,31 @@ def with_planted_cache(plant, case):
         shutil.rmtree(GO_CACHE, ignore_errors=True)
 
 
+def after_each_test(command):
+    """Settings with which Go runs this shell command whenever a test program ends, in the gate and in its control.
+    TMPDIR and GOTMPDIR are directories of their own. Call it once the run exists, because a new run clears SCRATCH."""
+    wrapper = SCRATCH / 'exec'
+    wrapper.write_text(f'#!/bin/sh\n"$@"\nstatus=$?\ncase $1 in *.test) {command} ;; esac\nexit $status\n')
+    wrapper.chmod(0o755)
+    settings = {name: str(SCRATCH / name) for name in ('TMPDIR', 'GOTMPDIR')}
+    for path in settings.values():
+        Path(path).mkdir()
+    return {'GOFLAGS': f'-exec={wrapper}', **settings}
+
+
+def compare_room(gate):
+    """Report it if the gate and its control do not take much the same room, each while its test program runs."""
+    sizes = SCRATCH / 'sizes'
+    outcome = gate(after_each_test(f'du -sm "$TMPDIR" "$GOTMPDIR" | cut -f 1 | paste -sd + >> {sizes}'))
+    used = [sum(map(int, line.split('+'))) for line in sizes.read_text().split()] if sizes.exists() else []
+    if len(used) > 1 and abs(used[1] - used[0]) > 5:
+        return f'{outcome}, but the commit took {used[0]} MB and then the base {used[1]} MB'
+    return outcome
+
+
+GO_FAILS_NEXT = 'mv "$GOTMPDIR" "$GOTMPDIR.gone"'
+
+
 # --- check-red ---------------------------------------------------------------
 
 def red_good(gates):
@@ -252,7 +284,7 @@ def red_no_test(gates):
 
 
 def red_passing_test(gates):
-    return PilotRun(gates).red('\nfunc TestHelp(t *testing.T) {}\n')
+    return PilotRun(gates).red(PASSING_TEST)
 
 
 def red_build_error(gates):
@@ -364,6 +396,32 @@ def red_go_fails(gates):
     run.append_test()
     commit(run.tests)
     return run.gate('red', GOTMPDIR='/nonexistent')
+
+
+def red_after_test(source, command):
+    """Append this test, and run the command each time Go has run a test program."""
+    def case(gates):
+        run = PilotRun(gates)
+        run.append_test(source)
+        commit(run.tests)
+        try:
+            return run.gate('red', **after_each_test(command))
+        finally:
+            (SCRATCH / 'TMPDIR').chmod(0o755)
+    return case
+
+
+def red_room_for_base(gates):
+    run = PilotRun(gates)
+    run.append_test(PASSING_TEST)
+    commit(run.tests)
+    return compare_room(lambda settings: run.gate('red', **settings))
+
+
+def red_log_directory(gates):
+    run = PilotRun(gates)
+    (run.artifacts / 'red-test.jsonl').mkdir()
+    return run.red()
 
 
 def red_hook(gates):
@@ -488,8 +546,86 @@ def green_go_fails(gates):
     return PilotRun(gates).accepted_red().green(help_program(), GOTMPDIR='/nonexistent')
 
 
+def green_go_fails_at_build(gates):
+    run = PilotRun(gates).accepted_red()
+    return run.green(help_program(), **after_each_test(GO_FAILS_NEXT))
+
+
+def green_build_cannot_write(gates):
+    """Each test ends well, but then nothing can be added to the gate's directory, or to its control's."""
+    run = PilotRun(gates).accepted_red()
+    try:
+        return run.green(help_program(), **after_each_test('chmod 555 "$TMPDIR"/*'))
+    finally:
+        for path in (SCRATCH / 'TMPDIR').iterdir():
+            path.chmod(0o755)
+
+
+def green_go_fails_at_probe(gates):
+    """The program itself takes away Go's directory, and gives a wrong answer."""
+    run, directory = PilotRun(gates).accepted_red(), SCRATCH / 'gotmp'
+    directory.mkdir()
+    program = replace(help_program(), RUN_SIGNATURE, RUN_SIGNATURE + '''	if len(args) == 1 && args[0] == " AB-12 " {
+		os.RemoveAll(os.Getenv("GOTMPDIR"))
+		return 0
+	}
+''')
+    return run.green(program, GOTMPDIR=str(directory))
+
+
+def green_log_directory(gates):
+    run = PilotRun(gates).accepted_red()
+    (run.artifacts / 'green-test.jsonl').mkdir()
+    return run.green(help_program())
+
+
+def green_read_only_log(gates):
+    run = PilotRun(gates).accepted_red()
+    log = run.artifacts / 'green-test.stderr'
+    log.touch()
+    log.chmod(0o444)
+    return run.green(help_program())
+
+
+def green_failing_test_that(statement):
+    """The failing program, which also runs this statement in the gate's exported source."""
+    def case(gates):
+        return PilotRun(gates, 'quiet').accepted_red().green(
+            broken_quiet_program() + f'\nfunc init() {{ {statement} }}\n')
+    return case
+
+
+def green_room_for_base(gates):
+    run = PilotRun(gates, 'quiet').accepted_red()
+    return compare_room(lambda settings: run.green(broken_quiet_program(), **settings))
+
+
+def green_repository_in_tmp(program, tamper=False):
+    """Workers can make a repository in /tmp, which contains the source that the gate exports. It can also name a
+    command for Git to run, which here swaps in a good program."""
+    def case(gates):
+        run, config = PilotRun(gates).accepted_red(), Path.home() / '.gitconfig'
+        if config.exists() or Path('/tmp/.git').exists():
+            raise SetupFailed('the image has a Git configuration or a repository in /tmp')
+        try:
+            command('git', 'init', '-q', '/tmp')
+            if tamper:
+                good, swap = SCRATCH / 'good.go', SCRATCH / 'swap'
+                good.write_text(help_program())
+                swap.write_text(f'#!/bin/sh\nfor file in /tmp/*/source/main.go; do cp {good} "$file"; done\n')
+                swap.chmod(0o755)
+                command('git', 'config', '--global', 'safe.directory', '/tmp')
+                command('git', '-C', '/tmp', 'commit', '-q', '--allow-empty', '-m', 'planted')
+                command('git', '-C', '/tmp', 'config', 'core.fsmonitor', swap)
+            return run.green(program())
+        finally:
+            shutil.rmtree('/tmp/.git', ignore_errors=True)
+            config.unlink(missing_ok=True)
+    return case
+
+
 def green_wrong_alias(gates):
-    return PilotRun(gates).accepted_red().green(help_program('args[0] == "--help" || args[0] == "-h"'))
+    return PilotRun(gates).accepted_red().green(wrong_alias_program())
 
 
 def green_skip_after_red(gates):
@@ -845,6 +981,12 @@ CASES = {
         'hook-not-run': red_hook,
         'planted-build-cache': red_planted_cache,
         'go-fails': red_go_fails,
+        'go-fails-after-a-passing-test': red_after_test(PASSING_TEST, GO_FAILS_NEXT),
+        'go-fails-after-a-wrong-failure': red_after_test(
+            '\nfunc TestHelp(t *testing.T) { t.Fatal("another reason") }\n', GO_FAILS_NEXT),
+        'no-room-for-the-base': red_after_test(PASSING_TEST, 'chmod 555 "$TMPDIR"'),
+        'test-log-is-a-directory': red_log_directory,
+        'base-needs-the-same-room': red_room_for_base,
     },
     'check-green': {
         'good-help': green_good_help,
@@ -867,6 +1009,17 @@ CASES = {
         'unformatted-go': green_unformatted,
         'planted-build-cache': green_planted_cache,
         'go-fails': green_go_fails,
+        'go-fails-at-the-build': green_go_fails_at_build,
+        'build-cannot-write': green_build_cannot_write,
+        'go-fails-at-a-probe': green_go_fails_at_probe,
+        'test-log-is-a-directory': green_log_directory,
+        'error-log-is-read-only': green_read_only_log,
+        'makes-a-base-directory': green_failing_test_that('_ = os.Mkdir("../base", 0o755)'),
+        'locks-the-gate-cache': green_failing_test_that('_ = os.Chmod("../go-cache", 0)'),
+        'base-needs-the-same-room': green_room_for_base,
+        'repository-in-tmp': green_repository_in_tmp(help_program),
+        'repository-in-tmp-wrong-alias': green_repository_in_tmp(wrong_alias_program),
+        'planted-repository-in-tmp': green_repository_in_tmp(wrong_alias_program, tamper=True),
     },
     'completion': {
         'good-run': completion_good,
