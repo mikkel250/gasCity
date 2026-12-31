@@ -1,6 +1,6 @@
 # Running stockroom tasks through the factory
 
-**Date:** December 30, 2026 · **Status:** built except S3. [D1 passed live](../../evidence/2026-12-31-first-live-stockroom-run.md) on December 31, 2026 · **Base:** `90883ec` · **Charter:** §2, §4.1, §11 · **Wins on:** units S1 to S8 below. [`phase-2-design.md`](phase-2-design.md) still decides the experiments.
+**Date:** December 30, 2026 · **Status:** built. [D1 passed live](../../evidence/2026-12-31-first-live-stockroom-run.md) on December 31, 2026 · **Base:** `90883ec` · **Charter:** §2, §4.1, §11 · **Wins on:** units S1 to S8 below. [`phase-2-design.md`](phase-2-design.md) still decides the experiments.
 
 E0 to E4 need the live factory to run `benchmark/stockroom` tasks. Today it can run only Catalog plans. This plan gets one dev task, D1, through prepare, red, green, verify, lineage, export and the benchmark oracle. Then it gets E0 ready.
 

@@ -941,8 +941,10 @@ def context_packs(base):
     # One that takes too long is stopped in time for prepare to say so itself.
     PACK_MODE.write_text(json.dumps({'sleep': 60}))
     started = monotonic()
-    fails('infra:pack', 'the pack was not rendered: python3 did not finish within 2', 'a slow renderer')
-    assert monotonic() - started < module.PREPARE_LIMIT and gone(pack_calls()[-1]['pid'])
+    fails('infra:pack', 'the pack was not rendered: python3 did not finish within', 'a slow renderer')
+    limit, = re.findall(r'within (\d+) seconds', events('prepare-failed')[-1]['reason'])
+    assert int(limit) <= module.PREPARE_LIMIT - 3 and monotonic() - started < module.PREPARE_LIMIT, limit
+    assert gone(pack_calls()[-1]['pid'])
     PACK_MODE.unlink()
     # A directory in the place of a pack, and packs that are not a directory here.
     green.unlink()
