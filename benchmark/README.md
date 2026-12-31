@@ -95,8 +95,9 @@ ended and scores its candidate. It decides whether a run counts as verified. **W
 on the host before the launch**, because workers can write every record inside the container. If evidence is missing or
 contradicts the approval, the command refuses.
 
-**Not usable end to end yet.** `pilot-run prepare` takes a spec and a seed only once unit S2 of the
-[plan](../docs/plans/frontier/stockroom-dispatch.md) is merged. `approve TASK_DIR` works today.
+**Rehearsed end to end without a model, on D1. It has not run live.** Use a new Compose project on fresh volumes, and run
+no other pilot there first, not even `help`. The seed goes into a directory named `.seed-*`, which `prepare` removes; see
+[Run a stockroom task](../PILOT_RUNBOOK.md#run-a-stockroom-task) for the rules and for cleaning up a failed upload.
 
 It needs a Python with [`infra/planner/requirements.txt`](../infra/planner/requirements.txt), Git, Go and Docker. Its
 files are in `~/.local/state/gascity/benchmark` (`--state` picks another private directory outside the checkout).
@@ -106,8 +107,9 @@ run() { python3 -I infra/operator/benchmark-run "$@"; }
 city() { docker --context desktop-linux exec -i "$PROJECT-city-1" "$@"; }
 
 directory=$(run approve benchmark/dev/D1 | jq -r .directory)   # seed.bundle, spec.md, plan.json and approval.json
-for file in seed.bundle spec.md plan.json; do city sh -c "cat > /tmp/$file" < "$directory/$file"; done
-RUN=$(city pilot-run prepare --plan /tmp/plan.json --spec /tmp/spec.md --seed /tmp/seed.bundle)
+upload=$(city sh -c 'mkdir -p /factory/pilot-runs && mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
+for file in seed.bundle spec.md plan.json; do city sh -c 'cat > "$1"' _ "$upload/$file" < "$directory/$file"; done
+RUN=$(city pilot-run prepare --plan "$upload/plan.json" --spec "$upload/spec.md" --seed "$upload/seed.bundle")
 
 run approve benchmark/dev/D1 --project "$PROJECT" --run "$RUN" --wall-limit 3300   # before the launch
 city pilot-run launch "$RUN" | tee ~/.local/state/gascity/benchmark/runs/"$RUN"/launch.txt

@@ -240,6 +240,12 @@ for count in 1 2 3 4; do
     try 1 "a Catalog plan has 5 to 8 beads, and the manifest names catalog-batch-$count" launch "run-Short$count"
     undispatched "run-Short$count"
     batch "run-Other$count" null "$count" "$scratch/other-spec"
+    # Not Catalog, so launch wants the claim that prepare writes before it imports a seed.
+    rm -f -- "$runs/seed.claim"
+    label="another plan of $count beads in volumes without a claim"
+    try 1 'these volumes are not claimed for the seed' launch "run-Other$count"
+    undispatched "run-Other$count"
+    printf '%s\n' "$base" > "$runs/seed.claim"
     label="another plan of $count beads"
     try 0 "Workflow bead: ff-run-Other$count" launch "run-Other$count"
 done

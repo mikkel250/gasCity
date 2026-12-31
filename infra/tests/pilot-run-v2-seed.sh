@@ -134,7 +134,14 @@ cat > "$scratch/bin/mv" <<'SHIM'
 [[ -z ${KILL_PUBLISH:-} || $1 != -T || $* != */pilot-runs/run-* ]] || { kill -KILL $PPID; exit 1; }
 exec /usr/bin/mv "$@"
 SHIM
-chmod +x "$scratch/bin/gc" "$scratch/bin/mv"
+# Kills all of prepare at the first strict check of the unpacked seed, on request. The planner's Git gets no variable
+# of ours, so the request is a file.
+cat > "$scratch/bin/git" <<SHIM
+#!/bin/bash
+[[ ! -e $scratch/kill-fsck || " \$* " != *' fsck '* ]] || kill -KILL 0
+exec "$(command -v git)" "\$@"
+SHIM
+chmod +x "$scratch/bin/gc" "$scratch/bin/mv" "$scratch/bin/git"
 export PATH=$scratch/bin:$PATH
 
 objects() { git -C "$repo" cat-file --batch-all-objects --batch-check; }
@@ -230,24 +237,32 @@ touch "$uploaded/kept/file"
 chmod 500 "$uploaded/kept"
 refuse 'files that cannot be removed' 'cannot remove the seed files in' "${good[@]}"
 chmod 700 "$uploaded/kept"
-# Killed while the seed is unpacked, and while the judge looks at it. Everything is still in .seed-*, and the next
-# prepare cleans up.
-for sight in 'checkout/go.mod' 'bead-judge-*/work'; do
-    setsid pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 &
-    victim=$!
-    for _ in {1..1200}; do
-        ! compgen -G "$runs/.seed-*/$sight" >/dev/null || break
-        sleep .05
-    done
-    kill -KILL -- "-$victim" || problem "$sight: prepare had ended before it was killed"
-    wait "$victim" 2>/dev/null || true
-    compgen -G "$runs/.seed-*/seed.bundle" >/dev/null || problem "$sight: nothing was left, so this proves nothing"
+# Killed while the unpacked seed is checked, and while the judge looks at it. Everything is still in .seed-*, and the
+# next prepare cleans up.
+killed() {
+    local label=$1
+    compgen -G "$runs/.seed-*/seed.bundle" >/dev/null || problem "$label: nothing was left, so this proves nothing"
     ! compgen -G '/tmp/pilot-seed-*' >/dev/null && ! compgen -G '/tmp/bead-judge-*' >/dev/null ||
-        problem "$sight: a killed prepare left the seed where nothing looks for it"
-    for _ in {1..200}; do  # The judge stops by itself, and removes its own files.
-        compgen -G "$runs/.seed-*/bead-judge-*" >/dev/null || break
-        sleep .05
-    done
+        problem "$label: a killed prepare left the seed where nothing looks for it"
+}
+status=0
+touch "$scratch/kill-fsck"
+setsid --wait pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 || status=$?
+rm "$scratch/kill-fsck"
+[[ $status == 137 ]] || problem "not killed at fsck: exit $status: $(tail -n 2 "$scratch/out")"
+killed 'the first look at the seed'
+setsid pilot-run prepare "${good[@]}" > "$scratch/out" 2>&1 &
+victim=$!
+for _ in {1..1200}; do
+    ! compgen -G "$runs/.seed-*/bead-judge-*/work" >/dev/null || break
+    sleep .05
+done
+kill -KILL -- "-$victim" || problem 'prepare had ended before it was killed beside the judge'
+wait "$victim" 2>/dev/null || true
+killed 'the look of the judge'
+for _ in {1..200}; do  # The judge stops by itself, and removes its own files.
+    compgen -G "$runs/.seed-*/bead-judge-*" >/dev/null || break
+    sleep .05
 done
 [[ -z $(compgen -G "$runs/run-*") ]] || problem 'a killed prepare made a run'
 objects | cmp -s - "$scratch/unseeded" && [[ ! -e $runs/seed.claim ]] ||
