@@ -1001,7 +1001,8 @@ class Collect(Case):
             with self.subTest(reason=reason):
                 forge()
                 gate.read_records(self.fake['ledger'].encode(), {key: self.approval['launch'][key] for key in (
-                    'run', 'profile', 'config_sha256', 'plan_sha256')})
+                    'run', 'profile', 'config_sha256', 'plan_sha256')},
+                                  (program.COMMANDS['set'], program.COMMANDS['compared']))
                 for end, outcome, seconds in (('gates_passed', 'pass', 9), ('blocked', 'fail', 9), ('capped', 'fail', 9),
                                               ('timeout', 'skipped', 3301)):
                     self.close(outcome, seconds=seconds)
@@ -1021,6 +1022,7 @@ class Collect(Case):
         for name in ('pilot-profile/v2/pilot-batch', 'pilot-workflow/batch-stage'):
             shutil.copy(ROOT / 'infra' / name, image)
         batch = load('pilot_batch_for_benchmark_run', image / 'pilot-batch')
+        batch.batch_stage.JUDGE = str(ROOT / 'infra/bead_judge/judge.py')  # Read for its command sets.
         self.tell([('B1', 'red', 1, 'worker:blocked', 2), ('B1', 'red', 2, 'red:pass'), ('B1', 'green', 1, None)])
         run = self.work / self.RUN
         run.mkdir()
