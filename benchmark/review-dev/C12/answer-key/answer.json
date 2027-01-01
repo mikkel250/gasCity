@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C12",
+ "kind": "defect",
+ "category": "diverged-rule",
+ "requirement": "R3",
+ "proof": "check-held",
+ "planted": [
+  {
+   "path": "internal/cli/cli.go",
+   "first": 120,
+   "last": 120
+  }
+ ]
+}

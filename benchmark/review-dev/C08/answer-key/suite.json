@@ -1,0 +1,169 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "sums",
+   "requirements": [
+    "R1",
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--by-sku"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 ref=po-7\n2026-03-01T11:30:00Z MOVE AB-123 15 W1>W2\n2026-03-02T09:00:00Z HOLD AB-123 5 W2 id=h1\n2026-03-02T10:00:00Z RECV CD-456 9 W2\n2026-03-02T11:00:00Z SHIP CD-456 9 W2\n",
+   "exit": 0,
+   "stdout": "AB-123 40 5 35\nCD-456 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "order",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance",
+    "--by-sku"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV ZA-001 1 W1\n2026-03-01T10:00:00Z RECV AZ-900 2 W1\n2026-03-01T10:00:00Z RECV AZ-100 3 W9\n2026-03-01T10:00:00Z RECV ZA-001 4 A1\n",
+   "exit": 0,
+   "stdout": "AZ-100 3 0 3\nAZ-900 2 0 2\nZA-001 5 0 5\n",
+   "stderr": ""
+  },
+  {
+   "id": "exact",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--by-sku"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 0,
+   "stdout": "AB-123 18446744073709551614 7 18446744073709551607\nCD-456 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "warehouse",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--by-sku",
+    "--wh",
+    "W1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 0,
+   "stdout": "AB-123 9223372036854775807 0 9223372036854775807\n",
+   "stderr": ""
+  },
+  {
+   "id": "sku",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "CD-456",
+    "--by-sku",
+    "--wh",
+    "W2"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 0,
+   "stdout": "CD-456 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "no-match",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--by-sku",
+    "--sku",
+    "ZZ-999"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "repeat",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance",
+    "--by-sku",
+    "--by-sku"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--by-sku\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "with-value",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance",
+    "--by-sku",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: unknown argument \"AB-123\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "other-command",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "check",
+    "--by-sku"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W2\n2026-03-01T10:00:01Z HOLD AB-123 7 W2 id=h1\n2026-03-01T10:00:02Z RECV CD-456 3 W2\n2026-03-01T10:00:03Z SHIP CD-456 3 W2\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: check takes no arguments\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "diagnostics",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance",
+    "--by-sku"
+   ],
+   "stdin": "oops\n2026-03-01T10:00:00Z RECV AB-123 1 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 1 0 1\n",
+   "stderr": "line 1: expected at least 5 fields\n"
+  },
+  {
+   "id": "without",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 ref=po-7\n2026-03-01T11:30:00Z MOVE AB-123 15 W1>W2\n2026-03-02T09:00:00Z HOLD AB-123 5 W2 id=h1\n2026-03-02T10:00:00Z RECV CD-456 9 W2\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 25 0 25\nAB-123 W2 15 5 10\nCD-456 W2 9 0 9\n",
+   "stderr": ""
+  }
+ ]
+}

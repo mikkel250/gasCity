@@ -1,0 +1,197 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "e1cb25fc2fb37462dbc366a1c10c517e21910c14dc05cd1ceae2e4b6f86e6f83",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The sums use big integers, as the totals of report do."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "Positions are added up by SKU and printed",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/query/stock.go",
+          "action": "create"
+        },
+        {
+          "path": "internal/render/text.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/stock_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2",
+            "R4"
+          ],
+          "given": "AB-123 with 9223372036854775807 on hand in each of two warehouses and 1 held, CD-456 with 0, and EF-789 with 5 and 6 on hand and 2 and 6 held",
+          "expect": "three rows in this order: 18446744073709551614 with 1 held, zeros, and 11 with 8 held"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestStockBySKU"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/query",
+          "declaration": "type StockRow struct {\n\tSKU       string\n\tOnHand    *big.Int\n\tHeld      *big.Int\n\tAvailable *big.Int\n}"
+        },
+        {
+          "package": "internal/query",
+          "declaration": "func StockBySKU(rows []ledger.Row) []StockRow"
+        },
+        {
+          "package": "internal/render",
+          "declaration": "func Stock(w io.Writer, rows []query.StockRow)"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Row",
+            "Position",
+            "Ledger.Positions"
+          ]
+        },
+        {
+          "path": "internal/query/report.go",
+          "symbols": [
+            "ReportRow"
+          ]
+        },
+        {
+          "path": "internal/render/text.go",
+          "symbols": [
+            "Balance"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "balance --by-sku prints the sums",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/by_sku_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "the sample log of cli_test.go; balance --by-sku",
+          "expect": "AB-123 40 5 35 and CD-456 0 0 0"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the same log; balance --by-sku --sku AB-123 and balance --wh W2 --by-sku",
+          "expect": "AB-123 40 5 35; then AB-123 15 5 10 and CD-456 0 0 0"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R5"
+          ],
+          "given": "balance --by-sku --by-sku, balance --by-sku AB-123, check --by-sku and report --by-sku",
+          "expect": "status 2 with duplicate flag \"--by-sku\", unknown argument \"AB-123\", check takes no arguments and unknown argument \"--by-sku\""
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the same log with the line oops at the end; balance --by-sku --wh W1",
+          "expect": "AB-123 25 0 25, the diagnostic and status 1"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestBalanceBySKU"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "type StockRow struct {\n\tSKU       string\n\tOnHand    *big.Int\n\tHeld      *big.Int\n\tAvailable *big.Int\n}"
+        },
+        {
+          "from": "B1",
+          "package": "internal/query",
+          "declaration": "func StockBySKU(rows []ledger.Row) []StockRow"
+        },
+        {
+          "from": "B1",
+          "package": "internal/render",
+          "declaration": "func Stock(w io.Writer, rows []query.StockRow)"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "flags.value",
+            "parseBalance"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand",
+            "filterRows"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "balance without --by-sku prints one line per position"
+      ],
+      "traps": []
+    }
+  ]
+}

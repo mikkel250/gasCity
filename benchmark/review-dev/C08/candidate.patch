@@ -1,0 +1,216 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..b317723263ec1abb39410fa8ed5f1c89b83d31009193f5402d77ed77445cc74d 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -16,27 +16,36 @@ type command struct {
+ 	name      string
+ 	sku       string      // history; optional filter for balance
+ 	warehouse string      // optional filter for balance
++	bySKU     bool        // balance --by-sku
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
+ }
+ 
+-// flags reads "--name value" pairs. Each flag may appear once.
++// flags reads flags, with or without a value. Each flag may appear once.
+ type flags struct {
+ 	seen map[string]bool
+ }
+ 
+-// value returns the value that follows the flag at args[*i] and advances *i
+-// to it.
+-func (f *flags) value(args []string, i *int, need string) (string, error) {
+-	name := args[*i]
++// once records a flag and refuses it if it was given before.
++func (f *flags) once(name string) error {
+ 	if f.seen[name] {
+-		return "", fmt.Errorf("duplicate flag %q", name)
++		return fmt.Errorf("duplicate flag %q", name)
+ 	}
+ 	if f.seen == nil {
+ 		f.seen = map[string]bool{}
+ 	}
+ 	f.seen[name] = true
++	return nil
++}
++
++// value returns the value that follows the flag at args[*i] and advances *i
++// to it.
++func (f *flags) value(args []string, i *int, need string) (string, error) {
++	name := args[*i]
++	if err := f.once(name); err != nil {
++		return "", err
++	}
+ 	*i++
+ 	if *i == len(args) {
+ 		return "", fmt.Errorf("%s needs %s", name, need)
+@@ -95,6 +104,11 @@ func parseBalance(cmd *command, args []string) error {
+ 				return fmt.Errorf("bad warehouse %q", value)
+ 			}
+ 			cmd.warehouse = value
++		case "--by-sku":
++			if err := seen.once(args[i]); err != nil {
++				return err
++			}
++			cmd.bySKU = true
+ 		default:
+ 			return fmt.Errorf("unknown argument %q", args[i])
+ 		}
+diff --git a/internal/cli/by_sku_test.go b/internal/cli/by_sku_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..d8a0901789014bfcaed8cc8ff95a0ed3bcd5e4d1b6b2d00808abe94a33fbe96c
+--- /dev/null
++++ b/internal/cli/by_sku_test.go
+@@ -0,0 +1,38 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestBalanceBySKU(t *testing.T) {
++	for args, want := range map[string]string{
++		"balance --by-sku":                      "AB-123 40 5 35\nCD-456 0 0 0\n",
++		"balance --by-sku --sku AB-123":         "AB-123 40 5 35\n",
++		"balance --wh W2 --by-sku":              "AB-123 15 5 10\nCD-456 0 0 0\n",
++		"balance --wh W1 --by-sku --sku AB-123": "AB-123 25 0 25\n",
++	} {
++		stdout, stderr, status := run(sample, strings.Fields(args)...)
++		if stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", args, status, stderr, stdout, want)
++		}
++	}
++	stdout, stderr, status := run(sample+"oops\n", "balance", "--by-sku", "--wh", "W1")
++	if stdout != "AB-123 25 0 25\n" || stderr != "line 8: expected at least 5 fields\n" || status != 1 {
++		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++}
++
++func TestBalanceBySKUUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"balance --by-sku --by-sku": `duplicate flag "--by-sku"`,
++		"balance --by-sku AB-123":   `unknown argument "AB-123"`,
++		"check --by-sku":            "check takes no arguments",
++		"report --by-sku":           `unknown argument "--by-sku"`,
++	} {
++		stdout, stderr, status := run(sample, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..f3f3c7dd0f2353a25862597e77e5a7cd98ff5af05c5f7f040afc89c756b61081 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -66,7 +66,12 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	case "check":
+ 		render.Check(out, len(log.ledger.Applied()), log.diagnostics())
+ 	case "balance":
+-		render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		rows := filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse)
++		if cmd.bySKU {
++			render.Stock(out, query.StockBySKU(rows))
++		} else {
++			render.Balance(out, rows)
++		}
+ 	case "history":
+ 		entries := query.History(log.ledger.Journal(), cmd.sku)
+ 		if len(entries) == 0 {
+diff --git a/internal/query/stock.go b/internal/query/stock.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..7231542cf64379d3730205b329de4f63b0792c6e76bc96a45ec451a9b07315c4
+--- /dev/null
++++ b/internal/query/stock.go
+@@ -0,0 +1,33 @@
++package query
++
++import (
++	"math/big"
++
++	"example.invalid/gascity/stockroom/internal/ledger"
++)
++
++// StockRow is the stock of one SKU over several warehouses. The sums are
++// exact: they may exceed the range of an int64.
++type StockRow struct {
++	SKU       string
++	OnHand    *big.Int
++	Held      *big.Int
++	Available *big.Int
++}
++
++// StockBySKU adds up the positions of each SKU. The rows must be sorted by SKU.
++func StockBySKU(rows []ledger.Row) []StockRow {
++	var stock []StockRow
++	for _, row := range rows {
++		if len(stock) == 0 || stock[len(stock)-1].SKU != row.SKU {
++			stock = append(stock, StockRow{
++				SKU: row.SKU, OnHand: new(big.Int), Held: new(big.Int), Available: new(big.Int),
++			})
++		}
++		total := &stock[len(stock)-1]
++		total.OnHand.Add(total.OnHand, big.NewInt(row.OnHand))
++		total.Held.Add(total.Held, big.NewInt(row.Held))
++		total.Available.Add(total.Available, big.NewInt(row.Available()))
++	}
++	return stock
++}
+diff --git a/internal/query/stock_test.go b/internal/query/stock_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..8eace64746d30d3e4293f5c81f0cd4db82db5af1a9979c48e9decd0db07400a0
+--- /dev/null
++++ b/internal/query/stock_test.go
+@@ -0,0 +1,32 @@
++package query
++
++import (
++	"testing"
++
++	"example.invalid/gascity/stockroom/internal/ledger"
++)
++
++func TestStockBySKU(t *testing.T) {
++	const most = 9223372036854775807
++	position := func(sku, warehouse string, onHand, held int64) ledger.Row {
++		return ledger.Row{Key: ledger.Key{SKU: sku, Warehouse: warehouse}, Position: ledger.Position{OnHand: onHand, Held: held}}
++	}
++	got := StockBySKU([]ledger.Row{
++		position("AB-123", "W1", most, 1), position("AB-123", "W2", most, 0),
++		position("CD-456", "W1", 0, 0),
++		position("EF-789", "W1", 5, 2), position("EF-789", "W3", 6, 6),
++	})
++	want := [][4]string{
++		{"AB-123", "18446744073709551614", "1", "18446744073709551613"},
++		{"CD-456", "0", "0", "0"},
++		{"EF-789", "11", "8", "3"},
++	}
++	if len(got) != len(want) {
++		t.Fatalf("StockBySKU has %d rows, want %d", len(got), len(want))
++	}
++	for i, row := range got {
++		if flat := [4]string{row.SKU, row.OnHand.String(), row.Held.String(), row.Available.String()}; flat != want[i] {
++			t.Errorf("row %d = %v, want %v", i, flat, want[i])
++		}
++	}
++}
+diff --git a/internal/render/text.go b/internal/render/text.go
+index bba9a178a86ecc327ef5b2acea47e461858fbb491c395c2d1b72622a85493ce2..bf5c005ce8729c846a47776fc3cf7e65de1d7199b63b9999650f9b559a702209 100644
+--- a/internal/render/text.go
++++ b/internal/render/text.go
+@@ -33,6 +33,13 @@ func Balance(w io.Writer, rows []ledger.Row) {
+ 	}
+ }
+ 
++// Stock writes one line per SKU: SKU, on hand, held and available.
++func Stock(w io.Writer, rows []query.StockRow) {
++	for _, row := range rows {
++		fmt.Fprintf(w, "%s %s %s %s\n", row.SKU, row.OnHand, row.Held, row.Available)
++	}
++}
++
+ // History writes one line per journal entry: timestamp, kind, warehouse,
+ // signed change to on-hand stock, then on-hand and held stock after the event.
+ func History(w io.Writer, entries []ledger.Entry) {

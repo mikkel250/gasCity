@@ -358,6 +358,19 @@ class Suite:
     status: int
     build_failed: bool
     output: str
+    lines: list = field(default_factory=list)  # output again, as ((package, test) or None, text)
+
+    @property
+    def detail(self):
+        """The output for a retry, which has little room: without the tests that passed, if another failed.
+
+        After a hang or a crash nothing is left out: go test can credit the trace to a parallel test that passed.
+        No check reads this.
+        """
+        final = self.final()
+        if self.abnormal or self.crashed or not any('fail' in actions for actions in final.values()):
+            return self.output
+        return ''.join(text for key, text in self.lines if final.get(key) != {'pass'}) or self.output
 
     @property
     def timed_out(self):
@@ -604,15 +617,16 @@ class Judge:
                                    limit=SUITE_OUTPUT_LIMIT, until=self.until)
         except OutputLimit as exc:
             raise Quality(f'{self.stage}:test-output', exc.reason) from None
-        outcomes, output, build_failed = {}, [text(err)], False
+        outcomes, output, build_failed = {}, [(None, text(err))], False
         try:
             for line in out.splitlines():
                 event = json.loads(line)
                 action = event['Action']
                 build_failed = build_failed or action == 'build-fail'
-                output.append(event.get('Output', ''))
-                if 'Test' in event:
-                    outcomes.setdefault((event['Package'], event['Test']), []).append(action)
+                key = (event['Package'], event['Test']) if 'Test' in event else None
+                output.append((key, event.get('Output', '')))
+                if key:
+                    outcomes.setdefault(key, []).append(action)
         except (ValueError, KeyError, TypeError):
             raise Infrastructure('infra:test-events', 'go test wrote something other than events', text(out)) from None
         binaries = []
@@ -621,7 +635,7 @@ class Judge:
             end = len(lines) == 3 and lines[0] == 'started' and re.fullmatch(
                 r'(exit|signal|hung) (\d+) (\d+\.\d+)', lines[1])
             binaries.append(Binary(end[1], int(end[2]), float(end[3])) if end else Binary('unfinished'))
-        return Suite(outcomes, binaries, status, build_failed, ''.join(output))
+        return Suite(outcomes, binaries, status, build_failed, ''.join(line for _, line in output), output)
 
     def suite_twice_if_abnormal(self, source, private=None, only=None):
         """Run the suite, and once more if it ended abnormally: by a signal, a hang, a timeout or with no record.
@@ -631,7 +645,7 @@ class Judge:
         suite = self.suite(source, private, only)
         if suite.abnormal and not self.suite(source, private, only).abnormal:
             raise Infrastructure(f'{self.stage}:suite-unstable',
-                                 f'the tests ended abnormally once, then finished: {suite.abnormal}', suite.output)
+                                 f'the tests ended abnormally once, then finished: {suite.abnormal}', suite.detail)
         return suite
 
     def require_parent_suite(self, check, label):
@@ -641,7 +655,7 @@ class Judge:
         except Quality as exc:
             raise Infrastructure(check, f'the parent suite is not green: {exc.reason}') from None
         if problem := self.not_passing(suite, self.expected_tests(self.parent)):
-            raise Infrastructure(check, f'the parent suite is not green: {problem[1]}', suite.output)
+            raise Infrastructure(check, f'the parent suite is not green: {problem[1]}', suite.detail)
 
     @contextlib.contextmanager
     def charged_after_control(self):
@@ -1007,10 +1021,14 @@ class Judge:
             suite = self.suite_twice_if_abnormal(source, private)
             problem = self.not_failing(suite, accepted, passing_rule)
             if attempt == 2 and (problem or suite.final() != final):
+                # Named here, because a subtest that passed isn't in the detail.
+                now = suite.final()
+                changed = sorted({name for package, name in now.keys() | final.keys()
+                                  if now.get((package, name)) != final.get((package, name))})
                 raise Quality('red:not-repeatable', 'the second run differed: '
-                              + (problem[1] if problem else 'other subtests failed'), suite.output)
+                              + (problem[1] if problem else 'other results for ' + ', '.join(changed)), suite.detail)
             if problem:
-                raise Quality(f'red:{problem[0]}', problem[1], suite.output)
+                raise Quality(f'red:{problem[0]}', problem[1], suite.detail)
             if changed := self.differences(self.tests, source, extra):
                 raise Quality('red:modifies-checkout', f'the tests changed files in the checkout: {changed}')
             final = suite.final()
@@ -1056,22 +1074,22 @@ class Judge:
                 raise Infrastructure('infra:probe', 'the modified parent does not compile', output)
             suite = self.suite_twice_if_abnormal(source, only=sorted(name for _, name in self.planned))
             if suite.build_failed:
-                raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.output)
+                raise Infrastructure('infra:probe', 'go vet refused the modified parent', suite.detail)
             if suite.abnormal:
                 # A test that was stopped did not reject the answer, whatever it reported first.
                 raise Quality('red:test-timeout' if suite.timed_out else 'red:test-killed', suite.abnormal,
-                              suite.output)
+                              suite.detail)
             if suite.crashed:
                 # A test that crashes on the answer has not asserted anything about it.
-                raise Quality('red:panic', suite.crashed, suite.output)
+                raise Quality('red:panic', suite.crashed, suite.detail)
             if not marker.exists():
                 # Whatever failed, it was not this answer: a search of the source text fails the same way.
                 raise Quality('red:command-not-run',
-                              f'no planned test ran the command with {self.bead["cli_changes"]}', suite.output)
+                              f'no planned test ran the command with {self.bead["cli_changes"]}', suite.detail)
             if not suite.tests('fail') & self.planned:
                 raise Quality('red:test-accepts-wrong-output',
                               f'no planned test failed when {self.bead["cli_changes"]} gave a wrong {rule}',
-                              suite.output)
+                              suite.detail)
 
     # Green
 
@@ -1086,9 +1104,9 @@ class Judge:
             suite = self.suite_twice_if_abnormal(source)
             if suite.abnormal:
                 raise Quality('green:test-timeout' if suite.timed_out else 'green:test-killed', suite.abnormal,
-                              suite.output)
+                              suite.detail)
             if problem := self.not_passing(suite, expected):
-                raise Quality(f'green:{problem[0]}', problem[1], suite.output)
+                raise Quality(f'green:{problem[0]}', problem[1], suite.detail)
             if changed := self.differences(self.candidate, source):
                 raise Quality('green:modifies-checkout', f'the tests changed files in the checkout: {changed}')
             self.check_control(expected)
@@ -1176,10 +1194,10 @@ class Judge:
         suite = self.suite(self.export(self.candidate, 'control', extra))
         if suite.abnormal:
             raise Infrastructure('green:suite-unstable', f'the suite passed, then ended abnormally: {suite.abnormal}',
-                                 suite.output)
+                                 suite.detail)
         if (not controls or suite.status != 1 or suite.output.count(nonce) < len(controls)
                 or suite.tests('fail') != controls or expected - suite.tests('pass')):
-            raise Quality('green:control', 'the suite did not report exactly the added failing test', suite.output)
+            raise Quality('green:control', 'the suite did not report exactly the added failing test', suite.detail)
 
     def compare_commands(self):
         """Compare the program with the parent's on calls the bead does not declare as changed."""

@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from infra.reviewer import packet
@@ -13,6 +14,8 @@ from infra.tests.reviewer import fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILDER = ROOT / 'infra' / 'reviewer' / 'packet.py'
+sys.path.insert(0, str(ROOT / 'benchmark'))
+import admit  # noqa: E402  makes the trees of the dev tasks
 
 
 class PacketTests(unittest.TestCase):
@@ -147,6 +150,12 @@ class PacketTests(unittest.TestCase):
             'seed patch in a subdirectory': ({'internal/seed.patch': 'diff\n'}, 'oracle_file'),
             'wrong solution': ({'wrong/a.patch': 'diff\n'}, 'oracle_file'),
             'name spelled in another case': ({'Suite.JSON': '[]\n'}, 'oracle_file'),
+            'review corpus key': ({'C1/answer-key/notes.txt': 'x\n'}, 'oracle_file'),
+            'review corpus answer': ({'answer.json': '{}\n'}, 'oracle_file'),
+            'corrected version': ({'clean.patch': 'diff\n'}, 'oracle_file'),
+            'wrong version': ({'wrong.patch': 'diff\n'}, 'oracle_file'),
+            'review corpus answer under another name': (
+                {'notes.txt': '{"id": "C1", "category": "boundary-value", "planted": []}'}, 'oracle_file'),
             'oracle cases under another name': ({'notes.txt': case}, 'oracle_file'),
             'oracle cases wrapped': ({'cases.json': json.dumps({'cases': [oracle]})}, 'oracle_file'),
             'oracle case with BOM': ({'notes.txt': '\ufeff' + case}, 'oracle_file'),
@@ -192,6 +201,138 @@ class PacketTests(unittest.TestCase):
                     packet.build(*fixture.write_inputs(work, candidate={**fixture.CANDIDATE_FILES, **files}))
                 self.assertEqual(caught.exception.reason, reason)
                 self.assertNotIsInstance(caught.exception, packet.CannotReview)
+
+    def test_every_dev_reference_builds(self):
+        tasks = sorted((ROOT / 'benchmark' / 'dev').glob('*/reference.patch'))
+        self.assertEqual(len(tasks), 9)
+        for reference in tasks:
+            task = reference.parent
+            with self.subTest(task.name), tempfile.TemporaryDirectory() as work:
+                base, candidate = Path(work) / 'base', Path(work) / 'candidate'
+                seed = [path for path in [task / 'seed.patch'] if path.exists()]
+                admit.make_tree(base, seed)
+                admit.make_tree(candidate, [*seed, reference])
+                for bead in json.loads((task / 'plan.json').read_text())['beads']:
+                    for path in bead['test_files']:  # the reference has no tests; the workers would write them
+                        (candidate / path).write_text('package stub\n')
+                built = packet.build(task / 'spec.md', task / 'plan.json', base, candidate)
+                self.assertTrue(all(packet.rendered_bytes(only) <= packet.PACKET_LIMIT_BYTES for only in built))
+
+    def test_go_source_may_hold_braces_and_quotes_but_no_protected_json(self):
+        oracle = '{"args": ["balance"], "stdin": "", "exit": 0, "stdout": "x", "stderr": ""}'
+        gate, message = '{"stage": "red", "result": "pass"}', '{"role": "assistant", "content": "x"}'
+        answer = '{"kind": "defect", "category": "weak-test", "planted": [1]}'
+        escaped = oracle.replace('"', '\\"')
+        head = 'package cli\n\nvar names = []string{"check", "balance"}\nvar sizes = map[string]int{"a": 1}\n'
+        accepted = {
+            'plain Go': head + 'var table = []row{\n\t{"a", 1},\n\t{"b": 2},\n}\n',
+            'after a comment': '// A note on "x".\n' + head,
+            'harmless JSON in a raw string': head + 'const sample = `{"sku": "AB-123"}`\n',
+            'the keys of the event log': head + 'var k = map[string]int{"id": 1, "kind": 2, "note": 3, "ref": 4}\n',
+            'protected names that are no keys': head + 'var n = []string{"args", "exit", "stdout", "planted", "gate"}\n',
+        }
+        refused = {
+            'oracle case': (head + f'const c = `{oracle}`\n', 'oracle_file'),
+            'oracle case in a damaged list': (head + f'const c = `{{"cases": [{oracle}, {{"args":`\n', 'oracle_file'),
+            'oracle case with a repeated key': (head + f'const c = `{oracle[:-1]}, "exit": 1}}`\n', 'oracle_file'),
+            'corpus answer': (head + f'const c = `{answer}`\n', 'oracle_file'),
+            'answer of a clean change': (head + 'const c = `{"schema": 1, "id": "C01", "kind": "clean"}`\n', 'oracle_file'),
+            'answer over escaped lines': (head + 'const c = "{\\r\\n\\"schema\\":1,\\"id\\":\\"C01\\",\\"kind\\":\\"clean\\"}"\n', 'oracle_file'),
+            'task record': (head + 'const c = `{"schema": 1, "id": "D1", "base_tree": "x"}`\n', 'oracle_file'),
+            'oracle case with generated input': (head + 'const c = `{"args": [], "exit": 0, "stdin_gen": {}}`\n', 'oracle_file'),
+            'oracle case with a hash': (head + 'const c = `{"args": [], "exit": 0, "stderr_sha256": "x"}`\n', 'oracle_file'),
+            'oracle case under a repeated key': (head + f'const c = `{{"cases": [{oracle}], "cases": []}}`\n', 'oracle_file'),
+            'oracle case in an escaped string': (head + f'const c = "{escaped}"\n', 'oracle_file'),
+            'oracle case escaped twice': (head + 'const c = "' + escaped.replace('\\', '\\\\') + '"\n', 'oracle_file'),
+            'oracle case with numeric escapes': (head + 'const c = "' + oracle.replace('"', '\\x22') + '"\n', 'oracle_file'),
+            'oracle case in joined strings': (head + 'const c = "{" +\n\t"\\"args\\": []," +\n\t"\\"exit\\": 0}"\n', 'oracle_file'),
+            'oracle case with a trailing comma': (head + f'const c = `{oracle[:-1]},}}`\n', 'oracle_file'),
+            'cut-off oracle case': (head + 'const c = `{"args": ["balance"],\n"stdout" :\n', 'oracle_file'),
+            'cut-off case over line comments': (head + '// {\n// "args": ["balance"],\n// "exit": 0,\n', 'oracle_file'),
+            'gate record as Go code': (head + 'var g = map[string]string{"stage": "red", "result": "pass"}\n', 'gate_file'),
+            'gate record': (head + f'const c = `{gate}`\n', 'gate_file'),
+            'transcript': (head + f'/*\n{message}\n*/\n', 'transcript'),
+            'a suite that is only named Go': (f'[{oracle}]\n', 'oracle_file'),
+            'a cut-off suite that is only named Go': ('{"args": ["balance"], "stdout":\n', 'oracle_file'),
+            'damaged JSON before the package clause': ('{"opaque": \npackage cli\n', 'unclassified_content'),
+            'damaged JSON with the word package in it': ('{"opaque": "package cli\n', 'unclassified_content'),
+        }
+        for label, text in accepted.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as work:
+                files = {**fixture.CANDIDATE_FILES, 'internal/cli/names.go': text}
+                packet.build(*fixture.write_inputs(work, candidate=files))
+                # The same text is refused in any other file.
+                files = {**fixture.CANDIDATE_FILES, 'internal/cli/names.txt': text}
+                with self.assertRaises(packet.Refused):
+                    packet.build(*fixture.write_inputs(Path(work) / 'other', candidate=files))
+        for label, (text, reason) in refused.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as work:
+                files = {**fixture.CANDIDATE_FILES, 'internal/cli/names.go': text}
+                with self.assertRaises(packet.Refused) as caught:
+                    packet.build(*fixture.write_inputs(work, candidate=files))
+                self.assertEqual(caught.exception.reason, reason)
+
+    def test_the_go_rule_takes_time_in_proportion_to_the_text(self):
+        size = packet.PACKET_FILE_LIMIT_BYTES
+        for part in ('{"a":', '/* ', '\\', '"', '"a" ', '"a', '{"x":0,"x":', ' ', '\\n', 'a'):
+            with self.subTest(part):
+                started = time.monotonic()
+                packet.go_content('"a"' + part * (size // len(part)))
+                self.assertLess(time.monotonic() - started, 5)
+
+    def test_every_form_of_an_oracle_case_is_named_in_any_file(self):
+        for stream in ('"stdin_gen": {}', '"stdout_sha256": "x"', '"stderr": ""'):
+            self.assertEqual(packet.source_content('notes.txt', f'{{"args": [], "exit": 0, {stream}}}'), 'oracle_file')
+
+    def test_an_unusual_package_clause_does_not_avoid_the_go_rule(self):
+        case = 'const c = "{\\"schema\\":1,\\"id\\":\\"C01\\",\\"kind\\":\\"clean\\"}"\n'
+        for start in ('package cli\n', '\ufeffpackage cli\n', 'package  cli\n', 'package\tcli\n', '/**/ package cli\n', ''):
+            with self.subTest(start):
+                self.assertEqual(packet.source_content('c.go', start + case), 'oracle_file')
+
+    def test_only_go_files_get_the_go_rule(self):
+        go = 'package cli\n\nvar names = []string{"a", "b"}\n'
+        self.assertIsNone(packet.source_content('names.go', go))
+        self.assertEqual(packet.source_content('names.txt', go), 'unclassified_content')
+
+    def test_load_checks_protected_json_in_a_go_diff(self):
+        built = packet.build(*self.inputs())[0]
+        case = '{"args": [], "stdin": "", "exit": 0,\n"stdout": "sample", "stderr": ""}'
+        go = f'package cli\n\nvar names = []string{{"a", "b"}}\n\nconst c = `{case}`\n'
+        path = self.work / 'packet.json'
+        for label, text in (('removed', packet.numbered_diff('c.go', go, None)),
+                            ('added', packet.numbered_diff('c.go', None, go))):
+            with self.subTest(label):
+                path.write_bytes(packet.canonical(
+                    {**built, 'files': [*built['files'], {'source': 'diff', 'path': 'c.go', 'text': text}]}))
+                with self.assertRaises(packet.Refused) as caught:
+                    packet.load(path)
+                self.assertEqual(caught.exception.reason, 'oracle_file')
+
+    def test_load_refuses_damaged_json_on_either_side_of_a_diff(self):
+        built = packet.build(*self.inputs())[0]
+        plain = 'package cli\n\nvar names = []string{"a", "b"}\n'
+        cut = plain + 'const c = `{"args": ["balance"],\n"stdout":`\n'
+        path = self.work / 'packet.json'
+        row = '      -const c = `{"args": [], "exit": 0`\n'
+        for label, name, text, reason in (
+                ('unchanged JSON elsewhere', 'c.go', packet.numbered_diff('c.go', plain, plain + 'var x int\n'), None),
+                ('removed', 'c.go', packet.numbered_diff('c.go', cut, plain), 'oracle_file'),
+                ('added', 'c.go', packet.numbered_diff('c.go', plain, cut), 'oracle_file'),
+                ('deleted file', 'c.go', packet.numbered_diff('c.go', cut, None), 'oracle_file'),
+                ('a row that is no diff row', 'c.go', packet.numbered_diff('c.go', plain, None) + row[6:], 'oracle_file'),
+                # Any other file keeps the strict rule for its diff too, on each side.
+                ('removed, not Go', 'c.txt', packet.numbered_diff('c.txt', '{"opaque":\n', 'x\n'), 'unclassified_content'),
+                ('added, not Go', 'c.txt', packet.numbered_diff('c.txt', 'x\n', '{"opaque":\n'), 'unclassified_content')):
+            with self.subTest(label):
+                path.write_bytes(packet.canonical(
+                    {**built, 'files': [*built['files'], {'source': 'diff', 'path': name, 'text': text}]}))
+                if reason is None:
+                    packet.load(path)
+                    continue
+                with self.assertRaises(packet.Refused) as caught:
+                    packet.load(path)
+                self.assertEqual(caught.exception.reason, reason)
 
     def test_load_checks_plan_view_and_diff_content(self):
         built = packet.build(*self.inputs())[0]

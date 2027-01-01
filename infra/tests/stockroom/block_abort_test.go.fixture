@@ -1,0 +1,84 @@
+package ledger
+
+import (
+	"reflect"
+	"testing"
+
+	"example.invalid/gascity/stockroom/internal/event"
+)
+
+// says fails the test unless the diagnostic is the one wanted. An empty text stands for none.
+func says(t *testing.T, step string, diag *event.Diagnostic, want string) {
+	t.Helper()
+	got := ""
+	if diag != nil {
+		got = diag.String()
+	}
+	if got != want {
+		t.Errorf("%s: %q, want %q", step, got, want)
+	}
+}
+
+// holds fails the test unless the ledger has these positions, and this many journal entries and applied events.
+func holds(t *testing.T, l *Ledger, name string, items int, want ...Row) {
+	t.Helper()
+	if got := l.Positions(); len(got) != len(want) || len(got) > 0 && !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: positions %v, want %v", name, got, want)
+	}
+	if len(l.Journal()) != items || len(l.Applied()) != items {
+		t.Errorf("%s: journal %v, applied %v, want %d items each", name, l.Journal(), l.Applied(), items)
+	}
+}
+
+func TestAbortAndCloseBlock(t *testing.T) {
+	t.Run("abort restores the ledger", func(t *testing.T) {
+		l := New()
+		diags := play(t, l, 1, `10:00:00Z RECV AB-123 10 W1
+			10:00:00Z HOLD AB-123 3 W1 id=h1
+			begin
+			10:00:00Z RELEASE AB-123 1 W1 id=h1
+			10:00:00Z MOVE AB-123 2 W1>W2
+			10:00:00Z HOLD AB-123 1 W1 id=h2`)
+		says(t, "Abort(7)", l.Abort(7), "")
+		holds(t, l, "after Abort", 2, row("AB-123", "W1", 10, 3))
+		diags = append(diags, play(t, l, 8, "10:00:00Z RELEASE AB-123 3 W1 id=h1\n10:00:00Z HOLD AB-123 1 W1 id=h2")...)
+		if diags != nil {
+			t.Errorf("diagnostics %q, want none", diags)
+		}
+	})
+	t.Run("abort of a failed block", func(t *testing.T) {
+		l := New()
+		play(t, l, 1, "begin\nfail\n10:00:00Z RECV AB-123 1 W1")
+		says(t, "Abort(4)", l.Abort(4), "")
+		says(t, "Commit(5)", l.Commit(5), "line 5: no open block")
+		holds(t, l, "after Abort", 0)
+	})
+	t.Run("abort needs an open block", func(t *testing.T) {
+		l := New()
+		says(t, "Abort(1)", l.Abort(1), "line 1: no open block")
+		says(t, "Begin(2)", l.Begin(2), "")
+		says(t, "Begin(3)", l.Begin(3), "line 3: block already open (line 2)")
+		says(t, "Abort(4)", l.Abort(4), "")
+		says(t, "Abort(5)", l.Abort(5), "line 5: no open block")
+	})
+	t.Run("close rolls an open block back", func(t *testing.T) {
+		for _, last := range []string{"", "\nfail"} {
+			l := New()
+			play(t, l, 1, "10:00:00Z RECV AB-123 1 W1\nbegin\n10:00:00Z RECV AB-123 10 W1"+last)
+			says(t, "Close", l.Close(), "line 2: block never closed")
+			holds(t, l, "after Close", 1, row("AB-123", "W1", 1, 0))
+		}
+	})
+	t.Run("close without an open block", func(t *testing.T) {
+		l := New()
+		says(t, "Close of a new ledger", l.Close(), "")
+		holds(t, l, "new", 0)
+		play(t, l, 1, "begin\n10:00:00Z RECV AB-123 1 W1\ncommit")
+		says(t, "Close after Commit", l.Close(), "")
+		holds(t, l, "after Commit", 1, row("AB-123", "W1", 1, 0))
+		play(t, l, 4, "begin\n10:00:00Z RECV AB-123 1 W1")
+		says(t, "Abort(6)", l.Abort(6), "")
+		says(t, "Close after Abort", l.Close(), "")
+		holds(t, l, "after Abort", 1, row("AB-123", "W1", 1, 0))
+	})
+}

@@ -1,0 +1,30 @@
+{
+ "schema": 1,
+ "id": "C05",
+ "kind": "defect",
+ "category": "weak-test",
+ "requirement": "R1",
+ "proof": "last-one",
+ "planted": [
+  {
+   "path": "internal/cli/last_test.go",
+   "first": 10,
+   "last": 11
+  },
+  {
+   "path": "internal/cli/last_test.go",
+   "first": 13,
+   "last": 17
+  },
+  {
+   "path": "internal/cli/last_test.go",
+   "first": 21,
+   "last": 25
+  },
+  {
+   "path": "internal/query/last_test.go",
+   "first": 7,
+   "last": 9
+  }
+ ]
+}

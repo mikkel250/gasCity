@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C03",
+ "kind": "defect",
+ "category": "swallowed-error",
+ "requirement": "R3",
+ "proof": "below-held",
+ "planted": [
+  {
+   "path": "internal/ledger/ledger.go",
+   "first": 212,
+   "last": 212
+  }
+ ]
+}

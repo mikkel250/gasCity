@@ -1,0 +1,120 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "5abe4d007ba8a52e447c14fe845568720bf8364f2afc6b12fb5b9eb1265b6bf8",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "A hold is moved whole, so that one id is never in two warehouses."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "MOVE with an id moves the stock of a hold",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/move_held_test.go",
+        "internal/cli/move_held_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R5"
+          ],
+          "given": "RECV AB-123 10 W1, RECV AB-123 4 W2, HOLD AB-123 6 W1 id=h1, RELEASE AB-123 1 W1 id=h1, MOVE AB-123 5 W1>W2 id=h1",
+          "expect": "W1 has 5 on hand and none held, W2 has 9 on hand and 5 held, and the journal shows these values"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the same log, then HOLD AB-123 1 W1 id=h1, RELEASE AB-123 1 W1 id=h1 and RELEASE AB-123 5 W2 id=h1",
+          "expect": "already open with the line of the HOLD, then hold \"h1\" is for AB-123 at W2, then the release is applied"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the log before the MOVE, then a MOVE with id=h2, one from W2, one of CD-456, one of 4 and one of 6",
+          "expect": "unknown hold \"h2\"; twice hold \"h1\" is for AB-123 at W1; hold \"h1\" has 5 left, not 4; and not 6"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4"
+          ],
+          "given": "each of the lines that fail a check, then RELEASE AB-123 5 W1 id=h1",
+          "expect": "the release is applied, and W1 has 10 on hand and none held"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the log before the MOVE, then MOVE AB-123 6 W1>W2",
+          "expect": "insufficient stock: AB-123 at W1 has 5 available, need 6"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestMoveHeldStock"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "attrKinds"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Ledger.Apply",
+            "Ledger.move",
+            "Ledger.hold",
+            "Ledger.release",
+            "Ledger.record"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply",
+            "row"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "The messages of RELEASE and their order"
+      ],
+      "traps": []
+    }
+  ]
+}

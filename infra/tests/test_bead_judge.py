@@ -26,13 +26,16 @@ from unittest import mock
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT), str(ROOT / 'infra/tests/catalog-c1'), str(ROOT / 'infra/tests/catalog-batch')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'infra/tests/catalog-c1'), str(ROOT / 'infra/tests/catalog-batch'),
+                str(ROOT / 'infra/tests/stockroom')]
 from benchmark import admit  # noqa: E402
 from infra.bead_judge import judge as bead_judge  # noqa: E402
 from infra.oracle.catalog import IMAGE  # noqa: E402
 from infra.planner import commit_packs, preflight  # noqa: E402
 from infra.publisher import catalog as publisher  # noqa: E402
 import replay  # noqa: E402
+from reference_beads import (COMMIT_ROLLS_BACK, COMMIT_SAYS_NOTHING, package_clause, reference_beads,  # noqa: E402
+                             reference_files, tree_files)
 
 JUDGE = ROOT / 'infra/bead_judge/judge.py'
 PLAN = ROOT / 'infra/planner/catalog-batch-v2.json'
@@ -40,7 +43,6 @@ BATCH = ROOT / 'infra/tests/catalog-batch'
 SEED = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
 BEADS = ('C1', 'C2', 'C3', 'C4', 'C5', 'C6')
 DEV = ROOT / 'benchmark/dev'
-STOCKROOM_TESTS = ROOT / 'infra/tests/stockroom'
 CATALOG_SPEC = ROOT / 'infra/planner/specs/catalog-batch-v1.md'
 
 
@@ -134,33 +136,20 @@ class SeedRepository(Repository):
         return super().git(*args, data=data, **{**admit.COMMIT_ENV, **env})
 
 
-def tree_files(path):
-    return {item.relative_to(path).as_posix(): item.read_bytes() for item in path.rglob('*') if item.is_file()}
-
-
 class StockroomChain:
     """One benchmark task's reference solution as accepted commits: {bead: (parent, red, green)}."""
 
     def __init__(self, path, task):
         path.mkdir()
         self.repo, self.plan, self.spec = SeedRepository(path), DEV / task / 'plan.json', DEV / task / 'spec.md'
-        plan = json.loads(self.plan.read_text())
-        with tempfile.TemporaryDirectory() as temp:
-            seed, solved = Path(temp, 'seed'), Path(temp, 'solved')
-            admit.make_tree(seed, [])
-            admit.make_tree(solved, [DEV / task / 'reference.patch'])
-            self.seed, solution = tree_files(seed), tree_files(solved)
+        self.seed = reference_files(task)[0]
         self.base = self.repo.commit([], self.seed, 'seed')
-        assert self.base == plan['base_commit'], self.base
+        assert self.base == json.loads(self.plan.read_text())['base_commit'], self.base
         self.beads, tip = {}, self.base
-        for bead in plan['beads']:
-            test, = bead['test_files']
-            red = self.repo.commit([tip], {test: (STOCKROOM_TESTS / f'{Path(test).name}.fixture').read_bytes()})
-            # No bead may delete a file, so one that the reference deletes keeps its package clause.
-            changed = {entry['path']: solution.get(entry['path'], f'package {Path(entry["path"]).parent.name}\n'.encode())
-                       for entry in bead['files']}
+        for bead, (test, changed) in reference_beads(task).items():
+            red = self.repo.commit([tip], test)
             green = self.repo.commit([red], changed)
-            self.beads[bead['id']] = tip, red, green
+            self.beads[bead] = tip, red, green
             tip = green
 
 
@@ -468,6 +457,31 @@ class RedRules(JudgeCase):
         verdict = self.red('C4', source)
         self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
 
+    def test_retry_detail_keeps_the_failure_between_passing_tests(self):
+        noise = ('\tfor i := range 200 {\n\t\tt.Run(fmt.Sprintf("a passing subtest with a long name %d", i), '
+                 'func(t *testing.T) { t.Log("nothing wrong") })\n\t}\n')
+        body = ('records, _ := readRecords(strings.NewReader("a"))\n' + noise
+                + '\tt.Run("bad", func(t *testing.T) {\n\t\tif len(records) != 9 {\n\t\t\tt.Error("the failed assertion")\n\t\t}\n\t})\n'
+                + noise)
+        red = self.repo.commit([CHAIN.beads['C2'][0]],
+                               {'catalog_c2_test.go': self.c2(body, '"fmt"\n\t"strings"\n\t"testing"').encode()})
+        verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=red, test_commit=red)
+        self.refused(verdict, 'green:test:TestCatalogC2', detail='the failed assertion')
+        self.assertNotIn('a passing subtest', verdict['detail'])
+
+    def test_retry_detail_keeps_everything_unless_a_test_simply_failed(self):
+        good, bad = ('p', 'TestGood'), ('p', 'TestBad')
+        lines = [(None, 'build\n'), (good, 'trace\n'), (bad, 'assertion\n')]
+        def detail(outcome, end=('exit', 1), status=1, lines=lines):
+            return bead_judge.Suite({good: ['run', 'pass'], bad: ['run', outcome]}, [bead_judge.Binary(*end, 0.1)], status,
+                                    False, ''.join(text for _, text in lines), lines).detail
+        self.assertEqual(detail('fail'), 'build\nassertion\n')
+        everything = 'build\ntrace\nassertion\n'
+        self.assertEqual(detail('pass', ('exit', 0), 0), everything)
+        for end in (('hung', 0), ('signal', 9), ('exit', 2)):
+            self.assertEqual(detail('fail', end), everything, end)
+        self.assertEqual(detail('fail', lines=[(good, 'only\n')]), 'only\n')
+
     def test_unbuildable_test_file_is_the_commits_fault(self):
         # The go command names no line for these, and the parent builds.
         good = fixture_test('C2').decode()
@@ -484,7 +498,7 @@ class RedRules(JudgeCase):
                 '\tt.Run(name, func(t *testing.T) {\n'
                 '\t\tif records, _ := readRecords(strings.NewReader("a")); len(records) != 1 {\n\t\t\tt.Fatal(records)\n\t\t}\n\t})')
         self.refused(self.red('C2', self.c2(body, '"os"\n\t"path/filepath"\n\t"strings"\n\t"testing"')),
-                     'red:not-repeatable', 'other subtests')
+                     'red:not-repeatable', 'other results for TestCatalogC2/first, TestCatalogC2/second$')
 
     def test_follow_on_errors_of_a_missing_symbol_are_allowed(self):
         # With readRecords undefined, the compiler also reports the call to must, at the same place.
@@ -1926,12 +1940,12 @@ class Command(JudgeCase):
 
 
 class Stockroom(JudgeCase):
-    """Plans for benchmark/stockroom. D1 changes one command and D7 has three beads in three packages."""
+    """Plans for benchmark/stockroom. D1 changes one command, D7 has three beads in three packages, and D8 has four."""
 
     @classmethod
     def setUpClass(cls):
         temp = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.chains = {task: StockroomChain(temp / f'{task}.git', task) for task in ('D1', 'D7')}
+        cls.chains = {task: StockroomChain(temp / f'{task}.git', task) for task in ('D1', 'D7', 'D8')}
 
     def setUp(self):
         self.d1 = self.chains['D1']
@@ -1981,6 +1995,35 @@ class Stockroom(JudgeCase):
                     self.assertEqual((verdict['result'], verdict['check']), ('pass', 'green:pass'), verdict)
                     self.assertEqual(verdict['commands'], {'set': 'stockroom-v1', 'compared': 44, 'complete': True})
 
+    def test_the_beads_add_up_to_the_reference(self):
+        for task, chain in self.chains.items():
+            with self.subTest(task):
+                seed, solution = reference_files(task)
+                plan = {bead['id']: bead for bead in json.loads(chain.plan.read_text())['beads']}
+                files, tests = dict(seed), {}
+                for bead, (red, green) in reference_beads(task).items():
+                    self.assertEqual((list(red), list(green)), (
+                        plan[bead]['test_files'], [entry['path'] for entry in plan[bead]['files']]), bead)
+                    self.assertFalse(green.items() <= files.items(), f'{bead} changes nothing')
+                    tests.update(red)
+                    files.update(green)
+                # No bead may delete a file. Everything else is the reference, byte for byte.
+                deleted = sorted(seed.keys() - solution.keys())
+                self.assertEqual(deleted, ['internal/cli/load.go'] if task == 'D7' else [])
+                self.assertEqual(files, {**solution, **{path: package_clause(path) for path in deleted}})
+                tip = list(chain.beads.values())[-1][2]
+                names = chain.repo.git('ls-tree', '-r', '--name-only', tip).splitlines()
+                self.assertEqual({name: chain.repo.read(tip, name) for name in names}, {**files, **tests})
+
+    def test_a_fault_that_only_an_earlier_beads_test_sees_is_refused(self):
+        # The fault of the D8 rehearsal: B3 reuses Abort for a failed COMMIT, which loses the diagnostic of B2.
+        chain = self.chains['D8']
+        _, red, green = chain.beads['B3']
+        path = 'internal/ledger/ledger.go'
+        code = edit(chain.repo.read(green, path).decode(), COMMIT_ROLLS_BACK, COMMIT_SAYS_NOTHING)
+        self.refused(self.judge('green', chain.repo.commit([red], {path: code.encode()}), chain=chain, bead='B3'),
+                     'green:test:TestCommitBlock', '^failed: TestCommitBlock$')
+
     def test_totals_planned_as_an_empty_struct_must_be_a_struct(self):
         # D7 plans type Totals struct{}, and its third bead uses the type. Every version here passes the accepted test.
         chain = self.chains['D7']
@@ -2029,7 +2072,7 @@ class Stockroom(JudgeCase):
                 self.assertEqual([status for status, _, _ in before], [0] + 31 * [2] + 5 * [0] + [3] + 6 * [0])
 
     def test_every_dev_reference_declares_what_its_plan_says(self):
-        # The part of green:produces that a later bead's pack relies on. Only D1 and D7 have a judged chain here.
+        # The part of green:produces that a later bead's pack relies on. Only D1, D7 and D8 have a judged chain here.
         missing = {}
         for task in sorted(path.parent.name for path in DEV.glob('*/reference.patch')):
             seed = [path for path in [DEV / task / 'seed.patch'] if path.exists()]

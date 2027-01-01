@@ -1,0 +1,125 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "264819ce9d6a224b65c08bcadaab92226e0b4052b08fb3da1ea71eff8f7f2176",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The ledger remembers which lots were received, not how much of each is left."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "Events carry a lot that must have been received",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/query/find.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/event/lot_test.go",
+        "internal/cli/lot_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "RECV lines with the lots 7, ABCDEF123456, ABCDEF1234567, l7 and L-7; ADJUST and HOLD lines with lot=L7",
+          "expect": "the first two are events; the next three get bad lot; the last two get attribute \"lot\" not allowed for their kind"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "RECV AB-123 40 W1 lot=L7, then SHIP AB-123 99 W1 lot=L9, SHIP CD-456 1 W1 lot=L7 and SHIP AB-123 99 W1 lot=L7",
+          "expect": "unknown lot \"L9\" for AB-123, unknown lot \"L7\" for CD-456, then insufficient stock"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3",
+            "R4"
+          ],
+          "given": "a RECV with lot=L1 that is rejected for overflow, then events that name L1",
+          "expect": "unknown lot \"L1\" for AB-123"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R5"
+          ],
+          "given": "two RECV, a MOVE and a SHIP with lots and a SHIP without; find --count lot=L7, lot~L and lot=L9",
+          "expect": "3, 4 and 0"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the same log; balance",
+          "expect": "the same rows as without the lots"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestLotsInFindAndBalance"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "attrKinds",
+            "parseAttrs"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Ledger",
+            "Ledger.Apply",
+            "Ledger.receive",
+            "Ledger.remove",
+            "Ledger.move"
+          ]
+        },
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "textFields"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "Positions are one SKU in one warehouse"
+      ],
+      "traps": []
+    }
+  ]
+}

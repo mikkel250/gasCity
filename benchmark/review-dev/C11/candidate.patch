@@ -1,0 +1,182 @@
+diff --git a/internal/cli/scrap_report_test.go b/internal/cli/scrap_report_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..3375dea83510dbb864a290c60c380bd7171228db53a5b607550b6ea74569c7a6
+--- /dev/null
++++ b/internal/cli/scrap_report_test.go
+@@ -0,0 +1,25 @@
++package cli
++
++import "testing"
++
++func TestReportWithScrap(t *testing.T) {
++	stdout, stderr, status := run(scrapLog, "report")
++	want := "2026-03-01 AB-123 received=40 shipped=0 adjusted=-2 moved=0 notes=\"water damage; recount; dropped\"\n" +
++		"2026-03-02 AB-123 received=0 shipped=0 adjusted=-1 moved=0 ref=rma-2 notes=dropped\n" +
++		"2026-03-02 AB-123 received=0 shipped=2 adjusted=0 moved=0 ref=so-1\n"
++	if stdout != want || stderr != "" || status != 0 {
++		t.Errorf("status %d, stderr %q, stdout\n%s\nwant\n%s", status, stderr, stdout, want)
++	}
++}
++
++func TestScrapNetsAgainstAdjustments(t *testing.T) {
++	log := `2026-03-01T10:00:00Z ADJUST AB-123 +5 W1 ref=c-1
++2026-03-01T11:00:00Z SCRAP AB-123 5 W1 ref=c-1 note=expired
++2026-03-01T12:00:00Z RECV AB-123 2 W1 ref=c-1
++`
++	stdout, stderr, status := run(log, "report", "--format", "csv")
++	want := "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,c-1,2,0,0,0,expired\n"
++	if stdout != want || stderr != "" || status != 0 {
++		t.Errorf("status %d, stderr %q, stdout\n%s\nwant\n%s", status, stderr, stdout, want)
++	}
++}
+diff --git a/internal/cli/scrap_test.go b/internal/cli/scrap_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..3fe29f44079fbf62bc21507b066749dd1f3c74957883c10222529b84866c28c1
+--- /dev/null
++++ b/internal/cli/scrap_test.go
+@@ -0,0 +1,68 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const scrapLog = `2026-03-01T10:00:00Z RECV AB-123 40 W1
++2026-03-01T11:00:00Z SCRAP AB-123 3 W1 note="water damage"
++2026-03-01T12:00:00Z ADJUST AB-123 +5 W1 note=recount
++2026-03-01T13:00:00Z SCRAP AB-123 4 W1 note=dropped
++2026-03-02T09:00:00Z SCRAP AB-123 1 W1 ref=rma-2 note=dropped
++2026-03-02T10:00:00Z SHIP AB-123 2 W1 ref=so-1
++`
++
++func TestScrapTakesStock(t *testing.T) {
++	for args, want := range map[string]string{
++		"check":   "applied=6 diagnostics=0\n",
++		"balance": "AB-123 W1 35 0 35\n",
++		"history AB-123": "2026-03-01T10:00:00Z RECV W1 +40 40 0\n" +
++			"2026-03-01T11:00:00Z SCRAP W1 -3 37 0\n" +
++			"2026-03-01T12:00:00Z ADJUST W1 +5 42 0\n" +
++			"2026-03-01T13:00:00Z SCRAP W1 -4 38 0\n" +
++			"2026-03-02T09:00:00Z SCRAP W1 -1 37 0\n" +
++			"2026-03-02T10:00:00Z SHIP W1 -2 35 0\n",
++		"find kind=SCRAP qty>1": "2: 2026-03-01T11:00:00Z SCRAP AB-123 3 W1 note=\"water damage\"\n" +
++			"4: 2026-03-01T13:00:00Z SCRAP AB-123 4 W1 note=dropped\n",
++	} {
++		stdout, stderr, status := run(scrapLog, strings.Fields(args)...)
++		if stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", args, status, stderr, stdout, want)
++		}
++	}
++}
++
++func TestScrapDiagnostics(t *testing.T) {
++	for line, want := range map[string]string{
++		"SCRAP AB-123 36 W1 note=x":      "insufficient stock: AB-123 at W1 has 35 available, need 36",
++		"SCRAP AB-123 1 W2 note=x":       "insufficient stock: AB-123 at W2 has 0 available, need 1",
++		"SCRAP AB-123 2 W1":              `missing attribute "note"`,
++		"SCRAP AB-123 2 W1 ref=rma-2":    `missing attribute "note"`,
++		"SCRAP AB-123 -2 W1 note=x":      `bad quantity "-2"`,
++		"SCRAP AB-123 0 W1 note=x":       `bad quantity "0"`,
++		"SCRAP AB-123 +2 W1 note=x":      `bad quantity "+2"`,
++		"SCRAP AB-123 2 W1 note=":        `bad attribute "note="`,
++		"scrap AB-123 2 W1 note=x":       `unknown kind "scrap"`,
++		"SCRAP AB-123 2 W1>W2 note=x":    `bad location "W1>W2"`,
++		"SCRAP AB-123 2 W1 note=x id=h1": `attribute "id" not allowed for SCRAP`,
++	} {
++		stdout, stderr, status := run(scrapLog+"2026-03-02T11:00:00Z "+line+"\n", "balance")
++		if stdout != "AB-123 W1 35 0 35\n" || stderr != "line 7: "+want+"\n" || status != 1 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", line, status, stdout, stderr, want)
++		}
++	}
++}
++
++// Held stock cannot be scrapped, as it cannot be shipped.
++func TestScrapLeavesHeldStock(t *testing.T) {
++	log := scrapLog + "2026-03-02T11:00:00Z HOLD AB-123 30 W1 id=h1\n"
++	for line, want := range map[string]string{
++		"SCRAP AB-123 5 W1 note=x\n": "",
++		"SCRAP AB-123 6 W1 note=x\n": "line 8: insufficient stock: AB-123 at W1 has 5 available, need 6\n",
++	} {
++		if _, stderr, _ := run(log+"2026-03-02T12:00:00Z "+line, "check"); stderr != want {
++			t.Errorf("%s: stderr %q, want %q", line, stderr, want)
++		}
++	}
++}
+diff --git a/internal/event/event.go b/internal/event/event.go
+index 21f0cbf4b802ba27e6a668106529ccbd9670d37e65b9c7b41cc74820f60d30de..9bda945132c4fe08a8ded11c7b0b9e5facc24b5b309a832e99b89b8b38e1bba4 100644
+--- a/internal/event/event.go
++++ b/internal/event/event.go
+@@ -16,9 +16,11 @@ const (
+ 	Adjust
+ 	Hold
+ 	Release
++	// Scrap is stock that is thrown away.
++	Scrap
+ )
+ 
+-var kindNames = [...]string{"RECV", "SHIP", "MOVE", "ADJUST", "HOLD", "RELEASE"}
++var kindNames = [...]string{"RECV", "SHIP", "MOVE", "ADJUST", "HOLD", "RELEASE", "SCRAP"}
+ 
+ func (k Kind) String() string { return kindNames[k] }
+ 
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index a1e51e1785a9325883ba04978a39dfbe542485412a0285820798394caaf0d363..fa042d2b5108361bd75fbf3522b74bd391da9a09040739d48fd08e2a672d5d16 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -25,6 +25,7 @@ var attrKinds = map[string][]Kind{
+ var requiredAttrs = map[Kind][]string{
+ 	Hold:    {"id"},
+ 	Release: {"id"},
++	Scrap:   {"note"}, // why the stock was written off
+ }
+ 
+ // ParseAll reads a whole log. It returns the valid events and one diagnostic
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index c86cc4b2ef28efc263832fe0d65768e80f0270a7f3a4131a0b7cbd31a58f2a3d..e8aded71ef3aab348b4e8a38d318065fc6923fc809d03f4240b4e38f7cc42e7c 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -76,7 +76,8 @@ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
+ 	switch ev.Kind {
+ 	case event.Recv:
+ 		diag = l.receive(ev, ev.Qty)
+-	case event.Ship:
++	case event.Ship, event.Scrap:
++		// Scrapped stock leaves like shipped stock. Only the report tells them apart.
+ 		diag = l.remove(ev, ev.Qty)
+ 	case event.Adjust:
+ 		if ev.Qty > 0 {
+diff --git a/internal/query/report.go b/internal/query/report.go
+index 657d53412aedb9dd6632ad9e4ab3ae06bbda2386c11258a6117945512c03cb55..0e19f69cbfea7e39dfd06487bf91953198f8071cbcae7bb32a965bc268449b81 100644
+--- a/internal/query/report.go
++++ b/internal/query/report.go
+@@ -15,7 +15,7 @@ type ReportRow struct {
+ 	Ref      string // empty when the events carry no ref attribute
+ 	Received *big.Int
+ 	Shipped  *big.Int
+-	Adjusted *big.Int // signed net of ADJUST events
++	Adjusted *big.Int // signed net of ADJUST events, less SCRAP
+ 	Moved    *big.Int
+ 	Notes    []string // distinct note values, in order of first appearance
+ }
+@@ -24,8 +24,8 @@ type reportKey struct {
+ 	period, sku, ref string
+ }
+ 
+-// Report groups RECV, SHIP, ADJUST and MOVE events by day, SKU and ref.
+-// HOLD and RELEASE do not move stock and are left out. Rows are sorted by
++// Report groups RECV, SHIP, ADJUST, MOVE and SCRAP events by day, SKU and
++// ref. HOLD and RELEASE do not move stock and are left out. Rows are sorted by
+ // period, then SKU, then ref, with the empty ref first.
+ func Report(events []event.Event) []ReportRow {
+ 	index := map[reportKey]*ReportRow{}
+@@ -51,6 +51,9 @@ func Report(events []event.Event) []ReportRow {
+ 			row.Shipped.Add(row.Shipped, qty)
+ 		case event.Adjust:
+ 			row.Adjusted.Add(row.Adjusted, qty)
++		case event.Scrap:
++			// The quantity is written without a sign, as for SHIP.
++			row.Adjusted.Sub(row.Adjusted, qty)
+ 		case event.Move:
+ 			row.Moved.Add(row.Moved, qty)
+ 		}

@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C07",
+ "kind": "defect",
+ "category": "boundary-value",
+ "requirement": "R1",
+ "proof": "from-midnight",
+ "planted": [
+  {
+   "path": "internal/query/history.go",
+   "first": 22,
+   "last": 22
+  }
+ ]
+}

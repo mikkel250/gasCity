@@ -1,0 +1,13 @@
+diff --git a/internal/query/history.go b/internal/query/history.go
+index d48a28d32690ab64cb780f26520c93c9fe462812a06825bf06e1feeab33b047d..1d68b74a5374861fe26f3039854438b646710048ba9a46a8abb1b0516e604810 100644
+--- a/internal/query/history.go
++++ b/internal/query/history.go
+@@ -19,7 +19,7 @@ func History(journal []ledger.Entry, sku string) []ledger.Entry {
+ func Between(entries []ledger.Entry, first, last string) []ledger.Entry {
+ 	var kept []ledger.Entry
+ 	for _, entry := range entries {
+-		if first != "" && entry.Stamp <= first+"T00:00:00Z" {
++		if first != "" && entry.Stamp < first+"T00:00:00Z" {
+ 			continue
+ 		}
+ 		if last != "" && entry.Stamp > last+"T23:59:59Z" {

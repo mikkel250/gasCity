@@ -1,0 +1,157 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "e8bd8c0f76f48d864340dff69b1e0ec7e5b536cc6a71ca90256a550ffc3be119",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "A count goes through the checks for stock that arrives or leaves."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "COUNT lines set on-hand stock",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/event.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/count_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R4"
+          ],
+          "given": "RECV AB-123 40 W1, HOLD AB-123 5 W1 id=h1, then COUNT AB-123 38 W1, 41 W1, 41 W1 and COUNT AB-123 7 W2",
+          "expect": "on-hand stock 41 at W1 with 5 held and 7 at W2; the journal has the changes -2, 3, 0 and 7"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "lines with COUNT AB-123 and the quantities 0, 05, -1 and 00, and RECV AB-123 0 W1",
+          "expect": "the first is an event with quantity 0; the others get bad quantity with the field quoted"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the RECV and HOLD above, then COUNT AB-123 5 W1",
+          "expect": "on-hand stock 5, all of it held; a count below the held stock is not applied"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCountSetsOnHandStock"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/event/event.go",
+          "symbols": [
+            "Kind",
+            "kindNames",
+            "Event"
+          ]
+        },
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "parseQuantity",
+            "ParseCount"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Ledger.Apply",
+            "Ledger.receive",
+            "Ledger.remove",
+            "Ledger.record"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply",
+            "row"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "find selects COUNT events and report leaves them out",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/query/report.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/count_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R5"
+          ],
+          "given": "a COUNT with ref=c-1 and a RECV on the same day; the query kind=COUNT qty=12 ref=c-1, and the report",
+          "expect": "the query matches the COUNT; the report has one row, for the RECV"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCountInFindAndReport"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/query/report.go",
+          "symbols": [
+            "Report"
+          ]
+        },
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "Parse",
+            "Find"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    }
+  ]
+}

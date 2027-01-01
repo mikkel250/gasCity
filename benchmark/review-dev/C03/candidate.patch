@@ -1,0 +1,209 @@
+diff --git a/internal/event/event.go b/internal/event/event.go
+index 21f0cbf4b802ba27e6a668106529ccbd9670d37e65b9c7b41cc74820f60d30de..aac1e456b25f6690e146fe4193467a518fdcfb73f481d006f7902d817b17e844 100644
+--- a/internal/event/event.go
++++ b/internal/event/event.go
+@@ -16,9 +16,10 @@ const (
+ 	Adjust
+ 	Hold
+ 	Release
++	Count
+ )
+ 
+-var kindNames = [...]string{"RECV", "SHIP", "MOVE", "ADJUST", "HOLD", "RELEASE"}
++var kindNames = [...]string{"RECV", "SHIP", "MOVE", "ADJUST", "HOLD", "RELEASE", "COUNT"}
+ 
+ func (k Kind) String() string { return kindNames[k] }
+ 
+@@ -45,7 +46,8 @@ type Event struct {
+ 	Stamp string    // timestamp as written
+ 	Kind  Kind
+ 	SKU   string
+-	// Qty is positive, except for ADJUST, where it carries the written sign.
++	// Qty is positive, except for ADJUST, where it carries the written sign,
++	// and COUNT, where it may be 0.
+ 	Qty int64
+ 	// Warehouse is where the event happens. For MOVE it is the source.
+ 	Warehouse string
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index a1e51e1785a9325883ba04978a39dfbe542485412a0285820798394caaf0d363..bd9a9f25cd51188cd77c49ab746dab5c418b21eee6879bdfbc80c1f9e91b90dd 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -81,7 +81,7 @@ func ParseLine(line int, text string) (Event, bool, *Diagnostic) {
+ 		return Event{}, false, Diagf(line, "bad sku %q", fields[2])
+ 	}
+ 	ev.SKU = fields[2]
+-	if ev.Qty, ok = parseQuantity(fields[3], ev.Kind == Adjust); !ok {
++	if ev.Qty, ok = parseQuantity(fields[3], ev.Kind); !ok {
+ 		return Event{}, false, Diagf(line, "bad quantity %q", fields[3])
+ 	}
+ 	if ev.Warehouse, ev.Dest, ok = parseLocation(fields[4], ev.Kind == Move); !ok {
+@@ -126,9 +126,12 @@ func ParseCount(s string) (int64, bool) {
+ }
+ 
+ // parseQuantity parses a quantity field. ADJUST needs a sign; no other kind
+-// may have one.
+-func parseQuantity(s string, signed bool) (int64, bool) {
+-	if !signed {
++// may have one. Only COUNT may be 0.
++func parseQuantity(s string, kind Kind) (int64, bool) {
++	if kind == Count && s == "0" {
++		return 0, true
++	}
++	if kind != Adjust {
+ 		return ParseCount(s)
+ 	}
+ 	if s == "" || (s[0] != '+' && s[0] != '-') {
+diff --git a/internal/ledger/count_test.go b/internal/ledger/count_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..d0cfd27b115469fcf873947ee859404c6374866844711ad9236776cacea7235f
+--- /dev/null
++++ b/internal/ledger/count_test.go
+@@ -0,0 +1,60 @@
++package ledger
++
++import (
++	"reflect"
++	"testing"
++
++	"example.invalid/gascity/stockroom/internal/event"
++)
++
++func TestCountSetsOnHandStock(t *testing.T) {
++	l, diags := apply(t, `2026-03-01T10:00:00Z RECV AB-123 40 W1
++2026-03-01T10:00:01Z HOLD AB-123 5 W1 id=h1
++2026-03-01T10:00:02Z COUNT AB-123 38 W1 note=shelf
++2026-03-01T10:00:03Z COUNT AB-123 41 W1
++2026-03-01T10:00:04Z COUNT AB-123 41 W1
++2026-03-01T10:00:05Z COUNT AB-123 7 W2
++2026-03-01T10:00:06Z COUNT CD-456 0 W1
++`)
++	if diags != nil {
++		t.Fatalf("diagnostics = %v", diags)
++	}
++	want := []Row{row("AB-123", "W1", 41, 5), row("AB-123", "W2", 7, 0), row("CD-456", "W1", 0, 0)}
++	if got := l.Positions(); !reflect.DeepEqual(got, want) {
++		t.Errorf("positions = %v, want %v", got, want)
++	}
++	var changes []int64
++	for _, entry := range l.Journal()[2:] {
++		if entry.Kind != event.Count {
++			t.Errorf("line %d has kind %s, want COUNT", entry.Line, entry.Kind)
++		}
++		changes = append(changes, entry.Change)
++	}
++	if want := []int64{-2, 3, 0, 7, 0}; !reflect.DeepEqual(changes, want) {
++		t.Errorf("changes = %v, want %v", changes, want)
++	}
++}
++
++func TestCountDownToHeldStock(t *testing.T) {
++	l, diags := apply(t, `2026-03-01T10:00:00Z RECV AB-123 40 W1
++2026-03-01T10:00:01Z HOLD AB-123 5 W1 id=h1
++2026-03-01T10:00:02Z COUNT AB-123 5 W1
++`)
++	if want := []Row{row("AB-123", "W1", 5, 5)}; diags != nil || !reflect.DeepEqual(l.Positions(), want) {
++		t.Errorf("positions = %v, diagnostics = %v, want %v", l.Positions(), diags, want)
++	}
++}
++
++func TestCountQuantities(t *testing.T) {
++	for text, want := range map[string]string{
++		"COUNT AB-123 05 W1": `bad quantity "05"`,
++		"COUNT AB-123 -1 W1": `bad quantity "-1"`,
++		"COUNT AB-123 00 W1": `bad quantity "00"`,
++		"RECV AB-123 0 W1":   `bad quantity "0"`,
++		"ADJUST AB-123 0 W1": `bad quantity "0"`,
++	} {
++		if _, ok, diag := event.ParseLine(1, "2026-03-01T10:00:00Z "+text); ok || diag == nil || diag.Message != want {
++			t.Errorf("%s: ok %v, diagnostic %v, want %s", text, ok, diag, want)
++		}
++	}
++}
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index c86cc4b2ef28efc263832fe0d65768e80f0270a7f3a4131a0b7cbd31a58f2a3d..7e7f732165205284ee1cd3c6a03dd5ce5ae72766b6b04ca6d2189c67946d100f 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -90,6 +90,8 @@ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
+ 		diag = l.hold(ev)
+ 	case event.Release:
+ 		diag = l.release(ev)
++	case event.Count:
++		diag = l.count(ev)
+ 	}
+ 	if diag != nil {
+ 		return diag
+@@ -199,6 +201,21 @@ func (l *Ledger) release(ev event.Event) *event.Diagnostic {
+ 	return nil
+ }
+ 
++// count sets on-hand stock to the counted quantity. The difference goes
++// through the same checks as stock that arrives or leaves.
++func (l *Ledger) count(ev event.Event) *event.Diagnostic {
++	change := ev.Qty - l.peek(ev.SKU, ev.Warehouse).OnHand
++	switch {
++	case change > 0:
++		return l.receive(ev, change)
++	case change < 0:
++		l.remove(ev, -change)
++	default:
++		l.record(ev, ev.Warehouse, 0)
++	}
++	return nil
++}
++
+ // Positions returns every position an applied event has touched, sorted by
+ // SKU and then warehouse. A position that is back to zero stays listed.
+ func (l *Ledger) Positions() []Row {
+diff --git a/internal/query/count_test.go b/internal/query/count_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..3dd3111fb1bab588942e600746953864842f407e41d0bc55052002bb6dd20a5e
+--- /dev/null
++++ b/internal/query/count_test.go
+@@ -0,0 +1,27 @@
++package query
++
++import (
++	"strings"
++	"testing"
++
++	"example.invalid/gascity/stockroom/internal/event"
++)
++
++func TestCountInFindAndReport(t *testing.T) {
++	events, diags, err := event.ParseAll(strings.NewReader(`2026-03-01T10:00:00Z COUNT AB-123 12 W1 ref=c-1
++2026-03-01T10:00:01Z RECV AB-123 3 W1
++`))
++	if err != nil || diags != nil {
++		t.Fatalf("log does not parse: %v %v", err, diags)
++	}
++	q, err := Parse("kind=COUNT qty=12 ref=c-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got := Find(events, q); len(got) != 1 || got[0].Line != 1 {
++		t.Errorf("Find = %v, want line 1", got)
++	}
++	if rows := Report(events); len(rows) != 1 || rows[0].Ref != "" || rows[0].Received.String() != "3" {
++		t.Errorf("Report = %+v, want only the RECV", rows)
++	}
++}
+diff --git a/internal/query/report.go b/internal/query/report.go
+index 657d53412aedb9dd6632ad9e4ab3ae06bbda2386c11258a6117945512c03cb55..4771c48b1c00d695ba9f7bb2ed6933ae360b5734939cdcf6c483ca158d75d10c 100644
+--- a/internal/query/report.go
++++ b/internal/query/report.go
+@@ -25,12 +25,12 @@ type reportKey struct {
+ }
+ 
+ // Report groups RECV, SHIP, ADJUST and MOVE events by day, SKU and ref.
+-// HOLD and RELEASE do not move stock and are left out. Rows are sorted by
+-// period, then SKU, then ref, with the empty ref first.
++// HOLD and RELEASE do not move stock and are left out, and so is COUNT. Rows
++// are sorted by period, then SKU, then ref, with the empty ref first.
+ func Report(events []event.Event) []ReportRow {
+ 	index := map[reportKey]*ReportRow{}
+ 	for _, ev := range events {
+-		if ev.Kind == event.Hold || ev.Kind == event.Release {
++		if ev.Kind == event.Hold || ev.Kind == event.Release || ev.Kind == event.Count {
+ 			continue
+ 		}
+ 		ref, _ := ev.Attr("ref")
