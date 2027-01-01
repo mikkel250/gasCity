@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Run an approved stockroom spec through planning, one fresh batch and host lineage."""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from infra.operator import batch_steps as batch  # noqa: E402
+
+ROOT = Path.home() / '.local/state/gascity/factory-runs'
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Run:
+    def __init__(self, path, data):
+        self.path, self.data = path, data
+        self.tries = data['tries']
+
+    def save(self):
+        temp = self.path / '.run.tmp'
+        temp.write_text(json.dumps(self.data, indent=2) + '\n')
+        temp.replace(self.path / 'run.json')
+
+    def latest(self, name):
+        return next(t for t in reversed(self.tries) if t['step'] == name)
+
+    def file(self, step, name):
+        record = self.latest(step)
+        path = self.path / record['directory'] / name
+        if not path.is_file() or batch.digest(path) != record['hashes'].get(name):
+            raise batch.Stop(f'changed {path}')
+        return path
+
+    def finish(self, record, outcome, reason):
+        directory = self.path / record['directory']
+        hashes = {str(f.relative_to(directory)): batch.digest(f) for f in directory.rglob('*') if f.is_file()}
+        record.update(end=now(), outcome=outcome, reason=reason, hashes=hashes)
+        self.save()
+
+    def attempt(self, name, number, work):
+        self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
+                            outcome='running', reason=None, hashes={}, profile=batch.PROFILE, requested_model=batch.MODEL,
+                            model_reason='only approved profile with quota')
+        self.out = self.path / self.current['directory']
+        self.tries.append(self.current)
+        self.save()
+        print(f'{name}: {self.out}', flush=True)
+        try:
+            self.out.mkdir()
+            work(self)
+        except batch.Stop as exc:
+            self.finish(self.current, 'fail', str(exc))
+        except (batch.NoResult, KeyboardInterrupt, OSError, subprocess.SubprocessError) as exc:
+            self.finish(self.current, 'no_result', str(exc) or 'interrupted')
+        else:
+            self.finish(self.current, 'pass', None)
+
+    def stopped(self, record, reason):
+        print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
+        batch.stop(record.get('project'))
+        return 1
+
+    def run(self, steps):
+        if self.tries:
+            last = self.tries[-1]
+            if last['outcome'] == 'fail':
+                return self.stopped(last, last['reason'])
+            if last['outcome'] == 'running':
+                self.finish(last, 'no_result', 'interrupted')
+            if last['outcome'] == 'no_result':
+                batch.contain(last)
+            # A wait can read the original workflow again only in its original container incarnation.
+            if last.get('waiting_for') or last.get('launched_at'):
+                launch = self.latest(last.get('waiting_for', last['step']))
+                if launch['outcome'] == 'pass' and batch.running_since(launch['project']) != launch['launched_at']:
+                    batch.stop(launch['project'])
+                    launch.update(outcome='no_result', reason='container restarted')
+                    self.save()
+        for name, work in steps:
+            prior = [t for t in self.tries if t['step'] == name]
+            if prior and prior[-1]['outcome'] == 'pass':
+                continue
+            if len(prior) >= 2:
+                return self.stopped(prior[-1], 'needs_person: ' + prior[-1]['reason'])
+            self.attempt(name, len(prior) + 1, work)
+            if self.current['outcome'] != 'pass':
+                reason = self.current['reason']
+                if prior and self.current['outcome'] == 'no_result':
+                    reason = 'needs_person: ' + reason
+                return self.stopped(self.current, reason)
+        return 0
+
+
+def new(args):
+    path = ROOT / uuid.uuid4().hex[:16]
+    path.mkdir()
+    # Candidate imports will have their own inputs and enter at lineage instead of seed.
+    spec = path / 'spec.md'
+    spec.write_bytes(args.spec.read_bytes())
+    run = Run(path, dict(repo=str(args.repo.resolve()), base=args.base, spec_sha256=batch.digest(spec), tries=[]))
+    run.save()
+    return run
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest='command', required=True)
+    start = commands.add_parser('new')
+    start.add_argument('--spec', type=Path, required=True)
+    start.add_argument('--repo', type=Path, required=True)
+    start.add_argument('--base', required=True, type=batch.runner.pattern(batch.runner.COMMIT, 'a full commit SHA'))
+    commands.add_parser('resume').add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
+    args = parser.parse_args()
+    os.umask(0o077)
+    os.environ['DOCKER_CONTEXT'] = batch.CONTEXT
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / 'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.exit(1, 'another factory-run is active\n')
+        if args.command == 'new':
+            run = new(args)
+        else:
+            path = ROOT / args.id
+            run = Run(path, json.loads((path / 'run.json').read_bytes()))
+        print(f'Run {run.path.name}: {run.path}', flush=True)
+        steps = [('seed', batch.seed), ('plan', batch.plan), *batch.steps('seed', 'plan')]
+        return run.run(steps)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, batch.NoResult, subprocess.SubprocessError) as exc:
+        sys.exit(f'factory-run: {exc}; see {ROOT}')
