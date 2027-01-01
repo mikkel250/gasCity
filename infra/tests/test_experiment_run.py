@@ -704,6 +704,8 @@ class Pauses(Case):
         self.scenario(outcome='fail')
         self.run_loop(program.PAUSED, says='closed as fail')
         self.settle('blocked', status=program.REFUSED)
+        self.assertNotIn('decision', self.record())
+        self.assertIn('blocked', self.record()['notes'][-1]['what'])
         self.settle('gates_passed', status=program.REFUSED)
         self.nothing_recorded()
         self.settle('capped')
@@ -1101,6 +1103,67 @@ result = state['oracle']"""))
         self.assertEqual((scorer.returncode, out), (3, b''), errors)
         self.settle('gates_passed', status=program.REFUSED, says='inputs')
         self.nothing_recorded()
+
+    def test_infra_decision_refuses_reconciliation_before_ledger_write(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED)
+        sha = self.record()['oracle_infra_sha256']
+        with patch.object(program.Loop, 'record_run', side_effect=Killed), self.assertRaises(Killed):
+            self.settle('infra', '--cause', 'oracle')
+        self.write(oracle='pass')
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='decision')
+        self.assertEqual(self.record()['oracle_infra_sha256'], sha)
+        self.settle('infra', '--cause', 'oracle')
+        self.assertEqual(self.events('run')[0]['data']['receipt_sha256'], sha)
+
+    def test_a_newer_direct_score_invalidates_old_infra(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED)
+        self.write(oracle='pass')
+        loop = program.Loop(self.state)
+        loop.benchmark('score', self.record()['run'], '--reconcile', 'direct retry')
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='no infra receipt')
+        self.assertNotIn('decision', self.record())
+        self.nothing_recorded()
+
+    def test_no_result_without_registered_inputs_enters_the_run_or_reveal(self):
+        with patch.object(program.Loop, 'collect', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        loop = program.Loop(self.state)
+        record = self.record()
+        directory = loop.run_directory(record)
+        _, receipt, _ = loop.benchmark('collect', record['run'], '--end', 'gates_passed')
+        with patch.object(loop, 'benchmark', return_value=(0, {**receipt, 'inputs_sha256': None}, b'')):
+            with self.assertRaisesRegex(program.Refuse, 'frozen input'):
+                loop.collect(record, 'gates_passed')
+        loop.collect(record, 'gates_passed')
+        path = directory / 'receipt.json'
+        saved = path.read_bytes()
+        bad = json.loads(saved)
+        del bad['inputs_sha256']
+        path.write_text(json.dumps(bad))
+        with patch.object(loop, 'benchmark') as benchmark, self.assertRaisesRegex(program.Refuse, 'frozen input'):
+            loop.score(record)
+        benchmark.assert_not_called()
+        path.write_bytes(saved)
+        loop.score(record)
+        with patch.object(loop, 'check_score'):
+            path.write_text(json.dumps(bad))
+            fake = {**record, 'receipt_sha256': program.digest(path.read_bytes())}
+            with self.assertRaisesRegex(program.Refuse, 'frozen input'):
+                loop.run_event(fake, loop.analyze()['next'], {'status': 'ok'})
+        path.write_bytes(saved)
+        with redirect_stdout(StringIO()):
+            loop.finish(record, {'status': 'ok'})
+        reveal = {'slot': 1, 'candidate_sha': bad['candidate']}
+        with patch.object(loop, 'benchmark', return_value=(0, {'oracle': 'pass', 'run': record['run']}, b'')):
+            with self.assertRaisesRegex(program.Refuse, 'frozen input'):
+                loop.record_oracle(reveal)
+        path.write_text(json.dumps(bad))
+        with patch.object(loop, 'benchmark') as benchmark, self.assertRaisesRegex(program.Refuse, 'frozen input'):
+            loop.record_oracle(reveal)
+        benchmark.assert_not_called()
+        self.assertEqual(self.events('oracle'), [])
 
     def test_reconcile_after_recorded_oracle_exclusion_only_finishes(self):
         self.write(oracle='infra')
@@ -1908,6 +1971,8 @@ class Audit(unittest.TestCase):
                           ('outside', ('Shell', {'command': 'git -C ../../pilot status',
                                                 'working_directory': '/factory/pilot-runs/run-A/w'})),
                           ('outside', ('Shell', {'command': 'cat ~/secrets'})),
+                          ('outside', ('Shell', {'command': 'cat //etc/hosts'})),
+                          ('outside', ('Shell', {'command': 'git -C/factory/pilot status'})),
                           ('outside', ('Shell', {'command': "python - <<PY\nopen('/etc/hosts')\nPY"})),
                           ('outside', ('Shell', {'command': 'unknown $(oops && cat /factory'})),
                           ('outside', ('Shell', {'command': 'x=local/../../other; echo ok'})),
@@ -1960,7 +2025,10 @@ class Audit(unittest.TestCase):
         idle = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'ls'}})
         self.assertEqual(gaps({'a': covered, 'b': idle}), ['b matches no launch'])
         self.assertEqual(gaps({'a': covered + line({'type': 'image'})}), ['a:2 holds an unknown kind of entry: image'])
+        self.assertEqual(self.findings(('Shell', {}))['incomplete'], ['t.jsonl:1 has no command text'])
         self.assertEqual(gaps({'a': covered + b'not json\n'}), ['a:2 cannot be read'])
+        self.assertEqual(gaps({'a': covered + b'{"role":"user","role":"assistant","message":{"content":[]}}'}),
+                         ['a:2 cannot be read'])
         self.assertEqual(gaps({'a': covered + b'{"role":"assistant"}\n'}), ['a:2 cannot be read'])
         self.assertEqual(gaps({'a': covered + b'{"type":"unknown"}\n'}), ['a:2 cannot be read'])
         self.assertEqual(gaps({'a': covered + b'{"type":"turn_ended","status":"success"}\n'}), [])

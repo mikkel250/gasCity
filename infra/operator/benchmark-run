@@ -680,17 +680,21 @@ class Run:
         self.receipt = self.directory / 'receipt.json'
         self.stop_marker = state / 'stopped' / f'{self.approval["project"]}.json'
 
-    def inputs(self):
+    def inputs(self, suite=None):
         """Measure the checkout, not a caller's assertion. File identity also guards an unfinished try."""
         host = freeze.host_files(ROOT)
         paths = {ROOT / name for name in host}
-        paths.update((ROOT / 'infra/pilot-telemetry').glob('*.py'))
+        paths.update(ROOT / 'infra/pilot-telemetry' / name for name in
+                     ('batch.py', 'experiment_contract.py', 'experiment.py', 'experiment_rules.py'))
         paths.update(self.task_dir / name for name in TASK_FILES)
         units = self.approval.get('units')
         if units is not None:
             require(freeze.contract.units_sha256(units) == self.approval.get('units_sha256') and self.task['dev']
                     and self.task['task'] in {unit['id'] for unit in units}, 'inputs')
             paths.update(ROOT / name for name in freeze.task_files(units, ('task.json', 'spec.md', 'plan.json')))
+        if suite is not None:
+            require(suite.is_file() and file_sha256(suite) == self.task['suite_sha256'], 'suite')
+            paths.add(suite)
         stamp = freeze.input_stamp(paths)
         check_task_files(self.task_dir, self.task)
         if units is None:  # Standalone benchmark: no registration and no claim about a frozen task set.
@@ -1119,9 +1123,11 @@ class Oracle:
         start = self.path(number, 'inputs.json')
         require(start.is_file(), 'inputs')
         inputs = parse(start.read_bytes())
-        if inputs != self.run.inputs():
+        try:
+            require(inputs == self.run.inputs(self.suite()), 'inputs')
+        except Exception:
             save(start, text_of({'invalid': True}), replace=True)
-            raise Refused('inputs')
+            raise
         exited = self.path(number, 'exit')
         status = int(exited.read_text()) if exited.exists() else None  # None if this command was killed.
         try:
@@ -1141,15 +1147,17 @@ class Oracle:
         save(self.path(number), text_of(verdict))
         return verdict
 
-    def ask(self, number):
-        task, context = self.run.task, self.run.approval['context']
+    def suite(self):
         # The oracle takes a dev suite only from its own checkout.
+        task = self.run.task
         package = bench.DEV / task['task'] if task['dev'] else Path(
             (self.run.task_dir / 'source.txt').read_text().removesuffix('\n'))
-        suite = package / 'suite.json'
-        require(suite.is_file() and file_sha256(suite) == task['suite_sha256'], 'suite')
+        return package / 'suite.json'
+
+    def ask(self, number):
+        task, context, suite = self.run.task, self.run.approval['context'], self.suite()
         # With no N.out the oracle never started; only then can its start measurement be replaced.
-        save(self.path(number, 'inputs.json'), text_of(self.run.inputs()), replace=True)
+        save(self.path(number, 'inputs.json'), text_of(self.run.inputs(suite)), replace=True)
         status = run_tool(self.path(number, 'out'), sys.executable, '-I', ORACLE, 'score',
                           *(['--reveal', 'dev'] if task['dev'] else []), '--suite-sha256', task['suite_sha256'],
                           self.bundle, suite, task['base'], self.candidate, context=context, keep_errors=False)
@@ -1180,14 +1188,14 @@ def score(args):
     oracle = Oracle(run, receipt, cached=args.cached)
     number = last_number(oracle.directory, '', '.out')
     if args.cached:
-        number = max(number, last_number(oracle.directory, '', '.inputs.json'))
+        number = max(number, last_number(oracle.directory, '', '.inputs.json'), last_number(oracle.directory, '', '.json'))
     verdict = oracle.verdict(number, cached=args.cached) if number or args.cached else None
     open_try = number and (verdict is None or verdict['result'] == 'infra')
     require(open_try or not note, 'no_reconcile')
     reconciled = oracle.path(number, 'reconciled.json')
     if note and not reconciled.exists():
         save(reconciled, text_of({'reason': note, 'at': now()}))
-    if not number or open_try and reconciled.exists():
+    if not args.cached and (not number or open_try and reconciled.exists()):
         number += 1
         verdict = oracle.ask(number)
     require(verdict, 'unclear', f'try {number}')

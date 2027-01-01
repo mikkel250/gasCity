@@ -87,7 +87,7 @@ NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\
                      r'\bgo\s+mod\s+download\b|https?://|\b(urllib|requests|http\.client|socket)\b|/dev/tcp/')
 
 # Literal access indicators, not a shell parser. Include quoted, redirected and embedded program text.
-SHELL_PATH = re.compile(r"""(?<![\w./-])(?:/(?!/)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*""")
+SHELL_PATH = re.compile(r"""(?:(?<![\w./-])|(?<=-[CIo]))(?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*""")
 TRAVERSAL = re.compile(r"""(?<![\w.])\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
 
 
@@ -1178,7 +1178,12 @@ class Loop:
         if 'decision' in record:
             require(record['decision'] == decision, 'repeat settle with the saved decision')
         else:
-            details = self.check_settlement(record, end, reason, cause, outage_started_at, retry)
+            try:
+                details = self.check_settlement(record, end, reason, cause, outage_started_at, retry)
+            except (Refuse, Pause):
+                if reason:
+                    self.note(record, f'refused settle {end}', reason)
+                raise
             self.keep(record, decision=decision, decided_at=utc(self.now()), **details)
         if not record.get('collected'):
             self.collect(record, end, reason if end in ('infra', 'contaminated') else None, retry)
@@ -1306,7 +1311,7 @@ def outside(path, run, *, listing=False):
 
 
 def transcript_blocks(line):
-    row = json.loads(line.decode())
+    row = batch.parse_json(line.decode())
     if row == {'type': 'turn_ended', 'status': 'success'}:
         return []
     if (not isinstance(row, dict) or set(row) != {'role', 'message'} or row['role'] not in ('user', 'assistant')
@@ -1583,7 +1588,7 @@ def dispatch(args, **clock):
                     return DONE
             elif pending:
                 decision = pending.get('decision')
-                require(not decision or args.command in ('settle', 'stop') or
+                require(not decision or args.command in ('run', 'settle', 'stop') or
                         args.command == 'reconcile' and decision['end'] == 'gates_passed',
                         'repeat settle with the saved decision')
                 require(args.command == 'stop' or not (loop.directory / 'stop-evidence.json').exists(),

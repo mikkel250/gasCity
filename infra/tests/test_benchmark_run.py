@@ -638,6 +638,31 @@ class Approve(Case):
         for old, new in (('3300', '3301'), ('bench-1', 'bench-2'), ('test-context', 'other-context')):
             self.refused('was approved before with other values', *(new if arg == old else arg for arg in self.bind()))
 
+    def test_approval_names_the_selected_units_not_a_caller_supplied_fingerprint(self):
+        path = self.work / 'units.json'
+        bound = (*self.bind(), '--experiment', 'E9-test', '--units', path)
+        units = [{'id': 'D1'}, {'id': 'D2'}]
+        path.write_text(json.dumps(units[:1]))
+        self.refused('inputs', *bound)
+        path.write_text(json.dumps(units))
+        self.refused('give --project', *self.bind(), '--units', path)
+        self.passes(*bound)
+        run = program.Run(self.state, self.RUN)
+        self.assertEqual(run.approval['units'], units)
+        self.assertEqual(run.approval['units_sha256'], program.freeze.contract.units_sha256(units))
+        self.assertEqual(run.inputs()['inputs_sha256'],
+                         program.freeze.fingerprint_sha256(program.freeze.measure_host(ROOT, units)))
+        run.approval['units_sha256'] = '0' * 64
+        with self.assertRaisesRegex(program.Refused, 'inputs'):
+            run.inputs()
+        run.approval['units_sha256'] = program.freeze.contract.units_sha256(units)
+        with patch.object(program.freeze, 'input_stamp', side_effect=['original', 'changed']):
+            with self.assertRaisesRegex(program.Refused, 'inputs'):
+                run.inputs()
+        run.task['suite_sha256'] = '1' * 64
+        with self.assertRaisesRegex(program.Refused, 'inputs'):
+            run.inputs()
+
     def test_the_prepared_run_must_be_the_approved_task(self):
         for key, value in (('kind', 'single'), ('run', 'run-Other'), ('base', '3' * 40), ('plan_sha256', '3' * 64),
                            ('beads', ['B2', 'B1', 'B3'])):
@@ -1557,6 +1582,7 @@ class Collect(Case):
                 'gc.outcome': outcome, 'gc.root_bead_id': root, 'gc.iteration': '2', 'factory.bead': 'B2', 'factory.stage': 'red', **changed}}])
 
         bead('closed', 'fail')
+        self.refused('That is capped, and earns no other run', *infra, '--check-end')
         self.refused('it shows capped:', *self.end('blocked'))
         self.refused('That is capped, and earns no other run', *infra)
         self.assertIn('the worker set gc.outcome=fail', self.passes(*self.end('capped'))['reason'])
@@ -1807,6 +1833,24 @@ class Score(Case):
         with patch.object(Path, 'read_bytes', unreadable):
             check(refuses='unreadable')
 
+    def test_suite_must_still_match_at_the_end_of_a_try(self):
+        package = self.private_package()
+        self.collected('--experiment', 'E9-test', task=package)
+        suite = package / 'suite.json'
+        original = suite.read_bytes()
+        run_tool = program.run_tool
+
+        def changed(*args, **kwargs):
+            status = run_tool(*args, **kwargs)
+            suite.write_bytes(original + b' ')
+            return status
+
+        with patch.object(program, 'run_tool', changed):
+            self.refused('suite', *self.SCORE)
+        suite.write_bytes(original)
+        self.refused('inputs', *self.SCORE)
+        self.assertEqual(self.called('oracle'), 1)
+
     def test_a_dev_trial_shows_everything(self):
         self.collected()
         for result, status in (('fail', 1), ('pass', 0)):
@@ -1956,6 +2000,11 @@ class Score(Case):
         self.finished(self.directory / 'score/1.out')
         self.assertFalse((self.directory / 'score/1.json').exists())
         self.write(oracle='pass', kill_driver=False)
+        measured = self.directory / 'score/1.inputs.json'
+        before = measured.read_bytes()
+        measured.unlink()
+        self.refused('inputs', *self.SCORE)
+        measured.write_bytes(before)
         self.assertEqual(self.passes(*self.SCORE, status=1)['oracle'], 'fail')
         self.assertEqual(self.called('oracle'), 1)
         # The same for a stop between the answer and its record.
