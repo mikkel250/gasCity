@@ -1129,6 +1129,19 @@ class RehearsalLaunchCheck(unittest.TestCase):
                     if not recorded:
                         self.assertIn('no launch of the blocked run was recorded', stdout.getvalue())
 
+    def test_any_config_drift_fails_the_rehearsal(self):
+        seat = "'pilot-implementer-ff-wisp-7jt'"
+        for line, drifted in (('Draining session \'pilot-test-author-ff-wisp-cbh\': orphaned', False),
+                              (f'Draining session {seat}: config-drift', True),
+                              (f'Skipping config-drift drain for {seat}: live assigned work found', True)):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as evidence, \
+                    unittest.mock.patch.object(self.batch.subprocess, 'check_output', return_value=f'started\n{line}\n'):
+                rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+                rehearsal.container, rehearsal.evidence = 'none', Path(evidence)
+                with self.assertRaisesRegex(self.batch.Failure, 'drifted') if drifted else contextlib.nullcontext():
+                    rehearsal.no_config_drift()
+                self.assertIn(line, Path(evidence, 'city.log').read_text())
+
     def installed_single(self, profile, row, blocked_recorded):
         """A rehearsal whose factory answers installed-single as a passing image would.
 
@@ -1188,7 +1201,7 @@ class RehearsalLaunchCheck(unittest.TestCase):
         rehearsal.pilot_run, rehearsal.x, rehearsal.changed, rehearsal.refused = pilot_run, x, change, refused
         rehearsal.sha256 = lambda _path: 'digest'
         rehearsal.lines = lambda path: list(launches) if path == log else []
-        for name in ('start_installed', 'launch_refused', 'seat_free', 'wait_failed'):
+        for name in ('start_installed', 'launch_refused', 'seat_free', 'wait_failed', 'no_config_drift'):
             setattr(rehearsal, name, lambda *_: None)
         return rehearsal
 
