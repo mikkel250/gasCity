@@ -1546,6 +1546,14 @@ class Rehearsal:
         require(status == 0 and sorted(self.x('ls', '-A', runs).split()) == sorted([*kept, run]),
                 f'the restored replay no longer completes, or a refusal left something behind: {err}')
 
+    def no_config_drift(self):
+        log = subprocess.check_output(['docker', 'logs', self.container], stderr=subprocess.STDOUT,
+                                      text=True, timeout=60)
+        (self.evidence / 'city.log').write_text(log)
+        # Gas City skips the drain once the worker has claimed its bead, so any drift line counts.
+        drift = [line for line in log.splitlines() if 'config-drift' in line]
+        require(not drift, f'fresh pilot seats drifted from their started configuration: {drift}')
+
     # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
     def case_installed_single(self, image):
         if self.profile == 'haiku-pilot-v1':
@@ -1569,6 +1577,7 @@ class Rehearsal:
                 and snapshot['manifest_sha256'] == self.sha256(f'{directory}/manifest.json'),
                 f'the launch snapshot does not bind the run: {snapshot}')
         status, out, err = self.pilot_run('wait', run, '--timeout', '20m', timeout=1300)
+        self.no_config_drift()
         require(status == 0 and f'Run {run}: pass' in out, f'wait: {status} {out} {err}')
         status, out, err = self.pilot_run('review', run)
         green = json.loads(self.x('cat', f'{directory}/artifacts/green.json'))
@@ -1938,6 +1947,8 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         self.root = next(line for line in out.splitlines() if line.startswith('Workflow bead: ')).split(': ')[1]
         passes = expected['end'] == 'gates_passed'
         status, out, err = self.pilot_run('wait', run, '--timeout', '55m', timeout=3400)
+        if self.case == 'installed-stockroom-pass':
+            self.no_config_drift()
         require(status == (0 if passes else 1) and out.endswith(f"Run {run}: {'pass' if passes else 'fail'} (workflow {self.root})"),
                 f'wait: {status} {out} {err}')
 
