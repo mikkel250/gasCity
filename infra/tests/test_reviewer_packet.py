@@ -262,6 +262,13 @@ class PacketTests(unittest.TestCase):
                 self.assertEqual(packet.go_content('{"a":' * (length // 5)), 'unclassified_content')
                 self.assertLess(time.monotonic() - started, 5)
 
+    def test_only_go_files_short_enough_for_a_packet_get_the_go_rule(self):
+        go = 'package cli\n\nvar names = []string{"a", "b"}\n'
+        self.assertIsNone(packet.source_content('names.go', go))
+        self.assertEqual(packet.source_content('names.txt', go), 'unclassified_content')
+        padding = '// padding\n' * (2 * packet.PACKET_LIMIT_BYTES // 11)
+        self.assertEqual(packet.source_content('names.go', go + padding), 'unclassified_content')
+
     def test_load_checks_protected_json_in_a_go_diff(self):
         built = packet.build(*self.inputs())[0]
         case = '{"args": [], "stdin": "", "exit": 0,\n"stdout": "sample", "stderr": ""}'

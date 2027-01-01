@@ -100,6 +100,10 @@ class Package(unittest.TestCase):
         (package / 'notes.md').write_text('x\n')
         with self.assertRaisesRegex(corpus.Problem, 'extra files: notes.md'):
             self.problems(package)
+        (package / 'notes.md').unlink()
+        fix = package / corpus.KEY / 'clean.patch'
+        fix.write_text(fix.read_text() + '--- /dev/null\n+++ b/internal/query/more_test.go\n@@ -0,0 +1 @@\n+package query\n')
+        self.assertIn('clean.patch: must change only tests', ' '.join(self.problems(package)))
         weak = self.copy('C05')
         shutil.copy(weak / corpus.KEY / 'clean.patch', weak / corpus.KEY / 'wrong.patch')
         self.assertIn('wrong.patch: must not change a test', self.problems(weak))
