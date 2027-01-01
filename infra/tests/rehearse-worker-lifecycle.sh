@@ -213,12 +213,17 @@ if [[ $mode == settled ]]; then
     ' _ "$g" "$probe" "$city" "${route_args[*]}" | tee -a "$d/worker-proxy-tests.txt"
     # First-use comparison: let native GC materialize its own hook in the
     # scratch workdir. Never invent a hook or warm a real account this way.
+    [[ $cli != cursor ]] || x test ! -e "$first_use"
     gc_test resume --json > "$d/calibration-resume.json"
     gc_test session new cursor-smoke --no-attach --alias cold-only --title 'Initialize offline hook' --json > "$d/calibration-new.json"
     id=$(jq -er '.session_id' "$d/calibration-new.json"); wait_start 1
     quiesce_session 1 calibration
     gc_test session close "$id" --json > "$d/calibration-close.json"
     x sha256sum "$first_use" > "$d/settled-hook-before.txt"
+    if [[ $cli == cursor ]]; then
+        docker cp "$cid:$first_use" "$d/generated-cursor-hooks.json"
+        cmp infra/pilot-profile/v2/gc-cursor-hooks.json "$d/generated-cursor-hooks.json"
+    fi
     gc_test reload --timeout 45s >> "$d/reload.txt"
     n=2; expected=3
 fi

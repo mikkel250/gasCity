@@ -842,6 +842,7 @@ esac
         self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
         self.assertEqual((staged / 'factory/profiles/active.json').read_bytes(), committed)
         self.assertEqual(json.loads(committed)['name'], 'composer-pilot-v2')
+        self.assertEqual((staged / 'factory/gc-cursor-hooks.json').read_bytes(), (V2 / 'gc-cursor-hooks.json').read_bytes())
         self.assertFalse((staged / 'claude').exists())
         self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
         self.assertFalse((staged / 'factory/city-template/city.toml').exists())
@@ -863,6 +864,7 @@ esac
         self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
         template = staged / 'factory/city-template'
         for installed, source in ((staged / 'factory/profiles/active.json', 'profiles/auto-pilot-v1.json'),
+                                  (staged / 'factory/gc-cursor-hooks.json', 'infra/pilot-profile/v2/gc-cursor-hooks.json'),
                                   (template / 'city.toml', 'infra/pilot-profile/v2/auto/city.toml'),
                                   *((template / 'agents' / name / 'agent.toml',
                                      f'infra/pilot-profile/v2/auto/agents/{name}/agent.toml')
@@ -882,6 +884,7 @@ esac
         self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
         self.assertEqual((staged / 'factory/profiles/active.json').read_bytes(), committed)
         profile = json.loads(committed)
+        self.assertEqual((staged / 'factory/gc-cursor-hooks.json').read_bytes(), (V2 / 'gc-cursor-hooks.json').read_bytes())
         template = staged / 'factory/city-template'
         city = tomllib.loads((template / 'city.toml').read_text())
         self.assertEqual(city['providers'], {'cursor': {
