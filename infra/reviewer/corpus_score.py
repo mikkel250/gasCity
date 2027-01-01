@@ -142,6 +142,10 @@ def score(package, record, review_sha256, adjudication=None):
         'wall_seconds': (record.get('duration_ms') or 0) / 1000,
     }
     if answer['kind'] == 'clean':
+        if any(finding['repro_result'] == 'no_build' for finding in live):
+            # Admission already proved that this version builds.
+            receipt.update(outcome='failed_review', review_reason='repro_failed')
+            return receipt
         if completed:
             receipt['outcome'] = 'false_alarm' if record['verdict'] == 'request_changes' else 'no_alarm'
         # A finding that proves the clean version wrong is a fault of the corpus. A person has to look.

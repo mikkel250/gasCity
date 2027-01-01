@@ -181,7 +181,8 @@ def post_process(output, packet, sandbox):
                 finding['repro_result'] = 'not_run'
             else:
                 # Matching the stated expectation means the claimed failure did not happen.
-                finding['repro_result'] = 'not_reproduced' if results[finding['id']] == 'match' else 'reproduced'
+                outcomes = {'match': 'not_reproduced', 'differ': 'reproduced', 'no_build': 'no_build'}
+                finding['repro_result'] = outcomes[results[finding['id']]]
         finding['fix_complexity_reported'] = finding['fix_complexity']
         if finding['fix_complexity'] == 'Routine' and not finding['specific_fix'].strip():
             finding['fix_complexity'] = 'Complex'
