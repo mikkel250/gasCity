@@ -765,7 +765,7 @@ class Loop:
         return self.directory / 'quota' / str(block)
 
     def check_quota(self, action):
-        """Before a run: both pools readable and under their ceilings. Before a block: room and time for it."""
+        """Before a run: both pools readable and under their ceilings, and time for the rest of the block."""
         block = str(action['block'])
         directory = self.block_directory(block)
         reading = quota_reading(self.config, self.now())
@@ -775,12 +775,16 @@ class Loop:
             for name in ('own', 'third'):
                 require(pool_of(reading, name)['usedPercent'] < 100,
                         f'the {name} pool reads 100%, so a block could not be measured')
-            slots = contract.schedule(reg, self.units(), extended=False)
-            runs = sum(1 for slot in slots if slot.block == action['block'])
-            worst = (runs + 1) * (WALL_LIMIT + OVERHEAD)
-            reset = min(moment(pool_of(reading, name)['resetsAt']) for name in ('own', 'third'))
-            require(self.now() + worst < reset,
-                    f'block {block} could take {worst} seconds and the reset is at {utc(reset)}; start it after that')
+        # The runs of this block that are still to do, and one full retry.
+        finished = {record['slot'] for record in self.records().values()
+                    if record.get('block') == action['block'] and record.get('done')} - {action['number']}
+        slots = contract.schedule(reg, self.units(), extended=False)
+        left = sum(1 for slot in slots if slot.block == action['block']) - len(finished)
+        worst = (left + 1) * (WALL_LIMIT + OVERHEAD)
+        reset = min(moment(pool_of(reading, name)['resetsAt']) for name in ('own', 'third'))
+        require(self.now() + worst < reset,
+                f'block {block} could take {worst} more seconds and the reset is at {utc(reset)}; start it after that')
+        if opening:
             save(directory / 'before.json', reading)
         for name, cap in (('own', reg['quota_cap_points']), ('third', THIRD_PARTY_CAP)):
             used = used_points(self.directory, name, reading, block)
@@ -897,6 +901,9 @@ class Loop:
             container = self.docker.city(record['project'])
             require(container and record['project'] in self.docker.running(),
                     f'{record["project"]} must run, so that its transcripts can be audited')
+            # An audit passes once, so it must see every transcript that the run will ever have.
+            require(self.workflow(container, self.root_of(record))['status'] == 'closed',
+                    'the workflow is open; cancel it or let it close, then settle')
             self.audit(record, container)
         if not record.get('collected'):
             self.collect(record, end, reason.strip() if end in ('infra', 'contaminated') else None)

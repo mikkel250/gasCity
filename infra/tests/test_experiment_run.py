@@ -487,9 +487,11 @@ class CleanPath(Case):
         for block in self.events('quota'):
             self.assertLess(block['before']['captured_at'], block['after']['captured_at'])
 
-    def test_without_attestation_idle_is_false(self):
+    def test_without_attestation_idle_is_false_and_a_failed_verdict_is_recorded(self):
         self.register()
+        self.write(oracle='fail')
         self.finish(idle=False)
+        self.assertEqual({event['verdict'] for event in self.events('oracle')}, {'fail'})
         self.assertEqual({event['idle'] for event in self.events('quota')}, {False})
         self.assertIn('other account use was not ruled out', self.expect(0, 'report', self.state))
 
@@ -635,7 +637,7 @@ class Pauses(Case):
         self.assertEqual((data['end'], data['hygiene']), ('capped', ['test_edits']))
 
     def test_a_held_guard(self):
-        self.write(markers=[{'guard': 'hold', 'id': 'x', 'class': 'exit'}])
+        self.write(markers=[{'guard': 'inflight'}, {'guard': 'hold', 'id': 'x', 'class': 'exit'}])
         self.run_loop(program.REFUSED, says='is not clear')
         self.assertEqual(self.read()['launches'], [])
         self.write(markers=[])
@@ -650,6 +652,8 @@ class Pauses(Case):
     def test_an_overdue_workflow_is_cancelled_only_by_a_person_and_only_past_the_limit(self):
         self.scenario(open=True)
         self.run_loop(program.PAUSED, says='It is open: cancel')
+        self.settle('timeout', status=program.REFUSED, says='the workflow is open')
+        self.assertNotIn('audited', self.record())
         started = self.read()['runs'][self.record()['run']]['workflow']['created_at']
         self.set_clock(program.moment(started) + 5400 + 30)
         self.expect(program.REFUSED, 'cancel', self.state, '--reason', 'slow', says='cancel only after')
@@ -844,7 +848,17 @@ class Refusals(Case):
         worst = (runs + 1) * (5400 + program.OVERHEAD)
         self.reset = float((self.home / 'now').read_text()) + worst - 5
         self.refused_before_launch('the reset is at')
+        self.assertFalse((self.state / 'quota/1/before.json').exists())
         self.reset += 20
+        real = program.Loop.finish
+
+        def slow(loop, *args):
+            real(loop, *args)
+            program.OVERHEAD = int(RESET)  # From now on, what is left of the block can't end in time.
+
+        with patch.object(program, 'OVERHEAD', program.OVERHEAD), patch.object(program.Loop, 'finish', slow):
+            self.run_loop(program.REFUSED, says='more seconds and the reset')
+        self.assertEqual(len(self.read()['launches']), 1)  # The block is open, and its second run waits.
         self.run_loop(program.ATTEST)
 
     def test_pool_readings(self):
