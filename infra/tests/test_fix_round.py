@@ -86,6 +86,7 @@ class ResultTests(unittest.TestCase):
                 self.assertTrue(rules.has_result(step, reason, source='packet'), reason)
             self.assertTrue(rules.has_result(step, 'invalid_packet', source='packet', detail='not JSON'))
             self.assertFalse(rules.has_result(step, 'invalid_packet', source='packet', detail='unreadable'))
+            self.assertFalse(rules.has_result(step, 'invalid_packet', source='packet'))
             self.assertFalse(rules.has_result(step, 'unreadable_input', source='packet', detail='error'))
             for reason in ('invalid_output', 'unreadable_input', 'write_failed', 'unknown', 'timeout'):
                 self.assertFalse(rules.has_result(step, reason, source='packet', attempts=2), reason)
@@ -179,6 +180,19 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(rules.NoResult, 'invalid_output'):
             rules.collect_review('first', [], [], refusal='invalid_output')
 
+    def test_invalid_answer_closes_the_review_only_after_the_retry(self):
+        for reason in ('invalid_output', 'incomplete_coverage'):
+            record = {'status': 'review_failed', 'bead': None, 'reason': reason}
+            for tries in ({}, {'attempts': [{}]}):
+                with self.assertRaisesRegex(rules.NoResult, reason):
+                    rules.collect_review('first', [None], [dict(record, **tries)])
+            self.assertFalse(rules.collect_review('first', [None], [dict(record, attempts=[{}, {}])]).usable)
+
+    def test_each_reason_for_not_reviewing_is_a_result(self):
+        for reason in ('reviewer_declined', 'unresolved_requirement', 'packet_too_large'):
+            record = {'status': 'cannot_review', 'bead': None, 'reason': reason}
+            self.assertFalse(rules.collect_review('first', [None], [record]).usable, reason)
+
     def test_uses_post_processed_repro_not_model_advice(self):
         synthetic = {'files': [{'source': 'code', 'path': 'internal/ledger/hold.go', 'text': fixture.HOLD_CANDIDATE}]}
         for mode, changes in [('match', False), ('differ', True)]:
@@ -243,6 +257,8 @@ class SpecTests(unittest.TestCase):
         spec = start + b'- **R3.** Not kept.\r\n' + end
         self.assertEqual(rules.cut_spec(spec, ['R1']), start + end)
         self.assertEqual(rules.cut_spec(spec, ['R1', 'R3']), spec)
+        last = b'# T\n- **R1.** Kept.\n- **R2.** Dropped, without a final newline.'
+        self.assertEqual(rules.cut_spec(last, ['R1']), b'# T\n- **R1.** Kept.\n')
         with self.assertRaisesRegex(ValueError, 'unknown requirement R9'):
             rules.cut_spec(spec, ['R9'])
         with self.assertRaisesRegex(ValueError, 'unknown requirement R9'):
@@ -267,7 +283,8 @@ class PlanTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, reason):
                 checked(draft)
         for change, reason in [({'status': 'later'}, 'status'), ({'schema': 2.0}, 'schema'), ({'schema': 1}, 'schema'),
-                               ({'questions': [{}]}, 'ready'), ({'beads': []}, 'beads'), ({'extra': 1}, 'unknown')]:
+                               ({'decisions': 'text'}, 'decisions must be a list'), ({'decisions': [1]}, 'decisions must be nonblank'),
+                               ({'questions': {}}, 'questions must be a list'), ({'questions': [{}]}, 'ready'), ({'beads': []}, 'beads'), ({'extra': 1}, 'unknown')]:
             with self.assertRaisesRegex(ValueError, reason):
                 checked(dict(good, plan={**good['plan'], **change}))
         for text, reason in [('{}x', 'Extra data'), ('{"schema":1,"schema":1}', 'duplicate JSON key'),
@@ -281,10 +298,13 @@ class PlanTests(unittest.TestCase):
         draft = answer()
         question = {'question': 'Which order?', 'requirements': ['R1'], 'choices': ['first', 'last']}
         draft['plan'].update(status='blocked', beads=[], questions=[question])
+        draft['plan'].update(base_commit='invented', spec_sha256='invented')
         plan = checked(draft)
         self.assertEqual(plan.plan['questions'], [question])
+        self.assertEqual((plan.plan['base_commit'], plan.plan['spec_sha256']), (SEED, hashlib.sha256(SPEC).hexdigest()))
         self.assertEqual(rules.decide('R', reviewed(reported()), plan=plan)['outcome'], 'plan_failed')
         for change, reason in [({'questions': []}, 'blocked'), ({'beads': [{}]}, 'blocked'),
+                               ({'questions': [dict(question, extra=1)]}, 'unknown fields'),
                                ({'questions': [dict(question, choices=[])]}, 'empty'),
                                ({'questions': [dict(question, requirements=['R9'])]}, 'unknown requirement'),
                                ({'questions': [dict(question, question=' ')]}, 'nonblank')]:
@@ -318,12 +338,47 @@ class PlanTests(unittest.TestCase):
                               (answer(assignment(), count=2), 'no finding'), (answer(decline()), 'no finding')]:
             with self.assertRaisesRegex(ValueError, reason):
                 checked(draft)
+        for field in ('bead', 'criterion'):
+            with self.assertRaisesRegex(ValueError, field + ' must be nonblank text'):
+                checked(answer(dict(assignment(), **{field: ['x']})))
         for bad in ('bead', 'criterion'):
             draft = answer(assignment())
             beads = draft['plan']['beads']
             entries = beads if bad == 'bead' else beads[0]['criteria']
             entries.append(copy.deepcopy(entries[0]))
             with self.assertRaisesRegex(ValueError, 'duplicate ' + bad):
+                checked(draft)
+
+    def test_beads_come_back_in_dependency_order(self):
+        first = reviewed(reported(), reported('F2', repro=dict(fixture.REPRO, args=['help'])))
+        draft = answer(assignment(), assignment(F2, 'B2'), count=2)
+        one, two = draft['plan']['beads']
+        one['needs'] = ['B2']
+        self.assertEqual([b['id'] for b in checked(draft, first).plan['beads']], ['B2', 'B1'])
+        for needs, reason in [(['B1'], 'cycle'), (['B9'], 'unknown dependency')]:
+            two['needs'] = needs
+            with self.assertRaisesRegex(ValueError, reason):
+                checked(draft, first)
+
+    def test_refused_plan_text_names_bead_field_and_cause(self):
+        call = 'run([]string{"X"}, nil)'
+        for change, reason in [
+                (lambda b: b.update(title=call), 'B1: title: unclassified_content; write no JSON'),
+                (lambda b: b['criteria'][-1].update(given=call), 'B1: criterion extra given: unclassified_content'),
+                (lambda b: b['criteria'][-1].update(expect=call), 'B1: criterion extra expect: unclassified_content'),
+                (lambda b: b['files'][0].pop('action'), 'B1: files: missing action'),
+                (lambda b: b['files'][0].update(extra=1), 'B1: files: unknown fields: extra'),
+                (lambda b: b['files'][0].update(action=' '), 'B1: files.action must be nonblank'),
+                (lambda b: b.update(files={}), 'B1: files must be a list'),
+                (lambda b: b.update(test_files=b['test_files'] * 2), 'B1: test_files: duplicate entries'),
+                # The packet builder's own check stays the last word.
+                (lambda b: b['files'][0].update(path=call), 'packet refused plan text: unclassified_content')]:
+            draft = answer(assignment())
+            bead = draft['plan']['beads'][0]
+            bead['criteria'].append(dict(bead['criteria'][0], id='extra'))
+            checked(draft)
+            change(bead)
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 checked(draft)
 
     def test_script_owns_named_criteria_and_closes_every_requirement_set(self):
@@ -456,6 +511,15 @@ class DecisionTests(unittest.TestCase):
             self.assertEqual(result['findings'][0], dict(id=F1, requirement='R2', review='first', state='declined',
                                                        reason='spec_silent', quote='A hold reduces', defect='rejected', carried={}))
 
+    def test_one_finding_fixed_beside_one_declined(self):
+        plan = checked(answer(assignment(), decline(F2)), self.first)
+        result = self.decision(plan=plan, graft=GRAFT[:1], repros={F1: {'R': 'differ', 'G1': 'match'}})
+        self.assertEqual((result['outcome'], result['candidate']), ('fixed', 'G1'))
+        fixed, declined = result['findings']
+        self.assertEqual((fixed['state'], fixed['defect']), ('fixed', 'resolved'))
+        self.assertEqual((declined['state'], declined['reason'], declined['defect'], declined['carried']),
+                         ('declined', 'spec_silent', 'rejected', {}))
+
     def test_fixed_requires_a_clean_recheck_and_records_graft_commits(self):
         result = self.decision()
         self.assertEqual((result['outcome'], result['candidate'], result['gaps']), ('fixed', 'G2', []))
@@ -472,7 +536,7 @@ class DecisionTests(unittest.TestCase):
     def test_repro_must_differ_at_start_and_match_own_and_later_green(self):
         self.assertEqual(rules.repro_gaps('R', self.first, self.plan, GRAFT, self.repros), [])
         for id_, commit, actual in [(F1, 'R', 'match'), (F1, 'G1', 'differ'), (F1, 'G2', 'differ'),
-                                    (F2, 'G1', 'match'), (F2, 'G2', 'no_build'), (F2, 'R', 'no_build')]:
+                                    (F2, 'R', 'match'), (F2, 'G1', 'match'), (F2, 'G2', 'no_build'), (F2, 'R', 'no_build')]:
             with self.subTest(id_=id_, commit=commit):
                 bad = copy.deepcopy(self.repros)
                 bad[id_][commit] = actual

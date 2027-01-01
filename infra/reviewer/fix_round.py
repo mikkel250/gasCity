@@ -13,6 +13,7 @@ import re
 
 from infra.planner import preflight
 from infra.reviewer import packet
+from infra.reviewer.findings import meets_request_bar
 
 
 class NoResult(Exception):
@@ -49,8 +50,10 @@ def has_result(step, reason, *, source='', attempts=0, detail='', exit_status=No
     """Classify a completed try. Use runner status for a valid answer, reason otherwise.
 
     Source is 'packet' for packet refusals, 'collector', 'operator', 'verify'
-    or 'lineage' for fix_run, empty otherwise. Only a validated verify verdict's
-    result or lineage verdict's reason may accompany its tool exit status.
+    or 'lineage' for fix_run, empty otherwise. For 'verify', pass the `result` and
+    `exit` of one refused commit in pilot-batch's verify-*.json, not the status of
+    `pilot-run verify`, which is 3 for any refusal. For 'lineage', pass the
+    validated verdict's reason and the tool's exit status.
     """
     if step == 'fix_run':
         if source == 'operator' and reason in ('infra', 'contaminated') and established in _ENDS:
@@ -110,10 +113,8 @@ def _classify(finding, requirements):
         raise NoResult(f'{finding["id"]}: inconsistent or missing repro result')
     if finding['repro_result'] == 'match':
         return 'not_reproduced'
-    if finding['severity'] in ('P2', 'P3'):
-        return 'severity'
-    if finding['severity'] == 'P1' and finding['confidence'] < 75:
-        return 'low_confidence'
+    if not meets_request_bar(finding):
+        return 'severity' if finding['severity'] in ('P2', 'P3') else 'low_confidence'
     if finding['review'] == 'recheck':
         return 'returned_to_planner'
     if finding['repro'] is None:
@@ -268,6 +269,19 @@ def _write_criteria(plan, requirements, assigned):
         kept.update(criterion['requirements'])
     plan['beads'] = [beads[id_] for id_ in preflight.ordered_ancestors(beads)]
     view = [{k: b[k] for k in ('id', 'title', 'criteria', 'files', 'test_files')} for b in plan['beads']]
+    for bead in view:
+        # Name the field: the planner has one retry, and the packet builder gives only a reason.
+        id_ = bead['id']
+        for file in preflight.array(bead['files'], f'{id_}: files'):
+            preflight.shape(file, f'{id_}: files', ('path', 'action'))
+            for key in ('path', 'action'):
+                preflight.field_text(file[key], f'{id_}: files.{key}')
+        preflight.texts(bead['test_files'], f'{id_}: test_files')
+        fields = [(f'{id_}: title', bead['title'])]
+        fields += [(f'{id_}: criterion {c["id"]} {key}', c[key]) for c in bead['criteria'] for key in ('given', 'expect')]
+        for label, text in fields:
+            if reason := packet.forbidden_content(text):
+                raise ValueError(f'{label}: {reason}; write no JSON or Go literal such as []string{{"x"}}')
     if reason := packet.check_plan_text(json.dumps({'beads': view})):
         raise ValueError(f'packet refused plan text: {reason}')
     return kept
@@ -335,6 +349,8 @@ def defects_text(first: Review, plan: FixPlan) -> str:
 def repro_gaps(original: str, first: Review, plan: FixPlan, graft: list[dict], repros: dict) -> list[dict]:
     """Check every assigned ID at R and each green commit before permitting a recheck.
 
+    It must differ at R and where its bead starts, and match from its own green commit on.
+
     graft lists {bead, test_commit, fix_commit} in order. repros maps finding
     ID to {commit: match|differ|no_build}. A gap is a result; a missing cell isn't.
     """
@@ -357,7 +373,7 @@ def repro_gaps(original: str, first: Review, plan: FixPlan, graft: list[dict], r
             actual = row[commit]
             if not has_result('repro', actual):
                 raise NoResult(f'{id_}: no repro result at {commit}: {actual}')
-            if actual == 'no_build' or (index == start and actual != 'differ') or (index > start and actual != 'match'):
+            if actual == 'no_build' or (index in (0, start) and actual != 'differ') or (index > start and actual != 'match'):
                 gaps.append(dict(id=id_, requirement=requirements[id_], commit=commit, actual=actual))
     return gaps
 

@@ -84,7 +84,7 @@ Only invalid output earns a rerun, once, with the same prompt. Both calls' token
 - `quote_found`: whether the quote is an exact substring of the named packet file. If not, the finding is dropped: `disposition` is `declined` with reason `quote_not_in_packet`.
 - `repro_result`: `reproduced`, `not_reproduced`, `not_run`, or `null` when there is no `repro` or the finding was dropped. A `not_reproduced` finding becomes `advisory`.
 - `fix_complexity`: `Routine` is raised to `Complex` when `specific_fix` is empty. `fix_complexity_reported` keeps the original.
-- `disposition`: P2 and P3 are `advisory`. A surviving P0 or P1 is `pending` until triage and the fix round (P8) record `fixed` or `declined`.
+- `disposition`: P2 and P3 are `advisory`. A surviving P0 or P1 is `pending` until the fix round (P8) records its final state. A P1 below 75 confidence ends as `advisory`.
 
 Reproduction shows what the code does. Whether the stated expectation follows from the spec still needs triage.
 

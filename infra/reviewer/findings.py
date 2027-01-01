@@ -145,6 +145,11 @@ def check_coverage(output, requirements):
                             'missing ' + ' '.join(missing) if missing else 'a requirement is repeated or unknown')
 
 
+def meets_request_bar(finding):
+    """Whether a finding that stands asks for changes. The fix round uses the same rule."""
+    return finding['severity'] == 'P0' or (finding['severity'] == 'P1' and finding['confidence'] >= 75)
+
+
 def post_process(output, packet, sandbox):
     """Apply steps 3 to 7 to a validated output with complete coverage.
 
@@ -183,8 +188,7 @@ def post_process(output, packet, sandbox):
         stands = finding['quote_found'] and finding['repro_result'] != 'not_reproduced'
         if stands:
             standing.add(finding['requirement'])
-        finding['requests_changes'] = stands and (
-            finding['severity'] == 'P0' or (finding['severity'] == 'P1' and finding['confidence'] >= 75))
+        finding['requests_changes'] = stands and meets_request_bar(finding)
         if not finding['quote_found']:
             disposition = {'state': 'declined', 'reason': 'quote_not_in_packet'}
         elif finding['repro_result'] == 'not_reproduced':
@@ -192,7 +196,7 @@ def post_process(output, packet, sandbox):
         elif finding['severity'] in ('P2', 'P3'):
             disposition = {'state': 'advisory', 'reason': 'severity'}
         else:
-            # P0 and P1 wait for triage and the fix round, which record fixed or declined.
+            # P0 and P1 wait for the fix round, which records the final state.
             disposition = {'state': 'pending', 'reason': ''}
         finding['disposition'] = disposition
     coverage = output['coverage']

@@ -110,7 +110,7 @@ expect  exit status 2, standard output "", standard error "stockroom: duplicate 
 
 ### 3.3 The repro check and the recheck
 
-**First, a script runs every repro on a bead** on R and on each green commit of the graft. It must differ at the commit its bead starts from, and match at that bead's green commit and every later one. If not, there is no recheck.
+**First, a script runs every repro on a bead** on R and on each green commit of the graft. It must differ on R and at the commit its bead starts from, and match at that bead's green commit and every later one. If not, there is no recheck.
 
 **Then one review of one packet,** with the first review's model, prompt and runner. It holds the original spec, the fix plan, the diff from S to F, the full changed files and tests, and `defects.txt`: every first finding that requested changes and wasn't declined, with only its ID, requirement, title, `failure` strings and encoded command. The packet is never split or shortened. Its own repros run on G.
 
