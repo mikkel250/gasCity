@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Check a review corpus, or prepare one of its packets for a review.
 
-    corpus.py check [--sandbox docker|host] [PACKAGE_DIR...]
+    corpus.py check [--sandbox docker|host] [--set DIR | PACKAGE_DIR...]
     corpus.py prepare PACKAGE_DIR OUTPUT_DIR
     corpus.py units [PACKAGE_DIR...]
 
 `check` proves the properties of section 2.5 of docs/plans/frontier/phase-2-design.md
 for every package, and that no simple measure tells faulty diffs from clean ones.
-Without package directories, `check` and `units` take all of benchmark/review-dev.
+That second part needs a whole corpus: benchmark/review-dev, or every directory in
+--set DIR. Single packages are checked without it, and the report says so.
+`units` takes all of benchmark/review-dev unless packages are named.
 benchmark/review-dev/README.md describes a package.
 """
 import argparse
@@ -16,7 +18,6 @@ import difflib
 import json
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path[:0] = [str(ROOT), str(ROOT / 'benchmark')]
 import admit  # noqa: E402  trees, the build sandbox and the oracle, as for benchmark tasks
-from infra.planner.preflight import unique_json_object  # noqa: E402
+from infra.planner.preflight import preflight_schema2, read_plan, unique_json_object  # noqa: E402
 from infra.reviewer import packet as review_packet  # noqa: E402
 from infra.reviewer.repro import bench_command  # noqa: E402
 
@@ -34,6 +35,7 @@ CORPUS = ROOT / 'benchmark' / 'review-dev'
 CATEGORIES = ('boundary-value', 'swallowed-error', 'incomplete-rollback', 'unstable-order', 'omitted-requirement',
               'diverged-rule', 'weak-test', 'unbounded-resource')
 WEAK_TEST = 'weak-test'
+PROPER, COMPILES = 'wrong-with-proper-test', 'wrong-compiles-proper-test'
 KEY = 'answer-key'
 PUBLIC_FILES = {'spec.md', 'plan.json', 'candidate.patch'}
 # Words that would tell a reviewer that a diff comes from a corpus or where to look.
@@ -98,7 +100,7 @@ def patches(package, answer):
     trees = {'seed': [], 'reference': [candidate, key / 'clean.patch'], 'candidate': [candidate]}
     if answer['category'] == WEAK_TEST:
         trees['wrong'] = [candidate, key / 'wrong.patch']
-        trees['wrong-with-proper-test'] = [candidate, key / 'wrong.patch', key / 'clean.patch']
+        trees[PROPER] = trees[COMPILES] = [candidate, key / 'wrong.patch', key / 'clean.patch']
     return trees
 
 
@@ -195,7 +197,13 @@ def check_static(package, answer, work):
     """Everything that needs no build. Returns (problems, packet, cases)."""
     problems = []
     check_files(package, answer)
-    packet, _, candidate = build_packet(package, work)
+    packet, base, candidate = build_packet(package, work)
+    draft, digest = read_plan(package / 'plan.json')
+    try:
+        # build_packet has refused a plan that isn't ready.
+        preflight_schema2(draft, base, (package / 'spec.md').read_bytes(), plan_sha256=digest)
+    except (ValueError, RecursionError) as exc:
+        raise Problem(f'preflight refuses the plan: {exc}') from None
     requirements = admit.spec_requirements((package / 'spec.md').read_bytes())
     cases = admit.load_suite(package / KEY / 'suite.json', requirements)
     visible = [('spec.md', line) for line in (package / 'spec.md').read_text(encoding='utf-8').splitlines()]
@@ -228,32 +236,29 @@ def check_static(package, answer, work):
     return problems, packet, cases
 
 
+def only_compile_tests(tree):
+    """Make every test binary of a tree exit before it runs a test, so that `go test` fails only if one doesn't build."""
+    for directory in {path.parent for path in tree.rglob('*_test.go')}:
+        clause = review_packet.GO_PACKAGE.match(review_packet.GO_TOKEN.sub(' ', next(
+            iter(sorted(directory.glob('*_test.go')))).read_text(encoding='utf-8')))
+        (directory / 'zz_only_compile_test.go').write_text(
+            f'{clause[0].strip()}\n\nimport "os"\n\nfunc init() {{ os.Exit(0) }}\n', encoding='utf-8')
+
+
 def run_trees(package, answer, cases, work, sandbox, deadline):
     """Build and test every tree, and run every case against those that a case can judge."""
     job = work / 'job'
     (job / 'trees').mkdir(parents=True)
-    (job / 'cases').mkdir()
     trees = patches(package, answer)
     for name, applied in trees.items():
         admit.make_tree(job / 'trees' / name, applied, deadline)
-    shutil.copy(admit.RUNNER, job / 'caserun.go')
-    job_cases = []
-    for number, case in enumerate(cases if sandbox == 'host' else ()):
-        data = case['stdin'] if case['stdin'] is not None else admit.bench.expand_stdin(case['stdin_gen'], deadline)
-        (job / 'cases' / str(number)).write_bytes(data)
-        job_cases.append({'id': case['id'], 'args': case['args'], 'stdin': f'cases/{number}',
-                          'timeout_seconds': case['timeout']})
-    (job / 'job.json').write_text(json.dumps(
-        {'trees': [{'name': name, 'tests': True} for name in trees], 'cases': job_cases}))
-    results = admit.run_sandbox(job, sandbox, deadline)
-    if set(results) != set(trees):
-        raise Problem('sandbox did not report every tree')
+    if COMPILES in trees:
+        only_compile_tests(job / 'trees' / COMPILES)
+    results = admit.run_job(job, list(trees), cases, sandbox, deadline)
     for name, result in results.items():
-        if result.get('failed'):
-            raise Problem(f'{name}: {result["failed"]}')
         if not result['built']:
             raise Problem(f'{name} does not build')
-    judged = [name for name in trees if name != 'wrong-with-proper-test']
+    judged = [name for name in trees if name not in (PROPER, COMPILES)]
     if sandbox == 'docker':
         admit.run_oracle(job / 'trees', judged, results, cases, deadline)
     return results, {name: admit.failed_cases(results[name], cases) for name in judged}
@@ -278,7 +283,9 @@ def check_runs(answer, cases, results, failures):
     if answer['category'] == WEAK_TEST:
         rules['candidate_passes_every_case'] = not failures['candidate']
         rules['weak_test_accepts_the_wrong_version'] = results['wrong']['tests']
-        rules['proper_test_refuses_the_wrong_version'] = not results['wrong-with-proper-test']['tests']
+        # A test that doesn't compile fails too, but shows nothing.
+        rules['proper_test_compiles_with_the_wrong_version'] = results[COMPILES]['tests']
+        rules['proper_test_refuses_the_wrong_version'] = not results[PROPER]['tests']
     return rules
 
 
@@ -293,32 +300,12 @@ def check_package(package, sandbox, timeout):
                     'failed_cases': failures, 'cases': len(cases)}, measures(package, packet)
 
 
-def commit_trees(repository, trees, bundle):
-    """Bundle a base tree and its changes, each a child commit of the base. `trees` maps names to directories."""
-    commits = {}
-
-    def git(*args, env=admit.COMMIT_ENV):
-        return subprocess.run(['git', f'--git-dir={repository}', *args], env=env, check=True, capture_output=True,
-                              text=True, timeout=admit.GIT_SECONDS).stdout.strip()
-
-    git('init', '--quiet', '--object-format=sha1')
-    for name, directory in trees.items():
-        index = {**admit.COMMIT_ENV, 'GIT_INDEX_FILE': str(repository.with_name(f'index-{name}'))}
-        git(f'--work-tree={directory}', '-c', 'core.autocrlf=false', '-c', 'core.filemode=false', 'add', '--all',
-            '--force', env=index)
-        parent = ['-p', next(iter(commits.values()))] if commits else []
-        commits[name] = git('commit-tree', '-m', name, *parent, git('write-tree', env=index))
-        git('update-ref', f'refs/heads/{name}', commits[name])
-    git('bundle', 'create', str(bundle), '--all')
-    return commits
-
-
 def prepare(package, output):
     """Write what one review of this package needs. Nothing from the answer key goes in."""
     with tempfile.TemporaryDirectory(prefix='gascity-corpus-') as temp:
         packet, base, candidate = build_packet(package, Path(temp))
         summary = review_packet.write_packets(output, [packet])
-        commits = commit_trees(Path(temp) / 'repository', {'base': base, 'candidate': candidate},
+        commits = admit.commit_trees(Path(temp) / 'repository', {'base': base, 'candidate': candidate},
                                output / 'candidate.bundle')
     command = bench_command(output / 'candidate.bundle', commits['base'], commits['candidate'])
     (output / 'repro-command.json').write_text(json.dumps(command) + '\n')
@@ -339,6 +326,7 @@ def main(argv=None):
     checking = commands.add_parser('check', allow_abbrev=False, help='prove the properties of every package')
     checking.add_argument('--sandbox', choices=('docker', 'host'), default='docker',
                           help='docker: networkless containers (default). host: local Go toolchain, for authoring only')
+    checking.add_argument('--set', type=Path, metavar='DIR', help='a whole corpus: every directory in DIR is a package')
     checking.add_argument('--timeout', type=int, default=900, help='seconds allowed for each package (default 900)')
     preparing = commands.add_parser('prepare', allow_abbrev=False, help='write the packet and the repro command of a package')
     preparing.add_argument('package', type=Path)
@@ -357,8 +345,14 @@ def main(argv=None):
             return 3
         print(json.dumps(result, indent=1))
         return 0
-    packages = [path.resolve() for path in args.packages] or sorted(CORPUS.glob('C*'))
-    report = {'schema': 1, 'sandbox': args.sandbox, 'packages': {}}
+    if args.set and args.packages:
+        parser.error('give --set or packages, not both')
+    packages = [path.resolve() for path in args.packages] or sorted(
+        path for path in (args.set or CORPUS).resolve().iterdir() if path.is_dir())
+    if len({path.name for path in packages}) != len(packages):
+        parser.error('two packages have the same ID')  # one report would hide the other
+    whole = not args.packages
+    report = {'schema': 1, 'sandbox': args.sandbox, 'set_checked': whole, 'packages': {}}
     if args.sandbox == 'docker':
         admit.bench.remove_leftovers()
     answers, rows = [], []
@@ -371,7 +365,9 @@ def main(argv=None):
             report['packages'][package.name] = {'ok': False, 'problems': [str(exc) or type(exc).__name__]}
         print(f'corpus: {package.name} done', file=sys.stderr, flush=True)
     complete = len(rows) == len(packages) > 0
-    if not args.packages:  # the whole set
+    if not whole:
+        print('corpus: the packages were not compared as a set', file=sys.stderr)
+    else:
         report['measures'], problems = check_likeness(rows)
         report['set_problems'] = problems + check_categories(answers)
         complete = complete and not report['set_problems']

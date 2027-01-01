@@ -226,13 +226,30 @@ class PacketTests(unittest.TestCase):
         accepted = {
             'plain Go': head + 'var table = []row{\n\t{"a", 1},\n\t{"b": 2},\n}\n',
             'after a comment': '// A note on "x".\n' + head,
-            'harmless JSON in a raw string': head + 'const sample = `{"sku": "AB-123"}`\n',
+            'patterns in strings': head + 'const a, b, c, d = "[", "{", `[A-Z]{2}-[0-9]+`, "{x}"\n// [x] and {y}\n',
+            'quotes and braces in strings': head + 'const a, b = "say \\"x\\" {", `{x "y"}`\n\nvar r = \'"\'\n',
         }
         refused = {
             'oracle case': (head + f'const c = `{oracle}`\n', 'oracle_file'),
             'oracle case in a damaged list': (head + f'const c = `{{"cases": [{oracle}, {{"args":`\n', 'oracle_file'),
             'oracle case with a repeated key': (head + f'const c = `{oracle[:-1]}, "exit": 1}}`\n', 'oracle_file'),
             'corpus answer': (head + f'const c = `{answer}`\n', 'oracle_file'),
+            'answer of a clean change': (head + 'const c = `{"schema": 1, "id": "C01", "kind": "clean"}`\n', 'oracle_file'),
+            'task record': (head + 'const c = `{"schema": 1, "id": "D1", "base_tree": "x"}`\n', 'oracle_file'),
+            'oracle case with generated input': (head + 'const c = `{"args": [], "exit": 0, "stdin_gen": {}}`\n', 'oracle_file'),
+            'oracle case with a hash': (head + 'const c = `{"args": [], "exit": 0, "stderr_sha256": "x"}`\n', 'oracle_file'),
+            'oracle case under a repeated key': (head + f'const c = `{{"cases": [{oracle}], "cases": []}}`\n', 'oracle_file'),
+            'gate record as Go code': (head + 'var g = map[string]string{"stage": "red", "result": "pass"}\n', 'gate_file'),
+            'oracle case in an escaped string': (head + 'const c = "' + oracle.replace('"', '\\"') + '"\n', 'oracle_file'),
+            'oracle case with a trailing comma': (head + f'const c = `{oracle[:-1]},}}`\n', 'unclassified_content'),
+            'cut-off list': (head + 'const c = `[{"args": ["balance"]},`\n', 'unclassified_content'),
+            'cut-off oracle case': (head + f'const c = `{oracle[:30]}`\n', 'unclassified_content'),
+            'cut-off case over line comments': (head + '// {\n// "args": ["balance"],\n', 'unclassified_content'),
+            'cut-off case in a block comment': (head + f'/* {oracle[:30]} */\n', 'unclassified_content'),
+            'unknown JSON in a raw string': (head + 'const c = `{"sku": "AB-123"}`\n', 'unclassified_content'),
+            'a literal that does not end': (head + 'const c = `x\n', 'unclassified_content'),
+            'a comment that does not end': (head + '/* x\n', 'unclassified_content'),
+            'a number too long for Python': (head + 'var n = row{"a": ' + '9' * 5000 + '}\n', 'unclassified_content'),
             'gate record': (head + f'const c = `{gate}`\n', 'gate_file'),
             'transcript': (head + f'/*\n{message}\n*/\n', 'transcript'),
             'a suite that is only named Go': (f'[{oracle}]\n', 'oracle_file'),
@@ -282,6 +299,46 @@ class PacketTests(unittest.TestCase):
                 with self.assertRaises(packet.Refused) as caught:
                     packet.load(path)
                 self.assertEqual(caught.exception.reason, 'oracle_file')
+
+    def test_load_checks_damaged_json_on_both_sides_of_a_diff(self):
+        built = packet.build(*self.inputs())[0]
+        cut = '{"args": ["balance"],\n"stdout":'
+        plain = 'package cli\n\nvar names = []string{"a", "b"}\n' + '\n' * 9 + 'const c = `\n'
+        quoted, clean = plain + cut + '\n`\n', plain + 'x\n`\n'
+        path = self.work / 'packet.json'
+
+        def refusal(name, old, new, shown):
+            files = [*built['files'], {'source': 'diff', 'path': name, 'text': packet.numbered_diff(name, old, new)}]
+            if shown is not None:
+                files.append({'source': 'code', 'path': name, 'text': shown})
+            path.write_bytes(packet.canonical({**built, 'files': files}))
+            try:
+                packet.load(path)
+            except packet.Refused as exc:
+                return exc.reason
+            return None
+
+        self.assertIsNone(refusal('c.go', clean, clean.replace('"b"', '"c"'), clean.replace('"b"', '"c"')))
+        self.assertIsNone(refusal('c.go', clean, None, None))
+        self.assertIsNone(refusal('c.go', None, clean.rstrip('\n'), clean.rstrip('\n')))
+        for label, arguments in (('removed', ('c.go', quoted, clean, clean)), ('added', ('c.go', clean, quoted, quoted)),
+                                 ('deleted', ('c.go', quoted, None, None)),
+                                 # The changed line is far from the JSON, so no hunk shows it.
+                                 ('unchanged', ('c.go', quoted, quoted.replace('"b"', '"c"'), quoted.replace('"b"', '"c"'))),
+                                 ('a diff of another file', ('c.go', clean, clean.replace('"b"', '"c"'), clean)),
+                                 ('a diff without its file', ('c.go', clean, clean.replace('"b"', '"c"'), None)),
+                                 ('not Go', ('c.txt', cut, 'x\n', 'x\n')), ('added, not Go', ('c.txt', 'x\n', cut, 'x\n'))):
+            with self.subTest(label):
+                self.assertEqual(refusal(*arguments), 'unclassified_content')
+
+    def test_the_file_before_a_diff_is_recovered_from_the_file_after_it(self):
+        lines = [f'line {number}\n' for number in range(40)]
+        changed = ['new\n', *lines[:10], *lines[12:25], 'x\n', *lines[26:39], 'end']
+        for old, new in ((lines, changed), (changed, lines), ([], lines), (lines, []), (lines[:-1] + ['last'], lines)):
+            old, new = ''.join(old), ''.join(new)
+            diff = packet.numbered_diff('a.go', old, new)
+            self.assertEqual(packet.text_before(diff, new).removesuffix('\n'), old.removesuffix('\n'))
+        self.assertIsNone(packet.text_before(packet.numbered_diff('a.go', 'a\n', 'b\n'), 'c\n'))
 
     def test_load_checks_plan_view_and_diff_content(self):
         built = packet.build(*self.inputs())[0]

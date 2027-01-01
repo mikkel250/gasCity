@@ -9,7 +9,8 @@
 - **R3.** A DATE is `YYYY-MM-DD` and a real date. Anything else is the command line error `bad date Q`, a missing value
   is `--from needs a date`, and a repeat is `duplicate flag "--from"`; the same goes for `--to`. A first date later than
   the last one is `--from is after --to`.
-- **R4.** The flags follow the SKU, in either order. Any other argument there is the error that two SKUs give today.
+- **R4.** The flags follow the SKU, in either order. Any other argument there is the error that two SKUs give today. A
+  first argument that is not a SKU is `bad sku Q`, whatever follows it.
 - **R5.** The flags only leave lines out. `ON_HAND` and `HELD` still count every earlier event, and both lines of a
   `MOVE` stay together.
 - **R6.** If the SKU has applied events but none in the range, nothing is printed and there is no `no events` line. That

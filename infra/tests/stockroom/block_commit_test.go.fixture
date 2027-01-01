@@ -1,0 +1,130 @@
+package ledger
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"example.invalid/gascity/stockroom/internal/event"
+)
+
+// play takes one step for each line, numbered from first: begin, commit, fail, or an event on 2026-03-01.
+// It returns the ledger's diagnostics.
+func play(t *testing.T, l *Ledger, first int, steps string) []string {
+	t.Helper()
+	var diags []string
+	for i, step := range strings.Split(strings.TrimSpace(steps), "\n") {
+		var diag *event.Diagnostic
+		switch step = strings.TrimSpace(step); step {
+		case "begin":
+			diag = l.Begin(first + i)
+		case "commit":
+			diag = l.Commit(first + i)
+		case "fail":
+			l.Fail()
+		default:
+			ev, ok, syntax := event.ParseLine(first+i, "2026-03-01T"+step)
+			if !ok {
+				t.Fatalf("%q does not parse: %v", step, syntax)
+			}
+			diag = l.Apply(ev)
+		}
+		if diag != nil {
+			diags = append(diags, diag.String())
+		}
+	}
+	return diags
+}
+
+func TestCommitBlock(t *testing.T) {
+	for _, tt := range []struct {
+		name, steps string
+		diags       []string
+		positions   []Row
+		applied     []int // lines
+	}{
+		{"kept", `begin
+			10:00:00Z RECV AB-123 10 W1
+			10:00:00Z SHIP AB-123 10 W1
+			commit
+			begin
+			commit`, nil, []Row{row("AB-123", "W1", 0, 0)}, []int{2, 3}},
+		{"begin in a block", `begin
+			10:00:00Z RECV AB-123 1 W1
+			begin
+			commit
+			commit`, []string{"line 3: block already open (line 1)", "line 4: block from line 1 rolled back", "line 5: no open block"},
+			nil, nil},
+		{"restores the clock", `10:00:00Z RECV AB-123 1 W1
+			begin
+			10:09:00Z RECV AB-123 1 W1
+			fail
+			commit
+			10:00:00Z RECV AB-123 1 W1
+			09:00:00Z RECV AB-123 1 W1`, []string{"line 5: block from line 2 rolled back", "line 7: timestamp before line 6"},
+			[]Row{row("AB-123", "W1", 2, 0)}, []int{1, 6}},
+		{"failures before the block", `10:00:00Z SHIP AB-123 1 W1
+			fail
+			begin
+			10:00:00Z RECV AB-123 1 W1
+			commit`, []string{"line 1: insufficient stock: AB-123 at W1 has 0 available, need 1"},
+			[]Row{row("AB-123", "W1", 1, 0)}, []int{4}},
+		{"failure of the last block", `begin
+			fail
+			10:00:00Z RECV AB-123 1 W1
+			commit
+			begin
+			10:00:00Z RECV AB-123 2 W1
+			commit`, []string{"line 4: block from line 1 rolled back"}, []Row{row("AB-123", "W1", 2, 0)}, []int{6}},
+		{"keeps the clock", `begin
+			10:09:00Z RECV AB-123 1 W1
+			commit
+			10:01:00Z RECV AB-123 1 W1`, []string{"line 4: timestamp before line 2"}, []Row{row("AB-123", "W1", 1, 0)}, []int{2}},
+	} {
+		l := New()
+		if diags := play(t, l, 1, tt.steps); !reflect.DeepEqual(diags, tt.diags) {
+			t.Errorf("%s: diagnostics %q, want %q", tt.name, diags, tt.diags)
+		}
+		if got := l.Positions(); len(got) != len(tt.positions) || len(got) > 0 && !reflect.DeepEqual(got, tt.positions) {
+			t.Errorf("%s: positions %v, want %v", tt.name, got, tt.positions)
+		}
+		var applied, journal []int
+		for _, ev := range l.Applied() {
+			applied = append(applied, ev.Line)
+		}
+		for _, entry := range l.Journal() {
+			journal = append(journal, entry.Line)
+		}
+		if !reflect.DeepEqual(applied, tt.applied) || !reflect.DeepEqual(journal, tt.applied) {
+			t.Errorf("%s: applied %v, journal %v, want %v", tt.name, applied, journal, tt.applied)
+		}
+	}
+
+	const before = `10:00:00Z RECV AB-123 10 W1
+		10:00:00Z HOLD AB-123 4 W1 id=h1
+		10:00:00Z HOLD AB-123 1 W1 id=h2`
+	l, untouched := New(), New()
+	play(t, l, 1, before)
+	play(t, untouched, 1, before)
+	diags := play(t, l, 4, `begin
+		10:00:00Z RELEASE AB-123 1 W1 id=h1
+		10:00:00Z RELEASE AB-123 1 W1 id=h2
+		10:00:00Z HOLD AB-123 1 W1 id=h3
+		10:00:00Z RECV CD-456 1 W2
+		10:00:00Z SHIP AB-123 99 W1
+		commit`)
+	want := []string{"line 9: insufficient stock: AB-123 at W1 has 6 available, need 99", "line 10: block from line 4 rolled back"}
+	if !reflect.DeepEqual(diags, want) {
+		t.Errorf("diagnostics %q, want %q", diags, want)
+	}
+	if !reflect.DeepEqual(l.Positions(), untouched.Positions()) || !reflect.DeepEqual(l.Journal(), untouched.Journal()) ||
+		!reflect.DeepEqual(l.Applied(), untouched.Applied()) {
+		t.Errorf("after the rollback: %v, want %v", l.Positions(), untouched.Positions())
+	}
+	diags = play(t, l, 11, `10:00:00Z RELEASE AB-123 4 W1 id=h1
+		10:00:00Z RELEASE AB-123 1 W1 id=h2
+		10:00:00Z RELEASE AB-123 1 W1 id=h3`)
+	if want := []string{`line 13: unknown hold "h3"`}; !reflect.DeepEqual(diags, want) {
+		t.Errorf("holds after the rollback: %q, want %q", diags, want)
+	}
+}

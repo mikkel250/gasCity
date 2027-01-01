@@ -31,18 +31,20 @@ The packet builder refuses everything in `answer-key/` by name, and JSON that lo
 ```sh
 python3 -I infra/reviewer/corpus.py check                          # every package, in networkless containers
 python3 -I infra/reviewer/corpus.py check benchmark/review-dev/C01 # one package, without the comparison of the set
+python3 -I infra/reviewer/corpus.py check --set DIR                # every directory in DIR, for a private corpus
 python3 -I infra/reviewer/corpus.py check --sandbox host           # local Go toolchain, while authoring only
 ```
 
-It exits 0 only if all of this holds. Building, testing and judging go through `benchmark/admit.py` and the benchmark oracle.
+The Python needs [`infra/planner/requirements.txt`](../../infra/planner/requirements.txt). `set_checked` in the report says
+whether the packages were compared as a set. It exits 0 only if all of this holds. Building, testing and judging go through `benchmark/admit.py` and the benchmark oracle.
 
-- **Every package:** the files are the ones above. The packet builder makes exactly one packet. Every requirement has a
+- **Every package:** the files are the ones above. The plan passes preflight. The packet builder makes exactly one packet. Every requirement has a
   case. The base passes its own tests and fails the suite. The correct version builds, passes its tests and passes every
   case. No word in the spec, the plan or the added lines hints at a defect.
 - **Faulty:** the candidate builds and passes its visible tests. The proof case fails on it and passes on the correct
   version, and every case that fails is about the violated requirement. A timeout or a kill is not a proof.
 - **Weak test:** the candidate's code passes every case. The wrong implementation passes the candidate's tests, fails the
-  proof case, and fails the corrected tests.
+  proof case, and fails the corrected tests, which compile with it.
 - **The whole set:** every category appears equally often, and faulty and clean changes are alike.
 
 **What "alike" means.** The script measures lines added and removed, files changed, test lines and comment lines added,

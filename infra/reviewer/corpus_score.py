@@ -18,21 +18,24 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT))
 from infra.reviewer import corpus  # noqa: E402
 from infra.reviewer.packet import Refused, canonical, inside_checkout  # noqa: E402
-from infra.reviewer.repro import SandboxError, bench_command, command_sandbox  # noqa: E402
 
 NEAR_LINES = 3
+REPRO_SECONDS = 600
+# Reasons of review.py, each for what it says about the review. Any other reason, known or not, is for a person.
+# The reviewer saw the packet and gave no usable review of it.
+REVIEWER = ('timeout', 'invalid_output', 'incomplete_coverage', 'tool_used', 'reviewer_declined', 'unresolved_requirement')
 # What the experiment ledger calls the infrastructure that failed. Nothing was learned about the reviewer.
-INFRASTRUCTURE = {'repro_failed': 'oracle', 'cleanup_failed': 'docker', 'cli_version_unavailable': 'docker',
-                  'infra_error': 'controller', 'internal_error': 'controller', 'interrupted': 'controller'}
+INFRASTRUCTURE = {'repro_failed': 'oracle', 'cli_version_unavailable': 'docker', 'infra_error': 'controller',
+                  'internal_error': 'controller'}
+DOCKER_EXITS = (125, 126, 127)  # `docker run` could not start the container or the CLI in it
 PROVIDER = ('provider_error', 'model_mismatch')
-# The review was given something other than this package's packet, or nothing.
-OPERATOR = ('invalid_arguments', 'invalid_packet', 'gate_file', 'oracle_file', 'transcript', 'unclassified_content')
 SHOWN = ('id', 'title', 'requirement', 'file', 'line', 'evidence', 'failure', 'repro')
 OUTCOMES = {'defect': ('caught', 'missed', 'needs_adjudication', 'failed_review'),
             'clean': ('no_alarm', 'false_alarm', 'failed_review')}
@@ -63,22 +66,27 @@ def near(finding, planted):
                and item['first'] - NEAR_LINES <= finding['line'] <= item['last'] + NEAR_LINES for item in planted)
 
 
-def run_repros(package, answer, findings, run=None):
-    """Run each repro on the faulty and on the correct version. Returns {id: (faulty result, correct result)}."""
-    cases = [{'id': finding['id'], **finding['repro']} for finding in findings if finding['repro'] is not None]
-    if not cases:
+def run_repros(package, answer, findings):
+    """Run each repro on the faulty and on the correct version. Returns {id: (faulty outcome, correct outcome)}.
+
+    Outcomes are the oracle's own: 'pass', or what went wrong. bench.py's `repro` would call a timeout `differ`.
+    """
+    admit = corpus.admit
+    claims = [{'id': finding['id'], **finding['repro']} for finding in findings if finding['repro'] is not None]
+    if not claims:
         return {}
+    cases = admit.bench.parse_repro(json.dumps({'schema': 1, 'cases': claims}).encode())
+    deadline = time.monotonic() + REPRO_SECONDS
     with tempfile.TemporaryDirectory(prefix='gascity-score-') as temp:
-        work, trees = Path(temp), {'base': Path(temp) / 'base'}
-        corpus.admit.make_tree(trees['base'], [])
         applied = corpus.patches(package, answer)
-        for name in ('candidate', 'reference'):
-            trees[name] = work / name
-            corpus.admit.make_tree(trees[name], applied[name])
-        commits = corpus.commit_trees(work / 'repository', trees, work / 'trees.bundle')
-        results = [(run or command_sandbox)(bench_command(work / 'trees.bundle', commits['base'], commits[name]))(cases)
-                   for name in ('candidate', 'reference')]
-    return {case['id']: (results[0][case['id']], results[1][case['id']]) for case in cases}
+        # The oracle needs the seed as the base and runs nothing on it.
+        trees = {name: {'tree': name, 'built': name != 'seed'} for name in ('seed', 'candidate', 'reference')}
+        for name in trees:
+            admit.make_tree(Path(temp) / name, applied[name], deadline)
+        admit.bench.remove_leftovers()
+        admit.run_oracle(Path(temp), list(trees), trees, cases, deadline)
+        failures = [admit.failed_cases(trees[name], cases) for name in ('candidate', 'reference')]
+    return {case['id']: tuple(failed.get(case['id'], 'pass') for failed in failures) for case in cases}
 
 
 def judge_defect(answer, findings, results):
@@ -86,8 +94,10 @@ def judge_defect(answer, findings, results):
     judged = {}
     for finding in findings:
         if finding['repro'] is not None:
-            # It fails on the faulty version and passes on the correct one.
-            judged[finding['id']] = 'repro' if results[finding['id']] == ('differ', 'match') else None
+            # It fails on the faulty version and passes on the correct one. A timeout or a kill can be the
+            # machine's doing, so a person looks.
+            faulty, correct = results[finding['id']]
+            judged[finding['id']] = 'repro' if faulty in corpus.admit.bench.WRONG_ANSWER and correct == 'pass' else None
         else:
             judged[finding['id']] = 'requirement_and_line' if (
                 finding['requirement'] == answer['requirement'] and near(finding, answer['planted'])) else None
@@ -106,21 +116,24 @@ def read_adjudication(path, review_sha256, pending):
     return answers
 
 
-def score(package, record, review_sha256, adjudication=None, run=None):
-    """Return the receipt for one review. `run` replaces the sandbox adapter in tests."""
+def score(package, record, review_sha256, adjudication=None):
+    """Return the receipt for one review."""
     answer = corpus.load_answer(package)
     with tempfile.TemporaryDirectory(prefix='gascity-score-') as temp:
         packet, _, _ = corpus.build_packet(package, Path(temp))
     packet_sha256 = hashlib.sha256(canonical(packet)).hexdigest()
     if record.get('packet_sha256') != packet_sha256 and (record['status'] == 'reviewed' or 'packet_sha256' in record):
         raise Unusable('the review is of another packet')
+    attempts = record.get('attempts') or [{}]
     findings = record.get('findings') or []
     live = [finding for finding in findings if finding['quote_found']]
     completed = record['status'] == 'reviewed'
     receipt = {
         'schema': 1, 'id': answer['id'], 'kind': answer['kind'], 'class': answer.get('category', 'clean'),
         'packet_sha256': packet_sha256, 'review_sha256': review_sha256, 'review_status': record['status'],
-        'review_reason': '' if completed else record.get('reason', ''), 'outcome': None, 'caught_by': {},
+        'review_reason': '' if completed else record.get('reason', ''), 'review_stop': record.get('stop') is not False,
+        'review_exit_code': attempts[-1].get('exit_code'), 'packet_verified': 'packet_sha256' in record,
+        'outcome': None, 'caught_by': {},
         'dropped_findings': len(findings) - len(live), 'open_findings': [], 'corpus_questions': [],
         'wall_seconds': (record.get('duration_ms') or 0) / 1000,
     }
@@ -132,7 +145,7 @@ def score(package, record, review_sha256, adjudication=None, run=None):
             {field: finding[field] for field in SHOWN} for finding in live
             if finding['repro'] is not None and finding['repro_result'] != 'not_reproduced']
     else:
-        results = run_repros(package, answer, live, run)
+        results = run_repros(package, answer, live)
         judged = judge_defect(answer, live, results)
         receipt['caught_by'] = {id_: how for id_, how in judged.items() if how}
         pending = [finding for finding in live if judged[finding['id']] is None]
@@ -160,14 +173,20 @@ def ledger_event(receipt, receipt_sha256):
     reason = receipt['review_reason']
     if receipt['outcome'] == 'needs_adjudication':
         return None, 'a person must adjudicate the open findings first'
+    if not receipt['packet_verified']:
+        return None, 'nothing shows that the reviewer got this packet: a person must look'
     if receipt['outcome'] == 'failed_review':
         if reason in PROVIDER:
             return {'event': 'stop', 'reason': 'provider', 'receipt_sha256': receipt_sha256}, ''
-        if reason in INFRASTRUCTURE:
-            return {'event': 'run', 'status': 'infra',
-                    'data': {'reason': INFRASTRUCTURE[reason], 'receipt_sha256': receipt_sha256}}, ''
-        if reason in OPERATOR:
-            return None, 'the reviewer never got this packet: prepare it again'
+        if receipt['review_stop']:
+            # The ledger would allow another call, and the first one may still be running.
+            return None, f'the review stopped ({reason}): a person must settle it before any other call'
+        failed = 'docker' if reason == 'cli_exit' and receipt['review_exit_code'] in DOCKER_EXITS else \
+            INFRASTRUCTURE.get(reason)
+        if failed:
+            return {'event': 'run', 'status': 'infra', 'data': {'reason': failed, 'receipt_sha256': receipt_sha256}}, ''
+        if reason not in REVIEWER:
+            return None, f'the review failed in a way that says nothing about the reviewer ({reason}): a person must look'
         if receipt['kind'] == 'clean':
             # A false signal would say that the reviewer passed the clean diff, which it did not.
             return None, 'the ledger has no form for a clean packet whose review failed'
@@ -224,7 +243,7 @@ def main(argv=None):
         record, review_sha256 = read_record(args.findings)
         receipt = score(args.package.resolve(), record, review_sha256, args.adjudication)
         digest = write_receipt(args.receipt, receipt)
-    except (Unusable, corpus.admit.Problem, Refused, SandboxError, KeyError, TypeError, ValueError, OSError,
+    except (Unusable, corpus.admit.Problem, corpus.admit.bench.Refused, Refused, KeyError, TypeError, ValueError, OSError,
             subprocess.SubprocessError) as exc:
         print(f'corpus-score: {exc if str(exc) else type(exc).__name__}', file=sys.stderr)
         return 3

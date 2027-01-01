@@ -12,6 +12,7 @@ Review is not enabled in any profile, and nothing here is a factory gate. No liv
 | `repro.py` | The interface to the oracle sandbox for `repro`, and the command that serves it |
 | `corpus.py` | Checks a review corpus, and prepares one of its packets for a review |
 | `corpus_score.py` | Scores a review of a corpus package (section 4.6) |
+| `fix_round.py` | Applies the offline P8 rules to reviews, planner answers and repro results |
 | `prompt-v1.txt` | The section 4.2 prompt, byte for byte. A changed prompt is a new file and a new arm |
 | `findings-schema-v1.txt` | The section 4.3 schema that fills `{SCHEMA}` |
 
@@ -32,7 +33,7 @@ A packet holds `spec.md`; each bead's ID, title, criteria, `files` and `test_fil
 
 - **Size.** The text sent to the model is at most 96 KiB. A larger change is split into one packet per bead (`packet-<bead>.json`). If one bead is still too large, or a changed file belongs to no bead, or a bead changed none of its files, the result is `cannot_review`. Nothing is ever cut. A file with very many repeated lines gets a diff that is complete but may not be the shortest.
 - **Forbidden inputs.** Gate files, oracle files, transcripts and other reviews are refused by name or by recognizable JSON shape, including nested objects and JSON lines. Both sides of a change are checked. The public plan view is the only allowed JSON document; unrecognized or malformed JSON-shaped content is refused as `unclassified_content`, even under a neutral filename. Names include a corpus package's `answer-key/` and its files.
-- **Go source.** In Go, a brace before a quote is ordinary (`[]string{"a", "b"}`), so a `.go` file is refused only for JSON that decodes as an oracle case, a corpus answer, a gate record or a transcript, wherever it is in the file. Damaged or unknown JSON in Go source passes; in every other file it is refused. The file must have its `package` clause before any JSON, or the strict rule applies. So it does to Go text over 192 KiB, which fits no packet. Go text that takes too long to rule out is refused.
+- **Go source.** In Go, a brace before a quote is ordinary (`[]string{"a", "b"}`). So the code of a `.go` file is refused only for JSON that decodes as an oracle case, a corpus answer, a task record, a gate record or a transcript. Its literals and comments get the strict rule of every other file: any JSON in them is refused, damaged or not. This includes `{"` at the start of a cut-off object. A `.go` file that doesn't start with its `package` clause, has a literal or comment without an end, or is too long for a packet gets the strict rule throughout. A diff alone doesn't show what is code, so `review.py` also rebuilds the file before the change from the diff and the file after it, and refuses a diff that doesn't fit.
 - **Limits of this guard.** It does not identify protected facts retyped as source or prose; the operator must keep such material out of all packet inputs. An unchanged file that the plan does not name is neither refused nor included.
 - **Same inputs, same bytes.** A packet is canonical JSON. `review.py` refuses one that is not in that form, such as a reformatted one. It does not detect an edit that keeps the form; compare `packet_sha256` with the hash `packet.py` printed.
 
@@ -87,7 +88,7 @@ Only invalid output earns a rerun, once, with the same prompt. Both calls' token
 - `quote_found`: whether the quote is an exact substring of the named packet file. If not, the finding is dropped: `disposition` is `declined` with reason `quote_not_in_packet`.
 - `repro_result`: `reproduced`, `not_reproduced`, `not_run`, or `null` when there is no `repro` or the finding was dropped. A `not_reproduced` finding becomes `advisory`.
 - `fix_complexity`: `Routine` is raised to `Complex` when `specific_fix` is empty. `fix_complexity_reported` keeps the original.
-- `disposition`: P2 and P3 are `advisory`. A surviving P0 or P1 is `pending` until triage and the fix round (P8) record `fixed` or `declined`.
+- `disposition`: P2 and P3 are `advisory`. A surviving P0 or P1 is `pending` until the fix round (P8) records its final state. A P1 below 75 confidence ends as `advisory`.
 
 Reproduction shows what the code does. Whether the stated expectation follows from the spec still needs triage.
 
@@ -122,9 +123,9 @@ The score follows section 4.6. A finding whose quote is not in the packet is dro
 
 | Finding | Counts as |
 |---|---|
-| Its `repro` fails on the faulty version and passes on the correct one. The scorer runs both itself | caught |
+| Its `repro` gives a wrong exit status or output on the faulty version and passes on the correct one. The scorer runs both itself in the benchmark oracle | caught |
 | It has no `repro`, and names the violated requirement and a line within three of the planted change | caught |
-| Anything else, such as a `repro` that shows something different | open: a person decides |
+| Anything else, such as a `repro` that shows something different, or that timed out or was killed on either version | open: a person decides |
 
 | Outcome | Package | Meaning |
 |---|---|---|
@@ -137,15 +138,37 @@ To decide open findings, write `{"schema": 1, "review_sha256": "<from the receip
 
 On a clean package, a finding with a `repro` that was not refuted is listed under `corpus_questions`. If it is right, the package is at fault and leaves the corpus for every arm.
 
+**What a failed review counts as.** This follows from the reason that `review.py` gives. Any reason not listed, known or not, gives no event and needs a person.
+
+| Reason | Event |
+|---|---|
+| `timeout`, `invalid_output`, `incomplete_coverage`, `tool_used`, `reviewer_declined`, `unresolved_requirement` | On a faulty packet, a miss. On a clean one, none |
+| `repro_failed`, `cli_version_unavailable`, `infra_error`, `internal_error`, and `cli_exit` with status 125, 126 or 127 | `infra`, which allows one retry |
+| `provider_error`, `model_mismatch` | `stop` |
+| Any other review that stopped, such as `cleanup_failed` or `interrupted` | None. The first call may still be running |
+| A record without this packet's hash, such as `packet_too_large` | None. Nothing shows that the reviewer got it |
+
 **For the experiment runner.** `review` prints the `event` that [`experiment.py`](../pilot-telemetry/README.md#phase-2-experiments) records; add the `slot`. `corpus.py units` prints the unit metadata. Both work for a private corpus with the same layout outside this checkout. The ledger and the design don't fit in two places, and the scorer doesn't paper over them:
 
-- **A clean packet whose review failed has no event.** The ledger takes only true or false for "changes requested", and false would call the failed review clean. This needs a decision before E2. Failures of the oracle, Docker or the runner are `infra` events, a provider or model error is a `stop`, and a failed review of a faulty packet is a miss.
+- **A clean packet whose review failed has no event.** The ledger takes only true or false for "changes requested", and false would call the failed review clean. This needs a decision before E2 is registered.
 - **A package found to be at fault can't be removed.** The ledger requires 24 faulty and 12 clean packets and can only exclude a pair for infrastructure or contamination.
+
+## One fix round (P8, R1)
+
+[`fix_round.py`](fix_round.py) implements the [decision rules](../../docs/plans/frontier/review-fix-round.md#3-who-decides-and-by-what-rule). It makes no calls, starts no runs and stores no state. The runner and operator wiring are separate units.
+
+1. `collect_review` takes one validated runner record per packet. `first/B2/F1` and `first/B3/F1` are different findings; `whole` names an unsplit packet. A request becomes fixable only with a differing repro, a requirement from that packet and encoded `given` and `expect` fields of at most 600 characters each. `repro_results` distinguishes a build failure from an unanswered command.
+2. `check_answer` checks the planner's JSON, including quoted declines, and returns a `FixPlan`. For each assigned criterion it replaces the planner's example and requirement list with those of the findings. Other criteria keep their examples. The script follows references in each criterion’s requirements until it finds no new IDs. `cut_spec` copies just those requirement blocks and all surrounding text. The caller still runs both preflights on the new seed.
+3. `repro_gaps` needs an answer for each assigned finding on the original candidate and every green commit of the graft. Only an empty list permits a recheck. `defects_text` is the limited view of the first review for that single packet.
+4. `decide` returns the outcome, counting candidate, gaps and final dispositions. `carried` uses candidate commit IDs: a differing command is `confirmed`, an absent check or build failure is `not_checked`, and a match is omitted. Only `fixed` counts the graft.
+
+`has_result` distinguishes a finished step from a missing result. A packet write failure is not a refused model answer. On `NoResult`, stop for a person without closing the round. A bad planner answer instead raises `ValueError` with the reason for the one retry.
 
 ## Tests
 
 ```sh
 python3 -B -m unittest discover -s infra/tests -p 'test_reviewer*.py' -v
+python3 -B -m unittest infra.tests.test_fix_round -v
 ```
 
 They use synthetic trees, the dev tasks and the dev corpus, a fake `docker` that plays the CLI (`infra/tests/reviewer/docker`), and the fake sandbox. They call no model and read no login, and start no container unless `REVIEW_CORPUS_DOCKER=1` adds the real sandbox.

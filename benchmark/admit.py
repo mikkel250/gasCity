@@ -317,6 +317,54 @@ def run_sandbox(job_dir, sandbox, deadline):
     return trees
 
 
+def run_job(job, names, cases, sandbox, deadline):
+    """Build each tree in job/trees and run its own tests. On the host, also run the cases. Returns {name: result}.
+
+    In a container the oracle runs the cases afterwards (run_oracle).
+    """
+    shutil.copy(RUNNER, job / 'caserun.go')
+    (job / 'cases').mkdir()
+    job_cases = []
+    for number, case in enumerate(cases if sandbox == 'host' else ()):
+        try:
+            data = case['stdin'] if case['stdin'] is not None else bench.expand_stdin(case['stdin_gen'], deadline)
+        except bench.Refused:
+            raise Problem('timed out before the case input was made') from None
+        (job / 'cases' / str(number)).write_bytes(data)
+        job_cases.append({'id': case['id'], 'args': case['args'], 'stdin': f'cases/{number}',
+                          'timeout_seconds': case['timeout']})
+    (job / 'job.json').write_text(json.dumps(
+        {'trees': [{'name': name, 'tests': True} for name in names], 'cases': job_cases}))
+    trees = run_sandbox(job, sandbox, deadline)
+    if set(trees) != set(names):
+        raise Problem('sandbox did not report every tree')
+    for name in names:
+        if failure := trees[name].get('failed'):
+            raise Problem(f'{name}: {failure}')
+    return trees
+
+
+def commit_trees(repository, trees, bundle, deadline=None):
+    """Bundle trees, given as {name: directory}. The first is the base, and every other one a child commit of it."""
+    commits = {}
+
+    def git(*args, env=COMMIT_ENV):
+        return subprocess.run(['git', f'--git-dir={repository}', *args], env=env, check=True, capture_output=True,
+                              text=True, timeout=seconds_left(deadline, 'the oracle bundled the trees', GIT_SECONDS),
+                              ).stdout.strip()
+
+    git('init', '--quiet', '--object-format=sha1')
+    for name, directory in trees.items():
+        index = {**COMMIT_ENV, 'GIT_INDEX_FILE': str(repository.with_name(f'index-{name}'))}
+        git(f'--work-tree={directory}', '-c', 'core.autocrlf=false', '-c', 'core.filemode=false', 'add', '--all',
+            '--force', env=index)
+        parent = ['-p', next(iter(commits.values()))] if commits else []
+        commits[name] = git('commit-tree', '-m', name, *parent, git('write-tree', env=index))
+        git('update-ref', f'refs/heads/{name}', commits[name])
+    git('bundle', 'create', str(bundle), '--all')
+    return commits
+
+
 def run_oracle(trees_dir, names, trees, cases, deadline):
     """Run every case against every built tree through the benchmark oracle, and add what it found to `trees`.
 
@@ -337,23 +385,9 @@ def run_oracle(trees_dir, names, trees, cases, deadline):
         return Problem(what)
 
     with tempfile.TemporaryDirectory(prefix='gascity-bench-git-') as temp:
-        repository, commits = Path(temp) / 'repository', {}
-
-        def git(*args, env=COMMIT_ENV):
-            return subprocess.run(['git', f'--git-dir={repository}', *args], env=env, check=True, capture_output=True,
-                                  text=True, timeout=seconds_left(deadline, 'the oracle bundled the trees', GIT_SECONDS),
-                                  ).stdout.strip()
-
-        git('init', '--quiet', '--object-format=sha1')
-        # The oracle takes a base commit and a descendant with another tree. Every other tree is a child of the seed.
-        for name in names:
-            index = {**COMMIT_ENV, 'GIT_INDEX_FILE': str(Path(temp) / f'index-{name}')}
-            git(f'--work-tree={trees_dir / name}', '-c', 'core.autocrlf=false', '-c', 'core.filemode=false',
-                'add', '--all', '--force', env=index)
-            parent = ['-p', commits['seed']] if commits else []
-            commits[name] = git('commit-tree', '-m', name, *parent, git('write-tree', env=index))
-            git('update-ref', f'refs/heads/{name}', commits[name])
-        git('bundle', 'create', str(Path(temp) / 'trees.bundle'), '--all')
+        # The oracle takes a base commit and a descendant with another tree. names starts with 'seed', the base.
+        commits = commit_trees(Path(temp) / 'repository', {name: trees_dir / name for name in names},
+                               Path(temp) / 'trees.bundle', deadline)
         with bench.open_regular(Path(temp) / 'trees.bundle') as bundle, tempfile.TemporaryFile() as request:
             in_time('framed the cases')
             try:
@@ -469,27 +503,8 @@ def check_package(task_dir, sandbox, deadline):
             if not ID.fullmatch(patch.stem):
                 raise Problem(f'wrong/{patch.name}: name must be letters, digits, - and _')
             make_tree(job / 'trees' / f'wrong-{patch.stem}', [*seed_patches, patch], deadline)
-        shutil.copy(RUNNER, job / 'caserun.go')
-        (job / 'cases').mkdir()
-        job_cases = []
-        # In a container the sandbox builds and tests each tree, and the oracle runs the cases.
-        for number, case in enumerate(cases if sandbox == 'host' else ()):
-            try:
-                data = case['stdin'] if case['stdin'] is not None else bench.expand_stdin(case['stdin_gen'], deadline)
-            except bench.Refused:
-                raise Problem('timed out before the case input was made') from None
-            (job / 'cases' / str(number)).write_bytes(data)
-            job_cases.append({'id': case['id'], 'args': case['args'], 'stdin': f'cases/{number}',
-                              'timeout_seconds': case['timeout']})
         names = ['seed', 'reference', *(f'wrong-{patch.stem}' for patch in wrong)]
-        (job / 'job.json').write_text(json.dumps(
-            {'trees': [{'name': name, 'tests': True} for name in names], 'cases': job_cases}))
-        trees = run_sandbox(job, sandbox, deadline)
-        if set(trees) != set(names):
-            raise Problem('sandbox did not report every tree')
-        for name in names:
-            if failure := trees[name].get('failed'):
-                raise Problem(f'{name}: {failure}')
+        trees = run_job(job, names, cases, sandbox, deadline)
         if sandbox == 'docker':
             run_oracle(job / 'trees', names, trees, cases, deadline)
 

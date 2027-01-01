@@ -1,0 +1,94 @@
+package event
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// parsed returns the lines of a log, each as "NUMBER: MARKER", "NUMBER: EVENT" or its diagnostic.
+func parsed(t *testing.T, log string) []string {
+	t.Helper()
+	lines, err := ParseLog(strings.NewReader(log))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, line := range lines {
+		text := line.Event.Kind.String() + " " + line.Event.SKU
+		switch {
+		case line.Diag != nil && line.Diag.Line != line.Number:
+			text = "diagnostic of another line: " + line.Diag.String()
+		case line.Diag != nil:
+			text = line.Diag.Message
+		case line.Marker != "":
+			text = "marker " + line.Marker
+		case line.Event.Line != line.Number:
+			text = "event of another line"
+		}
+		got = append(got, Diagnostic{Line: line.Number, Message: text}.String())
+	}
+	return got
+}
+
+func TestParseLog(t *testing.T) {
+	const at = "2026-03-01T10:00:00Z "
+	for _, tt := range []struct {
+		name, log string
+		want      []string
+	}{
+		{"mixed", at + "BEGIN\n\n" + at + "RECV AB-123 5 W1 ref=BEGIN\noops\n# BEGIN BEGIN\n\t2026-03-01T10:00:00Z\t\tCOMMIT\r\n" + at + "ABORT",
+			[]string{"line 1: marker BEGIN", "line 3: RECV AB-123", "line 4: expected at least 5 fields",
+				"line 6: marker COMMIT", "line 7: marker ABORT"}},
+		{"rejected markers", "x BEGIN\nBEGIN BEGIN\n2026-02-30T10:00:00Z COMMIT\n" + at + "ABORT now\n" + at + "BEGIN a b c d\nx COMMIT now\n" +
+			"2026-03-01T9:00:00Z BEGIN\n",
+			[]string{`line 1: bad timestamp "x"`, `line 2: bad timestamp "BEGIN"`, `line 3: bad timestamp "2026-02-30T10:00:00Z"`,
+				"line 4: ABORT takes no fields", "line 5: BEGIN takes no fields", `line 6: bad timestamp "x"`,
+				`line 7: bad timestamp "2026-03-01T9:00:00Z"`}},
+		{"open quote", `x BEGIN "y`, []string{"line 1: unterminated quote"}},
+		{"not markers", at + "begin\n" + at + "BEGINS\nBEGIN\n" + at + "begin AB-123 5 W1\n",
+			[]string{"line 1: expected at least 5 fields", "line 2: expected at least 5 fields",
+				"line 3: expected at least 5 fields", `line 4: unknown kind "begin"`}},
+		{"empty", "", nil},
+	} {
+		if got := parsed(t, tt.log); !reflect.DeepEqual(got, tt.want) {
+			t.Errorf("%s: %q, want %q", tt.name, got, tt.want)
+		}
+	}
+
+	lines, _ := ParseLog(strings.NewReader(at + "begin\n" + at + "BEGINS\nBEGIN\n" + at + "begin AB-123 5 W1\n"))
+	for _, line := range lines {
+		if line.Marker != "" {
+			t.Errorf("line %d has the marker %q", line.Number, line.Marker)
+		}
+	}
+	for _, name := range []string{"BEGIN", "COMMIT", "ABORT"} {
+		if _, ok := ParseKind(name); ok {
+			t.Errorf("%s is a kind", name)
+		}
+	}
+
+	const plain = "# header\n\n" + at + "RECV AB-123 40 W1 note=\"a b\"\noops\r\n" + at + "HOLD AB-123 4 W1 id=h1\n" + at + "SHIP ab-1 4 W1"
+	events, diags, err := ParseAll(strings.NewReader(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, err = ParseLog(strings.NewReader(plain))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotEvents []Event
+	var gotDiags []Diagnostic
+	var numbers []int
+	for _, line := range lines {
+		numbers = append(numbers, line.Number)
+		if line.Diag != nil {
+			gotDiags = append(gotDiags, *line.Diag)
+		} else {
+			gotEvents = append(gotEvents, line.Event)
+		}
+	}
+	if !reflect.DeepEqual(gotEvents, events) || !reflect.DeepEqual(gotDiags, diags) || !reflect.DeepEqual(numbers, []int{3, 4, 5, 6}) {
+		t.Errorf("lines %v: %v %v, want %v %v", numbers, gotEvents, gotDiags, events, diags)
+	}
+}

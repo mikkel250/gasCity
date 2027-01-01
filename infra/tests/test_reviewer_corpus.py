@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 from infra.reviewer import corpus, packet
 from infra.reviewer.repro import command_sandbox
@@ -68,6 +69,7 @@ class Package(unittest.TestCase):
                 ({'requirement': 'R9'}, 'does not state'), ({'requirement': 'R2'}, 'proof must be a case'),
                 ({'proof': 'nothing'}, 'proof must be a case'),
                 ({'planted': [{'path': 'internal/query/history.go', 'first': 1, 'last': 2}]}, 'is not what clean.patch changes'),
+                ({'planted': [{'path': 'internal/query/history.go', 'first': 22, 'last': 60}]}, 'is not what clean.patch changes'),
                 ({'planted': [{'path': 'main.go', 'first': 1, 'last': 1}]}, 'is not what clean.patch changes'),
                 ({'category': 'weak-test'}, None), ({'category': 'typo'}, None), ({'id': 'C01'}, None),
                 ({'planted': []}, None), ({'note': 'x'}, None)):
@@ -94,6 +96,54 @@ class Package(unittest.TestCase):
                 plan.write_text(plan.read_text().replace(old, new))
                 self.assertIn('can be a hint', ' '.join(self.problems(package)))
                 shutil.rmtree(package)
+
+    def test_a_hint_in_the_spec_or_the_plan_alone_is_named(self):
+        for name, old, new in (('spec.md', '# A range', '# A wrong range'), ('plan.json', 'prints a range', 'prints a buggy range')):
+            with self.subTest(name):
+                package = self.copy()
+                file = package / name
+                self.assertIn(old, file.read_text())
+                file.write_text(file.read_text().replace(old, new))
+                plan = json.loads((package / 'plan.json').read_text())
+                plan['spec_sha256'] = corpus.admit.hashlib.sha256((package / 'spec.md').read_bytes()).hexdigest()
+                (package / 'plan.json').write_text(json.dumps(plan))
+                self.assertIn(f'{name}: the word', ' '.join(self.problems(package)))
+                shutil.rmtree(package)
+
+    def test_a_plan_that_preflight_refuses_is_refused(self):
+        for change, reason in ((lambda plan: plan.pop('base_commit'), 'base_commit'),
+                               (lambda plan: plan['beads'][0]['red'].update(tests=[]), 'red.tests'),
+                               (lambda plan: plan.update(status='blocked'), 'only a ready plan')):
+            with self.subTest(reason):
+                package = self.copy()
+                plan = json.loads((package / 'plan.json').read_text())
+                change(plan)
+                (package / 'plan.json').write_text(json.dumps(plan))
+                with self.assertRaisesRegex(corpus.Problem, reason):
+                    self.problems(package)
+                shutil.rmtree(package)
+
+    def test_every_tree_must_be_reported_and_built(self):
+        package, answer = corpus.CORPUS / 'C05', corpus.load_answer(corpus.CORPUS / 'C05')
+        names = list(corpus.patches(package, answer))
+
+        def run(change):
+            results = {name: {'tree': name, 'built': True, 'tests': True, 'cases': []} for name in names}
+            change(results)
+            with tempfile.TemporaryDirectory() as temp, mock.patch.object(corpus.admit, 'run_sandbox', return_value=results):
+                got = corpus.run_trees(package, answer, [], Path(temp), 'host', None)
+                extra = sorted(path.relative_to(temp).as_posix() for path in Path(temp).rglob('zz_only_compile_test.go'))
+            return got, extra
+
+        (results, failures), extra = run(lambda results: None)
+        self.assertEqual((sorted(results), sorted(failures)),
+                         (sorted(names), ['candidate', 'reference', 'seed', 'wrong']))
+        self.assertTrue(extra and all(path.startswith(f'job/trees/{corpus.COMPILES}/') for path in extra), extra)
+        for change, reason in ((lambda results: results.pop('wrong'), 'did not report every tree'),
+                               (lambda results: results['candidate'].update(failed='go test'), 'candidate: go test'),
+                               (lambda results: results['reference'].update(built=False), 'reference does not build')):
+            with self.subTest(reason), self.assertRaisesRegex(corpus.admit.Problem, reason):
+                run(change)
 
     def test_extra_files_and_a_fix_that_changes_tests_are_refused(self):
         package = self.copy()
@@ -139,7 +189,7 @@ class Rules(unittest.TestCase):
         results = {name: {'tests': True} for name in names}
         if category == corpus.WEAK_TEST:
             failures.update(candidate={}, wrong={'a': 'stdout'})
-            results.update({'wrong': {'tests': True}, 'wrong-with-proper-test': {'tests': False}})
+            results.update({'wrong': {'tests': True}, corpus.PROPER: {'tests': False}, corpus.COMPILES: {'tests': True}})
         return {'kind': 'defect', 'category': category, 'requirement': 'R1', 'proof': 'a'}, results, failures
 
     def broken(self, category, change):
@@ -161,7 +211,9 @@ class Rules(unittest.TestCase):
                 (corpus.WEAK_TEST, 'candidate_passes_every_case', lambda r, f: f.update(candidate={'a': 'exit'})),
                 (corpus.WEAK_TEST, 'weak_test_accepts_the_wrong_version', lambda r, f: r['wrong'].update(tests=False)),
                 (corpus.WEAK_TEST, 'proper_test_refuses_the_wrong_version',
-                 lambda r, f: r['wrong-with-proper-test'].update(tests=True))):
+                 lambda r, f: r[corpus.PROPER].update(tests=True)),
+                (corpus.WEAK_TEST, 'proper_test_compiles_with_the_wrong_version',
+                 lambda r, f: r[corpus.COMPILES].update(tests=False))):
             with self.subTest(rule=rule):
                 self.assertEqual(self.broken(category, change), [rule])
         clean = corpus.check_runs({'kind': 'clean'}, self.CASES, {'seed': {'tests': True}, 'reference': {'tests': True}},
@@ -180,6 +232,67 @@ class Rules(unittest.TestCase):
     def test_a_missing_category_is_named(self):
         answers = [{'kind': 'defect', 'category': name} for name in corpus.CATEGORIES[:-1]]
         self.assertIn('unbounded-resource=0', corpus.check_categories(answers)[0])
+
+
+class Command(unittest.TestCase):
+    """`check` itself, with check_package replaced: what it reports and when it exits 0."""
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+
+    def check(self, *arguments, change=None, sizes=lambda name: 10):
+        """A set of one package for each category and four clean ones. Returns (status, report, stderr)."""
+        names = [*corpus.CATEGORIES, 'clean-1', 'clean-2', 'clean-3', 'clean-4']
+        for name in names:
+            (self.work / 'set' / name).mkdir(parents=True, exist_ok=True)
+
+        def package(path, _sandbox, _timeout):
+            entry = {'ok': True, 'problems': [], 'rules': {}}
+            if change and path.name == names[0]:
+                change(entry)
+            kind = 'clean' if path.name.startswith('clean') else 'defect'
+            return {'kind': kind, 'category': path.name}, entry, {'x': sizes(path.name)}
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(corpus, 'check_package', package), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = corpus.main(['check', '--sandbox', 'host', *map(str, arguments)])
+        return status, json.loads(out.getvalue()), err.getvalue()
+
+    def test_a_whole_set_is_compared_and_single_packages_say_that_they_are_not(self):
+        whole = ('--set', self.work / 'set')
+        status, report, _ = self.check(*whole)
+        self.assertEqual((status, report['set_checked'], report['set_problems'], len(report['packages'])), (0, True, [], 12))
+        status, report, err = self.check(self.work / 'set' / 'clean-1')
+        self.assertEqual((status, report['set_checked'], list(report['packages'])), (0, False, ['clean-1']))
+        self.assertIn('not compared as a set', err)
+        status, report, _ = self.check(*whole, sizes=lambda name: 60 if name.startswith('clean') else 10)
+        self.assertEqual(status, 1)
+        self.assertIn('one cut-off', ' '.join(report['set_problems']))
+        shutil.rmtree(self.work / 'set' / corpus.CATEGORIES[0])
+        with mock.patch.object(Path, 'mkdir'):
+            self.assertIn('not equally represented', ' '.join(self.check(*whole)[1]['set_problems']))
+
+    def test_one_bad_package_fails_the_check(self):
+        def raises(_entry):
+            raise corpus.Problem('no such tree')
+        for change in (lambda entry: entry.update(ok=False), raises):
+            status, report, _ = self.check('--set', self.work / 'set', change=change)
+            self.assertEqual((status, report['packages'][corpus.CATEGORIES[0]]['ok']), (1, False))
+
+    def test_a_package_is_ok_only_with_every_rule_and_no_problem(self):
+        package = corpus.CORPUS / 'C07'
+        for problems, rules, ok in (([], {'a': True}, True), (['x'], {'a': True}, False), ([], {'a': True, 'b': False}, False)):
+            with mock.patch.multiple(corpus, check_static=lambda *_: (problems, None, []), run_trees=lambda *_: ({}, {}),
+                                     check_runs=lambda *_: rules, measures=lambda *_: {}):
+                self.assertIs(corpus.check_package(package, 'host', 9)[1]['ok'], ok)
+
+    def test_ambiguous_arguments_are_refused(self):
+        (self.work / 'other' / 'clean-1').mkdir(parents=True)
+        for arguments, reason in ((('--set', self.work / 'set', self.work / 'set' / 'clean-1'), 'not both'),
+                                  ((self.work / 'set' / 'clean-1', self.work / 'other' / 'clean-1'), 'same ID')):
+            err = io.StringIO()
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
+                corpus.main(['check', *map(str, arguments)])
+            self.assertIn(reason, err.getvalue())
 
 
 @unittest.skipUnless(os.environ.get('REVIEW_CORPUS_DOCKER') == '1', 'set REVIEW_CORPUS_DOCKER=1 to use Docker')

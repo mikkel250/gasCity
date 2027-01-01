@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from infra.reviewer import corpus, corpus_score, packet
 from infra.tests.reviewer import fixture
@@ -21,17 +22,22 @@ FAULTY, CLEAN = corpus.CORPUS / 'C07', corpus.CORPUS / 'C08'
 PLANTED = {'requirement': 'R1', 'file': 'internal/query/history.go', 'line': 22}
 
 
+# The line of the faulty package that its correction changes, which tells the two trees apart.
+FAULTY_LINE = next(line[1:] for line in (FAULTY / corpus.KEY / 'clean.patch').read_text().split('\n')
+                   if line.startswith('-') and not line.startswith('---'))
+
+
 def sandbox(faulty, correct):
-    """Answers every case with `faulty` for the first tree asked about and `correct` for the second."""
-    answers = iter((faulty, correct))
+    """An oracle that answers every case by what the tree holds: `faulty` if it has the planted defect."""
+    def run_oracle(directory, names, trees, cases, _deadline):
+        assert names[0] == 'seed' and not trees['seed']['built']
+        for name in names[1:]:
+            has_defect = FAULTY_LINE in (directory / name / PLANTED['file']).read_text().split('\n')
+            trees[name].update(outcomes=[faulty if has_defect else correct] * len(cases), cases=[{}] * len(cases))
+    return run_oracle
 
-    def bind(_command):
-        answer = next(answers)
-        return lambda cases: {case['id']: answer for case in cases}
-    return bind
 
-
-def no_sandbox(_command):
+def no_sandbox(*_arguments):
     raise AssertionError('the sandbox was asked')
 
 
@@ -52,7 +58,7 @@ class Scoring(unittest.TestCase):
 
     def record(self, *findings, package=FAULTY, verdict='request_changes', **fields):
         return {'schema': 1, 'status': 'reviewed', 'reason': '', 'verdict': verdict, 'model': 'SECRET-MODEL',
-                'reported_model': 'SECRET-MODEL', 'packet_sha256': self.packets[package], 'duration_ms': 8000,
+                'reported_model': 'SECRET-MODEL', 'packet_sha256': self.packets[package], 'duration_ms': 8000, 'stop': False,
                 'findings': list(findings), **fields}
 
     def failure(self, reason, package=FAULTY, status='review_failed', **fields):
@@ -62,11 +68,16 @@ class Scoring(unittest.TestCase):
         return record
 
     def score(self, record, package=FAULTY, run=no_sandbox, adjudication=None):
-        return corpus_score.score(package, record, 'e' * 64, adjudication, run)
+        with mock.patch.object(corpus.admit, 'run_oracle', run), mock.patch.object(corpus.admit.bench, 'remove_leftovers'):
+            return corpus_score.score(package, record, 'e' * 64, adjudication)
 
     def test_a_repro_catches_only_if_it_fails_on_the_faulty_and_passes_on_the_correct_version(self):
-        for faulty, correct, outcome in (('differ', 'match', 'caught'), ('differ', 'differ', 'needs_adjudication'),
-                                         ('match', 'match', 'needs_adjudication'), ('match', 'differ', 'needs_adjudication')):
+        for faulty, correct, outcome in (('stdout', 'pass', 'caught'), ('stderr', 'pass', 'caught'), ('exit', 'pass', 'caught'),
+                                         ('stdout', 'stdout', 'needs_adjudication'), ('pass', 'pass', 'needs_adjudication'),
+                                         ('pass', 'stdout', 'needs_adjudication'),
+                                         # These can be the machine's doing.
+                                         ('timeout', 'pass', 'needs_adjudication'), ('killed', 'pass', 'needs_adjudication'),
+                                         ('output_limit', 'pass', 'needs_adjudication'), ('stdout', 'timeout', 'needs_adjudication')):
             with self.subTest(faulty=faulty, correct=correct):
                 # The location is right, but a repro that proves nothing is not replaced by it.
                 receipt = self.score(self.record(self.finding(**PLANTED, repro=fixture.REPRO)), run=sandbox(faulty, correct))
@@ -91,16 +102,16 @@ class Scoring(unittest.TestCase):
 
     def test_open_findings_wait_for_a_person_and_do_not_name_the_model(self):
         record = self.record(self.finding(**{**PLANTED, 'line': 90}), self.finding(id='F2', repro=fixture.REPRO))
-        receipt = self.score(record, run=sandbox('differ', 'differ'))
+        receipt = self.score(record, run=sandbox('exit', 'stdout'))
         self.assertEqual([item['id'] for item in receipt['open_findings']], ['F1', 'F2'])
-        self.assertEqual(receipt['open_findings'][1]['repro_results'], ('differ', 'differ'))
+        self.assertEqual(receipt['open_findings'][1]['repro_results'], ('exit', 'stdout'))
         self.assertNotIn('SECRET-MODEL', json.dumps(receipt))
         self.assertIsNone(corpus_score.ledger_event(receipt, 'd' * 64)[0])
         answers = self.work / 'answers.json'
 
         def decide(decided, review='e' * 64):
             answers.write_text(json.dumps({'schema': 1, 'review_sha256': review, 'describes_the_defect': decided}))
-            return self.score(record, run=sandbox('differ', 'differ'), adjudication=answers)
+            return self.score(record, run=sandbox('exit', 'stdout'), adjudication=answers)
 
         self.assertEqual(decide({'F1': False, 'F2': True})['caught_by'], {'F2': 'adjudication'})
         self.assertEqual(decide({'F1': False, 'F2': False})['outcome'], 'missed')
@@ -131,6 +142,57 @@ class Scoring(unittest.TestCase):
                         # Nothing that the ledger would read as "no changes requested".
                         self.assertFalse(event and event.get('status') == 'ok')
                     self.assertEqual(event is None, bool(why))
+
+    def test_each_reason_gives_its_own_event_or_none(self):
+        def infra(name):
+            return {'event': 'run', 'status': 'infra', 'data': {'reason': name, 'receipt_sha256': 'd' * 64}}
+        provider = {'event': 'stop', 'reason': 'provider', 'receipt_sha256': 'd' * 64}
+        missed = {'event': 'run', 'status': 'ok', 'data': {'signal': False, 'receipt_sha256': 'd' * 64, 'wall_seconds': 8}}
+        stopped = {'stop': True}
+        for reason, fields, faulty, clean in (
+                *((reason, {}, missed, None) for reason in ('timeout', 'invalid_output', 'incomplete_coverage', 'tool_used',
+                                                            'reviewer_declined', 'unresolved_requirement')),
+                ('repro_failed', {}, infra('oracle'), infra('oracle')),
+                ('cli_version_unavailable', {}, infra('docker'), infra('docker')),
+                ('infra_error', {}, infra('controller'), infra('controller')),
+                ('internal_error', {}, infra('controller'), infra('controller')),
+                *(('cli_exit', {'attempts': [{'exit_code': code}]}, infra('docker'), infra('docker')) for code in (125, 126, 127)),
+                ('cli_exit', {'attempts': [{'exit_code': 125}, {'exit_code': 1}]}, None, None),
+                ('provider_error', stopped, provider, provider), ('model_mismatch', stopped, provider, provider),
+                # Another call could run beside the first.
+                ('cleanup_failed', stopped, None, None), ('interrupted', stopped, None, None),
+                ('repro_failed', stopped, None, None), ('timeout', stopped, None, None),
+                *((reason, {}, None, None) for reason in ('cli_error', 'model_missing', 'packet_too_large', 'invalid_packet',
+                                                          'invalid_arguments', 'oracle_file', 'a_new_reason'))):
+            for package, expected in ((FAULTY, faulty), (CLEAN, clean)):
+                with self.subTest(reason=reason, fields=fields, package=package.name):
+                    event, why = corpus_score.ledger_event(
+                        self.score(self.failure(reason, package, **fields), package), 'd' * 64)
+                    self.assertEqual((event, bool(why)), (expected, expected is None))
+
+    def test_no_event_without_proof_that_the_reviewer_got_this_packet(self):
+        for reason in ('timeout', 'packet_too_large', 'infra_error', 'provider_error'):
+            record = self.failure(reason)
+            del record['packet_sha256']
+            receipt = self.score(record)
+            self.assertEqual(receipt['outcome'], 'failed_review')
+            self.assertEqual(corpus_score.ledger_event(receipt, 'd' * 64)[0], None)
+        record = self.record()
+        del record['packet_sha256']
+        with self.assertRaises(corpus_score.Unusable):
+            self.score(record)
+
+    def test_a_file_that_is_no_record_of_the_runner_gives_no_receipt(self):
+        good = self.record(package=CLEAN, verdict='no_changes_requested')
+        findings, receipt = self.work / 'findings.json', self.work / 'receipt.json'
+        for change in ({'schema': 2}, {'status': 'done'}, {'verdict': None}, {'verdict': 'fine'}, {'findings': {}}):
+            with self.subTest(change), contextlib.redirect_stderr(io.StringIO()):
+                findings.write_text(json.dumps({**good, **change}))
+                self.assertEqual(corpus_score.main(['review', str(CLEAN), str(findings), str(receipt)]), 3)
+                self.assertFalse(receipt.exists())
+        findings.write_text(json.dumps(good))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(corpus_score.main(['review', str(CLEAN), str(findings), str(receipt)]), 0)
 
     def test_a_review_without_a_verdict_can_still_have_caught_the_defect(self):
         record = self.failure('unresolved_requirement', status='cannot_review', findings=[self.finding(**PLANTED, severity='P2')])
@@ -204,7 +266,8 @@ class Scoring(unittest.TestCase):
     def test_a_repro_is_run_on_both_versions_in_the_real_sandbox(self):
         cases = {case['id']: case for case in json.loads((FAULTY / corpus.KEY / 'suite.json').read_text())['cases']}
         proof, other = ({key: cases[id_][key] for key in fixture.REPRO} for id_ in ('from-midnight', 'to'))
-        receipt = self.score(self.record(self.finding(id='F1', repro=proof), self.finding(id='F2', repro=other)), run=None)
+        receipt = corpus_score.score(
+            FAULTY, self.record(self.finding(id='F1', repro=proof), self.finding(id='F2', repro=other)), 'e' * 64)
         self.assertEqual((receipt['outcome'], receipt['caught_by']), ('caught', {'F1': 'repro'}))
 
 

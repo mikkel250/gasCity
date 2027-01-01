@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "status": "ready",
-  "spec_sha256": "810d5c5fda8405d6267fb1e8c562c79d183bc62f6073fa3081ee1908b1edea76",
+  "spec_sha256": "a70843d2c7cf1bb9f3ad00c38739a815a3a3fa8672b2e1618dce2184081cd90f",
   "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
   "questions": [],
   "decisions": [

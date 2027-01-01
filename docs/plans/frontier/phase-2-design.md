@@ -455,7 +455,9 @@ The model does not issue a verdict. The script does, in this order:
 
 ### 4.6 Scoring against planted defects
 
-A planted defect is **caught** if a finding's `repro` fails on the faulty version and passes on the clean one. Without a `repro`, it is caught if the finding names the right requirement and a line within three lines of the planted change. Other cases go to a blind adjudicator who does not know which model wrote the finding. For the held-out corpus, that is the separate benchmark-author session.
+A planted defect is **caught** if a finding's `repro` fails on the faulty version and passes on the clean one. Without a `repro`, it is caught if the finding names the right requirement and a line within three lines of the planted change. Other cases go to a blind adjudicator who does not know which model wrote the finding, and so does a `repro` that timed out or was killed on either version. For the held-out corpus, that is the separate benchmark-author session.
+
+**A failed review.** On a faulty packet it is a miss if the reviewer got the packet and gave no usable review: a timeout, invalid output, missing coverage, a tool call, or an answer of `cannot_review`. A failure of Docker, the oracle or the runner is infrastructure. Any other failure needs a person ([table](../../../infra/reviewer/README.md#the-dev-review-corpus)). On a clean packet a failed review is neither clean nor a false alarm, and the ledger has no form for it. Settle that before registering E2.
 
 A finding that proves a "clean" diff is wrong is a corpus fault. Remove that packet for every arm.
 
