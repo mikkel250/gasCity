@@ -77,7 +77,7 @@ Turns decide it: the larger model wins at 4 and loses at 8. **Always read the la
 Any model may sit it; Composer and Luna go first. It uses the private 24 faulty and 12 clean packets, each reviewed twice, and both reviews count. A pass needs all three:
 - **Catches:** at least **30 of 48**. The finding that describes the defect must ask for a change. A failed review is a miss.
 - **Clean packets:** false alarms and failed reviews together on at most **4 of 24**.
-- **Must-catch:** six named packets, each caught at least once and at least five on the first pass. The finding's command must also reproduce the defect.
+- **Must-catch:** six named packets with serious bugs, so 12 tries: at least **10 of 12** caught. The finding's command must also reproduce the defect.
 
 The report counts defects described, catches that ask for a change, and catches a fix bead could use. One retry is allowed, only after a prompt change made on the public dev packets.
 
@@ -85,13 +85,13 @@ The report counts defects described, catches that ask for a change, and catches 
 
 | Reviewer (ordinary catch, must-catch, fault on clean) | Today's 12 of 24 | New, independent | New, half repeated | Same, with the retry |
 |---|---:|---:|---:|---:|
-| Strong: 80%, 95%, 5% | 98% | 95% | 83% | 97% |
-| Good: 70%, 90%, 10% | 89% | 77% | 59% | 83% |
-| Borderline: 60%, 80%, 10% | 85% | 42% | 29% | 50% |
-| Weak: 50%, 70%, 10% | 68% | 9% | 8% | 16% |
-| Poor: 40%, 60%, 10% | 34% | under 1% | 1% | 2% |
+| Strong: 80%, 95%, 5% | 98% | 97% | 94% | over 99% |
+| Good: 70%, 90%, 10% | 89% | 81% | 72% | 92% |
+| Borderline: 60%, 80%, 10% | 85% | 42% | 39% | 63% |
+| Weak: 50%, 70%, 10% | 68% | 8% | 11% | 21% |
+| Poor: 40%, 60%, 10% | 34% | under 1% | 1% | 3% |
 
-**The must-catch part is what fails good reviewers.** At 90% per try they pass it 85% of the time, or 69% when half repeated. So these packets must be plain: ordinary input breaks a numbered requirement, and a command shows it. The benchmark author names them while writing the private set, one from each category except weak tests and resource use. Nobody else opens it. One sitting is 72 one-shot calls, at unknown cost: no model has reviewed any packet.
+**No single miss puts a model out,** because good models miss too. "Every one of the six at least once, five on the first pass" would pass a good reviewer only 59% of the time when half repeated. At 90% per try, 10 of 12 passes 89% of the time, or 85% when half repeated. These packets must be plain: ordinary input breaks a numbered requirement, and a command shows it. The benchmark author names them while writing the private set, one from each category except weak tests and resource use. Nobody else opens it. One sitting is 72 one-shot calls, at unknown cost: no model has reviewed any packet.
 
 ## 6. The routing receipt
 
@@ -133,7 +133,7 @@ One PR each, in this order. #158 merges before units 1 to 3, which edit the same
 ## 9. Owner decisions
 
 1. **May a dev task that fails its gates run once more, from the start, on the next approved model?** Recommended: yes, outside registered experiments only.
-2. **Shall the reviewer's pass mark become 30 of 48 catches, at most 4 of 24 faults on clean code, and six bugs it must not miss?** Recommended: yes.
+2. **Shall the reviewer's pass mark become 30 of 48 catches, at most 4 of 24 faults on clean code, and at least 10 of 12 tries on six serious bugs?** Recommended: yes.
 3. **May we build and test a factory profile for Opus at medium effort on your Claude subscription?** Recommended: yes, for dev tasks only, stopping at 75% of the week.
 4. **Shall the reviewer's job go to any model that passes, with a head-to-head only if two do?** Recommended: yes. Composer and Luna go first.
 5. **Shall switching models inside a run stay forbidden for now?** Recommended: yes. We ask again if section 4's conditions are met.
