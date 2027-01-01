@@ -1835,12 +1835,20 @@ class Score(Case):
         with patch.object(program, 'save', cut), self.assertRaises(SystemExit):
             self.call(*self.SCORE)
         other = {**actual, 'inputs_sha256': '1' * 64}
-        with patch.object(program.Run, 'inputs', return_value=other):
-            self.refused('inputs', *self.SCORE)
+        def interrupt_after_invalidation(path, *args, **kwargs):
+            real(path, *args, **kwargs)
+            if path.name == '1.inputs.json':
+                raise SystemExit(143)
+
+        with patch.object(program.Run, 'inputs', return_value=other), \
+                patch.object(program, 'save', interrupt_after_invalidation), self.assertRaises(SystemExit):
+            self.call(*self.SCORE)
         self.refused('inputs', *self.SCORE)
         self.assertEqual(self.called('oracle'), 1)
         self.write(oracle='pass')
-        self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'confirmed drift')['oracle'], 'pass')
+        with patch.object(program.Oracle, 'ask', side_effect=SystemExit(143)), self.assertRaises(SystemExit):
+            self.call(*self.SCORE, '--reconcile', 'confirmed drift')
+        self.assertEqual(self.passes(*self.SCORE)['oracle'], 'pass')
         self.assertEqual(self.called('oracle'), 2)
 
     def test_score_never_relabels_cached_or_legacy_answers(self):

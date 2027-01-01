@@ -90,7 +90,7 @@ NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\
 SHELL_PATH = re.compile(r"""(?<![\w./-])(?:-[A-Za-z]+)?((?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*)""")
 TRAVERSAL = re.compile(r"""(?<![\w.])(?:-[A-Za-z]+)?\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
 # A division inside a call or assignment has a left operand, unlike a shell command taking / as a path.
-DIVIDEND = re.compile(r'(?:[=(,:+*]|\breturn\s)\s*[\w.)]+\s+$')
+DIVIDEND = re.compile(r'(?:[=,:+*]|[\w(]\(|\breturn\s)\s*[\w.)]+\s+$')
 
 
 class Refuse(Exception):

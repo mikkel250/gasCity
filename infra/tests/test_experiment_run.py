@@ -1112,6 +1112,7 @@ result = state['oracle']"""))
         with patch.object(program.Loop, 'record_run', side_effect=Killed), self.assertRaises(Killed):
             self.settle('infra', '--cause', 'oracle')
         self.write(oracle='pass')
+        self.run_loop(program.REFUSED, says='decision')
         self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='decision')
         self.assertEqual(self.record()['oracle_infra_sha256'], sha)
         self.settle('infra', '--cause', 'oracle')
@@ -1343,6 +1344,8 @@ result = state['oracle']"""))
                             self.expect(0, *resume())
                             self.assertEqual([e['event'] for e in self.events()], ['run', 'stop'])
                             self.assertEqual(self.analyze()['decision'], 'stopped')
+                            self.assertNotIn('stopped', self.record())
+                            self.assertEqual(program.load(self.state / 'stop-evidence.json')['run'], self.record()['run'])
                         elif not self.record().get('done'):
                             if self.events('run'):
                                 self.expect(program.REFUSED, *resume(), says='only cleanup')
@@ -1528,6 +1531,7 @@ result = state['oracle']"""))
         self.write(snapshot='ok', oracle='infra')
         self.settle('gates_passed', '--retry-collect', 'disk full', status=program.REFUSED, says='oracle answered')
         decision = self.record()['decision']
+        self.settle('gates_passed', '--retry-collect', 'unused', status=program.REFUSED, says='no such retry')
         self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='oracle answered')
         sha = self.record()['oracle_infra_sha256']
         with patch.object(program.Loop, 'record_run', side_effect=Killed), self.assertRaises(Killed):
@@ -2148,7 +2152,7 @@ class Audit(unittest.TestCase):
 
     def test_attached_outside_paths_and_root_operands(self):
         for command in ('grep -f/etc/hosts main.go', 'grep --file=/etc/hosts main.go', 'cc -I../../x',
-                        'grep -f../x main.go', 'find /', 'ls /', 'ls / /tmp'):
+                        'grep -f../x main.go', 'find /', 'ls /', 'ls / /tmp', '(ls / main.go)'):
             with self.subTest(command=command):
                 self.assertIn('outside', [h['rule'] for h in self.findings(('Shell', {'command': command}))['hits']])
 
