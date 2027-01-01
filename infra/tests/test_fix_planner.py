@@ -405,6 +405,14 @@ class FixPlannerTests(unittest.TestCase):
     def test_wrong_inputs_or_changed_streams_stop_without_spending(self):
         self.plan(step(ready()))
         prior = self.output
+        self.refuse('invalid_call_record', previous=[prior], image='sha256:' + '1' * 64)
+        with mock.patch.object(runner, 'cli_version', return_value='new-cli'):
+            self.refuse('invalid_call_record', previous=[prior])
+        # Same tree, seed and prompt; only the accepted commit has changed.
+        other = runner.git(self.repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                           'commit-tree', 'HEAD^{tree}', '-p', self.head, '-m', 'Same tree').decode().strip()
+        with mock.patch.object(self, 'head', other):
+            self.refuse('invalid_call_record', previous=[prior])
         self.refuse('invalid_call_record', previous=[prior], spec=rules.SPEC.replace(b'Holds', b'Other'))
         self.profile = 'luna-pilot-v1'
         self.refuse('invalid_call_record', previous=[prior])

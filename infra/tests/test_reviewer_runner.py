@@ -522,8 +522,9 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(record['detail'], 'the sandbox command returned exit status 3')
         self.assertNotIn('Synthetic sandbox-only diagnostic', json.dumps(record))
 
-    def replay(self, *previous, repro=('--no-repro',), packet_path=None, timeout='20'):
+    def replay(self, *previous, repro=('--no-repro',), packet_path=None, timeout='20', image=IMAGE, reported_model=REPORTED):
         args = review.parse_arguments(self.command(repro=repro, packet_path=packet_path, timeout=timeout)[3:])
+        args.image, args.reported_model = image, reported_model
         output = self.work / f'replay-{len(previous)}'
         output.mkdir(mode=0o700, exist_ok=True)
         record = {'attempts': []}
@@ -606,6 +607,20 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(review.Failed, 'invalid_call_record'):
             self.replay(self.output)
         self.assertEqual(len(self.review_calls()), 2)
+
+    def test_changed_review_identity_refuses_replay_without_a_new_call(self):
+        for change in ('image', 'cli_version', 'reported_model'):
+            with self.subTest(change=change):
+                self.setUp()
+                (self.fake / 'scenario.json').write_text(json.dumps([answered(), answered()]))
+                with mock.patch.dict(os.environ, self.environment()):
+                    self.assertEqual(self.run_main()[0], 0)
+                if change == 'cli_version':
+                    (self.fake / 'settings.json').write_text(json.dumps({'version': 'new-cli'}))
+                with self.assertRaisesRegex(review.Failed, 'invalid_call_record'):
+                    self.replay(self.output, image='sha256:' + '1' * 64 if change == 'image' else IMAGE,
+                                reported_model='Other' if change == 'reported_model' else REPORTED)
+                self.assertEqual(len(self.review_calls()), 1)
 
     def test_invalid_evidence_never_allows_a_new_call(self):
         for change in ('start', 'end', 'stdout', 'stderr', 'packet', 'missing_start', 'wrong_status'):
