@@ -199,7 +199,7 @@ elif args[0] == 'exec':
                 if (full == target or full.startswith(target + '/')) and wanted not in state['missing']:
                     print(hashlib.sha256((full + state['content']).encode()).hexdigest() + '  ' + full)
     elif inner[0] == 'python3' and inner[-1].endswith('validate-profile.py'):
-        print(json.dumps({'profile_sha256': hashlib.sha256(profile.encode()).hexdigest()}))
+        print(json.dumps({'profile_sha256': state.get('validated') or hashlib.sha256(profile.encode()).hexdigest()}))
     elif inner == ['cat', '/opt/factory/profiles/active.json']:
         sys.stdout.write(profile)
     elif inner[-1] == 'status' and inner[0].endswith('cursor-guard'):
@@ -209,7 +209,7 @@ elif args[0] == 'exec':
     elif inner == ['gc', 'version']:
         print('1.5.1')
     elif inner == ['cursor-agent', 'status']:
-        print(f'Logged in as {state["secret"]}' if project['login'] else 'Not logged in')
+        print(f'Logged in as {state["secret"]}' if project['login'] and not state.get('no_login') else 'Not logged in')
     elif inner == ['cursor-agent', '--version']:
         print(state['cli'])
     elif inner[:2] == ['pilot-run', 'prepare']:
@@ -743,6 +743,82 @@ class Pauses(Case):
             self.settle('gates_passed', status=program.REFUSED)
         self.assertEqual(len(self.events('run')), 1)
 
+    def test_the_event_is_built_only_from_what_agrees(self):
+        with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('stop here')):
+            self.run_loop(program.PAUSED)
+        loop = program.Loop(self.state, now=self.now)
+        record, action = self.record(), self.analyze()['next']
+        ok = {'status': 'ok'}
+        self.assertEqual(loop.run_event(record, action, ok)['status'], 'ok')
+
+        def refuses(says, record=record, action=action, settled=ok):
+            with self.assertRaisesRegex(program.Refuse, says):
+                loop.run_event(record, action, settled)
+
+        refuses('another run', action={**action, 'unit': 'D9'})
+        refuses('another run', action={**action, 'number': 2})
+        refuses('another run', action={**action, 'retry': True})
+        refuses('only a run collected as contaminated', settled={'status': 'contaminated'})
+        refuses('only a run collected as infra', settled={'status': 'infra', 'cause': 'docker'})
+        refuses('no infra receipt', settled={'status': 'infra', 'cause': 'oracle'})
+        refuses('oracle has not run', record={**record, 'scored': False})
+        refuses('another profile', record={**record, 'profile': 'other'})
+        refuses('other tool versions', record={**record, 'gas_city': '9.9'})
+        refuses('another end', record={**record, 'collected': 'blocked'})
+        approval = self.bench / 'runs' / record['run'] / 'approval.json'
+        receipt = approval.with_name('receipt.json')
+        true, real = json.loads(receipt.read_text()), approval.read_text()
+
+        def rewritten(says, **change):
+            receipt.write_text(json.dumps({**true, **change}))
+            refuses(says, record={**record, 'receipt_sha256': hashlib.sha256(receipt.read_bytes()).hexdigest()})
+
+        rewritten('not the last accepted commit', candidate='f' * 40)
+        rewritten('changed after collect', files={'sealed/x': 'f' * 64})
+        approval.write_text(json.dumps({**json.loads(real), 'tools': {'gas_city': '1.5.1', 'worker_cli': 'other'}}))
+        rewritten('other tool versions',
+                  files={**true['files'], 'approval.json': hashlib.sha256(approval.read_bytes()).hexdigest()})
+        approval.write_text(real)
+        receipt.write_text(json.dumps(true))
+        with self.assertRaisesRegex(program.Refuse, 'in another slot'):
+            with patch.object(loop, 'ledger', return_value={'events': [
+                    {'event': 'run', 'slot': 7, 'data': {'manifest': {'run_id': record['run']}}}]}):
+                loop.recorded(record)
+
+    def test_an_event_in_the_ledger_is_not_recorded_again(self):
+        real = program.Loop.record_run
+
+        def dying(*args):
+            real(*args)
+            raise Killed
+
+        with patch.object(program.Loop, 'record_run', dying), self.assertRaises(Killed):
+            self.call('run', self.state)
+        self.run_loop(program.ATTEST)
+        self.assertEqual(len(self.events('run')), len(self.launched_once()))
+
+    def test_what_settle_and_stop_refuse(self):
+        self.scenario(launch='fail')
+        self.run_loop(program.PAUSED)
+        self.settle('infra', status=program.REFUSED, says='takes --cause')
+        self.settle('capped', '--cause', 'docker', status=program.REFUSED, says='takes --cause')
+        self.expect(program.REFUSED, 'settle', self.state, '--end', 'capped', '--reason', ' ', says='write the reason')
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='no infra receipt')
+        self.expect(program.REFUSED, 'stop', self.state, '--reason', 'quota', '--evidence', ' ', says='evidence')
+        self.expect(program.REFUSED, 'attest', self.state, says='no block is waiting')
+        self.nothing_recorded()
+
+    def test_collect_must_answer_for_this_run_and_end(self):
+        real = program.Loop.benchmark
+
+        def other(loop, *args, **kwargs):
+            status, answer = real(loop, *args, **kwargs)
+            return status, {**answer, 'run': 'run-Other'} if args[0] == 'collect' else answer
+
+        with patch.object(program.Loop, 'benchmark', other):
+            self.run_loop(program.PAUSED, says='collect answered for another run')
+        self.nothing_recorded()
+
     def test_an_oracle_without_an_answer_and_an_infra_answer(self):
         self.write(oracle='silent', oracle_exit=3)
         self.run_loop(program.PAUSED, says='reconcile')
@@ -819,7 +895,8 @@ class Refusals(Case):
             with self.subTest(change=change):
                 before = {key: self.read()[key] for key in change}
                 self.write(**change)
-                self.run_loop(program.REFUSED)
+                self.run_loop(program.REFUSED, says='does not run the image' if 'image' in change
+                              else 'Nothing was recorded')
                 self.assertEqual((self.read()['launches'], self.events()), ([], []))
                 self.write(**before)
         self.run_loop(program.ATTEST)
@@ -875,15 +952,45 @@ class Refusals(Case):
         self.quota.write_text(json.dumps({'usageByProvider': {}}))
         self.refused_before_launch('has no Cursor reading')
 
-    def test_each_pool_has_its_ceiling(self):
-        for burn, pool, cap in (([0, 10], 'third', 10), ([40, 0], 'own', 40)):
-            with self.subTest(pool=pool):
-                shutil.rmtree(self.state / 'quota', ignore_errors=True)
-                self.write(burn=burn)
-                status, out = self.call('run', self.state)
-                self.assertEqual(status, program.REFUSED, out)
-                self.assertIn(f'the {pool} pool used {cap} points, and its ceiling is {cap}', out)
-                break
+    def test_the_third_party_ceiling(self):
+        self.write(burn=[0, 10])
+        self.run_loop(program.REFUSED, says='the third pool used 10 points, and its ceiling is 10')
+
+    def test_the_validator_and_the_profile_file_must_agree(self):
+        self.write(validated='0' * 64)
+        self.refused_before_launch('the validator and the profile file disagree')
+
+    def test_a_factory_without_a_working_login(self):
+        self.write(no_login=True)
+        self.refused_before_launch('has no working login')
+
+    def test_the_login_script(self):
+        """The script that the copy container runs, on directories in place of the two volumes."""
+        self.run_loop(program.ATTEST)
+        script = next(call[-1] for call in self.calls() if call[0] == 'run')
+        source, target = self.work / 'src', self.work / 'dst'
+        for name in ('.config/cursor/auth.json', '.config/cursor/other.json', '.cursor/projects/p/t.jsonl'):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_text('login')
+
+        def copy():
+            local = script.replace('/src', str(source)).replace('/dst', str(target))
+            return subprocess.run(['sh', '-c', local], capture_output=True).returncode
+
+        target.mkdir()
+        self.assertEqual(copy(), 0)
+        self.assertEqual([path.relative_to(target).as_posix() for path in target.rglob('*') if path.is_file()],
+                         ['.config/cursor/auth.json'])
+        self.assertEqual((target / '.config/cursor/auth.json').stat().st_mode & 0o077, 0)
+        self.assertEqual(copy(), 0)  # The same login, after an interruption.
+        (target / '.config/cursor/auth.json').write_text('another')
+        self.assertNotEqual(copy(), 0)
+        for used in ('projects', 'chats'):
+            with self.subTest(used=used):
+                shutil.rmtree(target)
+                (target / '.cursor' / used).mkdir(parents=True)
+                self.assertNotEqual(copy(), 0)
+                self.assertFalse((target / '.config/cursor/auth.json').exists())
 
     def test_the_own_ceiling(self):
         self.write(burn=[40, 0], used=[10, 1])
@@ -949,6 +1056,31 @@ class Rehearsal(Case):
                     says='not a dev task')
 
 
+class Units(unittest.TestCase):
+    def test_only_its_own_projects_are_stopped(self):
+        with self.assertRaisesRegex(program.Refuse, 'not one of this script'):
+            program.Docker('nowhere').stop('gascity-factory-auto-v5')
+
+    def test_points_of_a_pool_across_blocks(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def reading(own, reset='2027-01-06T00:00:00Z'):
+            return {'ledger': {'captured_at': '2027-01-02T00:00:00.000Z', 'usedPercent': own, 'resetsAt': reset,
+                               'payAsYouGo': {'mode': 'disabled'}},
+                    'third': {'usedPercent': 1, 'resetsAt': reset}}
+
+        program.save(directory / 'quota/1/before.json', reading(10))
+        program.save(directory / 'quota/1/after.json', reading(17))
+        self.assertEqual(program.used_points(directory, 'own', reading(99), '2'), 7)
+        program.save(directory / 'quota/2/before.json', reading(17))
+        self.assertEqual(program.used_points(directory, 'own', reading(20), '2'), 10)
+        for current, says in ((reading(16), 'fell'), (reading(20, '2027-02-06T00:00:00Z'), 'was reset')):
+            with self.assertRaisesRegex(program.Refuse, says):
+                program.used_points(directory, 'own', current, '2')
+        with self.assertRaisesRegex(program.Refuse, 'no closing quota reading'):
+            program.used_points(directory, 'own', reading(20), '3')
+
+
 class Audit(unittest.TestCase):
     RUN = 'run-A'
 
@@ -982,6 +1114,17 @@ class Audit(unittest.TestCase):
         self.assertTrue(self.findings(launches=('ff-1', 'ff-11'))['incomplete'])
         self.assertTrue(program.audit_transcripts({}, [], self.RUN)['incomplete'])
         self.assertTrue(program.audit_transcripts({'t': b'not json\n'}, [], self.RUN)['incomplete'])
+
+        def gaps(transcripts):
+            return program.audit_transcripts(transcripts, [{'attempt': 'ff-1'}], self.RUN)['incomplete']
+
+        def line(*blocks):
+            return (json.dumps({'message': {'content': list(blocks)}}) + '\n').encode()
+
+        covered = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'gc bd show ff-1'}})
+        self.assertEqual(gaps({'a': covered}), [])
+        self.assertEqual(gaps({'a': covered, 'b': line({'type': 'text'})}), ['b matches no launch'])
+        self.assertEqual(gaps({'a': covered + line({'type': 'image'})}), ['a:2 holds an unknown kind of entry: image'])
 
 
 if __name__ == '__main__':
