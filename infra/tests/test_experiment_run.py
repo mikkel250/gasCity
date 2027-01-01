@@ -1042,15 +1042,23 @@ class Pauses(Case):
         self.assertFalse((self.bench / 'runs' / self.record()['run'] / 'receipt.json').exists())
 
     def test_score_checks_frozen_inputs_after_collect_and_on_resume(self):
-        real = program.Loop.collect
+        real_collect, real_benchmark = program.Loop.collect, program.Loop.benchmark
+        scored = []
 
         def changed(loop, *args):
-            real(loop, *args)
+            real_collect(loop, *args)
             self.drift()
 
-        with patch.object(program.Loop, 'collect', changed):
-            self.run_loop(program.PAUSED, says='frozen input')
-        self.settle('gates_passed', status=program.REFUSED, says='frozen input')
+        def benchmark(loop, *args, **kwargs):
+            if args[0] == 'score':
+                scored.append(args)
+            return real_benchmark(loop, *args, **kwargs)
+
+        with patch.object(program.Loop, 'benchmark', benchmark):
+            with patch.object(program.Loop, 'collect', changed):
+                self.run_loop(program.PAUSED, says='frozen input')
+            self.settle('gates_passed', status=program.REFUSED, says='frozen input')
+        self.assertEqual(scored, [])
         self.assertNotIn('scored', self.record())
 
     def test_reconcile_checks_frozen_inputs(self):
@@ -1058,7 +1066,9 @@ class Pauses(Case):
         self.run_loop(program.PAUSED, says='oracle answered infra')
         self.drift()
         self.write(oracle='pass')
-        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='frozen input')
+        with patch.object(program.Loop, 'benchmark', wraps=program.Loop.benchmark) as benchmark:
+            self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='frozen input')
+            benchmark.assert_not_called()
         self.assertNotIn('scored', self.record())
         self.nothing_recorded()
 
@@ -1375,6 +1385,9 @@ class Refusals(Case):
         self.run_loop(program.ATTEST)
         self.expect(0, 'attest', self.state)
         self.assertEqual(self.analyze()['quota_used']['cursor:third_party'], 10)
+        self.expect(0, 'stop', self.state, '--reason', 'quota', '--evidence', 'cap already reached',
+                    says='no open action')
+        self.assertFalse((self.state / 'stop-evidence.json').exists())
         self.run_loop(program.DONE)
         self.assertEqual(len(self.events('run')), 4)
         self.state = self.work / 'second'
@@ -1655,6 +1668,7 @@ class Audit(unittest.TestCase):
 
     def test_ordinary_work(self):
         found = self.findings(('Read', {'path': '/opt/factory/skills/x/SKILL.md'}),
+                              ('Read', {'path': './main.go', 'working_directory': '/factory/pilot-runs/run-A/w'}),
                               ('Shell', {'command': 'go test ./...', 'working_directory': '/factory/pilot-runs/run-A/w'}),
                               ('Glob', {'target_directory': '/factory/pilot-runs/run-A', 'glob_pattern': '**/*.go'}),
                               ('Shell', {'command': 'git status --short && go test ./... 2>&1',
@@ -1674,6 +1688,7 @@ class Audit(unittest.TestCase):
                           ('outside', ('Read', {'path': '../../pilot/main.go'})),
                           ('outside', ('Read', {'path': '~/.config/cursor/auth.json'})),
                           ('outside', ('Read', {'path': 123})),
+                          ('outside', ('ReadLints', {'paths': ['/factory/pilot/main.go']})),
                           ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A',
                                                 'glob_pattern': '../../other/*'})),
                           ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A',
@@ -1684,6 +1699,7 @@ class Audit(unittest.TestCase):
                                                 'working_directory': '/factory/pilot-runs/run-A/w'})),
                           ('shell', ('Shell', {'command': 'python3 -c \"print(1)\"'})),
                           ('shell', ('Shell', {'command': 'echo $(pwd)'})),
+                          ('shell', ('Shell', {'command': 'echo "$HOME"'})),
                           ('shell', ('Shell', {'command': 'cat local.go'})),
                           ('outside', ('Grep', {'path': '/factory'})),
                           ('outside', ('Read', {'path': '/home/factory/.config/cursor/auth.json'})),

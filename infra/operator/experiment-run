@@ -1143,7 +1143,7 @@ class Loop:
         require(started >= (created if created is not None else moment(record['launch_intent'])),
                 'the outage start predates the workflow or launch intent')
         require(closed is None or started < closed, 'the workflow already closed before or at the outage')
-        statement = {'at': utc(started), 'closure_checked': created is not None}
+        statement = {'at': at, 'closure_checked': created is not None}
         require(record.get('operator_outage', statement)['at'] == statement['at'],
                 'repeat settle with the original outage start time')
         return statement
@@ -1255,6 +1255,9 @@ class Loop:
         require(evidence.strip(), 'write the evidence')
         record = self.open_factory()
         path = self.directory / 'stop-evidence.json'
+        if not path.exists() and not record and not self.stopped() and self.analyze()['next'] is None:
+            say('no open action or factory to stop')
+            return DONE
         if not path.exists():
             save(path, {'reason': reason, 'evidence': evidence.strip(), 'at': utc(self.now()),
                         'run': record and record['run'], 'paused': record and record.get('paused')})
