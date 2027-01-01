@@ -14,7 +14,6 @@ import uuid
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from infra.operator import batch_steps as batch  # noqa: E402
-
 from infra.publisher import stockroom  # noqa: E402
 from infra.reviewer import review_steps  # noqa: E402
 
@@ -76,11 +75,15 @@ class Run:
         original = latest.get(self.collect, {}).get('candidate')
         fix = latest.get('fix-collect', {}).get('candidate')
         last = self.tries[-1]
+        review = latest.get('review', {})
+        repair = latest.get('recheck', latest.get('fix-plan', {}))
+        if last['step'].startswith('fix-') and last['outcome'] != 'pass':
+            repair = last
         elapsed = datetime.fromisoformat(last['end']) - datetime.fromisoformat(self.tries[0]['start'])
         summary = dict(outcome=outcome, reason=reason, original=original, fix_candidate=fix,
                        candidate=last.get('head') or fix or original, url=last.get('url'),
-                       review=latest.get('review', {}).get('result'),
-                       fix=latest.get('recheck', latest.get('fix-plan', {})).get('result'),
+                       review=review.get('result', review.get('outcome')),
+                       fix=repair.get('result', repair.get('outcome')),
                        total_seconds=round(elapsed.total_seconds(), 2))
         if outcome == 'ready to publish':
             summary['command'] = f'infra/operator/factory-run resume {self.path.name} --publish'
@@ -170,7 +173,13 @@ def import_candidate(run):
         raise batch.Stop('chain_mismatch' if exc.reason == 'invalid_approval' else exc.reason) from None
     except (OSError, ValueError) as exc:
         raise batch.Stop(f'invalid candidate: {exc}') from None
-    batch.check_lineage(run, run.out / 'candidate.bundle', plan, run.out / 'spec.md', chain)
+    try:
+        batch.check_lineage(run, run.out / 'candidate.bundle', plan, run.out / 'spec.md', chain)
+    except batch.NoResult as exc:
+        # Lineage exit 3 covers both bad inputs and unavailable infrastructure. The import is pinned.
+        if str(exc) in ('invalid_bundle', 'bundle_hash_mismatch', 'sha_mismatch', 'base_too_large'):
+            raise batch.Stop(f'invalid candidate: {exc}') from None
+        raise
     run.current.update(seed=base, candidate=chain['commits'][-1]['commit'])
 
 
@@ -215,7 +224,8 @@ def publish(run):
     send = run.data['publish']
     args = ['--publish' if send else '--check-only', '--repo', run.data['repo'], '--base', run.data['base'],
             '--target', run.data['target'], '--review', str(run.file('recheck' if fixed else 'review', 'outcome.json'))]
-    for prefix in ('', 'fix-') if fixed else ('',):
+    prefixes = ('', 'fix-') if fixed else ('',)
+    for prefix in prefixes:
         collect = 'fix-collect' if prefix else run.collect
         plan = 'fix-plan' if prefix else run.plan
         args += ['--' + prefix + 'run-id', pilot(run, prefix)]

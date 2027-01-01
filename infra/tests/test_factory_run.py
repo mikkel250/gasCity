@@ -138,7 +138,8 @@ def fake_command():
         if args[0] == 'cursor-agent':
             assert args[1:] == ['usage', '--json']
             event('usage')
-            paid = mode == 'paid' or (mode == 'paid-launch' and running.exists())
+            paid = (mode == 'paid' or (mode == 'paid-launch' and running.exists())
+                    or (mode == 'paid-review' and (home / 'snapshot').exists() and not running.exists()))
             return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
         if args[0] == 'bash':
             assert args[1].endswith('/volume-snapshot.sh') and not running.exists()
@@ -185,7 +186,8 @@ def fake_command():
         if 'pilot-run' in args:
             action = args[args.index('pilot-run') + 1]
             if action == 'prepare':
-                return reply('run-fix' if json.loads((home / 'plan.json').read_bytes())['base_commit'] == 'c' * 40 else 'run-1234')
+                base = json.loads((home / 'plan.json').read_bytes())['base_commit']
+                return reply('run-fix' if base == 'c' * 40 else 'run-1234')
             if action == 'launch':
                 event('launch', running.read_text())
                 plan = home / 'plan.json'
@@ -241,6 +243,8 @@ def fake_command():
         commits = FIX_COMMITS if Path(bundle).read_bytes() == b'fixed' else COMMITS
         result = dict(base=json.loads(Path(plan).read_bytes())['base_commit'], candidate=candidate, commits=commits,
                       beads=1, judged=2, plan_sha256=digest(Path(plan)), bundle_sha256=digest(Path(bundle)))
+        if mode == 'bad-bundle':
+            return 3, dict(result, reason='invalid_bundle')
         if mode == 'lineage':
             return 1, dict(result, reason='green_failed')
         return 0, dict(result, reason='pass')
@@ -314,7 +318,10 @@ class FactoryRunTests(unittest.TestCase):
         self.assertNotIn('create ', self.calls)
         self.assertIn(URL, self.command(resume=True, publish=True))
         self.assertTrue(self.data['publish'])
-        self.assertEqual(self.data['summary']['url'], URL)
+        summary = self.data['summary']
+        self.assertEqual((summary['url'], summary['outcome'], summary['review']), (URL, 'open_pr', 'clean'))
+        self.assertEqual((summary['original'], summary['candidate']), ('2' * 40, '9' * 40))
+        self.assertGreater(summary['total_seconds'], 0)
         self.assertEqual(self.calls.count('review '), 1)
         self.assertEqual(self.calls.count('create '), 1)
 
@@ -352,7 +359,8 @@ class FactoryRunTests(unittest.TestCase):
         for mode, reason in [('fail', 'B1 green attempt 2'), ('held', 'guard_held'), ('mismatch', 'chain_mismatch'),
                              ('prehold', 'guard_held'), ('wrong-beads', 'chain_mismatch'),
                              ('lineage', 'green_failed'), ('blocked', 'Which records?'), ('paid', 'pay-as-you-go'),
-                             ('paid-launch', 'pay-as-you-go'), ('image', 'factory_unhealthy'), ('busy', 'factory_unhealthy')]:
+                             ('paid-launch', 'pay-as-you-go'), ('paid-review', 'pay-as-you-go'),
+                             ('image', 'factory_unhealthy'), ('busy', 'factory_unhealthy')]:
             with self.subTest(mode=mode):
                 self.prepare()
                 self.assertIn(reason, self.command(mode, status=1))
@@ -360,6 +368,8 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertIn(reason, self.command(resume=True, status=1))
                 self.assertEqual(before, self.tries)
                 self.assertFalse((self.home / 'running').exists())
+                if mode == 'paid-review':
+                    self.assertNotIn('review ', self.calls)
                 if mode in ('paid', 'busy'):
                     self.assertNotIn('plan ', self.calls)
                 if mode in ('paid-launch', 'image', 'prehold'):
@@ -446,8 +456,8 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertEqual(len(projects), len(set(projects)))
 
     def test_candidate_rechecks_lineage_before_review(self):
-        for mismatch in (False, True):
-            with self.subTest(mismatch=mismatch):
+        for mode, reason in [('', ''), ('wrong-chain', 'chain_mismatch'), ('bad-bundle', 'invalid_bundle')]:
+            with self.subTest(mode=mode):
                 self.prepare()
                 source = self.home / 'candidate'
                 source.mkdir()
@@ -455,18 +465,29 @@ class FactoryRunTests(unittest.TestCase):
                 (source / 'candidate.bundle').write_bytes(b'candidate')
                 (source / 'lineage.json').write_text('{"reason":"pass"}')
                 bead = dict(id='B1', needs=[], files=[dict(path='a.go')], test_files=['a_test.go'], red=dict(tests=['T']))
-                plan = dict(schema=2, base_commit='e' * 40, status='ready', beads=[bead], spec_sha256=digest(source / 'spec.md'))
+                plan = dict(schema=2, base_commit='e' * 40, status='ready', beads=[bead],
+                            spec_sha256=digest(source / 'spec.md'))
                 (source / 'plan.json').write_text(json.dumps(plan))
                 chain = dict(schema=1, base=plan['base_commit'], profile=PROFILE['profile'], config_sha256='1' * 64,
-                             plan_sha256=digest(source / 'plan.json'), commits=FIX_COMMITS if mismatch else COMMITS)
+                             plan_sha256=digest(source / 'plan.json'),
+                             commits=FIX_COMMITS if mode == 'wrong-chain' else COMMITS)
                 (source / 'chain.json').write_text(json.dumps(chain))
                 self.new[3:5] = ['--candidate', str(source)]
-                screen = self.command(publish=True, status=int(mismatch))
+                screen = self.command(mode, publish=True, status=int(bool(reason)))
                 self.assertIn('lineage ', self.calls)
-                if mismatch:
-                    self.assertIn('chain_mismatch', screen)
+                if reason:
+                    self.assertIn(reason, screen)
+                    self.assertIn(reason, self.command(resume=True, status=1))
+                    self.assertEqual(self.calls.count('lineage '), 1)
                     self.assertNotIn('review ', self.calls)
                     self.assertNotIn('create ', self.calls)
                 else:
                     self.assertIn(URL, screen)
                     self.assertEqual([t['step'] for t in self.tries], ['lineage', 'review', 'publish'])
+
+    def test_preview_cannot_publish_changed_evidence(self):
+        self.prepare()
+        self.command()
+        (self.directory / 'review.1/outcome.json').write_text('{}')
+        self.assertIn('changed', self.command(resume=True, publish=True, status=1))
+        self.assertNotIn('create ', self.calls)
