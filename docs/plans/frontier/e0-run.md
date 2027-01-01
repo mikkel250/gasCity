@@ -1,45 +1,52 @@
-# Running E0 on Cursor Auto
+# Running E0 on composer-pilot-v2
 
 **Date:** January 1, 2027 · **Status:** plan, nothing registered or run · **Base:** `0d44332` · **Rules:** [design §3](phase-2-design.md#3-experiment-protocol), rule `e0-v1`
 
-The owner decided on January 1, 2027 that E0 runs on Auto (`auto-pilot-v1`) without waiting for the January 6 reset. Overage stays off. Both Cursor pools read 100%, so **E0 measures difficulty, time, attempts and pipeline faults. It does not measure quota.**
-
-Claims are marked **[ran]** (offline, today), **[read]** (code or records only) or **[untested]**.
+The owner decided on January 1, 2027 that the registered E0 runs on `composer-pilot-v2` after the Cursor reset, about January 6, and that it **measures quota**. Overage stays off. Auto runs of dev tasks come first, as rehearsals. They are operational evidence only and never enter a registered experiment or ledger.
 
 ## Summary
 
+- **Script:** [`infra/operator/experiment-run`](../../../infra/operator/experiment-run), tested in `infra/tests/test_experiment_run.py` with the real ledger and `benchmark-run` and fake `docker`, CLI and time. It holds no profile, image or date.
 - **One fresh factory per task-run:** 18, plus one for each rerun. Nothing is shared, and no volume is deleted during E0.
-- **The analyzer stays as it is.** Every quota event says `idle: false`. E0 then ends in `calibrate_again` with a pass rate and a difficulty.
-- **One operator-local script** runs the loop. Nothing new is committed except the registration.
-- **About 5 to 9 hours of running**, if nothing stops it.
+- **Only the clean path is automatic.** In any other state the script stops dispatch, keeps the evidence and waits for a person. It classifies no hold.
+- **Quota is a result.** Ceilings: 40 points of Cursor's own pool, 10 of the third-party pool.
 
-## 1. What `e0-v1` does at 100%
+## 1. Before registration
 
-I drove the real `experiment.py` with made-up receipts, 18 runs per case **[ran]**:
+1. Merge the script and this plan.
+2. **Rehearse** on Auto with a qualified image (`sha256:e49cbca3fa55…` passed the canaries, pilot `run-BUBfqXeO` and batch `run-g7VHDGkY` on January 1):
+
+   ```sh
+   infra/operator/experiment-run init STATE --rehearsal NAME --image sha256:… --login-volume VOLUME --tasks D1 D2 …
+   infra/operator/experiment-run run STATE
+   ```
+
+   Same steps, with no registration, ledger or quota. Records are marked exploratory, the receipts name no experiment, and the dev verdicts are shown. Include one cancellation under a suspended city, which is **untested**.
+3. Merge #155 if it is still open. It makes the analyzer withhold a calibration from a window where a pool read 100, and it changes `analyzer_sha256`.
+4. After the reset, build the Composer batch image from `main` and qualify **that exact image**: canaries, a live single-bead pilot, a Catalog batch. The held-out author's checks in [stockroom-dispatch §5.2](stockroom-dispatch.md#52-needed-only-for-e0) don't apply, because E0 uses dev tasks only.
+
+## 2. Quota
+
+What `e0-v1` does with quota receipts, from runs of the real `experiment.py` with made-up receipts:
 
 | Receipts | Result |
 |---|---|
-| 100 → 100 in every block, `idle: true` | All runs allowed, then **`two_arms`, q = 0. False** |
-| 100 → 100, `idle: false` | All runs allowed, then `calibrate_again`, with pass rate and difficulty |
-| No snapshots, or no first one | Stuck after block 1: "Unresolved quota gap" |
-| The reset falls inside a block | Stuck after that block |
-| The reset falls between blocks | Runs go on, and from then on the 40-point cap counts |
-| The control fails once | `pipeline_fault`, with pass rate and difficulty |
-| A `stop` event for quota | `stopped`, **with no pass rate at all** |
+| Below 100, `idle: true` in every block, nothing used between blocks | q, and a size for E1 |
+| `idle: false`, or usage between blocks | `calibrate_again`, with pass rate and difficulty |
+| 100 → 100, `idle: true`, before #155 | `two_arms`, q = 0. **False** |
+| No snapshots, or a reset inside a block | Stuck after that block |
+| A `stop` event | `stopped`, **with no pass rate at all** |
 | Three runs dropped | `void` |
 
-The cap never triggers at 100%, because it adds up differences. `calibration_error` stops nothing. It only withholds q.
+- **Readings:** both pools come from Pi's `~/.pi/agent/provider-failover-state.json` (`primary` is Cursor's own pool, `secondary` the third-party one), and pay-as-you-go from `cursor-agent usage --json`, which gives one figure only. A reading older than 10 minutes is refused. **Untested:** whether Pi refreshes the file often enough through a long run. If it doesn't, the script stops before a run until someone refreshes it.
+- **Before a block:** neither pool reads 100. **Before every run:** both readable, both under their ceilings, and what is left of the block, plus one retry, ends before the reset at 5,400 seconds and 900 of overhead each.
+- **Caps:** the ledger holds one pool's cap (`cursor`, 40). The script enforces the third-party 10 itself. A run already started can pass a ceiling; nothing more starts.
+- **Idle** is `true` only when a person attests it: `attest STATE --idle "TEXT"` at each block's end covers that block and the gap before it. A plain `attest` records `false`. So no other Cursor work, and reviews use `--skip grok`.
+- **Report:** `experiment-run report STATE` gives each pool's measured range when the readings are valid, and "not measured" otherwise. Use it in place of the analyzer's `observed_points`.
 
-**So record real snapshots with `idle: false`.** That is true: `idle` means other use was ruled out, and a full meter can't rule it out. The result reads "Other account use was not ruled out".
+## 3. Order and volumes
 
-- The report will still print `observed_points: 0`. The E0 page must say "not measured, the pool read 100%" instead.
-- **No analyzer change is needed for E0.** Before the next quota measurement, `calibration_error` should refuse any reading of 100, so that the false `two_arms` can't happen. That changes `analyzer_sha256`, so it can't be done during E0.
-
-`batch.py quota-snapshot` works at 100%: `usedPercent` 100.0, pay-as-you-go disabled, reset at `2027-01-06T20:26:54Z` **[ran]**. That command makes no model call.
-
-## 2. Order and volumes
-
-Seed `20270101`, the date, fixed before I saw the order **[ran]**:
+Seed `20270101`, fixed before the order was seen:
 
 | Block | Repetition | Runs |
 |---|---|---|
@@ -50,184 +57,108 @@ Seed `20270101`, the date, fixed before I saw the order **[ran]**:
 | 5 | 2 | D9, D7, D2 |
 | 6 | 2 | D4, D8, D5 |
 
-**Why not the ten shared factories of [`stockroom-dispatch.md`](stockroom-dispatch.md#52-needed-only-for-e0)?** One per run meets the same rules and is simpler. D5 and D6 need no special case, no task can read another's accepted code, and a hold or a bad run affects only itself. It costs eight more setups of about 1.5 minutes each.
-
-- **Names:** `gascity-e0-s01` to `gascity-e0-s18` by slot. A rerun adds `-r`.
-- **Life:** created just before its run, stopped after its audit, then kept. Only one factory with a login runs at a time, so stop `gascity-factory-auto-v5` first.
-- **Snapshots:** `collect` takes a verified snapshot of `city-data` for each `gates_passed` run. Other runs keep their volumes.
+- **One factory per run**, not the ten shared ones of stockroom-dispatch: no task can read another's accepted code, and a hold affects only itself.
+- **Names:** `gascity-e0-<id>-s01` to `-s18` by slot, `-r` for a rerun; `gascity-e0-x-<name>-sNN` in a rehearsal.
+- **Nothing else runs:** the script refuses while any other `gascity-*` container runs, factory, bench, dev or earlier E0. It stops only its own.
+- **Login:** it checks image, profile, guard and `gc doctor` first, then copies only `auth.json` from the read-only source volume, without a network, into a project that had no container or volume.
 - **Deleting** comes after the report and isn't part of E0. Each volume then needs a verified snapshot first, `city-home` included ([policy](../../OPERATOR_POLICY.md)). That archive holds the Cursor login.
 
-## 3. Registration
+## 4. Registration
 
-**File:** `docs/experiments/E0-dev-auto.json`, committed and merged with this plan before the first run. Everything then runs from a detached worktree at that merge commit, so later merges can't change the analyzer, the oracle or the tasks.
-
-| Field | Value |
-|---|---|
-| `id`, `rule_id`, `variable`, `extension`, `exclusions` | `E0-dev-auto`, `e0-v1`, `none`, `none`, `infra-v1` |
-| `question` | How hard are the dev tasks for the factory on Cursor Auto, and does the pipeline hold up? Quota is not measured: both pools read 100%. |
-| `decision` | Whether the dev tasks' difficulty is usable and the pipeline is ready for E1. Not the size of E1. |
-| `task_set.name`, `.tasks`, `runs_per_arm`, `primary` | `dev-v1`, 8, 2, `task_success` |
-| `order_seed`, `quota_cap_points`, `pools.A` | `20270101`, 40, `cursor` |
-
-Each hash is measured from the input itself. `C` is a running container of the E0 image:
+The committed registration is the output of one command, run against a container of the E0 image (`C`):
 
 ```sh
-sha() { shasum -a 256 | cut -d' ' -f1; }
-list() { LC_ALL=C sort -u | xargs shasum -a 256 | sha; }
-inside() { docker --context desktop-linux exec "$C" sh -c "find $1 -type f | LC_ALL=C sort | xargs sha256sum"; }
-F=/opt/factory
-jq -s '[.[] | {id, class, kind: (if .scored then "scored" else "control" end)}]' benchmark/dev/D[1-9]/task.json > units.json
-
-arms_A=$(docker --context desktop-linux exec "$C" cat $F/profiles/active.json | sha)
-task_set=$(ls benchmark/dev/D[1-9]/task.json benchmark/dev/D[1-9]/spec.md | list)
-plans=$(ls benchmark/dev/D[1-9]/plan.json | list)
-image=$(docker --context desktop-linux inspect --format '{{.Image}}' "$C")          # without "sha256:"
-cursor_agent=$(docker --context desktop-linux exec "$C" cursor-agent --version)
-prompts=$(inside "$F/city-template/agents $F/skills" | sha)
-gates=$({ inside "$F/bead_judge $F/pilot-gates $F/pilot-workflow $F/planner $F/profiles/active.json"; echo 'wall_limit_seconds 5400'; } | sha)
-oracle=$(git ls-files benchmark/admit.py infra/oracle infra/lineage infra/bead_judge infra/planner \
-  infra/operator/benchmark-run infra/operator/volume-snapshot.sh | list)
-analyzer=$(python3 -I infra/pilot-telemetry/experiment.py analyzer-sha256)
-units=$(python3 -I infra/pilot-telemetry/experiment.py units-sha256 units.json)
+infra/operator/experiment-run template --container "$C" --out docs/experiments/E0-dev-composer.json \
+  --id E0-dev-composer --task-set dev-v1 --seed 20270101 \
+  --question "How hard are the dev tasks for the factory on composer-pilot-v2, what quota do they use, and does the pipeline hold up?" \
+  --decision "Whether the tasks and the pipeline are ready for E1, and E1's size."
+infra/operator/experiment-run measure --container "$C" --out observed.json
+python3 -I infra/pilot-telemetry/experiment.py init E0-dev-composer LEDGER \
+  --units docs/experiments/E0-dev-composer.units.json --observed observed.json   # after the commit and merge
+infra/operator/experiment-run init STATE --registration E0-dev-composer --ledger LEDGER \
+  --units docs/experiments/E0-dev-composer.units.json --repo WORKTREE --login-volume VOLUME
 ```
 
-- `task.json` names the seed tree and the suite. `benchmark-run approve` checks both, so hashing it and `spec.md` covers the task.
-- The attempt limit (2) and the worker's 30 minutes are in `active.json`.
-- **Expected today, for comparison only:**
+- **Measured, never typed:** the profile (`arms.A`), image, `cursor-agent` version, prompts and gates inside the container (wall limit 5400 with the gates); the dev tasks, plans and units; the analyzer; and `oracle_sha256` over the Git files that collect, lineage, the oracle and this script run, `batch-stage`, the publisher code and the Compose files among them. A failed command, an empty answer or a missing file fails the measurement.
+- `template` refuses a profile that doesn't pin a model, such as `auto-pilot-v1`.
+- `WORKTREE` is a detached worktree at the registration's merge commit, and it holds the script that runs. A later merge can't change the analyzer, oracle or tasks.
+- Each run's factory is measured again before its launch. A difference stops the script **without recording anything**, because a `record` with a changed hash voids E0 for good.
 
-| Hash | Starts with | How I got it |
-|---|---|---|
-| `arms.A` | `7f75604c7ea8` | The committed profile, and the `auto-v5` file list |
-| `task_set`, `plans` | `1f5cad28b537`, `39a52a0c6639` | **[ran]** |
-| `oracle`, `analyzer`, `units` | `b5f991cc0c8a`, `f2cdb94bf45c`, `5b094faa553e` | **[ran]** |
-| `prompts`, `gates` | `df4f3a6edbdd`, `55f2c638f95f` | The `auto-v5` file list on the host. The `docker exec` form is **[untested]**; if `find` sees more files, its value counts |
-| `cursor_agent_version` | `2026.11.11-043ef28` | **[read]** in `infra/install-tools.sh` and D1's approval |
+## 5. The run loop
 
-**`observed.json`** comes from the same commands, run again in each run's own factory before its launch. Its keys are `arms`, `pools`, `task_set_sha256`, `plans_sha256` and the seven `freeze` fields. Never copy it from the registration. An empty or failed command is a failed measurement, not a change. Run `experiment.py check` first, because `record` voids E0 for good when a hash differs.
+```sh
+infra/operator/experiment-run run STATE                  # to the end of a block or of the schedule
+infra/operator/experiment-run attest STATE [--idle TEXT]
+```
 
-A registration with these values passed `check`, `order` and `init` in a scratch clone **[ran]**.
+Run it from `WORKTREE`, with `STATE` outside every checkout. Before block 1: the Mac on AC power, `caffeinate -ims` running, nobody logs out. For each run that `analyze` names as `next`, `run` does this:
 
-## 4. The run loop
+1. Check quota; create the factory; check it; copy the login.
+2. Measure, and `experiment.py check`.
+3. Approve, upload and prepare the task ([commands](../../../benchmark/README.md#factory-runs)).
+4. Write and sync a launch-intent marker, then launch **once**. With the marker and no complete launch output it never launches again.
+5. Wait. Go on only if the workflow closed with a pass, at most 5,400 seconds between its own creation and closure, with a clear guard throughout.
+6. Audit the transcripts, **then** `collect` as `gates_passed`, then `score`, which seals the verdict. A receipt is final, so nothing is collected before its audit.
+7. Record the `run` event from the approval, the receipt and the due action; stop the factory.
 
-**An operator-local script is enough:** `~/.local/state/gascity/host-notes/e0/e0-run`. It calls existing commands and holds no approval or verdict of its own. If it works, commit it for E1.
+After the last run of a block it takes the closing reading and exits for `attest`. After the last block it asks for each verdict and records it. Exit status: 0 done, 2 refused (fix it and repeat), 4 paused, 5 waiting for `attest`. A lock allows one operator; the state and ledger say where to go on after an interruption.
 
-The one new piece is turning a receipt into the ledger's `run` event. A draft is in `host-notes/e0/draft/run_event.py`. Its output passed `batch.py validate` for D1's live run and ten rehearsal runs, a blocked and a capped one among them, and the ledger accepted D1's event **[ran]**. It starts each attempt at its first launch, because the gate's own `started_at` is only when judging began.
+## 6. When it pauses
 
-**Before block 1:** `auto-v5` has passed its pilot and its Catalog batch. The registration is merged. The Mac is on AC power, `caffeinate -ims` runs, and nobody logs out. No other Cursor work runs, and reviews use `--skip grok`.
+Each subcommand takes a written reason, and `benchmark-run` and the ledger still refuse an end that doesn't fit: `settle STATE --end END --reason TEXT [--cause CAUSE]`, `cancel`, `clear-audit`, `reconcile` and `stop`. `status` shows where things stand.
 
-For each run that `experiment.py analyze` names as `next`:
+**Rules for the person, fixed before any result.** Read the guard's markers (all of them), the workflow and its attempts together before choosing an end. Stop whatever still runs in the factory first.
 
-| # | Step | After an interruption |
-|---|---|---|
-| 1 | First run of a block: `quota-snapshot before.json` | The file exists: go on |
-| 2 | `compose up` the project on the E0 image ([runbook](../../../PILOT_RUNBOOK.md#option-c-and-composer-profile-fresh-volumes)). Copy only `.config/cursor/auth.json` from `auto-v5`'s `city-home`, volume to volume. Check the image ID, a clear guard, the four `gc doctor` checks and `cursor-agent status` | Repeat |
-| 3 | Measure `observed.json`, then `check` | Repeat |
-| 4 | `approve`, upload, `prepare` ([commands](../../../benchmark/README.md#factory-runs)). Save the run ID | Repeat. An unlaunched run is harmless |
-| 5 | `approve --project P --run RUN --wall-limit 5400 --experiment E0-dev-auto` | Repeat |
-| 6 | `pilot-run launch`, saved as `launch.txt` | **Never repeat.** With no whole `launch.txt`, the run is `infra` |
-| 7 | `pilot-run wait --timeout 10m` in a loop, with `cursor-guard status` each time. Past 5,400 seconds: cancel, and collect as `timeout` | Repeat |
-| 8 | `collect`. Exit 0: `gates_passed`. Exit 1: try `blocked`, then `capped` | Repeat |
-| 9 | Copy the transcripts and audit them (section 5) | Repeat |
-| 10 | `gates_passed` only: `score RUN`, which seals the verdict | Repeat. If it gave no answer, use `--reconcile` once, then record `infra`, `oracle` |
-| 11 | Back up the ledger, then `record` the `run` event | `next` shows whether it was recorded |
-| 12 | Stop the factory | Repeat |
-| 13 | Last run of a block: `quota-snapshot after.json`, then `record` it with `idle: false` | As 1 and 11 |
-
-After block 6, `next` asks for each verdict in turn: `score RUN --ledger LEDGER`, then record the `oracle` event.
-
-The script works out where it is from these files and the ledger. If Docker dies or the Mac logs out while a workflow is open, don't recover that run: collect it as `infra` and rerun the slot.
-
-**The 5,400-second limit** is the same for every task. D8 can need 16 attempts. At 240 seconds each, the slow end of section 6, that is 64 minutes.
-
-**No block starts after 15:00 UTC on January 6**, because a block that spans the reset can't be closed.
-
-### Holds and stops
-
-These rules are fixed now, before any result:
-
-| What happened | Action |
+| What you find | What to do |
 |---|---|
-| The CLI exited, and the evidence shows a quota, provider, login or model error | Stop everything and keep the evidence. Record `stop`. Report. Never switch the model |
-| The CLI exited for another reason, or none can be found | `infra`, `guard_latch`, one rerun. If the next run ends the same way, record `stop` |
-| A worker ran over its 30 minutes | **A failure, not infrastructure.** Leave it held until 5,400 seconds have passed, cancel with `gc convoy delete WORKFLOW --force`, collect as `timeout` |
-| The same attempt was launched a third time | `infra`, `guard_latch` |
-| A gate hold, a lost gate, or a damaged ledger | `infra`, `controller` |
+| A quota, provider, login or model error in the evidence, whatever the exit status or marker | `stop --reason quota` or `provider`, then `run` and `attest` to close the block. Never switch the model |
+| A CLI exit for another reason, or none found; any other guard marker, such as `worker_stop_incomplete`, an overdue or unreadable reservation | Contain it, then `settle --end infra --cause guard_latch`. If the next run ends the same way, investigate before going on. A ledger stop is only for the row above; a second `infra` on a slot drops it |
+| A worker over its 30 minutes | **A failure, not infrastructure.** Let 5,400 seconds pass, `cancel`, `settle --end timeout`. If the workflow closed already, settle on how it closed |
+| Late: over 5,400 seconds | `settle --end timeout`; cancel first if open. Exactly 5,400 is in time |
+| The workflow closed as fail | `settle --end blocked` or `capped`; the wrong one is refused. A last attempt closed `fail` without a verdict is `capped` |
+| A gate hold or lost gate | A held worker need not block a submitted gate, and a recovered gate doesn't spoil the run. Only without any quality end: `infra`, `controller` |
+| A third launch of an attempt | The gate refuses it. Settle what the workflow did |
+| A damaged run ledger, or no launch output | `settle --end infra --cause controller` |
 | Docker stopped, or the Mac slept or logged out | `infra`, `docker`, unless the gates had already passed or failed the run |
-| `main` moved, or no end fits | Stop and look. `collect` refuses these |
+| Transcript audit | Read `findings.json`. `clear-audit`, or `settle --end contaminated` |
+| The oracle answered `infra`, or nothing | `reconcile`; if it stays `infra`, `settle --end infra --cause oracle`. An oracle that never answers can only be reconciled again |
+| `collect` refuses because an earlier host tool failed | `benchmark-run collect RUN --end gates_passed --retry TEXT`, then `settle`. Never retry a lineage refusal about the candidate |
+| `main` moved, or no end fits | Stop and look |
 
-Cancelling while the guard has the city suspended is **[untested]**.
+**A `stop` can't be undone, and it hides the results:** the analyzer gives no pass rate and `score --ledger` shows no verdict. `infra/oracle/bench.py score --reveal dev` can still score the kept bundles. Report that as a diagnosis, not as E0's result.
 
-**A `stop` can't be undone, and it hides the results:** the analyzer then gives no pass rate, and `score --ledger` shows no verdict. So a person decides it. Since these are public dev tasks, `infra/oracle/bench.py score --reveal dev` can still score the kept bundles. Report that as a diagnosis, not as E0's result.
+## 7. Looking, auditing and recording
 
-### Tests of the script
+**May be looked at during E0:** how each run ended, attempts, failed checks, times, guard state and quota readings. **Not before the last quota event:** `sealed/`, any verdict, or a manual test of a candidate. No result may change the image, prompts, plans, limits or order. The script opens nothing under `sealed/`.
 
-Offline, with fake `docker`, `cursor-agent` and `benchmark-run` commands:
-
-1. Kill it after each step and run it again: the same ledger, and never a second launch of a run.
-2. A lost `launch.txt` gives `infra` and a new project.
-3. Each kind of hold leads to its row in the table. `stop` needs a typed confirmation.
-4. Empty output from a container stops the script before `record`. So does a changed hash.
-5. `idle` is always `false`, and a late block is refused.
-6. It never reads or prints anything under `sealed/`.
-7. `run_event.py` on the eleven saved runs.
-
-## 5. Looking, auditing and recording
-
-**May be looked at during E0:** how each run ended, attempts, failed checks, times, guard state and quota readings. **Not before the last quota event:** `sealed/`, any verdict, or a manual test of a candidate. No result may change the image, prompts, plans, limits or order.
-
-**Transcript audit, after every run.** This repository is public, and it holds each dev task's reference solution. Workers have network access. Copy the JSONL files under `.cursor/projects` from `city-home` through a read-only container without network, and search for:
-
-- `gasCity`, `mikkel250`, `raw.githubusercontent.com`, `reference.patch`, `benchmark/dev`, and any web search or fetch;
-- reads outside the worker's own worktree and run directory.
-
-A run that reached a solution is `contaminated`. Any other hit goes in the report. Fewer transcripts than launches means the audit is incomplete, and the report says so. Cursor's own chat store is encrypted and can't be searched. The transcript path is **[read]**; confirm it on `auto-v5`.
-
-**How runs are recorded:**
+**Transcript audit, after every run.** This repository is public and holds each dev task's reference solution, and workers have network access. The script reads every transcript and reports a hit for: an unknown tool; a repository or reference name; a shell command that can use the network; another run's directory; a path outside the run's own. It reports incomplete coverage when an attempt that was launched has no transcript. It is detection, not isolation, and Cursor's own chat store is encrypted and unsearched.
 
 | End | Ledger | Counts as |
 |---|---|---|
 | `gates_passed` | `ok`, verdict later | Pass, or escape if the oracle fails it |
 | `blocked`, `capped`, `timeout` | `ok`, no verdict | Failure |
 | `infra` | `infra`, same slot once more | Nothing. A second time drops the run |
-| `contaminated` | `contaminated`, no rerun | Dropped |
+| `contaminated` | `contaminated`, no rerun, never scored | Dropped |
 
-A third dropped run voids E0. If both D1 runs don't pass, the result is `pipeline_fault`.
+A third dropped run voids E0.
 
-## 6. Duration and disk
+## 8. Duration and disk
 
-| Measured | Result |
+Measured on Auto, **not on Composer**: D1's setup, workflow, `collect` and oracle took about 80, 277, 82 and 39 seconds, and Catalog batches a median of 96 to 182 seconds per stage. E0 has 80 stages in 18 runs, so expect 5 to 9 hours of running, plus the time between blocks and any pause. The rehearsals give a better figure. Disk: allow 6 GB for 20 factories and 0.5 GB for snapshots.
+
+## 9. What the result decides
+
+| Result | Then |
 |---|---|
-| D1 live: setup, workflow, `collect`, oracle | About 80 s, 277 s, 82 s, 39 s |
-| D1 live, per attempt | 139 s, with one free relaunch in it |
-| D7 and D8 without a model | 367 s for 6 attempts and 578 s for 9, so about 62 s each. `collect` took 272 s and 322 s |
-| Catalog batches D to J on Auto | Median 96 to 182 s per stage, 348 s at most |
+| 30% to 80% of the included scored runs pass (`in_range`) | This mix of tasks is usable. Build E1's held-out set to match |
+| Over 80% (`harder_tasks`; 12 of 14 is one) | Make tasks harder before E1 |
+| Under 30% (`split_requirements`) | Split requirements before E1 |
+| D1 fails or is excluded once (`pipeline_fault`) | Find the fault and fix it before E1 |
 
-E0 has 20 beads per repetition, so 80 stages in all.
+Report the pass rate with its numerator and denominator, and judged attempts apart from launches. With 16 runs, a result next to a threshold is weak evidence. **E1's size** comes from q, and only from an attested window with readings below 100. Otherwise it has none yet.
 
-- **Workflows:** 140 to 240 s per stage gives 3.1 to 5.3 hours. 240 s is the slow Catalog median plus a minute for harder tasks, which is a guess.
-- **Retries:** 15 to 25% more attempts adds 0.5 to 1.3 hours. This is also a guess; the seven Catalog batches needed none.
-- **Around the runs:** about 1.5 hours for setup, `collect` and the oracle.
-- **Total: about 5 to 9 hours.** If every run hit its limit, about 28.
+## 10. Open points
 
-**Disk:** D1's `city-data` is 42 MB unpacked and D8's rehearsal 95 MB, with 21 MB of `city-home`. `auto-v4`, after a pilot and a batch, has 176 MB. Allow 6 GB for 20 factories and 0.5 GB for snapshots. The Mac has 629 GB free.
-
-## 7. What the result decides
-
-| Result, of 16 scored runs | Then |
-|---|---|
-| 5 to 12 pass (`in_range`) | This mix of tasks is usable. Build E1's held-out set to match |
-| 13 or more (`harder_tasks`) | Make tasks harder before E1 |
-| 4 or fewer (`split_requirements`) | Split requirements before E1 |
-| `pipeline_fault` | Find the fault and fix it before E1 |
-
-The thresholds are 30% and 80%. With 16 runs, a result next to one is weak evidence. E0 also gives E1 its wall limit and expected duration, and shows which gates stop good work.
-
-**It doesn't decide** E1's size, which profile to use, or anything about a model. Auto can change model between runs, so the two runs of a task may not be the same test. E1 will use another profile, and its tasks may be harder or easier there.
-
-**After the reset, measure q** on E1's own profile, under a new registration with the same rule: D1 and three scored tasks, two runs each, so eight runs. Pick the three by bead count (D4, D2, D8: 2, 3 and 4), not by E0's results. The account must really be idle, and the readings below 100. Until then E1 has no size.
-
-## 8. Open points
-
-1. **The wall-time rule** (section 4). Design §3.2 calls every guard latch infrastructure. This plan counts a worker that overran as a failure, because otherwise slow tasks could be dropped and the pass rate would look better. §3.2 also counts timed-out tasks as failures. The operator session confirmed this rule on January 1, 2027, before registering.
-2. **Least certain: Auto at 100%.** It works today, but nobody knows for how long or what its refusal looks like. One quota error ends E0 without a registered result.
-3. **Fresh factories and the first launch.** D1's first stage was launched twice, and the log had a `config-drift` line. The three rehearsals I checked (D1, D7, D8) never did this. If it belongs to a new city's first real session, all 18 runs will see it. One extra launch costs nothing, but a third holds the run.
+1. **The wall-time rule.** Design §3.2 calls every guard latch infrastructure. This plan counts an overrun worker as a failure, or slow tasks could be dropped and the pass rate would look better. The operator session confirmed this on January 1, before registering.
+2. **Fresh factories and the first launch.** D1's first stage was launched twice once, with a `config-drift` line in the log. One extra launch costs nothing, but a third holds the run.
+3. **Needs a live or no-model rehearsal:** the script against real Docker (factory creation, login copy, cancellation), the audit on a fresh factory's transcripts, and the quota file's freshness.
