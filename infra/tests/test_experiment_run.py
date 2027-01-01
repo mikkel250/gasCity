@@ -41,6 +41,17 @@ fakes = Path(os.environ['FAKE'])
 for name in ('SNAPSHOT', 'EXPORT', 'LINEAGE', 'ORACLE'):
     setattr(program, name, fakes / (name.lower() + ('.sh' if name == 'SNAPSHOT' else '.py')))
 program.BACKUPS = fakes / 'backups'
+if 'CUT_AFTER' in os.environ:
+    save = program.save
+    def cutting(path, *args, **kwargs):
+        save(path, *args, **kwargs)
+        if path.is_relative_to(Path(os.environ['BENCH'])):
+            trace = fakes / 'writes'
+            with trace.open('a') as log:
+                print(path.name, file=log)
+            if len(trace.read_text().splitlines()) == int(os.environ['CUT_AFTER']):
+                raise SystemExit(86)
+    program.save = cutting
 sys.exit(program.main(sys.argv[1:]))
 '''
 
@@ -776,6 +787,22 @@ class Pauses(Case):
         self.settle('infra', '--cause', 'controller', status=program.REFUSED, says='gates already')
         self.nothing_recorded()
 
+    def test_blocked_last_attempt_takes_precedence_over_a_lost_gate(self):
+        self.scenario(outcome='fail')
+        self.run_loop(program.PAUSED, says='closed as fail')
+        runs = self.read()['runs']
+        run = runs[self.record()['run']]
+        rows = [json.loads(line) for line in run['ledger'].splitlines()]
+        verdicts = [row for row in rows if row['type'] == 'verdict']
+        for row, check in zip(verdicts, ('gate:missing-verdict', 'worker:blocked')):
+            row.update(check=check, commit=None)
+        identity = {key: rows[0][key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')}
+        run['ledger'] = bench_tests.with_digests([row for row in rows if row['type'] != 'judging'], identity)
+        self.write(runs=runs)
+        self.settle('infra', '--cause', 'controller', status=program.REFUSED, says='gates already failed')
+        self.assertNotIn('decision', self.record())
+        self.nothing_recorded()
+
     def test_infrastructure_cannot_replace_a_gate_pass(self):
         with patch.object(program.Loop, 'audit', side_effect=program.Pause('before audit')):
             self.run_loop(program.PAUSED)
@@ -795,9 +822,10 @@ class Pauses(Case):
         start, _ = self.workflow_times()
         self.outage(start + 60)
         self.assertEqual(self.events('run')[0]['data']['reason'], 'docker')
-        statement = {'at': program.utc(start + 60), 'closure_checked': True}
-        self.assertEqual(self.record()['operator_outage'], statement)
-        self.assertEqual(self.record()['notes'][-1]['operator_outage'], statement)
+        self.assertEqual(self.record()['decision'], {'end': 'infra', 'reason': 'seen', 'cause': 'docker',
+                                                     'outage_started_at': program.utc(start + 60), 'retry_collect': None})
+        self.assertTrue(self.record()['closure_checked'])
+        self.assertTrue(self.record()['operator_attests_containment'])
 
     def test_outage_before_closure_takes_precedence_over_a_late_pass(self):
         self.scenario(seconds=9395)
@@ -847,7 +875,7 @@ class Pauses(Case):
         self.outage(started - 1, status=program.REFUSED, says='predates the workflow')
         self.outage(started + 10)
         self.assertEqual(self.events('run')[0]['status'], 'infra')
-        self.assertFalse(self.record()['operator_outage']['closure_checked'])
+        self.assertFalse(self.record()['closure_checked'])
 
     def test_contamination_after_a_gate_pass_is_collected_as_such_and_never_scored(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Shell',
@@ -1092,7 +1120,14 @@ result = state['oracle']"""))
         with patch.object(program.Loop, 'wait', side_effect=Killed), self.assertRaises(Killed):
             self.call('run', self.state)
         start, _ = self.workflow_times()
-        with patch.object(program.Loop, 'collect', side_effect=Killed), self.assertRaises(Killed):
+        real = program.Loop.collect
+
+        def cut(loop, *args, **kwargs):
+            if not kwargs.get('check_end'):
+                raise Killed
+            return real(loop, *args, **kwargs)
+
+        with patch.object(program.Loop, 'collect', cut), self.assertRaises(Killed):
             self.outage(start + 10)
         self.settle('gates_passed', status=program.REFUSED, says='decision')
         self.outage(start + 20, status=program.REFUSED, says='decision')
@@ -1104,6 +1139,105 @@ result = state['oracle']"""))
         self.outage(start + 10)
         event, = self.events('run')
         self.assertEqual(event['data'], {'reason': 'docker', 'receipt_sha256': self.record()['receipt_sha256']})
+
+    def interrupt_writes(self, action, resume, expected):
+        """Kill after each synced file, including the benchmark child and experiment.py's ledger replacement."""
+        start = self.work / 'before'
+        start.mkdir()
+        for tree in (self.bench, self.state, self.home):
+            # Benchmark evidence is immutable. Link the fake results without opening a single sealed file.
+            shutil.copytree(tree, start / tree.name, copy_function=os.link if tree == self.bench else shutil.copy2)
+        shutil.copy2(self.ledger, start / self.ledger.name)
+        save, command = program.save, program.command
+        trace = self.home / 'writes'
+
+        def after(name):
+            with trace.open('a') as log:
+                print(name, file=log)
+            if len(trace.read_text().splitlines()) == cut:
+                raise Killed
+
+        def cutting(path, *args, **kwargs):
+            save(path, *args, **kwargs)
+            after(path.name)
+
+        def child(*args, **kwargs):
+            try:
+                result = command(*args, **kwargs)
+            finally:
+                if trace.exists() and len(trace.read_text().splitlines()) == cut:
+                    raise Killed
+            if kwargs['what'] == 'experiment.py record':
+                after('ledger.json')
+            return result
+
+        # Never dispatch a second slot; the resumed command must leave exactly one event.
+        with patch.object(program.Loop, 'next_action', return_value=(None, None)):
+            for cut in range(1, 60):
+                for tree in (self.bench, self.state, self.home):
+                    shutil.rmtree(tree)
+                    shutil.copytree(start / tree.name, tree, copy_function=os.link if tree == self.bench else shutil.copy2)
+                shutil.copy2(start / self.ledger.name, self.ledger)
+                try:
+                    with patch.object(program, 'save', cutting), patch.object(program, 'command', child), \
+                            patch.dict(os.environ, CUT_AFTER=str(cut)):
+                        self.expect(0, *action)
+                except Killed:
+                    writes = trace.read_text().splitlines()
+                    with self.subTest(cut=cut, file=writes[-1]):
+                        self.assertEqual(len(writes), cut)
+                        # A stop marker written immediately before stopping needs the documented human check.
+                        if list((self.bench / 'stopped').glob('*.json')):
+                            self.assertTrue(self.read()['running'])
+                            program.Loop(self.state).benchmark('clear-stop', self.record()['project'])
+                        if not self.record().get('done'):
+                            self.expect(0, *resume())
+                        self.assertTrue(self.record()['done'])
+                        event, = self.events('run')
+                        self.assertEqual(event['status'], expected)
+                        record = self.record()
+                        receipt = self.bench / 'runs' / record['run'] / 'receipt.json'
+                        self.assertEqual(record['receipt_sha256'], program.digest(receipt.read_bytes()))
+                        self.assertEqual(json.loads(receipt.read_bytes())['end'], record['collected'])
+                        if expected == 'ok':
+                            self.assertEqual(event['data']['end'], 'gates_passed')
+                            self.assertEqual(event['data']['manifest']['run_id'], record['run'])
+                        else:
+                            sha = record.get('oracle_infra_sha256', record['receipt_sha256'])
+                            self.assertEqual(event['data']['receipt_sha256'], sha)
+                    continue
+                self.assertEqual(cut - 1, len(trace.read_text().splitlines()))
+                self.assertIn('ledger.json', trace.read_text().splitlines())
+                return
+        self.fail('no end to durable writes')
+
+    def test_interrupt_each_collect_score_and_finish_write(self):
+        self.write(snapshot='fail')
+        self.run_loop(program.PAUSED)
+        self.write(snapshot='ok')
+        action = ('settle', self.state, '--end', 'gates_passed', '--reason', 'seen', '--retry-collect', 'disk full')
+        self.interrupt_writes(action, lambda: action, 'ok')
+
+    def test_interrupt_each_reconcile_write(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED)
+        self.write(oracle='pass')
+        action = ('reconcile', self.state, '--reason', 'fixed')
+        self.interrupt_writes(action, lambda: ('settle', self.state, '--end', 'gates_passed', '--reason', 'seen')
+                              if self.record().get('scored') else action, 'ok')
+
+    def test_interrupt_each_oracle_infra_settlement_write(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED)
+        action = ('settle', self.state, '--end', 'infra', '--cause', 'oracle', '--reason', 'seen')
+        self.interrupt_writes(action, lambda: action, 'infra')
+
+    def test_interrupt_each_outage_settlement_write(self):
+        self.scenario(seconds=9395)
+        self.run_loop(program.PAUSED)
+        action = ('settle', self.state, '--end', 'infra', '--cause', 'docker', '--reason', 'contained',
+                  '--outage-started-at', program.utc(self.workflow_times()[0] + 240))
+        self.interrupt_writes(action, lambda: action, 'infra')
 
     def test_collect_checks_frozen_inputs_when_resuming_audit(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
@@ -1157,7 +1291,7 @@ result = state['oracle']"""))
         with patch.object(program.Loop, 'benchmark', changed):
             self.run_loop(program.PAUSED, says='frozen input')
         path.write_bytes(saved)
-        self.settle('gates_passed', status=program.REFUSED, says='inputs changed during')
+        self.settle('gates_passed', status=program.REFUSED, says='frozen input')
         self.nothing_recorded()
 
     def test_restoring_inputs_after_an_interrupted_collect_cannot_adopt_its_receipt(self):
@@ -1166,27 +1300,32 @@ result = state['oracle']"""))
         real = program.Loop.benchmark
 
         def changed(loop, *args, **kwargs):
-            answer = real(loop, *args, **kwargs)
             if args[0] == 'collect':
                 path.write_bytes(saved + b'\n# changed while collecting\n')
+                real(loop, *args, **kwargs)
                 raise Killed
-            return answer
+            return real(loop, *args, **kwargs)
 
         with patch.object(program.Loop, 'benchmark', changed), self.assertRaises(Killed):
             self.call('run', self.state)
         path.write_bytes(saved)
-        self.settle('gates_passed', status=program.REFUSED, says='inputs changed during')
+        self.settle('gates_passed', status=program.REFUSED, says='frozen input')
         self.nothing_recorded()
 
     def test_saved_collect_and_score_must_be_bound_to_the_frozen_fingerprint(self):
         with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('stop here')):
             self.run_loop(program.PAUSED)
-        path = self.state / 'runs/s01/record.json'
-        saved = self.record()
-        for field in ('collect_host_sha256', 'score_host_sha256'):
-            with self.subTest(field=field):
-                path.write_text(json.dumps({**saved, field: 'a' * 64}))
-                self.settle('gates_passed', status=program.REFUSED, says='is not bound to the frozen inputs')
+        real = program.Loop.benchmark
+        for value in (None, 'a' * 64):
+            with self.subTest(value=value):
+                def changed(loop, *args, **kwargs):
+                    status, answer, err = real(loop, *args, **kwargs)
+                    if '--cached' in args:
+                        answer['inputs_sha256'] = value
+                    return status, answer, err
+
+                with patch.object(program.Loop, 'benchmark', changed):
+                    self.settle('gates_passed', status=program.REFUSED, says='frozen input')
                 self.nothing_recorded()
 
     def test_retry_collect_uses_benchmark_run_and_keeps_the_reason(self):
@@ -1195,7 +1334,7 @@ result = state['oracle']"""))
         self.write(snapshot='ok')
         self.settle('gates_passed', '--retry-collect', 'snapshot disk full')
         self.assertEqual(self.events('run')[0]['status'], 'ok')
-        self.assertEqual(self.record()['notes'][-1]['retry_collect'], 'snapshot disk full')
+        self.assertEqual(self.record()['decision']['retry_collect'], 'snapshot disk full')
 
     def test_retry_collect_still_needs_a_cleared_audit(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
@@ -1225,26 +1364,25 @@ result = state['oracle']"""))
         real = program.Loop.benchmark
 
         def changed(loop, *args, **kwargs):
-            answer = real(loop, *args, **kwargs)
-            if args[0] == 'collect':
+            if args[0] == 'collect' and '--check-end' not in args:
                 path.write_bytes(saved + b'\n# drift during retry\n')
-            return answer
+            return real(loop, *args, **kwargs)
 
         with patch.object(program.Loop, 'benchmark', changed):
             self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.REFUSED, says='frozen input')
         path.write_bytes(saved)
-        self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.REFUSED, says='inputs changed')
+        self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.REFUSED, says='frozen input')
         self.assertNotIn('collected', self.record())
         self.nothing_recorded()
 
-    def test_a_direct_collection_is_not_adopted_after_a_refusal(self):
+    def test_a_direct_collection_with_matching_inputs_is_adopted(self):
         self.write(snapshot='fail')
         self.run_loop(program.PAUSED)
         self.write(snapshot='ok')
         loop = program.Loop(self.state, now=self.now)
         loop.benchmark('collect', self.record()['run'], '--end', 'gates_passed', '--retry', 'outside the driver')
-        self.settle('gates_passed', status=program.REFUSED, says='unbound collection receipt')
-        self.nothing_recorded()
+        self.settle('gates_passed')
+        self.assertEqual(self.events('run')[0]['data']['end'], 'gates_passed')
 
     def test_reconcile_without_an_earlier_oracle_attempt(self):
         real = program.Loop.benchmark
@@ -1274,7 +1412,7 @@ result = state['oracle']"""))
         self.run_loop(program.PAUSED, says='oracle answered infra')
         self.write(oracle='silent', oracle_exit=3)
         self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='the oracle gave no answer')
-        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='no infra receipt')
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='unfinished')
         self.nothing_recorded()
 
     def test_retry_after_infrastructure_needs_a_new_quota_reading(self):
@@ -1769,10 +1907,13 @@ class Audit(unittest.TestCase):
                           ('outside', ('Shell', {'command': 'find /'})),
                           ('outside', ('Shell', {'command': 'git -C ../../pilot status',
                                                 'working_directory': '/factory/pilot-runs/run-A/w'})),
-                          ('shell', ('Shell', {'command': 'python3 -c \"print(1)\"'})),
-                          ('shell', ('Shell', {'command': 'echo $(pwd)'})),
-                          ('shell', ('Shell', {'command': 'echo "$HOME"'})),
-                          ('shell', ('Shell', {'command': 'cat local.go'})),
+                          ('outside', ('Shell', {'command': 'cat ~/secrets'})),
+                          ('outside', ('Shell', {'command': "python - <<PY\nopen('/etc/hosts')\nPY"})),
+                          ('outside', ('Shell', {'command': 'unknown $(oops && cat /factory'})),
+                          ('outside', ('Shell', {'command': 'x=local/../../other; echo ok'})),
+                          ('outside', ('Shell', {'command': 'go test -o=/etc/x'})),
+                          ('other_run', ('Shell', {'command': 'for i in run-B; do'})),
+                          ('other_run', ('Read', {'path': '/tmp/run-B/x'})),
                           ('outside', ('Grep', {'path': '/factory'})),
                           ('outside', ('Read', {'path': '/home/factory/.config/cursor/auth.json'})),
                           ('outside', ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/'
@@ -1780,6 +1921,23 @@ class Audit(unittest.TestCase):
                           ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A/../run-B'}))):
             with self.subTest(use=use):
                 self.assertIn(rule, [hit['rule'] for hit in self.findings(use)['hits']])
+
+    def test_logs_shell_locations_without_treating_syntax_as_access(self):
+        commands = ['python3 -c "print(1)"', 'cat <<EOF\nlocal\nEOF', 'a && b || c', 'gofmt -w a.go',
+                    './program', 'echo $(pwd)', 'cat local.go', 'go test ./...', '/usr/local/go/bin/go test',
+                    'cd /factory/pilot-runs/run-A/pack && cat example', 'cat /tmp/foo', 'x="unterminated', '# parse / quoting failures']
+        result = self.findings(*[('Shell', {'command': command}) for command in commands],
+                               ('Glob', {'glob_pattern': '**/*.{go,md}'}),
+                               ('Write', {'path': 'x.go', 'contents': 'example.invalid/gascity/stockroom/pkg'}))
+        self.assertEqual((result['hits'], result['incomplete']), ([], []))
+        self.assertEqual(result['shell'], {'t.jsonl:1': len(commands) + 1})
+
+    def test_access_packet_does_not_repeat_outcomes_or_surrounding_arguments(self):
+        command = "echo 'gc.outcome=fail' && python3 <<PY\nopen('/etc/hosts')\nPY\ncurl github.com"
+        result = self.findings(('Shell', {'command': command}), ('WebFetch', {'note': 'gc.outcome=pass'}))
+        self.assertEqual({hit['rule'] for hit in result['hits']}, {'tool', 'outside', 'network', 'source'})
+        self.assertNotIn('gc.outcome', json.dumps(result))
+        self.assertEqual(result['incomplete'], [])
 
     def test_coverage(self):
         twice = self.findings(launches=('ff-1', 'ff-1'))
@@ -1830,7 +1988,8 @@ class Audit(unittest.TestCase):
                      'https://example.invalid', 'urllib', 'requests', 'http.client', 'socket', '/dev/tcp/x'):
             with self.subTest(text=text):
                 found = self.findings(('Shell', {'command': text}))
-                self.assertEqual([h['text'] for h in found['hits'] if h['rule'] == 'network'], [text])
+                self.assertEqual([h['text'] for h in found['hits'] if h['rule'] == 'network'],
+                                 [program.NETWORK.search(text)[0]])
         self.assertEqual([hit['rule'] for hit in self.findings(
             ('Write', {'path': '/tmp/note.txt', 'contents': 'curl x'}))['hits']], ['network'])
 

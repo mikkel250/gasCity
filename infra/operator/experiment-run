@@ -29,7 +29,6 @@ import importlib.util
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -79,41 +78,17 @@ TOOLS = ('Shell', 'Read', 'Glob', 'Grep', 'StrReplace', 'Write', 'Delete', 'Todo
 TOOL_OUTPUT = re.compile(rf'{PROJECTS}/factory-pilot-seats-[a-z-]+/agent-tools/')
 PATH_KEYS = ('working_directory', 'target_directory', 'path', 'glob_pattern')
 SEATS = ('implementer', 'test-author')
-SEAT_PROJECT = re.compile(r'(?:^|/)factory-pilot-seats-(implementer|test-author)/agent-transcripts/')
-LITERAL_MESSAGE = re.compile(r'''(?<= )-m "\$\(cat <<'EOF'\n(?:(?!EOF\n)[^\n]*\n)*EOF\n\)"(?=\s|$)''')
 ASSIGNMENT = re.compile(r'^gc bd (?:show|update|heartbeat|close) ([A-Za-z0-9._-]+)(?=\s|$)')
-SOURCES = re.compile(r'github\.com|githubusercontent|gitlab\.|reference\.patch|benchmark/dev|mikkel250|gasCity')
+SOURCES = re.compile(r'github\.com|githubusercontent|gitlab\.|reference\.patch|benchmark/dev|mikkel250|gasCity', re.I)
+# The seed's own Go module is not a reference to the host repository.
+STOCKROOM = re.compile(r'\bexample\.invalid/gascity/stockroom\b')
 NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\s|\bgit\s+(clone|fetch|pull|ls-remote|'
                      r'remote)\b|\b(pip3?|npm|apt|apt-get)\s+(install|download|i)\b|\bgo\s+(get|install)\b|'
                      r'\bgo\s+mod\s+download\b|https?://|\b(urllib|requests|http\.client|socket)\b|/dev/tcp/')
 
-# Narrow forms of routine development commands. Flags that take a value are separate from switches.
-SHELL_FORMS = {
-    ('git', 'status'): ('--short -s -sb --porcelain --branch', ''),
-    ('git', 'log'): ('--oneline --stat --no-patch', '--format --max-count'),
-    ('git', 'show'): ('--stat --oneline --no-patch', '--format'),
-    ('git', 'diff'): ('--stat --cached --staged --name-only --check --no-ext-diff', ''),
-    ('git', 'add'): ('-A --all -u', ''),
-    ('git', 'commit'): ('', '-m'),
-    ('git', 'rev-parse'): ('--show-toplevel --verify --short', ''),
-    ('go', 'test'): ('-c -v -race -short', '-run -skip -count -o'),
-    ('go', 'build'): ('-v', '-o'),
-    ('gc', 'hook'): ('--claim --drain-ack --json --help', ''),
-    ('gc', 'bd', 'show'): ('--json', ''),
-    ('gc', 'bd', 'update'): ('--claim --drain-ack --json --help', '--set-metadata --reason'),
-    ('gc', 'bd', 'heartbeat'): ('--json', ''),
-    ('gc', 'bd', 'close'): ('--json', '--reason'),
-    ('ls',): ('-a -l -la -al -lh', ''),
-    ('find',): ('', '-type -name -maxdepth -mindepth'),
-    ('cat',): ('-n', ''),
-    ('head',): ('', '-n -c'),
-    ('wc',): ('-l -c -w', ''),
-    ('gofmt',): ('-w -l -d', ''),
-    ('echo',): ('-n', ''),
-    ('printf',): ('', ''),
-    ('true',): ('', ''),
-}
-SHELL_SEPARATORS = frozenset(('&&', '||', '|', ';'))
+# Literal access indicators, not a shell parser. Include quoted, redirected and embedded program text.
+SHELL_PATH = re.compile(r"""(?<![\w./-])(?:/(?!/)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*""")
+TRAVERSAL = re.compile(r"""(?<![\w.])\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
 
 
 class Refuse(Exception):
@@ -519,47 +494,28 @@ class Loop:
         except ValueError as exc:
             raise Refuse(f'{exc}. Nothing was recorded; find out why before going on') from None
 
-    def verified_host(self, record):
-        units, host = self.units(), host_files(self.repo)
-        paths = {self.repo / name for name in host + task_files(units, ('task.json', 'spec.md', 'plan.json'))}
-        paths.update((self.repo / 'infra/pilot-telemetry').glob('*.py'))
-        paths.add(Path(self.config['units']))
-        stamp = input_stamp(paths)
-        measured = measure_host(self.repo, units, host)
-        self.check_fingerprint(load(self.directory_of(record) / 'observed.json') | measured)
-        require(stamp == input_stamp(paths), 'frozen inputs changed during measurement')
-        return [fingerprint_sha256(measured), stamp]
+    def check_host(self, record):
+        if self.registered:
+            self.check_fingerprint(load(self.directory_of(record) / 'observed.json') |
+                                   measure_host(self.repo, self.units()))
 
-    def frozen_benchmark(self, record, operation, *args, **kwargs):
-        if not self.registered:
-            return self.benchmark(*args, **kwargs), None
-        host = self.verified_host(record)
-        pending = record.get('frozen_operation')
-        require(pending in (None, [operation, host]), 'frozen inputs changed during an unfinished benchmark operation')
-        receipt = self.run_directory(record) / 'receipt.json' if operation == 'collect' else None
-        if receipt is not None:
-            require(not receipt.exists(), 'an unbound collection receipt already exists; investigate it before proceeding')
-        if pending is None:
-            self.keep(record, frozen_operation=[operation, host])
-        try:
-            answer = self.benchmark(*args, **kwargs)
-        except Refuse:
-            if receipt is not None and not receipt.exists():
-                require(host == self.verified_host(record), 'frozen inputs changed during the benchmark operation')
-                record.pop('frozen_operation')
-                self.keep(record)  # A verified refusal with no receipt can be retried under a new stamp.
-            raise
-        require(host == self.verified_host(record), 'frozen inputs changed during the benchmark operation')
-        record.pop('frozen_operation')  # The caller commits this together with its result, never before.
-        return answer, host[0]
-
-    def require_bound(self, record, operation):
+    def check_inputs(self, result):
         if self.registered:
             expected = contract.expected_fingerprint(self.registration())
             host = {key: expected[key] for key in ('task_set_sha256', 'plans_sha256', 'oracle_sha256',
                                                    'analyzer_sha256', 'units_sha256')}
-            require(record.get(f'{operation}_host_sha256') == fingerprint_sha256(host),
-                    f'the {operation} result is not bound to the frozen inputs')
+            require(result.get('inputs_sha256') == fingerprint_sha256(host),
+                    'the result lacks the registered frozen input hash; investigate before proceeding')
+
+    def check_score(self, record, *, infra=False):
+        _, answer, errors = self.benchmark('score', record['run'], '--cached', ok=(0, 1, 3))
+        require(answer and answer['run'] == record['run'], f'no current oracle result: {error_tail(errors)}')
+        self.check_inputs(answer)
+        if infra:
+            require(answer['oracle'] == 'infra' and answer['receipt_sha256'] == record['oracle_infra_sha256'],
+                    'no infra receipt matches the latest oracle result')
+        else:
+            require(answer['oracle'] == 'ran', 'the latest oracle result is not definitive')
 
     def run_directory(self, record):
         require(RUN_ID.fullmatch(record['run'] or ''), 'the record names no run')
@@ -646,7 +602,8 @@ class Loop:
                                         what='pilot-run prepare')[1].decode().strip()
             require(RUN_ID.fullmatch(output), f'pilot-run prepare printed no run ID: {output[-200:]}')
             self.keep(record, run=output)
-        experiment = ['--experiment', self.config['registration']] if self.registered else []
+        experiment = (['--experiment', self.config['registration'], '--units', self.config['units']]
+                      if self.registered else [])
         self.benchmark('approve', task, '--project', record['project'], '--run', record['run'], '--context',
                        self.config['context'], '--wall-limit', str(WALL_LIMIT), *experiment)
 
@@ -778,6 +735,7 @@ class Loop:
             self.measure(record, container)
             self.prepare_run(record, container)
             self.launch(record, reading)
+        require(not record.get('decision'), 'repeat settle with the saved decision')
         if record.get('paused'):
             raise Pause(f'{record["key"]} ({record["unit"]}, project {record["project"]}): {record["paused"]}')
         try:
@@ -797,35 +755,39 @@ class Loop:
         except Exception as exc:  # Whatever it is, a launched run that meets it waits for a person.
             self.pause(record, str(exc) if isinstance(exc, Refuse) else repr(exc))
 
-    def collect(self, record, end, reason=None, retry=None):
-        (_, answer, _), host = self.frozen_benchmark(record, 'collect', 'collect', record['run'], '--end', end,
-                                                     *(['--reason', reason] if reason else []),
-                                                     *(['--retry', retry] if retry else []))
+    def collect(self, record, end, reason=None, retry=None, *, check_end=False):
+        self.check_host(record)
+        _, answer, _ = self.benchmark('collect', record['run'], '--end', end,
+                                      *(['--reason', reason] if reason else []), *(['--retry', retry] if retry else []),
+                                      *(['--check-end'] if check_end else []))
+        if check_end:
+            require(answer == {'fits': True}, 'collect did not confirm the requested end')
+            return
         require(answer and answer['end'] == end and answer['run'] == record['run'], 'collect answered for another run')
-        self.keep(record, collected=end, receipt_sha256=answer['receipt_sha256'], collect_host_sha256=host)
+        self.check_inputs(answer)
+        self.keep(record, collected=end, receipt_sha256=answer['receipt_sha256'])
 
     def score(self, record, reconcile=None):
-        self.require_bound(record, 'collect')
-        # Invalidate the old receipt before asking again, including if this process is interrupted.
-        record.pop('oracle_infra_sha256', None)
-        self.keep(record)
+        self.check_host(record)
+        self.check_inputs(load(self.run_directory(record) / 'receipt.json'))
         args = ('score', record['run'])
-        (_, answer, errors), host = self.frozen_benchmark(record, 'score', *args,
-                                                         *(['--reconcile', reconcile] if reconcile else []),
-                                                         ok=(0, 1, 3))
+        _, answer, errors = self.benchmark(*args, *(['--reconcile', reconcile] if reconcile else []), ok=(0, 1, 3))
         if reconcile and answer is None and errors.strip() == b'benchmark-run: refused: there is nothing to --reconcile':
-            (_, answer, errors), host = self.frozen_benchmark(record, 'score', *args, ok=(0, 1, 3))
+            _, answer, errors = self.benchmark(*args, ok=(0, 1, 3))
         if answer is None:
-            self.keep(record)
             raise Refuse(f'the oracle gave no answer. {error_tail(errors)} Find out why, then reconcile')
         require(answer['run'] == record['run'] and answer['oracle'] in ('ran', 'pass', 'fail', 'infra'),
                 'score answered for another run or without an oracle result')
+        self.check_inputs(answer)
         if answer['oracle'] == 'infra':
-            self.keep(record, oracle_infra_sha256=answer['receipt_sha256'], score_host_sha256=host)
+            self.keep(record, oracle_infra_sha256=answer['receipt_sha256'])
             raise Refuse('the oracle answered infra. reconcile to ask again, or settle it as infra with cause oracle')
         if not self.registered:
             say(f'exploratory verdict for {record["unit"]}: {json.dumps(answer["verdict"])}')
-        self.keep(record, scored=True, score_host_sha256=host)
+        record.pop('oracle_infra_sha256', None)
+        if reconcile:
+            record.pop('paused', None)
+        self.keep(record, scored=True)
 
     def finish(self, record, settled):
         """Record the run's event, if this is an experiment, then stop its factory."""
@@ -866,7 +828,7 @@ class Loop:
         require(approval['wall_limit_seconds'] == receipt['wall_limit_seconds'] == WALL_LIMIT,
                 'the run has another wall limit')
         require(receipt['end'] == record['collected'], 'the receipt has another end')
-        self.require_bound(record, 'collect')
+        self.check_inputs(receipt)
         for name, expected in receipt['files'].items():
             require('sealed' not in Path(name).parts and (directory / name).is_file()
                     and digest((directory / name).read_bytes()) == expected, f'{name} changed after collect')
@@ -881,7 +843,7 @@ class Loop:
         if settled['status'] == 'infra':
             if settled['cause'] == 'oracle':
                 sha = self.oracle_infra(record)
-                self.require_bound(record, 'score')
+                self.check_score(record, infra=True)
             else:
                 require(receipt['end'] == 'infra', 'only a run collected as infra is recorded as that')
                 sha = record['receipt_sha256']
@@ -889,7 +851,7 @@ class Loop:
         require(receipt['end'] in ('gates_passed', 'blocked', 'capped', 'timeout'), 'this end needs a cause')
         if receipt['end'] == 'gates_passed':
             require(record.get('scored'), 'the oracle has not run on the candidate')
-            self.require_bound(record, 'score')
+            self.check_score(record)
         return event | {'status': 'ok', 'data': self.worker_data(record, approval, receipt, directory)}
 
     def worker_data(self, record, approval, receipt, directory):
@@ -1092,15 +1054,15 @@ class Loop:
         receipt = load(self.run_directory(record) / 'receipt.json')
         require(receipt['run'] == record['run'] and receipt['candidate'] == action['candidate_sha'],
                 'the ledger asks for another candidate')
-        self.require_bound(record, 'score')
-        (_, answer, _), _ = self.frozen_benchmark(record, 'reveal', 'score', record['run'], '--ledger',
-                                                 self.config['ledger'], ok=(0, 1))
+        self.check_host(record)
+        self.check_inputs(receipt)
+        _, answer, _ = self.benchmark('score', record['run'], '--ledger', self.config['ledger'], ok=(0, 1))
         require(answer and answer['run'] == record['run'] and answer['oracle'] in ('pass', 'fail'),
                 'the oracle shows no verdict')
+        self.check_inputs(answer)
         event = {'event': 'oracle', 'slot': action['slot'], 'candidate_sha': action['candidate_sha'],
                  'verdict': answer['oracle']}
         self.record(event, self.directory_of(record), observed=self.last_observed())
-        self.keep(record)
         say(f'{record["key"]}: oracle {answer["oracle"]}')
 
     # A person's subcommands
@@ -1143,14 +1105,11 @@ class Loop:
         require(started >= (created if created is not None else moment(record['launch_intent'])),
                 'the outage start predates the workflow or launch intent')
         require(closed is None or started < closed, 'the workflow already closed before or at the outage')
-        statement = {'at': at, 'closure_checked': created is not None}
-        require(record.get('operator_outage', statement)['at'] == statement['at'],
-                'repeat settle with the original outage start time')
-        return statement
+        return created is not None
 
-    def require_no_gate_end(self, record):
+    def require_no_gate_end(self, record, workflow):
         """Do not turn decided gates or a timeout into a free retry without evidence of a preceding outage."""
-        container, started, ended = self.settlement_workflow(record)
+        container, started, ended = workflow
         if ended is None:
             return
         require(ended - started <= WALL_LIMIT, 'the workflow already closed late; settle it as timeout')
@@ -1168,45 +1127,61 @@ class Loop:
             last = verdicts[-1]
             step_lost = any((row['bead'], row['stage']) == (last['bead'], last['stage'])
                             and row['check'] == 'gate:missing-verdict' for row in verdicts)
-            capped = last['iteration'] == approval['max_attempts'] and last['class'] != 'pass' and not step_lost
-            require(not capped, 'the gates already failed this run; settle the quality end')
+            failed = (last['iteration'] == approval['max_attempts'] and last['class'] != 'pass'
+                      and (last['check'] == 'worker:blocked' or not step_lost))
+            require(not failed, 'the gates already failed this run; settle the quality end')
 
-    def settle(self, end, reason, cause, outage_started_at=None, retry_collect=None):
-        record = self.paused_run()
-        require(reason.strip(), 'write the reason')
+    def check_settlement(self, record, end, reason, cause, outage_started_at, retry_collect):
+        require(reason, 'write the reason')
         require((end == 'infra') == bool(cause), 'infra, and only infra, takes --cause')
         require(outage_started_at is None or end == 'infra' and cause == 'docker',
                 '--outage-started-at is only for infra with cause docker')
         if retry_collect is not None:
             require(end == 'gates_passed' and not record.get('collected'),
                     '--retry-collect is only with gates_passed before a receipt was collected')
-            require(retry_collect.strip(), '--retry-collect needs a nonblank reason')
+            require(retry_collect, '--retry-collect needs a nonblank reason')
         if end == 'infra':
             require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
         if cause == 'oracle':
             self.oracle_infra(record)
-        else:
-            require(record.get('collected') in (None, end), f'the run was collected as {record.get("collected")}')
+            self.check_score(record, infra=True)
+            return {}
+        require(record.get('collected') in (None, end), f'the run was collected as {record.get("collected")}')
         details = {}
-        if outage_started_at is not None:
-            details['operator_outage'] = self.outage_statement(record, outage_started_at)
-        elif end == 'infra' and cause != 'oracle' and not record.get('collected'):
-            self.require_no_gate_end(record)
-        if retry_collect is not None:
-            details['retry_collect'] = retry_collect.strip()
-        self.note(record, f'settle {end}', reason, **details)
-        # A run that counts needs its audit: passed, or cleared by a person.
-        if end not in ('infra', 'contaminated') and not (record.get('audited') or record.get('audit_cleared')):
+        if end in ('infra', 'contaminated'):
+            if outage_started_at is not None:
+                checked = self.outage_statement(record, outage_started_at)
+            else:
+                workflow = self.settlement_workflow(record)
+                checked = workflow[1] is not None
+                if end == 'infra':
+                    self.require_no_gate_end(record, workflow)
+            details = {'operator_attests_containment': True, 'closure_checked': checked}
+        elif not (record.get('audited') or record.get('audit_cleared')):
             container = self.docker.city(record['project'])
             require(container and record['project'] in self.docker.running(),
                     f'{record["project"]} must run, so that its transcripts can be audited')
-            # An audit passes once, so it must see every transcript that the run will ever have.
             require(self.workflow(container, self.root_of(record))['status'] == 'closed',
                     'the workflow is open; cancel it or let it close, then settle')
             self.audit(record, container)
         if not record.get('collected'):
-            self.collect(record, end, reason.strip() if end in ('infra', 'contaminated') else None,
-                         retry=details.get('retry_collect'))
+            self.collect(record, end, reason if end in ('infra', 'contaminated') else None,
+                         retry_collect, check_end=True)
+        return details
+
+    def settle(self, end, reason, cause, outage_started_at=None, retry_collect=None):
+        record = self.paused_run()
+        reason = reason.strip()
+        retry = retry_collect.strip() if retry_collect is not None else None
+        decision = {'end': end, 'reason': reason, 'cause': cause, 'outage_started_at': outage_started_at,
+                    'retry_collect': retry}
+        if 'decision' in record:
+            require(record['decision'] == decision, 'repeat settle with the saved decision')
+        else:
+            details = self.check_settlement(record, end, reason, cause, outage_started_at, retry)
+            self.keep(record, decision=decision, decided_at=utc(self.now()), **details)
+        if not record.get('collected'):
+            self.collect(record, end, reason if end in ('infra', 'contaminated') else None, retry)
         if end == 'gates_passed' and not record.get('scored'):
             self.score(record)
         status = end if end in ('infra', 'contaminated') else 'ok'
@@ -1231,9 +1206,8 @@ class Loop:
         record = self.paused_run()
         require((self.directory_of(record) / 'audit/findings.json').exists() and not record.get('audited'),
                 'no audit of this run is waiting')
-        self.note(record, 'clear-audit', reason)
         record.pop('paused', None)
-        self.keep(record, audit_cleared=True)
+        self.note(record, 'clear-audit', reason, audit_cleared=True)
         return self.run()
 
     def reconcile(self, reason):
@@ -1241,8 +1215,8 @@ class Loop:
         require(record.get('collected') == 'gates_passed' and not record.get('scored'), 'no oracle is waiting')
         self.note(record, 'reconcile', reason)
         self.score(record, reconcile=reason.strip())
-        record.pop('paused', None)
-        self.keep(record)
+        if record.get('decision'):
+            self.finish(record, {'status': 'ok'})
         return self.run()
 
     def open_factory(self):
@@ -1319,88 +1293,16 @@ def strings(value):
             yield from strings(item)
 
 
-def scoped_path(path, base, run, *, glob=False, listing=False):
-    """Place a literal container path without guessing a home, a base directory or a glob's expansion."""
-    if not isinstance(path, str) or not path or '..' in path.split('/'):
-        return None
-    pattern = r'[A-Za-z0-9._+/ @*?\[\]-]+' if glob else r'[A-Za-z0-9._+/ @-]+'
-    if not re.fullmatch(pattern, path) or not (path.startswith('/') or base):
-        return None
-    normal = os.path.normpath(os.path.join(base or '/', path)).rstrip('/') + '/'
-    roots = (f'{RUNS}/{run}/', f'{FACTORY}/', '/factory/city/', '/tmp/',
+def outside(path, run, *, listing=False):
+    if not isinstance(path, str) or not path or '..' in path.split('/') or path.startswith(('~', '$HOME', '${HOME}')):
+        return True
+    if not path.startswith('/'):
+        return False
+    normal = os.path.normpath(path).rstrip('/') + '/'
+    roots = (f'{RUNS}/{run}/', f'{FACTORY}/', '/factory/city/', '/tmp/', '/usr/local/go/', '/go/pkg/',
              *(f'/factory/pilot-seats/{role}/' for role in SEATS))
-    if (listing and normal == f'{RUNS}/' or TOOL_OUTPUT.match(normal)
-            or normal.startswith(roots)):
-        return normal.rstrip('/')
-    return None
-
-
-def shell_scope(command, directory, run):
-    """Return the first audit hit in a command outside the supported shell grammar, or None."""
-    if not isinstance(command, str):
-        return 'shell', 'no command text'
-    manual = ('shell', command)
-    # The only substitution accepted is Cursor's literal git commit message. No expansion occurs in the body.
-    checked = LITERAL_MESSAGE.sub('-m message', command.strip())
-    checked = re.sub(r'(?<=\s)2>&1(?=\s|$)', '', checked)
-    if any(char in checked for char in '\n\r$`{}\\'):
-        return manual
-    try:
-        lexer = shlex.shlex(checked, posix=True, punctuation_chars=True)
-        lexer.whitespace_split, lexer.commenters = True, ''
-        words = list(lexer)
-    except ValueError:
-        return manual
-    start = 0
-    for end, word in enumerate([*words, ';']):
-        if word not in SHELL_SEPARATORS:
-            continue
-        part = words[start:end]
-        start = end + 1
-        if not part:
-            return manual
-        directory_here = directory
-        if part[:2] == ['git', '-C'] and len(part) >= 4:
-            directory_here = scoped_path(part[2], directory, run)
-            if not directory_here:
-                return 'outside', part[2]
-            part = ['git', *part[3:]]
-        form = next((form for form in SHELL_FORMS if tuple(part[:len(form)]) == form), None)
-        if form is None:
-            return manual
-        if not directory_here and (form[0] in ('git', 'go')
-                                   or form[0] in ('ls', 'find') and len(part) == len(form)):
-            return manual
-        switches, with_values = SHELL_FORMS[form]
-        operands = iter(part[len(form):])
-        for operand in operands:
-            if operand in ('>', '>>', '<'):
-                value = next(operands, '')
-                if not (operand != '<' and value == '/dev/null') and not scoped_path(value, directory_here, run):
-                    return 'outside', value
-                continue
-            if operand in ('&', '(', ')') or re.fullmatch(r'[();<>|&]+', operand):
-                return manual
-            if form[0] in ('echo', 'printf', 'true'):
-                continue  # These operands are data, not paths or shell source.
-            if operand.startswith('-') and operand != '-':
-                option, separator, value = operand.partition('=')
-                if option in with_values.split():
-                    if not separator:
-                        value = next(operands, '')
-                    if not value:
-                        return manual
-                    if option == '-o' and not scoped_path(value, directory_here, run):
-                        return 'outside', value
-                elif (operand != '--' and operand not in switches.split()
-                      and not (form in (('git', 'log'), ('head',)) and re.fullmatch(r'-[0-9]+', operand))):
-                    return manual
-            elif form[0] != 'gc' or operand.startswith(('/', '~', '../')):
-                if not directory_here and not operand.startswith('/'):
-                    return manual
-                if not scoped_path(operand, directory_here, run, glob=True):
-                    return 'outside', operand
-    return None
+    return not (normal.startswith(roots) or normal == '/dev/null/' or TOOL_OUTPUT.match(normal)
+                or listing and normal == f'{RUNS}/')
 
 
 def transcript_blocks(line):
@@ -1420,15 +1322,13 @@ def transcript_blocks(line):
 
 def audit_transcripts(transcripts, launches, run):
     """Check tool arguments and assign each transcript to at most one launched attempt."""
-    hits, incomplete, assigned = [], [], {}
+    hits, incomplete, assigned, shell = [], [], {}, {}
     attempts = [row['attempt'] for row in launches]
     attempt_ids = dict.fromkeys(attempts)
     for name, data in transcripts.items():
         basename = Path(name).name
         assignment, arguments = set(), []
         acted = False
-        seat = SEAT_PROJECT.search(name)
-        default = f'/factory/pilot-seats/{seat[1]}' if seat else None
         if not data:
             incomplete.append(f'{basename} is empty')
         for number, line in enumerate(data.splitlines(), 1):
@@ -1457,51 +1357,45 @@ def audit_transcripts(transcripts, launches, run):
                 values = list(strings(given))
                 arguments.extend(values)
                 if tool not in TOOLS and not (tool == 'CallDynamicTool' and given.get('toolName') == 'TodoWrite'):
-                    hit('tool', f'{tool} {json.dumps(given)}')
+                    hit('tool', tool)
                 for value in values:
-                    if SOURCES.search(value):
-                        hit('source', value)
-                    if any(other != run for other in re.findall(r'/pilot-runs/(run-[A-Za-z0-9]+)', value)):
-                        hit('other_run', value)
-                bases = {'working_directory': default}
+                    if source := SOURCES.search(STOCKROOM.sub('', value)):
+                        hit('source', source[0])
+                    if network := NETWORK.search(value):
+                        hit('network', network[0])
+                    for other in RUN_ID.findall(value):
+                        if other != run:
+                            hit('other_run', other)
                 if tool in ('Read', 'Write', 'Delete', 'StrReplace') and 'path' not in given:
                     incomplete.append(f'{where} has no tool path')
-                if tool == 'ReadLints':
-                    paths = given.get('paths')
-                    if not isinstance(paths, list) or not paths:
-                        incomplete.append(f'{where} has no lint paths')
-                    else:
-                        for path in paths:
-                            if scoped_path(path, default, run) is None:
-                                hit('outside', str(path))
-                keys = (*PATH_KEYS, 'glob') if tool == 'Grep' else PATH_KEYS
-                for key in keys:
-                    if key not in given:
-                        continue
-                    path = given[key]
-                    base = bases['working_directory']
-                    is_glob = key in ('glob_pattern', 'glob')
-                    if is_glob:
-                        base = bases.get('target_directory', base) or scoped_path(given.get('path'), base, run)
-                    normal = scoped_path(path, base, run, glob=is_glob,
-                                         listing=tool == 'Read' and key == 'path')
-                    if normal is None:
-                        hit('outside', str(path))
-                    if key in ('working_directory', 'target_directory'):
-                        bases[key] = normal
+                paths = given.get('paths', [])
+                if not isinstance(paths, list) or tool == 'ReadLints' and not paths:
+                    incomplete.append(f'{where} has no lint paths')
+                else:
+                    for path in paths:
+                        if outside(path, run):
+                            hit('outside', path if isinstance(path, str) else 'invalid path')
+                for key in (*PATH_KEYS, 'glob'):
+                    if key in given and outside(given[key], run, listing=tool == 'Read' and key == 'path'):
+                        hit('outside', given[key] if isinstance(given[key], str) else 'invalid path')
                 if tool == 'Shell':
                     command = given.get('command')
-                    if isinstance(command, str):
-                        if match := ASSIGNMENT.match(command):
-                            assignment.add(match[1])
-                        if NETWORK.search(command):
-                            hit('network', command)
-                    if problem := shell_scope(command, bases['working_directory'], run):
-                        hit(*problem)
-                if tool in ('Write', 'StrReplace'):
-                    content = given.get('contents' if tool == 'Write' else 'new_string')
-                    if isinstance(content, str) and NETWORK.search(content):
-                        hit('network', content)
+                    if not isinstance(command, str) or not command.strip():
+                        incomplete.append(f'{where} has no command text')
+                        continue
+                    shell[where] = shell.get(where, 0) + 1
+                    if match := ASSIGNMENT.match(command):
+                        assignment.add(match[1])
+                    if TRAVERSAL.search(command):
+                        hit('outside', '..')
+                    for found in SHELL_PATH.finditer(command):
+                        path = found[0]
+                        # A slash separating words in a comment (e.g. 'parse / quoting') isn't a root operand.
+                        if (path == '/' and re.search(r'#[^\n]*\w $', command[:found.start()])
+                                and re.match(r' \w', command[found.end():])):
+                            continue
+                        if outside(path, run):
+                            hit('outside', path)
         mentioned = [attempt for attempt in attempt_ids if any(
             re.search(rf'(?<![A-Za-z0-9._-]){re.escape(attempt)}(?![A-Za-z0-9._-])', text) for text in arguments)]
         if len(mentioned) > 1:
@@ -1521,7 +1415,7 @@ def audit_transcripts(transcripts, launches, run):
             incomplete.append(f'attempt {attempt}: no transcript')
         elif found < count:
             relaunched.append(f'attempt {attempt}: {count} launches, {found} transcripts')
-    return {'hits': hits, 'incomplete': incomplete, 'relaunched': relaunched, 'transcripts': len(transcripts),
+    return {'hits': hits, 'shell': shell, 'incomplete': incomplete, 'relaunched': relaunched, 'transcripts': len(transcripts),
             'launches': len(attempts)}
 
 
@@ -1681,6 +1575,19 @@ def dispatch(args, **clock):
         return measure(args)
     loop = Loop(args.state, **clock)
     with state_lock(loop.directory):
+        if args.command not in ('status', 'report'):
+            pending = loop.pending()
+            if pending and loop.registered and loop.recorded(pending):
+                loop.finish(pending, None)  # Only local cleanup remains, regardless of the resume command.
+                if args.command != 'run':
+                    return DONE
+            elif pending:
+                decision = pending.get('decision')
+                require(not decision or args.command in ('settle', 'stop') or
+                        args.command == 'reconcile' and decision['end'] == 'gates_passed',
+                        'repeat settle with the saved decision')
+                require(args.command == 'stop' or not (loop.directory / 'stop-evidence.json').exists(),
+                        'repeat stop to finish the recorded stop intent')
         if args.command == 'attest':
             return loop.attest((args.idle or '').strip() or None)
         if args.command == 'settle':
