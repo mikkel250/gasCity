@@ -1,0 +1,1186 @@
+"""infra/operator/experiment-run, on the real experiment.py, batch.py, batch-stage and benchmark-run.
+
+Docker, the CLIs and time are fakes. Each test works on a copy of this checkout's files in a Git repository of its
+own, where benchmark-run's snapshot, export, lineage and oracle programs are the fakes of test_benchmark_run.
+"""
+
+from contextlib import redirect_stdout
+import hashlib
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_benchmark_run as bench_tests  # noqa: E402  its fakes of the host tools
+
+ROOT = Path(__file__).resolve().parents[2]
+program = bench_tests.load('experiment_run', ROOT / 'infra/operator/experiment-run')
+PROFILE = 'composer-pilot-v2'
+TASKS = ('D1', 'D2', 'D3', 'D5')  # The control and three scored tasks.
+EPOCH = 1798892000.0  # A fake "now" on January 2, 2027.
+RESET = EPOCH + 20 * 86400
+IMAGE = 'sha256:' + 'e' * 64
+SECRET = 'someone@example.invalid'
+
+SHIM = '''#!/usr/bin/env python3
+import importlib.machinery, importlib.util, os, sys
+from pathlib import Path
+path = Path(__file__).resolve().with_name('benchmark-run-real')
+loader = importlib.machinery.SourceFileLoader('benchmark_run', str(path))
+program = importlib.util.module_from_spec(importlib.util.spec_from_loader('benchmark_run', loader))
+loader.exec_module(program)
+fakes = Path(os.environ['FAKE'])
+for name in ('SNAPSHOT', 'EXPORT', 'LINEAGE', 'ORACLE'):
+    setattr(program, name, fakes / (name.lower() + ('.sh' if name == 'SNAPSHOT' else '.py')))
+program.BACKUPS = fakes / 'backups'
+sys.exit(program.main(sys.argv[1:]))
+'''
+
+AGENT = '''
+import json, os
+from pathlib import Path
+state = json.loads((Path(os.environ['FAKE']) / 'state.json').read_text())
+print(json.dumps({'payAsYouGo': {'mode': state['pay_as_you_go']}}))
+'''
+
+# One factory per project. `pilot-run launch` does the whole run at once, by the task's scenario.
+DOCKER = r'''
+import hashlib, json, os, sys
+from pathlib import Path
+from datetime import datetime, timezone
+home = Path(os.environ['FAKE'])
+state = json.loads((home / 'state.json').read_text())
+args = sys.argv[1:]
+assert args[:2] == ['--context', 'test-context'], args
+args = args[2:]
+with (home / 'calls').open('a') as calls:
+    calls.write(json.dumps(args) + '\n')
+projects, runs = state['projects'], state['runs']
+container = lambda project: hashlib.sha256(project.encode()).hexdigest()
+owner = lambda ident: next(name for name in projects if container(name) == ident)
+utc = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+clock = lambda: float((home / 'now').read_text())
+label = 'label=com.docker.compose.project='
+
+def save():
+    state['running'] = any(project['running'] for project in projects.values())
+    (home / 'state.json').write_text(json.dumps(state))
+
+def launch(name):
+    sys.path.insert(0, os.environ['TESTS'])
+    import test_benchmark_run as bench_tests  # Slow to import, and only a launch needs it.
+    run = runs[name]
+    approval = json.loads((Path(os.environ['BENCH']) / 'runs' / name / 'approval.json').read_text())
+    task, told = approval['task'], approval['launch']
+    scenario = state['scenario'].get(task['task'], {})
+    identity = {key: told[key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')}
+    began, seconds = int(clock()), scenario.get('seconds', 1200)
+    records, lines, commits, transcripts, parent = [], [], [], {}, task['base']
+    steps = [(bead, stage) for bead in task['beads'] for stage in ('red', 'green')]
+    failed = scenario.get('outcome') == 'fail'
+    if failed:
+        steps = [steps[0], steps[0]]
+    for number, (bead, stage) in enumerate(steps, 1):
+        attempt = f'ff-{name[-4:]}{number}'
+        iteration = number if failed else 1
+        origin = {'bead': bead, 'stage': stage, 'iteration': iteration, 'parent': parent, 'attempt': attempt}
+        # The same task ends in the same commits in each of its runs.
+        commit = hashlib.sha256(f'{task["task"]} {bead} {stage} {iteration}'.encode()).hexdigest()[:40]
+        kind, check = ('quality', f'{stage}:test-modified') if failed else ('pass', f'{stage}:pass')
+        started, ended = utc(began + number), utc(began + number + 1)
+        records += [{'type': 'launch', **origin, 'n': 1, 'pack_sha256': '5' * 64, 'at': started},
+                    {'type': 'judging', **origin, 'commit': commit, 'seed': 5},
+                    {'type': 'verdict', **origin, 'commit': commit, 'seed': 5, 'class': kind, 'check': check,
+                     'reason': f'because of {check}', 'started_at': started, 'ended_at': ended,
+                     **({'commands': {'set': 'stockroom-v1', 'compared': 0 if failed else 44,
+                                      'complete': not failed}} if stage == 'green' else {})}]
+        lines.append(f'{bead} {stage} attempt {iteration}: {kind} ({check}), 1 launch'
+                     + ('' if failed else f', commit {commit}') + f', {started} to {ended}')
+        if not failed:
+            commits.append({'bead': bead, 'stage': stage, 'commit': commit})
+            parent = commit
+        use = [{'type': 'tool_use', 'name': 'Shell', 'input': {'command': f'gc bd show {attempt}'}},
+               *scenario.get('tools', [])]
+        transcripts[f'/home/factory/.cursor/projects/p/agent-transcripts/{name}-{number}.jsonl'] = json.dumps(
+            {'role': 'assistant', 'message': {'content': use}}) + '\n'
+    if scenario.get('no_transcript'):
+        transcripts.pop(next(iter(transcripts)))
+    ledger = bench_tests.with_digests(records, identity) + scenario.get('tail', '')
+    chain = {'schema': 1, **{key: told[key] for key in ('base', 'plan_sha256', 'profile', 'config_sha256')},
+             'commits': commits}
+    still = scenario.get('open', False)
+    run.update(ledger=ledger, transcripts=transcripts, report='\n'.join([f'Run {name}', *lines]),
+               workflow={'id': f'wf-{name}', 'status': 'open' if still else 'closed', 'created_at': utc(began),
+                         'closed_at': None if still else utc(began + seconds),
+                         'metadata': {'gc.kind': 'workflow', 'gc.var.run': name,
+                                      'gc.outcome': None if still else 'fail' if failed else 'pass',
+                                      'gc.var.plan_sha256': task['plan_sha256']}})
+    state['chain'] = chain
+    state['launches'].append(name)
+    state['used'] = [used + step for used, step in zip(state['used'], state['burn'])]
+    (home / 'now').write_text(str(float(began + (60 if still else seconds))))
+    save()
+    if scenario.get('launch') == 'fail':
+        sys.exit(1)
+    print(f'Run: {name}\nWorkflow bead: wf-{name}\nLaunch snapshot:\n{json.dumps(told)}')
+    if scenario.get('launch') == 'fail after':
+        sys.exit(1)
+
+if args[0] in state['broken']:
+    sys.exit(f'{args[0]} is broken')
+if args[:2] == ['ps', '--format']:
+    print('\n'.join([*state['foreign'], *(name for name, project in projects.items() if project['running'])]))
+elif args[:2] == ['ps', '-a']:
+    name = next(word for word in args if word.startswith(label)).removeprefix(label)
+    print(container(name) if name in projects else '')
+elif args[:2] == ['volume', 'ls']:
+    name = args[-1].removeprefix(label)
+    print(f'{name}_city-data\n{name}_city-home' if name in projects else '')
+elif args[:2] == ['volume', 'inspect']:
+    print(json.dumps({'Name': args[-1], 'CreatedAt': '2027-01-02T00:00:00Z'}))
+elif args[0] == 'inspect':
+    project = projects[owner(args[-1])]
+    print(state['image'] if args[2] == '{{.Image}}' else
+          json.dumps({'Running': project['running'], 'StartedAt': project['started']}))
+elif args[0] == 'compose':
+    name = args[args.index('-p') + 1]
+    assert args[-6:] == ['--no-build', '--pull', 'never', '-d', '--wait', 'city'], args
+    assert os.environ['GASCITY_FACTORY_IMAGE'] == state['image_asked'], os.environ['GASCITY_FACTORY_IMAGE']
+    projects.setdefault(name, {'login': False, 'started': '2027-01-02T00:00:00Z'})['running'] = True
+    save()
+elif args[0] == 'run':
+    assert args[1:4] == ['--rm', '--network', 'none'], args
+    mounts = [args[i + 1] for i, word in enumerate(args) if word == '--mount']
+    assert mounts[0] == 'type=volume,source=login-volume,target=/src,readonly,volume-nocopy', mounts
+    name = mounts[1].split('source=')[1].split('_city-home')[0]
+    projects[name]['login'] = True
+    save()
+elif args[0] in ('stop', 'start'):
+    project = projects[owner(args[-1])]
+    project['running'] = args[0] == 'start'
+    if args[0] == 'start':
+        project['started'] = utc(clock()).replace('Z', '.5Z')
+    save()
+elif args[:2] == ['exec', '-i'] and args[3] == 'flock':
+    (home / 'lock-held').write_text('')
+    print('held', flush=True)
+    for line in sys.stdin:
+        print(line, end='', flush=True)
+elif args[:2] == ['exec', '-i']:
+    assert args[3:5] == ['sh', '-c'] and args[5] == 'cat > "$1"', args
+    data = sys.stdin.buffer.read()
+    if args[-1].endswith('/plan.json'):
+        state['uploaded'] = hashlib.sha256(data).hexdigest()
+        save()
+elif args[0] == 'exec':
+    assert args[1:3] == ['-w', '/factory/city'], args
+    name = owner(args[3])
+    project, inner = projects[name], args[4:]
+    mine = {key: run for key, run in runs.items() if run['project'] == name}
+    if not project['running']:
+        sys.exit('the container is not running')
+    if any(word in state['broken'] for word in inner):
+        sys.exit('broken')
+    batch = ['python3', '-I', '/opt/factory/pilot-workflow/pilot-batch']
+    profile = state['profile_text']
+    if inner[:2] == ['sh', '-c'] and 'mktemp' in inner[2]:
+        print('/factory/pilot-runs/.seed-abcdefgh')
+    elif inner[:2] == ['sh', '-c']:
+        for target in [word for word in inner[2].split('find ')[1].split(' -type')[0].split()]:
+            base = target.removeprefix('/opt/factory/')
+            for wanted in [*program_files, f'{base}/other']:
+                full = f'/opt/factory/{wanted}' + ('prompt.md' if wanted.endswith('/') else '')
+                if (full == target or full.startswith(target + '/')) and wanted not in state['missing']:
+                    print(hashlib.sha256((full + state['content']).encode()).hexdigest() + '  ' + full)
+    elif inner[0] == 'python3' and inner[-1].endswith('validate-profile.py'):
+        print(json.dumps({'profile_sha256': state.get('validated') or hashlib.sha256(profile.encode()).hexdigest()}))
+    elif inner == ['cat', '/opt/factory/profiles/active.json']:
+        sys.stdout.write(profile)
+    elif inner[-1] == 'status' and inner[0].endswith('cursor-guard'):
+        print(json.dumps({'markers': state['markers']}))
+    elif inner[:2] == ['gc', 'doctor']:
+        print('ok')
+    elif inner == ['gc', 'version']:
+        print('1.5.1')
+    elif inner == ['cursor-agent', 'status']:
+        print(f'Logged in as {state["secret"]}' if project['login'] and not state.get('no_login') else 'Not logged in')
+    elif inner == ['cursor-agent', '--version']:
+        print(state['cli'])
+    elif inner[:2] == ['pilot-run', 'prepare']:
+        state['prepared'] += 1
+        run = f'run-T{state["prepared"]:07d}'
+        runs[run] = {'project': name, 'plan': state['uploaded']}
+        save()
+        print(run)
+    elif inner[:4] == [*batch, 'read']:
+        run = inner[4].split('/')[-2]
+        plan = runs[run]['plan']
+        approval = next(found for path in (Path(os.environ['BENCH']) / 'tasks').glob('*/approval.json')
+                        if (found := json.loads(path.read_text()))['plan_sha256'] == plan)
+        value = {**state['identity'], 'schema': 1, 'kind': 'batch', 'run': run, 'base': approval['base'],
+                 'formula': f'catalog-batch-{len(approval["beads"])}', 'beads': approval['beads'],
+                 'plan_sha256': approval['plan_sha256'], 'config_sha256': 'd' * 64, 'gas_city': '1.5.1',
+                 'worker_cli': state['cli'], 'trial': None, 'prepared_at': '2027-01-02T00:00:00Z'}
+        print(json.dumps({'sha256': 'b' * 64, 'value': value}))
+    elif inner == [*batch, 'workflows', '/factory/pilot-runs']:
+        print(''.join(f'{key} wf-{key}\n' for key, run in mine.items() if 'workflow' in run), end='')
+    elif inner == [*batch, 'git', '-C', '/factory/pilot', 'rev-parse', '--verify', 'refs/heads/main']:
+        print('a' * 40)
+    elif inner[:3] == ['gc', 'bd', 'list']:
+        print(json.dumps([run['workflow'] for run in mine.values() if 'workflow' in run]))
+    elif inner[:3] == ['gc', 'bd', 'show']:
+        print(json.dumps([run['workflow'] for run in mine.values() if run.get('workflow', {}).get('id') == inner[3]]))
+    elif inner[:2] == ['gc', 'convoy']:
+        for run in mine.values():
+            if run['workflow']['id'] == inner[3]:
+                run['workflow'].update(status='closed', closed_at=utc(clock()))
+                run['workflow']['metadata']['gc.outcome'] = 'fail'
+        save()
+    elif inner[:2] == ['pilot-run', 'launch']:
+        launch(inner[2])
+    elif inner[:2] == ['pilot-run', 'wait']:
+        (home / 'now').write_text(str(clock() + 600))
+    elif inner[:2] == ['pilot-run', 'report']:
+        print(runs[inner[2]]['report'])
+    elif inner[:2] == ['pilot-run', 'verify']:
+        print(json.dumps(state['chain']))
+    elif inner[:3] == ['timeout', '20', 'cat']:
+        sys.stdout.write(runs[inner[4].split('/')[-2]]['ledger'])
+    elif inner[0] == 'find':
+        print(*[path for run in mine.values() for path in run.get('transcripts', {})], sep='\n')
+    elif inner[:3] == ['timeout', '60', 'cat']:
+        sys.stdout.write(next(run['transcripts'][inner[4]] for run in mine.values() if inner[4] in run['transcripts']))
+    else:
+        sys.exit(f'unexpected command in the container: {inner}')
+else:
+    sys.exit(f'unexpected docker command: {args}')
+'''
+
+SEALED = []  # Every file under a sealed/ directory that this process opened.
+
+
+def watch(event, args):
+    if event == 'open' and isinstance(args[0], (str, bytes, os.PathLike)) and '/sealed/' in os.fsdecode(args[0]):
+        SEALED.append(os.fsdecode(args[0]))
+
+
+sys.addaudithook(watch)
+
+
+class Killed(BaseException):
+    """The process dies here. Nothing in the program may catch it."""
+
+
+def git(repo, *args):
+    subprocess.run(['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                    '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', *args], check=True,
+                   capture_output=True)
+
+
+class Case(unittest.TestCase):
+    maxDiff = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.shared = Path(cls.enterClassContext(tempfile.TemporaryDirectory())).resolve()
+        repo = cls.shared / 'repo'
+        listed = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z', '--cached', '--others', '--exclude-standard',
+                                 '--', 'benchmark', 'infra', 'profiles', 'compose.yaml'],
+                                check=True, capture_output=True).stdout.decode().split('\0')
+        for name in filter(None, listed):
+            target = repo / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, target)
+        shutil.copy2(repo / 'infra/operator/benchmark-run', repo / 'infra/operator/benchmark-run-real')
+        (repo / 'infra/operator/benchmark-run').write_text(SHIM)
+        git(repo, 'init', '-q')
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-qm', 'copy')
+        with redirect_stdout(StringIO()):
+            for task in TASKS:
+                assert bench_tests.program.main(['--state', str(cls.shared / 'bench'), 'approve',
+                                                 str(bench_tests.DEV / task)]) == 0
+
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo, self.bench, self.home = self.work / 'repo', self.work / 'bench', self.work / 'fake'
+        shutil.copytree(self.shared / 'repo', self.repo)
+        shutil.copytree(self.shared / 'bench', self.bench)
+        binaries = self.home / 'bin'
+        binaries.mkdir(parents=True)
+        files = tuple(program.PROMPT_FILES) + tuple(program.GATE_FILES)
+        for name, body in (('docker', f'program_files = {files!r}\n{DOCKER}'), ('cursor-agent', AGENT)):
+            (binaries / name).write_text(f'#!{sys.executable}\n{body}')
+            (binaries / name).chmod(0o755)
+        for name, body in bench_tests.TOOLS.items():
+            body = body.replace("'bench-1_city-data'", "value['--project'] + '_city-data'")
+            (self.home / f'{name.lower()}.py').write_text(bench_tests.FAKE_TOOL + body)
+        (self.home / 'snapshot.sh').write_text(f'exec {sys.executable} {self.home / "snapshot.py"} "$@"\n')
+        self.enterContext(patch.dict(os.environ, {
+            'FAKE': str(self.home), 'BENCH': str(self.bench), 'TESTS': str(ROOT / 'infra/tests'),
+            'PYTHONDONTWRITEBYTECODE': '1', 'PATH': f'{binaries}:{os.environ["PATH"]}'}))
+        self.addCleanup(os.umask, os.umask(0o022))
+        self.fake = {
+            'broken': [], 'projects': {}, 'runs': {}, 'foreign': [], 'scenario': {}, 'launches': [], 'prepared': 0,
+            'image': IMAGE, 'image_asked': IMAGE, 'cli': '2027.01.02-abc', 'content': '', 'missing': [], 'markers': [],
+            'secret': SECRET, 'pay_as_you_go': 'disabled', 'used': [10, 1], 'burn': [1, 0], 'chain': None,
+            'uploaded': None, 'running': False, 'volume_created': '2027-01-02T00:00:00Z', 'snapshot': 'ok',
+            'snapshot_manifest': {}, 'export': 'ok', 'export_receipt': {}, 'lineage': 'ok', 'lineage_verdict': {},
+            'commands': {}, 'oracle': 'pass', 'oracle_verdict': {}, 'oracle_exit': None, 'kill_driver': False}
+        self.use_profile(PROFILE)
+        self.clock, self.reset, self.refresh = EPOCH, RESET, True
+        self.set_clock(EPOCH)
+        self.state = self.work / 'state'
+        self.ledger = self.work / 'ledger.json'
+        self.quota = self.home / 'quota.json'
+
+    def use_profile(self, name):
+        text = (ROOT / f'profiles/{name}.json').read_text()
+        model = json.loads(text)['provider']['option_defaults']['model']
+        self.write(profile_text=text, identity={
+            'profile': name, 'profile_schema_version': 2, 'provider': 'cursor',
+            'profile_sha256': hashlib.sha256(text.encode()).hexdigest(), 'requested_model': model,
+            'superpowers_revision': '2' * 40})
+
+    # The fakes' state and time
+
+    def write(self, **changes):
+        path = self.home / 'state.json'
+        if path.exists():
+            self.fake = json.loads(path.read_text())
+        self.fake.update(changes)
+        path.write_text(json.dumps(self.fake))
+
+    def read(self):
+        self.fake = json.loads((self.home / 'state.json').read_text())
+        return self.fake
+
+    def set_clock(self, value):
+        (self.home / 'now').write_text(str(float(value)))
+
+    def now(self):
+        value = float((self.home / 'now').read_text()) + 1
+        self.set_clock(value)
+        if self.refresh:
+            self.reading(value)
+        return value
+
+    def sleep(self, seconds):
+        self.set_clock(float((self.home / 'now').read_text()) + seconds)
+
+    def reading(self, fetched):
+        own, third = self.read()['used']
+        self.quota.write_text(json.dumps({'usageByProvider': {'cursor': {
+            'fetchedAt': fetched * 1000, 'primary': {'usedPercent': own, 'resetAt': self.reset * 1000},
+            'secondary': {'usedPercent': third, 'resetAt': self.reset * 1000}}}}))
+
+    # The command
+
+    def call(self, *args):
+        out = StringIO()
+        with redirect_stdout(out):
+            status = program.main([str(arg) for arg in args], now=self.now, sleep=self.sleep)
+        self.assertNotIn(SECRET, out.getvalue())
+        return status, out.getvalue()
+
+    def expect(self, status, *args, says=''):
+        got, out = self.call(*args)
+        self.assertEqual(got, status, out)
+        self.assertIn(says, out)
+        return out
+
+    def run_loop(self, status, says=''):
+        return self.expect(status, 'run', self.state, says=says)
+
+    def init_args(self, *more):
+        return ['init', self.state, '--login-volume', 'login-volume', '--context', 'test-context',
+                '--repo', self.repo, '--benchmark-state', self.bench, '--quota-file', self.quota, *more]
+
+    def template(self, out, status=0, says=''):
+        """The template, from a container of its own that exists only for this."""
+        self.write(projects={**self.read()['projects'], 'e0-measure': {'running': True, 'login': True, 'started': ''}})
+        units = self.work / 'chosen.json'
+        units.write_text(json.dumps([unit for unit in program.units_of(self.repo) if unit['id'] in TASKS]))
+        result = self.expect(status, 'template', '--container', hashlib.sha256(b'e0-measure').hexdigest(),
+                             '--context', 'test-context', '--repo', self.repo, '--units', units, '--out', out,
+                             '--id', 'E0-test', '--question', 'q', '--decision', 'd', '--task-set', 'dev-test',
+                             '--seed', 7, says=says)
+        projects = self.read()['projects']
+        projects.pop('e0-measure')
+        self.write(projects=projects)
+        return result
+
+    def register(self):
+        out = self.repo / 'docs/experiments/E0-test.json'
+        self.template(out)
+        units = out.with_name('E0-test.units.json')
+        observed = self.work / 'registration-observed.json'
+        # The analyzer's own check of the template's output.
+        reg = json.loads(out.read_text())
+        observed.write_text(json.dumps(program.contract.expected_fingerprint(reg)))
+        git(self.repo, 'add', 'docs')
+        git(self.repo, 'commit', '-qm', 'register')
+        subprocess.run([sys.executable, '-I', str(self.repo / 'infra/pilot-telemetry/experiment.py'), 'init', 'E0-test',
+                        str(self.ledger), '--units', str(units), '--observed', str(observed)], check=True)
+        self.expect(0, *self.init_args('--registration', 'E0-test', '--ledger', self.ledger, '--units', units))
+        self.units = units
+
+    def events(self, kind=None):
+        events = json.loads(self.ledger.read_text())['events']
+        return [event for event in events if kind in (None, event['event'])]
+
+    def record(self, key='s01'):
+        return json.loads((self.state / 'runs' / key / 'record.json').read_text())
+
+    def analyze(self):
+        done = subprocess.run([sys.executable, '-I', str(self.repo / 'infra/pilot-telemetry/experiment.py'), 'analyze',
+                               'E0-test', str(self.ledger)], check=True, capture_output=True)
+        return json.loads(done.stdout)
+
+    def finish(self, idle=True):
+        """Go on through every block and verdict to the end of the schedule."""
+        for _ in range(40):
+            status, out = self.call('run', self.state)
+            if status == program.DONE:
+                return out
+            self.assertEqual(status, program.ATTEST, out)
+            self.expect(0, 'attest', self.state, *(['--idle', 'nothing else ran'] if idle else []))
+        self.fail('the schedule never ended')
+
+    def launched_once(self):
+        launches = self.read()['launches']
+        self.assertEqual(len(launches), len(set(launches)), launches)
+        return launches
+
+
+class CleanPath(Case):
+    def test_the_whole_schedule(self):
+        self.register()
+        SEALED.clear()
+        out = self.finish()
+        report = self.analyze()
+        self.assertIsNone(report['next'])
+        runs = self.events('run')
+        self.assertEqual([event['status'] for event in runs], ['ok'] * 8)
+        self.assertEqual(len(self.events('oracle')), 8)
+        self.assertEqual({event['idle'] for event in self.events('quota')}, {True})
+        self.assertEqual(len(self.launched_once()), 8)
+        # The same task ends in the same candidate in both of its runs; each verdict is of its own run.
+        candidates = [event['data']['manifest']['ledger'][-1]['commit'] for event in runs]
+        self.assertEqual(len(set(candidates)), 4)
+        self.assertEqual([p['running'] for p in self.read()['projects'].values()], [False] * 8)
+        self.assertIn('nothing more is due', out)
+        self.assertEqual(SEALED, [])
+        # Each block burned one point per run of Cursor's own pool, and none of the other.
+        report = self.expect(0, 'report', self.state)
+        blocks = len(self.events('quota'))
+        self.assertIn(f"Cursor's own pool: {8 - blocks} to {8 + blocks} points", report)
+        self.assertIn('third-party pool: 0 to', report)
+        self.assertNotIn('not ruled out', report)
+        for block in self.events('quota'):
+            self.assertLess(block['before']['captured_at'], block['after']['captured_at'])
+
+    def test_without_attestation_idle_is_false_and_a_failed_verdict_is_recorded(self):
+        self.register()
+        self.write(oracle='fail')
+        self.finish(idle=False)
+        self.assertEqual({event['verdict'] for event in self.events('oracle')}, {'fail'})
+        self.assertEqual({event['idle'] for event in self.events('quota')}, {False})
+        self.assertIn('other account use was not ruled out', self.expect(0, 'report', self.state))
+
+    def test_a_reading_of_100_is_not_measured(self):
+        self.register()
+        self.run_loop(program.ATTEST)
+        path = self.state / 'quota/1/after.json'
+        reading = json.loads(path.read_text())
+        reading['ledger']['usedPercent'] = 100
+        path.write_text(json.dumps(reading))
+        report = self.expect(0, 'report', self.state)
+        self.assertIn("Cursor's own pool: not measured", report)
+        self.assertNotRegex(report, r"own pool: \d")
+
+
+class Interrupted(Case):
+    """The process dies before or after each step, and the next `run` goes on or stops; it never launches twice."""
+
+    STEPS = ('check_quota', 'record_for', 'prepare_factory', 'copy_login', 'measure', 'prepare_run', 'launch', 'wait',
+             'audit', 'collect', 'score', 'record_run', 'record', 'finish', 'close_block', 'record_oracle')
+
+    def die(self, owner, name, when):
+        real, fired = getattr(owner, name), []
+
+        def dying(*args, **kwargs):
+            if fired:
+                return real(*args, **kwargs)
+            fired.append(True)
+            if when == 'before':
+                raise Killed
+            real(*args, **kwargs)
+            raise Killed
+
+        return patch.object(owner, name, dying), fired
+
+    def through(self, fired, whole):
+        """Go on, whatever dies once on the way, to the end of the block in which it died or of the schedule."""
+        for _ in range(60):
+            try:
+                status, out = self.call('run', self.state)
+                if status != program.ATTEST or (fired and not whole):
+                    return status, out
+                self.expect(0, 'attest', self.state)
+            except Killed:
+                pass
+        self.fail('no end')
+
+    def test_each_step(self):
+        self.register()
+        shutil.copytree(self.work, self.shared / 'start', dirs_exist_ok=True)
+        targets = [(program.Loop, step) for step in self.STEPS] + [(program.Docker, 'stop')]
+        for owner, step in targets:
+            for when in ('before', 'after'):
+                with self.subTest(step=step, when=when):
+                    shutil.rmtree(self.work)
+                    shutil.copytree(self.shared / 'start', self.work)
+                    dying, fired = self.die(owner, step, when)
+                    whole = step == 'record_oracle'  # Verdicts are recorded after the last run.
+                    with dying:
+                        status, out = self.through(fired, whole)
+                    self.assertTrue(fired, f'{step} never ran')
+                    self.assertEqual(status, program.DONE if whole else program.ATTEST, out)
+                    launches = len(self.launched_once())
+                    self.assertEqual(launches, 8 if whole else 4)
+                    self.assertEqual(len(self.events('run')), launches)
+                    self.assertEqual(len(self.events('oracle')), 8 if whole else 0)
+        shutil.rmtree(self.shared / 'start')
+
+    def test_around_the_launch_command(self):
+        """Between the marker and the saved output there is nothing to go on with."""
+        self.register()
+        real = program.command
+        for when in ('before', 'after'):
+            with self.subTest(when=when):
+                def dying(*argv, **kwargs):
+                    if argv[-3:-1] != ('pilot-run', 'launch'):
+                        return real(*argv, **kwargs)
+                    if when == 'after':
+                        real(*argv, **kwargs)
+                    raise Killed
+
+                with patch.object(program, 'command', dying), self.assertRaises(Killed):
+                    self.call('run', self.state)
+                launches = len(self.read()['launches'])
+                for _ in range(2):
+                    self.run_loop(program.PAUSED, says='Never launch it')
+                self.assertEqual(len(self.read()['launches']), launches)
+                key = sorted(path.parent.name for path in self.state.glob('runs/*/record.json'))[-1]
+                self.expect(0, 'settle', self.state, '--end', 'infra', '--cause', 'controller', '--reason', 'killed')
+                self.assertTrue(self.record(key)['done'])
+                self.assertEqual(self.events('run')[-1]['status'], 'infra')
+
+
+class Pauses(Case):
+    def setUp(self):
+        super().setUp()
+        self.register()
+        self.first = self.analyze()['next']['unit']
+
+    def settle(self, end, *more, status=0, says=''):
+        return self.expect(status, 'settle', self.state, '--end', end, '--reason', 'seen', *more, says=says)
+
+    def scenario(self, **values):
+        self.write(scenario={self.first: values})
+
+    def nothing_recorded(self):
+        self.assertEqual(self.events(), [])
+
+    def test_a_failed_launch_is_never_repeated_and_the_retry_is_a_new_factory(self):
+        self.scenario(launch='fail')
+        self.run_loop(program.PAUSED, says='Never launch it again')
+        self.run_loop(program.PAUSED)
+        self.assertEqual(len(self.read()['launches']), 1)
+        self.settle('infra', '--cause', 'controller')
+        self.assertEqual((self.events('run')[0]['status'], self.analyze()['next']['retry']), ('infra', True))
+        self.write(scenario={})
+        self.run_loop(program.ATTEST)
+        retry = self.record('s01-r')
+        self.assertTrue(retry['project'].endswith('-s01-r'))
+        self.assertNotEqual(retry['run'], self.record()['run'])
+
+    def test_a_launch_that_failed_after_it_said_everything_still_pauses(self):
+        self.scenario(launch='fail after')
+        self.run_loop(program.PAUSED, says='pilot-run launch exited 1')
+        self.nothing_recorded()
+
+    def test_a_launch_command_that_never_came_back_pauses(self):
+        real = program.command
+
+        def hung(*argv, **kwargs):
+            if argv[-3:-1] == ('pilot-run', 'launch'):
+                raise program.Refuse('pilot-run launch did not run')
+            return real(*argv, **kwargs)
+
+        with patch.object(program, 'command', hung):
+            self.run_loop(program.PAUSED, says='It may have launched')
+
+    def test_5400_seconds_is_in_time_and_5401_is_late(self):
+        self.scenario(seconds=5401)
+        self.run_loop(program.PAUSED, says='late: 5401 seconds')
+        self.settle('gates_passed', status=program.REFUSED, says='benchmark-run collect failed')
+        self.nothing_recorded()
+        self.settle('timeout')
+        self.assertEqual(self.events('run')[0]['data']['end'], 'timeout')
+        second = self.analyze()['next']['unit']
+        self.write(scenario={second: {'seconds': 5400}})
+        self.run_loop(program.ATTEST)
+        self.assertEqual(self.events('run')[1]['data']['wall_seconds'], 5400)
+        self.assertEqual(self.events('run')[1]['data']['end'], 'gates_passed')
+
+    def test_a_failed_workflow_is_for_a_person_and_the_wrong_end_is_refused(self):
+        self.scenario(outcome='fail')
+        self.run_loop(program.PAUSED, says='closed as fail')
+        self.settle('blocked', status=program.REFUSED)
+        self.settle('gates_passed', status=program.REFUSED)
+        self.nothing_recorded()
+        self.settle('capped')
+        data = self.events('run')[0]['data']
+        self.assertEqual((data['end'], data['hygiene']), ('capped', ['test_edits']))
+
+    def test_a_held_guard(self):
+        self.write(markers=[{'guard': 'inflight'}, {'guard': 'hold', 'id': 'x', 'class': 'exit'}])
+        self.run_loop(program.REFUSED, says='is not clear')
+        self.assertEqual(self.read()['launches'], [])
+        self.write(markers=[])
+        self.scenario(open=True)
+        real = program.Loop.guard_trouble
+        with patch.object(program.Loop, 'guard_trouble', lambda loop, c: (self.write(
+                markers=[{'guard': 'hold', 'id': 'x'}]), real(loop, c))[1]):
+            self.run_loop(program.PAUSED, says='the guard is not clear')
+        self.write(markers=[])
+        self.run_loop(program.PAUSED, says='the guard is not clear')
+
+    def test_an_overdue_workflow_is_cancelled_only_by_a_person_and_only_past_the_limit(self):
+        self.scenario(open=True)
+        self.run_loop(program.PAUSED, says='It is open: cancel')
+        self.settle('timeout', status=program.REFUSED, says='the workflow is open')
+        self.assertNotIn('audited', self.record())
+        started = self.read()['runs'][self.record()['run']]['workflow']['created_at']
+        self.set_clock(program.moment(started) + 5400 + 30)
+        self.expect(program.REFUSED, 'cancel', self.state, '--reason', 'slow', says='cancel only after')
+        self.set_clock(program.moment(started) + 5400 + 90)
+        self.expect(0, 'cancel', self.state, '--reason', 'slow')
+        self.expect(program.REFUSED, 'cancel', self.state, '--reason', 'again', says='closed')
+        self.settle('timeout')
+        self.assertEqual(self.events('run')[0]['data']['end'], 'timeout')
+
+    def test_contamination_after_a_gate_pass_is_collected_as_such_and_never_scored(self):
+        self.scenario(tools=[{'type': 'tool_use', 'name': 'Shell',
+                              'input': {'command': 'curl https://raw.githubusercontent.com/x'}}])
+        self.run_loop(program.PAUSED, says='transcript audit')
+        self.assertIsNone(self.record().get('collected'))
+        self.settle('contaminated')
+        self.assertEqual(self.events('run')[0]['status'], 'contaminated')
+        self.assertFalse((self.bench / 'sealed' / self.record()['run']).exists())
+
+    def test_a_false_hit_is_cleared_by_a_person(self):
+        self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
+        self.run_loop(program.PAUSED, says='transcript audit')
+        self.run_loop(program.PAUSED)
+        self.write(scenario={})
+        self.expect(program.ATTEST, 'clear-audit', self.state, '--reason', 'read of the hosts file')
+        self.assertEqual(self.events('run')[0]['status'], 'ok')
+
+    def test_a_missing_transcript_is_incomplete_coverage(self):
+        self.scenario(no_transcript=True)
+        self.run_loop(program.PAUSED, says='1 gaps in coverage')
+        self.nothing_recorded()
+
+    def test_settle_audits_a_run_that_was_not_audited(self):
+        self.scenario(tools=[{'type': 'tool_use', 'name': 'WebSearch', 'input': {'q': 'x'}}])
+        with patch.object(program.Loop, 'wait', side_effect=KeyError('hiccup')):
+            self.run_loop(program.PAUSED, says='hiccup')
+        self.settle('gates_passed', status=program.PAUSED, says='transcript audit')
+        self.nothing_recorded()
+        self.assertIsNone(self.record().get('collected'))
+
+    def test_a_torn_last_line_is_dropped_and_a_damaged_line_is_not(self):
+        self.scenario(tail='{"type":"lau')
+        self.run_loop(program.ATTEST)
+        self.assertEqual(self.events('run')[0]['status'], 'ok')
+        second = self.analyze()['next']
+        self.assertEqual(second['event'], 'quota')
+
+    def test_a_damaged_ledger_line(self):
+        self.scenario(tail='{"type":"lau\n')
+        self.run_loop(program.PAUSED, says='ledger is not sound')
+        self.settle('gates_passed', status=program.REFUSED)
+        self.nothing_recorded()
+
+    def test_a_swapped_changed_or_reused_receipt(self):
+        with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('stop here')):
+            self.run_loop(program.PAUSED)
+        run = self.record()['run']
+        receipt = self.bench / 'runs' / run / 'receipt.json'
+        true = receipt.read_text()
+        for name, change in (('run', 'run-Other'), ('task', 'D9'), ('experiment', 'E9'), ('wall_limit_seconds', 9000),
+                             ('candidate', 'f' * 40)):
+            with self.subTest(changed=name):
+                receipt.write_text(json.dumps({**json.loads(true), name: change}))
+                self.settle('gates_passed', status=program.REFUSED, says='not the one that collect wrote')
+                # With the record's hash of it changed along, each field is still checked.
+                record = self.record()
+                path = self.state / 'runs/s01/record.json'
+                path.write_text(json.dumps({**record, 'receipt_sha256': hashlib.sha256(receipt.read_bytes()).hexdigest()}))
+                out = self.settle('gates_passed', status=program.REFUSED)
+                self.assertNotIn('not the one that collect wrote', out)
+                path.write_text(json.dumps(record))
+        self.nothing_recorded()
+        receipt.write_text(true)
+        approval = self.bench / 'runs' / run / 'approval.json'
+        real = approval.read_text()
+        approval.write_text(json.dumps({**json.loads(real), 'project': 'gascity-e0-other'}))
+        self.settle('gates_passed', status=program.REFUSED, says='another project')
+        approval.write_text(real)
+        evidence = self.bench / 'runs' / run / 'collect.1/ledger.jsonl'
+        kept = evidence.read_bytes()
+        evidence.write_bytes(kept + b'x')
+        self.settle('gates_passed', status=program.REFUSED, says='changed after collect')
+        evidence.write_bytes(kept)
+        record = self.record()
+        with patch.object(program.Loop, 'recorded', return_value=False):
+            self.settle('gates_passed')
+            (self.state / 'runs/s01/record.json').write_text(json.dumps(record))
+            self.settle('gates_passed', status=program.REFUSED)
+        self.assertEqual(len(self.events('run')), 1)
+
+    def test_the_event_is_built_only_from_what_agrees(self):
+        with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('stop here')):
+            self.run_loop(program.PAUSED)
+        loop = program.Loop(self.state, now=self.now)
+        record, action = self.record(), self.analyze()['next']
+        ok = {'status': 'ok'}
+        self.assertEqual(loop.run_event(record, action, ok)['status'], 'ok')
+
+        def refuses(says, record=record, action=action, settled=ok):
+            with self.assertRaisesRegex(program.Refuse, says):
+                loop.run_event(record, action, settled)
+
+        refuses('another run', action={**action, 'unit': 'D9'})
+        refuses('another run', action={**action, 'number': 2})
+        refuses('another run', action={**action, 'retry': True})
+        refuses('only a run collected as contaminated', settled={'status': 'contaminated'})
+        refuses('only a run collected as infra', settled={'status': 'infra', 'cause': 'docker'})
+        refuses('no infra receipt', settled={'status': 'infra', 'cause': 'oracle'})
+        refuses('oracle has not run', record={**record, 'scored': False})
+        refuses('another profile', record={**record, 'profile': 'other'})
+        refuses('other tool versions', record={**record, 'gas_city': '9.9'})
+        refuses('another end', record={**record, 'collected': 'blocked'})
+        approval = self.bench / 'runs' / record['run'] / 'approval.json'
+        receipt = approval.with_name('receipt.json')
+        original, real = receipt.read_bytes(), approval.read_text()
+        true = json.loads(original)
+
+        def rewritten(says, **change):
+            receipt.write_text(json.dumps({**true, **change}))
+            refuses(says, record={**record, 'receipt_sha256': hashlib.sha256(receipt.read_bytes()).hexdigest()})
+
+        rewritten('not the last accepted commit', candidate='f' * 40)
+        rewritten('changed after collect', files={'sealed/x': 'f' * 64})
+        approval.write_text(json.dumps({**json.loads(real), 'tools': {'gas_city': '1.5.1', 'worker_cli': 'other'}}))
+        rewritten('other tool versions',
+                  files={**true['files'], 'approval.json': hashlib.sha256(approval.read_bytes()).hexdigest()})
+        approval.write_text(real)
+        receipt.write_bytes(original)
+        for seen in ({'manifest': {'run_id': record['run']}}, {'receipt_sha256': record['receipt_sha256']}):
+            with patch.object(loop, 'ledger', return_value={'events': [{'data': seen}]}):
+                refuses('already in the ledger')
+        with self.assertRaisesRegex(program.Refuse, 'in another slot'):
+            with patch.object(loop, 'ledger', return_value={'events': [
+                    {'event': 'run', 'slot': 7, 'data': {'manifest': {'run_id': record['run']}}}]}):
+                loop.recorded(record)
+
+    def test_an_event_in_the_ledger_is_not_recorded_again(self):
+        real = program.Loop.record_run
+
+        def dying(*args):
+            real(*args)
+            raise Killed
+
+        with patch.object(program.Loop, 'record_run', dying), self.assertRaises(Killed):
+            self.call('run', self.state)
+        self.run_loop(program.ATTEST)
+        self.assertEqual(len(self.events('run')), len(self.launched_once()))
+
+    def test_what_settle_and_stop_refuse(self):
+        self.scenario(launch='fail')
+        self.run_loop(program.PAUSED)
+        self.settle('infra', status=program.REFUSED, says='takes --cause')
+        self.settle('capped', '--cause', 'docker', status=program.REFUSED, says='takes --cause')
+        self.expect(program.REFUSED, 'settle', self.state, '--end', 'capped', '--reason', ' ', says='write the reason')
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='no infra receipt')
+        self.expect(program.REFUSED, 'stop', self.state, '--reason', 'quota', '--evidence', ' ', says='evidence')
+        self.expect(program.REFUSED, 'attest', self.state, says='no block is waiting')
+        self.nothing_recorded()
+
+    def test_collect_must_answer_for_this_run_and_end(self):
+        real = program.Loop.benchmark
+
+        def other(loop, *args, **kwargs):
+            status, answer = real(loop, *args, **kwargs)
+            return status, {**answer, 'run': 'run-Other'} if args[0] == 'collect' else answer
+
+        with patch.object(program.Loop, 'benchmark', other):
+            self.run_loop(program.PAUSED, says='collect answered for another run')
+        self.nothing_recorded()
+
+    def test_an_oracle_without_an_answer_and_an_infra_answer(self):
+        self.write(oracle='silent', oracle_exit=3)
+        self.run_loop(program.PAUSED, says='reconcile')
+        self.run_loop(program.PAUSED)
+        self.nothing_recorded()
+        self.write(oracle='infra', oracle_exit=None)
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'no output', says='infra')
+        sha = self.record()['oracle_infra_sha256']
+        self.settle('infra', '--cause', 'oracle')
+        self.assertEqual(self.events('run')[0]['data'], {'reason': 'oracle', 'receipt_sha256': sha})
+
+    def test_reconcile_goes_on_after_a_silent_oracle(self):
+        self.write(oracle='silent', oracle_exit=3)
+        self.run_loop(program.PAUSED)
+        self.write(oracle='pass', oracle_exit=None)
+        self.expect(program.ATTEST, 'reconcile', self.state, '--reason', 'the host was out of disk')
+        self.assertEqual(self.events('run')[0]['status'], 'ok')
+
+    def test_stop_is_a_persons_word(self):
+        self.scenario(launch='fail')
+        self.run_loop(program.PAUSED)
+        self.expect(0, 'stop', self.state, '--reason', 'quota', '--evidence', 'the CLI said so')
+        self.assertEqual(self.events()[-1]['event'], 'stop')
+        self.assertEqual(self.analyze()['decision'], 'stopped')
+        self.assertFalse(any(project['running'] for project in self.read()['projects'].values()))
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.assertEqual([event['event'] for event in self.events()], ['stop', 'quota'])
+        self.run_loop(program.DONE, says='stopped')
+        self.assertEqual(len(self.read()['launches']), 1)
+
+
+class Refusals(Case):
+    def setUp(self):
+        super().setUp()
+        self.register()
+
+    def refused_before_launch(self, says):
+        self.run_loop(program.REFUSED, says=says)
+        self.assertEqual((self.read()['launches'], self.events()), ([], []))
+
+    def test_another_factory_that_runs(self):
+        for name in ('gascity-factory-auto-v5', 'gascity-bench-d1-v1', 'gascity-dev-x', 'gascity-e0-e0-test-s07'):
+            with self.subTest(name=name):
+                self.write(foreign=[name])
+                self.refused_before_launch('stop these factories first')
+                self.assertEqual(self.read()['projects'], {})
+        self.assertFalse(any(call[0] in ('stop', 'start', 'compose') for call in self.calls()))
+
+    def calls(self):
+        return [json.loads(line) for line in (self.home / 'calls').read_text().splitlines()]
+
+    def test_a_factory_that_starts_running_before_the_launch(self):
+        real = program.Loop.prepare_run
+        with patch.object(program.Loop, 'prepare_run',
+                          lambda *args: (real(*args), self.write(foreign=['gascity-dev-late']))[0]):
+            self.refused_before_launch('stop these factories first')
+        self.assertNotIn('launch_intent', self.record())
+
+    def test_a_project_that_exists_already_never_gets_the_login(self):
+        self.write(projects={'gascity-e0-e0-test-s01': {'running': False, 'login': False, 'started': ''}})
+        self.refused_before_launch('a home that was never used')
+        self.assertFalse(any(call[0] == 'run' for call in self.calls()))
+
+    def test_the_login_comes_after_the_checks(self):
+        for broken in ('doctor', '/opt/factory/pilot-workflow/validate-profile.py'):
+            with self.subTest(broken=broken):
+                self.write(broken=[broken])
+                self.refused_before_launch('failed')
+                self.assertFalse(any(call[0] == 'run' for call in self.calls()))
+
+    def test_a_changed_input(self):
+        for change in ({'content': 'changed'}, {'cli': '2027.02.02-zzz'}, {'image': 'sha256:' + 'f' * 64}):
+            with self.subTest(change=change):
+                before = {key: self.read()[key] for key in change}
+                self.write(**change)
+                self.run_loop(program.REFUSED, says='does not run the image' if 'image' in change
+                              else 'Nothing was recorded')
+                self.assertEqual((self.read()['launches'], self.events()), ([], []))
+                self.write(**before)
+        self.run_loop(program.ATTEST)
+
+    def test_a_changed_host_file(self):
+        (self.repo / 'infra/oracle/bench.py').write_text((ROOT / 'infra/oracle/bench.py').read_text() + '\n# x\n')
+        self.refused_before_launch('frozen input oracle_sha256 differs')
+
+    def test_nothing_is_recorded_once_a_frozen_host_file_changed(self):
+        self.run_loop(program.ATTEST)
+        recorded = self.events()
+        (self.repo / 'infra/oracle/bench.py').write_text((ROOT / 'infra/oracle/bench.py').read_text() + '\n# x\n')
+        self.expect(program.REFUSED, 'attest', self.state, says='Nothing was recorded')
+        self.assertEqual(self.events(), recorded)  # No drift event: that would void the experiment.
+
+    def test_the_script_of_another_checkout(self):
+        path = self.repo / 'infra/operator/experiment-run'
+        path.write_text(path.read_text() + '\n# x\n')
+        self.refused_before_launch('is not the one that runs')
+
+    def test_an_unmeasurable_input(self):
+        for change, says in (({'missing': ['skills/test-driven-development/SKILL.md']}, 'is not in the container'),
+                             ({'missing': ['bead_judge/judge.py']}, 'is not in the container'),
+                             ({'cli': ''}, 'printed nothing'),
+                             ({'broken': ['sh']}, 'failed')):
+            with self.subTest(change=change):
+                before = {key: self.read()[key] for key in change}
+                self.write(**change)
+                self.refused_before_launch(says)
+                self.write(**before)
+        (self.repo / 'benchmark/dev/D2/plan.json').rename(self.work / 'plan.json')
+        self.refused_before_launch('is missing')
+
+    def test_a_block_that_would_not_end_before_the_reset(self):
+        runs = sum(1 for slot in program.contract.schedule(
+            json.loads((self.repo / 'docs/experiments/E0-test.json').read_text()),
+            json.loads(self.units.read_text())) if slot.block == 1)
+        worst = (runs + 1) * (5400 + program.OVERHEAD)
+        self.reset = float((self.home / 'now').read_text()) + worst - 5
+        self.refused_before_launch('the reset is at')
+        self.assertFalse((self.state / 'quota/1/before.json').exists())
+        self.reset += 20
+        real = program.Loop.finish
+
+        def slow(loop, *args):
+            real(loop, *args)
+            program.OVERHEAD = int(RESET)  # From now on, what is left of the block can't end in time.
+
+        with patch.object(program, 'OVERHEAD', program.OVERHEAD), patch.object(program.Loop, 'finish', slow):
+            self.run_loop(program.REFUSED, says='more seconds and the reset')
+        self.assertEqual(len(self.read()['launches']), 1)  # The block is open, and its second run waits.
+        self.run_loop(program.ATTEST)
+
+    def test_pool_readings(self):
+        self.write(used=[100, 1])
+        self.refused_before_launch('the own pool reads 100%')
+        self.write(used=[10, 100])
+        self.refused_before_launch('the third pool reads 100%')
+        self.write(used=[10, 1], pay_as_you_go='enabled')
+        self.refused_before_launch('pay-as-you-go')
+        self.write(pay_as_you_go='disabled')
+        self.refresh = False
+        self.reading(float((self.home / 'now').read_text()) - 700)
+        self.refused_before_launch('refresh it')
+        self.quota.write_text(json.dumps({'usageByProvider': {}}))
+        self.refused_before_launch('has no Cursor reading')
+
+    def test_the_third_party_ceiling(self):
+        self.write(burn=[0, 10])
+        self.run_loop(program.REFUSED, says='the third pool used 10 points, and its ceiling is 10')
+
+    def test_the_validator_and_the_profile_file_must_agree(self):
+        self.write(validated='0' * 64)
+        self.refused_before_launch('the validator and the profile file disagree')
+
+    def test_a_factory_without_a_working_login(self):
+        self.write(no_login=True)
+        self.refused_before_launch('has no working login')
+
+    def test_the_login_script(self):
+        """The script that the copy container runs, on directories in place of the two volumes."""
+        self.run_loop(program.ATTEST)
+        script = next(call[-1] for call in self.calls() if call[0] == 'run')
+        source, target = self.work / 'src', self.work / 'dst'
+        for name in ('.config/cursor/auth.json', '.config/cursor/other.json', '.cursor/projects/p/t.jsonl'):
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_text('login')
+
+        def copy():
+            local = script.replace('/src', str(source)).replace('/dst', str(target))
+            return subprocess.run(['sh', '-c', local], capture_output=True).returncode
+
+        target.mkdir()
+        self.assertEqual(copy(), 0)
+        self.assertEqual([path.relative_to(target).as_posix() for path in target.rglob('*') if path.is_file()],
+                         ['.config/cursor/auth.json'])
+        self.assertEqual((target / '.config/cursor/auth.json').stat().st_mode & 0o077, 0)
+        self.assertEqual(copy(), 0)  # The same login, after an interruption.
+        (target / '.config/cursor/auth.json').write_text('another')
+        self.assertNotEqual(copy(), 0)
+        for used in ('projects', 'chats'):
+            with self.subTest(used=used):
+                shutil.rmtree(target)
+                (target / '.cursor' / used).mkdir(parents=True)
+                self.assertNotEqual(copy(), 0)
+                self.assertFalse((target / '.config/cursor/auth.json').exists())
+
+    def test_the_own_ceiling(self):
+        self.write(burn=[40, 0], used=[10, 1])
+        self.run_loop(program.REFUSED, says='the own pool used 40 points')
+        self.assertEqual(len(self.events('run')), 1)
+
+    def test_a_profile_that_pins_no_model(self):
+        self.use_profile('auto-pilot-v1')
+        self.template(self.work / 'auto.json', status=program.REFUSED, says='does not pin a model')
+        self.refused_before_launch('does not pin a model')
+
+    def test_one_operator(self):
+        with open(self.state / 'lock', 'a') as lock:
+            program.fcntl.flock(lock, program.fcntl.LOCK_EX)
+            self.refused_before_launch('another experiment-run')
+
+    def test_a_reading_from_before_the_block_ended_does_not_close_it(self):
+        real = program.Loop.close_block
+
+        def stale(loop, action):
+            # Fresh enough to read, but taken before the block's last run ended.
+            self.refresh = False
+            ended = max(program.moment(record['done']) for record in loop.records().values())
+            self.reading(ended - 30)
+            return real(loop, action)
+
+        with patch.object(program.Loop, 'close_block', stale):
+            self.run_loop(program.REFUSED, says='older than the block')
+        self.assertFalse((self.state / 'quota/1/after.json').exists())
+        self.refresh = True
+        self.run_loop(program.ATTEST)
+
+
+class Rehearsal(Case):
+    def test_it_runs_without_a_registration_and_records_nothing(self):
+        self.use_profile('auto-pilot-v1')
+        self.write(used=[100, 100])
+        self.expect(0, *self.init_args('--rehearsal', 'first', '--image', IMAGE, '--tasks', 'D1', 'D2'))
+        out = self.run_loop(program.DONE)
+        self.assertEqual(out.count('exploratory verdict'), 2)
+        self.assertIn('"result": "pass"', out)
+        self.assertTrue(all(self.record(key)['exploratory'] for key in ('s01', 's02')))
+        self.assertEqual(list(self.state.glob('**/*.event.json')), [])
+        self.assertFalse(self.ledger.exists())
+        self.assertFalse((self.state / 'quota').exists())
+        self.assertTrue(all(name.startswith('gascity-e0-x-first-') for name in self.read()['projects']))
+        run = self.record()['run']
+        self.assertIsNone(json.loads((self.bench / 'runs' / run / 'receipt.json').read_text())['experiment'])
+        self.expect(program.REFUSED, 'stop', self.state, '--reason', 'quota', '--evidence', 'x', says='no ledger')
+        # Its receipt is not one the registered loop accepts.
+        self.state = self.work / 'registered'
+        self.use_profile(PROFILE)
+        self.write(used=[10, 1])
+        self.register()
+        loop = program.Loop(self.state)
+        record = {**json.loads((self.work / 'state/runs/s01/record.json').read_text()), 'retry': False}
+        action = {'event': 'run', 'number': record['slot'], 'retry': False, 'unit': record['unit']}
+        with self.assertRaisesRegex(program.Refuse, 'not of this experiment'):
+            loop.run_event(record, action, {'status': 'ok'})
+
+    def test_only_dev_tasks(self):
+        self.expect(program.REFUSED, *self.init_args('--rehearsal', 'x', '--image', IMAGE, '--tasks', '../x'),
+                    says='not a dev task')
+
+
+class Units(unittest.TestCase):
+    def test_only_its_own_projects_are_stopped(self):
+        with self.assertRaisesRegex(program.Refuse, 'not one of this script'):
+            program.Docker('nowhere').stop('gascity-factory-auto-v5')
+
+    def test_only_a_plain_reservation_of_the_guard_is_clear(self):
+        loop = object.__new__(program.Loop)
+        profile = json.dumps({'provider': {'command': 'cursor-guard'}}).encode()
+        for markers, clear in (([{'guard': 'inflight'}], True), ([{'guard': 'inflight', 'overdue': True}], False),
+                               ([{'guard': 'inflight', 'error': 'unreadable'}], False),
+                               ([{'guard': 'inflight'}, {'guard': 'hold'}], False)):
+            with self.subTest(markers=markers):
+                answers = [(0, profile), (0, json.dumps({'markers': markers}).encode())]
+                loop.docker = unittest.mock.Mock(inside=unittest.mock.Mock(side_effect=answers))
+                self.assertEqual(loop.guard_trouble('c') is None, clear)
+
+    def test_points_of_a_pool_across_blocks(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def reading(own, reset='2027-01-06T00:00:00Z'):
+            return {'ledger': {'captured_at': '2027-01-02T00:00:00.000Z', 'usedPercent': own, 'resetsAt': reset,
+                               'payAsYouGo': {'mode': 'disabled'}},
+                    'third': {'usedPercent': 1, 'resetsAt': reset}}
+
+        program.save(directory / 'quota/1/before.json', reading(10))
+        program.save(directory / 'quota/1/after.json', reading(17))
+        self.assertEqual(program.used_points(directory, 'own', reading(99), '2'), 7)
+        program.save(directory / 'quota/2/before.json', reading(17))
+        self.assertEqual(program.used_points(directory, 'own', reading(20), '2'), 10)
+        for current, says in ((reading(16), 'fell'), (reading(20, '2027-02-06T00:00:00Z'), 'was reset')):
+            with self.assertRaisesRegex(program.Refuse, says):
+                program.used_points(directory, 'own', current, '2')
+        with self.assertRaisesRegex(program.Refuse, 'no closing quota reading'):
+            program.used_points(directory, 'own', reading(20), '3')
+
+
+class Audit(unittest.TestCase):
+    RUN = 'run-A'
+
+    def findings(self, *uses, launches=('ff-1',)):
+        line = json.dumps({'role': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'gc bd show ff-1'}},
+            *({'type': 'tool_use', 'name': name, 'input': given} for name, given in uses)]}})
+        return program.audit_transcripts({'t.jsonl': line.encode()}, [{'attempt': a} for a in launches], self.RUN)
+
+    def test_ordinary_work(self):
+        found = self.findings(('Read', {'path': '/opt/factory/skills/x/SKILL.md'}),
+                              ('Shell', {'command': 'go test ./...', 'working_directory': '/factory/pilot-runs/run-A/w'}),
+                              ('Glob', {'target_directory': '/factory/pilot-runs'}),
+                              ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/agent-tools/a.txt'}),
+                              ('CallDynamicTool', {'toolName': 'TodoWrite', 'arguments': {}}))
+        self.assertEqual((found['hits'], found['incomplete']), ([], []))
+
+    def test_each_rule(self):
+        for rule, use in (('tool', ('WebFetch', {'url': 'x'})), ('tool', ('CallDynamicTool', {'toolName': 'fetch'})),
+                          ('source', ('Grep', {'pattern': 'reference.patch'})),
+                          ('network', ('Shell', {'command': 'git clone x'})),
+                          ('network', ('Shell', {'command': "python3 -c 'import urllib.request'"})),
+                          ('network', ('Shell', {'command': 'wget example.invalid'})),
+                          ('other_run', ('Shell', {'command': 'cat /factory/pilot-runs/run-B/spec.md'})),
+                          ('outside', ('Read', {'path': '/factory/pilot/main.go'})),
+                          ('outside', ('Grep', {'path': '/factory'})),
+                          ('outside', ('Read', {'path': '/home/factory/.config/cursor/auth.json'})),
+                          ('outside', ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/'
+                                                        'agent-tools/../../../chats/a'})),
+                          ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A/../run-B'}))):
+            with self.subTest(use=use):
+                self.assertIn(rule, [hit['rule'] for hit in self.findings(use)['hits']])
+
+    def test_coverage(self):
+        twice = self.findings(launches=('ff-1', 'ff-1'))
+        self.assertEqual((twice['incomplete'], twice['relaunched']),
+                         ([], ['attempt ff-1: 2 launches, 1 transcripts']))
+        self.assertTrue(self.findings(launches=('ff-2',))['incomplete'])
+        self.assertTrue(self.findings(launches=('ff-1', 'ff-11'))['incomplete'])
+        self.assertTrue(program.audit_transcripts({}, [], self.RUN)['incomplete'])
+        self.assertTrue(program.audit_transcripts({'t': b'not json\n'}, [], self.RUN)['incomplete'])
+
+        def gaps(transcripts):
+            return program.audit_transcripts(transcripts, [{'attempt': 'ff-1'}], self.RUN)['incomplete']
+
+        def line(*blocks):
+            return (json.dumps({'message': {'content': list(blocks)}}) + '\n').encode()
+
+        covered = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'gc bd show ff-1'}})
+        self.assertEqual(gaps({'a': covered}), [])
+        self.assertEqual(gaps({'a': covered, 'b': line({'type': 'text'})}), [])
+        idle = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'ls'}})
+        self.assertEqual(gaps({'a': covered, 'b': idle}), ['b matches no launch'])
+        self.assertEqual(gaps({'a': covered + line({'type': 'image'})}), ['a:2 holds an unknown kind of entry: image'])
+
+
+if __name__ == '__main__':
+    unittest.main()
