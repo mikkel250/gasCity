@@ -12,6 +12,7 @@ The installed-stockroom-* cases take one benchmark task through infra/operator/b
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+import functools
 import hashlib
 import gzip
 import importlib.util
@@ -65,10 +66,11 @@ PROFILES = {
 BENCHMARK_RUN = ROOT / 'infra/operator/benchmark-run'
 DEV = ROOT / 'benchmark/dev'
 REFERENCE_BEADS = ROOT / 'infra/tests/stockroom/reference_beads.py'
+DECLARATIONS = ROOT / 'infra/tests/stockroom/declarations.go'
 ROLES = {'red': 'test-author', 'green': 'implementer'}
 ALL_COMPARED = {'set': 'stockroom-v1', 'compared': 44, 'complete': True}
-# The most seconds that `batch-stage prepare` may take for one launch, apart from its wait for a claim: half of the
-# guard's limit (docs/plans/frontier/stockroom-dispatch.md, unit S3).
+# The most seconds that the whole of `batch-stage prepare` may take for one launch: half of the guard's limit. A wait
+# for a dead session's claim counts too, because the log does not record it by itself. No worker dies in these cases.
 PREPARE_SECONDS = 15
 
 
@@ -78,7 +80,7 @@ def first_try(*beads):
 
 # The task of each installed-stockroom-* case, D1 unless it names one, what the scripted worker does in it, and what the
 # gate must then say. `end` is the END that `benchmark-run collect` must accept, and `reason` is in the reason of its
-# receipt. `differs` holds the planned declarations that the code declares in another form, which a pack must show.
+# receipt. `differs` holds each planned declaration that the code declares in another form, with that form.
 STOCKROOM_CASES = {
     'installed-stockroom-pass': {'script': {}, 'verdicts': first_try('B1'), 'end': 'gates_passed', 'reason': None},
     # The first test never uses the flag, so it passes on the seed.
@@ -100,7 +102,7 @@ STOCKROOM_CASES = {
         'end': 'blocked', 'reason': 'the criteria contradict each other'},
     'installed-stockroom-d7': {
         'task': 'D7', 'script': {}, 'verdicts': first_try('B1', 'B2', 'B3'), 'end': 'gates_passed', 'reason': None,
-        'differs': ['type Totals struct{}']},
+        'differs': {'type Totals struct{}': 'type Totals struct {\n\tindex map[reportKey]*reportGroup\n}'}},
     # The first implementation of B3 passes B3's own test and loses a diagnostic that only B2's accepted test checks.
     'installed-stockroom-d8': {
         'task': 'D8', 'script': {'B3/green/1': 'solution:green-commit-says-nothing'},
@@ -305,6 +307,18 @@ def build_inputs(work, dependencies):
         (work / f'formula-{count}.toml').write_text(text)
     for name in ('markdown_it', 'mdurl'):
         require((dependencies / name).is_dir(), f'{dependencies}/{name} is missing: pip install --target it first')
+
+
+@functools.lru_cache(maxsize=None)
+def declarations(source):
+    """The top-level declarations of a Go file, read without the planner's own helper."""
+    return json.loads(command('go', 'run', str(DECLARATIONS), input=source, timeout=120))
+
+
+def declaration(source, symbol):
+    found = [item for item in declarations(source) if symbol in item['symbols']]
+    require(len(found) == 1, f'{symbol} is declared {len(found)} times')
+    return found[0]
 
 
 def stockroom_solutions(directory):
@@ -1772,12 +1786,13 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         return {bead['id']: bead for bead in json.loads((DEV / self.task / 'plan.json').read_bytes())['beads']}
 
     def stockroom_received(self, base):
-        """The prompt, bead and context pack of each role name the bead's files and package, and never Catalog's."""
-        received = {row['key'].rpartition('/')[0]: row for row in reversed(self.worker('received'))}
-        plan = self.plan()
-        require(set(received) == {f'{bead}/{stage}' for bead in plan for stage in ROLES},
-                f'not one worker of each role and bead: {sorted(received)}')
-        for step, row in received.items():
+        """The prompt, bead and context pack of every attempt name the bead's files and package, and never Catalog's."""
+        received, plan = self.worker('received'), self.plan()
+        keys = [f'{bead}/{stage}/{iteration}' for bead, stage, iteration, *_ in self.verdicts()]
+        require([row['key'] for row in received] == keys,
+                f"not one worker for each attempt in {keys}: {[row['key'] for row in received]}")
+        for row in received:
+            step = row['key'].rpartition('/')[0]
             name, stage = step.split('/')
             role, bead = ROLES[stage], plan[name]
             files, rule = {
@@ -1786,11 +1801,11 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
             }[stage]
             prompt = ' '.join(f"{row['prompt']} {row['context']}".split())
             pack = row['pack'] or {}
-            require(rule in prompt, f'the {role} of {name} was not told: {rule}')
+            require(rule in prompt, f"the {role} of {row['key']} was not told: {rule}")
             require(f'{RUN}/packs/{name}.{role}.json' in row['description'] and f'Work only in {RUN}/{step}.' in row['description'],
-                    f'the bead of the {role} names another pack or tree: {row["description"]}')
+                    f"the bead of {row['key']} names another pack or tree: {row['description']}")
             require((pack.get('bead_id'), pack.get('role'), pack.get('may_edit')) == (name, role, files),
-                    f'the pack of the {role} of {name}: {pack}')
+                    f"the pack of {row['key']} is for another bead, role or files: {pack}")
             for path in files:  # The directory the rule speaks of has this package at the seed.
                 directory = Path(path).parent
                 there = self.x('git', '-C', '/factory/pilot', 'grep', '-h', '^package ', base, '--', str(directory))
@@ -1798,71 +1813,84 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                         f'{path} is not in package {directory.name}: {there}')
             told = json.dumps([prompt, row['title'], row['description'], pack]).lower()
             require('catalog' not in told and 'package main' not in told,
-                    f'the {role} was told of Catalog or `package main`: {row}')
+                    f"{row['key']} was told of Catalog or `package main`: {row}")
             # `gc bd show` names the formula, which keeps its name for every program.
             require('catalog' not in row['shown'].lower().replace(f'catalog-batch-{len(plan)}', ''),
-                    f'the bead shows the {role} more of Catalog than the name of the formula: {row["shown"]}')
+                    f"the bead shows {row['key']} more of Catalog than the name of the formula: {row['shown']}")
 
     def stockroom_packs(self, base):
-        """Each launch's pack was rendered from the commit it started from, and shows what earlier beads declared there.
+        """Each launch's pack is what the host itself makes of the last accepted commit, and the worker read its bytes.
 
         Prints how long the slowest prepare took.
         """
-        expected, plan, tip = STOCKROOM_CASES[self.case], self.plan(), base
-        files, accepted, differs = {}, {}, set()
+        plan, tip, accepted, differs = self.plan(), base, {}, {}
 
+        @functools.lru_cache(maxsize=None)
         def at(commit, path):
-            """(blob, lines) of a file, as Git has them and not as the pack says."""
-            if (commit, path) not in files:
-                files[commit, path] = (self.x('git', '-C', '/factory/pilot', 'rev-parse', f'{commit}:{path}'),
-                                       self.x('git', '-C', '/factory/pilot', 'show', f'{commit}:{path}').split('\n'))
-            return files[commit, path]
+            """(blob, source) of a file. The judge takes only formatted Go, so the newline that x() cuts is the only one."""
+            return (self.x('git', '-C', '/factory/pilot', 'rev-parse', f'{commit}:{path}'),
+                    self.x('git', '-C', '/factory/pilot', 'show', f'{commit}:{path}') + '\n')
 
-        def named(item):
-            """The lines that the item names of its file at the tip, or None if the file has another blob there."""
-            first, last = map(int, item['lines'].split('-'))
-            blob, lines = at(tip, item['path'])
-            return '\n'.join(lines[first - 1:last]).strip() if item['blob'] == blob else None
+        def excerpt(path, symbol=''):
+            """What a pack must hold of a file at the tip: all of it, or the whole declaration of a symbol."""
+            blob, source = at(tip, path)
+            lines, first = source.splitlines(keepends=True), 1
+            last, symbols = len(lines), []
+            if symbol:
+                found = declaration(source, symbol)
+                first, last, symbols = found['first'], found['last'], found['symbols']
+            return {'path': path, 'symbol': ', '.join(symbols), 'lines': f'{first}-{last}', 'blob': blob,
+                    'text': ''.join(lines[first - 1:last])}
+
+        def interface(item):
+            """What a pack must show of a declaration that the bead consumes, as its producer's accepted commit has it."""
+            planned, = declarations(f"package planned\n\n{item['declaration']}\n")
+            symbol, = planned['symbols']
+            paths = [entry['path'] for entry in plan[item['from']]['files'] if any(
+                symbol in found['symbols'] for found in declarations(at(tip, entry['path'])[1]))]
+            require(len(paths) == 1, f"{symbol} of {item['from']} is declared in {paths} at {tip}")
+            path, = paths
+            place, text = declaration(at(tip, path)[1], symbol), declaration(at(accepted[item['from']], path)[1], symbol)['text']
+            shown = {'from': item['from'], 'package': item['package'], 'path': path, 'blob': at(tip, path)[0],
+                     'lines': f"{place['start']}-{place['end']}", 'declaration': text}
+            if text.split() != item['declaration'].split():
+                differs[item['declaration']] = text
+                shown['planned_declaration'] = item['declaration']
+            return shown
+
+        def in_order(excerpts):
+            return sorted(excerpts, key=lambda item: json.dumps(item, sort_keys=True))
 
         launches, received, verdicts = self.ledger('launch'), self.worker('received'), self.ledger('verdict')
-        require(len(launches) == len(received) == len(verdicts) > 0, 'not one pack and verdict for each launch')
+        keys = [[f"{row['bead']}/{row['stage']}/{row['iteration']}" for row in rows] for rows in (launches, verdicts)]
+        require(keys[0] == keys[1] == [row['key'] for row in received] and received,
+                f'not one pack and verdict for each launch: {keys}')
         for launch, row, verdict in zip(launches, received, verdicts):
-            key, stage = f"{launch['bead']}/{launch['stage']}/{launch['iteration']}", launch['stage']
-            bead, pack, kept = plan[launch['bead']], row['pack'], f"{RUN}/packs/{launch['pack_sha256']}.json"
-            require(row['key'] == key and (launch['parent'], pack['parent_commit']) == (tip, tip),
-                    f'the pack of {key} was not rendered from the last accepted commit {tip}: {launch} {pack["parent_commit"]}')
-            require(self.sha256(kept) == launch['pack_sha256'] and json.loads(self.x('cat', kept)) == pack,
-                    f'the worker of {key} did not read the pack that its launch recorded')
-            require(pack['excerpts'] and all(item['text'].strip() == named(item) for item in pack['excerpts']),
-                    f'the pack of {key} holds code that is not in {tip}: {pack["excerpts"]}')
-            if stage == 'green':
-                test, = bead['test_files']
-                require(at(tip, test) and (any((item['path'], item['symbol']) == (test, '') for item in pack['excerpts'])
-                                           or f'{test}: whole file' in pack['omitted']),
-                        f'the pack of {key} neither holds nor omits the accepted test')
+            key, bead, pack, digest = row['key'], plan[launch['bead']], row['pack'], launch['pack_sha256']
+            require((launch['parent'], pack['parent_commit']) == (tip, tip),
+                    f"the pack of {key} was not rendered from the last accepted commit {tip}: {launch} {pack['parent_commit']}")
+            require(row['pack_sha256'] == digest, f'the worker of {key} read other bytes than its launch recorded')
+            require(self.sha256(f'{RUN}/packs/{digest}.json') == digest, f'the copy of the pack of {key} was changed')
+            wanted = [excerpt(path) for path in bead['test_files'] if launch['stage'] == 'green']
+            wanted += [excerpt(read['path'], symbol) for read in bead['reads'] for symbol in read['symbols'] or ['']]
+            wanted = [item for number, item in enumerate(wanted) if item not in wanted[:number]]
+            require(in_order(pack['excerpts']) == in_order(wanted) and pack['omitted'] == [],
+                    f"the pack of {key} does not hold exactly the code its bead reads at {tip}, in full: omitted "
+                    f"{pack['omitted']}, {[(item['path'], item['symbol'], item['lines']) for item in pack['excerpts']]}")
             available = pack['interfaces']['available']
-            planned = [(item['from'], item['package'], item['declaration']) for item in bead['consumes']]
-            require([(item['from'], item['package']) for item in available] == [item[:2] for item in planned],
-                    f'the pack of {key} does not show each interface its bead consumes: {available}')
-            for item, (source, _package, declaration) in zip(available, planned):
-                # At the commit it starts from, and already in the commit that was accepted for the bead it names.
-                require(item['declaration'] in (named(item) or '')
-                        and item['declaration'] in '\n'.join(at(accepted[source], item['path'])[1]),
-                        f'the pack of {key} shows what {source} did not declare: {item}')
-                same = item['declaration'].split() == declaration.split()
-                require(item.get('planned_declaration') == (None if same else declaration),
-                        f'the pack of {key} does not say whether {source} declared what was planned: {item}')
-                differs |= set() if same else {declaration}
+            require(available == [interface(item) for item in bead['consumes']],
+                    f'the pack of {key} does not show exactly what earlier beads declared: {available}')
             if verdict['class'] == 'pass':
                 tip = verdict['commit']
-                if stage == 'green':
+                if launch['stage'] == 'green':
                     accepted[launch['bead']] = tip
-        require(sorted(differs) == expected.get('differs', []), f'other declarations than planned: {differs}')
-        times = {row['attempt']: (row['seconds'] - row['before_tree'], row['render']) for row in self.stage_log('launch')}
+        require(differs == STOCKROOM_CASES[self.case].get('differs', {}), f'the code differs from the plan elsewhere: {differs}')
+        times = {row['attempt']: (row['seconds'], row['before_tree'], row['render']) for row in self.stage_log('launch')}
         require(set(times) == {launch['attempt'] for launch in launches}, f'not one time for each launch: {times}')
-        slowest = max(times.values())
-        print(f'{self.case}: the slowest prepare took {slowest[0]:.1f} s, {slowest[1]:.1f} s of it for the pack', flush=True)
-        require(slowest[0] < PREPARE_SECONDS, f'prepare took over {PREPARE_SECONDS} s: {times}')
+        whole, before, render = max(times.values())
+        print(f'{self.case}: the slowest prepare took {whole:.1f} s, {before:.1f} s of it before the tree was made and '
+              f'{render:.1f} s for the pack', flush=True)
+        require(whole < PREPARE_SECONDS, f'a prepare took {PREPARE_SECONDS} s or more: {times}')
 
     def stockroom_retries(self, verdicts):
         """Each attempt's bead names its role's pack, and a second attempt's pack names the check the first failed."""
@@ -1920,6 +1948,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and len(self.worker('launch')) == len(verdicts) and not self.held(),
                 f'not one launch for each attempt: {launches}')
         self.stockroom_retries(verdicts)
+        self.stockroom_received(task['base'])
         self.stockroom_packs(task['base'])
         require(passes or not self.exists('B1/green') or verdicts[0][3] == 'pass', 'green ran without an accepted test')
 
@@ -1953,7 +1982,6 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
     def stockroom_passes(self, image):
         """The task through every real part, from its approval to the oracle, ending in the reference solution."""
         approval, receipt = self.stockroom_case(image)
-        self.stockroom_received(approval['launch']['base'])
         lineage = json.loads((Path(approval['directory']) / receipt['evidence'] / 'lineage.out').read_text())
         passed = [row for row in self.ledger('verdict') if row['class'] == 'pass']
         require([(row['bead'], row['stage'], row['commit'], row.get('commands')) for row in passed]

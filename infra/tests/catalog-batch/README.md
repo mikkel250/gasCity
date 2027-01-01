@@ -190,7 +190,13 @@ Run them with a Python that has [`infra/planner/requirements.txt`](../../planner
 
 **The solutions** come from [`reference_beads.py`](../stockroom/reference_beads.py), which splits each task's public reference by bead. `test_bead_judge.py` checks that the beads add up to the reference byte for byte. One file differs: D7's reference deletes `internal/cli/load.go`, and since no bead may delete a file, the rehearsal leaves its package clause. The tests are written from the plan's criteria and the spec.
 
-**Every case checks the context pack of every launch.** The pack names the last accepted commit as its parent, as the launch record does; its bytes have the recorded hash, and the worker read those bytes. Each excerpt is compared with that commit's file, and an implementer's pack holds the accepted test or names it as omitted. Each interface the bead consumes is shown as the earlier bead's accepted commit declares it, and the pack says where that differs from the plan. The case prints the slowest `prepare` and fails at 15 s, half of the guard's limit, not counting the wait for a claim.
+**Every case checks the context pack of every launch, retries included.** The host works out from the last accepted commit what the pack must hold, and the two must be equal:
+
+- **Commit and bytes:** the pack and the launch record name that commit as the parent. The scripted worker records the SHA-256 of the bytes it read, which must be the one in the launch record.
+- **Code:** exactly the files and declarations that the bead's `reads` name, each in full, and for an implementer the whole accepted test. Nothing may be omitted: no pack of these tasks is near the size limit.
+- **Interfaces:** each declaration the bead consumes, complete, as the earlier bead's accepted commit has it, with the planned form beside it where the two differ. D7's `Totals` is also written out in the case.
+
+[`declarations.go`](../stockroom/declarations.go) finds the declarations, apart from the planner's own parser. The case prints the time of the slowest `prepare` and fails at 15 s, half of the guard's limit. That is the whole `prepare`, so a wait for a dead session's claim would count too.
 
 In every case `collect` first refuses an end that the evidence doesn't show. A pass here says nothing about how a model would do: the tests and solutions were written on the host.
 
