@@ -1033,6 +1033,78 @@ class Pauses(Case):
         self.addCleanup(path.write_bytes, path.read_bytes())
         path.write_bytes(path.read_bytes() + b'\n# drift\n')
 
+    def test_cached_score_cannot_borrow_the_restored_checkout(self):
+        with patch.object(program.Loop, 'score', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        path = self.repo / 'infra/oracle/bench.py'
+        saved = path.read_bytes()
+        path.write_bytes(saved + b'\n# another scorer\n')
+        loop = program.Loop(self.state)
+        _, direct, _ = loop.benchmark('score', self.record()['run'])
+        path.write_bytes(saved)
+        self.assertEqual(direct['oracle'], 'ran')
+        self.settle('gates_passed', status=program.REFUSED, says='frozen input')
+        self.nothing_recorded()
+
+    def test_busy_resume_cannot_lose_detached_scorer_provenance(self):
+        with patch.object(program.Loop, 'score', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        oracle = self.home / 'oracle.py'
+        oracle.write_text(oracle.read_text().replace("result = state['oracle']", """
+(home / 'scoring').touch()
+while not (home / 'release').exists(): time.sleep(.02)
+result = state['oracle']"""))
+        path = self.repo / 'compose.yaml'
+        saved = path.read_bytes()
+        with subprocess.Popen([sys.executable, '-I', self.repo / 'infra/operator/benchmark-run', '--state',
+                               self.bench, 'score', self.record()['run']], start_new_session=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as scorer:
+            try:
+                deadline = time.monotonic() + 30
+                while not (self.home / 'scoring').exists():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                self.run_loop(program.PAUSED, says='another benchmark-run is using the state directory')
+                path.write_bytes(saved + b'\n# changed during scoring\n')
+            finally:
+                (self.home / 'release').touch()
+            out, errors = scorer.communicate(timeout=30)
+        path.write_bytes(saved)
+        self.assertEqual((scorer.returncode, out), (3, b''), errors)
+        self.settle('gates_passed', status=program.REFUSED, says='inputs')
+        self.nothing_recorded()
+
+    def test_reconcile_after_recorded_oracle_exclusion_only_finishes(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED, says='oracle answered infra')
+        sha = self.record()['oracle_infra_sha256']
+        with patch.object(program.Docker, 'stop', side_effect=Killed), self.assertRaises(Killed):
+            self.settle('infra', '--cause', 'oracle')
+        self.write(oracle='pass')
+        with patch.object(program.Loop, 'score', side_effect=AssertionError('scored after recording')):
+            self.expect(0, 'reconcile', self.state, '--reason', 'restart')
+        self.assertEqual(self.record()['oracle_infra_sha256'], sha)
+        self.assertTrue(self.record()['done'])
+        event, = self.events('run')
+        self.assertEqual(event['data'], {'reason': 'oracle', 'receipt_sha256': sha})
+
+    def test_interrupted_outage_decision_cannot_be_replaced(self):
+        with patch.object(program.Loop, 'wait', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        start, _ = self.workflow_times()
+        with patch.object(program.Loop, 'collect', side_effect=Killed), self.assertRaises(Killed):
+            self.outage(start + 10)
+        self.settle('gates_passed', status=program.REFUSED, says='decision')
+        self.outage(start + 20, status=program.REFUSED, says='decision')
+        self.settle('infra', '--cause', 'controller', status=program.REFUSED, says='decision')
+        self.expect(program.REFUSED, 'settle', self.state, '--end', 'infra', '--cause', 'docker',
+                    '--outage-started-at', program.utc(start + 10), '--reason', 'different', says='decision')
+        self.run_loop(program.REFUSED, says='decision')
+        self.nothing_recorded()
+        self.outage(start + 10)
+        event, = self.events('run')
+        self.assertEqual(event['data'], {'reason': 'docker', 'receipt_sha256': self.record()['receipt_sha256']})
+
     def test_collect_checks_frozen_inputs_when_resuming_audit(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
         self.run_loop(program.PAUSED, says='transcript audit')
