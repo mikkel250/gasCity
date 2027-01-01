@@ -785,7 +785,8 @@ class Pauses(Case):
         refuses('another end', record={**record, 'collected': 'blocked'})
         approval = self.bench / 'runs' / record['run'] / 'approval.json'
         receipt = approval.with_name('receipt.json')
-        true, real = json.loads(receipt.read_text()), approval.read_text()
+        original, real = receipt.read_bytes(), approval.read_text()
+        true = json.loads(original)
 
         def rewritten(says, **change):
             receipt.write_text(json.dumps({**true, **change}))
@@ -797,7 +798,7 @@ class Pauses(Case):
         rewritten('other tool versions',
                   files={**true['files'], 'approval.json': hashlib.sha256(approval.read_bytes()).hexdigest()})
         approval.write_text(real)
-        receipt.write_text(json.dumps(true))
+        receipt.write_bytes(original)
         for seen in ({'manifest': {'run_id': record['run']}}, {'receipt_sha256': record['receipt_sha256']}):
             with patch.object(loop, 'ledger', return_value={'events': [{'data': seen}]}):
                 refuses('already in the ledger')
