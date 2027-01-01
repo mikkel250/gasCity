@@ -287,6 +287,15 @@ def file_list(paths, root):
     return digest(''.join(lines).encode())
 
 
+def same_code(repo):
+    """What is hashed from `repo` must be what runs: this script and the analyzer modules that it imports."""
+    names = ['infra/operator/experiment-run',
+             *(f'infra/pilot-telemetry/{path.name}' for path in sorted((ROOT / 'infra/pilot-telemetry').glob('*.py')))]
+    for name in names:
+        require((repo / name).is_file() and (repo / name).read_bytes() == (ROOT / name).read_bytes(),
+                f'{name} of {repo} is not the one that runs; use the experiment-run of that checkout')
+
+
 def measure_host(root, units):
     tasks = sorted(unit['id'] for unit in units)
     listed = command('git', 'ls-files', '-z', '--', *HOST_PATHS, cwd=root, what='git ls-files')[1]
@@ -360,6 +369,7 @@ class Loop:
         self.repo = Path(self.config['repo'])
         self.docker = Docker(self.config['context'])
         self.bench = Path(self.config['benchmark_state'])
+        same_code(self.repo)
 
     # The experiment ledger, through experiment.py's own commands.
 
@@ -626,8 +636,10 @@ class Loop:
             if record['collected'] == 'gates_passed' and not record.get('scored'):
                 self.score(record)
             self.finish(record, {'status': 'ok'})
-        except Refuse as exc:
-            self.pause(record, str(exc))
+        except Pause:
+            raise
+        except Exception as exc:  # Whatever it is, a launched run that meets it waits for a person.
+            self.pause(record, str(exc) if isinstance(exc, Refuse) else repr(exc))
 
     def collect(self, record, end, reason=None):
         _, answer = self.benchmark('collect', record['run'], '--end', end, *(['--reason', reason] if reason else []))
@@ -751,12 +763,22 @@ class Loop:
         self.record(event, self.directory_of(record))
 
     def record(self, event, directory, observed=None):
-        """Back up the ledger, then let experiment.py decide whether the event may be in it."""
+        """Back up the ledger, then let experiment.py decide whether the event may be in it.
+
+        experiment.py voids the experiment when a frozen input differs, so a difference is refused here first.
+        """
+        measured = load(observed or directory / 'observed.json') | measure_host(self.repo, self.units())
+        try:
+            contract.check_fingerprint(self.registration(), measured)
+        except ValueError as exc:
+            raise Refuse(f'{exc}. Nothing was recorded; find out why before going on') from None
+        observed = directory / f'{event["event"]}.observed.json'
+        save(observed, measured)
         ledger = Path(self.config['ledger'])
         save(self.directory / 'ledger-backups' / f'{len(self.ledger()["events"]):03d}.json', ledger.read_bytes())
         save(directory / f'{event["event"]}.event.json', event)
         self.experiment('record', self.config['registration'], ledger, directory / f'{event["event"]}.event.json',
-                        '--observed', observed or directory / 'observed.json')
+                        '--observed', observed)
 
     # Blocks and the schedule
 
@@ -848,13 +870,11 @@ class Loop:
         return DONE
 
     def last_observed(self):
-        """The last factory's measurement, with everything on the host measured again."""
+        """The last factory's measurement, for an event that belongs to no factory."""
         found = [record for record in self.records().values() if (self.directory_of(record) / 'observed.json').exists()]
         require(found, 'no run was measured')
         latest = max(found, key=lambda record: record.get('launch_intent', ''))
-        observed = load(self.directory_of(latest) / 'observed.json') | measure_host(self.repo, self.units())
-        save(self.directory / 'observed.json', observed)
-        return self.directory / 'observed.json'
+        return self.directory_of(latest) / 'observed.json'
 
     def record_oracle(self, action):
         runs = [event['data']['manifest']['run_id'] for event in self.ledger()['events']
@@ -1120,6 +1140,7 @@ def units_of(repo):
 def measure(args):
     """Measure every frozen input in a running container: for a registration, and for observed.json."""
     repo, docker = args.repo.resolve(), Docker(args.context)
+    same_code(repo)
     units = load(args.units) if args.units else units_of(repo)
     observed = {**measure_host(repo, units), **measure_container(docker, args.container, {'A': 'cursor'})}
     if args.command == 'measure':

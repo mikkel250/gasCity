@@ -705,7 +705,7 @@ class Pauses(Case):
 
     def test_settle_audits_a_run_that_was_not_audited(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'WebSearch', 'input': {'q': 'x'}}])
-        with patch.object(program.Loop, 'wait', side_effect=program.Refuse('Docker hiccup')):
+        with patch.object(program.Loop, 'wait', side_effect=KeyError('hiccup')):
             self.run_loop(program.PAUSED, says='hiccup')
         self.settle('gates_passed', status=program.PAUSED, says='transcript audit')
         self.nothing_recorded()
@@ -925,6 +925,18 @@ class Refusals(Case):
     def test_a_changed_host_file(self):
         (self.repo / 'infra/oracle/bench.py').write_text((ROOT / 'infra/oracle/bench.py').read_text() + '\n# x\n')
         self.refused_before_launch('frozen input oracle_sha256 differs')
+
+    def test_nothing_is_recorded_once_a_frozen_host_file_changed(self):
+        self.run_loop(program.ATTEST)
+        recorded = self.events()
+        (self.repo / 'infra/oracle/bench.py').write_text((ROOT / 'infra/oracle/bench.py').read_text() + '\n# x\n')
+        self.expect(program.REFUSED, 'attest', self.state, says='Nothing was recorded')
+        self.assertEqual(self.events(), recorded)  # No drift event: that would void the experiment.
+
+    def test_the_script_of_another_checkout(self):
+        path = self.repo / 'infra/operator/experiment-run'
+        path.write_text(path.read_text() + '\n# x\n')
+        self.refused_before_launch('is not the one that runs')
 
     def test_an_unmeasurable_input(self):
         for change, says in (({'missing': ['skills/test-driven-development/SKILL.md']}, 'is not in the container'),
