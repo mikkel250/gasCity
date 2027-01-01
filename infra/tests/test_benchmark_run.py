@@ -874,6 +874,7 @@ class Collect(Case):
             self.refused('not settled', *self.RETRY, '--check-end')
         self.write(running=True, started_at='2026-12-30T10:00:00.6Z', snapshot='ok')
         self.assertTrue(self.passes(*self.RETRY, '--check-end')['fits'])
+        self.assertTrue(marker.exists())
         self.assertEqual(marker.read_bytes(), before)
         self.assertEqual(self.evidence().name, 'collect.1')
         self.passes(*self.RETRY)

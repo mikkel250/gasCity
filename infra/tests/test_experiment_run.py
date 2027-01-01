@@ -1126,6 +1126,7 @@ result = state['oracle']"""))
         loop.benchmark('score', self.record()['run'], '--reconcile', 'direct retry')
         self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='no infra receipt')
         self.assertNotIn('decision', self.record())
+        self.assertNotIn('oracle_disposition', self.record())
         self.nothing_recorded()
 
     def test_no_result_without_registered_inputs_enters_the_run_or_reveal(self):

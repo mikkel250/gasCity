@@ -136,6 +136,8 @@ The runner checks the proposed end with the collector before saving a decision. 
 
 Use the runner, not direct `benchmark-run` calls. A matching receipt or verdict can be recovered whoever produced it, but never by relabelling it with today's inputs. A busy benchmark may still be finishing a detached operation: wait for it, then repeat. Never edit state to adopt a result.
 
+**Retry limit:** after an interrupted retry, check that no `benchmark-run` process is left before giving another explanation. A detached child may not yet have acquired the lock that binds its permission to the outstanding refusals.
+
 **A `stop` can't be undone, and it hides the results:** the analyzer gives no pass rate and `score --ledger` shows no verdict. `infra/oracle/bench.py score --reveal dev` can still score the kept bundles. Report that as a diagnosis, not as E0's result.
 
 ## 7. Looking, auditing and recording
