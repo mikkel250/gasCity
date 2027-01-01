@@ -38,11 +38,11 @@ What `e0-v1` does with quota receipts, from runs of the real `experiment.py` wit
 | A `stop` event | `stopped`, **with no pass rate at all** |
 | Three runs dropped | `void` |
 
-- **Readings:** both pools come from Pi's `~/.pi/agent/provider-failover-state.json` (`primary` is Cursor's own pool, `secondary` the third-party one), and pay-as-you-go from `cursor-agent usage --json`, which gives one figure only. A reading older than 10 minutes is refused. **Untested:** whether Pi refreshes the file often enough through a long run. If it doesn't, the script stops before a run until someone refreshes it.
-- **Before a block:** neither pool reads 100. **Before every run:** both readable, both under their ceilings, and what is left of the block, plus one retry, ends before the reset at 5,400 seconds and 900 of overhead each.
-- **Caps:** the ledger holds one pool's cap (`cursor`, 40). The script enforces the third-party 10 itself. A run already started can pass a ceiling; nothing more starts.
+- **Readings:** both pools come from Pi's `~/.pi/agent/provider-failover-state.json` (`primary` is Cursor's own pool, `secondary` the third-party one), and pay-as-you-go from `cursor-agent usage --json`, which gives one figure only. Each block's snapshots carry both pools, and the ledger refuses the one-figure form. A reading older than 10 minutes is refused. **Untested:** whether Pi refreshes the file often enough through a long run. If it doesn't, the script stops before a run until someone refreshes it.
+- **Before every run:** both pools readable, neither reading 100, both under their ceilings, and what is left of the block, plus one retry, ends before the reset at 5,400 seconds and 900 of overhead each.
+- **Caps:** the registration names one per pool (`quota_caps`: `cursor:own` 40, `cursor:third_party` 10). The ledger counts both pools in every block, and stops further runs at either cap, or when either pool was reset, fell, read 100 or has no reading. Inside an open block, the script adds the block's use so far to the ledger's count. A run already started can pass a ceiling; nothing more starts. q and E1's size use Cursor's own pool only.
 - **Idle** is `true` only when a person attests it: `attest STATE --idle "TEXT"` at each block's end covers that block and the gap before it. A plain `attest` records `false`. So no other Cursor work, and reviews use `--skip grok`.
-- **Report:** `experiment-run report STATE` gives each pool's measured range when the readings are valid, and "not measured" otherwise. Use it in place of the analyzer's `observed_points`.
+- **Report:** `experiment-run report STATE` prints each pool's range as the ledger measured it, and "not measured" when a block has no usable reading or no quota event yet.
 
 ## 3. Order and volumes
 
@@ -80,6 +80,7 @@ infra/operator/experiment-run init STATE --registration E0-dev-composer --ledger
 ```
 
 - **Measured, never typed:** the profile (`arms.A`), image, `cursor-agent` version, prompts and gates inside the container (wall limit 5400 with the gates); the dev tasks, plans and units; the analyzer; and `oracle_sha256` over the Git files that collect, lineage, the oracle and this script run, `batch-stage`, the publisher code and the Compose files among them. A failed command, an empty answer or a missing file fails the measurement.
+- **Caps:** `template` writes `quota_caps` from `--own-cap` (default 40) and `--third-party-cap` (default 10).
 - `template` refuses a profile that doesn't pin a model, such as `auto-pilot-v1`.
 - `WORKTREE` is a detached worktree at the registration's merge commit, and it holds the script that runs. A later merge can't change the analyzer, oracle or tasks.
 - Each run's factory is measured again before its launch. A difference stops the script **without recording anything**, because a `record` with a changed hash voids E0 for good.

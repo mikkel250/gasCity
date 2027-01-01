@@ -405,7 +405,7 @@ class Case(unittest.TestCase):
         return ['init', self.state, '--login-volume', 'login-volume', '--context', 'test-context',
                 '--repo', self.repo, '--benchmark-state', self.bench, '--quota-file', self.quota, *more]
 
-    def template(self, out, status=0, says=''):
+    def template(self, out, status=0, says='', caps=()):
         """The template, from a container of its own that exists only for this."""
         self.write(projects={**self.read()['projects'], 'e0-measure': {'running': True, 'login': True, 'started': ''}})
         units = self.work / 'chosen.json'
@@ -413,7 +413,7 @@ class Case(unittest.TestCase):
         result = self.expect(status, 'template', '--container', hashlib.sha256(b'e0-measure').hexdigest(),
                              '--context', 'test-context', '--repo', self.repo, '--units', units, '--out', out,
                              '--id', 'E0-test', '--question', 'q', '--decision', 'd', '--task-set', 'dev-test',
-                             '--seed', 7, says=says)
+                             '--seed', 7, *caps, says=says)
         projects = self.read()['projects']
         projects.pop('e0-measure')
         self.write(projects=projects)
@@ -500,13 +500,18 @@ class CleanPath(Case):
     def test_a_reading_of_100_is_not_measured(self):
         self.register()
         self.run_loop(program.ATTEST)
-        path = self.state / 'quota/1/after.json'
+        self.expect(0, 'attest', self.state)
+        self.run_loop(program.ATTEST)
+        path = self.state / 'quota/2/after.json'
         reading = json.loads(path.read_text())
-        reading['ledger']['usedPercent'] = 100
+        reading['third_party']['usedPercent'] = 100
         path.write_text(json.dumps(reading))
+        # One block is not in the ledger yet, and then it is but unusable. Neither figure covers the window.
+        self.assertIn('third-party pool: not measured', self.expect(0, 'report', self.state))
+        self.expect(0, 'attest', self.state)
         report = self.expect(0, 'report', self.state)
-        self.assertIn("Cursor's own pool: not measured", report)
-        self.assertNotRegex(report, r"own pool: \d")
+        self.assertIn('third-party pool: not measured', report)
+        self.assertIn("Cursor's own pool: 6 to 10 points", report)
 
 
 class Interrupted(Case):
@@ -976,7 +981,7 @@ class Refusals(Case):
         self.write(used=[100, 1])
         self.refused_before_launch('the own pool reads 100%')
         self.write(used=[10, 100])
-        self.refused_before_launch('the third pool reads 100%')
+        self.refused_before_launch('the third_party pool reads 100%')
         self.write(used=[10, 1], pay_as_you_go='enabled')
         self.refused_before_launch('pay-as-you-go')
         self.write(pay_as_you_go='disabled')
@@ -985,10 +990,37 @@ class Refusals(Case):
         self.refused_before_launch('refresh it')
         self.quota.write_text(json.dumps({'usageByProvider': {}}))
         self.refused_before_launch('has no Cursor reading')
+        self.refresh = True
+        self.quota.write_text(json.dumps({'usageByProvider': {}}))
+        real = self.reading
+
+        def own_only(fetched):
+            real(fetched)
+            found = json.loads(self.quota.read_text())
+            del found['usageByProvider']['cursor']['secondary']
+            self.quota.write_text(json.dumps(found))
+
+        self.reading = own_only
+        self.refused_before_launch('no reading of the third_party pool')
 
     def test_the_third_party_ceiling(self):
         self.write(burn=[0, 10])
-        self.run_loop(program.REFUSED, says='the third pool used 10 points, and its ceiling is 10')
+        self.run_loop(program.REFUSED, says='the third_party pool used 10 points, and its ceiling is 10')
+        self.assertEqual(len(self.events('run')), 1)
+
+    def test_a_pool_that_fills_inside_a_block_stops_the_next_run(self):
+        # Two points used, far below the ceiling of 10, but the meter is full and shows no more.
+        self.write(burn=[0, 2], used=[10, 98])
+        self.run_loop(program.REFUSED, says='the third_party pool reads 100%')
+        self.assertEqual(len(self.events('run')), 1)
+
+    def test_a_ceiling_counts_the_closed_blocks_and_the_open_one(self):
+        # A block of four uses 6 points of the third-party pool: neither block alone reaches 10.
+        self.write(burn=[0, 1.5])
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.run_loop(program.REFUSED, says='the third_party pool used 10.5 points')
+        self.assertEqual(len(self.events('run')), 7)
 
     def test_the_validator_and_the_profile_file_must_agree(self):
         self.write(validated='0' * 64)
@@ -1030,6 +1062,13 @@ class Refusals(Case):
         self.write(burn=[40, 0], used=[10, 1])
         self.run_loop(program.REFUSED, says='the own pool used 40 points')
         self.assertEqual(len(self.events('run')), 1)
+
+    def test_the_template_takes_a_cap_per_pool(self):
+        registered = json.loads((self.repo / 'docs/experiments/E0-test.json').read_text())
+        self.assertEqual(registered['quota_caps'], {'cursor:own': 40, 'cursor:third_party': 10})
+        out = self.work / 'caps.json'
+        self.template(out, caps=('--own-cap', 30, '--third-party-cap', 5))
+        self.assertEqual(json.loads(out.read_text())['quota_caps'], {'cursor:own': 30, 'cursor:third_party': 5})
 
     def test_a_profile_that_pins_no_model(self):
         self.use_profile('auto-pilot-v1')
@@ -1106,24 +1145,15 @@ class Units(unittest.TestCase):
                 loop.docker = unittest.mock.Mock(inside=unittest.mock.Mock(side_effect=answers))
                 self.assertEqual(loop.guard_trouble('c') is None, clear)
 
-    def test_points_of_a_pool_across_blocks(self):
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    def test_points_of_a_pool_in_the_open_block_and_before(self):
+        def reading(used, reset='2027-01-06T00:00:00Z'):
+            return {'own': {'usedPercent': used, 'resetsAt': reset}}
 
-        def reading(own, reset='2027-01-06T00:00:00Z'):
-            return {'ledger': {'captured_at': '2027-01-02T00:00:00.000Z', 'usedPercent': own, 'resetsAt': reset,
-                               'payAsYouGo': {'mode': 'disabled'}},
-                    'third': {'usedPercent': 1, 'resetsAt': reset}}
-
-        program.save(directory / 'quota/1/before.json', reading(10))
-        program.save(directory / 'quota/1/after.json', reading(17))
-        self.assertEqual(program.used_points(directory, 'own', reading(99), '2'), 7)
-        program.save(directory / 'quota/2/before.json', reading(17))
-        self.assertEqual(program.used_points(directory, 'own', reading(20), '2'), 10)
+        self.assertEqual(program.used_points(0, 'cursor:own', reading(10), reading(17)), 7)
+        self.assertEqual(program.used_points(7.0, 'cursor:own', reading(17), reading(20)), 10)
         for current, says in ((reading(16), 'fell'), (reading(20, '2027-02-06T00:00:00Z'), 'was reset')):
             with self.assertRaisesRegex(program.Refuse, says):
-                program.used_points(directory, 'own', current, '2')
-        with self.assertRaisesRegex(program.Refuse, 'no closing quota reading'):
-            program.used_points(directory, 'own', reading(20), '3')
+                program.used_points(7, 'cursor:own', reading(17), current)
 
 
 class Audit(unittest.TestCase):

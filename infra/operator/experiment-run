@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,7 +45,6 @@ WALL_LIMIT = 5400  # Seconds between the workflow's own creation and closure. Mo
 OVERHEAD = 900  # Setup, collect, audit and oracle of one run, for the worst case of a block.
 CANCEL_MARGIN = 60  # A workflow is cancelled only this far past the limit.
 READING_AGE = 600  # Seconds for which a quota reading still counts.
-THIRD_PARTY_CAP = 10  # Points. The ledger holds one pool's cap, so this one is enforced here.
 PREFIX = 'gascity-e0-'
 FACTORY = '/opt/factory'
 PILOT_BATCH = ('python3', '-I', f'{FACTORY}/pilot-workflow/pilot-batch')
@@ -183,7 +183,7 @@ def quota_reading(config, now):
     require(-60 <= now - fetched <= READING_AGE,
             f'the Cursor reading is from {utc(fetched)}; refresh it (/multi-account accounts refresh in Pi)')
     pools = {}
-    for name, key in (('own', 'primary'), ('third', 'secondary')):
+    for name, key in (('own', 'primary'), ('third_party', 'secondary')):
         pool = found.get(key)
         require(isinstance(pool, dict) and batch.is_percent(pool.get('usedPercent'))
                 and type(pool.get('resetAt')) in (int, float), f'no reading of the {name} pool')
@@ -192,38 +192,24 @@ def quota_reading(config, now):
     usage = batch.parse_json(output)
     require(isinstance(usage, dict) and usage.get('payAsYouGo', {}).get('mode') == 'disabled',
             'pay-as-you-go must be disabled')
-    snapshot = {'captured_at': utc(fetched), **pools['own'], 'payAsYouGo': {'mode': 'disabled'}}
-    batch.validate_snapshot(snapshot)
-    return {'ledger': snapshot, 'third': pools['third'], 'fetched_at': utc(fetched)}
+    snapshot = {'provider': 'cursor', 'captured_at': utc(fetched), 'payAsYouGo': {'mode': 'disabled'}, **pools}
+    contract.ledger_snapshot(snapshot)
+    return snapshot
 
 
 def saved_reading(path):
     reading = load(path)
-    batch.validate_snapshot(reading.get('ledger'))
-    third = reading.get('third')
-    require(isinstance(third, dict) and batch.is_percent(third.get('usedPercent'))
-            and isinstance(third.get('resetsAt'), str), f'{path} has no third-party reading')
+    contract.ledger_snapshot(reading)
     return reading
 
 
-def pool_of(reading, name):
-    return reading['ledger'] if name == 'own' else reading['third']
-
-
-def used_points(directory, name, current, block):
-    """Points of one pool used in the closed blocks and in the open one so far."""
-    total = 0
-    for before_path in sorted(directory.glob('quota/*/before.json')):
-        number = before_path.parent.name
-        before = saved_reading(before_path)
-        after_path = before_path.with_name('after.json')
-        after = current if number == block else saved_reading(after_path) if after_path.exists() else None
-        require(after is not None, f'block {number} has no closing quota reading')
-        old, new = pool_of(before, name), pool_of(after, name)
-        require(old['resetsAt'] == new['resetsAt'], f'the {name} pool was reset inside block {number}')
-        require(new['usedPercent'] >= old['usedPercent'], f'usage of the {name} pool fell in block {number}')
-        total += new['usedPercent'] - old['usedPercent']
-    return total
+def used_points(closed, pool, before, current):
+    """Points of one pool so far: what the ledger counts for the closed blocks, and what the open block used."""
+    name = pool.partition(':')[2]
+    old, new = before[name], current[name]
+    require(old['resetsAt'] == new['resetsAt'], f'the {name} pool was reset inside the open block')
+    require(new['usedPercent'] >= old['usedPercent'], f'usage of the {name} pool fell in the open block')
+    return Decimal(str(closed)) + Decimal(str(new['usedPercent'])) - Decimal(str(old['usedPercent']))
 
 
 # Docker
@@ -495,7 +481,7 @@ class Loop:
             profile = json.loads(self.docker.inside(container, 'cat', f'{FACTORY}/profiles/active.json',
                                                     what='the profile')[1])['name']
             units = [{'id': task} for task in self.config['tasks']]
-            observed = {**measure_host(self.repo, units), **measure_container(self.docker, container, {'A': 'cursor'})}
+            observed = {**measure_host(self.repo, units), **measure_container(self.docker, container, {'A': 'cursor:own'})}
         save(directory / 'observed.json', observed)
         self.keep(record, profile=profile,
                   gas_city=self.docker.inside(container, 'gc', 'version', what='gc version')[1].decode().strip())
@@ -787,31 +773,35 @@ class Loop:
     def block_directory(self, block):
         return self.directory / 'quota' / str(block)
 
-    def check_quota(self, action):
-        """Before a run: both pools readable and under their ceilings, and time for the rest of the block."""
+    def check_quota(self, action, used):
+        """Before a run: both pools readable and under their ceilings, and time for the rest of the block.
+
+        `used` is what the ledger counts against each cap so far; it knows nothing of the open block.
+        """
         block = str(action['block'])
         directory = self.block_directory(block)
         reading = quota_reading(self.config, self.now())
         reg = self.registration()
         opening = not (directory / 'before.json').exists()
-        if opening:
-            for name in ('own', 'third'):
-                require(pool_of(reading, name)['usedPercent'] < 100,
-                        f'the {name} pool reads 100%, so a block could not be measured')
+        for name in ('own', 'third_party'):
+            require(reading[name]['usedPercent'] < 100,
+                    f'the {name} pool reads 100%, so a block could not be measured')
         # The runs of this block that are still to do, and one full retry.
         finished = {record['slot'] for record in self.records().values()
                     if record.get('block') == action['block'] and record.get('done')} - {action['number']}
         slots = contract.schedule(reg, self.units(), extended=False)
         left = sum(1 for slot in slots if slot.block == action['block']) - len(finished)
         worst = (left + 1) * (WALL_LIMIT + OVERHEAD)
-        reset = min(moment(pool_of(reading, name)['resetsAt']) for name in ('own', 'third'))
+        reset = min(moment(reading[name]['resetsAt']) for name in ('own', 'third_party'))
         require(self.now() + worst < reset,
                 f'block {block} could take {worst} more seconds and the reset is at {utc(reset)}; start it after that')
         if opening:
             save(directory / 'before.json', reading)
-        for name, cap in (('own', reg['quota_cap_points']), ('third', THIRD_PARTY_CAP)):
-            used = used_points(self.directory, name, reading, block)
-            require(used < cap, f'the {name} pool used {used} points, and its ceiling is {cap}')
+        before = saved_reading(directory / 'before.json')
+        for pool, cap in reg['quota_caps'].items():
+            spent = used_points(used.get(pool, 0), pool, before, reading)
+            require(spent < Decimal(str(cap)),
+                    f'the {pool.partition(":")[2]} pool used {spent} points, and its ceiling is {cap}')
 
     def next_action(self):
         """The due action of the ledger, or of a rehearsal's task list."""
@@ -830,7 +820,7 @@ class Loop:
             reading = quota_reading(self.config, self.now())
             ended = [moment(record['done']) for record in self.records().values()
                      if record.get('block') == action['block'] and record.get('done')]
-            require(not ended or moment(reading['fetched_at']) >= max(ended) - 1,
+            require(not ended or moment(reading['captured_at']) >= max(ended) - 1,
                     'the quota reading is older than the block\'s last run; refresh it and repeat')
             save(directory / 'after.json', reading)
         say(f'block {action["block"]} is over. Say whether the account had no other use during it and in the gap '
@@ -856,7 +846,7 @@ class Loop:
             record = self.record_for(action['number'], action['retry'], action['unit'], action['block'])
             require(not record.get('done'), f'{record["key"]} is done, and the ledger asks for it again')
             if self.registered:
-                self.check_quota(action)
+                self.check_quota(action, report['quota_used'])
             self.run_slot(record)
 
     def attest(self, idle):
@@ -865,8 +855,8 @@ class Loop:
         directory = self.block_directory(action['block'])
         before, after = saved_reading(directory / 'before.json'), saved_reading(directory / 'after.json')
         save(directory / 'attestation.json', {'idle': bool(idle), 'text': idle, 'at': utc(self.now())})
-        event = {'event': 'quota', 'block': action['block'], 'arm': action['arm'], 'before': before['ledger'],
-                 'after': after['ledger'], 'idle': bool(idle)}
+        event = {'event': 'quota', 'block': action['block'], 'arm': action['arm'], 'before': before,
+                 'after': after, 'idle': bool(idle)}
         self.record(event, directory, observed=self.last_observed())
         say(f'block {action["block"]} recorded with idle {str(bool(idle)).lower()}')
         return DONE
@@ -994,24 +984,15 @@ class Loop:
         return DONE
 
     def report(self):
-        """What the quota readings measured, per pool: the range, or that it was not measured."""
+        """What the ledger measured of each pool: the range, or that it was not measured."""
         blocks = sorted(self.directory.glob('quota/*/before.json'))
-        for name, label in (('own', 'Cursor\'s own pool'), ('third', 'third-party pool')):
-            low = high = 0
-            measured = bool(blocks)
-            for path in blocks:
-                if not path.with_name('after.json').exists():
-                    measured = False
-                    break
-                old = pool_of(saved_reading(path), name)
-                new = pool_of(saved_reading(path.with_name('after.json')), name)
-                if (old['resetsAt'] != new['resetsAt'] or new['usedPercent'] < old['usedPercent']
-                        or max(old['usedPercent'], new['usedPercent']) >= 100):
-                    measured = False
-                    break
-                points = new['usedPercent'] - old['usedPercent']
-                low, high = low + max(0, points - 1), high + points + 1
-            say(f'{label}: ' + (f'{low:g} to {high:g} points' if measured else 'not measured'))
+        report = self.analyze() if blocks else None
+        # A block that isn't in the ledger yet leaves the whole figure open.
+        recorded = report is not None and len(report['quota_by_block']) == len(blocks)
+        for pool, label in (('cursor:own', 'Cursor\'s own pool'), ('cursor:third_party', 'third-party pool')):
+            total = report['quota_by_pool'][pool] if recorded else None
+            say(f'{label}: ' + (f'{total["range"][0]:g} to {total["range"][1]:g} points'
+                                if total and not total['unavailable_blocks'] else 'not measured'))
         attested = [load(path.with_name('attestation.json'))['idle'] for path in blocks
                     if path.with_name('attestation.json').exists()]
         if len(attested) != len(blocks) or not all(attested):
@@ -1154,7 +1135,7 @@ def measure(args):
     repo, docker = args.repo.resolve(), Docker(args.context)
     same_code(repo)
     units = load(args.units) if args.units else units_of(repo)
-    observed = {**measure_host(repo, units), **measure_container(docker, args.container, {'A': 'cursor'})}
+    observed = {**measure_host(repo, units), **measure_container(docker, args.container, {'A': 'cursor:own'})}
     if args.command == 'measure':
         if args.out:
             save(args.out, observed)
@@ -1169,7 +1150,8 @@ def measure(args):
         'variable': 'none', 'pools': observed['pools'],
         'task_set': {'name': args.task_set, 'sha256': observed['task_set_sha256'], 'tasks': scored},
         'plans_sha256': observed['plans_sha256'], 'runs_per_arm': 2, 'order_seed': args.seed, 'primary': 'task_success',
-        'rule_id': 'e0-v1', 'quota_cap_points': args.cap, 'exclusions': 'infra-v1', 'extension': 'none',
+        'rule_id': 'e0-v1',
+        'quota_caps': {'cursor:own': args.own_cap, 'cursor:third_party': args.third_party_cap}, 'exclusions': 'infra-v1', 'extension': 'none',
         'freeze': {key: observed[key] for key in (*contract.FREEZE_HASHES, 'analyzer_sha256', 'units_sha256',
                                                   'cursor_agent_version')}}
     contract.validate_registration(registration)
@@ -1223,7 +1205,8 @@ def parser():
     for name in ('--id', '--question', '--decision', '--task-set'):
         sub.add_argument(name, required=True)
     sub.add_argument('--seed', type=int, required=True)
-    sub.add_argument('--cap', type=int, default=40)
+    sub.add_argument('--own-cap', type=int, default=40)
+    sub.add_argument('--third-party-cap', type=int, default=10)
     return main_parser
 
 
