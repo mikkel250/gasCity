@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stand-in for the oracle sandbox until infra/oracle/bench.py exists. Runs nothing.
+"""Stand-in for the oracle sandbox (infra/oracle/bench.py repro). Runs nothing.
 
 Usage: fake-sandbox match|differ|silent|fail. It answers every case on stdin
 with its argument, leaves the last case out (silent), or exits 3 (fail).

@@ -3,7 +3,7 @@
 Run with `python3 -m unittest infra/tests/test_benchmark_isolation.py`. No Docker and no network.
 
 The private files of a task package are suite.json, reference.patch, seed.patch, wrong/ and task.json (it records
-D10's conflict). The check fails when:
+D10's conflict). Those of a review corpus package are in its answer-key/. The check fails when:
 
 - an ignore file used with the repository root as build context lets one of them through;
 - a Compose file names a build context inside benchmark/, above the repository, or one that cannot be resolved;
@@ -21,12 +21,15 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PRIVATE_NAMES = ('suite.json', 'reference.patch', 'seed.patch', 'task.json')
-PRIVATE_DIR = 'wrong'
+PRIVATE_DIRS = ('wrong', 'answer-key')
 # Paths that must stay out even before a task with that file exists.
 PROBES = tuple(
     f'benchmark/{group}/T0/{name}'
     for group in ('dev', 'heldout')
-    for name in (*PRIVATE_NAMES, f'{PRIVATE_DIR}/any.patch'))
+    for name in (*PRIVATE_NAMES, 'wrong/any.patch')) + tuple(
+    f'benchmark/{group}/T0/answer-key/{name}'
+    for group in ('review-dev', 'review-heldout')
+    for name in ('answer.json', 'suite.json', 'clean.patch', 'wrong.patch'))
 SKIPPED_DIRS = {'.git', 'node_modules', '.venv', '__pycache__'}
 CONTAINER_FILE = re.compile(r'(?:.*\.)?(?:Dockerfile|Containerfile)(?:\..*)?')
 COMPOSE_FILE = re.compile(r'(?:.*[.-])?compose(?:[.-].*)?\.ya?ml')
@@ -36,7 +39,7 @@ COMPOSE_BLOCK_KEY = re.compile(r"""(?:[A-Za-z_][\w-]*|'[^']+'|"[^"]+"):(?:\s|$)"
 def is_private(path):
     """Reports whether a repository-relative path is a benchmark answer file."""
     parts = PurePosixPath(path).parts
-    return parts[:1] == ('benchmark',) and (parts[-1] in PRIVATE_NAMES or PRIVATE_DIR in parts[1:-1])
+    return parts[:1] == ('benchmark',) and (parts[-1] in PRIVATE_NAMES or any(name in parts[1:-1] for name in PRIVATE_DIRS))
 
 
 def checkout_files(root):
@@ -256,10 +259,12 @@ class BenchmarkIsolation(unittest.TestCase):
     def test_the_repository_has_answer_files_to_protect(self):
         private = [path for path in checkout_files(ROOT) if is_private(path)]
         for wanted in ('benchmark/dev/D1/suite.json', 'benchmark/dev/D1/reference.patch',
-                       'benchmark/dev/D5/seed.patch', 'benchmark/dev/D10/task.json'):
+                       'benchmark/dev/D5/seed.patch', 'benchmark/dev/D10/task.json',
+                       'benchmark/review-dev/C01/answer-key/answer.json', 'benchmark/review-dev/C05/answer-key/wrong.patch'):
             self.assertIn(wanted, private)
         self.assertTrue(any('/wrong/' in path for path in private))
         self.assertFalse(is_private('benchmark/dev/D1/spec.md'))
+        self.assertFalse(is_private('benchmark/review-dev/C01/candidate.patch'))
         self.assertFalse(is_private('benchmark/stockroom/main.go'))
         self.assertFalse(is_private('infra/wrong/suite.json'))
 
@@ -276,14 +281,16 @@ class PlantedLeaks(unittest.TestCase):
     def test_ignore_files_that_admit_an_answer_file(self):
         for text in ('', 'docs/\n', '**\n!benchmark/\n', '**\n!benchmark/dev/*/suite.json\n', '**\n!**/*.patch\n',
                      '**\n!benchmark/dev/\n', '*\n!*/dev/T0/wrong\n', '**\n!benchmark/**/task.json\n',
-                     'benchmark/\n!benchmark/heldout\n', '# **\nbenchmark/dev/D?/\n'):
+                     '**\n!benchmark/review-dev/\n', '**\n!benchmark/review-dev/*/answer-key/clean.patch\n',
+                     '**\n!benchmark/**/answer.json\n', 'benchmark/\n!benchmark/heldout\n', '# **\nbenchmark/dev/D?/\n'):
             with self.subTest(text=text):
                 self.assertTrue(admitted_by_ignore(text, PROBES))
 
     def test_ignore_files_that_admit_none(self):
         for text in ('**\n', '*\n', 'benchmark\n', '/benchmark/\n',
                      '**\n!benchmark/stockroom/\n!benchmark/dev/*/spec.md\n',
-                     '**\n!benchmark/\nbenchmark/dev\nbenchmark/heldout\n', '!benchmark/\n**/benchmark/**\n'):
+                     '**\n!benchmark/review-dev/*/spec.md\n',
+                     '**\n!benchmark/\nbenchmark/dev\nbenchmark/heldout\nbenchmark/review-*\n', '!benchmark/\n**/benchmark/**\n'):
             with self.subTest(text=text):
                 self.assertEqual(admitted_by_ignore(text, PROBES), [])
 

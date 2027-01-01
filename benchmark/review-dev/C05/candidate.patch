@@ -1,0 +1,177 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..070762f5b5adcc9ed7df12c1e4106ba5fc16c4a28f8f224587cec739c8e7b3b8 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -11,6 +11,9 @@ import (
+ // commandNames is the list the help command prints.
+ var commandNames = []string{"check", "balance", "history", "find", "report", "help"}
+ 
++// maxLast is the largest count that find --last takes.
++const maxLast = 1000000
++
+ // command is a parsed command line.
+ type command struct {
+ 	name      string
+@@ -18,6 +21,7 @@ type command struct {
+ 	warehouse string      // optional filter for balance
+ 	query     query.Query // find
+ 	count     bool        // find --count
++	last      int         // find: most events to keep, 0 for all
+ 	format    string      // report
+ }
+ 
+@@ -113,12 +117,31 @@ func parseHistory(cmd *command, args []string) error {
+ 	return nil
+ }
+ 
+-// parseFind accepts --count only as the first argument. Everything after it
+-// is the query, joined with single spaces.
++// parseFind accepts --count and --last N before the query. Everything after
++// them is the query, joined with single spaces.
+ func parseFind(cmd *command, args []string) error {
+-	if len(args) > 0 && args[0] == "--count" {
+-		cmd.count = true
+-		args = args[1:]
++	var seen flags
++options:
++	for len(args) > 0 {
++		switch {
++		case args[0] == "--count" && !cmd.count:
++			cmd.count = true
++			args = args[1:]
++		case args[0] == "--last":
++			at := 0
++			value, err := seen.value(args, &at, "a count")
++			if err != nil {
++				return err
++			}
++			n, ok := event.ParseCount(value)
++			if !ok || n > maxLast {
++				return fmt.Errorf("bad count %q", value)
++			}
++			cmd.last = int(n)
++			args = args[2:]
++		default:
++			break options
++		}
+ 	}
+ 	if len(args) == 0 {
+ 		return fmt.Errorf("find needs a query")
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..9a7ccb0f995ef9ec06158f5d8d27eb081e7f9ca1dfe5a05b2dbd8a1f37570c04 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -78,6 +78,9 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 		render.History(out, entries)
+ 	case "find":
+ 		matches := query.Find(log.ledger.Applied(), cmd.query)
++		if cmd.last > 0 {
++			matches = query.Last(matches, cmd.last)
++		}
+ 		if cmd.count {
+ 			fmt.Fprintln(out, len(matches))
+ 		} else {
+diff --git a/internal/cli/last_test.go b/internal/cli/last_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..9cd62e901a6f44b3855f50922e48dad97979701a01a2b6327412cb9d6cfff08f
+--- /dev/null
++++ b/internal/cli/last_test.go
+@@ -0,0 +1,60 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestFindLast(t *testing.T) {
++	tests := []struct {
++		args  string
++		lines int
++	}{
++		{"find --last 1 sku=AB-123", 1},
++		{"find --last 2 sku=AB-123", 2},
++		{"find --last 3 sku=AB-123", 3},
++		{"find --last 1000000 sku=AB-123", 3},
++		{"find --last 2 kind=ADJUST", 0},
++	}
++	for _, tt := range tests {
++		stdout, stderr, status := run(sample, strings.Fields(tt.args)...)
++		if stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q", tt.args, status, stderr)
++		}
++		if got := strings.Count(stdout, "\n"); got != tt.lines {
++			t.Errorf("%s: printed %d lines, want %d:\n%s", tt.args, got, tt.lines, stdout)
++		}
++	}
++}
++
++func TestFindLastWithCount(t *testing.T) {
++	for args, want := range map[string]string{
++		"find --last 2 --count sku=AB-123": "2\n",
++		"find --count --last 2 sku=AB-123": "2\n",
++		"find --count --last 9 sku=AB-123": "3\n",
++		"find --count sku=AB-123":          "3\n",
++	} {
++		if stdout, stderr, status := run(sample, strings.Fields(args)...); stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", args, status, stdout, stderr, want)
++		}
++	}
++}
++
++func TestFindLastUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"find --last":                      "--last needs a count",
++		"find --last 0 kind=RECV":          `bad count "0"`,
++		"find --last 1000001 kind=RECV":    `bad count "1000001"`,
++		"find --last kind=RECV":            `bad count "kind=RECV"`,
++		"find --last 2 --last 3 kind=RECV": `duplicate flag "--last"`,
++		"find --last 2":                    "find needs a query",
++		"find kind=RECV --last 2":          `query: bad term "--last"`,
++		"find --count --count kind=RECV":   `query: bad term "--count"`,
++		"report --format text --last 2":    `unknown argument "--last"`,
++	} {
++		stdout, stderr, status := run(sample, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}
+diff --git a/internal/query/find.go b/internal/query/find.go
+index a19db31d3b7e7d729f7d69438ee6c44dc60ebcce33b9c5ebec23093657af5479..8dda07c590473427cf391e843d0f9c5d6380c7e8ae4313ac754840faf0d053b2 100644
+--- a/internal/query/find.go
++++ b/internal/query/find.go
+@@ -149,3 +149,12 @@ func Find(events []event.Event, q Query) []event.Event {
+ 	}
+ 	return matches
+ }
++
++// Last returns the last n events, still in log order, or all of them if there
++// are fewer.
++func Last(events []event.Event, n int) []event.Event {
++	if len(events) <= n {
++		return events
++	}
++	return events[len(events)-n:]
++}
+diff --git a/internal/query/last_test.go b/internal/query/last_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..7fb60a9f65dd05bb2d14b7d356a89923029f4e2a6969fb25fe9d353aa9ed73cb
+--- /dev/null
++++ b/internal/query/last_test.go
+@@ -0,0 +1,15 @@
++package query
++
++import "testing"
++
++func TestLast(t *testing.T) {
++	events := sampleLedger(t).Applied()
++	for _, tt := range []struct{ n, want int }{{1, 1}, {3, 3}, {7, 7}, {8, 8}, {100, 8}} {
++		if got := Last(events, tt.n); len(got) != tt.want {
++			t.Errorf("Last(%d) kept %d events, want %d", tt.n, len(got), tt.want)
++		}
++	}
++	if got := Last(nil, 3); len(got) != 0 {
++		t.Errorf("Last of no events = %v", got)
++	}
++}

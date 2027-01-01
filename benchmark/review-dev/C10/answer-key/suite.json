@@ -1,0 +1,167 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "accepted",
+   "requirements": [
+    "R1",
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 35 0 35\nAB-123 W2 10 0 10\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-allowed",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z ADJUST AB-123 +1 W1 lot=L7\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=1\n",
+   "stderr": "line 1: attribute \"lot\" not allowed for ADJUST\n"
+  },
+  {
+   "id": "form",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1 W1 lot=ABCDEF1234567\n2026-03-01T10:00:00Z RECV AB-123 1 W1 lot=a\n2026-03-01T10:00:00Z RECV AB-123 1 W1 lot=ABCDEF123456\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=2\n",
+   "stderr": "line 1: bad lot \"ABCDEF1234567\"\nline 2: bad lot \"a\"\n"
+  },
+  {
+   "id": "repeated",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 1 W1 lot=A lot=b\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=1\n",
+   "stderr": "line 1: duplicate attribute \"lot\"\n"
+  },
+  {
+   "id": "ship-unknown",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n2026-03-01T13:00:00Z SHIP AB-123 99 W1 lot=L9\n",
+   "exit": 1,
+   "stdout": "applied=4 diagnostics=1\n",
+   "stderr": "line 5: unknown lot \"L9\" for AB-123\n"
+  },
+  {
+   "id": "ship-rejected-receipt",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n2026-03-01T10:00:01Z RECV AB-123 1 W1 lot=L1\n2026-03-01T10:00:02Z SHIP AB-123 1 W1 lot=L1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=2\n",
+   "stderr": "line 2: on-hand overflow for AB-123 at W1\nline 3: unknown lot \"L1\" for AB-123\n"
+  },
+  {
+   "id": "move-unknown",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n2026-03-01T13:00:00Z MOVE AB-123 1 W1>W2 lot=L9\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 35 0 35\nAB-123 W2 10 0 10\n",
+   "stderr": "line 5: unknown lot \"L9\" for AB-123\n"
+  },
+  {
+   "id": "move-unknown-first",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV CD-456 1 W1 lot=L7\n2026-03-01T10:00:01Z MOVE AB-123 1 W1>W2 lot=L7\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=1\n",
+   "stderr": "line 2: unknown lot \"L7\" for AB-123\n"
+  },
+  {
+   "id": "find",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "lot=L7",
+    "kind=SHIP"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-contains",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "lot~8"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-operator",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "lot>L7"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: operator \">\" not allowed for lot\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "report",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7\n2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A\n2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=10 shipped=5 adjusted=0 moved=15\n2026-03-01 AB-123 received=40 shipped=0 adjusted=0 moved=0 ref=po-7\n",
+   "stderr": ""
+  }
+ ]
+}

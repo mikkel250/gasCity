@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C06",
+ "kind": "defect",
+ "category": "incomplete-rollback",
+ "requirement": "R4",
+ "proof": "overflow-balance",
+ "planted": [
+  {
+   "path": "internal/ledger/ledger.go",
+   "first": 200,
+   "last": 201
+  }
+ ]
+}

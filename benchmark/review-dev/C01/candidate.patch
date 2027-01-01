@@ -1,0 +1,213 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..013f978642ac86c3e447ce5f5aa1d4a5d734192da8066a157159e1c56246d3f1 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -16,6 +16,7 @@ type command struct {
+ 	name      string
+ 	sku       string      // history; optional filter for balance
+ 	warehouse string      // optional filter for balance
++	holds     bool        // balance --holds
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
+@@ -95,6 +96,11 @@ func parseBalance(cmd *command, args []string) error {
+ 				return fmt.Errorf("bad warehouse %q", value)
+ 			}
+ 			cmd.warehouse = value
++		case "--holds":
++			if cmd.holds {
++				return fmt.Errorf("duplicate flag %q", args[i])
++			}
++			cmd.holds = true
+ 		default:
+ 			return fmt.Errorf("unknown argument %q", args[i])
+ 		}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..057bc0454f5f530f94f7a1d4bcf225f78228634a03af90d5bbac5e1adda82666 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -66,7 +66,11 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	case "check":
+ 		render.Check(out, len(log.ledger.Applied()), log.diagnostics())
+ 	case "balance":
+-		render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		if cmd.holds {
++			render.Holds(out, filterHolds(log.ledger.OpenHolds(), cmd.sku, cmd.warehouse))
++		} else {
++			render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		}
+ 	case "history":
+ 		entries := query.History(log.ledger.Journal(), cmd.sku)
+ 		if len(entries) == 0 {
+@@ -94,14 +98,30 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	return status
+ }
+ 
+-// filterRows keeps the rows that match each filter that is set.
++// filterHolds keeps the holds that match each filter that is set.
++func filterHolds(holds []ledger.OpenHold, sku, warehouse string) []ledger.OpenHold {
++	var kept []ledger.OpenHold
++	for _, hold := range holds {
++		if selects(hold.Key, sku, warehouse) {
++			kept = append(kept, hold)
++		}
++	}
++	return kept
++}
++
++// selects reports whether a position passes each filter that is set.
++func selects(key ledger.Key, sku, warehouse string) bool {
++	return (sku == "" || key.SKU == sku) && (warehouse == "" || key.Warehouse == warehouse)
++}
++
++// filterRows keeps the rows whose position passes the filters.
+ func filterRows(rows []ledger.Row, sku, warehouse string) []ledger.Row {
+ 	if sku == "" && warehouse == "" {
+ 		return rows
+ 	}
+ 	var kept []ledger.Row
+ 	for _, row := range rows {
+-		if (sku == "" || row.SKU == sku) && (warehouse == "" || row.Warehouse == warehouse) {
++		if selects(row.Key, sku, warehouse) {
+ 			kept = append(kept, row)
+ 		}
+ 	}
+diff --git a/internal/cli/holds_test.go b/internal/cli/holds_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..bee13caaf2a7fcb5b8621806b26406803f3d9253793bafbf52a03d2959d973d3
+--- /dev/null
++++ b/internal/cli/holds_test.go
+@@ -0,0 +1,54 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const holdsLog = `2026-03-01T08:00:00Z RECV AB-123 40 W1
++2026-03-01T08:00:00Z RECV CD-456 30 W2
++2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1
++2026-03-01T09:01:00Z HOLD CD-456 7 W2 id="order 9"
++2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2
++2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1
++2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id="order 9"
++2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1
++`
++
++func TestBalanceHolds(t *testing.T) {
++	const (
++		order = "\"order 9\" CD-456 W2 4 4\n"
++		first = "a2 AB-123 W1 6 5\n"
++		again = "h1 AB-123 W1 2 8\n"
++	)
++	for args, want := range map[string]string{
++		"balance --holds":              order + first + again,
++		"balance --holds --sku AB-123": first + again,
++		"balance --wh W2 --holds":      order,
++		"balance --sku AB-123":         "AB-123 W1 40 8 32\n",
++	} {
++		stdout, stderr, status := run(holdsLog, strings.Fields(args)...)
++		if stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", args, status, stderr, stdout, want)
++		}
++	}
++	stdout, stderr, status := run(holdsLog+"oops\n", "balance", "--holds", "--wh", "W2")
++	if stdout != order || stderr != "line 9: expected at least 5 fields\n" || status != 1 {
++		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++}
++
++func TestBalanceHoldsUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"balance --holds --holds": `duplicate flag "--holds"`,
++		"balance --holds h1":      `unknown argument "h1"`,
++		"balance --holds --sku":   "--sku needs a SKU",
++		"check --holds":           "check takes no arguments",
++		"report --holds":          `unknown argument "--holds"`,
++	} {
++		stdout, stderr, status := run(holdsLog, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index c86cc4b2ef28efc263832fe0d65768e80f0270a7f3a4131a0b7cbd31a58f2a3d..41ea37640e441b9f67b1d387d40147bd4ba9dddbaecfbf55df8b076c79e1b70c 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -215,6 +215,24 @@ func (l *Ledger) Positions() []Row {
+ 	return rows
+ }
+ 
++// OpenHold is one hold that still has stock, as listed by OpenHolds.
++type OpenHold struct {
++	Key
++	ID        string
++	Remaining int64
++	Line      int // the line of the HOLD event
++}
++
++// OpenHolds returns the holds that are open, in the order they were opened.
++func (l *Ledger) OpenHolds() []OpenHold {
++	holds := make([]OpenHold, 0, len(l.holds))
++	for id, open := range l.holds {
++		holds = append(holds, OpenHold{Key: open.key, ID: id, Remaining: open.remaining, Line: open.line})
++	}
++	sort.Slice(holds, func(i, j int) bool { return holds[i].Line < holds[j].Line })
++	return holds
++}
++
+ // Journal returns one entry per position change, in the order applied.
+ func (l *Ledger) Journal() []Entry { return l.journal }
+ 
+diff --git a/internal/ledger/open_holds_test.go b/internal/ledger/open_holds_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..e078f7c7601d3135e265c00eb5db738f491c8f313f0ffa607da1b4c0811978f8
+--- /dev/null
++++ b/internal/ledger/open_holds_test.go
+@@ -0,0 +1,24 @@
++package ledger
++
++import (
++	"fmt"
++	"testing"
++)
++
++func TestOpenHoldsAreInLineOrder(t *testing.T) {
++	log := "2026-03-01T10:00:00Z RECV AB-123 100 W1\n"
++	for i := 0; i < 20; i++ {
++		log += fmt.Sprintf("2026-03-01T10:00:00Z HOLD AB-123 1 W1 id=h%d\n", (i*7)%20)
++	}
++	l, diags := apply(t, log)
++	holds := l.OpenHolds()
++	if diags != nil || len(holds) != 20 {
++		t.Fatalf("holds = %v, diagnostics = %v", holds, diags)
++	}
++	for i, hold := range holds {
++		want := OpenHold{Key: Key{SKU: "AB-123", Warehouse: "W1"}, ID: fmt.Sprintf("h%d", (i*7)%20), Remaining: 1, Line: i + 2}
++		if hold != want {
++			t.Errorf("hold %d = %+v, want %+v", i, hold, want)
++		}
++	}
++}
+diff --git a/internal/render/text.go b/internal/render/text.go
+index bba9a178a86ecc327ef5b2acea47e461858fbb491c395c2d1b72622a85493ce2..3abccf7f9a498e63fbd2fd456767459396bb4fdd7751f0e04d55761231a6641b 100644
+--- a/internal/render/text.go
++++ b/internal/render/text.go
+@@ -33,6 +33,15 @@ func Balance(w io.Writer, rows []ledger.Row) {
+ 	}
+ }
+ 
++// Holds writes one line per open hold: id, SKU, warehouse, the quantity that
++// is left and the line that opened it.
++func Holds(w io.Writer, holds []ledger.OpenHold) {
++	for _, hold := range holds {
++		fmt.Fprintf(w, "%s %s %s %d %d\n",
++			event.FormatValue(hold.ID), hold.SKU, hold.Warehouse, hold.Remaining, hold.Line)
++	}
++}
++
+ // History writes one line per journal entry: timestamp, kind, warehouse,
+ // signed change to on-hand stock, then on-hand and held stock after the event.
+ func History(w io.Writer, entries []ledger.Entry) {

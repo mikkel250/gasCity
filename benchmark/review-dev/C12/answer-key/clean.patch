@@ -1,0 +1,13 @@
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 769a7b4917551976832988f36ced05a333214506354f90f3b052938be69e621b..88dc769db981e06ca740e31708155b4b61404fb1484c5e1fc378de64eeb9fca6 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -117,7 +117,7 @@ func shortRows(rows []ledger.Row, min int64) []ledger.Row {
+ func countShort(rows []ledger.Row, min int64) int {
+ 	n := 0
+ 	for _, row := range rows {
+-		if row.OnHand < min {
++		if row.Available() < min {
+ 			n++
+ 		}
+ 	}

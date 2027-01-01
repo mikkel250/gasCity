@@ -1,0 +1,66 @@
+diff --git a/internal/cli/last_test.go b/internal/cli/last_test.go
+index 9cd62e901a6f44b3855f50922e48dad97979701a01a2b6327412cb9d6cfff08f..4bc88906cd9950c9b7520cf70eb09421890d1b2287433c6470061575f7e51385 100644
+--- a/internal/cli/last_test.go
++++ b/internal/cli/last_test.go
+@@ -6,23 +6,25 @@ import (
+ )
+ 
+ func TestFindLast(t *testing.T) {
++	const (
++		receive = "2: 2026-03-01T10:00:00Z RECV AB-123 40 W1 ref=po-7\n"
++		move    = "3: 2026-03-01T11:30:00Z MOVE AB-123 15 W1>W2\n"
++		hold    = "5: 2026-03-02T09:00:00Z HOLD AB-123 5 W2 id=h1 note=\"check seal\"\n"
++	)
+ 	tests := []struct {
+-		args  string
+-		lines int
++		args string
++		want string
+ 	}{
+-		{"find --last 1 sku=AB-123", 1},
+-		{"find --last 2 sku=AB-123", 2},
+-		{"find --last 3 sku=AB-123", 3},
+-		{"find --last 1000000 sku=AB-123", 3},
+-		{"find --last 2 kind=ADJUST", 0},
++		{"find --last 1 sku=AB-123", hold},
++		{"find --last 2 sku=AB-123", move + hold},
++		{"find --last 3 sku=AB-123", receive + move + hold},
++		{"find --last 1000000 sku=AB-123", receive + move + hold},
++		{"find --last 2 kind=ADJUST", ""},
+ 	}
+ 	for _, tt := range tests {
+ 		stdout, stderr, status := run(sample, strings.Fields(tt.args)...)
+-		if stderr != "" || status != 0 {
+-			t.Errorf("%s: status %d, stderr %q", tt.args, status, stderr)
+-		}
+-		if got := strings.Count(stdout, "\n"); got != tt.lines {
+-			t.Errorf("%s: printed %d lines, want %d:\n%s", tt.args, got, tt.lines, stdout)
++		if stdout != tt.want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", tt.args, status, stderr, stdout, tt.want)
+ 		}
+ 	}
+ }
+diff --git a/internal/query/last_test.go b/internal/query/last_test.go
+index 7fb60a9f65dd05bb2d14b7d356a89923029f4e2a6969fb25fe9d353aa9ed73cb..5bae891fb6c3355e8242e28b7bebfa898e9069dd1548cb69f8cfe27f80c9d709 100644
+--- a/internal/query/last_test.go
++++ b/internal/query/last_test.go
+@@ -1,12 +1,15 @@
+ package query
+ 
+-import "testing"
++import (
++	"reflect"
++	"testing"
++)
+ 
+ func TestLast(t *testing.T) {
+ 	events := sampleLedger(t).Applied()
+-	for _, tt := range []struct{ n, want int }{{1, 1}, {3, 3}, {7, 7}, {8, 8}, {100, 8}} {
+-		if got := Last(events, tt.n); len(got) != tt.want {
+-			t.Errorf("Last(%d) kept %d events, want %d", tt.n, len(got), tt.want)
++	for _, tt := range []struct{ n, first int }{{1, 7}, {3, 5}, {7, 1}, {8, 0}, {100, 0}} {
++		if got := Last(events, tt.n); !reflect.DeepEqual(got, events[tt.first:]) {
++			t.Errorf("Last(%d) = %v, want the events from index %d", tt.n, got, tt.first)
+ 		}
+ 	}
+ 	if got := Last(nil, 3); len(got) != 0 {

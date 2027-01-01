@@ -1,0 +1,204 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "fc1d81e4fd551cfa919b17659239669af128ff9c856b56d6e740039451142935",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The ledger lists the holds and the command line filters them, as for positions."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "The ledger lists its open holds and render prints them",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/render/text.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/ledger/open_holds_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "at 2026-03-01T10:00:00Z: RECV AB-123 100 W1, then 20 HOLD lines of 1 with ids h0 to h19 in a mixed order",
+          "expect": "OpenHolds returns 20 holds in the order of their lines, each with Remaining 1 and its own ID and Line"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "RECV AB-123 9 W1, HOLD AB-123 5 W1 id=h1, RELEASE AB-123 5 W1 id=h1",
+          "expect": "OpenHolds returns no hold"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestOpenHoldsAreInLineOrder"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [
+        {
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) OpenHolds() []OpenHold"
+        },
+        {
+          "package": "internal/ledger",
+          "declaration": "type OpenHold struct {\n\tKey\n\tID        string\n\tRemaining int64\n\tLine      int\n}"
+        },
+        {
+          "package": "internal/render",
+          "declaration": "func Holds(w io.Writer, holds []ledger.OpenHold)"
+        }
+      ],
+      "reads": [
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Ledger",
+            "hold",
+            "Key",
+            "Ledger.Positions"
+          ]
+        },
+        {
+          "path": "internal/render/text.go",
+          "symbols": [
+            "Balance"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger_test.go",
+          "symbols": [
+            "apply"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "balance --holds prints the open holds",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/holds_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R1",
+            "R3"
+          ],
+          "given": "RECV of AB-123 and CD-456, HOLD h1, HOLD \"order 9\", HOLD a2, RELEASE of all of h1, RELEASE of part of \"order 9\", HOLD h1 again; balance --holds",
+          "expect": "three lines: \"order 9\" first with 4 left, then a2, then h1 with the line of the second HOLD"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R4"
+          ],
+          "given": "the same log; balance --holds --sku AB-123 and balance --wh W2 --holds",
+          "expect": "only the holds of AB-123, and only the holds at W2"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R5"
+          ],
+          "given": "balance --holds --holds, check --holds and report --holds",
+          "expect": "status 2 with duplicate flag \"--holds\", check takes no arguments and unknown argument \"--holds\""
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the same log with the line oops at the end; balance --holds --wh W2",
+          "expect": "the one hold at W2, the diagnostic for the last line and status 1"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestBalanceHolds"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [
+        {
+          "from": "B1",
+          "package": "internal/ledger",
+          "declaration": "func (l *Ledger) OpenHolds() []OpenHold"
+        },
+        {
+          "from": "B1",
+          "package": "internal/ledger",
+          "declaration": "type OpenHold struct {\n\tKey\n\tID        string\n\tRemaining int64\n\tLine      int\n}"
+        },
+        {
+          "from": "B1",
+          "package": "internal/render",
+          "declaration": "func Holds(w io.Writer, holds []ledger.OpenHold)"
+        }
+      ],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "parseBalance"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand",
+            "filterRows"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "Balance rows stay sorted by SKU and then warehouse"
+      ],
+      "traps": []
+    }
+  ]
+}

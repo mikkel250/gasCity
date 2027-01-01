@@ -1,0 +1,173 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "87bd0ba6c7f03a003e22b1d649a51d4e99308481bab483616fdcca568de2971c",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "SCRAP is a kind of its own, so that find can tell it from a negative ADJUST."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "SCRAP lines take stock",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/event/event.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/scrap_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R3"
+          ],
+          "given": "RECV AB-123 40 W1, then SCRAP events of 3, 4 and 1 and an ADJUST of +5; balance and history AB-123",
+          "expect": "on-hand stock 37 before any SHIP; each SCRAP is a line with -3, -4 or -1"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R1"
+          ],
+          "given": "a SCRAP of more than is available, and one of stock that is held",
+          "expect": "insufficient stock with what is available and what is needed"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R2"
+          ],
+          "given": "SCRAP AB-123 2 W1 without a note, and with a note and id=h1",
+          "expect": "missing attribute \"note\", and attribute \"id\" not allowed for SCRAP"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R5"
+          ],
+          "given": "the log of the first criterion; find kind=SCRAP qty>1",
+          "expect": "the two SCRAP events of 3 and 4, in canonical form"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestScrapTakesStock"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/event/event.go",
+          "symbols": [
+            "Kind",
+            "kindNames"
+          ]
+        },
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "requiredAttrs"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Ledger.Apply",
+            "Ledger.remove"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "report nets SCRAP against adjustments",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/query/report.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/scrap_report_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R4"
+          ],
+          "given": "SCRAP 3, ADJUST +5 and SCRAP 4 without a ref on one day, and SCRAP 1 with ref=rma-2 on the next",
+          "expect": "adjusted=-2 with the three notes in order of appearance, and a row for rma-2 with adjusted=-1"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R4",
+            "R6"
+          ],
+          "given": "ADJUST +5, SCRAP 5 and RECV 2 with the same ref on one day",
+          "expect": "one row with received 2 and adjusted 0"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestReportWithScrap"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/query/report.go",
+          "symbols": [
+            "ReportRow",
+            "Report"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    }
+  ]
+}

@@ -1,0 +1,235 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "from",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--from",
+    "2026-03-03"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T07:00:00Z SHIP AB-123 1 W2\n2026-03-03T08:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-03T07:00:00Z SHIP W2 -1 9 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "from-midnight",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--from",
+    "2026-03-02"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-02T00:00:00Z SHIP W1 -5 35 0\n2026-03-02T23:59:59Z MOVE W1 -10 25 0\n2026-03-02T23:59:59Z MOVE W2 +10 10 0\n2026-03-03T00:00:00Z SHIP W2 -1 9 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "to",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--to",
+    "2026-03-02"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T23:59:59Z RECV W1 +40 40 0\n2026-03-02T00:00:00Z SHIP W1 -5 35 0\n2026-03-02T23:59:59Z MOVE W1 -10 25 0\n2026-03-02T23:59:59Z MOVE W2 +10 10 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "to-first",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--to",
+    "2026-03-01"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T23:59:59Z RECV W1 +40 40 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "both",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--to",
+    "2026-03-03",
+    "--from",
+    "2026-03-01"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T23:59:59Z RECV W1 +40 40 0\n2026-03-02T00:00:00Z SHIP W1 -5 35 0\n2026-03-02T23:59:59Z MOVE W1 -10 25 0\n2026-03-02T23:59:59Z MOVE W2 +10 10 0\n2026-03-03T00:00:00Z SHIP W2 -1 9 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-a-date",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--from",
+    "2026-02-30"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad date \"2026-02-30\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "no-value",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--to"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --to needs a date\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "repeat",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--from",
+    "2026-03-01",
+    "--from",
+    "2026-03-01"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--from\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "reversed",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--to",
+    "2026-03-01",
+    "--from",
+    "2026-03-02"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --from is after --to\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "two-skus",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "CD-456",
+    "--from",
+    "2026-03-01"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: history needs one SKU\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "values-after-all",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--from",
+    "2026-03-02",
+    "--to",
+    "2026-03-03"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:01Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:01Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-02T00:00:01Z SHIP W1 -5 35 0\n2026-03-02T23:59:59Z MOVE W1 -10 25 0\n2026-03-02T23:59:59Z MOVE W2 +10 10 0\n2026-03-03T00:00:01Z SHIP W2 -1 9 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "none-in-range",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--from",
+    "2027-01-01"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "unknown-sku",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "history",
+    "ZZ-999",
+    "--to",
+    "2026-03-02"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 3,
+   "stdout": "",
+   "stderr": "stockroom: no events for ZZ-999\n"
+  },
+  {
+   "id": "without",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T23:59:59Z RECV AB-123 40 W1\n2026-03-02T00:00:00Z SHIP AB-123 5 W1\n2026-03-02T23:59:59Z MOVE AB-123 10 W1>W2\n2026-03-03T00:00:00Z SHIP AB-123 1 W2\n2026-03-03T00:00:01Z RECV CD-456 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T23:59:59Z RECV W1 +40 40 0\n2026-03-02T00:00:00Z SHIP W1 -5 35 0\n2026-03-02T23:59:59Z MOVE W1 -10 25 0\n2026-03-02T23:59:59Z MOVE W2 +10 10 0\n2026-03-03T00:00:00Z SHIP W2 -1 9 0\n",
+   "stderr": ""
+  }
+ ]
+}

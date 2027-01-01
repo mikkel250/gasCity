@@ -1,0 +1,13 @@
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index e90386e49b2bf330c1b1af4aff3edf52333be78cf1eca399af62f4ea3b8146f7..975423c0c69d8d31a7a0dab9eae1a80b3f7426009d12217bf2fc731f400ac187 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -102,7 +102,7 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ // topRows returns the n rows with the most available stock, most first. The
+ // rows come sorted by SKU and warehouse, and rows that tie stay in that order.
+ func topRows(rows []ledger.Row, n int) []ledger.Row {
+-	sort.Slice(rows, func(i, j int) bool {
++	sort.SliceStable(rows, func(i, j int) bool {
+ 		return rows[i].Available() > rows[j].Available()
+ 	})
+ 	if len(rows) > n {

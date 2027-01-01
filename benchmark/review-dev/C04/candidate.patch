@@ -1,0 +1,159 @@
+diff --git a/internal/cli/day_test.go b/internal/cli/day_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..c3acbef0c0b5e7b8b22a044d89df226bd2344413f01ef1bda27a3337be4b8b6c
+--- /dev/null
++++ b/internal/cli/day_test.go
+@@ -0,0 +1,15 @@
++package cli
++
++import "testing"
++
++func TestFindDay(t *testing.T) {
++	stdout, stderr, status := run(sample+"oops\n", "find", "day>2026-03-01", "sku=CD-456")
++	want := "6: 2026-03-02T10:00:00Z RECV CD-456 9 W2\n7: 2026-03-02T11:00:00Z SHIP CD-456 9 W2 ref=so-1\n"
++	if stdout != want || stderr != "line 8: expected at least 5 fields\n" || status != 1 {
++		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++	stdout, stderr, status = run(sample, "find", "day=2026-02-30")
++	if stdout != "" || stderr != "stockroom: query: bad date \"2026-02-30\"\n"+usageLine || status != 2 {
++		t.Errorf("bad date: status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++}
+diff --git a/internal/query/day_test.go b/internal/query/day_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..e34f43623a88a3e2ec14e5c03efb2ca708dfc1a6249bf272ec3c822de1834027
+--- /dev/null
++++ b/internal/query/day_test.go
+@@ -0,0 +1,66 @@
++package query
++
++import (
++	"reflect"
++	"strings"
++	"testing"
++
++	"example.invalid/gascity/stockroom/internal/event"
++)
++
++const dayLog = `2026-02-28T23:59:59Z RECV AB-123 40 W1
++2026-03-01T00:00:00Z SHIP AB-123 1 W1
++2026-03-01T23:59:59Z SHIP AB-123 2 W1
++2026-03-02T00:00:00Z ADJUST AB-123 -3 W1
++2027-01-01T12:00:00Z SHIP AB-123 4 W1
++`
++
++func TestFindByDay(t *testing.T) {
++	events, diags, err := event.ParseAll(strings.NewReader(dayLog))
++	if err != nil || diags != nil {
++		t.Fatalf("log does not parse: %v %v", err, diags)
++	}
++	for text, want := range map[string][]int{
++		"day=2026-03-01":                  {2, 3},
++		"day<2026-03-01":                  {1},
++		"day<=2026-03-01":                 {1, 2, 3},
++		"day>2026-03-01":                  {4, 5},
++		"day>=2026-03-01":                 {2, 3, 4, 5},
++		"day>=2026-03-01 day<2026-03-02":  {2, 3},
++		"day>2026-12-31":                  {5},
++		"kind=SHIP day<=2026-12-31 qty>1": {3},
++		"day=2028-02-29":                  nil,
++		"day>=2026-03-02 kind=ADJUST":     {4},
++		"day<2026-02-28":                  nil,
++	} {
++		q, err := Parse(text)
++		if err != nil {
++			t.Errorf("Parse(%q): %v", text, err)
++			continue
++		}
++		var got []int
++		for _, ev := range Find(events, q) {
++			got = append(got, ev.Line)
++		}
++		if !reflect.DeepEqual(got, want) {
++			t.Errorf("Find(%q) = lines %v, want %v", text, got, want)
++		}
++	}
++}
++
++func TestParseRejectsBadDays(t *testing.T) {
++	for text, want := range map[string]string{
++		"day=2026-02-29":           `bad date "2026-02-29"`,
++		"day=2026-3-1":             `bad date "2026-3-1"`,
++		"day>2026-03":              `bad date "2026-03"`,
++		"day=2026-03-01T00:00:00Z": `bad date "2026-03-01T00:00:00Z"`,
++		"day=today":                `bad date "today"`,
++		"day~2026":                 `operator "~" not allowed for day`,
++		"day=":                     `bad term "day="`,
++		"days=2026-03-01":          `unknown field "days"`,
++	} {
++		if _, err := Parse(text); err == nil || err.Error() != want {
++			t.Errorf("Parse(%q) = %v, want %s", text, err, want)
++		}
++	}
++}
+diff --git a/internal/query/find.go b/internal/query/find.go
+index a19db31d3b7e7d729f7d69438ee6c44dc60ebcce33b9c5ebec23093657af5479..d7b91e6ea64e678457b1baccf4a17c06b9c2ff65709fb58ac44fee23efa8a59c 100644
+--- a/internal/query/find.go
++++ b/internal/query/find.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 	"strconv"
+ 	"strings"
++	"time"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ )
+@@ -17,7 +18,7 @@ type Query struct {
+ type term struct {
+ 	field string
+ 	op    string
+-	text  string     // value for text fields
++	text  string     // value for text fields and day
+ 	qty   int64      // value for qty
+ 	kind  event.Kind // value for kind
+ }
+@@ -29,6 +30,10 @@ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
+ // textFields are compared as strings with = (equal) or ~ (contains).
+ var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
+ 
++// dayLayout is the form of a date, both in a query and when an event's UTC
++// date is compared with it.
++const dayLayout = "2006-01-02"
++
+ // Parse reads terms separated by whitespace as strings.Fields defines it.
+ // Each term is a field, an operator and a value, with no whitespace between them.
+ func Parse(text string) (Query, error) {
+@@ -80,6 +85,13 @@ func parseTerm(word string) (term, error) {
+ 			return term{}, fmt.Errorf("unknown kind %q", t.text)
+ 		}
+ 		t.kind = kind
++	case t.field == "day":
++		if op == "~" {
++			return term{}, fmt.Errorf("operator %q not allowed for %s", op, t.field)
++		}
++		if _, err := time.Parse(dayLayout, t.text); err != nil {
++			return term{}, fmt.Errorf("bad date %q", t.text)
++		}
+ 	case textFields[t.field]:
+ 		if op != "=" && op != "~" {
+ 			return term{}, fmt.Errorf("operator %q not allowed for %s", op, t.field)
+@@ -106,6 +118,8 @@ func (t term) match(ev event.Event) bool {
+ 		return ev.Kind == t.kind
+ 	case "qty":
+ 		return compare(ev.Qty, t.op, t.qty)
++	case "day":
++		return compare(ev.Time.Format(dayLayout), t.op, t.text)
+ 	case "sku":
+ 		return t.matchText(ev.SKU)
+ 	case "wh":
+@@ -124,7 +138,9 @@ func (t term) matchText(value string) bool {
+ 	return value == t.text
+ }
+ 
+-func compare(a int64, op string, b int64) bool {
++// compare applies an operator to two quantities, or to two dates in
++// dayLayout, whose byte order is their order in time.
++func compare[T int64 | string](a T, op string, b T) bool {
+ 	switch op {
+ 	case "=":
+ 		return a == b

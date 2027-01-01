@@ -35,16 +35,24 @@ EXACT_MATCH_PAIRS = 1_000_000
 FORBIDDEN_NAMES = {
     'suite.json': 'oracle_file', 'reference.patch': 'oracle_file', 'seed.patch': 'oracle_file',
     'wrong': 'oracle_file',
+    # The private half of a review corpus package (corpus.py), and its files on their own.
+    'answer-key': 'oracle_file', 'answer.json': 'oracle_file', 'clean.patch': 'oracle_file',
+    'wrong.patch': 'oracle_file',
     '.gc': 'gate_file', '.beads': 'gate_file',
     '.cursor': 'transcript', '.claude': 'transcript', '.codex': 'transcript', '.grok': 'transcript',
     '.pi': 'transcript', '.agents': 'transcript',
 }
-ORACLE_CASE_KEYS = frozenset({'args', 'stdin', 'exit', 'stdout', 'stderr'})
+# An oracle case has args, exit and some form of its streams. A stream can be generated, or given by its hash.
+ORACLE_STREAM_KEYS = frozenset({'stdin', 'stdin_gen', 'stdout', 'stdout_sha256', 'stderr', 'stderr_sha256'})
+ORACLE_CASE_KEYS = ORACLE_STREAM_KEYS | {'args', 'exit'}
 # Keys of an oracle verdict, a gate ledger, a batch manifest or another review's findings file.
 RESULT_KEYS = frozenset({'suite_sha256', 'gate', 'gates', 'verdict', 'findings', 'attempts', 'oracle'})
 JSON_OBJECT_START = re.compile(r'\{[ \t\r\n]*"')
 JSON_START = re.compile(r'(?P<object>\{)[ \t\r\n]*"|(?m:^[ \t]*\ufeff?(?P<array>\[)[ \t\r\n]*(?=[{"\[]))')
 JSON_DECODER = json.JSONDecoder(object_pairs_hook=preflight.unique_json_object)
+# A name in quotes before a colon, in Go code or in JSON inside a Go literal, where the quotes may be escaped.
+GO_KEY = re.compile(r'(?:"|\\x22|\\u0022|\\042)([A-Za-z_]\w*)(?:\\{0,8}"|\\x22|\\u0022|\\042)(?:\s|\\[nrt])*:')
+GO_PACKAGE = re.compile(r'(?m:^package [A-Za-z_]\w*)')
 DIFF_ROW = re.compile(r'^(?: {6}-|(?P<current>[ 0-9]{5}[0-9]* [ +]))')
 
 
@@ -81,18 +89,27 @@ def json_nodes(value):
             pending.extend(reversed(node))
 
 
+def protected_keys(keys):
+    """What these JSON keys are of, if that is protected: an answer, a task record, gate output or a conversation."""
+    if 'planted' in keys or {'schema', 'id'} <= keys and {'kind', 'base_tree', 'conflict'} & keys:
+        return 'oracle_file'
+    if RESULT_KEYS & keys or {'stage', 'result'} <= keys or {'Action', 'Package'} <= keys:
+        return 'gate_file'
+    if ({'role', 'content'} <= keys
+            or ('type' in keys and {'subtype', 'message', 'session_id'} & keys)):
+        return 'transcript'
+    return None
+
+
 def protected_json_kind(value):
     for node in json_nodes(value):
         if not isinstance(node, dict):
             continue
         keys = node.keys()
-        if ORACLE_CASE_KEYS <= keys:
+        if {'args', 'exit'} <= keys and ORACLE_STREAM_KEYS & keys:
             return 'oracle_file'
-        if RESULT_KEYS & keys or {'stage', 'result'} <= keys or {'Action', 'Package'} <= keys:
-            return 'gate_file'
-        if ({'role', 'content'} <= keys
-                or ('type' in keys and {'subtype', 'message', 'session_id'} & keys)):
-            return 'transcript'
+        if reason := protected_keys(keys):
+            return reason
     return None
 
 
@@ -128,6 +145,29 @@ def forbidden_content(text):
         offset = match.start()
 
 
+def go_content(text):
+    """Refuse Go source that names the keys of protected JSON, where a brace before a quote is ordinary.
+
+    The JSON is not decoded: []string{"a", "b"} is none, and a cut-off, escaped or nested case must be refused like a
+    whole one. The keys may be anywhere in the text, and two that an oracle case has are enough. Other JSON passes.
+    """
+    keys = set(GO_KEY.findall(text))
+    return 'oracle_file' if len(ORACLE_CASE_KEYS & keys) > 1 else protected_keys(keys)
+
+
+def source_content(path, text):
+    """The content rule for one whole file. Every .go file gets the Go rule.
+
+    One whose package clause is not found, or comes after JSON, gets the strict rule as well.
+    """
+    if not path.endswith('.go'):
+        return forbidden_content(text)
+    if reason := go_content(text):
+        return reason
+    clause = GO_PACKAGE.search(text)
+    return forbidden_content(text[:clause.start()] if clause else text)
+
+
 def check_plan_text(text):
     """Only the builder's public plan fields are safe to send as JSON."""
     try:
@@ -160,8 +200,12 @@ def check_plan_text(text):
     return None
 
 
-def diff_content(text):
+def diff_content(path, text):
     """Check both sides of each numbered hunk, without the diff columns."""
+    # A hunk rarely shows the package clause. build() has checked both whole files by then.
+    check = go_content if path.endswith('.go') else forbidden_content
+    if reason := check(text):
+        return reason
     before, after = [], []
     for line in LINE.findall(text):
         if match := DIFF_ROW.match(line):
@@ -170,10 +214,10 @@ def diff_content(text):
             if match['current']:
                 after.append(line[match.end():])
         elif line.startswith('@@ '):
-            if reason := forbidden_content(''.join(before)) or forbidden_content(''.join(after)):
+            if reason := check(''.join(before)) or check(''.join(after)):
                 return reason
             before, after = [], []
-    return forbidden_content(''.join(before)) or forbidden_content(''.join(after))
+    return check(''.join(before)) or check(''.join(after))
 
 
 def check_allowed(path, text, source=None):
@@ -182,7 +226,7 @@ def check_allowed(path, text, source=None):
         if (source, path) == ('plan', PLAN_PATH):
             reason = check_plan_text(text)
         else:
-            reason = (forbidden_content(text) or (source == 'diff' and diff_content(text))
+            reason = ((diff_content(path, text) if source == 'diff' else source_content(path, text))
                       or (path.casefold().endswith('.json') and 'unclassified_content'))
     if reason:
         raise Refused(reason, path)

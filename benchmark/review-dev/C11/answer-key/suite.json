@@ -1,0 +1,143 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "takes-stock",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 8 4 4\n",
+   "stderr": ""
+  },
+  {
+   "id": "needs-available",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n2026-03-01T10:00:03Z SCRAP AB-123 5 W1 note=x\n2026-03-01T10:00:04Z SCRAP AB-123 4 W1 note=x\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 4 4 0\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 4 available, need 5\n"
+  },
+  {
+   "id": "no-note",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SCRAP AB-123 1 W1 ref=a\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=1\n",
+   "stderr": "line 1: missing attribute \"note\"\n"
+  },
+  {
+   "id": "signed",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z SCRAP AB-123 -1 W1 note=a\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=1\n",
+   "stderr": "line 1: bad quantity \"-1\"\n"
+  },
+  {
+   "id": "history",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:01Z HOLD W1 0 10 4\n2026-03-01T10:00:02Z SCRAP W1 -2 8 4\n",
+   "stderr": ""
+  },
+  {
+   "id": "report",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n2026-03-01T11:00:00Z ADJUST AB-123 +1 W1 note=recount\n2026-03-02T00:00:00Z SCRAP AB-123 1 W1 note=old ref=r1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=10 shipped=0 adjusted=-1 moved=0 notes=\"water damage; recount\"\n2026-03-02 AB-123 received=0 shipped=0 adjusted=-1 moved=0 ref=r1 notes=old\n",
+   "stderr": ""
+  },
+  {
+   "id": "report-net-zero",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "report",
+    "--format",
+    "csv"
+   ],
+   "stdin": "2026-03-01T10:00:00Z ADJUST AB-123 +2 W1\n2026-03-01T10:00:01Z SCRAP AB-123 2 W1 note=a,b\n",
+   "exit": 0,
+   "stdout": "period,sku,ref,received,shipped,adjusted,moved,notes\n2026-03-01,AB-123,,0,0,0,0,\"a,b\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "find",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "kind=SCRAP",
+    "qty=2"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n",
+   "stderr": ""
+  },
+  {
+   "id": "find-negative",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "kind=SCRAP",
+    "qty<0"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:01Z HOLD AB-123 4 W1 id=h1\n2026-03-01T10:00:02Z SCRAP AB-123 2 W1 note=\"water damage\"\n",
+   "exit": 0,
+   "stdout": "0\n",
+   "stderr": ""
+  },
+  {
+   "id": "others",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 5 W1\n2026-03-01T10:00:01Z SHIP AB-123 2 W1\n2026-03-01T10:00:02Z ADJUST AB-123 -1 W1\n",
+   "exit": 0,
+   "stdout": "applied=3 diagnostics=0\n",
+   "stderr": ""
+  }
+ ]
+}

@@ -1,0 +1,200 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..ecc9aa2533ac76e5c105812019f8b37787e80be1db37d40b9f16ab438b41491b 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -16,6 +16,7 @@ type command struct {
+ 	name      string
+ 	sku       string      // history; optional filter for balance
+ 	warehouse string      // optional filter for balance
++	short     int64       // balance, check: the --short quantity, 0 if not given
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
+@@ -52,7 +53,9 @@ func parseArgs(args []string) (command, error) {
+ 	rest := args[1:]
+ 	var err error
+ 	switch cmd.name {
+-	case "check", "help":
++	case "check":
++		err = parseCheck(&cmd, rest)
++	case "help":
+ 		if len(rest) != 0 {
+ 			err = fmt.Errorf("%s takes no arguments", cmd.name)
+ 		}
+@@ -73,6 +76,33 @@ func parseArgs(args []string) (command, error) {
+ 	return cmd, nil
+ }
+ 
++// parseShort reads the quantity of the --short flag at args[*i].
++func parseShort(cmd *command, seen *flags, args []string, i *int) error {
++	value, err := seen.value(args, i, "a quantity")
++	if err != nil {
++		return err
++	}
++	n, ok := event.ParseCount(value)
++	if !ok {
++		return fmt.Errorf("bad quantity %q", value)
++	}
++	cmd.short = n
++	return nil
++}
++
++func parseCheck(cmd *command, args []string) error {
++	var seen flags
++	for i := 0; i < len(args); i++ {
++		if args[i] != "--short" {
++			return fmt.Errorf("check takes no arguments")
++		}
++		if err := parseShort(cmd, &seen, args, &i); err != nil {
++			return err
++		}
++	}
++	return nil
++}
++
+ func parseBalance(cmd *command, args []string) error {
+ 	var seen flags
+ 	for i := 0; i < len(args); i++ {
+@@ -95,6 +125,10 @@ func parseBalance(cmd *command, args []string) error {
+ 				return fmt.Errorf("bad warehouse %q", value)
+ 			}
+ 			cmd.warehouse = value
++		case "--short":
++			if err := parseShort(cmd, &seen, args, &i); err != nil {
++				return err
++			}
+ 		default:
+ 			return fmt.Errorf("unknown argument %q", args[i])
+ 		}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..769a7b4917551976832988f36ced05a333214506354f90f3b052938be69e621b 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -64,9 +64,17 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	}
+ 	switch cmd.name {
+ 	case "check":
+-		render.Check(out, len(log.ledger.Applied()), log.diagnostics())
++		if cmd.short > 0 {
++			render.CheckShort(out, len(log.ledger.Applied()), log.diagnostics(), countShort(log.ledger.Positions(), cmd.short))
++		} else {
++			render.Check(out, len(log.ledger.Applied()), log.diagnostics())
++		}
+ 	case "balance":
+-		render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		rows := filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse)
++		if cmd.short > 0 {
++			rows = shortRows(rows, cmd.short)
++		}
++		render.Balance(out, rows)
+ 	case "history":
+ 		entries := query.History(log.ledger.Journal(), cmd.sku)
+ 		if len(entries) == 0 {
+@@ -94,6 +102,28 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	return status
+ }
+ 
++// shortRows keeps the rows with fewer than min units available.
++func shortRows(rows []ledger.Row, min int64) []ledger.Row {
++	var kept []ledger.Row
++	for _, row := range rows {
++		if row.Available() < min {
++			kept = append(kept, row)
++		}
++	}
++	return kept
++}
++
++// countShort counts the positions that are short of min units.
++func countShort(rows []ledger.Row, min int64) int {
++	n := 0
++	for _, row := range rows {
++		if row.OnHand < min {
++			n++
++		}
++	}
++	return n
++}
++
+ // filterRows keeps the rows that match each filter that is set.
+ func filterRows(rows []ledger.Row, sku, warehouse string) []ledger.Row {
+ 	if sku == "" && warehouse == "" {
+diff --git a/internal/cli/short_test.go b/internal/cli/short_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..21e3d441a3784733d0b5340914d65d237dad356c968be0def3745bd524d0c093
+--- /dev/null
++++ b/internal/cli/short_test.go
+@@ -0,0 +1,56 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const shortLog = `2026-03-01T08:00:00Z RECV AB-123 40 W1
++2026-03-01T08:00:00Z RECV AB-123 6 W2
++2026-03-01T08:30:00Z RECV CD-456 10 W1
++2026-03-01T09:00:00Z SHIP CD-456 10 W1
++`
++
++func TestShortPositions(t *testing.T) {
++	const held = shortLog + "2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n"
++	tests := []struct {
++		log, args, want string
++	}{
++		{shortLog, "balance --short 7", "AB-123 W2 6 0 6\nCD-456 W1 0 0 0\n"},
++		{shortLog, "balance --short 6", "CD-456 W1 0 0 0\n"},
++		{held, "balance --short 6", "AB-123 W1 40 35 5\nCD-456 W1 0 0 0\n"},
++		{held, "balance --wh W1 --short 100 --sku AB-123", "AB-123 W1 40 35 5\n"},
++		{held, "balance --short 1 --sku AB-123", ""},
++		{shortLog, "check --short 1", "applied=4 diagnostics=0 short=1\n"},
++		{shortLog, "check --short 7", "applied=4 diagnostics=0 short=2\n"},
++		{shortLog, "check --short 9223372036854775807", "applied=4 diagnostics=0 short=3\n"},
++		{"", "check --short 5", "applied=0 diagnostics=0 short=0\n"},
++		{held, "check", "applied=5 diagnostics=0\n"},
++	}
++	for _, tt := range tests {
++		stdout, stderr, status := run(tt.log, strings.Fields(tt.args)...)
++		if stdout != tt.want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", tt.args, status, stderr, stdout, tt.want)
++		}
++	}
++}
++
++func TestShortUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"balance --short":               "--short needs a quantity",
++		"balance --short 0":             `bad quantity "0"`,
++		"balance --short +5":            `bad quantity "+5"`,
++		"balance --short 5 --short 5":   `duplicate flag "--short"`,
++		"check --short":                 "--short needs a quantity",
++		"check --short 05":              `bad quantity "05"`,
++		"check --short 5 --short 6":     `duplicate flag "--short"`,
++		"check --short 5 now":           "check takes no arguments",
++		"history AB-123 --short 5":      "history needs one SKU",
++		"report --format csv --short 5": `unknown argument "--short"`,
++	} {
++		stdout, stderr, status := run(shortLog, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}
+diff --git a/internal/render/text.go b/internal/render/text.go
+index bba9a178a86ecc327ef5b2acea47e461858fbb491c395c2d1b72622a85493ce2..8f5d366e61a84307a24aa4f7746442cf5cfd82db33449995f032a1bf75a50f7b 100644
+--- a/internal/render/text.go
++++ b/internal/render/text.go
+@@ -25,6 +25,12 @@ func Check(w io.Writer, applied, diagnostics int) {
+ 	fmt.Fprintf(w, "applied=%d diagnostics=%d\n", applied, diagnostics)
+ }
+ 
++// CheckShort writes the summary line of check --short, which ends with the
++// number of short positions.
++func CheckShort(w io.Writer, applied, diagnostics, short int) {
++	fmt.Fprintf(w, "applied=%d diagnostics=%d short=%d\n", applied, diagnostics, short)
++}
++
+ // Balance writes one line per position: SKU, warehouse, on hand, held and
+ // available.
+ func Balance(w io.Writer, rows []ledger.Row) {
