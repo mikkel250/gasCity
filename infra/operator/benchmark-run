@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,15 @@ class Refused(Exception):
     def __init__(self, code, detail=None):
         super().__init__(REASONS[code] if detail is None else f'{REASONS[code]}: {detail}')
         self.code, self.detail = code, detail
+
+
+class InputMismatch(Refused):
+    """The measurement succeeded and contradicts the approval or the start of this try."""
+
+
+def match_input(condition, code='inputs', detail=None):
+    if not condition:
+        raise InputMismatch(code, detail)
 
 
 def require(condition, code, detail=None):
@@ -517,7 +527,7 @@ def seed_bundle(task_dir, work):
 
 def check_task_files(directory, approval):
     for name, digest in TASK_FILES.items():
-        require(file_sha256(directory / name) == approval[digest], 'changed', str(directory / name))
+        match_input(file_sha256(directory / name) == approval[digest], 'changed', str(directory / name))
 
 
 def approve_task(state, task_dir, dev, shown):
@@ -675,7 +685,6 @@ class Run:
         self.task, self.experiment = self.approval['task'], self.approval['experiment']
         self.shown = self.task['dev'] and not self.experiment
         self.task_dir = state / 'tasks' / self.task['task']
-        check_task_files(self.task_dir, self.task)
         self.steps = [(bead, stage) for bead in self.task['beads'] for stage in STAGES]
         self.receipt = self.directory / 'receipt.json'
         self.stop_marker = state / 'stopped' / f'{self.approval["project"]}.json'
@@ -689,11 +698,11 @@ class Run:
         paths.update(self.task_dir / name for name in TASK_FILES)
         units = self.approval.get('units')
         if units is not None:
-            require(freeze.contract.units_sha256(units) == self.approval.get('units_sha256') and self.task['dev']
-                    and self.task['task'] in {unit['id'] for unit in units}, 'inputs')
+            match_input(freeze.contract.units_sha256(units) == self.approval.get('units_sha256') and self.task['dev']
+                        and self.task['task'] in {unit['id'] for unit in units})
             paths.update(ROOT / name for name in freeze.task_files(units, ('task.json', 'spec.md', 'plan.json')))
         if suite is not None:
-            require(suite.is_file() and file_sha256(suite) == self.task['suite_sha256'], 'suite')
+            match_input(stat.S_ISREG(suite.stat().st_mode) and file_sha256(suite) == self.task['suite_sha256'], 'suite')
             paths.add(suite)
         stamp = freeze.input_stamp(paths)
         check_task_files(self.task_dir, self.task)
@@ -703,10 +712,14 @@ class Run:
         else:
             fields = freeze.measure_host(ROOT, units, host)
             package = bench.DEV / self.task['task']
-            require(all(file_sha256(package / name) == self.task[key] for name, key in TASK_FILES.items()
-                        if name != 'seed.bundle') and
-                    parse((package / 'task.json').read_bytes())['suite_sha256'] == self.task['suite_sha256'], 'inputs')
-        require(stamp == freeze.input_stamp(paths), 'inputs')
+            match_input(all(file_sha256(package / name) == self.task[key] for name, key in TASK_FILES.items()
+                            if name != 'seed.bundle'))
+            try:
+                task = parse((package / 'task.json').read_bytes())
+            except Refused as exc:
+                raise InputMismatch('inputs') from exc
+            match_input(task.get('suite_sha256') == self.task['suite_sha256'])
+        match_input(stamp == freeze.input_stamp(paths))
         return {'inputs_sha256': freeze.fingerprint_sha256(fields), 'stamp': stamp}
 
     def factory(self):
@@ -1050,6 +1063,7 @@ def examine(run, evidence, end, given, *, check_end=False):
 
 def collect(args):
     run, end = Run(args.state, args.run), args.end
+    check_task_files(run.task_dir, run.task)
     args.shown = run.shown
     given, retry = (args.reason or '').strip(), (args.retry or '').strip()
     require(bool(given) == (end in WRITTEN), 'reason')
@@ -1137,13 +1151,18 @@ class Oracle:
         start = self.path(number, 'inputs.json')
         require(start.is_file(), 'inputs')
         inputs = parse(start.read_bytes())
-        # A failed measurement says nothing about drift. Keep the start so the answer can be checked again.
-        if inputs != {'invalid': True} and inputs != self.run.inputs(self.suite()):
-            save(start, text_of({'invalid': True}), replace=True)
-            raise Refused('inputs')
         if inputs == {'invalid': True}:
             require(reconcile or self.path(number, 'reconciled.json').exists(), 'inputs')
             return None
+        # Only a measured difference invalidates the try. I/O and Git failures leave it recoverable.
+        try:
+            with freeze.measuring_files():
+                match_input(inputs == self.run.inputs(self.suite()))
+        except (InputMismatch, freeze.MissingInput) as exc:
+            save(start, text_of({'invalid': True}), replace=True)
+            if isinstance(exc, freeze.MissingInput):
+                raise Refused('inputs', str(exc)) from exc
+            raise
         exited = self.path(number, 'exit')
         status = int(exited.read_text()) if exited.exists() else None  # None if this command was killed.
         try:
@@ -1172,6 +1191,7 @@ class Oracle:
 
     def ask(self, number):
         task, context, suite = self.run.task, self.run.approval['context'], self.suite()
+        require(suite.is_file(), 'suite')
         # With no N.out the oracle never started; only then can its start measurement be replaced.
         save(self.path(number, 'inputs.json'), text_of(self.run.inputs(suite)), replace=True)
         status = run_tool(self.path(number, 'out'), sys.executable, '-I', ORACLE, 'score',
@@ -1205,6 +1225,9 @@ def score(args):
     number = last_number(oracle.directory, '', '.out')
     if args.cached:
         number = max(number, last_number(oracle.directory, '', '.inputs.json'), last_number(oracle.directory, '', '.json'))
+    # Raw recovery checks these files inside the measurement, so a mismatch invalidates the start first.
+    if args.cached or not number or oracle.path(number).exists():
+        check_task_files(run.task_dir, run.task)
     verdict = oracle.verdict(number, cached=args.cached, reconcile=bool(note)) if number or args.cached else None
     open_try = number and (verdict is None or verdict['result'] == 'infra')
     require(open_try or not note, 'no_reconcile')

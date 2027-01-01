@@ -1807,20 +1807,179 @@ class Score(Case):
         self.write(next={'event': 'oracle', 'slot': slot, 'candidate_sha': candidate, **changes},
                    paired_outcomes=[{'unit': 'D1', 'class': 'bugfix', 'kind': 'scored', 'A': [row, *rows]}])
 
-    def test_measurement_error_preserves_raw_answer_for_recovery(self):
-        self.collected()
+    def interrupted_score(self):
+        # Exercise the unit-bound measurement with a local, unsealed fake answer.
+        self.launched()
+        units = [{'id': 'D2'}]
+        approval = {**self.approval, 'units': units, 'units_sha256': program.freeze.contract.units_sha256(units)}
+        (self.directory / 'approval.json').write_text(json.dumps(approval))
+        self.tell_pass()
+        self.passes('collect', self.RUN, '--end', 'gates_passed')
+        self.package = self.work / 'dev/D2'
+        shutil.copytree(DEV / 'D2', self.package)
+        self.enterContext(patch.object(program.bench, 'DEV', self.package.parent))
         self.write(oracle='fail')
         with patch.object(program.Oracle, 'verdict', side_effect=SystemExit(86)), self.assertRaises(SystemExit):
             self.call(*self.SCORE)
-        start = self.directory / 'score/1.inputs.json'
-        before = start.read_bytes()
+        self.start = self.directory / 'score/1.inputs.json'
+        self.before = self.start.read_bytes()
         self.write(oracle='pass')
-        for error in (OSError('I/O'), program.freeze.Refuse('git ls-files failed')):
-            with patch.object(program.Run, 'inputs', side_effect=error):
-                self.refused(str(error), *self.SCORE, '--reconcile', 'check again')
-            self.assertEqual(start.read_bytes(), before)
+
+    def assert_invalidated(self):
+        self.assertEqual(json.loads(self.start.read_bytes()), {'invalid': True})
+        self.refused('inputs', *self.SCORE)
+        self.assertEqual(self.called('oracle'), 1)
+        self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'confirmed drift')['oracle'], 'pass')
+        self.assertEqual(self.called('oracle'), 2)
+
+    def swapped_task(self, directory, name, reason='inputs', *, missing=False):
+        original = directory.rename(self.work / 'original')
+        shutil.copytree(original, directory)
+        path = directory / name
+        if missing:
+            path.unlink()
+        else:
+            path.write_bytes(path.read_bytes() + b' ')
+        self.refused(reason, *self.SCORE)
+        directory.rename(self.work / 'substitute')
+        original.rename(directory)  # Even the original file identities and timestamps are back.
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_swapped_suite_even_after_rename_back(self):
+        self.interrupted_score()
+        self.swapped_task(self.package, 'suite.json', 'suite')
+
+    def test_raw_answer_rejects_swapped_approved_task(self):
+        self.interrupted_score()
+        self.swapped_task(self.state / 'tasks/D2', 'spec.md', 'a kept file changed')
+
+    def test_raw_answer_rejects_changed_checkout_task(self):
+        self.interrupted_score()
+        path = self.package / 'plan.json'
+        original = path.read_bytes()
+        path.write_bytes(original + b' ')
+        self.refused('inputs', *self.SCORE)
+        path.write_bytes(original)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_missing_file_in_readable_directory(self):
+        self.interrupted_score()
+        self.swapped_task(self.package, 'suite.json', missing=True)
+
+    def test_raw_answer_rejects_invalid_task_json(self):
+        self.interrupted_score()
+        path = self.package / 'task.json'
+        original = path.read_bytes()
+        path.write_text('{')
+        self.refused('inputs', *self.SCORE)
+        path.write_bytes(original)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_changed_task_suite_digest(self):
+        self.interrupted_score()
+        path = self.package / 'task.json'
+        original = path.read_bytes()
+        path.write_text(json.dumps({**json.loads(original), 'suite_sha256': '0' * 64}))
+        self.refused('inputs', *self.SCORE)
+        path.write_bytes(original)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_missing_git_entry_after_successful_listing(self):
+        self.interrupted_score()
+        with patch.object(program.freeze, 'command', return_value=(0, b'')):
+            self.refused('inputs', *self.SCORE)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_non_file_suite(self):
+        self.interrupted_score()
+        original = self.package.rename(self.work / 'original')
+        (self.package / 'suite.json').mkdir(parents=True)
+        self.refused('suite', *self.SCORE)
+        self.package.rename(self.work / 'substitute')
+        original.rename(self.package)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_changed_units(self):
+        self.interrupted_score()
+        run = program.Run(self.state, self.RUN)
+        run.approval['units_sha256'] = '0' * 64
+        with patch.object(program, 'Run', return_value=run):
+            self.refused('inputs', *self.SCORE)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_changed_fingerprint(self):
+        self.interrupted_score()
+        with patch.object(program.freeze.contract, 'analyzer_sha256', return_value='0' * 64):
+            self.refused('inputs', *self.SCORE)
+        self.assert_invalidated()
+
+    def test_raw_answer_rejects_change_during_measurement(self):
+        self.interrupted_score()
+        stamp = json.loads(self.before)['stamp']
+        with patch.object(program.freeze, 'input_stamp', side_effect=[stamp, 'changed']):
+            self.refused('inputs', *self.SCORE)
+        self.assert_invalidated()
+
+    def assert_recoverable(self):
+        self.assertEqual(self.start.read_bytes(), self.before)
         self.assertEqual(self.passes(*self.SCORE, status=1)['oracle'], 'fail')
         self.assertEqual(self.called('oracle'), 1)
+
+    def test_measurement_error_missing_directory_preserves_raw_answer(self):
+        self.interrupted_score()
+        original = self.package.rename(self.work / 'original')
+        self.refused('No such file', *self.SCORE)
+        original.rename(self.package)
+        self.assert_recoverable()
+
+    def test_measurement_error_file_still_listed_preserves_raw_answer(self):
+        self.interrupted_score()
+        with patch.object(program.freeze, 'input_stamp', side_effect=FileNotFoundError(
+                2, 'file unavailable', str(self.package / 'suite.json'))):
+            self.refused('file unavailable', *self.SCORE)
+        self.assert_recoverable()
+
+    def test_measurement_error_in_git_preserves_raw_answer(self):
+        self.interrupted_score()
+        with patch.object(program.freeze, 'command', side_effect=program.freeze.Refuse('git ls-files failed')):
+            self.refused('git ls-files failed', *self.SCORE, '--reconcile', 'check again')
+        self.assert_recoverable()
+
+    def test_measurement_error_in_io_preserves_raw_answer(self):
+        self.interrupted_score()
+        with patch.object(program.freeze, 'input_stamp', side_effect=OSError('disk error')):
+            self.refused('disk error', *self.SCORE, '--reconcile', 'check again')
+        self.assert_recoverable()
+
+    def test_measurement_error_in_permissions_preserves_raw_answer(self):
+        self.interrupted_score()
+        real = program.file_sha256
+
+        def denied(path):
+            if path.name == 'suite.json':
+                raise PermissionError('cannot read suite')
+            return real(path)
+
+        with patch.object(program, 'file_sha256', denied):
+            self.refused('cannot read suite', *self.SCORE)
+        self.assert_recoverable()
+
+    def test_measurement_error_missing_in_unreadable_directory_preserves_raw_answer(self):
+        self.interrupted_score()
+        original = self.package.rename(self.work / 'original')
+        self.package.mkdir()
+        real = os.listdir
+
+        def denied(path):
+            if Path(path) == self.package:
+                raise PermissionError('cannot list directory')
+            return real(path)
+
+        with patch.object(os, 'listdir', denied):
+            self.refused('cannot list directory', *self.SCORE)
+        self.package.rmdir()
+        original.rename(self.package)
+        self.assert_recoverable()
 
     def test_cached_verdict_keeps_its_inputs_even_after_a_kill(self):
         self.collected()
@@ -1868,6 +2027,13 @@ class Score(Case):
         (self.directory / 'receipt.json').write_text(json.dumps(receipt))
         self.refused(program.REASONS['inputs'], 'collect', self.RUN, '--end', 'gates_passed')
         self.assertEqual(self.called('oracle'), 1)
+
+    def test_cached_score_still_checks_the_approved_task_files(self):
+        self.collected()
+        self.passes(*self.SCORE)
+        (self.state / 'tasks/D2/plan.json').write_bytes(b'changed')
+        self.refused('a kept file changed', *self.SCORE, '--cached')
+        self.refused('a kept file changed', *self.SCORE)
 
     def test_cached_is_read_only_and_only_answers_for_the_latest_try(self):
         self.collected('--experiment', 'E9-test')

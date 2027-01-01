@@ -26,13 +26,16 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+import tokenize
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -87,10 +90,10 @@ NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\
                      r'\bgo\s+mod\s+download\b|https?://|\b(urllib|requests|http\.client|socket)\b|/dev/tcp/')
 
 # Literal access indicators, not a shell parser. Include quoted, redirected and embedded program text.
-SHELL_PATH = re.compile(r"""(?<![\w./-])(?:-[A-Za-z]+)?((?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*)""")
-TRAVERSAL = re.compile(r"""(?<![\w.])(?:-[A-Za-z]+)?\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
-# A division inside a call or assignment has a left operand, unlike a shell command taking / as a path.
-DIVIDEND = re.compile(r'(?:[=,:+*]|[\w(]\(|\breturn\s)\s*[\w.)]+\s+$')
+SHELL_PATH = re.compile(r"""(?<![\w./-])(?:-[A-Za-z0-9]+)?((?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*)""")
+TRAVERSAL = re.compile(r"""(?<![\w.])(?:-[A-Za-z0-9]+)?\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
+PYTHON_CODE = re.compile(r"""[ \t]*python3[ \t]+-c[ \t]+(?:'([^']*)'|"([^"\\$`]*)")(?=$|[\s;|&])""")
+PYTHON_HEREDOC = re.compile(r"""[ \t]*python3(?:[ \t]+-)?[ \t]*<<[ \t]*(['"]?)(\w+)\1[ \t]*\n""")
 
 
 class Refuse(Exception):
@@ -308,11 +311,32 @@ def others_stopped(docker, project):
 # Freeze
 
 
+class MissingInput(Refuse):
+    """An expected input is absent, not merely unreadable."""
+
+
+@contextmanager
+def measuring_files():
+    try:
+        yield
+    except FileNotFoundError as exc:
+        if exc.filename:
+            path = Path(exc.filename)
+            try:
+                names = os.listdir(path.parent)
+            except FileNotFoundError:
+                raise exc from None
+            if path.name not in names:
+                raise MissingInput(f'{path} is missing') from exc
+        raise
+
+
+@measuring_files()
 def file_list(paths, root):
     require(paths, 'there is nothing to hash')
     lines = []
     for path in sorted(paths):
-        require((root / path).is_file(), f'{path} is missing')
+        require(stat.S_ISREG((root / path).stat().st_mode), f'{path} is not a regular file')
         lines.append(f'{digest((root / path).read_bytes())}  {path}\n')
     return digest(''.join(lines).encode())
 
@@ -325,7 +349,8 @@ def host_files(root):
     listed = command('git', 'ls-files', '-z', '--', *HOST_PATHS, cwd=root, what='git ls-files')[1]
     host = [name.decode() for name in listed.split(b'\0') if name]
     for name in HOST_FILES:
-        require(name in host, f'{name} is not in the checkout\'s Git files')
+        if name not in host:
+            raise MissingInput(f"{name} is not in the checkout's Git files")
     return host
 
 
@@ -795,6 +820,9 @@ class Loop:
         """Record the run's event, if this is an experiment, then stop its factory."""
         if self.registered and not self.recorded(record):
             self.record_run(record, settled)
+        self.finish_cleanup(record)
+
+    def finish_cleanup(self, record):
         self.docker.stop(record['project'])
         record.pop('paused', None)
         self.keep(record, done=utc(self.now()))
@@ -1243,10 +1271,21 @@ class Loop:
         require(evidence.strip(), 'write the evidence')
         record = self.open_factory()
         path = self.directory / 'stop-evidence.json'
-        if not path.exists() and not record and not self.stopped() and self.analyze()['next'] is None:
-            say('no open action or factory to stop')
-            return DONE
         if not path.exists():
+            try:
+                report = self.analyze()
+            except (Refuse, ValueError, OSError):
+                if record:
+                    self.docker.stop(record['project'])
+                raise
+            if report['decision'] == 'void':
+                if record:
+                    self.finish_cleanup(record)
+                say('the experiment is already void; cleanup is complete. run, then attest, closes any open block')
+                return DONE
+            if not record and not self.stopped() and report['next'] is None:
+                say('no open action or factory to stop')
+                return DONE
             save(path, {'reason': reason, 'evidence': evidence.strip(), 'at': utc(self.now()),
                         'run': record and record['run'], 'paused': record and record.get('paused')})
         require(load(path)['reason'] == reason, 'repeat stop with the original reason')
@@ -1320,6 +1359,37 @@ def outside(path, run, *, listing=False):
              *(f'/factory/pilot-seats/{role}/' for role in SEATS))
     return not (normal.startswith(roots) or normal == '/dev/null/' or TOOL_OUTPUT.match(normal)
                 or listing and normal == f'{RUNS}/')
+
+
+def python_divisions(command):
+    """Offsets of spaced slash operators in a plainly delimited Python argument or stdin body."""
+    if inline := PYTHON_CODE.match(command):
+        start, end = inline.span(1 if inline[1] is not None else 2)
+    elif heredoc := PYTHON_HEREDOC.match(command):
+        start = heredoc.end()
+        closing = re.search(rf'(?m)^{heredoc[2]}$', command[start:])
+        if not closing:
+            return set()
+        end = start + closing.start()
+        if not heredoc[1] and re.search(r'[\\$`]', command[start:end]):
+            return set()  # Shell expansion could be a command, not Python.
+    else:
+        return set()
+    code = command[start:end]
+    lines = [start, *(start + m.end() for m in re.finditer('\n', code))]
+    divisions = set()
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(code).readline):
+            if token.type == tokenize.ERRORTOKEN:
+                return set()
+            if token.type == tokenize.OP and token.string == '/':
+                row, column = token.start
+                offset = lines[row - 1] + column
+                if command[offset - 1].isspace() and command[offset + 1].isspace():
+                    divisions.add(offset)
+    except (tokenize.TokenError, SyntaxError):
+        return set()
+    return divisions
 
 
 def transcript_blocks(line):
@@ -1405,13 +1475,10 @@ def audit_transcripts(transcripts, launches, run):
                         assignment.add(match[1])
                     if TRAVERSAL.search(command):
                         hit('outside', '..')
+                    divisions = python_divisions(command)
                     for found in SHELL_PATH.finditer(command):
                         path = found[1]
-                        if path == '/' and re.match(r'\s+\w', command[found.end():]):
-                            before = command[:found.start(1)]
-                            if DIVIDEND.search(before) or re.search(r'#[^\n]*\w $', before):
-                                continue
-                        if outside(path, run):
+                        if found.start(1) not in divisions and outside(path, run):
                             hit('outside', path)
         mentioned = [attempt for attempt in attempt_ids if any(
             re.search(rf'(?<![A-Za-z0-9._-]){re.escape(attempt)}(?![A-Za-z0-9._-])', text) for text in arguments)]

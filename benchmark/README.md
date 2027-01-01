@@ -178,7 +178,7 @@ into a directory of its own (`collect.1`, `collect.2` and so on), and only a who
 - **In an experiment: it prints that the oracle ran and the non-secret input hash, not the verdict.** The verdict goes to `sealed/`; don't open it. Once the
   round's runs and quota are recorded, `score RUN --ledger LEDGER` shows whether it is a pass or a fail, if
   `experiment.py` asks for that very run's verdict next.
-- Each try records its starting measurement before invoking the oracle. The benchmark remeasures before saving a result, including when recovering interrupted output. A measurement error leaves the start intact: fix the error and repeat. A confirmed mismatch invalidates that try; use `--reconcile` for another. A cached answer carries the producing try's hash, never a new measurement.
+- Each try records its starting measurement before invoking the oracle. The benchmark remeasures before saving a result, including when recovering interrupted output. A Git, I/O or permission failure leaves the start intact: fix the error and repeat. A confirmed mismatch invalidates the try even if you restore the original files. A missing file counts only if its directory can be read. Use `--reconcile` for a new try after a mismatch. A cached answer carries the producing try's hash, never a new measurement.
 - `score RUN --cached` reads only the latest complete, unreconciled try. It cannot reveal a sealed verdict, run the oracle or change state. An unfinished, unreadable or reconciled latest try is a refusal, not permission to use an older one.
 - `infra` is reported at once, with the hash of its receipt. **A pass or a fail is never run again**, even if the command
   was killed right after the oracle answered.

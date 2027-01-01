@@ -1546,6 +1546,30 @@ result = state['oracle']"""))
         self.settle('infra', '--cause', 'oracle')
         self.assertEqual(self.events('run')[0]['data'], {'reason': 'oracle', 'receipt_sha256': sha})
 
+    def test_stop_after_third_exclusion_finishes_cleanup_without_stop_intent(self):
+        tools = [{'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'ls /'}}]
+        self.write(scenario={task: {'tools': tools} for task in TASKS})
+        for _ in range(2):
+            self.run_loop(program.PAUSED, says='transcript audit')
+            self.settle('contaminated')
+        self.run_loop(program.PAUSED, says='transcript audit')
+        with patch.object(program.Docker, 'stop', side_effect=Killed), self.assertRaises(Killed):
+            self.settle('contaminated')
+        self.assertEqual(self.analyze()['decision'], 'void')
+        self.assertFalse(self.record('s03').get('done'))
+        stop = ('stop', self.state, '--reason', 'provider', '--evidence', 'login failed')
+        self.expect(program.DONE, *stop, says='already void')
+        self.assertTrue(self.record('s03').get('done'))
+        self.assertFalse(any(project['running'] for project in self.read()['projects'].values()))
+        self.expect(program.DONE, *stop, says='already void')
+        self.assertFalse((self.state / 'stop-evidence.json').exists())
+        self.assertEqual(self.events('stop'), [])
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.assertIsNotNone(self.events('quota')[-1]['after'])
+        self.run_loop(program.DONE, says='void')
+        self.assertEqual(len(self.launched_once()), 3)
+
     def test_stop_after_interrupted_finish_is_durable_through_every_write(self):
         with patch.object(program.Docker, 'stop', side_effect=Killed), self.assertRaises(Killed):
             self.call('run', self.state)
@@ -1650,6 +1674,15 @@ result = state['oracle']"""))
         self.settle('infra', '--cause', 'controller')
         self.run_loop(program.REFUSED, says='not after the last finished run')
         self.assertEqual(len(self.launched_once()), 1)
+
+    def test_stop_contains_even_if_the_terminal_state_is_unreadable(self):
+        self.write(no_login=True)
+        self.run_loop(program.REFUSED, says='no working login')
+        with patch.object(program.Loop, 'analyze', side_effect=program.Refuse('unreadable ledger')):
+            self.expect(program.REFUSED, 'stop', self.state, '--reason', 'provider', '--evidence', 'login failed',
+                        says='unreadable ledger')
+        self.assertFalse(self.read()['projects'][self.record()['project']]['running'])
+        self.assertFalse((self.state / 'stop-evidence.json').exists())
 
     def test_stop_contains_a_factory_that_never_launched_even_if_recording_fails(self):
         self.write(no_login=True)
@@ -2153,19 +2186,35 @@ class Audit(unittest.TestCase):
 
     def test_attached_outside_paths_and_root_operands(self):
         for command in ('grep -f/etc/hosts main.go', 'grep --file=/etc/hosts main.go', 'cc -I../../x',
-                        'grep -f../x main.go', 'find /', 'ls /', 'ls / /tmp', '(ls / main.go)'):
+                        'grep -f../x main.go', 'find /', 'ls /', 'ls / /tmp', '(ls / main.go)',
+                        'xargs -0a/etc/hosts echo', 'xargs -0a../x echo'):
             with self.subTest(command=command):
                 self.assertIn('outside', [h['rule'] for h in self.findings(('Shell', {'command': command}))['hits']])
 
+    def test_root_counts_outside_unambiguous_python_division(self):
+        for command in ('ls --color=auto / main.go', 'find / -name x', 'ls /', '# parse / quoting failures',
+                        "python3 -c \"open('/')\"", "python3 -c 'print(\"a / b\")'", "python3 <<EOF\nprint(' / ')\nEOF",
+                        "python3 -c 'n = 6 / 3' && ls --color=auto / main.go", 'echo python3 -c \'n = 6 / 3\'',
+                        "python3 -c 'n = 6 / 3", 'python3 <<PY\nn = 6 / 3', 'cat <<PY\nn = 6 / 3\nPY',
+                        'python3 <<PY\nprint(0)\nPY\nls --color=auto / main.go', 'python3 -c "$(ls / main.go)"',
+                        'python3- <<PY\nn = 6 / 3\nPY', 'python3 <<PY\n$(ls / main.go)\nPY',
+                        "python3 -c 'n = 6 / 3; x = ('", "python3 -c 'n = 6 / 3; x = \"'", "python3 -c 'n = 6 /'",
+                        "python3 -c 'n = (6)/ 3'", "python3 -c 'n = (6) / 3; print(\"/\")'", 'python3 -c "print(6 / 3)"suffix',
+                        'python3 <<PY\n# parse / quoting failures\nPY'):
+            with self.subTest(command=command):
+                self.assertIn('/', [h['text'] for h in self.findings(('Shell', {'command': command}))['hits']])
+
     def test_inline_division_is_not_a_root_operand(self):
-        for command in ("python3 -c 'print(6 / 3)'", 'python3 -c "print(total / count)"'):
+        for command in ("python3 -c 'print(6 / 3)'", 'python3 -c "print(total / count)"',
+                        "python3 -c 'assert 6 / 3 == 2'", "python3 - <<'PY'\nassert 6 / 3 == 2\nPY",
+                        'python3 <<EOF\nx = 6\nprint(x / 3)\nEOF\n'):
             with self.subTest(command=command):
                 self.assertEqual(self.findings(('Shell', {'command': command}))['hits'], [])
 
     def test_logs_shell_locations_without_treating_syntax_as_access(self):
         commands = ['python3 -c "print(1)"', 'cat <<EOF\nlocal\nEOF', 'a && b || c', 'gofmt -w a.go',
                     './program', 'echo $(pwd)', 'cat local.go', 'go test ./...', '/usr/local/go/bin/go test',
-                    'cd /factory/pilot-runs/run-A/pack && cat example', 'cat /tmp/foo', 'x="unterminated', '# parse / quoting failures']
+                    'cd /factory/pilot-runs/run-A/pack && cat example', 'cat /tmp/foo', 'x="unterminated', '# parse failures']
         result = self.findings(*[('Shell', {'command': command}) for command in commands],
                                ('Glob', {'glob_pattern': '**/*.{go,md}'}),
                                ('Write', {'path': 'x.go', 'contents': 'example.invalid/gascity/stockroom/pkg'}))
