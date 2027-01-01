@@ -145,17 +145,18 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 
 | Reason | Event |
 |---|---|
-| `timeout`, `invalid_output`, `incomplete_coverage`, `tool_used`, `reviewer_declined`, `unresolved_requirement` | On a faulty packet, a miss. On a clean one, none |
+| `timeout`, `invalid_output`, `incomplete_coverage`, `tool_used`, `reviewer_declined`, `unresolved_requirement` | `run` with `"signal": "failed_review"`. On a faulty packet it counts as a miss; on a clean one, toward the limit for false alarms |
 | `repro_failed`, `cli_version_unavailable`, `infra_error`, `internal_error`, and `cli_exit` with status 125, 126 or 127 | `infra`, which allows one retry |
 | `no_build` from a `repro` on a clean packet | `infra` (`repro_failed`, oracle), not a false alarm: every admitted version builds |
 | `provider_error`, `model_mismatch` | `stop` |
 | Any other review that stopped, such as `cleanup_failed` or `interrupted` | None. The first call may still be running |
 | A record without this packet's hash, such as `packet_too_large` | None. Nothing shows that the reviewer got it |
 
-**For the experiment runner.** `review` prints the `event` that [`experiment.py`](../pilot-telemetry/README.md#phase-2-experiments) records; add the `slot` to a `run` event. `corpus.py units` prints the unit metadata. Both work for a private corpus with the same layout outside this checkout. The ledger and the design don't fit in two places, and the scorer doesn't paper over them:
+**For the experiment runner.** `review` prints the `event` that [`experiment.py`](../pilot-telemetry/README.md#phase-2-experiments) records; add the `slot` to a `run` event. `corpus.py units` prints the unit metadata. Both work for a private corpus with the same layout outside this checkout.
 
-- **A clean packet whose review failed has no event.** The ledger takes only true or false for "changes requested", and false would call the failed review clean. This needs a decision before E2 is registered.
-- **A package found to be at fault can't be removed.** The ledger requires 24 faulty and 12 clean packets and can only exclude a pair for infrastructure or contamination.
+**A `timeout` counts only if the reviewer had reported its model.** Before that, Docker may have been what hung, so it gives no event and needs a person.
+
+**Still open in the ledger:** the two Cursor pools share one cap and one reading. **And a package found to be at fault can't be removed.** The ledger requires 24 faulty and 12 clean packets and can only exclude a pair for infrastructure or contamination.
 
 ## One fix round (P8, R1 and R2)
 

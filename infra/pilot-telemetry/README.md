@@ -255,7 +255,8 @@ For `run` with `status: "ok"`:
   manifest profile, aggregate `config_sha256` and tool versions must then match
   that arm's first manifest (one shared pin for both arms of `aa-v1`).
 - E2, E4: `data` holds `signal` (true if that planted defect was caught, or if
-  changes were requested on that clean packet), `wall_seconds`, and the scoring
+  changes were requested on that clean packet; `"failed_review"` if the reviewer
+  got the packet and gave no usable answer), `wall_seconds`, and the scoring
   receipt's `receipt_sha256`. No private findings or oracle output go in the ledger.
 - E3: `data` holds the post-review `candidate_sha`, `attempts`, and `wall_seconds`.
   Keep the original SHA if review did not make a fix. Reveal the post-review
