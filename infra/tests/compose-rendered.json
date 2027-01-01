@@ -689,11 +689,11 @@
     }
   },
   "live with inputs: compose.yaml + infra/compose-claude-login.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -726,7 +726,7 @@
           ],
           "timeout": "5s"
         },
-        "image": "sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b",
+        "image": "sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967",
         "init": true,
         "networks": {
           "default": null
@@ -754,19 +754,19 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
   "live with inputs: compose.yaml + infra/compose-qualified.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -820,19 +820,19 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
   "live with inputs: compose.yaml + infra/compose-qualified.yaml + infra/compose-claude-login.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -893,15 +893,15 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
   "live with inputs: compose.yaml + infra/option-c/rehearsal-compose.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "services": {
       "city": {
         "cap_drop": [
@@ -949,19 +949,19 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
   "live with inputs: compose.yaml + infra/worker-guard-exact/compose.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -1015,19 +1015,19 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
   "live with inputs: compose.yaml + infra/worker-guard-exact/compose.yaml + infra/worker-guard-exact/compose-guarded-health.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -1075,10 +1075,10 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
@@ -1124,11 +1124,11 @@
     }
   },
   "live: compose.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -1154,7 +1154,7 @@
           ],
           "timeout": "5s"
         },
-        "image": "sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b",
+        "image": "sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967",
         "init": true,
         "networks": {
           "default": null
@@ -1182,10 +1182,10 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
@@ -1293,7 +1293,7 @@
           ],
           "timeout": "5s"
         },
-        "image": "sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b",
+        "image": "sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967",
         "init": true,
         "network_mode": "none",
         "pull_policy": "never",
@@ -1330,11 +1330,11 @@
     "__render_error__": "error while interpolating services.city.image: required variable OPTION_C_IMAGE is missing a value: set the rehearsed candidate image ID"
   },
   "live: compose.yaml + infra/worker-guard-exact/compose-guarded-health.yaml": {
-    "name": "gascity-factory-auto-v4",
+    "name": "gascity-factory-auto-v5",
     "networks": {
       "default": {
         "ipam": {},
-        "name": "gascity-factory-auto-v4_default"
+        "name": "gascity-factory-auto-v5_default"
       }
     },
     "services": {
@@ -1354,7 +1354,7 @@
           ],
           "timeout": "5s"
         },
-        "image": "sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b",
+        "image": "sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967",
         "init": true,
         "networks": {
           "default": null
@@ -1382,10 +1382,10 @@
     },
     "volumes": {
       "city-data": {
-        "name": "gascity-factory-auto-v4_city-data"
+        "name": "gascity-factory-auto-v5_city-data"
       },
       "city-home": {
-        "name": "gascity-factory-auto-v4_city-home"
+        "name": "gascity-factory-auto-v5_city-home"
       }
     }
   },
