@@ -382,6 +382,30 @@ Each worker gets a new context pack just before it starts, after its clean tree 
   - `infra:pack`: the renderer refused, crashed or ran out of time, or the pack could not be written. "The bead is too big" also needs a new plan. For anything else, fix the cause and follow [Guard recovery](#guard-recovery).
 - **Time.** The Go parser is compiled for each pack, because a worker could plant another program in the shared build cache. That took 3 to 7 seconds of the 30 that a launch has to prepare, and about 11 when it had one processor. The `launch` line in `stage.log` gives `seconds` in all, `before_tree` for the part that includes waiting for a claim, and `render`.
 
+### From a stockroom spec to an open PR
+
+Run on the host with the [planner dependencies](infra/planner/requirements.txt), the qualified Auto image and login, and no other factory running. Use a trusted local stockroom repository and the full SHA of the real `main` commit, **not** the batch's parentless seed. The default `--target` is `mikkel250/gascity-stockroom-pilot`.
+
+```sh
+factory=infra/operator/factory-run
+"$factory" new --spec "$spec" --repo "$repo" --base "$base"
+# Or start at host lineage, using candidate.bundle, chain.json, plan.json and spec.md:
+"$factory" new --candidate "$dir" --repo "$repo" --base "$base"
+```
+
+Add `--publish` to either `new` command to open a PR after a clean review or one verified fix. Without it, the publisher checks locally and stops at **ready to publish**. Run `infra/operator/factory-run resume ID --publish` to open that PR. The [publisher setup](infra/publisher/README.md#stockroom-publisher) must be complete first. Nothing merges the PR or runs a held-out oracle.
+
+Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists each try and its evidence directory. After an interruption or `no_result` (provider, Docker or incomplete evidence), resolve the fault and run `infra/operator/factory-run resume ID`. It keeps the publication choice, contains the interrupted try and allows one new try. A restarted factory needs a new launch in a fresh project. Two missing results need a person. A pass or a real refusal is never retried.
+
+| Stop | What to check before a new run |
+|---|---|
+| `unsupported_program`, `plan_blocked`, `plan_refused`, `prepare_refused` | Check the stockroom base and spec, answer the printed questions or inspect the rejected plan. |
+| `factory_unhealthy`, `guard_held`, `batch_failed`, `batch_timeout` | Check the factory, login and billing, [guard](#guard-recovery), or the last attempt in `report.txt`. The same stops apply to a fix batch. |
+| `changed`, `chain_mismatch`, invalid input, snapshot/export mismatch or [lineage refusal](infra/lineage/README.md) | The evidence changed, did not match or failed host checks. Recover the correct inputs; don't edit a try. |
+| `review_failed`, `cannot_review`, `needs_person` | The review was unusable, a request lacks a working reproducer, the program did not build, or retries ran out. Inspect the reason and findings. |
+| `fix_plan_failed`, `all_declined`, `returned_to_planner`, `recheck_failed` | No accepted fix plan, an outstanding request or repro gap, or no usable recheck. Inspect the fix plan and recheck; there is no second fix round. |
+| `secret_found`, `base_drift`, `target_not_configured`, other publisher refusals | Remove the secret, check both `main` refs and target setup, or reconcile the branch and PR using `publisher.json`. |
+
 ### Run a stockroom task
 
 **Run live once, on D1 ([evidence](docs/evidence/2026-12-31-first-live-stockroom-run.md)).** `stockroom` is the [benchmark's program](benchmark/README.md). Its plan brings its own spec, and its base commit comes in a Git bundle, because the pilot repository holds only Catalog. Use fresh volumes. [`benchmark-run approve`](docs/plans/frontier/stockroom-dispatch.md#51-needed-for-d1) (unit S6) makes the bundle and keeps the host's record of what was approved. Nothing here replaces that record: workers can write everything in the container.
