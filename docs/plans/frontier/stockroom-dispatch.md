@@ -256,7 +256,7 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 
 ## 8. Owner decisions
 
-1. **Which profile E0 runs on.** On December 30 both Cursor pools read 100% while Auto still worked. E0 has to measure pool points per task, and a full pool can't show any. Auto also picks its own model, which can change between runs. *Recommended:* use Auto now for D1, and run E0 after the January 6 reset on the profile that E1 to E4 will use, Composer or Luna.
+1. **Which profile E0 runs on.** On December 30 both Cursor pools read 100% while Auto still worked. E0 has to measure pool points per task, and a full pool can't show any. Auto also picks its own model, which can change between runs. *Decided (owner, January 1, 2027):* Auto until the January 6 reset, then E0 to E4 on `composer-pilot-v2`.
 2. **Merging S1 to S8,** S7's rehearsal PR included, unless the session's merge permission already covers them.
 
 ## 9. Postponed until after E0

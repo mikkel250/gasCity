@@ -285,7 +285,7 @@ E3 compares each E1 candidate before and after its round. Its wiring is designed
 
 ## 8. Owner decision
 
-**To confirm before E3 is registered: what counts when the recheck finds a gap.** Here the original counts, because charter §10 sends that work back to the planner. The cost is that a wrong recheck finding hides a real rescue. Counting the fixed candidate instead would give the recheck no effect.
+**Confirmed by the owner on January 1, 2027: what counts when the recheck finds a gap.** The original counts, because charter §10 sends that work back to the planner. The cost is that a wrong recheck finding hides a real rescue. Counting the fixed candidate instead would give the recheck no effect.
 
 ## 9. What was run, and what is not proven
 
