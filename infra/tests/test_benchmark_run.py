@@ -864,6 +864,49 @@ class Collect(Case):
         self.refused('not closed', *self.PASS, '--check-end')
         self.refused('written --reason', *self.end('infra'), '--check-end')
 
+    def test_check_end_recognizes_restart_without_clearing_stop(self):
+        marker = self.state / 'stopped/bench-1.json'
+        self.write(broken=['start'], snapshot='fail')
+        self.refused('volume-snapshot', *self.PASS)
+        before = marker.read_bytes()
+        for since in (None, '2026-12-30T10:00:00.5Z', '2026-12-30T10:00:00.4Z'):
+            self.write(broken=[], running=bool(since), started_at=since)
+            self.refused('not settled', *self.RETRY, '--check-end')
+        self.write(running=True, started_at='2026-12-30T10:00:00.6Z', snapshot='ok')
+        self.assertTrue(self.passes(*self.RETRY, '--check-end')['fits'])
+        self.assertEqual(marker.read_bytes(), before)
+        self.assertEqual(self.evidence().name, 'collect.1')
+        self.passes(*self.RETRY)
+        self.assertFalse(marker.exists())
+
+    def test_retry_cannot_cover_a_later_refusal(self):
+        self.write(snapshot='fail')
+        self.refused('volume-snapshot', *self.PASS)
+        self.write(snapshot='ok', lineage='fail')
+        self.refused('green_failed', *self.RETRY)
+        self.write(lineage='ok')
+        for more in (('--check-end',), ()):
+            self.refused('refusal', *self.RETRY, *more)
+        self.assertEqual(self.called('lineage'), 1)
+        note = json.loads((self.evidence() / 'retry.json').read_bytes())
+        self.assertEqual(note['refusals'], [{'collection': 'collect.1', 'tool': 'snapshot'}])
+
+    def test_interrupted_retry_finds_its_authorization_across_empty_directories(self):
+        self.write(snapshot='fail')
+        self.refused('volume-snapshot', *self.PASS)
+        self.write(snapshot='ok')
+        with patch.object(program, 'examine', side_effect=SystemExit(86)), self.assertRaises(SystemExit):
+            self.call(*self.RETRY)
+        note = self.evidence() / 'retry.json'
+        before = note.read_bytes()
+        (self.directory / 'collect.3').mkdir()
+        self.refused('no refusal', *self.PASS, '--retry', 'another reason')
+        self.assertTrue(self.passes(*self.RETRY, '--check-end')['fits'])
+        self.passes(*self.RETRY)
+        self.assertEqual(note.read_bytes(), before)
+        self.assertEqual(list(self.directory.glob('collect.*/retry.json')), [note])
+        self.assertEqual(self.receipt()['refusals'][0]['infrastructure'], self.RETRY[-1])
+
     def test_collect_measures_inputs_at_both_ends(self):
         with patch.object(program.Run, 'inputs', side_effect=[{'inputs_sha256': 'a' * 64},
                                                              {'inputs_sha256': 'b' * 64}]):
@@ -1752,6 +1795,21 @@ class Score(Case):
         self.write(next={'event': 'oracle', 'slot': slot, 'candidate_sha': candidate, **changes},
                    paired_outcomes=[{'unit': 'D1', 'class': 'bugfix', 'kind': 'scored', 'A': [row, *rows]}])
 
+    def test_measurement_error_preserves_raw_answer_for_recovery(self):
+        self.collected()
+        self.write(oracle='fail')
+        with patch.object(program.Oracle, 'verdict', side_effect=SystemExit(86)), self.assertRaises(SystemExit):
+            self.call(*self.SCORE)
+        start = self.directory / 'score/1.inputs.json'
+        before = start.read_bytes()
+        self.write(oracle='pass')
+        for error in (OSError('I/O'), program.freeze.Refuse('git ls-files failed')):
+            with patch.object(program.Run, 'inputs', side_effect=error):
+                self.refused(str(error), *self.SCORE, '--reconcile', 'check again')
+            self.assertEqual(start.read_bytes(), before)
+        self.assertEqual(self.passes(*self.SCORE, status=1)['oracle'], 'fail')
+        self.assertEqual(self.called('oracle'), 1)
+
     def test_cached_verdict_keeps_its_inputs_even_after_a_kill(self):
         self.collected()
         actual = program.Run(self.state, self.RUN).inputs()
@@ -1768,9 +1826,11 @@ class Score(Case):
         other = {**actual, 'inputs_sha256': '1' * 64}
         with patch.object(program.Run, 'inputs', return_value=other):
             self.refused('inputs', *self.SCORE)
-            self.refused('inputs', *self.SCORE, '--reconcile', 'try again')
         self.refused('inputs', *self.SCORE)
         self.assertEqual(self.called('oracle'), 1)
+        self.write(oracle='pass')
+        self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'confirmed drift')['oracle'], 'pass')
+        self.assertEqual(self.called('oracle'), 2)
 
     def test_score_never_relabels_cached_or_legacy_answers(self):
         self.collected()

@@ -1206,14 +1206,95 @@ result = state['oracle']"""))
         event, = self.events('run')
         self.assertEqual(event['data'], {'reason': 'docker', 'receipt_sha256': self.record()['receipt_sha256']})
 
-    def interrupt_writes(self, action, resume, expected):
-        """Kill after each synced file, including the benchmark child and experiment.py's ledger replacement."""
-        start = self.work / 'before'
-        start.mkdir()
+    def checkpoint(self):
+        start = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
         for tree in (self.bench, self.state, self.home):
             # Benchmark evidence is immutable. Link the fake results without opening a single sealed file.
             shutil.copytree(tree, start / tree.name, copy_function=os.link if tree == self.bench else shutil.copy2)
         shutil.copy2(self.ledger, start / self.ledger.name)
+
+        def restore():
+            for tree in (self.bench, self.state, self.home):
+                shutil.rmtree(tree)
+                shutil.copytree(start / tree.name, tree, copy_function=os.link if tree == self.bench else shutil.copy2)
+            shutil.copy2(start / self.ledger.name, self.ledger)
+
+        return restore
+
+    def test_commands_at_each_saved_state(self):
+        # Closed passing workflow. F finishes, R refuses, C cleans up only, S stops, N goes on.
+        commands = ('run', 'settle', 'reconcile', 'clear-audit', 'cancel', 'stop', 'attest')
+        gates = ('--end', 'gates_passed', '--reason', 'seen')
+        oracle = ('--end', 'infra', '--cause', 'oracle', '--reason', 'still down')
+        options = {'run': (), 'attest': (), 'stop': ('--reason', 'provider', '--evidence', 'login failed')}
+
+        def check(state, outcomes):
+            restore = self.checkpoint()
+            options['settle'] = oracle if state == 'oracle infra' else gates
+            for command, outcome in zip(commands, outcomes, strict=True):
+                with self.subTest(state=state, command=command), patch.object(program.Loop, 'next_action',
+                                                                            return_value=(None, None)):
+                    restore()
+                    self.write(oracle='pass', oracle_exit=None)
+                    before = self.events()
+                    status = program.REFUSED if outcome in 'RC' else program.DONE
+                    self.expect(status, command, self.state, *options.get(command, ('--reason', 'reviewed')),
+                                says='only cleanup' if outcome == 'C' else '')
+                    if outcome == 'F':
+                        event, = self.events()
+                        self.assertEqual(event['status'], 'infra' if command == 'settle' and state == 'oracle infra' else 'ok')
+                    elif outcome == 'S':
+                        self.assertEqual(self.events()[:-1], before)
+                        self.assertEqual(self.events()[-1]['event'], 'stop')
+                    else:
+                        self.assertEqual(self.events(), before)
+                    self.assertEqual(bool(self.record().get('done')), outcome != 'R' or state == 'done')
+                    self.assertEqual(len(self.launched_once()), 1)
+            restore()
+
+        with patch.object(program.Loop, 'wait', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        check('launched', 'FFRRRSR')
+        with patch.object(program.Loop, 'collect', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        check('audited', 'FFRRRSR')
+        with patch.object(program.Loop, 'keep', self.cut_after_decision()), self.assertRaises(Killed):
+            self.call('settle', self.state, *gates)
+        check('decided', 'RFRRRSR')
+        with patch.object(program.Loop, 'score', side_effect=Killed), self.assertRaises(Killed):
+            self.call('settle', self.state, *gates)
+        check('collected', 'RFFRRSR')
+        self.write(oracle='silent', oracle_exit=3)
+        self.settle('gates_passed', status=program.REFUSED, says='no answer')
+        check('oracle try open', 'RRFRRSR')
+        self.write(oracle='infra', oracle_exit=None)
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='oracle answered')
+        check('oracle infra', 'RFFRRSR')
+        self.write(oracle='pass')
+        with patch.object(program.Loop, 'record_run', side_effect=Killed), self.assertRaises(Killed):
+            self.call('reconcile', self.state, '--reason', 'retry')
+        check('scored', 'RFRRRSR')
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='scored')
+        with patch.object(program.Docker, 'stop', side_effect=Killed), self.assertRaises(Killed):
+            self.call('settle', self.state, *gates)
+        check('in ledger', 'NCCCCSC')
+        with patch.object(program.Loop, 'next_action', return_value=(None, None)):
+            self.run_loop(0)
+        check('done', 'NRRRRSR')
+
+    def cut_after_decision(self):
+        keep = program.Loop.keep
+
+        def cut(loop, record, **values):
+            keep(loop, record, **values)
+            if 'decision' in values:
+                raise Killed
+
+        return cut
+
+    def interrupt_writes(self, action, resume, expected, *, stopping=False):
+        """Kill after each synced file, including the benchmark child and experiment.py's ledger replacement."""
+        restore = self.checkpoint()
         save, command = program.save, program.command
         trace = self.home / 'writes'
 
@@ -1240,10 +1321,7 @@ result = state['oracle']"""))
         # Never dispatch a second slot; the resumed command must leave exactly one event.
         with patch.object(program.Loop, 'next_action', return_value=(None, None)):
             for cut in range(1, 60):
-                for tree in (self.bench, self.state, self.home):
-                    shutil.rmtree(tree)
-                    shutil.copytree(start / tree.name, tree, copy_function=os.link if tree == self.bench else shutil.copy2)
-                shutil.copy2(start / self.ledger.name, self.ledger)
+                restore()
                 try:
                     with patch.object(program, 'save', cutting), patch.object(program, 'command', child), \
                             patch.dict(os.environ, CUT_AFTER=str(cut)):
@@ -1256,7 +1334,14 @@ result = state['oracle']"""))
                         if list((self.bench / 'stopped').glob('*.json')):
                             self.assertTrue(self.read()['running'])
                             program.Loop(self.state).benchmark('clear-stop', self.record()['project'])
-                        if not self.record().get('done'):
+                        if stopping:
+                            self.assertTrue((self.state / 'stop-evidence.json').exists())
+                            if not self.events('stop'):
+                                self.run_loop(program.REFUSED, says='repeat stop')
+                            self.expect(0, *resume())
+                            self.assertEqual([e['event'] for e in self.events()], ['run', 'stop'])
+                            self.assertEqual(self.analyze()['decision'], 'stopped')
+                        elif not self.record().get('done'):
                             self.expect(0, *resume())
                         self.assertTrue(self.record()['done'])
                         event, = self.events('run')
@@ -1393,6 +1478,69 @@ result = state['oracle']"""))
                 with patch.object(program.Loop, 'benchmark', changed):
                     self.settle('gates_passed', status=program.REFUSED, says='frozen input')
                 self.nothing_recorded()
+
+    def test_gates_decision_allows_later_independent_host_retries(self):
+        with patch.object(program.Loop, 'collect', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        self.write(snapshot='fail')
+        self.settle('gates_passed', status=program.REFUSED, says='snapshot')
+        decision = self.record()['decision']
+        self.write(snapshot='ok', export='fail')
+        self.settle('gates_passed', '--retry-collect', 'disk full', status=program.REFUSED, says='export')
+        self.write(export='ok')
+        self.settle('gates_passed', '--retry-collect', 'disk full', status=program.REFUSED, says='refusal')
+        self.settle('gates_passed', '--retry-collect', ' ', status=program.REFUSED, says='nonblank')
+        self.settle('gates_passed', '--retry-collect', 'exporter unavailable')
+        self.assertEqual(self.record()['decision'], decision)
+        receipt = program.load(self.bench / 'runs' / self.record()['run'] / 'receipt.json')
+        self.assertEqual([(r['collection'], r['tool'], r['infrastructure']) for r in receipt['refusals']],
+                         [('collect.1', 'snapshot', 'disk full'), ('collect.2', 'export', 'exporter unavailable')])
+
+    def test_replaying_interrupted_retry_cannot_overrule_lineage(self):
+        self.write(snapshot='fail')
+        self.run_loop(program.PAUSED)
+        self.write(snapshot='ok', lineage='fail')
+        retry = ('--retry-collect', 'disk full')
+        real = program.Loop.benchmark
+
+        def cut(loop, *args, **kwargs):
+            try:
+                return real(loop, *args, **kwargs)
+            finally:
+                if 'collect' in args and '--check-end' not in args:
+                    raise Killed
+
+        with patch.object(program.Loop, 'benchmark', cut), self.assertRaises(Killed):
+            self.settle('gates_passed', *retry)
+        self.write(lineage='ok')
+        self.settle('gates_passed', *retry, status=program.REFUSED, says='refusal')
+        self.assertFalse((self.bench / 'runs' / self.record()['run'] / 'collect.3').exists())
+        self.nothing_recorded()
+
+    def test_gates_decision_survives_oracle_disposition(self):
+        self.write(snapshot='fail')
+        self.run_loop(program.PAUSED)
+        self.write(snapshot='ok', oracle='infra')
+        self.settle('gates_passed', '--retry-collect', 'disk full', status=program.REFUSED, says='oracle answered')
+        decision = self.record()['decision']
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='oracle answered')
+        sha = self.record()['oracle_infra_sha256']
+        with patch.object(program.Loop, 'record_run', side_effect=Killed), self.assertRaises(Killed):
+            self.settle('infra', '--cause', 'oracle')
+        self.assertEqual(self.record()['decision'], decision)
+        self.assertEqual(self.record()['oracle_disposition']['reason'], 'seen')
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='decision')
+        self.settle('gates_passed', status=program.REFUSED, says='decision')
+        self.expect(program.REFUSED, 'settle', self.state, '--end', 'infra', '--cause', 'oracle',
+                    '--reason', 'different', says='decision')
+        self.settle('infra', '--cause', 'oracle')
+        self.assertEqual(self.events('run')[0]['data'], {'reason': 'oracle', 'receipt_sha256': sha})
+
+    def test_stop_after_interrupted_finish_is_durable_through_every_write(self):
+        with patch.object(program.Docker, 'stop', side_effect=Killed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        stop = ('stop', self.state, '--reason', 'provider', '--evidence', 'login failed')
+        self.interrupt_writes(stop, lambda: stop, 'ok', stopping=True)
 
     def test_retry_collect_uses_benchmark_run_and_keeps_the_reason(self):
         self.write(snapshot='fail')
@@ -1989,6 +2137,17 @@ class Audit(unittest.TestCase):
                           ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A/../run-B'}))):
             with self.subTest(use=use):
                 self.assertIn(rule, [hit['rule'] for hit in self.findings(use)['hits']])
+
+    def test_attached_outside_paths_and_root_operands(self):
+        for command in ('grep -f/etc/hosts main.go', 'grep --file=/etc/hosts main.go', 'cc -I../../x',
+                        'grep -f../x main.go', 'find /', 'ls /', 'ls / /tmp'):
+            with self.subTest(command=command):
+                self.assertIn('outside', [h['rule'] for h in self.findings(('Shell', {'command': command}))['hits']])
+
+    def test_inline_division_is_not_a_root_operand(self):
+        for command in ("python3 -c 'print(6 / 3)'", 'python3 -c "print(total / count)"'):
+            with self.subTest(command=command):
+                self.assertEqual(self.findings(('Shell', {'command': command}))['hits'], [])
 
     def test_logs_shell_locations_without_treating_syntax_as_access(self):
         commands = ['python3 -c "print(1)"', 'cat <<EOF\nlocal\nEOF', 'a && b || c', 'gofmt -w a.go',
