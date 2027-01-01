@@ -18,7 +18,7 @@ from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider
                    validate_manifest, validate_quota_bounds, validate_snapshot, window_readings)
 from experiment_contract import (FingerprintDrift, REVIEW_RULES, analyzer_sha256, check_fingerprint,
                                  check_inputs, profile_sha256, read_registration, schedule, units_sha256)
-from experiment_rules import decide, result, simulate
+from experiment_rules import FAILED_REVIEW, decide, result, simulate
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -184,7 +184,7 @@ class Ledger:
     def score_run(self, slot, unit, data, *, replaying):
         if self.rule in REVIEW_RULES:
             fields(data, 'review evidence', 'signal receipt_sha256 wall_seconds')
-            require(type(data['signal']) is bool and matches(data['receipt_sha256'], SHA256),
+            require((type(data['signal']) is bool or data['signal'] == FAILED_REVIEW) and matches(data['receipt_sha256'], SHA256),
                     'invalid reviewer artifact score')
             check_wall(data)
             return {'signal': data['signal'], 'attempts': 1, 'wall_seconds': data['wall_seconds']}

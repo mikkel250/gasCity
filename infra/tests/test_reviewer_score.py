@@ -140,19 +140,19 @@ class Scoring(unittest.TestCase):
                     receipt = self.score(self.failure(reason, package, status), package)
                     self.assertEqual(receipt['outcome'], 'failed_review')
                     event, why = corpus_score.ledger_event(receipt, 'd' * 64)
-                    if package == CLEAN:
-                        # Nothing that the ledger would read as "no changes requested".
-                        self.assertFalse(event and event.get('status') == 'ok')
+                    if event and event.get('status') == 'ok':
+                        # Nothing that the ledger would read as an answer of the reviewer.
+                        self.assertEqual(event['data']['signal'], 'failed_review')
                     self.assertEqual(event is None, bool(why))
 
     def test_each_reason_gives_its_own_event_or_none(self):
         def infra(name):
             return {'event': 'run', 'status': 'infra', 'data': {'reason': name, 'receipt_sha256': 'd' * 64}}
         provider = {'event': 'stop', 'reason': 'provider', 'receipt_sha256': 'd' * 64}
-        missed = {'event': 'run', 'status': 'ok', 'data': {'signal': False, 'receipt_sha256': 'd' * 64, 'wall_seconds': 8}}
+        failed = {'event': 'run', 'status': 'ok', 'data': {'signal': 'failed_review', 'receipt_sha256': 'd' * 64, 'wall_seconds': 8}}
         stopped = {'stop': True}
         for reason, fields, faulty, clean in (
-                *((reason, {}, missed, None) for reason in ('timeout', 'invalid_output', 'incomplete_coverage', 'tool_used',
+                *((reason, {}, failed, failed) for reason in ('timeout', 'invalid_output', 'incomplete_coverage', 'tool_used',
                                                             'reviewer_declined', 'unresolved_requirement')),
                 ('repro_failed', {}, infra('oracle'), infra('oracle')),
                 ('cli_version_unavailable', {}, infra('docker'), infra('docker')),

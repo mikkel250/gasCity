@@ -191,11 +191,10 @@ def ledger_event(receipt, receipt_sha256):
             return {'event': 'run', 'status': 'infra', 'data': {'reason': failed, 'receipt_sha256': receipt_sha256}}, ''
         if reason not in REVIEWER:
             return None, f'the review failed in a way that says nothing about the reviewer ({reason}): a person must look'
-        if receipt['kind'] == 'clean':
-            # A false signal would say that the reviewer passed the clean diff, which it did not.
-            return None, 'the ledger has no form for a clean packet whose review failed'
+    # A failed review is a signal of its own: false would say that the reviewer passed the diff, which it did not.
+    signal = 'failed_review' if receipt['outcome'] == 'failed_review' else receipt['outcome'] in ('caught', 'false_alarm')
     return {'event': 'run', 'status': 'ok',
-            'data': {'signal': receipt['outcome'] in ('caught', 'false_alarm'), 'receipt_sha256': receipt_sha256,
+            'data': {'signal': signal, 'receipt_sha256': receipt_sha256,
                      'wall_seconds': receipt['wall_seconds']}}, ''
 
 
