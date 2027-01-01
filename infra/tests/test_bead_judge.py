@@ -457,6 +457,31 @@ class RedRules(JudgeCase):
         verdict = self.red('C4', source)
         self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
 
+    def test_retry_detail_keeps_the_failure_between_passing_tests(self):
+        noise = ('\tfor i := range 200 {\n\t\tt.Run(fmt.Sprintf("a passing subtest with a long name %d", i), '
+                 'func(t *testing.T) { t.Log("nothing wrong") })\n\t}\n')
+        body = ('records, _ := readRecords(strings.NewReader("a"))\n' + noise
+                + '\tt.Run("bad", func(t *testing.T) {\n\t\tif len(records) != 9 {\n\t\t\tt.Error("the failed assertion")\n\t\t}\n\t})\n'
+                + noise)
+        red = self.repo.commit([CHAIN.beads['C2'][0]],
+                               {'catalog_c2_test.go': self.c2(body, '"fmt"\n\t"strings"\n\t"testing"').encode()})
+        verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=red, test_commit=red)
+        self.refused(verdict, 'green:test:TestCatalogC2', detail='the failed assertion')
+        self.assertNotIn('a passing subtest', verdict['detail'])
+
+    def test_retry_detail_keeps_everything_unless_a_test_simply_failed(self):
+        good, bad = ('p', 'TestGood'), ('p', 'TestBad')
+        lines = [(None, 'build\n'), (good, 'trace\n'), (bad, 'assertion\n')]
+        def detail(outcome, end=('exit', 1), status=1, lines=lines):
+            return bead_judge.Suite({good: ['run', 'pass'], bad: ['run', outcome]}, [bead_judge.Binary(*end, 0.1)], status,
+                                    False, ''.join(text for _, text in lines), lines).detail
+        self.assertEqual(detail('fail'), 'build\nassertion\n')
+        everything = 'build\ntrace\nassertion\n'
+        self.assertEqual(detail('pass', ('exit', 0), 0), everything)
+        for end in (('hung', 0), ('signal', 9), ('exit', 2)):
+            self.assertEqual(detail('fail', end), everything, end)
+        self.assertEqual(detail('fail', lines=[(good, 'only\n')]), 'only\n')
+
     def test_unbuildable_test_file_is_the_commits_fault(self):
         # The go command names no line for these, and the parent builds.
         good = fixture_test('C2').decode()
@@ -473,7 +498,7 @@ class RedRules(JudgeCase):
                 '\tt.Run(name, func(t *testing.T) {\n'
                 '\t\tif records, _ := readRecords(strings.NewReader("a")); len(records) != 1 {\n\t\t\tt.Fatal(records)\n\t\t}\n\t})')
         self.refused(self.red('C2', self.c2(body, '"os"\n\t"path/filepath"\n\t"strings"\n\t"testing"')),
-                     'red:not-repeatable', 'other subtests')
+                     'red:not-repeatable', 'other results for TestCatalogC2/first, TestCatalogC2/second$')
 
     def test_follow_on_errors_of_a_missing_symbol_are_allowed(self):
         # With readRecords undefined, the compiler also reports the call to must, at the same place.
