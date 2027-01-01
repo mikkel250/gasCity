@@ -1,0 +1,354 @@
+"""Host steps for factory-run. A batch can use either the original or the fix planner's inputs."""
+from argparse import Namespace
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import uuid
+
+from infra.planner import preflight, runner
+from infra.reviewer import fix_planner
+from infra.oracle import export_candidate
+from infra.lineage import catalog as lineage
+
+ROOT = Path(__file__).resolve().parents[2]
+CONTEXT = 'desktop-linux'
+IMAGE = 'sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967'
+LOGIN_VOLUME = 'gascity-factory-auto-v5_city-home'
+PROFILE, MODEL = 'auto-pilot-v1', 'auto'
+TOOLS = '/opt/factory/pilot-workflow'
+
+
+class Stop(Exception):
+    """A result. Resume must show it, not try again."""
+
+
+class NoResult(Exception):
+    """An interrupted tool, provider or Docker operation."""
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def parse(data, reason):
+    try:
+        value = json.loads(data, object_pairs_hook=preflight.unique_json_object)
+        if isinstance(value, dict):
+            return value
+    except (ValueError, RecursionError):
+        pass
+    raise Stop(reason)
+
+
+def command(*args, output=None, data=b'', timeout=120, check=True):
+    env = {k: os.environ[k] for k in ('HOME', 'PATH', 'USER', 'TMPDIR') if k in os.environ}
+    env.update(DOCKER_CONTEXT=CONTEXT, GASCITY_FACTORY_IMAGE=IMAGE)
+    result = subprocess.run(args, cwd=ROOT, env=env, input=data, capture_output=True, timeout=timeout)
+    if output:
+        output.write_bytes(result.stdout)
+        if result.stderr:
+            output.with_name(output.name + '.err').write_bytes(result.stderr)
+    if check and result.returncode:
+        raise NoResult(f'{args[0]} {args[1]} exited {result.returncode}')
+    return result
+
+
+def docker(*args, **kwargs):
+    return command('docker', *args, **kwargs).stdout.decode().strip()
+
+
+def running_since(project):
+    result = command('docker', 'inspect', '--format', '{{json .State}}', project + '-city-1', check=False)
+    if result.returncode:
+        if b'No such' in result.stderr:  # Compose may have died before creating the container.
+            return None
+        raise NoResult(f'cannot inspect {project}')
+    state = parse(result.stdout, 'factory_unhealthy')
+    if state.get('Running') is False:
+        return None
+    if state.get('Running') is not True or not state.get('StartedAt'):
+        raise NoResult(f'cannot determine start time of {project}')
+    return state['StartedAt']
+
+
+def stop(project):
+    if project and running_since(project):
+        docker('stop', '-t', '60', project + '-city-1')
+
+
+def contain(record):
+    # Planner, exporter and lineage run in this process, so their Docker labels all use the recorded PID.
+    for tool in ('planner', 'export', 'lineage', 'publisher', 'review'):
+        ids = docker('ps', '-aq', '--filter', f"label=org.gascity.{tool}.pid={record['pid']}").split()
+        if ids:
+            docker('rm', '-f', *ids)
+    if not record.get('waiting_for'):
+        stop(record.get('project'))
+
+
+def seed(run):
+    spec = (run.path / 'spec.md').read_bytes()
+    if runner.sha256(spec) != run.data['spec_sha256']:
+        raise Stop('changed spec.md')
+    repo, base = Path(run.data['repo']), run.data['base']
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            checkout = Path(work) / 'checkout'
+            runner.export_commit(repo, base, checkout)
+            if preflight.run_target(spec, base, checkout) != preflight.STOCKROOM:
+                raise Stop('unsupported_program')
+        run.current['seed'] = fix_planner._seed(repo, base, run.out)
+    except (runner.Refused, ValueError) as exc:
+        raise Stop(f'unsupported_program: {exc}') from None
+    (run.out / 'spec.md').write_bytes(spec)
+
+
+def exclusive(city=None):
+    for name in docker('ps', '--format', '{{.Names}}').splitlines():
+        if name != city and re.fullmatch(r'gascity-.*-city-1', name):
+            raise Stop(f'factory_unhealthy: {name} already running')
+
+
+def subscription(city=None):
+    """Check the actual login used by the next call. Neither status nor raw usage goes to a log."""
+    probe = 'cursor-agent status 2>&1 | grep -q "Logged in" || exit 42; exec cursor-agent usage --json'
+    if city:
+        args = ['exec', city, 'sh', '-ec', probe]
+    else:
+        args = ['run', '--rm', '--pull', 'never', '--log-driver', 'none', '--entrypoint', 'sh',
+                '--label', f'org.gascity.planner.pid={os.getpid()}', '--mount',
+                f'type=volume,src={LOGIN_VOLUME},volume-subpath={runner.LOGIN_FILE},'
+                f'dst={runner.CONTAINER_HOME}/{runner.LOGIN_FILE},readonly,volume-nocopy', IMAGE, '-ec', probe]
+    result = command('docker', *args, check=False)
+    if result.returncode:
+        raise NoResult('factory_unhealthy: login or usage check failed')
+    usage = parse(result.stdout, 'factory_unhealthy: unreadable usage')
+    mode = usage.get('payAsYouGo')
+    if not isinstance(mode, dict) or mode.get('mode') != 'disabled':
+        raise Stop('factory_unhealthy: pay-as-you-go must be disabled')
+
+
+def plan(run):
+    exclusive()
+    if docker('image', 'inspect', '--format', '{{.Id}}', IMAGE) != IMAGE:
+        raise Stop('factory_unhealthy: wrong image')
+    subscription()
+    out = run.out / 'planner'
+    spec = run.file('seed', 'spec.md')
+    base = run.latest('seed')['seed']
+    args = ['--run-mode', '--repo', str(spec.parent / 'seed.git'), '--base-commit', base, '--spec', str(spec),
+            '--image', IMAGE, '--login-volume', LOGIN_VOLUME, '--timeout-seconds', '900', '--output', str(out)]
+    with (run.out / 'planner.log').open('w') as log, redirect_stdout(log), redirect_stderr(log):
+        try:
+            status = runner.main(args)
+        except SystemExit:
+            raise NoResult('planner did not start: see planner.log') from None
+    record_path = (out / 'planner-run.json').rename(run.out / 'planner-run.json')
+    record = parse(record_path.read_bytes(), 'plan_refused')
+    if record.get('outcome') == 'refused':
+        reason = record.get('reason')
+        if reason in ('cli_failed', 'timeout', 'docker_failed', 'setup_failed', 'cleanup_failed', 'no_result',
+                      'interrupted', 'output_limit'):
+            raise NoResult(reason)
+        raise Stop(f'plan_refused: {reason}')
+    path = (out / 'plan.json').rename(run.out / 'plan.json')
+    proposal = parse(path.read_bytes(), 'plan_refused')
+    if status == 3 and record.get('outcome') == 'blocked':
+        raise Stop('plan_blocked: ' + json.dumps(proposal.get('questions')))
+    if (status or record.get('outcome') != 'ready' or proposal.get('status') != 'ready'
+            or record.get('profile') != PROFILE or record.get('requested_model') != MODEL
+            or record.get('plan_sha256') != digest(path) or proposal.get('base_commit') != base
+            or proposal.get('spec_sha256') != digest(spec)):
+        raise Stop('plan_refused: planner record does not match the request')
+
+
+def up(project, out):
+    docker('compose', '-p', project, '-f', 'compose.yaml', '-f', 'infra/compose-qualified.yaml', 'up',
+           '--no-build', '--no-recreate', '--pull', 'never', '-d', '--wait', '--wait-timeout', '240', 'city',
+           timeout=300, output=out / 'up.log')
+    if docker('inspect', '-f', '{{.Image}}', project + '-city-1') != IMAGE:
+        raise Stop('factory_unhealthy: wrong image')
+
+
+def launch(seed_step, plan_step, run):
+    files = [run.file(seed_step, 'seed.bundle'), run.file(seed_step, 'spec.md'), run.file(plan_step, 'plan.json')]
+    exclusive()
+    project = 'gascity-frun-' + uuid.uuid4().hex[:16]
+    city = project + '-city-1'
+    if (any(v.startswith(project + '_') for v in docker('volume', 'ls', '-q').split())
+            or docker('ps', '-aq', '--filter', f'label=com.docker.compose.project={project}')):
+        raise Stop('factory_unhealthy: project already exists')
+    run.current.update(project=project)
+    run.save()
+    up(project, run.out)
+    inside = ('exec', '-w', '/factory/city', city)
+    profile = parse(docker(*inside, 'python3', '-I', TOOLS + '/validate-profile.py', output=run.out / 'profile.json'),
+                    'factory_unhealthy: invalid profile')
+    if (profile.get('profile'), profile.get('requested_model'), profile.get('provider')) != (PROFILE, MODEL, 'cursor'):
+        raise Stop('factory_unhealthy: wrong profile')
+    docker(*inside, 'gc', 'doctor', '--check', 'config-valid,config-refs,config-semantics,controller',
+           output=run.out / 'doctor.txt')
+    docker('run', '--rm', '--pull', 'never', '--network', 'none', '--user', '0', '--entrypoint', 'sh',
+           '--label', f'org.gascity.planner.pid={os.getpid()}', '-v', LOGIN_VOLUME + ':/from:ro',
+           '-v', project + '_city-home:/to', IMAGE, '-ec', 'umask 077; mkdir -p /to/.config/cursor; '
+           'cp /from/.config/cursor/auth.json /to/.config/cursor/auth.json; chown -R 10001:10001 /to/.config')
+    upload = docker(*inside, 'sh', '-ec', 'mkdir -p /factory/pilot-runs; mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
+    for path in files:
+        docker('exec', '-i', city, 'sh', '-c', 'cat > "$1"', '_', f'{upload}/{path.name}', data=path.read_bytes())
+    prepared = command('docker', *inside, 'pilot-run', 'prepare', '--plan', upload + '/plan.json', '--spec',
+                       upload + '/spec.md', '--seed', upload + '/seed.bundle', output=run.out / 'prepare.txt',
+                       check=False, timeout=600)
+    pilot = prepared.stdout.decode().strip()
+    if prepared.returncode and b'pilot-run:' not in prepared.stderr:
+        raise NoResult('prepare interrupted')
+    if prepared.returncode or not re.fullmatch('run-[a-zA-Z0-9]+', pilot):
+        raise Stop('prepare_refused')
+    exclusive(city)
+    subscription(city)
+    check_guard(city, run.out)
+    since = running_since(project)
+    if not since:
+        raise NoResult('factory_unhealthy: city stopped before launch')
+    run.current.update(pilot=pilot, launched_at=since)
+    run.save()
+    result = command('docker', *inside, 'pilot-run', 'launch', pilot, output=run.out / 'launch.txt', check=False)
+    if result.returncode:
+        if b'pilot-run:' in result.stderr:
+            raise Stop('factory_unhealthy: launch refused')
+        raise NoResult('launch interrupted')
+
+
+def check_guard(city, out):
+    guard = command('docker', 'exec', city, TOOLS + '/cursor-guard', 'status', output=out / 'guard.json', check=False)
+    if not guard.stdout and guard.returncode:
+        raise NoResult('guard unavailable')
+    if parse(guard.stdout, 'guard_held').get('guard') != 'clear' or guard.returncode:
+        raise Stop('guard_held')
+
+
+def wait(launch_step, run):
+    launched = run.latest(launch_step)
+    project, pilot = launched['project'], launched['pilot']
+    run.current.update(project=project, waiting_for=launch_step)
+    run.save()
+    run.file(launch_step, 'launch.txt')
+    inside = ('docker', 'exec', project + '-city-1')
+    result = command(*inside, 'pilot-run', 'wait', pilot, '--timeout', '95m', timeout=6000,
+                     output=run.out / 'wait.txt', check=False)
+    report = command(*inside, 'pilot-run', 'report', pilot, output=run.out / 'report.txt', check=False)
+    check_guard(project + '-city-1', run.out)
+    if result.returncode == 2:
+        raise Stop('batch_timeout')
+    if result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
+        lines = [line for line in report.stdout.decode().splitlines() if ' attempt ' in line]
+        raise Stop('batch_failed: ' + (lines[-1] if lines else 'see report.txt'))
+    if result.returncode or report.returncode:
+        if b'pilot-run:' in result.stderr + report.stderr:
+            raise Stop('batch_failed: see wait.txt and report.txt')
+        raise NoResult('wait or report failed')
+
+
+def verify(run, launch_step, plan_path, base):
+    launched = run.latest(launch_step)
+    project = launched['project']
+    city = project + '-city-1'
+    text = run.file(launch_step, 'launch.txt').read_bytes().splitlines()
+    snapshot = parse(text[-1] if text else b'', 'chain_mismatch')
+    if not running_since(project):
+        exclusive()
+        up(project, run.out)  # A previous collection may have stopped the factory for the snapshot.
+    result = command('docker', 'exec', city, 'pilot-run', 'verify', launched['pilot'],
+                     output=run.out / 'chain.json', timeout=4 * 3600, check=False)
+    if result.returncode and b'pilot-run:' not in result.stderr:
+        raise NoResult('verify interrupted')
+    chain = parse(result.stdout, 'chain_mismatch')
+    main = docker('exec', city, 'python3', '-I', TOOLS + '/pilot-batch', 'git', '-C', '/factory/pilot',
+                  'rev-parse', '--verify', 'refs/heads/main')
+    commits = chain.get('commits')
+    plan_data = parse(plan_path.read_bytes(), 'chain_mismatch')
+    beads = list(preflight.ordered_ancestors({b['id']: b for b in plan_data['beads']}))
+    stages = [(bead, stage) for bead in beads for stage in ('red', 'green')]
+    bound = dict(base=base, profile=PROFILE, config_sha256=snapshot.get('config_sha256'), plan_sha256=digest(plan_path))
+    if (result.returncode or 'replay' in snapshot or snapshot.get('run') != launched['pilot']
+            or snapshot.get('main') != main or not runner.COMMIT.fullmatch(main)
+            or not re.fullmatch('[a-f0-9]{64}', str(bound['config_sha256']))
+            or any(snapshot.get(k) != v for k, v in bound.items()) or chain != dict(bound, schema=1, commits=commits)
+            or snapshot.get('beads') != beads or not isinstance(commits, list) or not commits
+            or any(not isinstance(row, dict) or not runner.COMMIT.fullmatch(str(row.get('commit'))) for row in commits)
+            or [(row.get('bead'), row.get('stage')) for row in commits] != stages):
+        raise Stop('chain_mismatch')
+    return chain
+
+
+def export(run, base, candidate):
+    project = run.current['project']
+    stop(project)
+    target = run.path.parent.parent / 'backups' / f'{project}-{run.out.name}'
+    target.parent.mkdir(exist_ok=True)
+    run.current['snapshot'] = str(target)
+    run.save()
+    command('bash', ROOT / 'infra/operator/volume-snapshot.sh', '--context', CONTEXT, '--project', project,
+            '--archive-image', IMAGE, '--backup-dir', target, timeout=2100, output=run.out / 'snapshot.txt')
+    manifest = parse((target / 'manifest.json').read_bytes(), 'snapshot_mismatch')
+    archive = target / 'city-data.tar.gz'
+    checksum = digest(archive)
+    if manifest.get('compose_project') != project or manifest.get('archive_sha256', {}).get('data') != checksum:
+        raise Stop('snapshot_mismatch')
+    bundle = run.out / 'candidate.bundle'
+    receipt = dict(schema=2, image=export_candidate.IMAGE)
+    args = Namespace(context=CONTEXT, snapshot=archive, snapshot_sha256=checksum, output=bundle,
+                     base=base, candidate=candidate)
+    try:
+        export_candidate.export(args, receipt)
+        receipt['reason'] = 'exported'
+    except export_candidate.Refused as exc:
+        receipt['reason'] = exc.reason
+        if exc.reason in ('infra_error', 'cleanup_failed', 'docker_timeout', 'export_timeout', 'interrupted'):
+            raise NoResult(exc.reason) from None
+        raise Stop(exc.reason) from None
+    finally:
+        (run.out / 'export.json').write_text(json.dumps(receipt) + '\n')
+    if receipt.get('bundle_sha256') != digest(bundle):
+        raise Stop('export_mismatch')
+    return bundle
+
+
+def check_lineage(run, bundle, plan_path, spec, chain):
+    candidate = chain['commits'][-1]['commit']
+    approved = dict(bundle_sha256=digest(bundle), plan_sha256=chain['plan_sha256'], base=chain['base'],
+                    candidate=candidate, judged=len(chain['commits']))
+    status, verdict = lineage.run(['--bundle-sha256', approved['bundle_sha256'], '--plan-sha256',
+                                   approved['plan_sha256'], '--spec', str(spec), str(bundle), str(plan_path), candidate])
+    (run.out / 'lineage.json').write_text(json.dumps(verdict) + '\n')
+    if status == 3:
+        raise NoResult(verdict['reason'])
+    if status or verdict.get('reason') != 'pass':
+        raise Stop(verdict['reason'])
+    commits = [{k: row.get(k) for k in ('bead', 'stage', 'commit')} for row in verdict.get('commits', [])]
+    if any(verdict.get(k) != v for k, v in approved.items()) or commits != chain['commits']:
+        raise Stop('chain_mismatch')
+
+
+def collect(seed_step, plan_step, launch_step, run):
+    run.current['project'] = run.latest(launch_step)['project']
+    run.save()
+    base = run.latest(seed_step)['seed']
+    plan_path = run.file(plan_step, 'plan.json')
+    chain = verify(run, launch_step, plan_path, base)
+    candidate = run.current['candidate'] = chain['commits'][-1]['commit']
+    bundle = export(run, base, candidate)
+    check_lineage(run, bundle, plan_path, run.file(seed_step, 'spec.md'), chain)
+
+
+def steps(seed_step, plan_step, prefix=''):
+    """For a fix, both inputs come from the fix-plan try, with prefix='fix-'."""
+    name = prefix + 'launch'
+    return [(name, partial(launch, seed_step, plan_step)), (prefix + 'wait', partial(wait, name)),
+            (prefix + 'collect', partial(collect, seed_step, plan_step, name))]
