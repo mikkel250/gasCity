@@ -147,6 +147,7 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 |---|---|
 | `timeout`, `invalid_output`, `incomplete_coverage`, `tool_used`, `reviewer_declined`, `unresolved_requirement` | On a faulty packet, a miss. On a clean one, none |
 | `repro_failed`, `cli_version_unavailable`, `infra_error`, `internal_error`, and `cli_exit` with status 125, 126 or 127 | `infra`, which allows one retry |
+| `no_build` from a `repro` on a clean packet | `infra` (`repro_failed`, oracle), not a false alarm: every admitted version builds |
 | `provider_error`, `model_mismatch` | `stop` |
 | Any other review that stopped, such as `cleanup_failed` or `interrupted` | None. The first call may still be running |
 | A record without this packet's hash, such as `packet_too_large` | None. Nothing shows that the reviewer got it |

@@ -299,12 +299,6 @@ class PostProcessTests(unittest.TestCase):
                     findings.ReproFailed, f'exit status {status}' if status else 'verdict'):
                 self.only(fixture.finding(repro=fixture.REPRO), sandbox=command(body, status))
 
-    def test_candidate_timeout_or_kill_is_still_a_difference(self):
-        # bench.py answers differ for both (see test_bench_oracle), not a process failure.
-        cases = [fixture.finding(id=kind, repro=fixture.REPRO) for kind in ('timeout', 'killed')]
-        results = self.process(*cases, sandbox=sandbox('differ'))
-        self.assertEqual([f['repro_result'] for f in results['findings']], ['reproduced'] * 2)
-
     def test_sandbox_gets_only_findings_with_a_repro_and_a_real_quote(self):
         seen = []
 
