@@ -343,8 +343,8 @@ def pinned_profile(docker, container):
     pin = batch.PROFILE_PINS.get(profile['name'], (None, None))[1]
     models = {profile['provider']['option_defaults']['model'], profile['planner']['model'],
               *(role['model'] for role in profile['roles'].values())}
-    catalog_default = profile['name'].split('-')[0]
-    require(pin is not None and models == {pin} and pin != catalog_default,
+    # A pinned model names its version. A router such as a "pick for me" slug has none and may change between runs.
+    require(pin is not None and models == {pin} and re.search(r'\d', pin),
             f'profile {profile["name"]} does not pin a model, so it cannot run a registered experiment')
     return profile['name']
 
@@ -713,9 +713,9 @@ class Loop:
         evidence, launch, task = directory / receipt['evidence'], approval['launch'], approval['task']
         freeze = self.registration()['freeze']
         require(launch['profile'] == record['profile'], 'the run used another profile than the factory had')
-        require(launch['config_sha256'] == approval['launch']['config_sha256'], 'the run has another configuration')
         require(approval['tools']['worker_cli'] == freeze['cursor_agent_version']
                 and approval['tools']['gas_city'] == record['gas_city'], 'the run used other tool versions')
+        # The gate's rules also hold every record to the approved run, profile, config_sha256 and plan.
         records = read_run_ledger((evidence / 'ledger.jsonl').read_bytes(), approval)
         begun = {}
         for row in records:
@@ -819,7 +819,7 @@ class Loop:
                 continue
             action, report = self.next_action()
             if action is None:
-                say('the schedule is complete' + (f': {json.dumps(report["decision"])}' if report else ''))
+                say('nothing more is due' + (f': {json.dumps(report["decision"])}' if report else ''))
                 return DONE
             if action['event'] == 'quota':
                 return self.close_block(action)
@@ -892,6 +892,12 @@ class Loop:
         else:
             require(record.get('collected') in (None, end), f'the run was collected as {record.get("collected")}')
         self.note(record, f'settle {end}', reason)
+        # A run that counts needs its audit: passed, or cleared by a person.
+        if end not in ('infra', 'contaminated') and not (record.get('audited') or record.get('audit_cleared')):
+            container = self.docker.city(record['project'])
+            require(container and record['project'] in self.docker.running(),
+                    f'{record["project"]} must run, so that its transcripts can be audited')
+            self.audit(record, container)
         if not record.get('collected'):
             self.collect(record, end, reason.strip() if end in ('infra', 'contaminated') else None)
         if end == 'gates_passed' and not record.get('scored'):
