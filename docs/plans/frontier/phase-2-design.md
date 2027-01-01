@@ -310,7 +310,7 @@ In order: reject net harm first, then check for fewer than four escapes or same-
 
 **E4, Composer against one pinned alternative.** Same packets, same prompt, same timeout. Score planted defects caught.
 
-- Prefer the alternative if it catches at least four more of the 24, and on clean diffs neither its false alarms alone nor its false alarms plus failed reviews exceed Composer's by more than one. The owner's rule on failed reviews names E2. The second margin applies it here too and is never looser than the first alone, *to be confirmed by the owner before E4 is registered*.
+- Prefer the alternative if it catches at least four more of the 24, and on clean diffs neither its false alarms alone nor its false alarms plus failed reviews exceed Composer's by more than one. The second margin applies E2's rule on failed reviews here too (owner, January 1, 2027: a failed review counts against every reviewer), and is never looser than the first alone.
 - Equal reviewers trigger the four-defect rule about 11% of the time. A true gain from 50% to 75% recall triggers it 81% of the time.
 - Also report defects only one of them caught. If each has at least four unique catches, the follow-up question is running both, not switching.
 - Report cost in each reviewer's own pool. Do not convert between pools.
