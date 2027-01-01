@@ -169,7 +169,8 @@ class RunnerTests(unittest.TestCase):
         built['requirements'] = ['R2', 'R3']
         self.packet.write_bytes(packet.canonical(built))
         code, _, record = self.run_review({'lines': lines}, model='auto', reported='auto')
-        self.assertEqual((code, record['reported_model']), (0, 'Auto'))
+        self.assertEqual(code, 0)
+        self.assertEqual(record['reported_model'], 'Auto')
         self.assertEqual(len(record['attempts'][0]['tool_calls']), 8)
 
     def test_wrong_or_missing_login_stops(self):
@@ -258,7 +259,10 @@ class RunnerTests(unittest.TestCase):
                 self.assertNotIn(record['attempts'][0]['reported_model'], (None, REPORTED))
 
     def test_quota_error_stops_without_a_rerun(self):
+        error_after_answer = answered()
+        error_after_answer['lines'][-1] = json.dumps(dict(json.loads(error_after_answer['lines'][-1]), result=QUOTA))
         for label, quota in {
+            'after a valid assistant message': error_after_answer,
             'stderr and exit 1': {'lines': [], 'stderr': QUOTA, 'exit': 1},
             'rate limit': {'lines': [json.dumps(INIT)], 'stderr': 'Error: HTTP 429 Too Many Requests.\n', 'exit': 1},
             'login': {'lines': [], 'stderr': 'Authentication required. Please log in.', 'exit': 1},
