@@ -172,7 +172,7 @@ class ReviewStepsTests(unittest.TestCase):
             else:
                 self.assertIn(runner.CLAUDE, command)
                 self.assertEqual(command[command.index('--model') + 1], 'claude-haiku-5-5')
-                self.assertEqual(command[command.index('--tools') + 1], '')
+                self.assertEqual(command[command.index('--tools') + 1], 'Read,Grep,Glob' if '/planner/checkout' in command else '')
                 self.assertIn('CLAUDE_CODE_OAUTH_TOKEN', command)
                 self.assertIn('--read-only', command)
                 self.assertNotIn('type=volume', ' '.join(command))

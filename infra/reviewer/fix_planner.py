@@ -58,7 +58,7 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
 
     def launch(name, stdout, stderr):
         command = runner.container_command(name, record['image'], record['network'],
-                                           [*runner.cli_arguments(model), prompt], staging, login_volume,
+                                           [*runner.cli_arguments(model, read=True), prompt], staging, login_volume,
                                            entrypoint=runner.CLAUDE if claude else runner.CLI)
         try:
             status = runner.run_container(command, name, stdout, stderr, record['timeout'])
@@ -77,7 +77,7 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
 
     def judge(data, errors, status, entry):
         if claude:
-            return review.claude_answer(data, errors, status, is_plan, entry)
+            return review.claude_answer(data, errors, status, is_plan, entry, tools=runner.READ_TOOLS)
         stream = runner.read_stream(data)
         models = stream['models']
         entry['reported_model'] = models[0] if models else None

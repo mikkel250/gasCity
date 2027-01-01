@@ -36,6 +36,8 @@ HAIKU_MODEL = 'claude-haiku-5-5'
 HAIKU_PROFILE = 'haiku-pilot-v1'
 CLAUDE = '/opt/claude/claude'
 CLAUDE_LOGIN = 'CLAUDE_CODE_OAUTH_TOKEN'
+# Both planners must read the code they plan for. The reviewer gets everything in its packet, so it has no tools.
+READ_TOOLS = ('Read', 'Grep', 'Glob')
 # The image sets low for its workers. Planning and review get more; the variable outranks any flag.
 CLAUDE_EFFORT = ('--env', 'CLAUDE_CODE_EFFORT_LEVEL=high')
 # The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
@@ -324,9 +326,10 @@ def mount(*fields):
     return row.getvalue()
 
 
-def cli_arguments(model):
+def cli_arguments(model, *, read=False):
     if model == HAIKU_MODEL:
-        return ('--print', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
+        tools = ','.join(READ_TOOLS)
+        return ('--print', *(('--tools', tools, '--allowedTools', tools) if read else ('--tools', '')), '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
                 '--model', model, '--output-format', 'stream-json', '--verbose')
     return ('--print', '--mode', 'ask', '--model', model, '--output-format', 'stream-json', '--trust')
 
@@ -523,7 +526,7 @@ def read_stream(data):
     return seen
 
 
-def read_claude_stream(data):
+def read_claude_stream(data, tools=()):
     """Claude reports the subscription as 'none' and names models in messages and result.modelUsage too."""
     seen = dict(models=[], api_key_sources=[], text=None, result=None, limits=[], failure=None)
     try:
@@ -541,7 +544,7 @@ def read_claude_stream(data):
                 seen['api_key_sources'].append(event.get('apiKeySource'))
                 if 'model' not in event:
                     seen['models'].append(None)
-                if event.get('tools'):
+                if not isinstance(event.get('tools', []), list) or set(event.get('tools', [])) - set(tools):
                     seen['failure'] = 'tool_used'
             elif kind == 'assistant':
                 message = event.get('message')
@@ -552,7 +555,8 @@ def read_claude_stream(data):
                 parts = message['content']
                 if not all(isinstance(part, dict) for part in parts):
                     raise ValueError
-                if any(part.get('type') in ('tool_use', 'tool_result', 'server_tool_use') for part in parts):
+                if any(part.get('type') in ('tool_result', 'server_tool_use')
+                       or part.get('type') == 'tool_use' and part.get('name') not in tools for part in parts):
                     seen['failure'] = 'tool_used'
                 seen['text'] = ''.join(part['text'] for part in parts if isinstance(part.get('text'), str))
             elif kind == 'rate_limit_event':
@@ -572,7 +576,7 @@ def read_claude_stream(data):
                 seen['failure'] = 'tool_used'
             if kind == 'error' or event.get('error') or event.get('is_error') or event.get('errors'):
                 seen['failure'] = 'provider_error'
-    except (ValueError, RecursionError):
+    except (ValueError, TypeError, RecursionError):
         seen['failure'] = 'no_result'
     return seen
 
@@ -622,7 +626,7 @@ def ask(args, staging, sealed, model, number, prompt, attempt):
     """Make one CLI call in a disposable container and return the model's answer."""
     name = f'gascity-planner-{uuid.uuid4().hex}'
     stream_path = args.output / f'attempt-{number}.stream.jsonl'
-    command = container_command(name, args.image, args.network, [*cli_arguments(model), prompt], staging,
+    command = container_command(name, args.image, args.network, [*cli_arguments(model, read=True), prompt], staging,
                                 args.login_volume, entrypoint=CLAUDE if model == HAIKU_MODEL else CLI)
     started = time.monotonic()
     try:
@@ -635,7 +639,7 @@ def ask(args, staging, sealed, model, number, prompt, attempt):
             # Read no more than the limit, also when the call was refused for writing more.
             with stream_path.open('rb') as file:
                 data = file.read(STREAM_LIMIT)
-        stream = read_claude_stream(data) if model == HAIKU_MODEL else read_stream(data)
+        stream = read_claude_stream(data, READ_TOOLS) if model == HAIKU_MODEL else read_stream(data)
         result = stream['result'] or {}
         duration = result.get('duration_ms')
         attempt.update(reported_model=stream['models'][0] if stream['models'] else None,

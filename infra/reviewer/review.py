@@ -290,11 +290,11 @@ def check_provider(data, errors, status, answer_like, entry, count_tokens, *, re
     return events, result, failed
 
 
-def claude_answer(data, errors, status, answer_like, entry):
+def claude_answer(data, errors, status, answer_like, entry, *, tools=()):
     check_provider(data, errors, status, answer_like, entry, runner.token_counts, record_tools=True, claude=True)
-    if entry['tool_calls']:
+    if entry['tool_calls'] and not tools:
         raise Failed('tool_used', stop=True)
-    stream = runner.read_claude_stream(data)
+    stream = runner.read_claude_stream(data, tools)
     entry['reported_model'] = next(iter(stream['models']), None)
     try:
         return runner.judge_claude(stream, status)

@@ -63,7 +63,7 @@ if script.get('haiku'):
         assert os.environ.get('CLAUDE_CODE_OAUTH_TOKEN') == 'FAKE-LOGIN'
         assert '--env' == sys.argv[sys.argv.index('CLAUDE_CODE_OAUTH_TOKEN') - 1]
         assert sys.argv[sys.argv.index('--entrypoint') + 1] == '/opt/claude/claude'
-        assert sys.argv[sys.argv.index('--tools') + 1] == ''
+        assert sys.argv[sys.argv.index('--tools') + 1] == 'Read,Grep,Glob'
         assert sys.argv[sys.argv.index('--model') + 1] == 'claude-haiku-5-5'
         assert '--verbose' in sys.argv and 'stream-json' in sys.argv
         assert not any('type=volume' in arg for arg in sys.argv)
@@ -289,6 +289,21 @@ class PlannerRunnerTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(runner.Refused) as exc:
                 runner.judge_claude(runner.read_claude_stream(claude_stream('OK', **fields)), 0)
             self.assertEqual(exc.exception.reason, reason)
+
+    def test_claude_planner_may_only_read(self):
+        def events(offered, used):
+            data = claude_stream('OK').splitlines(keepends=True)
+            init = dict(json.loads(data[0]), tools=offered)
+            call = dict(type='assistant', message=dict(model=runner.HAIKU_MODEL, content=[
+                dict(type='tool_use', id='1', name=used, input={})]))
+            return b''.join([json.dumps(init).encode() + b'\n', data[1], json.dumps(call).encode() + b'\n', *data[2:]])
+        read = list(runner.READ_TOOLS)
+        self.assertEqual(runner.judge_claude(runner.read_claude_stream(events(read, 'Read'), runner.READ_TOOLS), 0), 'OK')
+        for offered, used, allowed in [(read, 'Read', ()), ([*read, 'Bash'], 'Read', runner.READ_TOOLS),
+                                       (read, 'Bash', runner.READ_TOOLS)]:
+            with self.subTest(offered=offered, used=used), self.assertRaises(runner.Refused) as exc:
+                runner.judge_claude(runner.read_claude_stream(events(offered, used), allowed), 0)
+            self.assertEqual(exc.exception.reason, 'tool_used')
 
     def test_the_planner_models_are_the_ones_the_profile_validator_approves(self):
         validator = runpy.run_path(str(ROOT / 'infra/pilot-profile/v2/validate-profile.py'))
