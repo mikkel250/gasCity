@@ -35,16 +35,26 @@ EXACT_MATCH_PAIRS = 1_000_000
 FORBIDDEN_NAMES = {
     'suite.json': 'oracle_file', 'reference.patch': 'oracle_file', 'seed.patch': 'oracle_file',
     'wrong': 'oracle_file',
+    # The private half of a review corpus package (corpus.py), and its files on their own.
+    'answer-key': 'oracle_file', 'answer.json': 'oracle_file', 'clean.patch': 'oracle_file',
+    'wrong.patch': 'oracle_file',
     '.gc': 'gate_file', '.beads': 'gate_file',
     '.cursor': 'transcript', '.claude': 'transcript', '.codex': 'transcript', '.grok': 'transcript',
     '.pi': 'transcript', '.agents': 'transcript',
 }
 ORACLE_CASE_KEYS = frozenset({'args', 'stdin', 'exit', 'stdout', 'stderr'})
+# Keys of a review corpus answer.
+ANSWER_KEYS = frozenset({'category', 'planted'})
 # Keys of an oracle verdict, a gate ledger, a batch manifest or another review's findings file.
 RESULT_KEYS = frozenset({'suite_sha256', 'gate', 'gates', 'verdict', 'findings', 'attempts', 'oracle'})
 JSON_OBJECT_START = re.compile(r'\{[ \t\r\n]*"')
 JSON_START = re.compile(r'(?P<object>\{)[ \t\r\n]*"|(?m:^[ \t]*\ufeff?(?P<array>\[)[ \t\r\n]*(?=[{"\[]))')
 JSON_DECODER = json.JSONDecoder(object_pairs_hook=preflight.unique_json_object)
+# Takes repeated keys: in Go source they do not make an object safe.
+GO_JSON_DECODER = json.JSONDecoder()
+# Characters go_content may read in tries that fail. The stockroom files and dev references need under 5,000.
+GO_WASTED_LIMIT = 1_000_000
+GO_PACKAGE = re.compile(r'(?m:^package [A-Za-z_]\w*)')
 DIFF_ROW = re.compile(r'^(?: {6}-|(?P<current>[ 0-9]{5}[0-9]* [ +]))')
 
 
@@ -86,7 +96,7 @@ def protected_json_kind(value):
         if not isinstance(node, dict):
             continue
         keys = node.keys()
-        if ORACLE_CASE_KEYS <= keys:
+        if ORACLE_CASE_KEYS <= keys or ANSWER_KEYS <= keys:
             return 'oracle_file'
         if RESULT_KEYS & keys or {'stage', 'result'} <= keys or {'Action', 'Package'} <= keys:
             return 'gate_file'
@@ -128,6 +138,41 @@ def forbidden_content(text):
         offset = match.start()
 
 
+def go_content(text):
+    """Refuse protected JSON in Go source, where a brace before a quote is ordinary.
+
+    Unlike forbidden_content, this passes what it cannot decode or identify:
+    []string{"a", "b"} is no JSON, and map[string]int{"a": 1} holds some. Every
+    object start is tried, so a protected object inside a damaged one is found.
+    In ordinary Go a try fails within a few characters. Text too long for any
+    packet gets the strict rule, and text that takes long to rule out is refused.
+    """
+    if len(text) > 2 * PACKET_LIMIT_BYTES:
+        return forbidden_content(text)
+    offset = wasted = 0
+    while match := JSON_OBJECT_START.search(text, offset):
+        offset = match.start() + 1
+        try:
+            value, offset = GO_JSON_DECODER.raw_decode(text, match.start())
+        except RecursionError:
+            return 'unclassified_content'
+        except json.JSONDecodeError as exc:
+            wasted += exc.pos - match.start()
+            if wasted > GO_WASTED_LIMIT:
+                return 'unclassified_content'
+            continue
+        if reason := protected_json_kind(value):
+            return reason
+    return None
+
+
+def source_content(path, text):
+    """The content rule for one whole file. Only a .go file whose package clause comes before any JSON is Go."""
+    if path.endswith('.go') and (clause := GO_PACKAGE.search(text)) and not forbidden_content(text[:clause.start()]):
+        return go_content(text)
+    return forbidden_content(text)
+
+
 def check_plan_text(text):
     """Only the builder's public plan fields are safe to send as JSON."""
     try:
@@ -160,8 +205,12 @@ def check_plan_text(text):
     return None
 
 
-def diff_content(text):
+def diff_content(path, text):
     """Check both sides of each numbered hunk, without the diff columns."""
+    # A hunk rarely shows the package clause. build() has checked both whole files by then.
+    check = go_content if path.endswith('.go') else forbidden_content
+    if reason := check(text):
+        return reason
     before, after = [], []
     for line in LINE.findall(text):
         if match := DIFF_ROW.match(line):
@@ -170,10 +219,10 @@ def diff_content(text):
             if match['current']:
                 after.append(line[match.end():])
         elif line.startswith('@@ '):
-            if reason := forbidden_content(''.join(before)) or forbidden_content(''.join(after)):
+            if reason := check(''.join(before)) or check(''.join(after)):
                 return reason
             before, after = [], []
-    return forbidden_content(''.join(before)) or forbidden_content(''.join(after))
+    return check(''.join(before)) or check(''.join(after))
 
 
 def check_allowed(path, text, source=None):
@@ -182,7 +231,7 @@ def check_allowed(path, text, source=None):
         if (source, path) == ('plan', PLAN_PATH):
             reason = check_plan_text(text)
         else:
-            reason = (forbidden_content(text) or (source == 'diff' and diff_content(text))
+            reason = ((diff_content(path, text) if source == 'diff' else source_content(path, text))
                       or (path.casefold().endswith('.json') and 'unclassified_content'))
     if reason:
         raise Refused(reason, path)
