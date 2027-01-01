@@ -1,0 +1,49 @@
+package cli
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestBlocks(t *testing.T) {
+	const at = "2026-03-01T10:00:00Z "
+	const failed = at + "RECV AB-123 10 W1\n2026-03-01T10:00:01Z BEGIN\n2026-03-01T10:00:02Z SHIP AB-123 4 W1\noops\n" +
+		"2026-03-01T10:00:03Z COMMIT\n2026-03-01T10:00:01Z SHIP AB-123 1 W1\n"
+	const later = "2026-03-01T10:00:01Z "
+	const unclosed = at + "RECV AB-123 10 W1\n" + later + "BEGIN\n" + later + "RECV CD-456 1 W2\n" + later + "BEGIN\n" +
+		later + "SHIP CD-456 9 W2\n"
+	const badMarkers = at + "BEGIN now\n" + at + "COMMIT\n" + at + "BEGIN\n" + at + "RECV AB-123 1 W1\n" + at + "COMMIT now\n" +
+		at + "COMMIT\n"
+	const aborted = at + "BEGIN\n" + at + "RECV AB-123 10 W1 ref=a\n" + at + "ABORT\n"
+	const kept = "2026-03-01T12:00:00Z BEGIN\n" + at + "RECV AB-123 10 W1\n2026-03-01T08:00:00Z COMMIT\n" + at + "SHIP AB-123 10 W1\n"
+	const short = at + "BEGIN\n" + at + "RECV AB-123 5 W1\n" + at + "SHIP AB-123 6 W1\n" + at + "COMMIT\n" + at + "SHIP AB-123 1 W1\n"
+	for _, tt := range []struct {
+		args, log, stdout, stderr string
+		status                    int
+	}{
+		{"balance", failed, "AB-123 W1 9 0 9\n",
+			"line 4: expected at least 5 fields\nline 5: block from line 2 rolled back\n", 1},
+		{"check", unclosed, "applied=1 diagnostics=3\n", "line 2: block never closed\nline 4: block already open (line 2)\n" +
+			"line 5: insufficient stock: CD-456 at W2 has 1 available, need 9\n", 1},
+		{"check", badMarkers, "applied=0 diagnostics=4\n", "line 1: BEGIN takes no fields\nline 5: COMMIT takes no fields\n" +
+			"line 2: no open block\nline 6: block from line 3 rolled back\n", 1},
+		{"history AB-123", aborted, "", "stockroom: no events for AB-123\n", 3},
+		{"find ref=a", aborted, "", "", 0},
+		{"report", aborted, "", "", 0},
+		{"balance", aborted, "", "", 0},
+		{"check", aborted, "applied=0 diagnostics=0\n", "", 0},
+		{"balance", kept, "AB-123 W1 0 0 0\n", "", 0},
+		{"history AB-123", kept, at + "RECV W1 +10 10 0\n" + at + "SHIP W1 -10 0 0\n", "", 0},
+		{"check", short, "applied=0 diagnostics=3\n", "line 3: insufficient stock: AB-123 at W1 has 5 available, need 6\n" +
+			"line 4: block from line 1 rolled back\nline 5: insufficient stock: AB-123 at W1 has 0 available, need 1\n", 1},
+		{"check", kept, "applied=2 diagnostics=0\n", "", 0},
+		{"find qty=10", kept, "2: " + at + "RECV AB-123 10 W1\n4: " + at + "SHIP AB-123 10 W1\n", "", 0},
+		{"find kind=BEGIN", kept, "", "stockroom: query: unknown kind \"BEGIN\"\n" + usageLine, 2},
+	} {
+		stdout, stderr, status := run(tt.log, strings.Fields(tt.args)...)
+		if stdout != tt.stdout || stderr != tt.stderr || status != tt.status {
+			t.Errorf("%s: status %d, stdout %q, stderr %q, want %d, %q, %q", tt.args, status, stdout, stderr, tt.status, tt.stdout, tt.stderr)
+		}
+	}
+	t.Run("without markers", TestCommandsOnACleanLog)
+}

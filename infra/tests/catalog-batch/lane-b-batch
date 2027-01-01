@@ -12,6 +12,7 @@ The installed-stockroom-* cases take one benchmark task through infra/operator/b
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+import functools
 import hashlib
 import gzip
 import importlib.util
@@ -63,16 +64,25 @@ PROFILES = {
                        'effort_variable': 'low'},
 }
 BENCHMARK_RUN = ROOT / 'infra/operator/benchmark-run'
-STOCKROOM = ROOT / 'benchmark/stockroom'
-D1 = ROOT / 'benchmark/dev/D1'
-D1_TEST = 'internal/cli/nonzero_test.go'
-D1_CODE = ['internal/cli/args.go', 'internal/cli/cli.go']
-FIRST_TRY = [('B1', 'red', 1, 'pass', 'red:pass'), ('B1', 'green', 1, 'pass', 'green:pass')]
-ORACLE_CASES = (16, 16)  # Passed, and in the suite.
-# What the scripted worker does in each installed-stockroom-* case, and what the gate must then say. `end` is the END
-# that `benchmark-run collect` must accept, and `reason` is in the reason of its receipt.
+DEV = ROOT / 'benchmark/dev'
+REFERENCE_BEADS = ROOT / 'infra/tests/stockroom/reference_beads.py'
+DECLARATIONS = ROOT / 'infra/tests/stockroom/declarations.go'
+ROLES = {'red': 'test-author', 'green': 'implementer'}
+ALL_COMPARED = {'set': 'stockroom-v1', 'compared': 44, 'complete': True}
+# The most seconds that the whole of `batch-stage prepare` may take for one launch: half of the guard's limit. A wait
+# for a dead session's claim counts too, because the log does not record it by itself. No worker dies in these cases.
+PREPARE_SECONDS = 15
+
+
+def first_try(*beads):
+    return [(bead, stage, 1, 'pass', f'{stage}:pass') for bead in beads for stage in ROLES]
+
+
+# The task of each installed-stockroom-* case, D1 unless it names one, what the scripted worker does in it, and what the
+# gate must then say. `end` is the END that `benchmark-run collect` must accept, and `reason` is in the reason of its
+# receipt. `differs` holds each planned declaration that the code declares in another form, with that form.
 STOCKROOM_CASES = {
-    'installed-stockroom-pass': {'script': {}, 'verdicts': FIRST_TRY, 'end': 'gates_passed', 'reason': None},
+    'installed-stockroom-pass': {'script': {}, 'verdicts': first_try('B1'), 'end': 'gates_passed', 'reason': None},
     # The first test never uses the flag, so it passes on the seed.
     'installed-stockroom-red': {
         'script': {'B1/red/1': 'solution:red-without-the-flag'},
@@ -90,6 +100,16 @@ STOCKROOM_CASES = {
         'script': {'B1/red/1': 'blocked', 'B1/red/2': 'blocked'},
         'verdicts': [('B1', 'red', 1, 'quality', 'worker:blocked'), ('B1', 'red', 2, 'quality', 'worker:blocked')],
         'end': 'blocked', 'reason': 'the criteria contradict each other'},
+    'installed-stockroom-d7': {
+        'task': 'D7', 'script': {}, 'verdicts': first_try('B1', 'B2', 'B3'), 'end': 'gates_passed', 'reason': None,
+        'differs': {'type Totals struct{}': 'type Totals struct {\n\tindex map[reportKey]*reportGroup\n}'}},
+    # The first implementation of B3 passes B3's own test and loses a diagnostic that only B2's accepted test checks.
+    'installed-stockroom-d8': {
+        'task': 'D8', 'script': {'B3/green/1': 'solution:green-commit-says-nothing'},
+        'verdicts': [*first_try('B1', 'B2'), ('B3', 'red', 1, 'pass', 'red:pass'),
+                     ('B3', 'green', 1, 'quality', 'green:test:TestCommitBlock'), ('B3', 'green', 2, 'pass', 'green:pass'),
+                     *first_try('B4')],
+        'end': 'gates_passed', 'reason': None},
 }
 OWNER_LABEL = 'io.gascity.lane-b-batch-owner'
 # How long a stopped benchmark-run gets to end its snapshot job and start the factory again before it is killed.
@@ -289,21 +309,39 @@ def build_inputs(work, dependencies):
         require((dependencies / name).is_dir(), f'{dependencies}/{name} is missing: pip install --target it first')
 
 
-def stockroom_solutions(directory):
-    """What the scripted worker commits for D1's one bead: the test, the reference solution, and one fault each."""
-    def edit(source, name, path, old, new):
-        text = (source / path).read_text()
-        require(text.count(old) == 1, f'{path} no longer contains {old!r} once')
-        target = directory / name / path
-        target.parent.mkdir(parents=True)
-        target.write_text(text.replace(old, new))
-        return directory / name
+@functools.lru_cache(maxsize=None)
+def declarations(source):
+    """The top-level declarations of a Go file, read without the planner's own helper."""
+    return json.loads(command('go', 'run', str(DECLARATIONS), input=source, timeout=120))
 
-    fixture = ROOT / 'infra/tests/stockroom/nonzero_test.go.fixture'
-    for name in ('red', 'red-without-the-flag'):
-        (directory / name / D1_TEST).parent.mkdir(parents=True)
-    shutil.copy(fixture, directory / 'red' / D1_TEST)
-    (directory / 'red-without-the-flag' / D1_TEST).write_text('''package cli
+
+def declaration(source, symbol):
+    found = [item for item in declarations(source) if symbol in item['symbols']]
+    require(len(found) == 1, f'{symbol} is declared {len(found)} times')
+    return found[0]
+
+
+def stockroom_solutions(directory):
+    """What the scripted worker commits for each task and bead, as TASK/BEAD/NAME: the test, the reference, and faults."""
+    reference = runpy.run_path(str(REFERENCE_BEADS))
+
+    def write(name, files):
+        for path, content in files.items():
+            target = directory / name / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+
+    def edited(files, path, old, new):
+        require(files[path].count(old.encode()) == 1, f'{path} no longer contains {old!r} once')
+        return {**files, path: files[path].replace(old.encode(), new.encode())}
+
+    beads = {task: reference['reference_beads'](task)
+             for task in sorted({expected.get('task', 'D1') for expected in STOCKROOM_CASES.values()})}
+    for task, commits in beads.items():
+        for bead, (red, green) in commits.items():
+            write(f'{task}/{bead}/red', red)
+            write(f'{task}/{bead}/green', green)
+    write('D1/B1/red-without-the-flag', {'internal/cli/nonzero_test.go': b'''package cli
 
 import "testing"
 
@@ -312,22 +350,16 @@ func TestBalanceNonzero(t *testing.T) {
 		t.Errorf("status %d, stdout %q", status, stdout)
 	}
 }
-''')
-    with tempfile.TemporaryDirectory() as scratch:
-        reference = Path(scratch).resolve() / 'reference'
-        shutil.copytree(STOCKROOM, reference)
-        command('git', 'apply', str(D1 / 'reference.patch'), cwd=reference)
-        changed = [str(path.relative_to(reference)) for path in sorted(reference.rglob('*')) if path.is_file()
-                   and path.read_bytes() != (STOCKROOM / path.relative_to(reference)).read_bytes()]
-        require(changed == D1_CODE, f'the reference solution of D1 changes {changed}')
-        for path in changed:
-            (directory / 'green' / path).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(reference / path, directory / 'green' / path)
-        helpful = edit(reference, 'green-accepts-help', D1_CODE[0], '\t\tcase "--nonzero":\n',
-                       '\t\tcase "--help":\n\t\t\tcmd.name = "help"\n\t\tcase "--nonzero":\n')
-        shutil.copy(reference / D1_CODE[1], helpful / D1_CODE[1])
-        edit(STOCKROOM, 'green-breaks-ledger', 'internal/ledger/ledger.go',
-             'range l.positions {\n', 'range l.positions {\n\t\tif pos.OnHand == 0 {\n\t\t\tcontinue\n\t\t}\n')
+'''})
+    write('D1/B1/green-accepts-help', edited(
+        beads['D1']['B1'][1], 'internal/cli/args.go', '\t\tcase "--nonzero":\n',
+        '\t\tcase "--help":\n\t\t\tcmd.name = "help"\n\t\tcase "--nonzero":\n'))
+    ledger = 'internal/ledger/ledger.go'
+    write('D1/B1/green-breaks-ledger', edited(
+        {ledger: (ROOT / 'benchmark/stockroom' / ledger).read_bytes()}, ledger, 'range l.positions {\n',
+        'range l.positions {\n\t\tif pos.OnHand == 0 {\n\t\t\tcontinue\n\t\t}\n'))
+    write('D8/B3/green-commit-says-nothing', edited(
+        beads['D8']['B3'][1], ledger, reference['COMMIT_ROLLS_BACK'], reference['COMMIT_SAYS_NOTHING']))
     # docker cp keeps these modes and makes root the owner, so the workers' user needs them whatever the host's umask.
     for path in (directory, *directory.rglob('*')):
         path.chmod(0o755 if path.is_dir() else 0o644)
@@ -1688,6 +1720,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
     def start_factory(self, image):
         self.create_factory(image)
         self.replace_cli(self.work / 'lane-b-worker')
+        self.docker('cp', f"{self.work / 'stockroom' / self.task}/.", f'{self.container}:/rehearsal/solutions')
 
     def create_factory(self, image):
         """Start a factory as the runbook does, on fresh volumes of its own and without a network."""
@@ -1714,7 +1747,6 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         cli = PROFILES[self.profile]['cli']
         self.docker('exec', '--user', 'root', self.container, 'sh', '-ec', 'rm "$1"; mkdir -p /rehearsal/solutions', '_', cli)
         self.docker('cp', str(worker), f'{self.container}:{cli}')
-        self.docker('cp', str(self.work / 'stockroom'), f'{self.container}:/rehearsal/solutions/B1')
         self.x('sh', '-ec', 'mkdir /tmp/lane-b; touch /tmp/lane-b/keep-received')
 
     def benchmark_run(self, *args, status=0, timeout=300):
@@ -1745,30 +1777,120 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         require(done.returncode == status, f'benchmark-run {args[0]}: exit {done.returncode}: {out}{err}')
         return err if status == 3 else json.loads(out)
 
+    @property
+    def task(self):
+        return STOCKROOM_CASES[self.case].get('task', 'D1')
+
+    def plan(self):
+        """{bead: its part of the task's plan}, in the plan's order."""
+        return {bead['id']: bead for bead in json.loads((DEV / self.task / 'plan.json').read_bytes())['beads']}
+
     def stockroom_received(self, base):
-        """The prompt, bead and context pack of each role name D1's files and package, and never Catalog's."""
-        received = {row['key'].rpartition('/')[0]: row for row in reversed(self.worker('received'))}
-        require(set(received) == {'B1/red', 'B1/green'}, f'not one worker of each role: {sorted(received)}')
-        for step, role, files, rule in (
-            ('B1/red', 'test-author', [D1_TEST], 'use the package name of the directory your file goes in'),
-            ('B1/green', 'implementer', D1_CODE, '`may_edit` lists the only files you may change or create'),
-        ):
-            row = received[step]
+        """The prompt, bead and context pack of every attempt name the bead's files and package, and never Catalog's."""
+        received, plan = self.worker('received'), self.plan()
+        keys = [f'{bead}/{stage}/{iteration}' for bead, stage, iteration, *_ in self.verdicts()]
+        require([row['key'] for row in received] == keys,
+                f"not one worker for each attempt in {keys}: {[row['key'] for row in received]}")
+        for row in received:
+            step = row['key'].rpartition('/')[0]
+            name, stage = step.split('/')
+            role, bead = ROLES[stage], plan[name]
+            files, rule = {
+                'red': (bead['test_files'], 'use the package name of the directory your file goes in'),
+                'green': ([entry['path'] for entry in bead['files']], '`may_edit` lists the only files you may change or create'),
+            }[stage]
             prompt = ' '.join(f"{row['prompt']} {row['context']}".split())
             pack = row['pack'] or {}
-            require(rule in prompt, f'the {role} was not told: {rule}')
-            require(f'{RUN}/packs/B1.{role}.json' in row['description'] and f'Work only in {RUN}/{step}.' in row['description'],
-                    f'the bead of the {role} names another pack or tree: {row["description"]}')
-            require((pack.get('role'), pack.get('may_edit')) == (role, files), f'the pack of the {role}: {pack}')
+            require(rule in prompt, f"the {role} of {row['key']} was not told: {rule}")
+            require(f'{RUN}/packs/{name}.{role}.json' in row['description'] and f'Work only in {RUN}/{step}.' in row['description'],
+                    f"the bead of {row['key']} names another pack or tree: {row['description']}")
+            require((pack.get('bead_id'), pack.get('role'), pack.get('may_edit')) == (name, role, files),
+                    f"the pack of {row['key']} is for another bead, role or files: {pack}")
             for path in files:  # The directory the rule speaks of has this package at the seed.
-                there = self.x('git', '-C', '/factory/pilot', 'grep', '-h', '^package ', base, '--', str(Path(path).parent))
-                require(set(there.splitlines()) == {'package cli'}, f'{path} is not in package cli: {there}')
+                directory = Path(path).parent
+                there = self.x('git', '-C', '/factory/pilot', 'grep', '-h', '^package ', base, '--', str(directory))
+                require(set(there.splitlines()) == {f'package {directory.name}'},
+                        f'{path} is not in package {directory.name}: {there}')
             told = json.dumps([prompt, row['title'], row['description'], pack]).lower()
             require('catalog' not in told and 'package main' not in told,
-                    f'the {role} was told of Catalog or `package main`: {row}')
+                    f"{row['key']} was told of Catalog or `package main`: {row}")
             # `gc bd show` names the formula, which keeps its name for every program.
-            require('catalog' not in row['shown'].lower().replace('catalog-batch-1', ''),
-                    f'the bead shows the {role} more of Catalog than the name of the formula: {row["shown"]}')
+            require('catalog' not in row['shown'].lower().replace(f'catalog-batch-{len(plan)}', ''),
+                    f"the bead shows {row['key']} more of Catalog than the name of the formula: {row['shown']}")
+
+    def stockroom_packs(self, base):
+        """Each launch's pack is what the host itself makes of the last accepted commit, and the worker read its bytes.
+
+        Prints how long the slowest prepare took.
+        """
+        plan, tip, accepted, differs = self.plan(), base, {}, {}
+
+        @functools.lru_cache(maxsize=None)
+        def at(commit, path):
+            """(blob, source) of a file. The judge takes only formatted Go, so the newline that x() cuts is the only one."""
+            return (self.x('git', '-C', '/factory/pilot', 'rev-parse', f'{commit}:{path}'),
+                    self.x('git', '-C', '/factory/pilot', 'show', f'{commit}:{path}') + '\n')
+
+        def excerpt(path, symbol=''):
+            """What a pack must hold of a file at the tip: all of it, or the whole declaration of a symbol."""
+            blob, source = at(tip, path)
+            lines, first = source.splitlines(keepends=True), 1
+            last, symbols = len(lines), []
+            if symbol:
+                found = declaration(source, symbol)
+                first, last, symbols = found['first'], found['last'], found['symbols']
+            return {'path': path, 'symbol': ', '.join(symbols), 'lines': f'{first}-{last}', 'blob': blob,
+                    'text': ''.join(lines[first - 1:last])}
+
+        def interface(item):
+            """What a pack must show of a declaration that the bead consumes, as its producer's accepted commit has it."""
+            planned, = declarations(f"package planned\n\n{item['declaration']}\n")
+            symbol, = planned['symbols']
+            paths = [entry['path'] for entry in plan[item['from']]['files'] if any(
+                symbol in found['symbols'] for found in declarations(at(tip, entry['path'])[1]))]
+            require(len(paths) == 1, f"{symbol} of {item['from']} is declared in {paths} at {tip}")
+            path, = paths
+            place, text = declaration(at(tip, path)[1], symbol), declaration(at(accepted[item['from']], path)[1], symbol)['text']
+            shown = {'from': item['from'], 'package': item['package'], 'path': path, 'blob': at(tip, path)[0],
+                     'lines': f"{place['start']}-{place['end']}", 'declaration': text}
+            if text.split() != item['declaration'].split():
+                differs[item['declaration']] = text
+                shown['planned_declaration'] = item['declaration']
+            return shown
+
+        def in_order(excerpts):
+            return sorted(excerpts, key=lambda item: json.dumps(item, sort_keys=True))
+
+        launches, received, verdicts = self.ledger('launch'), self.worker('received'), self.ledger('verdict')
+        keys = [[f"{row['bead']}/{row['stage']}/{row['iteration']}" for row in rows] for rows in (launches, verdicts)]
+        require(keys[0] == keys[1] == [row['key'] for row in received] and received,
+                f'not one pack and verdict for each launch: {keys}')
+        for launch, row, verdict in zip(launches, received, verdicts):
+            key, bead, pack, digest = row['key'], plan[launch['bead']], row['pack'], launch['pack_sha256']
+            require((launch['parent'], pack['parent_commit']) == (tip, tip),
+                    f"the pack of {key} was not rendered from the last accepted commit {tip}: {launch} {pack['parent_commit']}")
+            require(row['pack_sha256'] == digest, f'the worker of {key} read other bytes than its launch recorded')
+            require(self.sha256(f'{RUN}/packs/{digest}.json') == digest, f'the copy of the pack of {key} was changed')
+            wanted = [excerpt(path) for path in bead['test_files'] if launch['stage'] == 'green']
+            wanted += [excerpt(read['path'], symbol) for read in bead['reads'] for symbol in read['symbols'] or ['']]
+            wanted = [item for number, item in enumerate(wanted) if item not in wanted[:number]]
+            require(in_order(pack['excerpts']) == in_order(wanted) and pack['omitted'] == [],
+                    f"the pack of {key} does not hold exactly the code its bead reads at {tip}, in full: omitted "
+                    f"{pack['omitted']}, {[(item['path'], item['symbol'], item['lines']) for item in pack['excerpts']]}")
+            available = pack['interfaces']['available']
+            require(available == [interface(item) for item in bead['consumes']],
+                    f'the pack of {key} does not show exactly what earlier beads declared: {available}')
+            if verdict['class'] == 'pass':
+                tip = verdict['commit']
+                if launch['stage'] == 'green':
+                    accepted[launch['bead']] = tip
+        require(differs == STOCKROOM_CASES[self.case].get('differs', {}), f'the code differs from the plan elsewhere: {differs}')
+        times = {row['attempt']: (row['seconds'], row['before_tree'], row['render']) for row in self.stage_log('launch')}
+        require(set(times) == {launch['attempt'] for launch in launches}, f'not one time for each launch: {times}')
+        whole, before, render = max(times.values())
+        print(f'{self.case}: the slowest prepare took {whole:.1f} s, {before:.1f} s of it before the tree was made and '
+              f'{render:.1f} s for the pack', flush=True)
+        require(whole < PREPARE_SECONDS, f'a prepare took {PREPARE_SECONDS} s or more: {times}')
 
     def stockroom_retries(self, verdicts):
         """Each attempt's bead names its role's pack, and a second attempt's pack names the check the first failed."""
@@ -1776,7 +1898,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         retries = {}
         for row in received:
             bead, stage, _iteration = row['key'].split('/')
-            role = {'red': 'test-author', 'green': 'implementer'}[stage]
+            role = ROLES[stage]
             require(f'{RUN}/packs/{bead}.{role}.json' in row['description'] and row['pack'],
                     f"the bead of {row['key']} does not name its pack: {row['description']}")
             retries[row['key']] = (row['pack'].get('previous_attempt') or {}).get('check')
@@ -1787,7 +1909,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                                 for bead, stage, number, *_ in verdicts}, f'the packs name other failed checks: {retries}')
 
     def stockroom_case(self, image):
-        """One D1 run, in the order of "Factory runs" in benchmark/README.md. Returns (run approval, receipt)."""
+        """One run of the case's task, in the order of "Factory runs" in benchmark/README.md. Returns (run approval, receipt)."""
         expected = STOCKROOM_CASES[self.case]
         self.scratch = self.work / self.name
         self.state = self.scratch / 'state'
@@ -1795,7 +1917,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         self.start_factory(image)
         self.script(expected['script'])
 
-        task = self.benchmark_run('approve', D1)
+        task = self.benchmark_run('approve', DEV / self.task)
         # As "Run a stockroom task" in the runbook says: a private directory, which prepare removes.
         upload = self.x('sh', '-c', 'mkdir -p /factory/pilot-runs && mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
         for name in ('plan.json', 'spec.md', 'seed.bundle'):
@@ -1809,7 +1931,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and self.x('cat', '/factory/pilot-runs/seed.claim') == task['base'],
                 f'prepare left the upload behind, or the volume is not bound to the seed: {left}')
         self.use_run(run)
-        approval = self.benchmark_run('approve', D1, '--project', self.project, '--run', run, '--wall-limit', 3300)
+        approval = self.benchmark_run('approve', DEV / self.task, '--project', self.project, '--run', run, '--wall-limit', 3300)
         started = self.docker('inspect', '--format', '{{.State.StartedAt}}', self.container)
         status, out, err = self.pilot_run('launch', run, tee=Path(approval['directory']) / 'launch.txt')
         require(status == 0, f'launch failed: {err}')
@@ -1826,6 +1948,8 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
                 and len(self.worker('launch')) == len(verdicts) and not self.held(),
                 f'not one launch for each attempt: {launches}')
         self.stockroom_retries(verdicts)
+        self.stockroom_received(task['base'])
+        self.stockroom_packs(task['base'])
         require(passes or not self.exists('B1/green') or verdicts[0][3] == 'pass', 'green ran without an accepted test')
 
         # An end that the evidence doesn't show is refused, and nothing is stopped or kept for it.
@@ -1836,7 +1960,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         receipt = json.loads(Path(answer['receipt']).read_text())
         kept = Path(approval['directory'])
         require((receipt['end'], receipt['run'], receipt['task'], receipt['problems'], receipt['refusals'], len(receipt['attempts']))
-                == (expected['end'], run, 'D1', [], [], len(verdicts))
+                == (expected['end'], run, self.task, [], [], len(verdicts))
                 and (receipt['reason'] == expected['reason'] or (expected['reason'] or '\0') in (receipt['reason'] or '')),
                 f'unexpected receipt: {receipt}')
         exported = [str(path.relative_to(kept)) for path in kept.rglob('*.bundle')]
@@ -1855,18 +1979,33 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         print(f"{self.case}: the workflow took {receipt['wall_seconds']} s; gates: {gates}", flush=True)
         return approval, receipt
 
-    # D1 through every real part, from its approval to the oracle, with the reference solution for a worker.
-    def case_installed_stockroom_pass(self, image):
+    def stockroom_passes(self, image):
+        """The task through every real part, from its approval to the oracle, ending in the reference solution."""
         approval, receipt = self.stockroom_case(image)
-        self.stockroom_received(approval['launch']['base'])
-        compared = {'set': 'stockroom-v1', 'compared': 44, 'complete': True}
         lineage = json.loads((Path(approval['directory']) / receipt['evidence'] / 'lineage.out').read_text())
-        require(self.ledger('verdict')[1]['commands'] == compared == lineage['commits'][1]['commands'],
-                f'not every command was compared: {lineage}')
+        passed = [row for row in self.ledger('verdict') if row['class'] == 'pass']
+        require([(row['bead'], row['stage'], row['commit'], row.get('commands')) for row in passed]
+                == [(row['bead'], row['stage'], row['commit'], row.get('commands')) for row in lineage['commits']],
+                f'lineage judged other commits than the gates: {lineage}')
+        require([row.get('commands') for row in passed] == [None, ALL_COMPARED] * len(self.plan()),
+                f'not every command was compared for every bead: {passed}')
         scored = self.benchmark_run('score', receipt['run'], timeout=1800)
-        verdict = scored['verdict']
+        verdict, cases = scored['verdict'], len(json.loads((DEV / self.task / 'suite.json').read_bytes())['cases'])
         require((scored['oracle'], verdict['passed'], verdict['total'], verdict['candidate'])
-                == ('pass', *ORACLE_CASES, receipt['candidate']), f'the oracle: {scored}')
+                == ('pass', cases, cases, receipt['candidate']), f'the oracle: {scored}')
+        print(f'{self.case}: the oracle passed {cases} of {cases} cases', flush=True)
+
+    # D1, with one bead.
+    def case_installed_stockroom_pass(self, image):
+        self.stockroom_passes(image)
+
+    # Three beads in three packages. The last uses what the other two declare, one type of it in another form than planned.
+    def case_installed_stockroom_d7(self, image):
+        self.stockroom_passes(image)
+
+    # Four beads. The third one's first implementation breaks the second one's accepted test.
+    def case_installed_stockroom_d8(self, image):
+        self.stockroom_passes(image)
 
     # A test that proves nothing is refused and charged. The second attempt passes, and the run is collected.
     def case_installed_stockroom_red(self, image):
