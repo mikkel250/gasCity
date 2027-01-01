@@ -1,6 +1,6 @@
 ---
 artifact_contract: "ce-handoff/v1"
-created_at: "2027-01-01T22:30:00Z"
+created_at: "2027-01-01T22:24:08Z"
 title: "Finish the factory: review #163, open a real PR, prove more specs"
 summary: "One command now goes from a spec to 'ready to publish' live on Auto. Left: the review and merge of #163, the owner's yes to a public practice repository, a first real PR, and the results of a live queue."
 keywords: ["factory-run", "stockroom", "publisher", "auto", "pr-163", "deadline-jan-3"]
@@ -30,7 +30,7 @@ His words and answers are in `N/build/owner-direction.md`.
 
 **Merged:** #153, #154, #157, #159, #160 and #162 (planner fix).
 
-**Open: [#163](https://github.com/mikkel250/gasCity/pull/163)**, branch `feat/factory-join`, head `ab905f7`, worktree `~/coding/gasCity-join`. It holds the command (`infra/operator/factory-run`), the review steps, and the stockroom publisher. It contains current `main`, GitHub's checks passed on the previous head, and its five main test suites pass on `406af52`. The head adds only a review-log row. **It has not been reviewed.**
+**Open: [#163](https://github.com/mikkel250/gasCity/pull/163)**, branch `feat/factory-join`, head `ab905f7`, worktree `~/coding/gasCity-join`. It holds the command (`infra/operator/factory-run`), the review steps, and the stockroom publisher. It contains current `main`, GitHub's checks pass on it, and its five main test suites passed on `406af52`. The head adds only a review-log row. **It has not been reviewed.**
 
 - **Its review starts by itself at 00:13 Lisbon**, after Claude's reset: `N/build/review-163.sh`, log `N/build/review-163.log`. Output goes to `~/.local/state/pi-reviews/gasCity-join-pr163-*`. Astra wrote most of the code and Claude made small edits, so `--author-family` is left out and Astra also runs its adversarial pass.
 - Merging anything else into `main` first makes #163 stale.
