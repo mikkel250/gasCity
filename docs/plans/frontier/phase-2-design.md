@@ -700,7 +700,7 @@ P1, P2 and P4–P8 are each one lane, one worktree and one PR. P3 produces priva
 
 ## 7. Suggested charter changes
 
-None of these are made here. Items marked † touch factory verification or an owner Decision and need the owner.
+The owner approved all of these on January 1, 2027, and the charter now carries them. Items marked † touch factory verification or an owner Decision.
 
 1. **§11.6 sizing †.** Replace "5–10 paired non-trivial tasks × 1–2 reps" with "at least 12 scored held-out tasks × 2 runs for a two-arm comparison". Say plainly that 5–10 tasks are for calibration and pipeline checks.
 2. **§11.6 stopping †.** Replace "add repetitions only when paired results are ambiguous" with "at most one extension, with its trigger and final threshold registered before launch".
@@ -720,11 +720,13 @@ None of these are made here. Items marked † touch factory verification or an o
 
 ## 8. Owner decisions and open risks
 
-**Decisions needed before the live runs, not before building**
+**Decisions (owner, January 1, 2027)**
 
-1. The exact alternative reviewer slug for E4 and its usage pool. This is a factory model change under `AGENTS.md`.
-2. The quota cap per experiment. The proposed default is 40 points of the monthly pool.
-3. The charter items marked † above.
+1. **E4's alternative reviewer** is `gpt-6-luna-medium` through Cursor, on the third-party pool. Luna is used only on the Cursor subscription.
+2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool. Revisit it after E0.
+3. **The charter items marked † above** are approved. Item 1 replaces the five-task start of the December 25 scope limit; "only comparisons that can change a default" stays.
+4. **Profile for E0 to E4:** `composer-pilot-v2`, after the Cursor pools reset on January 6. Until then the Cursor account is out of quota and all factory work runs on Auto. Auto can't be pinned and a full pool shows no cost, so registered experiments wait for the reset.
+5. **A failed review of a clean packet** (section 4.6) is recorded as its own outcome and counts toward E2's limit of 2 in 12, as a failed review of a faulty packet counts as a miss. The ledger needs this before E2 is registered.
 
 **Risks that remain**
 
