@@ -19,11 +19,12 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 import uuid
 
 if not __package__:  # run as a script, possibly with -I
     sys.path.append(str(Path(__file__).resolve().parents[2]))
+from infra.reviewer import calls  # noqa: E402
+from infra.reviewer.calls import Failed  # noqa: E402
 from infra.reviewer import findings as review_findings  # noqa: E402
 from infra.reviewer import packet as review_packet  # noqa: E402
 from infra.reviewer.repro import command_sandbox  # noqa: E402
@@ -52,16 +53,6 @@ TOOL_EVENTS = ('tool_call', 'tool_use', 'tool_result')
 CONTENT_EVENTS = ('user', 'assistant', 'thinking', *TOOL_EVENTS)
 CONTENT_LINE = re.compile(r'\{\s*"type"\s*:\s*"(%s)"' % '|'.join(CONTENT_EVENTS))
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-
-
-class Failed(Exception):
-    """The review did not produce a usable answer."""
-
-    def __init__(self, reason, *, stop=False, detail=''):
-        super().__init__(reason)
-        self.reason = reason
-        self.stop = stop
-        self.detail = detail
 
 
 class Arguments(argparse.ArgumentParser):
@@ -163,13 +154,23 @@ def cli_version(args, scratch, output):
     return version
 
 
-def read_stream(path):
-    """The stream's events, and the lines that are not events."""
+def read_stream(data):
+    """Read all events and diagnostic lines before deciding whether the call is usable."""
+    ambiguous = False
+
+    def fields(pairs):
+        # A duplicate key could hide another model. Finish collecting provider
+        # diagnostics, but never trust this stream as a response.
+        nonlocal ambiguous
+        obj = dict(pairs)
+        ambiguous |= len(obj) != len(pairs)
+        return obj
+
     events, other = [], []
-    with open(path, encoding='utf-8', errors='replace') as stream:
+    with io.StringIO(data.decode('utf-8', 'replace'), newline=None) as stream:
         for line in stream:
             try:
-                event = json.loads(line)
+                event = json.loads(line, object_pairs_hook=fields)
             except (ValueError, RecursionError):
                 event = None
             if isinstance(event, dict):
@@ -180,7 +181,7 @@ def read_stream(path):
                     events.append({'type': match[1]})
             else:
                 other.append(line)
-    return events, other
+    return events, other, ambiguous
 
 
 def event_complaint(event, result):
@@ -207,32 +208,32 @@ def token_counts(usage):
     return None
 
 
-def attempt(args, prompt_file, output, number, record):
-    """One model call. Returns the model's text. Raises Failed or InvalidOutput."""
-    entry = {'stream': f'stream-{number}.jsonl', 'stderr': f'stderr-{number}.txt', 'outcome': 'started',
-             'exit_code': None, 'duration_ms': None, 'reported_model': None, 'tokens': None}
-    record['attempts'].append(entry)
-    name = f'gascity-review-{uuid.uuid4().hex}'
-    started = time.monotonic()
-    try:
-        with open(output / entry['stream'], 'xb') as stdout, open(output / entry['stderr'], 'xb') as stderr:
-            status = run_container(review_command(name, args, prompt_file), name, stdout, stderr, args.timeout)
-        entry['duration_ms'] = round((time.monotonic() - started) * 1000)
-        entry['exit_code'] = status
-        # Stops are judged first: a timeout or a failed exit must not hide one.
-        events, other = read_stream(output / entry['stream'])
-        result = next((event for event in reversed(events) if event.get('type') == 'result'), {})
-        entry['tokens'] = token_counts(result.get('usage'))
+def check_provider(data, errors, status, answer_like, entry, count_tokens):
+    """A provider stop takes precedence even over a timeout or nonzero exit."""
+    events, other, ambiguous = read_stream(data)
+    result = next((event for event in reversed(events) if event.get('type') == 'result'), {})
+    entry['tokens'] = count_tokens(result.get('usage'))
+    text = result.get('result')
+    failed = status != 0 or result.get('is_error') not in (None, False)
+    complaints = [errors.decode('utf-8', 'replace'), *other]
+    complaints.extend(event_complaint(event, result) for event in events)
+    if isinstance(text, str) and (failed or not answer_like(text)):
+        complaints.append(text)
+    if any(PROVIDER_ERROR.search(complaint) for complaint in complaints):
+        raise Failed('provider_error', stop=True)
+    if ambiguous:
+        raise Failed('cli_error', stop=True, detail='duplicate JSON key in CLI stream')
+    return events, result, failed
+
+
+def attempt(args, prompt_file, output, number, record, previous):
+    def launch(name, stream, errors):
+        with stream.open('xb') as stdout, errors.open('xb') as stderr:
+            return run_container(review_command(name, args, prompt_file), name, stdout, stderr, args.timeout)
+
+    def judge(data, errors, status, entry):
+        events, result, failed = check_provider(data, errors, status, is_review_text, entry, token_counts)
         text = result.get('result')
-        failed = status != 0 or result.get('is_error') not in (None, False)
-        with open(output / entry['stderr'], encoding='utf-8', errors='replace') as stderr:
-            complaints = [stderr.read(), *other]
-        complaints.extend(event_complaint(event, result) for event in events)
-        # An error reported as an ordinary answer must not earn a rerun.
-        if isinstance(text, str) and (failed or not is_review_text(text)):
-            complaints.append(text)
-        if any(PROVIDER_ERROR.search(complaint) for complaint in complaints):
-            raise Failed('provider_error', stop=True)
         models = [event.get('model') for event in events
                   if event.get('type') == 'system' and event.get('subtype') == 'init']
         reported = [model for model in models if model is not None and str(model).strip()]
@@ -260,12 +261,15 @@ def attempt(args, prompt_file, output, number, record):
             review_findings.check_coverage(output_json, record['requirements'])
         entry['outcome'] = 'ok'
         return output_json
-    except (Failed, review_findings.InvalidOutput) as exc:
-        entry['outcome'] = exc.reason
+
+    inputs = dict(role='review', prompt_sha256=calls.digest(prompt_file.read_bytes()), model=args.model,
+                  reported_model=args.reported_model, image=args.image, timeout=args.timeout,
+                  cli_version=record['cli_version'], packet_sha256=record['packet_sha256'])
+    try:
+        return calls.obtain(output, previous, number, inputs, record['attempts'], launch, judge)
+    except review_findings.InvalidOutput as exc:
+        record['attempts'][-1]['outcome'] = exc.reason
         raise
-    finally:
-        if entry['duration_ms'] is None:
-            entry['duration_ms'] = round((time.monotonic() - started) * 1000)
 
 
 def total_tokens(attempts):
@@ -279,7 +283,8 @@ def total_tokens(attempts):
     return total
 
 
-def review(args, output, record):
+def review(args, output, record, *, previous=()):
+    previous = tuple(previous)  # Both slots must see all earlier tries.
     packet, digest = review_packet.load(args.packet)
     record.update(packet_sha256=digest, bead=packet['bead'], requirements=packet['requirements'])
     prefix = prompt_prefix()
@@ -293,10 +298,10 @@ def review(args, output, record):
         prompt_file.write_text((prefix + review_packet.render(packet)).rstrip('\n'), encoding='utf-8')
         prompt_file.chmod(0o444)
         try:
-            answer = attempt(args, prompt_file, output, 1, record)
+            answer = attempt(args, prompt_file, output, 1, record, previous)
         except review_findings.InvalidOutput:
             # One rerun, for output that could not be used. Every other failure is final.
-            answer = attempt(args, prompt_file, output, 2, record)
+            answer = attempt(args, prompt_file, output, 2, record, previous)
     record['reported_model'] = record['attempts'][-1]['reported_model']
     if answer['status'] == 'cannot_review':
         record.update(status='cannot_review', reason='reviewer_declined', status_reason=answer['status_reason'])

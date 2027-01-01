@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# How the batch factory image's own start script records the pilot rig in Git. Offline, no model:
+# How the batch image's start script seeds Cursor hooks and records the pilot rig. No model:
 #   infra/tests/start-city-v2.sh IMAGE
 # The pilot must be seeded with its .gitignore, and .beads/config.yaml must be committed and stay
 # trackable, or the start is refused. Gas City is a stand-in that registers the rig and exits;
@@ -15,7 +15,7 @@ if [[ ${1:-} != --inside ]]; then
             --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"),target=/test.sh,readonly" \
             --entrypoint bash "$1" /test.sh --inside "$rig"
     done
-    echo 'PASS start-city.sh seeds .gitignore, keeps .beads/config.yaml trackable, and refuses when it cannot'
+    echo 'PASS start-city.sh seeds and preserves Cursor hooks and keeps .beads/config.yaml trackable'
     exit
 fi
 
@@ -45,6 +45,17 @@ case "$*" in
 esac
 EOF
 chmod +x "$scratch/bin/gc" "$scratch/bin/curl"
+hooks_seed=/opt/factory/gc-cursor-hooks.json
+author=/factory/pilot-seats/test-author/.cursor/hooks.json
+implementer=/factory/pilot-seats/implementer/.cursor/hooks.json
+provider=$(jq -er .provider.name /opt/factory/profiles/active.json)
+if [[ $provider == cursor && $RIG == ignored ]]; then
+    # An existing volume's hook file must not be overwritten on startup.
+    test -s "$hooks_seed"
+    { cat "$hooks_seed"; printf '\n'; } > "$scratch/existing-hooks.json"
+    mkdir -p "${author%/*}"
+    cp "$scratch/existing-hooks.json" "$author"
+fi
 status=0
 PATH=$scratch/bin:$PATH timeout 30 sh /opt/factory/start-city.sh > "$scratch/log" 2>&1 || status=$?
 
@@ -55,6 +66,14 @@ if [[ $RIG == blocked ]]; then
     exit
 fi
 [[ $status == 0 ]] || fail "start-city.sh exited $status"
+if [[ $provider == cursor ]]; then
+    cmp "$hooks_seed" "$implementer" || fail 'implementer hooks were not seeded'
+    expected=$hooks_seed
+    [[ $RIG != ignored ]] || expected=$scratch/existing-hooks.json
+    cmp "$expected" "$author" || fail 'test author hooks were not seeded or preserved'
+else
+    [[ ! -e $author && ! -e $implementer ]] || fail 'Cursor hooks were seeded for Claude'
+fi
 [[ ! -e /factory/.pilot-bootstrap-pending ]] || fail 'the registration was left pending'
 cd "$pilot"
 [[ $(git rev-list --max-parents=0 HEAD) == "$(jq -er .base /opt/factory/pilot-workflow/catalog-v1.json)" ]] ||

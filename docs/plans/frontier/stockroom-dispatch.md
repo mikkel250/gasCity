@@ -226,11 +226,11 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 
 **Then, before E0 starts:**
 
-1. **Done on January 1, 2027.** Rehearse D7 and D8 without a model, D8 for its four beads. Both pass from the approval to the oracle (23 of 23 and 37 of 37 cases) on the current factory's image, `gascity-factory-batch:auto-pilot-v1-auto-v4` ([cases](../../../infra/tests/catalog-batch/README.md#a-stockroom-task-from-its-approval-to-the-oracle)).
+1. **Done on January 1, 2027.** Rehearse D7 and D8 without a model, D8 for its four beads. Both pass from the approval to the oracle (23 of 23 and 37 of 37 cases) on `auto-v4`'s image, `gascity-factory-batch:auto-pilot-v1-auto-v4` ([cases](../../../infra/tests/catalog-batch/README.md#a-stockroom-task-from-its-approval-to-the-oracle)).
    - **Gates:** in D8 the third bead's first implementation passed its own test and broke the second bead's. The gate refused it (`green:test:TestCommitBlock`), and the second attempt passed.
    - **Packs:** each of the 15 launches got a pack rendered from its own parent commit. Later beads saw the declarations that earlier ones had really made, D7's `Totals` with its real field beside the planned `struct{}` included. No excerpt had to be left out; the largest pack was 23 KB of 32.
    - **Time:** the slowest whole prepare took 8.3 s, 7.0 s of it for the pack. No launch had to wait for a claim. The workflows took 6 and 10 minutes.
-   - **Weak spot, not fixed:** a retry is told at most 4 KiB of test output, and the lines of passing tests use most of it. The judge cuts the middle (`shorten`, `judge.py:1310`), where a failed assertion can be. In four of seven faults tried on the host the text was cut. One failed assertion was still visible each time, but in D8's last bead only one of two. Leaving the output of passed tests out of `Suite.output` (`judge.py:613`) should fix it without changing a verdict. It needs a new image.
+   - **Weak spot, fixed in [#151](https://github.com/mikkel250/gasCity/pull/151), which is in `auto-v5`'s image:** a retry was told at most 4 KiB of test output, and the lines of passing tests used most of it. The judge cuts the middle, where a failed assertion can be. In four of seven faults tried on the host the text was cut. One failed assertion was still visible each time, but in D8's last bead only one of two. Now the output of passed tests is left out. No live retry has tried it yet.
 2. The held-out author's session checks its plans in run mode, checks the 44 calls (pass or fail only), and checks that no plan uses a declaration form the judge can't compare (section 9). Then freeze.
 3. Build the E0 image, run the canaries and one live Catalog batch. If S3 and S8 merged before S7 built its image, that image serves and only the batch remains.
 4. Set up **at least ten fresh environments**, plus one for each rerun after an infrastructure failure. Nine tasks make three blocks of three per repetition. D5 and D6 can't share a volume with another task, which adds two. That is five per repetition, for two repetitions.
@@ -256,7 +256,7 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 
 ## 8. Owner decisions
 
-1. **Which profile E0 runs on.** On December 30 both Cursor pools read 100% while Auto still worked. E0 has to measure pool points per task, and a full pool can't show any. Auto also picks its own model, which can change between runs. *Recommended:* use Auto now for D1, and run E0 after the January 6 reset on the profile that E1 to E4 will use, Composer or Luna.
+1. **Which profile E0 runs on.** On December 30 both Cursor pools read 100% while Auto still worked. E0 has to measure pool points per task, and a full pool can't show any. Auto also picks its own model, which can change between runs. *Decided (owner, January 1, 2027):* Auto until the January 6 reset, then E0 to E4 on `composer-pilot-v2`.
 2. **Merging S1 to S8,** S7's rehearsal PR included, unless the session's merge permission already covers them.
 
 ## 9. Postponed until after E0

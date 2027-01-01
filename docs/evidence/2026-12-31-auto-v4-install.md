@@ -1,6 +1,6 @@
 # Auto factory v4 install, December 31, 2026
 
-`gascity-factory-auto-v4` is the [current factory](../../FACTORY_SETUP.md#current-factory). It runs an image built from `main` at `9e81116` with [`auto-pilot-v1`](../../profiles/auto-pilot-v1.json), and replaces `gascity-factory-auto-v3`. A single-bead live pilot and one live batch passed on it. One batch shows that the new image works. It says nothing about whether quality changed.
+`gascity-factory-auto-v4` was the current factory until January 1, 2027, when [`gascity-factory-auto-v5`](2027-01-01-auto-v5-install.md) replaced it. It ran an image built from `main` at `9e81116` with [`auto-pilot-v1`](../../profiles/auto-pilot-v1.json), and replaced `gascity-factory-auto-v3`. A single-bead live pilot and one live batch passed on it. One batch shows that the new image works. It says nothing about whether quality changed.
 
 All times are UTC. Host evidence is under `~/.local/state/gascity/host-notes/` on the factory host: `auto6`, `live-auto4` and `batchJ`.
 

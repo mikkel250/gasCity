@@ -842,6 +842,7 @@ esac
         self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
         self.assertEqual((staged / 'factory/profiles/active.json').read_bytes(), committed)
         self.assertEqual(json.loads(committed)['name'], 'composer-pilot-v2')
+        self.assertEqual((staged / 'factory/gc-cursor-hooks.json').read_bytes(), (V2 / 'gc-cursor-hooks.json').read_bytes())
         self.assertFalse((staged / 'claude').exists())
         self.assertFalse((staged / 'factory/pilot-workflow/claude-guard').exists())
         self.assertFalse((staged / 'factory/city-template/city.toml').exists())
@@ -863,6 +864,7 @@ esac
         self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
         template = staged / 'factory/city-template'
         for installed, source in ((staged / 'factory/profiles/active.json', 'profiles/auto-pilot-v1.json'),
+                                  (staged / 'factory/gc-cursor-hooks.json', 'infra/pilot-profile/v2/gc-cursor-hooks.json'),
                                   (template / 'city.toml', 'infra/pilot-profile/v2/auto/city.toml'),
                                   *((template / 'agents' / name / 'agent.toml',
                                      f'infra/pilot-profile/v2/auto/agents/{name}/agent.toml')
@@ -882,6 +884,7 @@ esac
         self.assertEqual([path.name for path in (staged / 'factory/profiles').iterdir()], ['active.json'])
         self.assertEqual((staged / 'factory/profiles/active.json').read_bytes(), committed)
         profile = json.loads(committed)
+        self.assertEqual((staged / 'factory/gc-cursor-hooks.json').read_bytes(), (V2 / 'gc-cursor-hooks.json').read_bytes())
         template = staged / 'factory/city-template'
         city = tomllib.loads((template / 'city.toml').read_text())
         self.assertEqual(city['providers'], {'cursor': {
@@ -1126,6 +1129,19 @@ class RehearsalLaunchCheck(unittest.TestCase):
                     if not recorded:
                         self.assertIn('no launch of the blocked run was recorded', stdout.getvalue())
 
+    def test_any_config_drift_fails_the_rehearsal(self):
+        seat = "'pilot-implementer-ff-wisp-7jt'"
+        for line, drifted in (('Draining session \'pilot-test-author-ff-wisp-cbh\': orphaned', False),
+                              (f'Draining session {seat}: config-drift', True),
+                              (f'Skipping config-drift drain for {seat}: live assigned work found', True)):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as evidence, \
+                    unittest.mock.patch.object(self.batch.subprocess, 'check_output', return_value=f'started\n{line}\n'):
+                rehearsal = self.batch.Rehearsal.__new__(self.batch.Rehearsal)
+                rehearsal.container, rehearsal.evidence = 'none', Path(evidence)
+                with self.assertRaisesRegex(self.batch.Failure, 'drifted') if drifted else contextlib.nullcontext():
+                    rehearsal.no_config_drift()
+                self.assertIn(line, Path(evidence, 'city.log').read_text())
+
     def installed_single(self, profile, row, blocked_recorded):
         """A rehearsal whose factory answers installed-single as a passing image would.
 
@@ -1185,7 +1201,7 @@ class RehearsalLaunchCheck(unittest.TestCase):
         rehearsal.pilot_run, rehearsal.x, rehearsal.changed, rehearsal.refused = pilot_run, x, change, refused
         rehearsal.sha256 = lambda _path: 'digest'
         rehearsal.lines = lambda path: list(launches) if path == log else []
-        for name in ('start_installed', 'launch_refused', 'seat_free', 'wait_failed'):
+        for name in ('start_installed', 'launch_refused', 'seat_free', 'wait_failed', 'no_config_drift'):
             setattr(rehearsal, name, lambda *_: None)
         return rehearsal
 
@@ -1319,7 +1335,7 @@ class StockroomRehearsal(unittest.TestCase):
         # Each container, and the filters that find it. The job of a snapshot has no Compose label.
         city = {project, 'label=com.docker.compose.service=city', 'volume=case-1_city-data', 'volume=case-1_city-home'}
         containers = {'case-1-city-1': city, 'snapshot-job': {'volume=case-1_city-data'}}
-        volumes = ['case-1_city-data', 'case-1_city-home', 'gascity-factory-auto-v4_city-data']
+        volumes = ['case-1_city-data', 'case-1_city-home', 'gascity-factory-auto-v5_city-data']
         running, self.calls = {'case-1-city-1', 'snapshot-job'}, []
 
         def take_snapshot(argv):
