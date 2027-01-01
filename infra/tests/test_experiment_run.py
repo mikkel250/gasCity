@@ -666,7 +666,7 @@ class Pauses(Case):
         self.assertIsNone(self.record().get('collected'))
         self.settle('contaminated')
         self.assertEqual(self.events('run')[0]['status'], 'contaminated')
-        self.assertFalse((self.bench / 'sealed').exists())
+        self.assertFalse((self.bench / 'sealed' / self.record()['run']).exists())
 
     def test_a_false_hit_is_cleared_by_a_person(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
@@ -762,7 +762,7 @@ class Pauses(Case):
         self.run_loop(program.PAUSED)
         self.expect(0, 'stop', self.state, '--reason', 'quota', '--evidence', 'the CLI said so')
         self.assertEqual(self.events()[-1]['event'], 'stop')
-        self.assertEqual(self.analyze()['decision']['decision'], 'stopped')
+        self.assertEqual(self.analyze()['decision'], 'stopped')
 
 
 class Refusals(Case):
@@ -881,9 +881,17 @@ class Refusals(Case):
             self.refused_before_launch('another experiment-run')
 
     def test_a_reading_from_before_the_block_ended_does_not_close_it(self):
-        self.refresh = False
-        self.reading(float((self.home / 'now').read_text()) + 1)
-        self.run_loop(program.REFUSED, says='older than the block')
+        real = program.Loop.close_block
+
+        def stale(loop, action):
+            # Fresh enough to read, but taken before the block's last run ended.
+            self.refresh = False
+            ended = max(program.moment(record['done']) for record in loop.records().values())
+            self.reading(ended - 30)
+            return real(loop, action)
+
+        with patch.object(program.Loop, 'close_block', stale):
+            self.run_loop(program.REFUSED, says='older than the block')
         self.assertFalse((self.state / 'quota/1/after.json').exists())
         self.refresh = True
         self.run_loop(program.ATTEST)
