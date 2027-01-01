@@ -587,18 +587,18 @@ class Interrupted(Case):
 
     def test_each_step(self):
         self.register()
-        shutil.copytree(self.work, self.shared / 'start', dirs_exist_ok=True)
+        shutil.copytree(self.work, self.shared / 'start', dirs_exist_ok=True, symlinks=True)
         targets = [(program.Loop, step) for step in self.STEPS] + [(program.Docker, 'stop')]
         for owner, step in targets:
             for when in ('before', 'after'):
                 with self.subTest(step=step, when=when):
                     shutil.rmtree(self.work)
-                    shutil.copytree(self.shared / 'start', self.work)
+                    shutil.copytree(self.shared / 'start', self.work, symlinks=True)
                     dying, fired = self.die(owner, step, when)
                     whole = step == 'record_oracle'  # Verdicts are recorded after the last run.
                     with dying:
                         status, out = self.through(fired, whole)
-                    self.assertTrue(fired, f'{step} never ran')
+                    self.assertTrue(fired, f'{step} never ran: {out}')
                     self.assertEqual(status, program.DONE if whole else program.ATTEST, out)
                     launches = len(self.launched_once())
                     self.assertEqual(launches, 8 if whole else 4)
