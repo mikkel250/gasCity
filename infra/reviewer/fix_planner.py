@@ -135,7 +135,9 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
                             isinstance(exc, OSError) and exc.errno != errno.ENAMETOOLONG):
                         entry['outcome'] = 'setup_failed'
                         raise
-                    error = str(exc)
+                    # Name the stable mount, not a random host temp path: a
+                    # repeat must reconstruct the same correction prompt.
+                    error = str(exc).replace(str(checkout), runner.CHECKOUT)
                     entry.update(outcome='invalid_plan', error=error)
                     if number == 2:
                         raise calls.Failed('invalid_plan', detail=error) from None

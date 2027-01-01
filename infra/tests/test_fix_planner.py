@@ -1,5 +1,6 @@
 """One stockroom fix plan from a reviewed commit, using only fake CLI streams."""
 import csv
+import errno
 import json
 from pathlib import Path
 import subprocess
@@ -301,6 +302,20 @@ class FixPlannerTests(unittest.TestCase):
         self.plan(step(ready()), previous=self.outputs[:])
         self.assertEqual(len(self.commands), 1)
 
+    def test_preflight_io_failure_does_not_spend_the_correction(self):
+        with mock.patch.object(preflight, 'preflight_schema2', side_effect=OSError(errno.EIO, 'read failed')):
+            self.refuse('setup_failed', step(ready()))
+        self.assertEqual(self.plan(previous=[self.output]).plan['status'], 'ready')
+        self.assertEqual(len(self.commands), 1)
+        # A filename too long for the filesystem, unlike an I/O fault, is in the answer.
+        wrong = ready()
+        wrong['plan']['beads'][0]['files'][0]['path'] = 'x' * 300 + '.go'
+        result = self.plan(step(wrong), step(ready()))
+        self.assertEqual(self.record['attempts'][0]['outcome'], 'invalid_plan')
+        self.assertIn(runner.CHECKOUT + '/' + 'x' * 300, self.record['attempts'][0]['error'])
+        self.assertEqual(self.plan(previous=[self.output]), result)
+        self.assertEqual(len(self.commands), 3)
+
     def test_output_failure_replays_the_validated_plan(self):
         publish = calls.publish
 
@@ -352,6 +367,7 @@ class FixPlannerTests(unittest.TestCase):
         with mock.patch.object(runner, 'planner_profile', side_effect=runner.Refused('invalid_profile', 'model')):
             self.refuse('invalid_profile')
         self.refuse('invalid_base', spec=preflight.CATALOG_SPEC.read_bytes())
+        self.assertIn('no requirement IDs', self.refuse('setup_failed', spec=b'# Empty').detail)
         self.refuse('gate_file', spec=rules.SPEC + b'\n{"gate":"red"}')
         (self.repo / 'extra.txt').write_text('{"gate":"red"}')
         self.head = fake.commit_all(self.repo)

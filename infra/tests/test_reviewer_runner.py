@@ -477,7 +477,7 @@ class RunnerTests(unittest.TestCase):
         output.mkdir(mode=0o700, exist_ok=True)
         record = {'attempts': []}
         with mock.patch.dict(os.environ, self.environment()):
-            review.review(args, output, record, previous=previous)
+            review.review(args, output, record, previous=iter(previous))
         return record
 
     def test_replay_after_sandbox_failure_rechecks_coverage_and_repro_without_new_calls(self):
