@@ -14,7 +14,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = dict(profile='auto-pilot-v1', requested_model='auto', provider='cursor')
 COMMITS = [dict(bead='B1', stage=stage, commit=digit * 40) for stage, digit in [('red', '1'), ('green', '2')]]
-STEPS = ['seed', 'plan', 'launch', 'wait', 'collect']
+FIX_COMMITS = [dict(row, commit=digit * 40) for row, digit in zip(COMMITS, '34')]
+BATCH = ['seed', 'plan', 'launch', 'wait', 'collect']
+STEPS = BATCH + ['review', 'check-publish']
+FIX = ['fix-plan', 'fix-launch', 'fix-wait', 'fix-collect', 'recheck']
+URL = 'https://github.com/mikkel250/gascity-stockroom-pilot/pull/7'
 
 
 def digest(path):
@@ -24,6 +28,8 @@ def digest(path):
 def fake_command():
     """Called in a child so a SIGKILL really loses all in-memory state, including the lock."""
     from infra.operator import batch_steps as batch
+    from infra.publisher import stockroom
+    from infra.reviewer import review_steps
 
     home = Path.home()
     mode = os.environ['SCENARIO']
@@ -42,19 +48,66 @@ def fake_command():
         event('seed')
         return base
 
-    def fix_plan(run):
-        run.current['seed'] = 'c' * 40
-        (run.out / 'spec.md').write_bytes(b'fix spec')
-        (run.out / 'seed.bundle').write_bytes(b'fix seed')
-        (run.out / 'plan.json').write_text(json.dumps(dict(base_commit='c' * 40, beads=[dict(id='B1', needs=[])])))
+    def review(bundle, base, candidate, spec, plan, output, *, run, image, login_volume):
+        assert bundle.read_bytes() == b'candidate' and candidate == '2' * 40
+        assert json.loads(plan.read_bytes())['base_commit'] == base
+        assert spec.read_bytes() == (ROOT / 'benchmark/dev/D1/spec.md').read_bytes()
+        assert (image, login_volume) == (batch.IMAGE, batch.LOGIN_VOLUME)
+        event('review')
+        outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person'}.get(
+            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch') else 'clean')
+        (output / 'outcome.json').write_text(json.dumps(dict(run=run, outcome=outcome)))
+        return dict(outcome=outcome, reason='missing_packet' if mode == 'partial' else '')
 
-    steps = batch.steps
+    def fix_plan(review_dir, bundle, spec, output, *, image, login_volume):
+        assert json.loads((review_dir / 'outcome.json').read_bytes())['outcome'] == 'fix_needed'
+        assert bundle.read_bytes() == b'candidate' and spec.name == 'spec.md'
+        event('fix-plan')
+        (output / 'spec.md').write_bytes(b'fix spec')
+        (output / 'seed.bundle').write_bytes(b'fix seed')
+        (output / 'plan.json').write_text(json.dumps(dict(base_commit='c' * 40, beads=[dict(id='B1', needs=[])])))
+        (output / 'planner-run.json').write_text('{}')
+        return dict(outcome='ready', reason='', seed='c' * 40)
 
-    def workflow(*args):
-        first = steps(*args)
-        if mode == 'fix':
-            return first + [('fix-plan', fix_plan)] + steps('fix-plan', 'fix-plan', prefix='fix-')
-        return first
+    def recheck(review_dir, fix_dir, bundle, spec, fix_bundle, candidate, output, *, run, image, login_volume):
+        assert bundle.read_bytes() == b'candidate' and fix_bundle.read_bytes() == b'fixed' and candidate == '4' * 40
+        assert spec.read_bytes() != (fix_dir / 'spec.md').read_bytes()
+        event('recheck')
+        receipt = json.loads((review_dir / 'outcome.json').read_bytes())
+        outcome = 'returned_to_planner' if mode == 'recheck-refused' else 'fixed'
+        (output / 'outcome.json').write_text(json.dumps(dict(receipt, outcome=outcome, fix=dict(run=run))))
+        return dict(outcome=outcome, reason='', gaps=[dict(id='F1')] if mode == 'recheck-refused' else [])
+
+    def publisher(argv):
+        def arg(name):
+            return argv[argv.index('--' + name) + 1]
+        assert arg('repo') == str(home) and arg('base') == (home / 'base').read_text()
+        assert arg('target') == 'mikkel250/gascity-stockroom-pilot'
+        receipt = json.loads(Path(arg('review')).read_bytes())
+        fixed = receipt['outcome'] == 'fixed'
+        assert fixed or receipt['outcome'] == 'clean'
+        assert fixed == ('--fix-run-id' in argv)
+        for prefix in (['', 'fix-'] if fixed else ['']):
+            assert arg(prefix + 'run-id') == (receipt['fix'] if prefix else receipt)['run']
+            verdict = json.loads(Path(arg(prefix + 'lineage')).read_bytes())
+            assert verdict['reason'] == 'pass' and verdict['bundle_sha256'] == digest(Path(arg(prefix + 'bundle')))
+            assert verdict['plan_sha256'] == digest(Path(arg(prefix + 'plan')))
+            assert verdict['commits'] == json.loads(Path(arg(prefix + 'chain')).read_bytes())['commits']
+        if '--check-only' in argv:
+            assert '--publish' not in argv
+            event('check-publish')
+            return dict(reason='pass', state='checked', candidate='9' * 40)
+        assert '--publish' in argv
+        if mode == 'drift':
+            return dict(reason='base_drift', state='not_published')
+        pr = home / 'pr'
+        if pr.exists():
+            assert json.loads(pr.read_bytes()) == argv
+        else:
+            pr.write_text(json.dumps(argv))
+            event('create')
+        event('publish')  # Lose the receipt after the PR has been opened.
+        return dict(reason='pass', state='open_pr', candidate='9' * 40, url=URL)
 
     def planner(argv):
         assert '--run-mode' in argv
@@ -84,6 +137,7 @@ def fake_command():
 
         if args[0] == 'cursor-agent':
             assert args[1:] == ['usage', '--json']
+            event('usage')
             paid = mode == 'paid' or (mode == 'paid-launch' and running.exists())
             return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
         if args[0] == 'bash':
@@ -131,11 +185,13 @@ def fake_command():
         if 'pilot-run' in args:
             action = args[args.index('pilot-run') + 1]
             if action == 'prepare':
-                return reply('run-1234\n')
+                return reply('run-fix' if json.loads((home / 'plan.json').read_bytes())['base_commit'] == 'c' * 40 else 'run-1234')
             if action == 'launch':
                 event('launch', running.read_text())
                 plan = home / 'plan.json'
-                snapshot = dict(PROFILE, run='run-1234', base=json.loads(plan.read_bytes())['base_commit'],
+                if args[-1] == 'run-fix':
+                    event('fix-launch')
+                snapshot = dict(PROFILE, run=args[-1], base=json.loads(plan.read_bytes())['base_commit'],
                                 plan_sha256=digest(plan), config_sha256='a' * 64, main='b' * 40, beads=['B1'])
                 if mode == 'wrong-beads':
                     snapshot['beads'] = ['B2']
@@ -153,7 +209,8 @@ def fake_command():
             snap = json.loads((home / 'snapshot').read_bytes())
             if mode == 'mismatch':
                 snap['config_sha256'] = 'f' * 64
-            return reply(dict(schema=1, commits=COMMITS, **{k: snap[k] for k in
+            commits = FIX_COMMITS if snap['run'] == 'run-fix' else COMMITS
+            return reply(dict(schema=1, commits=commits, **{k: snap[k] for k in
                               ('base', 'profile', 'config_sha256', 'plan_sha256')}))
         if args[-1].endswith('validate-profile.py'):
             return reply(PROFILE)
@@ -172,7 +229,7 @@ def fake_command():
 
     def export(args, receipt):
         assert not running.exists() and digest(args.snapshot) == args.snapshot_sha256
-        args.output.write_bytes(b'candidate')
+        args.output.write_bytes(b'fixed' if args.base == 'c' * 40 else b'candidate')
         receipt.update(base=args.base, candidate=args.candidate, bundle_sha256=digest(args.output),
                        snapshot_sha256=args.snapshot_sha256)
         event('export')
@@ -180,7 +237,9 @@ def fake_command():
     def lineage(argv):
         assert '--spec' in argv and not running.exists()
         bundle, plan, candidate = argv[-3:]
-        result = dict(base=json.loads(Path(plan).read_bytes())['base_commit'], candidate=candidate, commits=COMMITS,
+        event('lineage')
+        commits = FIX_COMMITS if Path(bundle).read_bytes() == b'fixed' else COMMITS
+        result = dict(base=json.loads(Path(plan).read_bytes())['base_commit'], candidate=candidate, commits=commits,
                       beads=1, judged=2, plan_sha256=digest(Path(plan)), bundle_sha256=digest(Path(bundle)))
         if mode == 'lineage':
             return 1, dict(result, reason='green_failed')
@@ -188,7 +247,9 @@ def fake_command():
 
     with (patch.object(subprocess, 'run', tool), patch.object(batch.fix_planner, '_seed', make_seed),
           patch.object(batch.runner, 'main', planner), patch.object(batch.export_candidate, 'export', export),
-          patch.object(batch.lineage, 'run', lineage), patch.object(batch, 'steps', workflow)):
+          patch.object(batch.lineage, 'run', lineage), patch.object(review_steps, 'review', review),
+          patch.object(review_steps, 'plan_fix', fix_plan), patch.object(review_steps, 'recheck', recheck),
+          patch.object(stockroom, 'run', publisher)):
         runpy.run_path(str(ROOT / 'infra/operator/factory-run'), run_name='__main__')
 
 
@@ -204,27 +265,34 @@ class FactoryRunTests(unittest.TestCase):
         self.git('-c', 'user.name=Tester', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
         self.new = ['new', '--repo', str(self.home), '--spec', str(ROOT / 'benchmark/dev/D1/spec.md'),
                     '--base', self.git('rev-parse', 'HEAD')]
+        (self.home / 'base').write_text(self.new[-1])
         self.root = self.home / '.local/state/gascity/factory-runs'
 
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.home, env=self.env, text=True).strip()
 
-    def command(self, mode='', *, resume=False, status=0):
+    def command(self, mode='', *, resume=False, status=0, publish=False):
         args = ['resume', self.directory.name] if resume else self.new
+        if publish:
+            args = [*args, '--publish']
         script = 'import sys; sys.path.insert(0,"."); from infra.tests.test_factory_run import fake_command; fake_command()'
         p = subprocess.run([sys.executable, '-IBc', script, *args], env=dict(self.env, SCENARIO=mode), cwd=ROOT,
                            text=True, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, status, p.stdout + p.stderr)
         state, = self.root.glob('*/run.json')
         self.directory = state.parent
-        self.tries = json.loads(state.read_bytes())['tries']
+        self.data = json.loads(state.read_bytes())
+        self.tries = self.data['tries']
         self.calls = (self.home / 'calls').read_text().splitlines()
         self.assertNotIn('NOT_FOR_LOGS', p.stdout + p.stderr)
         return p.stdout + p.stderr
 
     def test_clean_run_with_sha256_global_default(self):
         self.prepare()
-        self.command()
+        screen = self.command()
+        self.assertIn('ready to publish', screen)
+        self.assertIn(f'resume {self.directory.name} --publish', screen)
+        self.assertFalse(self.data['publish'])
         self.assertEqual([t['step'] for t in self.tries], STEPS)
         for t in self.tries:
             self.assertEqual(t['outcome'], 'pass')
@@ -242,7 +310,13 @@ class FactoryRunTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn(b'NOT_FOR_LOGS', path.read_bytes())
         self.command(resume=True)
-        self.assertEqual(len(self.tries), 5)
+        self.assertEqual(len(self.tries), len(STEPS))
+        self.assertNotIn('create ', self.calls)
+        self.assertIn(URL, self.command(resume=True, publish=True))
+        self.assertTrue(self.data['publish'])
+        self.assertEqual(self.data['summary']['url'], URL)
+        self.assertEqual(self.calls.count('review '), 1)
+        self.assertEqual(self.calls.count('create '), 1)
 
     def test_kill_and_resume_once_at_every_step(self):
         for index, step in enumerate(STEPS):
@@ -252,7 +326,7 @@ class FactoryRunTests(unittest.TestCase):
                 pid = self.tries[-1]['pid']
                 self.command(resume=True)
                 self.assertEqual([t['step'] for t in self.tries], STEPS[:index] + [step] + STEPS[index:])
-                self.assertEqual([t['outcome'] for t in self.tries], ['pass'] * index + ['no_result'] + ['pass'] * (5-index))
+                self.assertEqual([t['outcome'] for t in self.tries], ['pass'] * index + ['no_result'] + ['pass'] * (len(STEPS)-index))
                 projects = [x for x in self.calls if x.startswith('launch ')]
                 self.assertEqual(len(set(projects)), 2 if step == 'launch' else 1)
                 self.assertEqual(len(set(projects)), len(projects))
@@ -315,16 +389,84 @@ class FactoryRunTests(unittest.TestCase):
         self.command('kill-export', status=-signal.SIGKILL)
         self.assertFalse((self.home / 'running').exists())
         self.command(resume=True)
-        self.assertEqual([t['step'] for t in self.tries], STEPS + ['collect'])
+        self.assertEqual([t['step'] for t in self.tries], BATCH + STEPS[4:])
         self.assertEqual(len([x for x in self.calls if x.startswith('launch ')]), 1)
 
     def test_second_batch_uses_fix_inputs_and_a_new_project(self):
         self.prepare()
-        self.command('fix')
-        self.assertEqual([t['step'] for t in self.tries], STEPS + ['fix-plan', 'fix-launch', 'fix-wait', 'fix-collect'])
+        screen = self.command('fix', publish=True)
+        self.assertIn(URL, screen)
+        self.assertIn('fixed', screen)
+        self.assertEqual([t['step'] for t in self.tries], BATCH + ['review'] + FIX + ['publish'])
+        self.assertEqual(self.calls.count('usage '), 6)
+        self.assertEqual(self.calls.count('create '), 1)
         self.assertEqual(len({x for x in self.calls if x.startswith('launch ')}), 2)
         self.assertIn('upload fix spec', self.calls)
         self.assertIn('upload fix seed', self.calls)
         chain = json.loads((self.directory / 'fix-collect.1/chain.json').read_bytes())
         self.assertEqual(chain['base'], 'c' * 40)
         self.assertEqual(chain['plan_sha256'], digest(self.directory / 'fix-plan.1/plan.json'))
+
+    def test_refusals_never_publish_or_retry(self):
+        for mode, reason in [('recheck-refused', 'returned_to_planner'), ('bad-review', 'review_failed'),
+                             ('no-repro', 'needs_person'), ('drift', 'base_drift')]:
+            with self.subTest(mode=mode):
+                self.prepare()
+                screen = self.command(mode, status=1, publish=True)
+                self.assertIn(reason, screen)
+                if mode == 'recheck-refused':
+                    for value in ('2' * 40, '4' * 40, 'F1'):
+                        self.assertIn(value, screen)
+                before = self.tries
+                self.assertIn(reason, self.command(resume=True, status=1))
+                self.assertEqual(before, self.tries)
+                self.assertNotIn('create ', self.calls)
+
+    def test_incomplete_review_stops_after_one_new_try(self):
+        self.prepare()
+        self.assertIn('missing_packet', self.command('partial', publish=True, status=1))
+        self.assertIn('needs_person', self.command('partial', resume=True, status=1))
+        self.command(resume=True, status=1)
+        self.assertEqual(self.calls.count('review '), 2)
+        self.assertNotIn('create ', self.calls)
+
+    def test_kill_fix_launch_or_publish_recovers_one_pr(self):
+        for step in ('fix-launch', 'publish'):
+            with self.subTest(step=step):
+                self.prepare()
+                self.command('kill-' + step, publish=True, status=-signal.SIGKILL)
+                pid = self.tries[-1]['pid']
+                self.assertIn(URL, self.command(resume=True))
+                self.assertIn(URL, self.command(resume=True))
+                self.assertEqual([t['outcome'] for t in self.tries if t['step'] == step], ['no_result', 'pass'])
+                self.assertIn(f'filter label=org.gascity.publisher.pid={pid}', self.calls)
+                self.assertEqual(self.calls.count('review '), 1)
+                self.assertEqual(self.calls.count('create '), 1)
+                projects = [x for x in self.calls if x.startswith('launch ')]
+                self.assertEqual(len(projects), len(set(projects)))
+
+    def test_candidate_rechecks_lineage_before_review(self):
+        for mismatch in (False, True):
+            with self.subTest(mismatch=mismatch):
+                self.prepare()
+                source = self.home / 'candidate'
+                source.mkdir()
+                (source / 'spec.md').write_bytes(Path(self.new[4]).read_bytes())
+                (source / 'candidate.bundle').write_bytes(b'candidate')
+                (source / 'lineage.json').write_text('{"reason":"pass"}')
+                bead = dict(id='B1', needs=[], files=[dict(path='a.go')], test_files=['a_test.go'], red=dict(tests=['T']))
+                plan = dict(schema=2, base_commit='e' * 40, status='ready', beads=[bead], spec_sha256=digest(source / 'spec.md'))
+                (source / 'plan.json').write_text(json.dumps(plan))
+                chain = dict(schema=1, base=plan['base_commit'], profile=PROFILE['profile'], config_sha256='1' * 64,
+                             plan_sha256=digest(source / 'plan.json'), commits=FIX_COMMITS if mismatch else COMMITS)
+                (source / 'chain.json').write_text(json.dumps(chain))
+                self.new[3:5] = ['--candidate', str(source)]
+                screen = self.command(publish=True, status=int(mismatch))
+                self.assertIn('lineage ', self.calls)
+                if mismatch:
+                    self.assertIn('chain_mismatch', screen)
+                    self.assertNotIn('review ', self.calls)
+                    self.assertNotIn('create ', self.calls)
+                else:
+                    self.assertIn(URL, screen)
+                    self.assertEqual([t['step'] for t in self.tries], ['lineage', 'review', 'publish'])
