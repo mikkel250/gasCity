@@ -499,7 +499,8 @@ class RunnerTests(unittest.TestCase):
                                    ('model_missing', step(json.dumps(fixture.answer()), model=None), False)]:
             with self.subTest(reason=reason):
                 self.setUp()
-                self.assert_failed(self.run_review(fake, answered(fixture.finding())), reason, status=4 if stop else 3)
+                record = self.assert_failed(self.run_review(fake, answered(fixture.finding())), reason, status=4 if stop else 3)
+                self.assertEqual(record['tokens'], USAGE)
                 result = self.replay(self.output)
                 self.assertEqual(result['verdict'], 'request_changes')
                 again = self.replay(self.output, self.work / 'replay-1')

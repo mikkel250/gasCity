@@ -13,6 +13,8 @@ Review is not enabled in any profile, and nothing here is a factory gate. No liv
 | `corpus.py` | Checks a review corpus, and prepares one of its packets for a review |
 | `corpus_score.py` | Scores a review of a corpus package (section 4.6) |
 | `fix_round.py` | Applies the offline P8 rules to reviews, planner answers and repro results |
+| `calls.py` | Records model calls before launch and after cleanup, and recovers calls on a repeat |
+| `fix_planner.py` | Plans one stockroom fix with the image's planner profile and `fix-planner-prompt-v1.txt` |
 | `prompt-v1.txt` | The section 4.2 prompt, byte for byte. A changed prompt is a new file and a new arm |
 | `findings-schema-v1.txt` | The section 4.3 schema that fills `{SCHEMA}` |
 
@@ -86,7 +88,7 @@ Only invalid output earns a rerun, once, with the same prompt. Both calls' token
 `findings.json` records the packet hash, prompt hash, slug, CLI version, expected and reported model, tokens, duration, timeout, and one entry per call with its raw stream path. For a completed review it adds the reviewer's `coverage`, the `verdict`, `counts`, and every finding with:
 
 - `quote_found`: whether the quote is an exact substring of the named packet file. If not, the finding is dropped: `disposition` is `declined` with reason `quote_not_in_packet`.
-- `repro_result`: `reproduced`, `not_reproduced`, `not_run`, or `null` when there is no `repro` or the finding was dropped. A `not_reproduced` finding becomes `advisory`.
+- `repro_result`: `reproduced`, `not_reproduced`, `no_build`, `not_run`, or `null` when there is no `repro` or the finding was dropped. A `not_reproduced` finding becomes `advisory`.
 - `fix_complexity`: `Routine` is raised to `Complex` when `specific_fix` is empty. `fix_complexity_reported` keeps the original.
 - `disposition`: P2 and P3 are `advisory`. A surviving P0 or P1 is `pending` until the fix round (P8) records its final state. A P1 below 75 confidence ends as `advisory`.
 
@@ -94,7 +96,7 @@ Reproduction shows what the code does. Whether the stated expectation follows fr
 
 ## The `repro` sandbox
 
-`--repro-command` is a JSON array: a command already bound to one candidate. It reads `{"schema": 1, "cases": [...]}` on stdin, where each case is in the oracle's case format plus an `id`, and prints `{"schema": 1, "results": {"<id>": "match" | "differ"}}`. `match` means the candidate produced exactly the stated exit status and output, so the claimed failure did not happen. Any other output, a missing case or a nonzero exit fails the review.
+`--repro-command` is a JSON array: a command already bound to one candidate. It reads `{"schema": 1, "cases": [...]}` on stdin, where each case is in the oracle's case format plus an `id`, and prints `{"schema": 1, "results": {"<id>": "match" | "differ"}}`. `match` means the candidate produced exactly the stated exit status and output, so the claimed failure did not happen. Exit 1 with exactly `{"schema":1,"result":"fail","reason":"build_failed"}` gives `no_build` for each case. The finding can still request changes, but cannot become a bead. A candidate timeout or kill is `differ`; a sandbox timeout or kill, any other failed exit or an incomplete verdict fails the review.
 
 The [benchmark oracle](../oracle/README.md#reviewer-reproductions) implements it. `bench_command` in `repro.py` gives the command for one candidate commit in a Git bundle:
 
@@ -153,9 +155,9 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 - **A clean packet whose review failed has no event.** The ledger takes only true or false for "changes requested", and false would call the failed review clean. This needs a decision before E2 is registered.
 - **A package found to be at fault can't be removed.** The ledger requires 24 faulty and 12 clean packets and can only exclude a pair for infrastructure or contamination.
 
-## One fix round (P8, R1)
+## One fix round (P8, R1 and R2)
 
-[`fix_round.py`](fix_round.py) implements the [decision rules](../../docs/plans/frontier/review-fix-round.md#3-who-decides-and-by-what-rule). It makes no calls, starts no runs and stores no state. The runner and operator wiring are separate units.
+[`fix_round.py`](fix_round.py) implements the [decision rules](../../docs/plans/frontier/review-fix-round.md#3-who-decides-and-by-what-rule). It makes no calls, starts no runs and stores no state. The operator wiring comes later.
 
 1. `collect_review` takes one validated runner record per packet. `first/B2/F1` and `first/B3/F1` are different findings; `whole` names an unsplit packet. A request becomes fixable only with a differing repro, a requirement from that packet and encoded `given` and `expect` fields of at most 600 characters each. `repro_results` distinguishes a build failure from an unanswered command.
 2. `check_answer` checks the planner's JSON, including quoted declines, and returns a `FixPlan`. For each assigned criterion it replaces the planner's example and requirement list with those of the findings. Other criteria keep their examples. The script follows references in each criterion’s requirements until it finds no new IDs. `cut_spec` copies just those requirement blocks and all surrounding text. The caller still runs both preflights on the new seed.
@@ -164,14 +166,28 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 
 `has_result` distinguishes a finished step from a missing result. A packet write failure is not a refused model answer. On `NoResult`, stop for a person without closing the round. A bad planner answer instead raises `ValueError` with the reason for the one retry.
 
+### Recovering a call
+
+The host APIs `review.review` and `fix_planner.plan` take a fresh, private output directory and a record with `attempts: []`. Each model call writes `call-N.start.json` before launch, binding the actual prompt hash, model, image, CLI version, timeout and container name. Only after removal does it publish `call-N.end.json`, binding that start record to the exit status (`null` for timeout), duration in milliseconds, and hashes of `stream-N.jsonl` and `stderr-N.txt`. The review's top-level `prompt_sha256` still identifies the arm, not the filled prompt.
+
+For an authorized repeat, pass **all** earlier try directories for this same step and packet in `previous`, oldest first. The round owner must check lineage, serialize attempts, record the repeat reason, and confirm prior processes and containers are gone first. Neither API decides whether to authorize a repeat. The standalone review CLI still takes a new output directory; it doesn't manage rounds.
+
+Both runners revalidate the recorded streams and status, not a saved answer or outcome. A missing end gives no result. A mismatched input or damaged record stops recovery as `invalid_call_record`, rather than risking a second answer. Recovered calls have `replayed: true`; count them toward the two logical slots, not again toward cost. If the sandbox failed after a valid answer, only post-processing needs to run again. A refusal that earned a correction still occupies its slot.
+
+### Planning a fix
+
+`fix_planner.plan(first, spec, repo, candidate, output, record, image=..., login_volume=...)` takes an R1 `Review`, the original spec bytes, a local Git repository and the full accepted commit ID. It needs Git, Go and the planner's [Python dependencies](../planner/requirements.txt). The default timeout is 600 seconds per call. As in the planner runner, use an image ID, not a tag. Only a clean export of the commit, the spec, the schema and the login file are mounted. The prompt includes the fixable findings as JSON data, not the full review.
+
+The return value is a checked `FixPlan`. A blocked plan has questions, and a plan that declines everything is `None` in its `plan` field. Both end planning without run inputs. For a ready plan both preflight modes must pass against the cut spec and the candidate tree. Only `seed.bundle` (a parentless commit of that tree), `spec.md` and `plan.json` may enter the run. `triage.json` and all call evidence stay on the host. A refused answer earns one correction with the check error. The 96 KiB limit applies to each prompt including any correction; no input is truncated. On `calls.Failed`, use its `reason` and the logical attempt count with `fix_round.has_result`; an infrastructure failure is not a rejected plan.
+
 ## Tests
 
 ```sh
 python3 -B -m unittest discover -s infra/tests -p 'test_reviewer*.py' -v
-python3 -B -m unittest infra.tests.test_fix_round -v
+python3 -B -m unittest infra.tests.test_fix_round infra.tests.test_fix_planner -v
 ```
 
-They use synthetic trees, the dev tasks and the dev corpus, a fake `docker` that plays the CLI (`infra/tests/reviewer/docker`), and the fake sandbox. They call no model and read no login, and start no container unless `REVIEW_CORPUS_DOCKER=1` adds the real sandbox.
+They use synthetic trees, the dev tasks and the dev corpus, a fake `docker` that plays the CLI (`infra/tests/reviewer/docker`), the planner runner’s fake CLI streams, and the fake sandbox. They call no model and read no login, and start no container unless `REVIEW_CORPUS_DOCKER=1` adds the real sandbox.
 
 ## Not built or not verified
 

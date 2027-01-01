@@ -198,10 +198,11 @@ def token_counts(usage):
     return None
 
 
-def check_provider(data, errors, status, answer_like):
+def check_provider(data, errors, status, answer_like, entry, count_tokens):
     """A provider stop takes precedence even over a timeout or nonzero exit."""
     events, other = read_stream(data)
     result = next((event for event in reversed(events) if event.get('type') == 'result'), {})
+    entry['tokens'] = count_tokens(result.get('usage'))
     text = result.get('result')
     failed = status != 0 or result.get('is_error') not in (None, False)
     complaints = [errors.decode('utf-8', 'replace'), *other]
@@ -219,8 +220,7 @@ def attempt(args, prompt_file, output, number, record, previous):
             return run_container(review_command(name, args, prompt_file), name, stdout, stderr, args.timeout)
 
     def judge(data, errors, status, entry):
-        events, result, failed = check_provider(data, errors, status, is_review_text)
-        entry['tokens'] = token_counts(result.get('usage'))
+        events, result, failed = check_provider(data, errors, status, is_review_text, entry, token_counts)
         text = result.get('result')
         models = [event.get('model') for event in events
                   if event.get('type') == 'system' and event.get('subtype') == 'init']
@@ -272,6 +272,7 @@ def total_tokens(attempts):
 
 
 def review(args, output, record, *, previous=()):
+    previous = tuple(previous)  # Both slots must see all earlier tries.
     packet, digest = review_packet.load(args.packet)
     record.update(packet_sha256=digest, bead=packet['bead'], requirements=packet['requirements'])
     prefix = prompt_prefix()

@@ -59,6 +59,7 @@ def _read(directory, number, inputs):
     start, start_digest = _load(start_path)
     name = start.get('container')
     if (not isinstance(name, str) or not re.fullmatch(r'gascity-' + inputs['role'] + r'-[0-9a-f]{32}', name)
+            or type(start.get('number')) is not int or type(start.get('timeout')) is not int
             or start != dict(inputs, container=name, number=number)):
         raise Failed('invalid_call_record', detail='wrong call inputs')
     if end_path.name not in names:
@@ -94,6 +95,9 @@ def obtain(output, previous, number, inputs, attempts, launch, judge):
                 continue
             data, errors, status, elapsed = saved
         else:
+            if number == 1 and any({'call-2.start.json', 'call-2.end.json'}.intersection(os.listdir(old))
+                                   for old in previous):
+                raise Failed('invalid_call_record', detail='correction without first answer')
             name = f'gascity-{inputs["role"]}-{uuid.uuid4().hex}'
             start = output / f'call-{number}.start.json'
             publish(start, dict(inputs, container=name, number=number))
