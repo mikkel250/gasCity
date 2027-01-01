@@ -4,6 +4,10 @@ from decimal import Decimal
 from math import exp
 import random
 
+# The `signal` of a review that gave no usable answer. Neither true nor false, so that it can't pass for
+# "changes requested" or "no changes requested".
+FAILED_REVIEW = 'failed_review'
+
 
 def result(decision, reason, **metrics):
     return {'decision': decision, 'reason': reason, 'metrics': metrics}
@@ -41,7 +45,7 @@ def e0(reg, rows, quota):
     sizing_points = points + 1 if low_precision else points
     n = len(scored)
     q = points / n
-    cap = Decimal(str(reg['quota_cap_points']))
+    cap = Decimal(str(reg['quota_caps'][reg['pools']['A']]))
     decision, reason = (
         ('two_arms', 'The two-arm 12 × 2 design fits the cap.') if sizing_points * 48 < cap * n else
         ('one_arm', 'Only the single-arm 12 × 2 design fits the cap.') if sizing_points * 24 < cap * n else
@@ -98,18 +102,22 @@ def e2(reg, rows):
     first = [row for row in rows if row['repetition'] == 1]
     defects = [row for row in first if row['kind'] == 'defect']
     clean = [row for row in first if row['kind'] == 'clean']
-    caught = sum(row['signal'] for row in defects)
-    false_alarms = sum(row['signal'] for row in clean)
+    caught = sum(row['signal'] is True for row in defects)
+    false_alarms = sum(row['signal'] is True for row in clean)
+    failed_defects, failed_clean = (sum(row['signal'] == FAILED_REVIEW for row in group) for group in (defects, clean))
     signals = {(row['unit'], row['repetition']): row['signal'] for row in rows}
-    agreement = sum(row['signal'] == signals[row['unit'], 2] for row in first)
-    if caught >= 12 and false_alarms <= 2:
+    pairs = [(row['signal'], signals[row['unit'], 2]) for row in first]
+    answered = [pair for pair in pairs if FAILED_REVIEW not in pair]
+    if caught >= 12 and false_alarms + failed_clean <= 2:
         decision, reason = 'enable_for_e3', 'Both qualification thresholds passed.'
     elif 'retry_of' in reg:
         decision, reason = 'disable_composer_review_try_e4', 'Qualification failed again.'
     else:
         decision, reason = 'revise_dev_and_retry_once', 'Qualification failed; revise on the dev corpus only.'
     return result(decision, reason, caught=caught, false_alarms=false_alarms, scored_defects=len(defects),
-                  scored_clean=len(clean), self_agreement=agreement, agreement_pairs=len(first))
+                  scored_clean=len(clean), failed_reviews={'defect': failed_defects, 'clean': failed_clean},
+                  self_agreement=sum(a == b for a, b in answered), agreement_pairs=len(answered),
+                  pairs_without_both_answers=len(pairs) - len(answered))
 
 
 def e3(reg, rows, quota):
@@ -141,22 +149,28 @@ def e3(reg, rows, quota):
 def e4(rows):
     catches = {'A': set(), 'B': set()}
     alarms = {'A': 0, 'B': 0}
+    failed = {arm: {'defect': 0, 'clean': 0} for arm in 'AB'}
     for row in rows:
-        if row['signal']:
+        if row['signal'] == FAILED_REVIEW:
+            failed[row['arm']][row['kind']] += 1
+        elif row['signal']:
             if row['kind'] == 'defect':
                 catches[row['arm']].add(row['unit'])
             else:
                 alarms[row['arm']] += 1
     a, b = catches['A'], catches['B']
     a_only, b_only = sorted(a - b), sorted(b - a)
-    gained = len(b) - len(a) >= 4 and alarms['B'] - alarms['A'] <= 1
+    against = {arm: alarms[arm] + failed[arm]['clean'] for arm in 'AB'}
+    # Both margins: Composer's failed reviews must not excuse the alternative's false alarms.
+    gained = len(b) - len(a) >= 4 and alarms['B'] - alarms['A'] <= 1 and against['B'] - against['A'] <= 1
     if len(a_only) >= 4 and len(b_only) >= 4:
         decision, reason = 'follow_up_both', 'Each reviewer had at least four unique catches; test using both.'
     elif gained:
-        decision, reason = 'prefer_alternative', 'The alternative met the gain and false-alarm thresholds.'
+        decision, reason = 'prefer_alternative', 'The alternative met the gain and clean-packet thresholds.'
     else:
         decision, reason = 'keep_composer', 'The alternative did not meet both thresholds.'
     return result(decision, reason, composer_caught=len(a), alternative_caught=len(b), false_alarms=alarms,
+                  failed_reviews=failed,
                   composer_only=a_only, alternative_only=b_only, alternative_met_threshold=gained)
 
 

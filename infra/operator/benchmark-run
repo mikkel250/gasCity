@@ -2,9 +2,9 @@
 """Approve a benchmark task, collect one factory run of it, and score the candidate.
 
     benchmark-run approve TASK_DIR
-    benchmark-run approve TASK_DIR --project PROJECT --run RUN --wall-limit SECONDS [--experiment ID]
-    benchmark-run collect RUN --end END [--reason TEXT] [--retry TEXT]
-    benchmark-run score RUN [--ledger EXPERIMENT_LEDGER] [--reconcile TEXT]
+    benchmark-run approve TASK_DIR --project PROJECT --run RUN --wall-limit SECONDS [--experiment ID [--units FILE]]
+    benchmark-run collect RUN --end END [--reason TEXT] [--retry TEXT] [--check-end]
+    benchmark-run score RUN [--cached | --ledger EXPERIMENT_LEDGER] [--reconcile TEXT]
     benchmark-run clear-stop PROJECT
 
 Everything a run is compared with was written here, on the host, before its launch. Workers can write every record
@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,11 @@ REASONS = {
     'arguments': 'give --project, --run and --wall-limit together',
     'attempt': 'the last attempt has no verdict, and the ledger and Gas City do not agree on what became of it',
     'busy': 'another benchmark-run is using the state directory',
+    'cached_args': '--cached takes neither --ledger nor --reconcile',
+    'cached_empty': 'there is no completed try',
+    'cached_open': 'the latest oracle try is unfinished',
+    'cached_reconciled': 'the latest oracle try was reconciled',
+    'cached_invalid': 'the latest oracle try is unreadable or has no verified inputs',
     'chain': 'the chain does not match the approval and the ledger',
     'changed': 'a kept file changed, or cannot be read',
     'collected': 'the run was already collected with another end or reason',
@@ -86,6 +92,7 @@ REASONS = {
     'experiment': 'a task outside benchmark/dev needs --experiment',
     'export': 'the export did not pass, or is not of the approved run',
     'factory': 'this is not one running factory on the approved data volume',
+    'inputs': 'the result lacks verified inputs, or the inputs changed during the operation',
     'launch': 'the launch record is missing or does not match the approval',
     'launched': 'the run was already launched. Approve a run before its launch',
     'ledger': 'the ledger is not a sound one of the approved run',
@@ -128,7 +135,8 @@ REASONS = {
 }
 NOTICES = ('stopped', 'warning')
 # The fields of an answer that may be printed then. This command makes each of them on the host.
-PUBLIC = ('run', 'task', 'project', 'end', 'oracle', 'approved_at', 'directory', 'receipt', 'receipt_sha256')
+PUBLIC = ('run', 'task', 'project', 'end', 'oracle', 'approved_at', 'directory', 'receipt', 'receipt_sha256',
+          'inputs_sha256', 'fits')
 DETAILS = 'details.jsonl'
 
 
@@ -138,6 +146,15 @@ class Refused(Exception):
     def __init__(self, code, detail=None):
         super().__init__(REASONS[code] if detail is None else f'{REASONS[code]}: {detail}')
         self.code, self.detail = code, detail
+
+
+class InputMismatch(Refused):
+    """The measurement succeeded and contradicts the approval or the start of this try."""
+
+
+def match_input(condition, code='inputs', detail=None):
+    if not condition:
+        raise InputMismatch(code, detail)
 
 
 def require(condition, code, detail=None):
@@ -252,14 +269,16 @@ def moment(value):
 
 
 @contextmanager
-def private_state(state):
+def private_state(state, *, read_only=False):
     """The directory this command keeps its files in. One command uses it at a time."""
-    state.mkdir(parents=True, exist_ok=True)
+    if not read_only:
+        state.mkdir(parents=True, exist_ok=True)
     info = state.stat()
     require(info.st_uid == os.getuid() and not info.st_mode & 0o077 and not state.is_relative_to(ROOT), 'state')
-    for name in ('tasks', 'factories', 'runs', 'sealed', 'stopped'):
-        (state / name).mkdir(exist_ok=True)
-    with (state / 'lock').open('a') as lock:
+    if not read_only:
+        for name in ('tasks', 'factories', 'runs', 'sealed', 'stopped'):
+            (state / name).mkdir(exist_ok=True)
+    with (state / 'lock').open('r' if read_only else 'a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -354,18 +373,18 @@ def running_since(context, container):
     return f'{since[1]}.{since[2] or ""}' if since and state.get('Running') is True else None
 
 
-def settle_stop(state, marker):
-    """Clear the record of a stop if the container was started after it, and say so if not.
-
-    A container that still runs proves nothing, because Docker may be about to stop it. Only a start later than the one
-    on record does, both by Docker's own clock.
-    """
-    left = parse(marker.read_bytes())
+def restarted(left):
+    """A running container may still be stopping. Only a later start by Docker's clock proves a restart."""
     try:
         since = running_since(left['context'], left['container'])
     except Refused:
-        since = None
-    if since and since > left['running_since']:
+        return False
+    return since is not None and since > left['running_since']
+
+
+def settle_stop(state, marker):
+    left = parse(marker.read_bytes())
+    if restarted(left):
         marker.unlink()
     else:
         show(state, left['shown'], 'stopped', f'{left["project"]}, by {left["run"]}. If it is stopped, start it with: '
@@ -508,7 +527,7 @@ def seed_bundle(task_dir, work):
 
 def check_task_files(directory, approval):
     for name, digest in TASK_FILES.items():
-        require(file_sha256(directory / name) == approval[digest], 'changed', str(directory / name))
+        match_input(file_sha256(directory / name) == approval[digest], 'changed', str(directory / name))
 
 
 def approve_task(state, task_dir, dev, shown):
@@ -600,6 +619,11 @@ def approve_run(state, task, args):
     require(task['dev'] or args.experiment, 'experiment')
     asked = {'task': task, 'project': args.project, 'context': args.context, 'wall_limit_seconds': args.wall_limit,
              'experiment': args.experiment}
+    if args.units:
+        require(args.experiment and task['dev'], 'arguments')
+        units = freeze.batch.parse_json(args.units.read_bytes())
+        asked.update(units=units, units_sha256=freeze.contract.units_sha256(units))
+        require(task['task'] in {unit['id'] for unit in units}, 'inputs')
     directory = state / 'runs' / args.run
     if (directory / 'approval.json').exists():
         approval = parse((directory / 'approval.json').read_bytes())
@@ -632,7 +656,7 @@ def approve_run(state, task, args):
 
 def approve(args):
     given = [args.project is not None, args.run is not None, args.wall_limit is not None]
-    require(all(given) or not any([*given, args.experiment]), 'arguments')
+    require(all(given) or not any([*given, args.experiment, args.units]), 'arguments')
     task_dir = args.task.resolve()
     for name in ('task.json', 'plan.json'):
         require((task_dir / name).is_file(), 'package', f'there is no {name} in {task_dir}')
@@ -661,10 +685,42 @@ class Run:
         self.task, self.experiment = self.approval['task'], self.approval['experiment']
         self.shown = self.task['dev'] and not self.experiment
         self.task_dir = state / 'tasks' / self.task['task']
-        check_task_files(self.task_dir, self.task)
         self.steps = [(bead, stage) for bead in self.task['beads'] for stage in STAGES]
         self.receipt = self.directory / 'receipt.json'
         self.stop_marker = state / 'stopped' / f'{self.approval["project"]}.json'
+
+    def inputs(self, suite=None):
+        """Measure the checkout, not a caller's assertion. File identity also guards an unfinished try."""
+        host = freeze.host_files(ROOT)
+        paths = {ROOT / name for name in host}
+        paths.update(ROOT / 'infra/pilot-telemetry' / name for name in
+                     ('batch.py', 'experiment_contract.py', 'experiment.py', 'experiment_rules.py'))
+        paths.update(self.task_dir / name for name in TASK_FILES)
+        units = self.approval.get('units')
+        if units is not None:
+            match_input(freeze.contract.units_sha256(units) == self.approval.get('units_sha256') and self.task['dev']
+                        and self.task['task'] in {unit['id'] for unit in units})
+            paths.update(ROOT / name for name in freeze.task_files(units, ('task.json', 'spec.md', 'plan.json')))
+        if suite is not None:
+            match_input(stat.S_ISREG(suite.stat().st_mode) and file_sha256(suite) == self.task['suite_sha256'], 'suite')
+            paths.add(suite)
+        stamp = freeze.input_stamp(paths)
+        check_task_files(self.task_dir, self.task)
+        if units is None:  # Standalone benchmark: no registration and no claim about a frozen task set.
+            fields = {'oracle_sha256': freeze.file_list(host, ROOT), 'analyzer_sha256': freeze.contract.analyzer_sha256(),
+                      'task': self.task}
+        else:
+            fields = freeze.measure_host(ROOT, units, host)
+            package = bench.DEV / self.task['task']
+            match_input(all(file_sha256(package / name) == self.task[key] for name, key in TASK_FILES.items()
+                            if name != 'seed.bundle'))
+            try:
+                task = parse((package / 'task.json').read_bytes())
+            except Refused as exc:
+                raise InputMismatch('inputs') from exc
+            match_input(task.get('suite_sha256') == self.task['suite_sha256'])
+        match_input(stamp == freeze.input_stamp(paths))
+        return {'inputs_sha256': freeze.fingerprint_sha256(fields), 'stamp': stamp}
 
     def factory(self):
         factory = Factory(self.approval['project'], self.approval['context'])
@@ -683,15 +739,22 @@ class Run:
         for number in range(1, last_number(self.directory, 'collect.') + 1):
             evidence = self.directory / f'collect.{number}'
             if (evidence / 'retry.json').exists():
-                note = parse((evidence / 'retry.json').read_bytes())['reason']
+                note = parse((evidence / 'retry.json').read_bytes())
+                standing = outstanding(found)
+                require(standing and note.get('refusals') == standing, 'changed', 'retry targets')
                 for refusal in found:
-                    refusal.setdefault('infrastructure', note)
+                    refusal.setdefault('infrastructure', note['reason'])
             for step in STEPS:
                 if (evidence / f'{step}.json').exists():
                     decision = parse((evidence / f'{step}.json').read_bytes())
                     if decision['decision'] != 'pass':
                         found.append({'collection': evidence.name, 'tool': step, 'reason': decision['reason']})
         return found
+
+
+def outstanding(refusals):
+    return [{'collection': old['collection'], 'tool': old['tool']}
+            for old in refusals if 'infrastructure' not in old]
 
 
 def read_launch(run, evidence):
@@ -728,12 +791,15 @@ def read_workflow(run, factory, root, evidence):
     return said
 
 
-def gate_rules():
-    """batch-stage as a module: the ledger is read here by the same rules as in the gate."""
-    loader = importlib.machinery.SourceFileLoader('batch_stage', str(BATCH_STAGE))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
+def load_script(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
     loader.exec_module(module)
     return module
+
+
+# Use the registration's exact file set, digest layout and unit normalization.
+freeze = load_script('experiment_run', ROOT / 'infra/operator/experiment-run')
 
 
 def check_ledger(run, raw):
@@ -743,7 +809,7 @@ def check_ledger(run, raw):
     accepted before it, with its attempts numbered from 1 up to the approved limit. A second launch record of one
     attempt is a relaunch. Another attempt ID is another attempt, and needs the verdict on the one before it.
     """
-    launch, rules = run.approval['launch'], gate_rules()
+    launch, rules = run.approval['launch'], load_script('batch_stage', BATCH_STAGE)
     try:
         records = rules.read_records(raw, {key: launch[key] for key in ('run', 'profile', 'config_sha256',
                                                                         'plan_sha256')},
@@ -934,6 +1000,7 @@ def collect_candidate(run, factory, root, chain, evidence):
 def collected(run):
     """The receipt of a run that was collected, if every file it lists is still the same."""
     receipt = parse(run.receipt.read_bytes())
+    require(admit.SHA256.fullmatch(str(receipt.get('inputs_sha256'))), 'inputs')
     changed = sorted(name for name, digest in receipt['files'].items()
                      if not (run.directory / name).is_file() or file_sha256(run.directory / name) != digest)
     require(not changed, 'changed', ', '.join(changed))
@@ -942,10 +1009,10 @@ def collected(run):
 
 def answer(run, receipt):
     return {'run': run.name, 'end': receipt['end'], 'reason': receipt['reason'], 'receipt': str(run.receipt),
-            'receipt_sha256': file_sha256(run.receipt)}, 0
+            'receipt_sha256': file_sha256(run.receipt), 'inputs_sha256': receipt['inputs_sha256']}, 0
 
 
-def examine(run, evidence, end, given):
+def examine(run, evidence, end, given, *, check_end=False):
     """The receipt for this end, from evidence that this one collection reads. Refuses if the end lacks its evidence."""
     problems = []
 
@@ -987,7 +1054,7 @@ def examine(run, evidence, end, given):
         found = failed_step(run, factory, root, records, evidence)
         require(not found or found[0] == 'infra', 'end', 'the worker skipped the gate of its last attempt. That is '
                 'capped, and earns no other run')
-    elif end == 'gates_passed':
+    elif end == 'gates_passed' and not check_end:
         candidate = collect_candidate(run, factory, root, read_chain(run, factory, records, evidence), evidence)
     return {'schema': 1, 'run': run.name, 'task': run.task['task'], 'experiment': run.experiment, 'end': end,
             'reason': reason, **workflow, 'wall_limit_seconds': limit, 'attempts': lines or [], 'main': main,
@@ -996,6 +1063,7 @@ def examine(run, evidence, end, given):
 
 def collect(args):
     run, end = Run(args.state, args.run), args.end
+    check_task_files(run.task_dir, run.task)
     args.shown = run.shown
     given, retry = (args.reason or '').strip(), (args.retry or '').strip()
     require(bool(given) == (end in WRITTEN), 'reason')
@@ -1003,21 +1071,38 @@ def collect(args):
         receipt = collected(run)
         require(receipt['end'] == end and (end not in WRITTEN or receipt['reason'] == given), 'collected',
                 receipt['end'])
-        return answer(run, receipt)
-    standing = [refusal for refusal in run.refusals() if 'infrastructure' not in refusal]
-    require(not retry or end == 'gates_passed' and standing, 'no_retry')
+        return ({'fits': True}, 0) if args.check_end else answer(run, receipt)
+    refusals = run.refusals()
+    standing = outstanding(refusals)
+    if retry:
+        require(end == 'gates_passed', 'no_retry')
+        # Repeating an explanation resumes its own permission, never one for a newer refusal.
+        if standing:
+            require(not any(old.get('infrastructure') == retry for old in refusals), 'stands',
+                    'give a new explanation for the new refusal')
+        else:
+            require(refusals and refusals[-1].get('infrastructure') == retry, 'no_retry')
     if end == 'gates_passed':
-        require(retry or not standing, 'stands', ', '.join(f'{old["collection"]}: {old["reason"]}' for old in standing))
-        require(not run.stop_marker.exists(), 'unsettled')
+        require(retry or not standing, 'stands', ', '.join(f'{old["collection"]}: {old["reason"]}'
+                                                          for old in refusals if 'infrastructure' not in old))
+        require(not run.stop_marker.exists() or args.check_end and restarted(parse(run.stop_marker.read_bytes())),
+                'unsettled')
+    if args.check_end:
+        with tempfile.TemporaryDirectory() as scratch:
+            examine(run, Path(scratch), end, given, check_end=True)
+        return {'fits': True}, 0
+    inputs = run.inputs()
     evidence = run.directory / f'collect.{last_number(run.directory, "collect.") + 1}'
     evidence.mkdir()
-    if retry:
-        save(evidence / 'retry.json', text_of({'reason': retry, 'at': now()}))
+    if retry and standing:
+        sync(run.directory)
+        save(evidence / 'retry.json', text_of({'reason': retry, 'refusals': standing, 'at': now()}))
     receipt = examine(run, evidence, end, given)
     files = {str(path.relative_to(run.directory)): file_sha256(path)
              for path in [run.directory / 'approval.json', *sorted(evidence.iterdir())]}
-    save(run.receipt, text_of({**receipt, 'refusals': run.refusals(), 'evidence': evidence.name, 'files': files,
-                               'collected_at': now()}))
+    receipt.update(refusals=run.refusals(), evidence=evidence.name, files=files, collected_at=now())
+    require(inputs == run.inputs(), 'inputs')
+    save(run.receipt, text_of({**receipt, 'inputs_sha256': inputs['inputs_sha256']}))
     return answer(run, collected(run))
 
 
@@ -1032,25 +1117,52 @@ class Oracle:
     operator's word on a try without a pass or a fail, and nothing else lets the oracle be asked again.
     """
 
-    def __init__(self, run, receipt):
+    def __init__(self, run, receipt, *, cached=False):
         self.run, self.candidate = run, receipt['candidate']
         self.bundle = run.directory / receipt['evidence'] / 'candidate.bundle'
         # Nothing here may be seen before an experiment's round ends.
         self.directory = run.state / 'sealed' / run.name if run.experiment else run.directory / 'score'
-        self.directory.mkdir(exist_ok=True)
+        if not cached:
+            self.directory.mkdir(exist_ok=True)
 
     def path(self, number, kind='json'):
         return self.directory / f'{number}.{kind}'
 
-    def verdict(self, number):
+    def verdict(self, number, *, cached=False, reconcile=False):
         """The whole verdict of try N, or None if it gave none: it may have judged the candidate all the same."""
+        if cached:
+            require(number, 'cached_empty')
+            require(not self.path(number, 'reconciled.json').exists(), 'cached_reconciled')
+            require(self.path(number).exists(), 'cached_open')
         if self.path(number).exists():
-            return parse(self.path(number).read_bytes())
+            try:
+                verdict = parse(self.path(number).read_bytes())
+                require(verdict.get('result') in ('pass', 'fail', 'infra') and
+                        admit.SHA256.fullmatch(str(verdict.get('inputs_sha256'))), 'inputs')
+            except (Refused, OSError):
+                raise Refused('cached_invalid') from None
+            return verdict
         with self.path(number, 'out').open('rb') as answer:
             try:
                 fcntl.flock(answer, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Refused('running') from None
+        # Recovery may see only raw output. It belongs to the original try, never to today's checkout.
+        start = self.path(number, 'inputs.json')
+        require(start.is_file(), 'inputs')
+        inputs = parse(start.read_bytes())
+        if inputs == {'invalid': True}:
+            require(reconcile or self.path(number, 'reconciled.json').exists(), 'inputs')
+            return None
+        # Only a measured difference invalidates the try. I/O and Git failures leave it recoverable.
+        try:
+            with freeze.measuring_files():
+                match_input(inputs == self.run.inputs(self.suite()))
+        except (InputMismatch, freeze.MissingInput) as exc:
+            save(start, text_of({'invalid': True}), replace=True)
+            if isinstance(exc, freeze.MissingInput):
+                raise Refused('inputs', str(exc)) from exc
+            raise
         exited = self.path(number, 'exit')
         status = int(exited.read_text()) if exited.exists() else None  # None if this command was killed.
         try:
@@ -1066,16 +1178,22 @@ class Oracle:
                 verdict.get('base'), verdict.get('candidate'), verdict.get('suite_sha256')) != (
                 self.run.task['base'], self.candidate, self.run.task['suite_sha256']):
             return None
+        verdict['inputs_sha256'] = inputs['inputs_sha256']
         save(self.path(number), text_of(verdict))
         return verdict
 
-    def ask(self, number):
-        task, context = self.run.task, self.run.approval['context']
+    def suite(self):
         # The oracle takes a dev suite only from its own checkout.
+        task = self.run.task
         package = bench.DEV / task['task'] if task['dev'] else Path(
             (self.run.task_dir / 'source.txt').read_text().removesuffix('\n'))
-        suite = package / 'suite.json'
-        require(suite.is_file() and file_sha256(suite) == task['suite_sha256'], 'suite')
+        return package / 'suite.json'
+
+    def ask(self, number):
+        task, context, suite = self.run.task, self.run.approval['context'], self.suite()
+        require(suite.is_file(), 'suite')
+        # With no N.out the oracle never started; only then can its start measurement be replaced.
+        save(self.path(number, 'inputs.json'), text_of(self.run.inputs(suite)), replace=True)
         status = run_tool(self.path(number, 'out'), sys.executable, '-I', ORACLE, 'score',
                           *(['--reveal', 'dev'] if task['dev'] else []), '--suite-sha256', task['suite_sha256'],
                           self.bundle, suite, task['base'], self.candidate, context=context, keep_errors=False)
@@ -1096,30 +1214,37 @@ def round_ended(run, ledger, candidate):
 
 
 def score(args):
+    require(not args.cached or args.reconcile is None and args.ledger is None, 'cached_args')
     run, note = Run(args.state, args.run), (args.reconcile or '').strip()
     args.shown = run.shown
     require(run.receipt.exists(), 'no_candidate')
     receipt = collected(run)
     require(receipt['end'] == 'gates_passed', 'no_candidate', receipt['end'])
     require(run.experiment or args.ledger is None, 'no_experiment')
-    oracle = Oracle(run, receipt)
+    oracle = Oracle(run, receipt, cached=args.cached)
     number = last_number(oracle.directory, '', '.out')
-    verdict = oracle.verdict(number) if number else None
+    if args.cached:
+        number = max(number, last_number(oracle.directory, '', '.inputs.json'), last_number(oracle.directory, '', '.json'))
+    # Raw recovery checks these files inside the measurement, so a mismatch invalidates the start first.
+    if args.cached or not number or oracle.path(number).exists():
+        check_task_files(run.task_dir, run.task)
+    verdict = oracle.verdict(number, cached=args.cached, reconcile=bool(note)) if number or args.cached else None
     open_try = number and (verdict is None or verdict['result'] == 'infra')
     require(open_try or not note, 'no_reconcile')
     reconciled = oracle.path(number, 'reconciled.json')
     if note and not reconciled.exists():
         save(reconciled, text_of({'reason': note, 'at': now()}))
-    if not number or open_try and reconciled.exists():
+    if not args.cached and (not number or open_try and reconciled.exists()):
         number += 1
         verdict = oracle.ask(number)
     require(verdict, 'unclear', f'try {number}')
     result, path = verdict['result'], oracle.path(number)
+    public = {'run': run.name, 'inputs_sha256': verdict['inputs_sha256']}
     if result != 'infra' and run.experiment:
         if args.ledger is None:
-            return {'run': run.name, 'oracle': 'ran'}, 0
+            return {**public, 'oracle': 'ran'}, 0
         round_ended(run, args.ledger, receipt['candidate'])
-    return {'run': run.name, 'oracle': result, 'verdict': verdict, 'receipt': str(path),
+    return {**public, 'oracle': result, 'verdict': verdict, 'receipt': str(path),
             'receipt_sha256': file_sha256(path)}, {'pass': 0, 'fail': 1, 'infra': 3}[result]
 
 
@@ -1150,13 +1275,16 @@ def main(argv=None):
     cmd.add_argument('--run', help='the run ID that `pilot-run prepare` printed')
     cmd.add_argument('--wall-limit', type=int, metavar='SECONDS', help='how long the workflow may take')
     cmd.add_argument('--experiment', metavar='ID', help='the registered experiment this run belongs to')
+    cmd.add_argument('--units', type=Path, help='dev units frozen with the experiment')
     cmd = commands.add_parser('collect', allow_abbrev=False, help='write the receipt of a run that ended')
     cmd.add_argument('run')
     cmd.add_argument('--end', required=True, choices=[*OUTCOMES, 'timeout', *WRITTEN])
     cmd.add_argument('--reason', help='for infra and contaminated: what happened')
     cmd.add_argument('--retry', metavar='TEXT', help='why an earlier refusal by a host tool was infrastructure')
+    cmd.add_argument('--check-end', action='store_true', help='check the end only; no snapshot, export or receipt')
     cmd = commands.add_parser('score', allow_abbrev=False, help='run the oracle on a collected candidate')
     cmd.add_argument('run')
+    cmd.add_argument('--cached', action='store_true', help='only read the latest complete unreconciled result')
     cmd.add_argument('--ledger', type=Path, help="the experiment's ledger, to show a sealed verdict after the round")
     cmd.add_argument('--reconcile', metavar='TEXT', help='why the last try of the oracle gave no pass or fail')
     cmd = commands.add_parser('clear-stop', allow_abbrev=False, help='forget a stop of a factory, after checking it')
@@ -1168,10 +1296,12 @@ def main(argv=None):
         signal.signal(sig, stop)
     try:
         args.state = args.state.resolve()
-        with private_state(args.state):
-            sound = args.state
-            for marker in sorted((sound / 'stopped').glob('*.json')):
-                settle_stop(sound, marker)
+        read_only = getattr(args, 'check_end', False) or getattr(args, 'cached', False)
+        with private_state(args.state, read_only=read_only):
+            if not read_only:
+                sound = args.state
+                for marker in sorted((sound / 'stopped').glob('*.json')):
+                    settle_stop(sound, marker)
             result, status = {'approve': approve, 'collect': collect, 'score': score,
                               'clear-stop': clear_stop}[args.command](args)
     except Exception as exc:  # Python's own status for a crash is 1, which here is a failed candidate.

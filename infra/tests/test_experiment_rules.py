@@ -3,7 +3,7 @@ from decimal import Decimal
 from pathlib import Path
 import unittest
 
-from test_experiment_contract import PROFILE, fixture
+from test_experiment_contract import CAPS, PROFILE, fixture
 from experiment import Ledger, read_json
 from experiment_rules import simulate
 
@@ -27,7 +27,8 @@ def worker_data(slot, outcome='pass', hygiene=(), *, half=0):
     return {'end': end, 'manifest': run, 'hygiene': list(hygiene), 'wall_seconds': 100}
 
 
-def snapshot(index, used, window=0, provider='cursor'):
+def snapshot(index, used, window=0, provider='cursor', pool='own', other=0):
+    """`used` is the reading of `pool`, and `other` of Cursor's other pool."""
     def moment(at):
         return at.isoformat().replace('+00:00', 'Z')
     start = datetime(2027, 1, 1, tzinfo=timezone.utc)
@@ -36,13 +37,15 @@ def snapshot(index, used, window=0, provider='cursor'):
     reading = {'usedPercent': used, 'resetsAt': reset}
     if provider == 'claude':
         return {'provider': 'claude', 'captured_at': captured, 'five_hour': reading, 'weekly': reading}
-    return {'captured_at': captured, **reading, 'payAsYouGo': {'mode': 'disabled'}}
+    second = 'third_party' if pool == 'own' else 'own'
+    return {'provider': 'cursor', 'captured_at': captured, 'payAsYouGo': {'mode': 'disabled'},
+            pool: reading, second: reading | {'usedPercent': other}}
 
 
-def quota_event(action, index, old, new, *, provider='cursor', window=0, idle=None):
+def quota_event(action, index, old, new, *, provider='cursor', window=0, idle=None, pool='own', other=0):
     return {'event': 'quota', 'arm': action['arm'], 'block': action['block'],
-            'before': snapshot(index * 2, old, window, provider),
-            'after': snapshot(index * 2 + 1, new, window, provider),
+            'before': snapshot(index * 2, old, window, provider, pool, other),
+            'after': snapshot(index * 2 + 1, new, window, provider, pool, other),
             **({'idle': idle} if idle is not None else {})}
 
 
@@ -54,8 +57,9 @@ def finish(ledger, choose, cost=lambda i: 0, alter_quota=lambda q, i: q):
     points, held_verdicts = {}, {}
     index = len(ledger.quota)
     for block in ledger.quota:
-        if block['used_after'] is not None:
-            points[block['pool']] = float(block['used_after'])
+        for pool, reading in block['pools'].items():
+            if reading['used_after'] is not None:
+                points[pool] = float(reading['used_after'])
     while (action := ledger.next_action()) is not None:
         if action['event'] == 'run':
             event = choose(ledger, action)
@@ -67,8 +71,10 @@ def finish(ledger, choose, cost=lambda i: 0, alter_quota=lambda q, i: q):
             pool = ledger.reg['pools'][action['arm']]
             old = points.get(pool, 0)
             new = old + cost(index)
-            q = quota_event(action, index, old, new, provider=pool.split(':')[0],
-                            idle=True if ledger.rule == 'e0-v1' else None)
+            provider, window = pool.split(':')
+            second = 'cursor:third_party' if window == 'own' else 'cursor:own'
+            q = quota_event(action, index, old, new, provider=provider, idle=True if ledger.rule == 'e0-v1' else None,
+                            pool=window, other=points.get(second, 0))
             ledger.apply(alter_quota(q, index))
             points[pool] = new
             index += 1
@@ -148,9 +154,40 @@ class RuleDecisionTest(unittest.TestCase):
                 out = finish(Ledger(reg, units), choose_review(signal))
                 self.assertEqual(out['decision'], expected)
                 self.assertEqual(out['metrics'], {'caught': caught, 'false_alarms': alarms, 'scored_defects': 24,
-                                                  'scored_clean': 12, 'self_agreement': 0, 'agreement_pairs': 36})
+                                                  'scored_clean': 12, 'failed_reviews': {'defect': 0, 'clean': 0},
+                                                  'self_agreement': 0, 'agreement_pairs': 36,
+                                                  'pairs_without_both_answers': 0})
                 self.assertIn('reviewer_artifacts', out)
                 self.assertNotIn('paired_outcomes', out)
+
+    def test_e2_failed_reviews_count_against_the_reviewer_under_their_own_name(self):
+        for alarms, failed, expected in ((0, 2, 'enable_for_e3'), (1, 1, 'enable_for_e3'), (2, 0, 'enable_for_e3'),
+                                         (0, 3, 'revise_dev_and_retry_once'), (1, 2, 'revise_dev_and_retry_once'),
+                                         (2, 1, 'revise_dev_and_retry_once')):
+            with self.subTest(alarms=alarms, failed=failed):
+                def signal(action):
+                    n, first = int(action['unit'][1:]), action['repetition'] == 1
+                    if first and (24 + alarms <= n < 24 + alarms + failed or n == 23) or not first and n in (0, 23):
+                        return 'failed_review'
+                    return n < 12 or 24 <= n < 24 + alarms
+
+                out = finish(Ledger(*fixture('e2-v1')), choose_review(signal))
+                self.assertEqual(out['decision'], expected)
+                self.assertEqual(out['metrics'], {
+                    'caught': 12, 'false_alarms': alarms, 'scored_defects': 24, 'scored_clean': 12,
+                    'failed_reviews': {'defect': 1, 'clean': failed}, 'self_agreement': 34 - failed,
+                    'agreement_pairs': 34 - failed, 'pairs_without_both_answers': 2 + failed})
+        # A failed review of a faulty packet is a miss.
+        out = finish(Ledger(*fixture('e2-v1')), choose_review(
+            lambda action: 'failed_review' if action['unit'] == 'T11' else int(action['unit'][1:]) < 12))
+        self.assertEqual((out['decision'], out['metrics']['caught']), ('revise_dev_and_retry_once', 11))
+
+    def test_only_the_three_signals_are_accepted(self):
+        for signal in ('failed', 'true', None, 1, 0, '', ['failed_review']):
+            for rule in ('e2-v1', 'e4-v1'):
+                with self.subTest(signal=signal, rule=rule), self.assertRaises(ValueError):
+                    ledger = Ledger(*fixture(rule))
+                    ledger.apply(choose_review(lambda _: signal)(ledger, ledger.next_action()))
 
     def test_e3_thresholds_and_precedence(self):
         for escapes, rescued, broken, quota, same, expected, reason in (
@@ -214,7 +251,7 @@ class RuleDecisionTest(unittest.TestCase):
                 (range(7), range(4, 15), 0, 'follow_up_both'), (range(7), range(5, 13), 0, 'follow_up_both')):
             with self.subTest(a=a, b=b, extra=extra):
                 reg, units = fixture('e4-v1')
-                reg['pools']['B'] = 'claude:weekly'
+                reg['pools']['B'] = 'cursor:third_party'
 
                 def signal(action):
                     n = int(action['unit'][1:])
@@ -226,8 +263,51 @@ class RuleDecisionTest(unittest.TestCase):
                 self.assertEqual(out['decision'], expected)
                 self.assertEqual(out['metrics']['composer_only'], [f'T{i:02}' for i in sorted(set(a) - set(b))])
                 self.assertEqual(out['metrics']['alternative_only'], [f'T{i:02}' for i in sorted(set(b) - set(a))])
-                self.assertEqual(out['quota_by_arm']['B']['pool'], 'claude:weekly')
-                self.assertEqual(set(out['quota_by_pool']), {'cursor', 'claude:weekly'})
+                self.assertEqual(out['quota_by_arm']['B']['pool'], 'cursor:third_party')
+                self.assertEqual(set(out['quota_by_pool']), set(CAPS))
+
+    def test_e4_failed_reviews_of_clean_packets_add_to_the_false_alarms(self):
+        for a_failed, b_alarms, b_failed, expected in ((0, 0, 1, 'prefer_alternative'), (0, 0, 2, 'keep_composer'),
+                                                       (0, 1, 1, 'keep_composer'), (1, 1, 1, 'prefer_alternative'),
+                                                       (1, 2, 0, 'keep_composer')):
+            with self.subTest(a_failed=a_failed, b_alarms=b_alarms, b_failed=b_failed):
+                def signal(action):
+                    n, second = int(action['unit'][1:]), action['arm'] == 'B'
+                    alarms, failed = (b_alarms, b_failed) if second else (0, a_failed)
+                    if 24 + alarms <= n < 24 + alarms + failed or second and n == 23:
+                        return 'failed_review'
+                    return n < (14 if second else 10) or 24 <= n < 24 + alarms
+
+                out = finish(Ledger(*fixture('e4-v1')), choose_review(signal), lambda _: 1)
+                self.assertEqual(out['decision'], expected)
+                self.assertEqual((out['metrics']['alternative_caught'], out['metrics']['false_alarms']),
+                                 (14, {'A': 0, 'B': b_alarms}))
+                self.assertEqual(out['metrics']['failed_reviews'],
+                                 {'A': {'defect': 0, 'clean': a_failed}, 'B': {'defect': 1, 'clean': b_failed}})
+
+    def test_e0_shows_no_quota_from_a_full_meter(self):
+        for end, full in ((99, False), (100, True)):
+            with self.subTest(end=end):
+                def near_the_top(event, _):
+                    for edge in ('before', 'after'):
+                        event[edge]['own']['usedPercent'] = end
+                    return event
+                out = finish(Ledger(*fixture('e0-v1', 3)), choose_worker(), lambda _: 0, near_the_top)
+                self.assertEqual(out['decision'] == 'calibrate_again', full)
+                self.assertEqual('read 100%' in out['reason'], full)
+
+    def test_e0_stops_at_the_first_full_reading(self):
+        for full_at in (0, 1):
+            with self.subTest(full_at=full_at):
+                def fill(event, i):
+                    event['before']['own']['usedPercent'] = 98
+                    event['after']['own']['usedPercent'] = 100 if i == full_at else 98
+                    return event
+                ledger = Ledger(*fixture('e0-v1', 3))
+                out = finish(ledger, choose_worker(), lambda _: 0, fill)
+                self.assertEqual(out['decision'], 'calibrate_again')
+                self.assertIn('read 100%', out['reason'])
+                self.assertEqual(len(ledger.quota), full_at + 1)
 
     def test_ab_thresholds_single_extension_escapes_and_hygiene(self):
         def run(initial, later=None, escapes=0, hygiene=(), hygiene_arm='B', a_escapes=0):
@@ -319,12 +399,12 @@ class RuleDecisionTest(unittest.TestCase):
 
         def reset(q, i):
             if i >= 1:
-                q['before']['resetsAt'] = q['after']['resetsAt'] = '2027-01-09T00:00:00Z'
+                q['before']['own']['resetsAt'] = q['after']['own']['resetsAt'] = '2027-01-09T00:00:00Z'
             return q
 
         def use_in_gap(q, i):
             if i == 1:
-                q['before']['usedPercent'] += 1
+                q['before']['own']['usedPercent'] += 1
             return q
 
         for change, reason in [(reset, 'reset changed'), (use_in_gap, 'gap between'),

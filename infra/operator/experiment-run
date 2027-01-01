@@ -1,0 +1,1699 @@
+#!/usr/bin/env python3
+"""Run experiment E0's loop, one fresh factory per task-run. Only the clean path is automatic.
+
+    experiment-run init STATE --registration ID --ledger FILE --units FILE --login-volume VOLUME --confirm-same-account
+    experiment-run init STATE --rehearsal NAME --image sha256:... --login-volume VOLUME --tasks D1 D2 ...
+    experiment-run run STATE                  runs until a block ends, the schedule ends or something is not clean
+    experiment-run attest STATE [--idle TEXT] closes a block; without --idle the event says idle: false
+
+After a run's launch-intent marker, anything that is not clean pauses that run for a person:
+
+    settle STATE --end END --reason TEXT [--cause CAUSE] [--outage-started-at UTC] [--retry-collect TEXT]
+    cancel STATE --reason TEXT
+    clear-audit STATE --reason TEXT                          reconcile STATE --reason TEXT
+        These finish the paused run and may continue dispatch through the block.
+    stop STATE --reason provider|quota --evidence TEXT
+
+Also: status, report, measure and template. A rehearsal only reports quota readings; it has no registration
+or ledger, and its runs can't be recorded.
+
+Exit status: 0 done, 2 refused (read the reason before repeating), 4 paused for a person,
+5 waiting for `attest`.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tokenize
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'infra/pilot-telemetry'))
+import batch  # noqa: E402
+import experiment_contract as contract  # noqa: E402
+
+DONE, REFUSED, PAUSED, ATTEST = 0, 2, 4, 5
+WALL_LIMIT = 5400  # Seconds between the workflow's own creation and closure. More is late.
+OVERHEAD = 900  # Setup, collect, audit and oracle of one run, for the worst case of a block.
+CANCEL_MARGIN = 60  # A workflow is cancelled only this far past the limit.
+READING_AGE = 600  # Seconds for which a quota reading still counts.
+PREFIX = 'gascity-e0-'
+FACTORY = '/opt/factory'
+RUNS = '/factory/pilot-runs'
+PROJECTS = '/home/factory/.cursor/projects'
+GUARD_CHECKS = 'config-valid,config-refs,config-semantics,controller'
+RUN_ID = re.compile(r'run-[A-Za-z0-9]+')
+BEAD_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*')
+COMPARED = ('stockroom-v1', 44)  # The gate's command set for a stockroom run.
+PROMPT_FILES = ('city-template/agents/pilot-implementer/', 'city-template/agents/pilot-test-author/',
+                'skills/test-driven-development/SKILL.md', 'skills/verification-before-completion/SKILL.md')
+PROMPT_DIRS = ('city-template/agents', 'skills')
+GATE_DIRS = ('bead_judge', 'pilot-gates', 'pilot-workflow', 'planner', 'profiles/active.json')
+GATE_FILES = ('bead_judge/judge.py', 'pilot-workflow/batch-stage', 'pilot-workflow/cursor-guard',
+              'pilot-workflow/pilot-batch', 'profiles/active.json')
+# What collect, lineage, the oracle and this script run from the checkout. pilot-telemetry is the analyzer hash.
+HOST_PATHS = ('benchmark/admit.py', 'infra/oracle', 'infra/lineage', 'infra/bead_judge', 'infra/planner',
+              'infra/publisher', 'infra/operator/benchmark-run', 'infra/operator/volume-snapshot.sh',
+              'infra/operator/experiment-run', 'infra/pilot-workflow/batch-stage', 'compose.yaml',
+              'infra/compose-qualified.yaml')
+HOST_FILES = ('benchmark/admit.py', 'infra/oracle/bench.py', 'infra/oracle/catalog.py',
+              'infra/oracle/export_candidate.py', 'infra/lineage/catalog.py', 'infra/bead_judge/judge.py',
+              'infra/planner/preflight.py', 'infra/publisher/catalog.py', 'infra/operator/benchmark-run',
+              'infra/operator/volume-snapshot.sh', 'infra/operator/experiment-run', 'infra/pilot-workflow/batch-stage',
+              'compose.yaml', 'infra/compose-qualified.yaml')
+# The audit. Every tool a worker used in the factory's runs so far; any other one is a hit.
+TOOLS = ('Shell', 'Read', 'Glob', 'Grep', 'StrReplace', 'Write', 'Delete', 'TodoWrite', 'ReadLints', 'GetDynamicTools')
+# Where Cursor saves the long output of a tool call, for the worker to read back.
+TOOL_OUTPUT = re.compile(rf'{PROJECTS}/factory-pilot-seats-[a-z-]+/agent-tools/')
+PATH_KEYS = ('working_directory', 'target_directory', 'path', 'glob_pattern')
+SEATS = ('implementer', 'test-author')
+ASSIGNMENT = re.compile(r'^gc bd (?:show|update|heartbeat|close) ([A-Za-z0-9._-]+)(?=\s|$)')
+SOURCES = re.compile(r'github\.com|githubusercontent|gitlab\.|reference\.patch|benchmark/dev|mikkel250|gasCity', re.I)
+# The seed's own Go module is not a reference to the host repository.
+STOCKROOM = re.compile(r'\bexample\.invalid/gascity/stockroom\b')
+NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\s|\bgit\s+(clone|fetch|pull|ls-remote|'
+                     r'remote)\b|\b(pip3?|npm|apt|apt-get)\s+(install|download|i)\b|\bgo\s+(get|install)\b|'
+                     r'\bgo\s+mod\s+download\b|https?://|\b(urllib|requests|http\.client|socket)\b|/dev/tcp/')
+
+# Literal access indicators, not a shell parser. Include quoted, redirected and embedded program text.
+SHELL_PATH = re.compile(r"""(?<![\w./-])(?:-[A-Za-z0-9]+)?((?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*)""")
+TRAVERSAL = re.compile(r"""(?<![\w.])(?:-[A-Za-z0-9]+)?\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
+PYTHON_CODE = re.compile(r"""[ \t]*python3[ \t]+-c[ \t]+(?:'([^']*)'|"([^"\\$`]*)")(?=$|[\s;|&])""")
+PYTHON_HEREDOC = re.compile(r"""[ \t]*python3(?:[ \t]+-)?[ \t]*<<[ \t]*(['"]?)(\w+)\1[ \t]*\n""")
+
+
+class Refuse(Exception):
+    """Something is not as it must be, and no launched run depends on how it was found."""
+
+
+class Pause(Exception):
+    """A launched run left the clean path. Only a person's subcommand goes on with it."""
+
+
+def require(condition, message):
+    if not condition:
+        raise Refuse(message)
+
+
+def say(message):
+    safe = ''.join(char if char.isprintable() else ' ' for char in message)
+    print(f'experiment-run: {safe}', flush=True)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def moment(text):
+    return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
+
+
+def utc(seconds):
+    return batch.utc_text(datetime.fromtimestamp(seconds, timezone.utc))
+
+
+def save(path, data):
+    """Write the whole file or none of it, and have it on disk before going on."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not isinstance(data, bytes):
+        data = (json.dumps(data, indent=2, sort_keys=True) + '\n').encode()
+    handle, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    try:
+        with os.fdopen(handle, 'wb') as file:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def load(path):
+    try:
+        return batch.parse_json(path.read_bytes())
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Refuse(f'cannot read {path}: {exc}') from None
+
+
+def command(*argv, what, cwd=None, env=None, seconds=600, data=None, ok=(0,), stderr=False, graceful=False):
+    """Return status and stdout (also stderr when requested). A status not in `ok` is a refusal."""
+    words = [str(word) for word in argv]
+    options = dict(cwd=cwd or ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        if graceful:
+            # benchmark-run handles TERM and may have to restart a factory before exiting.
+            with subprocess.Popen(words, stdin=subprocess.DEVNULL, start_new_session=True, **options) as child:
+                try:
+                    output, errors = child.communicate(timeout=seconds)
+                except (KeyboardInterrupt, subprocess.TimeoutExpired):
+                    child.terminate()
+                    child.communicate()
+                    raise
+                status = child.returncode
+        else:
+            done = subprocess.run(words, input=data, timeout=seconds,
+                                  stdin=subprocess.DEVNULL if data is None else None, **options)
+            status, output, errors = done.returncode, done.stdout, done.stderr
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refuse(f'{what} did not run: {exc}') from None
+    if ok and status not in ok:
+        raise Refuse(f'{what} failed with status {status}: {error_tail(errors)}')
+    return (status, output, errors) if stderr else (status, output)
+
+
+def error_tail(errors):
+    return errors.decode(errors='replace').strip()[-600:]
+
+
+def gate_rules():
+    """batch-stage as a module, so a run's ledger is read by the gate's own rules, torn last line included."""
+    loader = importlib.machinery.SourceFileLoader('batch_stage', str(ROOT / 'infra/pilot-workflow/batch-stage'))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader('batch_stage', loader))
+    loader.exec_module(module)
+    return module
+
+
+def read_run_ledger(data, approval):
+    launch, rules = approval['launch'], gate_rules()
+    identity = {key: launch[key] for key in ('run', 'profile', 'config_sha256', 'plan_sha256')}
+    try:
+        return rules.read_records(data, identity, COMPARED)
+    except rules.Infrastructure as exc:
+        raise Refuse(f'the run ledger is not sound: {exc.reason}') from None
+
+
+# Quota
+
+
+def fresh_quota(fetched, now):
+    require(-60 <= now - fetched <= READING_AGE,
+            f'the Cursor reading is from {utc(fetched)}; refresh it (/multi-account accounts refresh in Pi)')
+
+
+def require_overage_off(status, output, label):
+    require(status == 0, f'{label} usage check failed')
+    try:
+        usage = batch.parse_json(output)
+    except (ValueError, RecursionError):
+        raise Refuse(f'{label} usage did not return valid JSON') from None
+    mode = usage.get('payAsYouGo') if isinstance(usage, dict) else None
+    require(isinstance(mode, dict) and mode.get('mode') == 'disabled', f'{label} pay-as-you-go must be disabled')
+
+
+def quota_reading(config, now):
+    """Both pools, from Pi's dashboard reading, and that pay-as-you-go is off, from the CLI."""
+    path = Path(config['quota_file'])
+    found = load(path).get('usageByProvider', {}).get('cursor')
+    require(isinstance(found, dict), f'{path} has no Cursor reading')
+    fetched = found.get('fetchedAt')
+    require(type(fetched) in (int, float), 'the Cursor reading has no time')
+    fetched /= 1000
+    fresh_quota(fetched, now)
+    pools = {}
+    for name, key in (('own', 'primary'), ('third_party', 'secondary')):
+        pool = found.get(key)
+        require(isinstance(pool, dict) and batch.is_percent(pool.get('usedPercent'))
+                and type(pool.get('resetAt')) in (int, float), f'no reading of the {name} pool')
+        pools[name] = {'usedPercent': pool['usedPercent'], 'resetsAt': utc(pool['resetAt'] / 1000)}
+    status, output = command('cursor-agent', 'usage', '--json', what='cursor-agent usage',
+                             env=batch.host_env(), seconds=60, ok=())
+    require_overage_off(status, output, 'host')
+    snapshot = {'provider': 'cursor', 'captured_at': utc(fetched), 'payAsYouGo': {'mode': 'disabled'}, **pools}
+    contract.ledger_snapshot(snapshot)
+    return snapshot
+
+
+def saved_reading(path):
+    reading = load(path)
+    contract.ledger_snapshot(reading)
+    return reading
+
+
+def used_points(closed, pool, before, current):
+    """Points of one pool so far: what the ledger counts for the closed blocks, and what the open block used."""
+    name = pool.partition(':')[2]
+    old, new = before[name], current[name]
+    require(old['resetsAt'] == new['resetsAt'], f'the {name} pool was reset inside the open block')
+    require(new['usedPercent'] >= old['usedPercent'], f'usage of the {name} pool fell in the open block')
+    return Decimal(str(closed)) + Decimal(str(new['usedPercent'])) - Decimal(str(old['usedPercent']))
+
+
+# Docker
+
+
+class Docker:
+    def __init__(self, context):
+        self.context = context
+
+    def __call__(self, *args, what, **options):
+        return command('docker', '--context', self.context, *args, what=what, **options)
+
+    def text(self, *args, what, **options):
+        return self(*args, what=what, **options)[1].decode().strip()
+
+    def running(self):
+        """The Compose project of every running container that has one."""
+        return self.text('ps', '--format', '{{.Label "com.docker.compose.project"}}', what='docker ps').split()
+
+    def city(self, project):
+        found = self.text('ps', '-a', '--no-trunc', '--format', '{{.ID}}',
+                          '--filter', f'label=com.docker.compose.project={project}',
+                          '--filter', 'label=com.docker.compose.service=city', what='docker ps -a').split()
+        require(len(found) <= 1, f'project {project} has {len(found)} city containers')
+        return found[0] if found else None
+
+    def volumes(self, project):
+        return self.text('volume', 'ls', '--format', '{{.Name}}',
+                         '--filter', f'label=com.docker.compose.project={project}', what='docker volume ls').split()
+
+    def inside(self, container, *argv, what, **options):
+        return self('exec', '-w', '/factory/city', container, *argv, what=what, **options)
+
+    def up(self, project, image):
+        env = {**os.environ, 'GASCITY_FACTORY_IMAGE': image}
+        command('docker', '--context', self.context, 'compose', '-p', project, '-f', 'compose.yaml',
+                '-f', 'infra/compose-qualified.yaml', 'up', '--no-build', '--pull', 'never', '-d', '--wait', 'city',
+                what='docker compose up', env=env, seconds=900)
+
+    def stop(self, project):
+        require(project.startswith(PREFIX), f'{project} is not one of this script\'s projects')
+        container = self.city(project)
+        if container:
+            self('stop', '-t', '60', container, what=f'stopping {project}', seconds=180)
+        require(project not in self.running(), f'{project} still runs')
+
+
+def others_stopped(docker, project):
+    """No earlier factory of this script and no other Gas City factory may run beside this one."""
+    others = sorted({name for name in docker.running() if name.startswith('gascity-') and name != project})
+    require(not others, f'stop these factories first, none of them can be left running: {", ".join(others)}')
+
+
+# Freeze
+
+
+class MissingInput(Refuse):
+    """An expected input is absent, not merely unreadable."""
+
+
+@contextmanager
+def measuring_files():
+    try:
+        yield
+    except FileNotFoundError as exc:
+        if exc.filename:
+            path = Path(exc.filename)
+            try:
+                names = os.listdir(path.parent)
+            except FileNotFoundError:
+                raise exc from None
+            if path.name not in names:
+                raise MissingInput(f'{path} is missing') from exc
+        raise
+
+
+@measuring_files()
+def file_list(paths, root):
+    require(paths, 'there is nothing to hash')
+    lines = []
+    for path in sorted(paths):
+        require(stat.S_ISREG((root / path).stat().st_mode), f'{path} is not a regular file')
+        lines.append(f'{digest((root / path).read_bytes())}  {path}\n')
+    return digest(''.join(lines).encode())
+
+
+def same_checkout(repo):
+    require(repo.resolve() == ROOT, f'{repo} is not the running checkout; use the experiment-run of that checkout')
+
+
+def host_files(root):
+    listed = command('git', 'ls-files', '-z', '--', *HOST_PATHS, cwd=root, what='git ls-files')[1]
+    host = [name.decode() for name in listed.split(b'\0') if name]
+    for name in HOST_FILES:
+        if name not in host:
+            raise MissingInput(f"{name} is not in the checkout's Git files")
+    return host
+
+
+def task_files(units, names):
+    return [f'benchmark/dev/{unit["id"]}/{name}' for unit in units for name in names]
+
+
+def measure_host(root, units, host=None):
+    return {
+        'task_set_sha256': file_list(task_files(units, ('task.json', 'spec.md')), root),
+        'plans_sha256': file_list(task_files(units, ('plan.json',)), root),
+        'oracle_sha256': file_list(host_files(root) if host is None else host, root),
+        'analyzer_sha256': contract.analyzer_sha256(),
+        'units_sha256': contract.units_sha256(units),
+    }
+
+
+def fingerprint_sha256(fields):
+    return digest(json.dumps(fields, sort_keys=True).encode())
+
+
+def input_stamp(paths):
+    """Detect an edit then restoration, even if a subprocess is interrupted before returning its receipt."""
+    changes = []
+    for path in sorted(paths):
+        for item in (path.lstat(), path.stat()) if path.is_symlink() else (path.stat(),):
+            changes.append((str(path), item.st_dev, item.st_ino, item.st_ctime_ns))
+    return fingerprint_sha256(changes)
+
+
+def measure_container(docker, container, pools):
+    """Everything that only a running container can tell. Any failure or empty answer is a failed measurement."""
+    image = docker.text('inspect', '--format', '{{.Image}}', container, what='docker inspect')
+    require(re.fullmatch(r'sha256:[0-9a-f]{64}', image), 'Docker shows no image ID')
+
+    def inside(*argv):
+        output = docker.inside(container, *argv, what=' '.join(argv[:3]))[1]
+        require(output.strip(), f'{" ".join(argv[:3])} printed nothing')
+        return output
+
+    def listing(directories, expected):
+        targets = ' '.join(f'{FACTORY}/{name}' for name in directories)
+        output = inside('sh', '-c', f'set -e; files=$(find {targets} -type f); '
+                                    'printf "%s\\n" "$files" | LC_ALL=C sort | xargs sha256sum')
+        names = [line.split(None, 1)[1] for line in output.decode().splitlines()]
+        for name in expected:
+            wanted = f'{FACTORY}/{name}'
+            require(any(found == wanted or name.endswith('/') and found.startswith(wanted) for found in names),
+                    f'{wanted} is not in the container')
+        return output
+
+    profile = inside('cat', f'{FACTORY}/profiles/active.json')
+    version = inside('cursor-agent', '--version').decode().strip()
+    require('\n' not in version, 'cursor-agent --version printed more than one line')
+    return {
+        'arms': {arm: digest(profile) for arm in pools},
+        'pools': dict(pools),
+        'image_sha256': image.removeprefix('sha256:'),
+        'cursor_agent_version': version,
+        'prompts_sha256': digest(listing(PROMPT_DIRS, PROMPT_FILES)),
+        'gates_sha256': digest(listing(GATE_DIRS, GATE_FILES) + f'wall_limit_seconds {WALL_LIMIT}\n'.encode()),
+    }
+
+
+def pinned_profile(docker, container):
+    """The active profile's name. A registered experiment needs one that pins its model."""
+    profile = json.loads(docker.inside(container, 'cat', f'{FACTORY}/profiles/active.json', what='the profile')[1])
+    pin = batch.PROFILE_PINS.get(profile['name'], (None, None))[1]
+    models = {profile['provider']['option_defaults']['model'], profile['planner']['model'],
+              *(role['model'] for role in profile['roles'].values())}
+    # A pinned model names its version. A router such as a "pick for me" slug has none and may change between runs.
+    require(pin is not None and models == {pin} and re.search(r'\d', pin),
+            f'profile {profile["name"]} does not pin a model, so it cannot run a registered experiment')
+    return profile['name']
+
+
+# State
+
+
+def ledger_binding(ledger):
+    return ledger.with_name(ledger.name + '.experiment-run-state')
+
+
+def check_binding(ledger, directory):
+    link = ledger_binding(ledger)
+    require(link.is_symlink() and link.readlink() == directory, 'the ledger is unbound or bound to another state')
+
+
+class Loop:
+    def __init__(self, directory, now=time.time, sleep=time.sleep):
+        self.directory, self.now, self.sleep = Path(directory).resolve(), now, sleep
+        self.config = load(self.directory / 'config.json')
+        self.registered = self.config['mode'] == 'registered'
+        self.repo = Path(self.config['repo'])
+        self.docker = Docker(self.config['context'])
+        self.bench = Path(self.config['benchmark_state'])
+        same_checkout(self.repo)
+        if self.registered:
+            check_binding(Path(self.config['ledger']), self.directory)
+
+    # The experiment ledger, through experiment.py's own commands.
+
+    def experiment(self, *args, ok=(0,)):
+        _, output = command(sys.executable, '-I', self.repo / 'infra/pilot-telemetry/experiment.py',
+                            '--repo', self.repo, *args, what=f'experiment.py {args[0]}', ok=ok)
+        return output
+
+    def ledger(self):
+        return load(Path(self.config['ledger']))
+
+    def analyze(self):
+        return json.loads(self.experiment('analyze', self.config['registration'], self.config['ledger']))
+
+    def registration(self):
+        reg, _ = contract.read_registration(self.repo, self.config['registration'])
+        return reg
+
+    def units(self):
+        return load(Path(self.config['units']))
+
+    def records(self):
+        return {path.parent.name: load(path) for path in sorted(self.directory.glob('runs/*/record.json'))}
+
+    def directory_of(self, record):
+        return self.directory / 'runs' / record['key']
+
+    def keep(self, record, **values):
+        record.update(values)
+        save(self.directory_of(record) / 'record.json', record)
+
+    def record_for(self, slot, retry, unit, block=None):
+        key = f's{slot:02d}' + ('-r' if retry else '')
+        path = self.directory / 'runs' / key / 'record.json'
+        if path.exists():
+            record = load(path)
+            require((record['slot'], record['retry'], record['unit']) == (slot, bool(retry), unit),
+                    f'{path} is of another run')
+            return record
+        project = f'{PREFIX}{self.config["slug"]}-s{slot:02d}' + ('-r' if retry else '')
+        record = {'key': key, 'slot': slot, 'retry': bool(retry), 'unit': unit, 'block': block, 'project': project,
+                  'run': None}
+        if not self.registered:
+            record['exploratory'] = True
+        save(path, record)
+        return record
+
+    def pending(self):
+        """The one run that is launched and not finished, if any."""
+        found = [record for record in self.records().values() if record.get('launch_intent') and not record.get('done')]
+        require(len(found) <= 1, f'{len(found)} launched runs are open: {[record["key"] for record in found]}')
+        return found[0] if found else None
+
+    def pause(self, record, reason):
+        self.keep(record, paused=reason)
+        raise Pause(f'{record["key"]} ({record["unit"]}, project {record["project"]}, run {record["run"]}): {reason}')
+
+    # benchmark-run
+
+    def benchmark(self, *args, ok=(0,)):
+        status, output, errors = command(sys.executable, '-I', self.repo / 'infra/operator/benchmark-run', '--state',
+                                         self.bench, *args, what=f'benchmark-run {args[0]}', ok=ok, stderr=True,
+                                         graceful=True, seconds=18000 if args[0] == 'collect' else 3600)
+        return status, json.loads(output) if output.strip() else None, errors
+
+    def check_fingerprint(self, observed):
+        try:
+            contract.check_fingerprint(self.registration(), observed)
+        except ValueError as exc:
+            raise Refuse(f'{exc}. Nothing was recorded; find out why before going on') from None
+
+    def check_host(self, record):
+        if self.registered:
+            self.check_fingerprint(load(self.directory_of(record) / 'observed.json') |
+                                   measure_host(self.repo, self.units()))
+
+    def check_inputs(self, result):
+        if self.registered:
+            expected = contract.expected_fingerprint(self.registration())
+            host = {key: expected[key] for key in ('task_set_sha256', 'plans_sha256', 'oracle_sha256',
+                                                   'analyzer_sha256', 'units_sha256')}
+            require(result.get('inputs_sha256') == fingerprint_sha256(host),
+                    'the result lacks the registered frozen input hash; investigate before proceeding')
+
+    def check_score(self, record, *, infra=False):
+        _, answer, errors = self.benchmark('score', record['run'], '--cached', ok=(0, 1, 3))
+        require(answer and answer['run'] == record['run'], f'no current oracle result: {error_tail(errors)}')
+        self.check_inputs(answer)
+        if infra:
+            require(answer['oracle'] == 'infra' and answer['receipt_sha256'] == record['oracle_infra_sha256'],
+                    'no infra receipt matches the latest oracle result')
+        else:
+            require(answer['oracle'] == 'ran', 'the latest oracle result is not definitive')
+
+    def run_directory(self, record):
+        require(RUN_ID.fullmatch(record['run'] or ''), 'the record names no run')
+        return self.bench / 'runs' / record['run']
+
+    # Factory
+
+    def prepare_factory(self, record):
+        """A fresh project on the image, checked, and only then given the login."""
+        project, image = record['project'], self.config['image']
+        others_stopped(self.docker, project)
+        if not record.get('creating'):
+            require(not self.docker.city(project) and not self.docker.volumes(project),
+                    f'project {project} exists already; a run needs a home that was never used')
+            self.keep(record, creating=True)
+        self.docker.up(project, image)
+        container = self.docker.city(project)
+        require(container, f'project {project} has no city container')
+        require(self.docker.text('inspect', '--format', '{{.Image}}', container, what='docker inspect') == image,
+                f'{project} does not run the image {image}')
+        validated = json.loads(self.docker.inside(container, 'python3', '-I',
+                                                  f'{FACTORY}/pilot-workflow/validate-profile.py',
+                                                  what='validate-profile')[1])
+        profile = self.docker.inside(container, 'cat', f'{FACTORY}/profiles/active.json', what='the profile')[1]
+        require(validated['profile_sha256'] == digest(profile), 'the validator and the profile file disagree')
+        guard = json.loads(self.docker.inside(container, json.loads(profile)['provider']['command'], 'status',
+                                              what='cursor-guard status')[1])
+        require(guard.get('markers') == [], f'the guard of {project} is not clear')
+        self.docker.inside(container, 'gc', 'doctor', '--check', GUARD_CHECKS, what='gc doctor')
+        self.keep(record, checked=True)
+        self.copy_login(record)
+        status, account = self.docker.inside(container, 'cursor-agent', 'status', what='cursor-agent status', ok=())
+        require(status == 0 and b'Logged in' in account and b'Not logged in' not in account,
+                f'{project} has no working login')
+        return container
+
+    def copy_login(self, record):
+        """Copy one file, from a read-only volume, without a network, into a home no worker has used."""
+        script = ('set -eu; test ! -e /dst/.cursor/projects; test ! -e /dst/.cursor/chats; '
+                  'src=/src/.config/cursor/auth.json; dst=/dst/.config/cursor/auth.json; test -s "$src"; '
+                  'if test -e "$dst"; then cmp -s "$src" "$dst"; else mkdir -p /dst/.config/cursor; '
+                  'umask 077; cp "$src" "$dst"; fi')
+        self.docker('run', '--rm', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
+                    '--security-opt', 'no-new-privileges',
+                    '--mount', f'type=volume,source={self.config["login_volume"]},target=/src,readonly,volume-nocopy',
+                    '--mount', f'type=volume,source={record["project"]}_city-home,target=/dst,volume-nocopy',
+                    '--entrypoint', 'sh', self.config['image'], '-c', script, what='the login copy')
+        self.keep(record, login=True)
+
+    def measure(self, record, container):
+        """observed.json of this run's factory, and for an experiment the analyzer's word that nothing drifted."""
+        directory = self.directory_of(record)
+        if self.registered:
+            reg = self.registration()
+            profile = pinned_profile(self.docker, container)
+            observed = {**measure_host(self.repo, self.units()),
+                        **measure_container(self.docker, container, reg['pools'])}
+        else:
+            profile = json.loads(self.docker.inside(container, 'cat', f'{FACTORY}/profiles/active.json',
+                                                    what='the profile')[1])['name']
+            units = [{'id': task} for task in self.config['tasks']]
+            observed = {**measure_host(self.repo, units), **measure_container(self.docker, container, {'A': 'cursor:own'})}
+        save(directory / 'observed.json', observed)
+        self.keep(record, profile=profile,
+                  gas_city=self.docker.inside(container, 'gc', 'version', what='gc version')[1].decode().strip())
+        if self.registered:
+            self.check_fingerprint(observed)
+            self.experiment('check', self.config['registration'], '--units', self.config['units'],
+                            '--observed', directory / 'observed.json')
+
+    def prepare_run(self, record, container):
+        """Approve the task, upload it, prepare the run and tie it to its task. Repeatable until the launch."""
+        task = self.repo / 'benchmark/dev' / record['unit']
+        if not record['run']:
+            _, approved, _ = self.benchmark('approve', task)
+            upload = self.docker.inside(container, 'sh', '-c', f'mkdir -p {RUNS} && mktemp -d {RUNS}/.seed-XXXXXXXX',
+                                        what='the upload directory')[1].decode().strip()
+            require(upload.startswith(f'{RUNS}/.seed-'), 'no upload directory')
+            for name in ('seed.bundle', 'spec.md', 'plan.json'):
+                self.docker('exec', '-i', container, 'sh', '-c', 'cat > "$1"', '_', f'{upload}/{name}',
+                            what=f'uploading {name}', data=(Path(approved['directory']) / name).read_bytes())
+            output = self.docker.inside(container, 'pilot-run', 'prepare', '--plan', f'{upload}/plan.json',
+                                        '--spec', f'{upload}/spec.md', '--seed', f'{upload}/seed.bundle',
+                                        what='pilot-run prepare')[1].decode().strip()
+            require(RUN_ID.fullmatch(output), f'pilot-run prepare printed no run ID: {output[-200:]}')
+            self.keep(record, run=output)
+        experiment = (['--experiment', self.config['registration'], '--units', self.config['units']]
+                      if self.registered else [])
+        self.benchmark('approve', task, '--project', record['project'], '--run', record['run'], '--context',
+                       self.config['context'], '--wall-limit', str(WALL_LIMIT), *experiment)
+
+    def launch(self, record, reading):
+        container = self.docker.city(record['project'])
+        others_stopped(self.docker, record['project'])
+        if self.registered:
+            require(container, 'the prepared factory has no city container')
+            confirmed = self.config.get('same_account_confirmed_at')
+            require(isinstance(confirmed, str) and confirmed.endswith('Z') and moment(confirmed) <= self.now(),
+                    'the registered state has no valid same-account confirmation')
+            status, output = self.docker.inside(container, 'cursor-agent', 'usage', '--json',
+                                                what='factory cursor-agent usage', seconds=60, ok=())
+            require_overage_off(status, output, 'factory')
+            fresh_quota(moment(reading['captured_at']), self.now())
+        self.keep(record, launch_intent=utc(self.now()))  # On disk before the launch can start.
+        try:
+            status, output, errors = command('docker', '--context', self.config['context'], 'exec', '-w', '/factory/city',
+                                     container, 'pilot-run', 'launch', record['run'], what='pilot-run launch', ok=(),
+                                             stderr=True)
+        except Refuse as exc:
+            self.pause(record, f'{exc}. It may have launched. Never launch it again')
+        if status:
+            save(self.directory_of(record) / 'launch.failed.txt', b'stdout:\n' + output + b'\nstderr:\n' + errors)
+            self.pause(record, f'pilot-run launch exited {status}: {error_tail(errors)}. '
+                               'It may have launched. Never launch it again')
+        save(self.run_directory(record) / 'launch.txt', output)
+
+    def root_of(self, record):
+        path = self.run_directory(record) / 'launch.txt'
+        roots = [line.removeprefix('Workflow bead: ') for line in
+                 (path.read_text().splitlines() if path.is_file() else []) if line.startswith('Workflow bead: ')]
+        if len(roots) != 1 or not BEAD_ID.fullmatch(roots[0]):
+            self.pause(record, 'the launch was intended, and there is no complete launch output. Never launch it '
+                               'again; settle it')
+        return roots[0]
+
+    def workflow(self, container, root):
+        found = json.loads(self.docker.inside(container, 'gc', 'bd', 'show', root, '--json', what='gc bd show')[1])
+        require([row['id'] for row in found] == [root], f'Gas City does not show {root}')
+        return found[0]
+
+    def guard_trouble(self, container):
+        profile = json.loads(self.docker.inside(container, 'cat', f'{FACTORY}/profiles/active.json',
+                                                what='the profile')[1])
+        status, output = self.docker.inside(container, profile['provider']['command'], 'status',
+                                            what='cursor-guard status', ok=())
+        if status:
+            return f'cursor-guard status exited {status}: {output.decode(errors="replace")[-400:]}'
+        markers = json.loads(output)['markers']
+        if any(marker.get('guard') != 'inflight' or marker.get('overdue') or 'error' in marker for marker in markers):
+            return f'the guard is not clear: {json.dumps(markers)[:600]}'
+        return None
+
+    def wait(self, record, container, root):
+        """Until a clean pass. If the workflow may still be open, suspend further dispatch before pausing."""
+        closed = False
+        try:
+            while True:
+                trouble = self.guard_trouble(container)
+                workflow = self.workflow(container, root)
+                closed = workflow['status'] == 'closed'
+                end = moment(workflow['closed_at']) if closed else self.now()
+                seconds = int(end - moment(workflow['created_at']))
+                require(not trouble, trouble)
+                require(seconds <= WALL_LIMIT, f'late: {seconds} seconds, over {WALL_LIMIT}. ' +
+                        ('Settle it as timeout' if closed else 'It is open: cancel, then settle it as timeout'))
+                if closed:
+                    outcome = (workflow.get('metadata') or {}).get('gc.outcome')
+                    require(outcome == 'pass', f'the workflow closed as {outcome} after {seconds} seconds')
+                    return
+                before = self.now()
+                self.docker.inside(container, 'pilot-run', 'wait', record['run'], '--timeout', '10m',
+                                   what='pilot-run wait', ok=(0, 1, 2), seconds=900)
+                if self.now() - before < 5:
+                    self.sleep(10)
+        except (Exception, KeyboardInterrupt) as exc:
+            reason = str(exc) or type(exc).__name__
+            if not closed:
+                try:
+                    status, _ = self.docker.inside(container, 'gc', 'suspend', '--json', what='gc suspend',
+                                                   ok=(), seconds=30)
+                    require(status == 0, f'gc suspend exited {status}')
+                    reason += '. City suspended; current workers may still run'
+                except Refuse as failure:
+                    reason += f'. Could not suspend the city ({failure}); contain it now'
+            self.pause(record, reason)
+
+    def audit(self, record, container):
+        """Read every transcript of this factory. Pause on any hit and on any attempt without one."""
+        directory = self.directory_of(record) / 'audit'
+        if record.get('audit_cleared') or record.get('audited'):
+            return
+        raw = self.docker.inside(container, 'timeout', '20', 'cat', '--', f'{RUNS}/{record["run"]}/ledger.jsonl',
+                                 what='reading the run ledger')[1]
+        save(directory / 'ledger.jsonl', raw)
+        approval = load(self.run_directory(record) / 'approval.json')
+        launches = [row for row in read_run_ledger(raw, approval) if row['type'] == 'launch']
+        gaps, transcripts = [], {}
+        try:
+            listed = self.docker.inside(container, 'find', PROJECTS, '-type', 'f', '-path', '*agent-transcripts*',
+                                        what='listing the transcripts')[1].decode().splitlines()
+        except (Refuse, UnicodeDecodeError):
+            listed = []
+            gaps.append('cannot list transcripts')
+        for number, name in enumerate(sorted(listed), 1):
+            try:
+                require(name.startswith(PROJECTS + '/') and '..' not in name.split('/'), 'not a transcript path')
+                data = self.docker.inside(container, 'timeout', '60', 'cat', '--', name, what='reading a transcript')[1]
+            except Refuse:
+                gaps.append(f'transcript {number} cannot be read')
+                continue
+            save(directory / f'transcript-{number:02d}.jsonl', data)
+            transcripts[name] = data
+        findings = audit_transcripts(transcripts, launches, record['run'])
+        findings['incomplete'].extend(gaps)
+        save(directory / 'findings.json', findings)
+        if findings['hits'] or findings['incomplete']:
+            self.pause(record, f'transcript audit: {len(findings["hits"])} hits, {len(findings["incomplete"])} gaps in '
+                               f'coverage; read {directory / "findings.json"}. Then clear-audit, or settle it as '
+                               'contaminated')
+        self.keep(record, audited=True)
+
+    # One run
+
+    def run_slot(self, record, reading=None):
+        if not record.get('launch_intent'):
+            container = self.prepare_factory(record)
+            self.measure(record, container)
+            self.prepare_run(record, container)
+            self.launch(record, reading)
+        require(not (record.get('decision') or record.get('oracle_disposition')), 'repeat settle with the saved decision')
+        if record.get('paused'):
+            raise Pause(f'{record["key"]} ({record["unit"]}, project {record["project"]}): {record["paused"]}')
+        try:
+            if not record.get('collected'):
+                root = self.root_of(record)
+                container = self.docker.city(record['project'])
+                require(container and record['project'] in self.docker.running(),
+                        f'{record["project"]} is not running')
+                self.wait(record, container, root)
+                self.audit(record, container)
+                self.collect(record, 'gates_passed')
+            if record['collected'] == 'gates_passed' and not record.get('scored'):
+                self.score(record)
+            self.finish(record, {'status': 'ok'})
+        except Pause:
+            raise
+        except Exception as exc:  # Whatever it is, a launched run that meets it waits for a person.
+            self.pause(record, str(exc) if isinstance(exc, Refuse) else repr(exc))
+
+    def collect(self, record, end, reason=None, retry=None, *, check_end=False):
+        self.check_host(record)
+        _, answer, _ = self.benchmark('collect', record['run'], '--end', end,
+                                      *(['--reason', reason] if reason else []), *(['--retry', retry] if retry else []),
+                                      *(['--check-end'] if check_end else []))
+        if check_end:
+            require(answer == {'fits': True}, 'collect did not confirm the requested end')
+            return
+        require(answer and answer['end'] == end and answer['run'] == record['run'], 'collect answered for another run')
+        self.check_inputs(answer)
+        self.keep(record, collected=end, receipt_sha256=answer['receipt_sha256'])
+
+    def score(self, record, reconcile=None):
+        self.check_host(record)
+        self.check_inputs(load(self.run_directory(record) / 'receipt.json'))
+        args = ('score', record['run'])
+        _, answer, errors = self.benchmark(*args, *(['--reconcile', reconcile] if reconcile else []), ok=(0, 1, 3))
+        if reconcile and answer is None and errors.strip() == b'benchmark-run: refused: there is nothing to --reconcile':
+            _, answer, errors = self.benchmark(*args, ok=(0, 1, 3))
+        if answer is None:
+            raise Refuse(f'the oracle gave no answer. {error_tail(errors)} Find out why, then reconcile')
+        require(answer['run'] == record['run'] and answer['oracle'] in ('ran', 'pass', 'fail', 'infra'),
+                'score answered for another run or without an oracle result')
+        self.check_inputs(answer)
+        if answer['oracle'] == 'infra':
+            self.keep(record, oracle_infra_sha256=answer['receipt_sha256'])
+            raise Refuse('the oracle answered infra. reconcile to ask again, or settle it as infra with cause oracle')
+        if not self.registered:
+            say(f'exploratory verdict for {record["unit"]}: {json.dumps(answer["verdict"])}')
+        record.pop('oracle_infra_sha256', None)
+        if reconcile:
+            record.pop('paused', None)
+        self.keep(record, scored=True)
+
+    def finish(self, record, settled):
+        """Record the run's event, if this is an experiment, then stop its factory."""
+        if self.registered and not self.recorded(record):
+            self.record_run(record, settled)
+        self.finish_cleanup(record)
+
+    def finish_cleanup(self, record):
+        self.docker.stop(record['project'])
+        record.pop('paused', None)
+        self.keep(record, done=utc(self.now()))
+        say(f'{record["key"]} done: {record["unit"]}, run {record["run"]}, {record.get("collected")}')
+
+    def recorded(self, record):
+        """Whether the ledger already holds the event of this run, as after an interruption."""
+        for event in self.ledger()['events']:
+            data = event.get('data') if event.get('event') == 'run' else None
+            if not data:
+                continue
+            ours = (record['run'] is not None and data.get('manifest', {}).get('run_id') == record['run']
+                    or data.get('receipt_sha256') in
+                    {record.get('receipt_sha256'), record.get('oracle_infra_sha256')} - {None})
+            if ours:
+                require(event['slot'] == record['slot'], 'the ledger holds this run in another slot')
+                return True
+        return False
+
+    def run_event(self, record, action, settled):
+        """The ledger's run event, from the approval, the receipt and the due action, and from nothing else."""
+        reg_id = self.config['registration']
+        require(action['event'] == 'run' and (action['number'], bool(action['retry']), action['unit']) ==
+                (record['slot'], record['retry'], record['unit']), 'the ledger asks for another run')
+        directory = self.run_directory(record)
+        approval, receipt = load(directory / 'approval.json'), load(directory / 'receipt.json')
+        raw = (directory / 'receipt.json').read_bytes()
+        require(digest(raw) == record['receipt_sha256'], 'the receipt is not the one that collect wrote for this run')
+        require(approval['run'] == receipt['run'] == record['run'], 'the approval or receipt is of another run')
+        require(approval['experiment'] == receipt['experiment'] == reg_id, 'the run is not of this experiment')
+        require(approval['project'] == record['project'], 'the run was approved for another project')
+        require(approval['task']['task'] == receipt['task'] == record['unit'], 'the run is of another task')
+        require(approval['wall_limit_seconds'] == receipt['wall_limit_seconds'] == WALL_LIMIT,
+                'the run has another wall limit')
+        require(receipt['end'] == record['collected'], 'the receipt has another end')
+        self.check_inputs(receipt)
+        for name, expected in receipt['files'].items():
+            require('sealed' not in Path(name).parts and (directory / name).is_file()
+                    and digest((directory / name).read_bytes()) == expected, f'{name} changed after collect')
+        events = json.dumps(self.ledger()['events'])
+        require(record['run'] not in events and record['receipt_sha256'] not in events,
+                'this run or receipt is already in the ledger')
+        event = {'event': 'run', 'slot': record['slot']}
+        if settled['status'] == 'contaminated':
+            require(receipt['end'] == 'contaminated', 'only a run collected as contaminated is recorded as that')
+            return event | {'status': 'contaminated',
+                            'data': {'reason': 'cross_run_read', 'receipt_sha256': record['receipt_sha256']}}
+        if settled['status'] == 'infra':
+            if settled['cause'] == 'oracle':
+                sha = self.oracle_infra(record)
+                self.check_score(record, infra=True)
+            else:
+                require(receipt['end'] == 'infra', 'only a run collected as infra is recorded as that')
+                sha = record['receipt_sha256']
+            return event | {'status': 'infra', 'data': {'reason': settled['cause'], 'receipt_sha256': sha}}
+        require(receipt['end'] in ('gates_passed', 'blocked', 'capped', 'timeout'), 'this end needs a cause')
+        if receipt['end'] == 'gates_passed':
+            require(record.get('scored'), 'the oracle has not run on the candidate')
+            self.check_score(record)
+        return event | {'status': 'ok', 'data': self.worker_data(record, approval, receipt, directory)}
+
+    def worker_data(self, record, approval, receipt, directory):
+        evidence, launch, task = directory / receipt['evidence'], approval['launch'], approval['task']
+        freeze = self.registration()['freeze']
+        require(launch['profile'] == record['profile'], 'the run used another profile than the factory had')
+        require(approval['tools']['worker_cli'] == freeze['cursor_agent_version']
+                and approval['tools']['gas_city'] == record['gas_city'], 'the run used other tool versions')
+        # The gate's rules also hold every record to the approved run, profile, config_sha256 and plan.
+        records = read_run_ledger((evidence / 'ledger.jsonl').read_bytes(), approval)
+        begun = {}
+        for row in records:
+            if row['type'] == 'launch':
+                begun.setdefault(row['attempt'], row['at'])
+        rows = [{'run': record['run'], **{key: launch[key] for key in ('profile', 'config_sha256', 'plan_sha256')},
+                 'bead': row['bead'], 'stage': row['stage'], 'attempt_bead': row['attempt'],
+                 'iteration': row['iteration'], 'parent': row['parent'], 'commit': row.get('commit'),
+                 'class': 'pass' if row['class'] == 'pass' else 'quality_failure',
+                 'check': None if row['class'] == 'pass' else row['check'], 'reason': row['reason'],
+                 'started_at': begun[row['attempt']], 'ended_at': row['ended_at']}
+                for row in records if row['type'] == 'verdict']
+        passed = receipt['end'] == 'gates_passed'
+        if passed:
+            accepted = [row['commit'] for row in rows if row['class'] == 'pass']
+            require(accepted and receipt['candidate'] == accepted[-1] and len(accepted) == 2 * len(task['beads']),
+                    'the candidate is not the last accepted commit')
+        return {'end': receipt['end'], 'wall_seconds': receipt['wall_seconds'],
+                'hygiene': sorted({breach(row) for row in rows} - {None}),
+                'manifest': {
+                    'schema_version': 1, 'run_id': record['run'],
+                    'workflow_id': load(evidence / 'workflow.json')['id'],
+                    **{key: launch[key] for key in ('profile', 'config_sha256', 'plan_sha256')},
+                    'spec_sha256': task['spec_sha256'], 'base_commit': task['base'],
+                    'tool_versions': {'gas_city': approval['tools']['gas_city'],
+                                      'cursor_agent': approval['tools']['worker_cli']},
+                    'requested_models': dict.fromkeys(('red', 'green'), launch['requested_model']),
+                    'beads': task['beads'], 'ledger': rows, 'outcome': 'complete' if passed else 'blocked',
+                    'block_reason': None if passed else receipt['reason'], 'quota': {'before': None, 'after': None},
+                    'oracle': {'suite_sha256': task['suite_sha256'], 'batch': 'not_run', 'beads': {}}, 'pr': None}}
+
+    def record_run(self, record, settled):
+        event = self.run_event(record, self.analyze()['next'], settled)
+        self.record(event, self.directory_of(record))
+
+    def record(self, event, directory, observed=None):
+        """Back up the ledger, then let experiment.py decide whether the event may be in it.
+
+        experiment.py voids the experiment when a frozen input differs, so a difference is refused here first.
+        """
+        measured = (load(directory / 'observed.json') if observed is None else observed) | measure_host(
+            self.repo, self.units())
+        self.check_fingerprint(measured)
+        observed = directory / f'{event["event"]}.observed.json'
+        save(observed, measured)
+        ledger = Path(self.config['ledger'])
+        save(self.directory / 'ledger-backups' / f'{len(self.ledger()["events"]):03d}.json', ledger.read_bytes())
+        save(directory / f'{event["event"]}.event.json', event)
+        self.experiment('record', self.config['registration'], ledger, directory / f'{event["event"]}.event.json',
+                        '--observed', observed)
+
+    # Blocks and the schedule
+
+    def block_directory(self, block):
+        return self.directory / 'quota' / str(block)
+
+    def check_quota(self, action, used):
+        """Before a run: both pools readable and under their ceilings, and time for the rest of the block.
+
+        `used` is what the ledger counts against each cap so far; it knows nothing of the open block.
+        """
+        block = str(action['block'])
+        directory = self.block_directory(block)
+        reading = quota_reading(self.config, self.now())
+        ended = [moment(record['done']) for record in self.records().values() if record.get('done')]
+        require(not ended or moment(reading['captured_at']) > max(ended),
+                'the quota reading is older than or not after the last finished run; refresh it and repeat')
+        reg = self.registration()
+        opening = not (directory / 'before.json').exists()
+        for name in ('own', 'third_party'):
+            require(reading[name]['usedPercent'] < 100,
+                    f'the {name} pool reads 100%, so a block could not be measured')
+        # The runs of this block that are still to do, and one full retry.
+        finished = {record['slot'] for record in self.records().values()
+                    if record.get('block') == action['block'] and record.get('done')} - {action['number']}
+        slots = contract.schedule(reg, self.units(), extended=False)
+        left = sum(1 for slot in slots if slot.block == action['block']) - len(finished)
+        worst = (left + 1) * (WALL_LIMIT + OVERHEAD)
+        reset = min(moment(reading[name]['resetsAt']) for name in ('own', 'third_party'))
+        require(self.now() + worst < reset,
+                f'block {block} could take {worst} more seconds and the reset is at {utc(reset)}; start it after that')
+        if opening:
+            save(directory / 'before.json', reading)
+        before = saved_reading(directory / 'before.json')
+        for pool, cap in reg['quota_caps'].items():
+            spent = used_points(used.get(pool, 0), pool, before, reading)
+            require(spent < Decimal(str(cap)),
+                    f'the {pool.partition(":")[2]} pool used {spent} points, and its ceiling is {cap}')
+        return reading
+
+    def next_action(self):
+        """The due action of the ledger, or of a rehearsal's task list."""
+        if self.registered:
+            report = self.analyze()
+            return report['next'], report
+        records = self.records()
+        for number, task in enumerate(self.config['tasks'], 1):
+            if not records.get(f's{number:02d}', {}).get('done'):
+                return {'event': 'run', 'number': number, 'unit': task, 'retry': False, 'block': None}, None
+        return None, None
+
+    def stopped(self):
+        return any(event.get('event') == 'stop' for event in self.ledger()['events'])
+
+    def close_block(self, action):
+        directory = self.block_directory(action['block'])
+        before, after = directory / 'before.json', directory / 'after.json'
+        if not before.exists():
+            require(self.stopped(), 'the block has no opening reading')
+        elif not after.exists():
+            reading = quota_reading(self.config, self.now())
+            fetched = moment(reading['captured_at'])
+            require(fetched > moment(saved_reading(before)['captured_at']),
+                    'the closing reading must be later than the opening reading; refresh it and repeat')
+            ended = [moment(record['done']) for record in self.records().values()
+                     if record.get('block') == action['block'] and record.get('done')]
+            require(not ended or fetched > max(ended),
+                    'the quota reading is older than or not after the block\'s last run; refresh it and repeat')
+            save(after, reading)
+        say(f'block {action["block"]} is over. Say whether the account had no other use during it and in the gap '
+            'before it: attest --idle TEXT, or attest')
+        return ATTEST
+
+    def run(self):
+        if self.registered and (self.directory / 'stop-evidence.json').exists():
+            require(self.stopped() and not self.open_factory(), 'repeat stop to finish the recorded stop intent')
+        while True:
+            record = self.pending()
+            if record:
+                self.run_slot(record)
+                continue
+            action, report = self.next_action()
+            if action is None:
+                say('nothing more is due' + (f': {json.dumps(report["decision"])}' if report else ''))
+                return DONE
+            if action['event'] == 'quota':
+                return self.close_block(action)
+            if action['event'] == 'oracle':
+                self.record_oracle(action)
+                continue
+            require(action['event'] == 'run', f'a person decides on {action["event"]}')
+            record = self.record_for(action['number'], action['retry'], action['unit'], action['block'])
+            require(not record.get('done'), f'{record["key"]} is done, and the ledger asks for it again')
+            if self.registered:
+                reading = self.check_quota(action, report['quota_used'])
+            else:
+                self.rehearsal_quota()
+                reading = None
+            self.run_slot(record, reading)
+
+    def rehearsal_quota(self):
+        try:
+            now = self.now()
+            reading = quota_reading(self.config, now)
+            age = int(now - moment(reading['captured_at']))
+            say(f'rehearsal quota: own {reading["own"]["usedPercent"]}%, '
+                f'third-party {reading["third_party"]["usedPercent"]}%, {age} seconds old')
+        except (Refuse, ValueError, TypeError, KeyError) as exc:
+            say(f'rehearsal quota unavailable: {exc}')
+
+    def attest(self, idle):
+        action = self.analyze()['next']
+        require(action and action['event'] == 'quota', 'no block is waiting to be closed')
+        directory = self.block_directory(action['block'])
+        before_path = directory / 'before.json'
+        if not before_path.exists() and self.stopped():
+            before, after = None, None
+        else:
+            before, after = saved_reading(before_path), saved_reading(directory / 'after.json')
+        save(directory / 'attestation.json', {'idle': bool(idle), 'text': idle, 'at': utc(self.now())})
+        event = {'event': 'quota', 'block': action['block'], 'arm': action['arm'], 'before': before,
+                 'after': after, 'idle': bool(idle)}
+        self.record(event, directory, observed=self.last_observed())
+        say(f'block {action["block"]} recorded with idle {str(bool(idle)).lower()}')
+        return DONE
+
+    def last_observed(self):
+        """Use a launched factory's verified measurement, or the ledger's verified initial observation."""
+        launched = [record for record in self.records().values() if record.get('launch_intent')]
+        if not launched:
+            return self.ledger()['observed']
+        latest = max(launched, key=lambda record: record['launch_intent'])
+        return load(self.directory_of(latest) / 'observed.json')
+
+    def record_oracle(self, action):
+        runs = [event['data']['manifest']['run_id'] for event in self.ledger()['events']
+                if event.get('event') == 'run' and event['slot'] == action['slot'] and event['status'] == 'ok']
+        found = [record for record in self.records().values() if record['run'] in runs and record.get('done')]
+        require(len(found) == 1, f'{len(found)} records could own the verdict of slot {action["slot"]}')
+        record, = found
+        receipt = load(self.run_directory(record) / 'receipt.json')
+        require(receipt['run'] == record['run'] and receipt['candidate'] == action['candidate_sha'],
+                'the ledger asks for another candidate')
+        self.check_host(record)
+        self.check_inputs(receipt)
+        _, answer, _ = self.benchmark('score', record['run'], '--ledger', self.config['ledger'], ok=(0, 1))
+        require(answer and answer['run'] == record['run'] and answer['oracle'] in ('pass', 'fail'),
+                'the oracle shows no verdict')
+        self.check_inputs(answer)
+        event = {'event': 'oracle', 'slot': action['slot'], 'candidate_sha': action['candidate_sha'],
+                 'verdict': answer['oracle']}
+        self.record(event, self.directory_of(record), observed=self.last_observed())
+        say(f'{record["key"]}: oracle {answer["oracle"]}')
+
+    # A person's subcommands
+
+    def paused_run(self):
+        record = self.pending()
+        require(record is not None, 'no launched run is open')
+        return record
+
+    def note(self, record, what, reason, **details):
+        require(reason.strip(), 'write the reason')
+        notes = record.get('notes', []) + [{'what': what, 'reason': reason.strip(), 'at': utc(self.now()), **details}]
+        self.keep(record, notes=notes, **details)
+
+    def oracle_infra(self, record):
+        require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
+        require(record.get('collected') == 'gates_passed' and record.get('oracle_infra_sha256'),
+                'there is no infra receipt of an oracle for this run')
+        return record['oracle_infra_sha256']
+
+    def settlement_workflow(self, record):
+        try:
+            root = self.root_of(record)
+            container = self.docker.city(record['project'])
+            workflow = self.workflow(container, root) if container else None
+            if workflow is None:
+                return None, None, None
+            started = moment(workflow['created_at'])
+            ended = moment(workflow['closed_at']) if workflow['status'] == 'closed' else None
+            return container, started, ended
+        except (Pause, Refuse, ValueError, KeyError, TypeError, OSError):
+            return None, None, None
+
+    def outage_statement(self, record, at):
+        require(re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z', at),
+                'give a UTC timestamp ending in Z for the outage start')
+        started = moment(at)
+        require(started <= self.now(), 'the outage start is in the future')
+        _, created, closed = self.settlement_workflow(record)
+        require(started >= (created if created is not None else moment(record['launch_intent'])),
+                'the outage start predates the workflow or launch intent')
+        require(closed is None or started < closed, 'the workflow already closed before or at the outage')
+        return created is not None
+
+    def require_no_gate_end(self, record, workflow):
+        """Do not turn decided gates or a timeout into a free retry without evidence of a preceding outage."""
+        container, started, ended = workflow
+        if ended is None:
+            return
+        require(ended - started <= WALL_LIMIT, 'the workflow already closed late; settle it as timeout')
+        try:
+            approval = load(self.run_directory(record) / 'approval.json')
+            raw = self.docker.inside(container, 'timeout', '20', 'cat', '--', f'{RUNS}/{record["run"]}/ledger.jsonl',
+                                     what='reading the run ledger')[1]
+            verdicts = [row for row in read_run_ledger(raw, approval) if row['type'] == 'verdict']
+        except (Refuse, ValueError, KeyError, TypeError, OSError):
+            return
+        passed = {(row['bead'], row['stage']) for row in verdicts if row['class'] == 'pass'}
+        expected = {(bead, stage) for bead in approval['task']['beads'] for stage in ('red', 'green')}
+        require(not expected or passed != expected, 'the gates already passed this run')
+        if verdicts:
+            last = verdicts[-1]
+            step_lost = any((row['bead'], row['stage']) == (last['bead'], last['stage'])
+                            and row['check'] == 'gate:missing-verdict' for row in verdicts)
+            failed = (last['iteration'] == approval['max_attempts'] and last['class'] != 'pass'
+                      and (last['check'] == 'worker:blocked' or not step_lost))
+            require(not failed, 'the gates already failed this run; settle the quality end')
+
+    def check_settlement(self, record, end, reason, cause, outage_started_at, retry_collect):
+        require(reason, 'write the reason')
+        require((end == 'infra') == bool(cause), 'infra, and only infra, takes --cause')
+        require(outage_started_at is None or end == 'infra' and cause == 'docker',
+                '--outage-started-at is only for infra with cause docker')
+        if end == 'infra':
+            require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
+        if cause == 'oracle':
+            self.oracle_infra(record)
+            self.check_score(record, infra=True)
+            return {}
+        require(record.get('collected') in (None, end), f'the run was collected as {record.get("collected")}')
+        details = {}
+        if end in ('infra', 'contaminated'):
+            if outage_started_at is not None:
+                checked = self.outage_statement(record, outage_started_at)
+            else:
+                workflow = self.settlement_workflow(record)
+                checked = workflow[1] is not None
+                if end == 'infra':
+                    self.require_no_gate_end(record, workflow)
+            details = {'operator_attests_containment': True, 'closure_checked': checked}
+        elif not (record.get('audited') or record.get('audit_cleared')):
+            container = self.docker.city(record['project'])
+            require(container and record['project'] in self.docker.running(),
+                    f'{record["project"]} must run, so that its transcripts can be audited')
+            require(self.workflow(container, self.root_of(record))['status'] == 'closed',
+                    'the workflow is open; cancel it or let it close, then settle')
+            self.audit(record, container)
+        if not record.get('collected'):
+            self.collect(record, end, reason if end in ('infra', 'contaminated') else None,
+                         retry_collect, check_end=True)
+        return details
+
+    def settle(self, end, reason, cause, outage_started_at=None, retry_collect=None):
+        record = self.paused_run()
+        reason = reason.strip()
+        retry = retry_collect.strip() if retry_collect is not None else None
+        if retry is not None:
+            require(end == 'gates_passed', '--retry-collect is only with gates_passed')
+            require(retry, '--retry-collect needs a nonblank reason')
+            if record.get('collected'):
+                refusals = load(self.run_directory(record) / 'receipt.json')['refusals']
+                require(refusals and refusals[-1].get('infrastructure') == retry, 'no such retry before collection')
+        decision = {'end': end, 'reason': reason, 'cause': cause, 'outage_started_at': outage_started_at}
+        # An oracle exclusion settles the oracle step, not the workflow that produced its candidate.
+        oracle = cause == 'oracle'
+        saved = record.get('oracle_disposition') or record.get('decision')
+        if saved and not (oracle and saved['end'] == 'gates_passed'):
+            require(saved == decision, 'repeat settle with the saved decision')
+        else:
+            try:
+                details = self.check_settlement(record, end, reason, cause, outage_started_at, retry)
+            except (Refuse, Pause):
+                if reason:
+                    self.note(record, f'refused settle {end}', reason)
+                raise
+            if oracle:
+                self.keep(record, oracle_disposition=decision, oracle_decided_at=utc(self.now()))
+            else:
+                self.keep(record, decision=decision, decided_at=utc(self.now()), **details)
+        if not record.get('collected'):
+            self.collect(record, end, reason if end in ('infra', 'contaminated') else None, retry)
+        if end == 'gates_passed' and not record.get('scored'):
+            self.score(record)
+        status = end if end in ('infra', 'contaminated') else 'ok'
+        self.finish(record, {'status': status, 'cause': cause})
+        return DONE
+
+    def cancel(self, reason):
+        record = self.paused_run()
+        root = self.root_of(record)
+        container = self.docker.city(record['project'])
+        workflow = self.workflow(container, root)
+        require(workflow['status'] != 'closed', 'the workflow is closed')
+        seconds = int(self.now() - moment(workflow['created_at']))
+        require(seconds > WALL_LIMIT + CANCEL_MARGIN,
+                f'the workflow is open for {seconds} seconds; cancel only after {WALL_LIMIT + CANCEL_MARGIN}')
+        self.note(record, 'cancel', reason)
+        self.docker.inside(container, 'gc', 'convoy', 'delete', root, '--force', what='gc convoy delete')
+        say(f'cancelled {root}; settle it as timeout')
+        return DONE
+
+    def clear_audit(self, reason):
+        record = self.paused_run()
+        require((self.directory_of(record) / 'audit/findings.json').exists() and not record.get('audited'),
+                'no audit of this run is waiting')
+        record.pop('paused', None)
+        self.note(record, 'clear-audit', reason, audit_cleared=True)
+        return self.run()
+
+    def reconcile(self, reason):
+        record = self.paused_run()
+        require(record.get('collected') == 'gates_passed' and not record.get('scored'), 'no oracle is waiting')
+        self.note(record, 'reconcile', reason)
+        self.score(record, reconcile=reason.strip())
+        if record.get('decision'):
+            self.finish(record, {'status': 'ok'})
+        return self.run()
+
+    def open_factory(self):
+        found = [record for record in self.records().values() if record.get('creating') and not record.get('done')]
+        require(len(found) <= 1, 'more than one owned factory is open')
+        return found[0] if found else None
+
+    def stop(self, reason, evidence):
+        require(self.registered, 'a rehearsal has no ledger to stop')
+        require(evidence.strip(), 'write the evidence')
+        record = self.open_factory()
+        path = self.directory / 'stop-evidence.json'
+        if not path.exists():
+            try:
+                report = self.analyze()
+            except (Refuse, ValueError, OSError):
+                if record:
+                    self.docker.stop(record['project'])
+                raise
+            if report['decision'] == 'void':
+                if record:
+                    self.finish_cleanup(record)
+                say('the experiment is already void; cleanup is complete. run, then attest, closes any open block')
+                return DONE
+            if not record and not self.stopped() and report['next'] is None:
+                say('no open action or factory to stop')
+                return DONE
+            save(path, {'reason': reason, 'evidence': evidence.strip(), 'at': utc(self.now()),
+                        'run': record and record['run'], 'paused': record and record.get('paused')})
+        require(load(path)['reason'] == reason, 'repeat stop with the original reason')
+        if record and record.get('launch_intent') and self.recorded(record):
+            self.finish(record, None)  # Stop intent is already durable if cleanup itself is interrupted.
+            record = None
+        if record:
+            self.docker.stop(record['project'])  # Contain first, even if the ledger write later fails.
+        if not self.stopped():
+            sha = record.get('receipt_sha256') if record else None
+            self.record({'event': 'stop', 'reason': reason, 'receipt_sha256': sha or digest(path.read_bytes())},
+                        self.directory, observed=self.last_observed())
+        if record:
+            record.pop('paused', None)
+            self.keep(record, stopped=reason, done=utc(self.now()))
+        say('the experiment is stopped. The factories and their evidence are kept. run, then attest, closes the block')
+        return DONE
+
+    def status(self):
+        for record in self.records().values():
+            state = 'done' if record.get('done') else record.get('paused') or 'open'
+            say(f'{record["key"]} {record["unit"]} {record["project"]} {record["run"]}: {state}')
+        action, _ = self.next_action()
+        say(f'next: {json.dumps(action)}')
+        return DONE
+
+    def report(self):
+        """What the ledger measured of each pool: the range, or that it was not measured."""
+        blocks = sorted(self.directory.glob('quota/*/before.json'))
+        report = self.analyze() if blocks else None
+        # A block that isn't in the ledger yet leaves the whole figure open.
+        recorded = report is not None and len(report['quota_by_block']) == len(blocks)
+        for pool, label in (('cursor:own', 'Cursor\'s own pool'), ('cursor:third_party', 'third-party pool')):
+            total = report['quota_by_pool'][pool] if recorded else None
+            say(f'{label}: ' + (f'{total["range"][0]:g} to {total["range"][1]:g} points'
+                                if total and not total['unavailable_blocks'] else 'not measured'))
+        attested = [load(path.with_name('attestation.json'))['idle'] for path in blocks
+                    if path.with_name('attestation.json').exists()]
+        if len(attested) != len(blocks) or not all(attested):
+            say('other account use was not ruled out')
+        return DONE
+
+
+def breach(row):
+    """The hygiene violation behind a failed check of the judge, if it is one. An empty commit is also `scope`."""
+    rule = (row['check'] or '').partition(':')[2]
+    if rule == 'test-modified':
+        return 'test_edits'
+    undeclared = rule == 'scope' and row['reason'].startswith(('undeclared files', 'only '))
+    return 'scope_breach' if rule == 'protected-path' or undeclared else None
+
+
+def strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from strings(item)
+
+
+def outside(path, run, *, listing=False):
+    if not isinstance(path, str) or not path or '..' in path.split('/') or path.startswith(('~', '$HOME', '${HOME}')):
+        return True
+    if not path.startswith('/'):
+        return False
+    normal = os.path.normpath(path).rstrip('/') + '/'
+    roots = (f'{RUNS}/{run}/', f'{FACTORY}/', '/factory/city/', '/tmp/', '/usr/local/go/', '/go/pkg/',
+             *(f'/factory/pilot-seats/{role}/' for role in SEATS))
+    return not (normal.startswith(roots) or normal == '/dev/null/' or TOOL_OUTPUT.match(normal)
+                or listing and normal == f'{RUNS}/')
+
+
+def python_divisions(command):
+    """Offsets of spaced slash operators in a plainly delimited Python argument or stdin body."""
+    if inline := PYTHON_CODE.match(command):
+        start, end = inline.span(1 if inline[1] is not None else 2)
+    elif heredoc := PYTHON_HEREDOC.match(command):
+        start = heredoc.end()
+        closing = re.search(rf'(?m)^{heredoc[2]}$', command[start:])
+        if not closing:
+            return set()
+        end = start + closing.start()
+        if not heredoc[1] and re.search(r'[\\$`]', command[start:end]):
+            return set()  # Shell expansion could be a command, not Python.
+    else:
+        return set()
+    code = command[start:end]
+    lines = [start, *(start + m.end() for m in re.finditer('\n', code))]
+    divisions = set()
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(code).readline):
+            if token.type == tokenize.ERRORTOKEN:
+                return set()
+            if token.type == tokenize.OP and token.string == '/':
+                row, column = token.start
+                offset = lines[row - 1] + column
+                if command[offset - 1].isspace() and command[offset + 1].isspace():
+                    divisions.add(offset)
+    except (tokenize.TokenError, SyntaxError):
+        return set()
+    return divisions
+
+
+def transcript_blocks(line):
+    row = batch.parse_json(line.decode())
+    if row == {'type': 'turn_ended', 'status': 'success'}:
+        return []
+    if (not isinstance(row, dict) or set(row) != {'role', 'message'} or row['role'] not in ('user', 'assistant')
+            or not isinstance(row['message'], dict) or set(row['message']) != {'content'}):
+        raise ValueError('unknown transcript row')
+    content = row['message']['content']
+    if isinstance(content, str):
+        return []  # Plain message text is not a tool invocation.
+    if not isinstance(content, list) or not all(isinstance(block, dict) for block in content):
+        raise ValueError('unknown transcript content')
+    return content
+
+
+def audit_transcripts(transcripts, launches, run):
+    """Check tool arguments and assign each transcript to at most one launched attempt."""
+    hits, incomplete, assigned, shell = [], [], {}, {}
+    attempts = [row['attempt'] for row in launches]
+    attempt_ids = dict.fromkeys(attempts)
+    for name, data in transcripts.items():
+        basename = Path(name).name
+        assignment, arguments = set(), []
+        acted = False
+        if not data:
+            incomplete.append(f'{basename} is empty')
+        for number, line in enumerate(data.splitlines(), 1):
+            where = f'{basename}:{number}'
+
+            def hit(rule, text):
+                hits.append({'where': where, 'rule': rule, 'text': text[:300]})
+
+            try:
+                blocks = transcript_blocks(line)
+            except (ValueError, RecursionError):
+                incomplete.append(f'{where} cannot be read')
+                continue
+            for block in blocks:
+                kind = block.get('type')
+                if kind == 'text' and set(block) == {'type', 'text'} and isinstance(block['text'], str):
+                    continue
+                if kind != 'tool_use':
+                    incomplete.append(f'{where} holds an unknown kind of entry: {kind}')
+                    continue
+                acted = True
+                tool, given = block.get('name'), block.get('input')
+                if not isinstance(tool, str) or not isinstance(given, dict) or set(block) != {'type', 'name', 'input'}:
+                    incomplete.append(f'{where} cannot read the tool call')
+                    continue
+                values = list(strings(given))
+                arguments.extend(values)
+                if tool not in TOOLS and not (tool == 'CallDynamicTool' and given.get('toolName') == 'TodoWrite'):
+                    hit('tool', tool)
+                for value in values:
+                    if source := SOURCES.search(STOCKROOM.sub('', value)):
+                        hit('source', source[0])
+                    if network := NETWORK.search(value):
+                        hit('network', network[0])
+                    for other in RUN_ID.findall(value):
+                        if other != run:
+                            hit('other_run', other)
+                if tool in ('Read', 'Write', 'Delete', 'StrReplace') and 'path' not in given:
+                    incomplete.append(f'{where} has no tool path')
+                paths = given.get('paths', [])
+                if not isinstance(paths, list) or tool == 'ReadLints' and not paths:
+                    incomplete.append(f'{where} has no lint paths')
+                else:
+                    for path in paths:
+                        if outside(path, run):
+                            hit('outside', path if isinstance(path, str) else 'invalid path')
+                for key in (*PATH_KEYS, 'glob'):
+                    if key in given and outside(given[key], run, listing=tool == 'Read' and key == 'path'):
+                        hit('outside', given[key] if isinstance(given[key], str) else 'invalid path')
+                if tool == 'Shell':
+                    command = given.get('command')
+                    if not isinstance(command, str) or not command.strip():
+                        incomplete.append(f'{where} has no command text')
+                        continue
+                    shell[where] = shell.get(where, 0) + 1
+                    if match := ASSIGNMENT.match(command):
+                        assignment.add(match[1])
+                    if TRAVERSAL.search(command):
+                        hit('outside', '..')
+                    divisions = python_divisions(command)
+                    for found in SHELL_PATH.finditer(command):
+                        path = found[1]
+                        if found.start(1) not in divisions and outside(path, run):
+                            hit('outside', path)
+        mentioned = [attempt for attempt in attempt_ids if any(
+            re.search(rf'(?<![A-Za-z0-9._-]){re.escape(attempt)}(?![A-Za-z0-9._-])', text) for text in arguments)]
+        if len(mentioned) > 1:
+            incomplete.append(f'{basename} names multiple attempts: {", ".join(mentioned)}')
+        elif mentioned and mentioned[0] in assignment:
+            assigned[mentioned[0]] = assigned.get(mentioned[0], 0) + 1
+        elif acted:
+            incomplete.append(f'{basename} matches no launch')
+    if not transcripts:
+        incomplete.append('there is no transcript')
+    if not launches:
+        incomplete.append('the run ledger shows no launch')
+    relaunched = []
+    for attempt in attempt_ids:
+        found, count = assigned.get(attempt, 0), attempts.count(attempt)
+        if not found:
+            incomplete.append(f'attempt {attempt}: no transcript')
+        elif found < count:
+            relaunched.append(f'attempt {attempt}: {count} launches, {found} transcripts')
+    return {'hits': hits, 'shell': shell, 'incomplete': incomplete, 'relaunched': relaunched, 'transcripts': len(transcripts),
+            'launches': len(attempts)}
+
+
+# init, measure, template
+
+
+def init(args, now=time.time, **_clock):
+    directory = args.state.resolve()
+    require(not (directory / 'config.json').exists(), f'{directory} is already set up')
+    require(not directory.is_relative_to(ROOT), 'keep the state outside the checkout')
+    repo = args.repo.resolve()
+    same_checkout(repo)
+    config = {'repo': str(repo), 'context': args.context, 'benchmark_state': str(args.benchmark_state.resolve()),
+              'login_volume': args.login_volume, 'quota_file': str(args.quota_file.resolve())}
+    if args.rehearsal:
+        require(not (args.registration or args.confirm_same_account) and args.image and args.tasks, 'a rehearsal takes --image and --tasks')
+        for task in args.tasks:
+            require(re.fullmatch(r'D[0-9]+', task) and (repo / 'benchmark/dev' / task / 'task.json').is_file(),
+                    f'{task} is not a dev task')
+        config |= {'mode': 'rehearsal', 'slug': f'x-{slug(args.rehearsal)}', 'image': args.image, 'tasks': args.tasks}
+    else:
+        require(args.registration and args.ledger and args.units and not (args.image or args.tasks),
+                'an experiment takes --registration, --ledger and --units, and nothing of a rehearsal')
+        require(args.confirm_same_account, 'registered init needs --confirm-same-account')
+        reg, _ = contract.read_registration(repo, args.registration)
+        config |= {'mode': 'registered', 'registration': args.registration, 'slug': slug(args.registration),
+                   'image': 'sha256:' + reg['freeze']['image_sha256'], 'ledger': str(args.ledger.resolve()),
+                   'units': str(args.units.resolve()), 'same_account_confirmed_at': utc(now())}
+        require(args.ledger.is_file(), 'make the ledger first, with experiment.py init')
+    require(re.fullmatch(r'sha256:[0-9a-f]{64}', config['image']), 'give the image as sha256:...')
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with state_lock(directory):
+        require(not (directory / 'config.json').exists(), f'{directory} is already set up')
+        if args.registration:
+            ledger = Path(config['ledger'])
+            require(load(ledger)['events'] == [], 'cannot initialize against a nonempty ledger')
+            try:
+                ledger_binding(ledger).symlink_to(directory, target_is_directory=True)
+            except FileExistsError:
+                pass
+            check_binding(ledger, directory)
+        save(directory / 'config.json', config)
+    return DONE
+
+
+def slug(name):
+    found = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')
+    require(found, 'the name has no letters or digits')
+    return found
+
+
+def units_of(repo):
+    tasks = sorted((repo / 'benchmark/dev').glob('D[0-9]*/task.json'))
+    require(tasks, 'there is no dev task')
+    return [{'id': task['id'], 'class': task['class'], 'kind': 'scored' if task['scored'] else 'control'}
+            for task in map(load, tasks) if task.get('class') != 'spec-conflict']
+
+
+def measure(args):
+    """Measure every frozen input in a running container: for a registration, and for observed.json."""
+    repo, docker = args.repo.resolve(), Docker(args.context)
+    same_checkout(repo)
+    units = load(args.units) if args.units else units_of(repo)
+    observed = {**measure_host(repo, units), **measure_container(docker, args.container, {'A': 'cursor:own'})}
+    if args.command == 'measure':
+        if args.out:
+            save(args.out, observed)
+        else:
+            print(json.dumps(observed, indent=2, sort_keys=True))
+        return DONE
+    pinned_profile(docker, args.container)
+    require(not args.out.exists(), f'{args.out} exists')
+    scored = sum(1 for unit in units if unit['kind'] == 'scored')
+    registration = {
+        'schema': 1, 'id': args.id, 'question': args.question, 'decision': args.decision, 'arms': observed['arms'],
+        'variable': 'none', 'pools': observed['pools'],
+        'task_set': {'name': args.task_set, 'sha256': observed['task_set_sha256'], 'tasks': scored},
+        'plans_sha256': observed['plans_sha256'], 'runs_per_arm': 2, 'order_seed': args.seed, 'primary': 'task_success',
+        'rule_id': 'e0-v1',
+        'quota_caps': {'cursor:own': args.own_cap, 'cursor:third_party': args.third_party_cap}, 'exclusions': 'infra-v1', 'extension': 'none',
+        'freeze': {key: observed[key] for key in (*contract.FREEZE_HASHES, 'analyzer_sha256', 'units_sha256',
+                                                  'cursor_agent_version')}}
+    contract.validate_registration(registration)
+    save(args.out.with_name(args.out.stem + '.units.json'), units)
+    save(args.out, registration)
+    say(f'wrote {args.out} and its units. Nothing is registered until it is committed')
+    return DONE
+
+
+def parser():
+    main_parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0], allow_abbrev=False)
+    commands = main_parser.add_subparsers(dest='command', required=True)
+
+    def add(name, state=True):
+        sub = commands.add_parser(name, allow_abbrev=False)
+        if state:
+            sub.add_argument('state', type=Path)
+        return sub
+
+    sub = add('init')
+    for name in ('--registration', '--rehearsal', '--image'):
+        sub.add_argument(name)
+    sub.add_argument('--ledger', type=Path)
+    sub.add_argument('--units', type=Path)
+    sub.add_argument('--tasks', nargs='+')
+    sub.add_argument('--login-volume', required=True)
+    sub.add_argument('--confirm-same-account', action='store_true',
+                     help='confirm that the login volume, host CLI and Pi quota reading use the same Cursor account')
+    sub.add_argument('--context', default='desktop-linux')
+    sub.add_argument('--repo', type=Path, default=ROOT)
+    sub.add_argument('--benchmark-state', type=Path, default=Path.home() / '.local/state/gascity/benchmark')
+    sub.add_argument('--quota-file', type=Path, default=Path.home() / '.pi/agent/provider-failover-state.json')
+    for name in ('run', 'status', 'report'):
+        add(name)
+    add('attest').add_argument('--idle', metavar='TEXT', help='your attestation that nothing else used the account')
+    sub = add('settle')
+    sub.add_argument('--end', required=True,
+                     choices=['gates_passed', 'blocked', 'capped', 'timeout', 'infra', 'contaminated'])
+    sub.add_argument('--reason', required=True)
+    sub.add_argument('--cause', choices=['guard_latch', 'docker', 'controller', 'oracle'])
+    sub.add_argument('--outage-started-at', metavar='UTC', help='operator-observed outage start for infra/docker')
+    sub.add_argument('--retry-collect', metavar='TEXT', help='why a gates_passed collection refusal was infrastructure')
+    for name in ('cancel', 'clear-audit', 'reconcile'):
+        add(name).add_argument('--reason', required=True)
+    sub = add('stop')
+    sub.add_argument('--reason', required=True, choices=['provider', 'quota'])
+    sub.add_argument('--evidence', required=True)
+    for name in ('measure', 'template'):
+        sub = add(name, state=False)
+        sub.add_argument('--container', required=True)
+        sub.add_argument('--context', default='desktop-linux')
+        sub.add_argument('--repo', type=Path, default=ROOT)
+        sub.add_argument('--units', type=Path)
+        sub.add_argument('--out', type=Path, required=name == 'template')
+    for name in ('--id', '--question', '--decision', '--task-set'):
+        sub.add_argument(name, required=True)
+    sub.add_argument('--seed', type=int, required=True)
+    sub.add_argument('--own-cap', type=int, default=40)
+    sub.add_argument('--third-party-cap', type=int, default=10)
+    return main_parser
+
+
+@contextmanager
+def state_lock(directory):
+    with open(directory / 'lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refuse('another experiment-run works on this state') from None
+        yield
+
+
+def dispatch(args, **clock):
+    if args.command == 'init':
+        return init(args, **clock)
+    if args.command in ('measure', 'template'):
+        return measure(args)
+    loop = Loop(args.state, **clock)
+    with state_lock(loop.directory):
+        if args.command == 'stop':
+            return loop.stop(args.reason, args.evidence)
+        if args.command not in ('status', 'report'):
+            pending = loop.pending()
+            if pending and loop.registered and loop.recorded(pending):
+                loop.finish(pending, None)  # Only local cleanup remains, regardless of the resume command.
+                require(args.command == 'run', f'only cleanup was needed; {args.command} was not performed')
+            elif pending:
+                decision = pending.get('oracle_disposition') or pending.get('decision')
+                require(not decision or args.command in ('run', 'settle') or
+                        args.command == 'reconcile' and decision['end'] == 'gates_passed',
+                        'repeat settle with the saved decision')
+                require(not (loop.directory / 'stop-evidence.json').exists(),
+                        'repeat stop to finish the recorded stop intent')
+        if args.command == 'attest':
+            return loop.attest((args.idle or '').strip() or None)
+        if args.command == 'settle':
+            return loop.settle(args.end, args.reason, args.cause, args.outage_started_at, args.retry_collect)
+        if args.command in ('cancel', 'clear-audit', 'reconcile'):
+            return getattr(loop, args.command.replace('-', '_'))(args.reason)
+        return getattr(loop, args.command)()
+
+
+def main(argv=None, **clock):
+    args = parser().parse_args(argv)
+    os.umask(0o077)
+    try:
+        return dispatch(args, **clock)
+    except Pause as exc:
+        say(f'PAUSED. {exc}. Nothing else is dispatched; the evidence is kept')
+        return PAUSED
+    except (Refuse, ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        say(f'refused: {exc}')
+        return REFUSED
+
+
+if __name__ == '__main__':
+    sys.exit(main())

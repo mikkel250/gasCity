@@ -8,7 +8,8 @@ from pathlib import Path
 import random
 import subprocess
 
-from batch import COMMIT, ID, SHA256, fields, is_percent, matches, nonblank, parse_json, require
+from batch import (COMMIT, ID, SHA256, fields, is_percent, matches, nonblank, parse_json, require, timestamp,
+                   validate_snapshot, validate_window)
 
 
 @dataclass(frozen=True)
@@ -27,8 +28,34 @@ RULES = {
     'ab-v1': Rule('AB', 2, 'task_success'),
 }
 REVIEW_RULES = ('e2-v1', 'e4-v1')
-POOLS = ('cursor', 'claude:five_hour', 'claude:weekly')
+POOLS = ('cursor:own', 'cursor:third_party', 'claude:five_hour', 'claude:weekly')
 FREEZE_HASHES = ('image_sha256', 'prompts_sha256', 'gates_sha256', 'oracle_sha256')
+
+
+def sibling_pools(pool):
+    """Every pool of this pool's provider: a run can use any of them, so each quota reading covers them all."""
+    return [other for other in POOLS if other.split(':')[0] == pool.split(':')[0]]
+
+
+def ledger_snapshot(snapshot):
+    """Return provider, capture time and {window name: (used percent, reset time)} of a ledger quota snapshot.
+
+    A Cursor snapshot here must carry both pools. The pilot manifest's one-figure form is not accepted.
+    """
+    if isinstance(snapshot, dict) and snapshot.get('provider') == 'claude':
+        return validate_snapshot(snapshot)
+    names = [pool.split(':')[1] for pool in sibling_pools('cursor:own')]
+    fields(snapshot, 'quota snapshot', 'provider captured_at payAsYouGo ' + ' '.join(names))
+    require(snapshot['provider'] == 'cursor', 'unknown quota snapshot provider')
+    mode = snapshot['payAsYouGo']
+    fields(mode, 'payAsYouGo', 'mode')
+    require(mode['mode'] == 'disabled', 'pay-as-you-go must be disabled')
+    captured = timestamp(snapshot['captured_at'], 'captured_at')
+    windows = {}
+    for name in names:
+        fields(snapshot[name], name, 'usedPercent resetsAt')
+        windows[name] = validate_window(snapshot[name], captured)
+    return 'cursor', captured, windows
 
 
 def analyzer_sha256():
@@ -51,7 +78,7 @@ def validate_registration(reg):
     retry = isinstance(reg, dict) and 'retry_of' in reg
     replacement = isinstance(reg, dict) and 'replacement' in reg
     fields(reg, 'registration', 'schema id question decision arms variable task_set plans_sha256 '
-           'runs_per_arm order_seed primary rule_id quota_cap_points exclusions extension pools freeze' +
+           'runs_per_arm order_seed primary rule_id quota_caps exclusions extension pools freeze' +
            (' baseline_quota' if e3 else '') + (' retry_of' if retry else '') + (' replacement' if replacement else ''))
     require(type(reg['schema']) is int and reg['schema'] == 1, 'unsupported registration schema')
     require(matches(reg['id'], ID), 'invalid experiment id')
@@ -81,7 +108,11 @@ def validate_registration(reg):
             'runs_per_arm disagrees with rule_id')
     require(type(reg['order_seed']) is int and reg['order_seed'] >= 0, 'invalid order_seed')
     require(reg['primary'] == rule.primary, 'primary disagrees with rule_id')
-    require(is_percent(reg['quota_cap_points']) and reg['quota_cap_points'] > 0, 'invalid quota_cap_points')
+    capped = {sibling for pool in reg['pools'].values() for sibling in sibling_pools(pool)}
+    caps = reg['quota_caps']
+    require(isinstance(caps, dict) and caps.keys() == capped and
+            all(is_percent(cap) and cap > 0 for cap in caps.values()),
+            f'quota_caps must give a percentage cap for exactly: {", ".join(sorted(capped))}')
     require(reg['exclusions'] == 'infra-v1', 'unknown exclusions')
     require(reg['extension'] == ('ab-v1' if rule_id == 'ab-v1' else 'none'), 'invalid extension for rule_id')
     require(not retry or (rule_id in ('aa-v1', 'e2-v1') and matches(reg['retry_of'], SHA256)),

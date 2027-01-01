@@ -14,6 +14,7 @@ import experiment_contract as contract
 PROFILE = 'composer-pilot-v1'
 PROFILE_PATH = Path('profiles') / f'{PROFILE}.json'
 PROFILE_BYTES = (Path(__file__).resolve().parents[2] / PROFILE_PATH).read_bytes()
+CAPS = {'cursor:own': 40, 'cursor:third_party': 10}
 
 
 def fixture(rule='aa-v1', count=None):
@@ -36,16 +37,16 @@ def fixture(rule='aa-v1', count=None):
         'variable': 'none' if rule == 'aa-v1' else 'review',
         'task_set': {'name': 'synthetic', 'sha256': 'c' * 64, 'tasks': count},
         'plans_sha256': 'd' * 64, 'runs_per_arm': info.repetitions, 'order_seed': 42,
-        'primary': info.primary, 'rule_id': rule, 'quota_cap_points': 40,
+        'primary': info.primary, 'rule_id': rule, 'quota_caps': dict(CAPS),
         'exclusions': 'infra-v1', 'extension': 'ab-v1' if rule == 'ab-v1' else 'none',
-        'pools': dict.fromkeys(info.arms, 'cursor'),
+        'pools': dict.fromkeys(info.arms, 'cursor:own'),
         'freeze': dict.fromkeys(contract.FREEZE_HASHES, 'e' * 64) | {
             'cursor_agent_version': 'synthetic', 'analyzer_sha256': contract.analyzer_sha256(),
             'units_sha256': contract.units_sha256(units),
         },
     }
     if rule == 'e3-v1':
-        reg['baseline_quota'] = {'pool': 'cursor', 'points': 24, 'task_runs': 24, 'evidence_sha256': 'a' * 64}
+        reg['baseline_quota'] = {'pool': 'cursor:own', 'points': 24, 'task_runs': 24, 'evidence_sha256': 'a' * 64}
     return reg, units
 
 
@@ -115,14 +116,59 @@ class ExperimentContractTest(unittest.TestCase):
             ('arms', {'A': 'e' * 64, 'B': 'f' * 64}, 'identical'), ('variable', 'model', 'identical'),
             ('plans_sha256', 'not-hash', 'plans_sha256'), ('runs_per_arm', 2, 'runs_per_arm'),
             ('order_seed', True, 'order_seed'), ('primary', 'gate_pass', 'primary'),
-            ('quota_cap_points', 0, 'quota_cap'), ('exclusions', 'drop-unusual', 'exclusions'),
-            ('extension', 'ab-v1', 'extension'), ('pools', {'A': 'unknown', 'B': 'cursor'}, 'pools'),
+            ('quota_caps', CAPS | {'cursor:own': 0}, 'quota_caps'), ('exclusions', 'drop-unusual', 'exclusions'),
+            ('extension', 'ab-v1', 'extension'), ('pools', {'A': 'unknown', 'B': 'cursor:own'}, 'pools'),
+            ('pools', {'A': 'cursor', 'B': 'cursor'}, 'pools'),
+            ('pools', {'A': 'cursor:own', 'B': 'cursor:third_party'}, 'identical'),
             ('task_set', dict(name='fixture', sha256='d' * 64, tasks=11), 'task count'),
         ):
             with self.subTest(key=key, value=value):
                 contract.validate_registration(self.reg)
                 with self.assertRaisesRegex(ValueError, reason):
                     contract.validate_registration(self.reg | {key: value})
+
+    def test_caps_name_every_pool_of_the_arms_providers_and_no_other(self):
+        claude = {'claude:five_hour': 50, 'claude:weekly': 20}
+        reg, _ = fixture('e4-v1')
+        for pools, caps in ((('cursor:own', 'cursor:third_party'), CAPS),
+                            (('cursor:own', 'claude:weekly'), CAPS | claude),
+                            (('claude:weekly', 'claude:five_hour'), claude)):
+            with self.subTest(pools=pools):
+                chosen = reg | {'pools': dict(zip('AB', pools)), 'quota_caps': caps}
+                contract.validate_registration(chosen)
+                for missing in caps:
+                    with self.assertRaisesRegex(ValueError, 'quota_caps'):
+                        contract.validate_registration(
+                            chosen | {'quota_caps': {key: value for key, value in caps.items() if key != missing}})
+                for extra in ({'cursor': 40}, {key: 5 for key in (CAPS | claude) if key not in caps} or {'other': 1}):
+                    with self.assertRaisesRegex(ValueError, 'quota_caps'):
+                        contract.validate_registration(chosen | {'quota_caps': caps | extra})
+        for caps in (40, None, list(CAPS), CAPS | {'cursor:own': 101}, CAPS | {'cursor:third_party': True}):
+            with self.subTest(caps=caps), self.assertRaisesRegex(ValueError, 'quota_caps'):
+                contract.validate_registration(fixture()[0] | {'quota_caps': caps})
+        old = {key: value for key, value in reg.items() if key != 'quota_caps'} | {'quota_cap_points': 40}
+        with self.assertRaisesRegex(ValueError, 'missing or unexpected fields'):
+            contract.validate_registration(old)
+
+    def test_a_ledger_snapshot_carries_both_cursor_pools(self):
+        reading = {'usedPercent': 5, 'resetsAt': '2027-02-01T00:00:00Z'}
+        good = {'provider': 'cursor', 'captured_at': '2027-01-01T00:00:00Z', 'payAsYouGo': {'mode': 'disabled'},
+                'own': reading, 'third_party': reading | {'usedPercent': 7}}
+        provider, _, windows = contract.ledger_snapshot(good)
+        self.assertEqual((provider, windows['own'][0], windows['third_party'][0]), ('cursor', 5, 7))
+        without = lambda key: {name: value for name, value in good.items() if name != key}
+        one_figure = {'captured_at': good['captured_at'], **reading, 'payAsYouGo': good['payAsYouGo']}
+        for bad, says in (
+                (one_figure, 'missing or unexpected fields'), (without('third_party'), 'missing or unexpected'),
+                (without('own'), 'missing or unexpected'), (without('payAsYouGo'), 'missing or unexpected'),
+                (good | {'provider': 'other'}, 'provider'), (good | {'payAsYouGo': {'mode': 'enabled'}}, 'disabled'),
+                (good | {'third_party': None}, 'third_party'),
+                (good | {'third_party': {'resetsAt': reading['resetsAt']}}, 'third_party'),
+                (good | {'third_party': reading | {'usedPercent': None}}, 'usedPercent'),
+                (good | {'own': reading | {'usedPercent': '5'}}, 'usedPercent'),
+                (good | {'third_party': reading | {'resetsAt': '2026-12-01T00:00:00Z'}}, 'precede its reset')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, says):
+                contract.ledger_snapshot(bad)
 
     def test_order_is_seeded_blocked_alternating_and_uses_same_tasks_in_both_halves(self):
         expected = contract.schedule(self.reg, self.units)

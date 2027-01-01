@@ -137,6 +137,7 @@ def score(package, record, review_sha256, adjudication=None):
         'packet_sha256': packet_sha256, 'review_sha256': review_sha256, 'review_status': record['status'],
         'review_reason': '' if completed else record.get('reason', ''), 'review_stop': stopped,
         'review_exit_code': attempts[-1].get('exit_code'), 'packet_verified': verified,
+        'reviewer_started': bool(attempts[-1].get('reported_model')),
         'outcome': None, 'caught_by': {},
         'dropped_findings': len(findings) - len(live), 'open_findings': [], 'corpus_questions': [],
         'wall_seconds': (record.get('duration_ms') or 0) / 1000,
@@ -193,13 +194,15 @@ def ledger_event(receipt, receipt_sha256):
             INFRASTRUCTURE.get(reason)
         if failed:
             return {'event': 'run', 'status': 'infra', 'data': {'reason': failed, 'receipt_sha256': receipt_sha256}}, ''
+        if reason == 'timeout' and not receipt['reviewer_started']:
+            # The packet's hash is recorded before the container starts, so Docker may have been what hung.
+            return None, 'the review timed out before the reviewer reported its model: a person must look'
         if reason not in REVIEWER:
             return None, f'the review failed in a way that says nothing about the reviewer ({reason}): a person must look'
-        if receipt['kind'] == 'clean':
-            # A false signal would say that the reviewer passed the clean diff, which it did not.
-            return None, 'the ledger has no form for a clean packet whose review failed'
+    # A failed review is a signal of its own: false would say that the reviewer passed the diff, which it did not.
+    signal = 'failed_review' if receipt['outcome'] == 'failed_review' else receipt['outcome'] in ('caught', 'false_alarm')
     return {'event': 'run', 'status': 'ok',
-            'data': {'signal': receipt['outcome'] in ('caught', 'false_alarm'), 'receipt_sha256': receipt_sha256,
+            'data': {'signal': signal, 'receipt_sha256': receipt_sha256,
                      'wall_seconds': receipt['wall_seconds']}}, ''
 
 

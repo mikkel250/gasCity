@@ -255,7 +255,7 @@ Commit `docs/experiments/<id>.json` before the first run. The runner refuses to 
   "order_seed": 20270105,
   "primary": "task_success",
   "rule_id": "aa-v1",
-  "quota_cap_points": 40,
+  "quota_caps": {"cursor:own": 40, "cursor:third_party": 10},
   "exclusions": "infra-v1",
   "extension": "none"
 }
@@ -280,7 +280,7 @@ A held-out file in Git names the task set by hash and count only.
 
 The simulated figures below assume a 60% baseline. Each task's difficulty is drawn from a normal distribution on the logit scale with standard deviation 1.5, centered so the mean pass rate is 60%. Arm B adds a constant on the logit scale that gives its stated mean. Runs are independent given the task.
 
-**E0, calibration.** Compute `q`, the pool points used per scored task-run, across one uninterrupted quota window covering E0's same-arm half-blocks. Keep the edge snapshots, use the same pool without a reset or other use (including between half-blocks), and keep infrastructure retry costs in the numerator. The range for `q` uses the first and last snapshots' rounding error (up to one point overall). Size from the observed `q` at 10 points or more; below 10 points, label it low-precision and size from `(points + 1) / scored task-runs` without adding runs. A single 3–4-task half-block that used at least 10 points would imply `24q` of at least 60 points, too high for the default cap. A single-arm 12 × 2 design costs about `24q`; two full arms cost about `48q`. Proceed at the largest design under the cap. The default cap is 40 points of the monthly pool per experiment. If 12 × 2 does not fit, replay from frozen test commits, which removes the test-author sessions. Do not shrink below 12 tasks.
+**E0, calibration.** Compute `q`, the pool points used per scored task-run, across one uninterrupted quota window covering E0's same-arm half-blocks. Keep the edge snapshots, use the same pool without a reset or other use (including between half-blocks), and keep infrastructure retry costs in the numerator. The range for `q` uses the first and last snapshots' rounding error (up to one point overall). Size from the observed `q` at 10 points or more. A window in which the pool read 100 shows nothing: it is refused, and no further run starts. Below 10 points, label it low-precision and size from `(points + 1) / scored task-runs` without adding runs. A single 3–4-task half-block that used at least 10 points would imply `24q` of at least 60 points, too high for the default cap. A single-arm 12 × 2 design costs about `24q`; two full arms cost about `48q`. Proceed at the largest design under the cap. The default cap is 40 points of the monthly pool per experiment. If 12 × 2 does not fit, replay from frozen test commits, which removes the test-author sessions. Do not shrink below 12 tasks.
 
 **E1, A/A (`aa-v1`).** Label the first run of each task A and the second B by the order seed.
 
@@ -291,9 +291,9 @@ The simulated figures below assume a 60% baseline. Each task's difficulty is dra
 | Control | Easy control passes both times | Treat as a pipeline fault |
 | Noise | Report the disagreement count. Expect 2–7 | No gate. Used to read later results |
 
-**E2, reviewer qualification.** The first run of each packet counts. The second estimates self-agreement.
+**E2, reviewer qualification.** The first run of each packet counts. The second estimates self-agreement, over the packets that got an answer both times.
 
-- Enable for E3 if the reviewer catches **at least 12 of 24** planted defects **and** requests changes on **at most 2 of 12** clean diffs.
+- Enable for E3 if the reviewer catches **at least 12 of 24** planted defects **and** false alarms plus failed reviews come to **at most 2 of 12** clean diffs. The report gives each number under its own name (owner, January 1, 2027).
 - What this rule does: a reviewer with 30% true recall passes the first test 3% of the time; at 50% it is 58%; at 70% it is 99%. A 10% true false-alarm rate passes the second test 89% of the time; 30% passes 25%.
 - If it fails, revise the prompt on the **dev corpus**, then retry once on the held-out corpus. A second failure means Composer review stays off by default and E4 goes next.
 
@@ -310,7 +310,7 @@ In order: reject net harm first, then check for fewer than four escapes or same-
 
 **E4, Composer against one pinned alternative.** Same packets, same prompt, same timeout. Score planted defects caught.
 
-- Prefer the alternative if it catches at least four more of the 24, and its false alarms on clean diffs exceed Composer's by no more than one.
+- Prefer the alternative if it catches at least four more of the 24, and on clean diffs neither its false alarms alone nor its false alarms plus failed reviews exceed Composer's by more than one. The second margin applies E2's rule on failed reviews here too (owner, January 1, 2027: a failed review counts against every reviewer), and is never looser than the first alone.
 - Equal reviewers trigger the four-defect rule about 11% of the time. A true gain from 50% to 75% recall triggers it 81% of the time.
 - Also report defects only one of them caught. If each has at least four unique catches, the follow-up question is running both, not switching.
 - Report cost in each reviewer's own pool. Do not convert between pools.
@@ -457,7 +457,7 @@ The model does not issue a verdict. The script does, in this order:
 
 A planted defect is **caught** if a finding's `repro` fails on the faulty version and passes on the clean one. Without a `repro`, it is caught if the finding names the right requirement and a line within three lines of the planted change. Other cases go to a blind adjudicator who does not know which model wrote the finding, and so does a `repro` that timed out or was killed on either version. For the held-out corpus, that is the separate benchmark-author session.
 
-**A failed review.** On a faulty packet it is a miss if the reviewer got the packet and gave no usable review: a timeout, invalid output, missing coverage, a tool call, or an answer of `cannot_review`. A failure of Docker, the oracle or the runner is infrastructure. Any other failure needs a person ([table](../../../infra/reviewer/README.md#the-dev-review-corpus)). On a clean packet a failed review is an outcome of its own: neither clean nor a false alarm, but it counts toward E2's limit of 2 in 12 (owner, January 1, 2027). The ledger has no form for it yet, and needs one before E2 is registered.
+**A failed review.** On a faulty packet it is a miss if the reviewer got the packet and gave no usable review: a timeout, invalid output, missing coverage, a tool call, or an answer of `cannot_review`. A failure of Docker, the oracle or the runner is infrastructure. Any other failure needs a person ([table](../../../infra/reviewer/README.md#the-dev-review-corpus)). On a clean packet a failed review is an outcome of its own: neither clean nor a false alarm, but it counts toward E2's limit of 2 in 12 (owner, January 1, 2027). The ledger records a failed review of either kind of packet as `"signal": "failed_review"`. Section 3.5 has the exact rule.
 
 A finding that proves a "clean" diff is wrong is a corpus fault. Remove that packet for every arm.
 
@@ -723,10 +723,10 @@ The owner approved all of these on January 1, 2027, and the charter now carries 
 **Decisions (owner, January 1, 2027)**
 
 1. **E4's alternative reviewer** is `gpt-6-luna-medium` through Cursor, on the third-party pool. Luna is used only on the included Cursor subscription: never an API, paid overage, a premium speed variant or another billing route. Confirm that it still draws on that pool before E4 starts.
-2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool, which the owner also uses. These are ceilings, not targets. E1 and later are sized from E0's measurement. If 12 × 2 doesn't fit, replay frozen tests; don't shrink the benchmark.
+2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool, which the owner also uses. These are ceilings, not targets. E1 and later are sized from E0's measurement. If 12 × 2 doesn't fit, replay frozen tests; don't shrink the benchmark. The ledger enforces both: a registration names a cap for each pool, every quota snapshot reads both, and reaching either one stops further runs.
 3. **The charter items marked † above** are approved. Item 1 replaces the five-task start of the December 25 scope limit; "only comparisons that can change a default" stays.
 4. **Profile for E0 to E4:** `composer-pilot-v2`, after the Cursor pools reset on January 6. Until then the Cursor account is out of quota and all factory work runs on Auto. Auto can't be pinned and a full pool shows no cost, so registered experiments wait for the reset. Confirm its time from the provider data. Development, rehearsals and live tests go on meanwhile, and the Composer batch image is built and qualified as far as Auto allows.
-5. **A failed review of a clean packet** (section 4.6) is recorded as its own outcome and counts toward E2's limit of 2 in 12, as a failed review of a faulty packet counts as a miss. It is never reported as a false alarm or as a clean review. The ledger and section 4.6 need the exact rule before E2 is registered.
+5. **A failed review of a clean packet** (section 4.6) is recorded as its own outcome and counts toward E2's limit of 2 in 12, as a failed review of a faulty packet counts as a miss. It is never reported as a false alarm or as a clean review. Sections 3.5 and 4.6 have the exact rule, and the ledger applies it.
 6. **Auto runs are operational evidence only.** They never enter a registered experiment, a model comparison or a quota calibration. Exploratory runs and registered experiments have separate records.
 7. **While an experiment block runs, nothing else uses Cursor on the account,** host reviews and delegates included.
 8. **E3 scores the original candidate** when the recheck finds a gap that needs redesign.
