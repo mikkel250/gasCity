@@ -641,7 +641,6 @@ class Loop:
         if answer['oracle'] == 'infra':
             self.keep(record, oracle_infra_sha256=answer['receipt_sha256'])
             require(False, 'the oracle answered infra. reconcile to ask again, or settle it as infra with cause oracle')
-        require(status != 3, 'the oracle gave no answer')
         if not self.registered:
             say(f'exploratory verdict for {record["unit"]}: {json.dumps(answer["verdict"])}')
         self.keep(record, scored=True)

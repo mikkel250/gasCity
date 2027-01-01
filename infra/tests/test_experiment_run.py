@@ -131,6 +131,8 @@ def launch(name):
     if scenario.get('launch') == 'fail':
         sys.exit(1)
     print(f'Run: {name}\nWorkflow bead: wf-{name}\nLaunch snapshot:\n{json.dumps(told)}')
+    if scenario.get('launch') == 'fail after':
+        sys.exit(1)
 
 if args[0] in state['broken']:
     sys.exit(f'{args[0]} is broken')
@@ -613,6 +615,22 @@ class Pauses(Case):
         self.assertTrue(retry['project'].endswith('-s01-r'))
         self.assertNotEqual(retry['run'], self.record()['run'])
 
+    def test_a_launch_that_failed_after_it_said_everything_still_pauses(self):
+        self.scenario(launch='fail after')
+        self.run_loop(program.PAUSED, says='pilot-run launch exited 1')
+        self.nothing_recorded()
+
+    def test_a_launch_command_that_never_came_back_pauses(self):
+        real = program.command
+
+        def hung(*argv, **kwargs):
+            if argv[-3:-1] == ('pilot-run', 'launch'):
+                raise program.Refuse('pilot-run launch did not run')
+            return real(*argv, **kwargs)
+
+        with patch.object(program, 'command', hung):
+            self.run_loop(program.PAUSED, says='It may have launched')
+
     def test_5400_seconds_is_in_time_and_5401_is_late(self):
         self.scenario(seconds=5401)
         self.run_loop(program.PAUSED, says='late: 5401 seconds')
@@ -780,6 +798,9 @@ class Pauses(Case):
                   files={**true['files'], 'approval.json': hashlib.sha256(approval.read_bytes()).hexdigest()})
         approval.write_text(real)
         receipt.write_text(json.dumps(true))
+        for seen in ({'manifest': {'run_id': record['run']}}, {'receipt_sha256': record['receipt_sha256']}):
+            with patch.object(loop, 'ledger', return_value={'events': [{'data': seen}]}):
+                refuses('already in the ledger')
         with self.assertRaisesRegex(program.Refuse, 'in another slot'):
             with patch.object(loop, 'ledger', return_value={'events': [
                     {'event': 'run', 'slot': 7, 'data': {'manifest': {'run_id': record['run']}}}]}):
@@ -1060,6 +1081,17 @@ class Units(unittest.TestCase):
     def test_only_its_own_projects_are_stopped(self):
         with self.assertRaisesRegex(program.Refuse, 'not one of this script'):
             program.Docker('nowhere').stop('gascity-factory-auto-v5')
+
+    def test_only_a_plain_reservation_of_the_guard_is_clear(self):
+        loop = object.__new__(program.Loop)
+        profile = json.dumps({'provider': {'command': 'cursor-guard'}}).encode()
+        for markers, clear in (([{'guard': 'inflight'}], True), ([{'guard': 'inflight', 'overdue': True}], False),
+                               ([{'guard': 'inflight', 'error': 'unreadable'}], False),
+                               ([{'guard': 'inflight'}, {'guard': 'hold'}], False)):
+            with self.subTest(markers=markers):
+                answers = [(0, profile), (0, json.dumps({'markers': markers}).encode())]
+                loop.docker = unittest.mock.Mock(inside=unittest.mock.Mock(side_effect=answers))
+                self.assertEqual(loop.guard_trouble('c') is None, clear)
 
     def test_points_of_a_pool_across_blocks(self):
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
