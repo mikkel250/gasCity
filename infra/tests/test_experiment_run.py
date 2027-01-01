@@ -117,7 +117,7 @@ def launch(name):
     chain = {'schema': 1, **{key: told[key] for key in ('base', 'plan_sha256', 'profile', 'config_sha256')},
              'commits': commits}
     still = scenario.get('open', False)
-    run.update(ledger=ledger, transcripts=transcripts, report='\n'.join([f'Run {name}', *lines]),
+    run.update(task=task['task'], ledger=ledger, transcripts=transcripts, report='\n'.join([f'Run {name}', *lines]),
                workflow={'id': f'wf-{name}', 'status': 'open' if still else 'closed', 'created_at': utc(began),
                          'closed_at': None if still else utc(began + seconds),
                          'metadata': {'gc.kind': 'workflow', 'gc.var.run': name,
@@ -129,7 +129,7 @@ def launch(name):
     (home / 'now').write_text(str(float(began + (60 if still else seconds))))
     save()
     if scenario.get('launch') == 'fail':
-        sys.exit(1)
+        sys.exit('guard held; no pilot dispatched')
     print(f'Run: {name}\nWorkflow bead: wf-{name}\nLaunch snapshot:\n{json.dumps(told)}')
     if scenario.get('launch') == 'fail after':
         sys.exit(1)
@@ -240,6 +240,10 @@ elif args[0] == 'exec':
         print(json.dumps([run['workflow'] for run in mine.values() if 'workflow' in run]))
     elif inner[:3] == ['gc', 'bd', 'show']:
         print(json.dumps([run['workflow'] for run in mine.values() if run.get('workflow', {}).get('id') == inner[3]]))
+    elif inner == ['gc', 'suspend', '--json']:
+        project['suspended'] = True
+        save()
+        print('{}')
     elif inner[:2] == ['gc', 'convoy']:
         for run in mine.values():
             if run['workflow']['id'] == inner[3]:
@@ -249,7 +253,15 @@ elif args[0] == 'exec':
     elif inner[:2] == ['pilot-run', 'launch']:
         launch(inner[2])
     elif inner[:2] == ['pilot-run', 'wait']:
+        run = mine[inner[2]]
+        run['waits'] = run.get('waits', 0) + 1
         (home / 'now').write_text(str(clock() + 600))
+        if 'close_after' in state['scenario'].get(run['task'], {}) and run['waits'] == 2:
+            seconds = state['scenario'][run['task']]['close_after']
+            end = datetime.fromisoformat(run['workflow']['created_at']).timestamp() + seconds
+            run['workflow'].update(status='closed', closed_at=utc(end))
+            run['workflow']['metadata']['gc.outcome'] = 'pass'
+        save()
     elif inner[:2] == ['pilot-run', 'report']:
         print(runs[inner[2]]['report'])
     elif inner[:2] == ['pilot-run', 'verify']:
@@ -631,7 +643,8 @@ class Pauses(Case):
 
     def test_a_failed_launch_is_never_repeated_and_the_retry_is_a_new_factory(self):
         self.scenario(launch='fail')
-        self.run_loop(program.PAUSED, says='Never launch it again')
+        self.run_loop(program.PAUSED, says='guard held; no pilot dispatched')
+        self.assertIn(b'guard held; no pilot dispatched', (self.state / 'runs/s01/launch.failed.txt').read_bytes())
         self.run_loop(program.PAUSED)
         self.assertEqual(len(self.read()['launches']), 1)
         self.settle('infra', '--cause', 'controller')
@@ -697,6 +710,7 @@ class Pauses(Case):
     def test_an_overdue_workflow_is_cancelled_only_by_a_person_and_only_past_the_limit(self):
         self.scenario(open=True)
         self.run_loop(program.PAUSED, says='It is open: cancel')
+        self.assertTrue(self.read()['projects'][self.record()['project']].get('suspended'))
         self.settle('timeout', status=program.REFUSED, says='the workflow is open')
         self.assertNotIn('audited', self.record())
         started = self.read()['runs'][self.record()['run']]['workflow']['created_at']
@@ -707,6 +721,56 @@ class Pauses(Case):
         self.expect(program.REFUSED, 'cancel', self.state, '--reason', 'again', says='closed')
         self.settle('timeout')
         self.assertEqual(self.events('run')[0]['data']['end'], 'timeout')
+
+    def test_wait_polls_until_closed_and_uses_the_workflow_time(self):
+        self.scenario(open=True, close_after=1270)
+        self.run_loop(program.ATTEST)
+        self.assertEqual(self.read()['runs'][self.record()['run']]['waits'], 2)
+        self.assertEqual(self.events('run')[0]['data']['wall_seconds'], 1270)
+
+    def test_a_wait_read_error_suspends_dispatch(self):
+        self.scenario(open=True)
+        with patch.object(program.Loop, 'workflow', side_effect=program.Refuse('cannot read workflow')):
+            self.run_loop(program.PAUSED, says='cannot read workflow')
+        self.assertTrue(self.read()['projects'][self.record()['project']].get('suspended'))
+
+    def test_clear_audit_requires_a_waiting_audit(self):
+        self.scenario(launch='fail')
+        self.run_loop(program.PAUSED)
+        self.expect(program.REFUSED, 'clear-audit', self.state, '--reason', 'reviewed', says='no audit')
+        self.assertNotIn('audit_cleared', self.record())
+
+    def test_resuming_an_interrupted_exclusion_uses_its_receipt(self):
+        real = program.Loop.record_run
+
+        def die(loop, *args):
+            real(loop, *args)
+            raise Killed
+
+        for end in ('infra', 'contaminated'):
+            with self.subTest(end=end):
+                slot = self.analyze()['next']
+                self.write(scenario={slot['unit']: {'launch': 'fail'}})
+                self.run_loop(program.PAUSED)
+                extra = ('--cause', 'controller') if end == 'infra' else ()
+                with patch.object(program.Loop, 'record_run', die), self.assertRaises(Killed):
+                    self.settle(end, *extra)
+                count = len(self.events('run'))
+                self.settle(end, *extra)
+                self.assertEqual(len(self.events('run')), count)
+                self.assertTrue(self.record('s01-r' if slot['retry'] else 's01')['done'])
+
+    def test_infrastructure_cannot_replace_a_gate_failure(self):
+        self.scenario(outcome='fail')
+        self.run_loop(program.PAUSED, says='closed as fail')
+        self.settle('infra', '--cause', 'controller', status=program.REFUSED, says='gates already')
+        self.nothing_recorded()
+
+    def test_infrastructure_cannot_replace_a_gate_pass(self):
+        with patch.object(program.Loop, 'audit', side_effect=program.Pause('before audit')):
+            self.run_loop(program.PAUSED)
+        self.settle('infra', '--cause', 'docker', status=program.REFUSED, says='gates already')
+        self.nothing_recorded()
 
     def test_contamination_after_a_gate_pass_is_collected_as_such_and_never_scored(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Shell',
@@ -805,7 +869,8 @@ class Pauses(Case):
         refuses('another run', action={**action, 'retry': True})
         refuses('only a run collected as contaminated', settled={'status': 'contaminated'})
         refuses('only a run collected as infra', settled={'status': 'infra', 'cause': 'docker'})
-        refuses('no infra receipt', settled={'status': 'infra', 'cause': 'oracle'})
+        refuses('no infra receipt', record={**record, 'scored': False},
+                settled={'status': 'infra', 'cause': 'oracle'})
         refuses('oracle has not run', record={**record, 'scored': False})
         refuses('another profile', record={**record, 'profile': 'other'})
         refuses('other tool versions', record={**record, 'gas_city': '9.9'})
@@ -861,8 +926,8 @@ class Pauses(Case):
         real = program.Loop.benchmark
 
         def other(loop, *args, **kwargs):
-            status, answer = real(loop, *args, **kwargs)
-            return status, {**answer, 'run': 'run-Other'} if args[0] == 'collect' else answer
+            status, answer, errors = real(loop, *args, **kwargs)
+            return status, {**answer, 'run': 'run-Other'} if args[0] == 'collect' else answer, errors
 
         with patch.object(program.Loop, 'benchmark', other):
             self.run_loop(program.PAUSED, says='collect answered for another run')
@@ -885,6 +950,169 @@ class Pauses(Case):
         self.write(oracle='pass', oracle_exit=None)
         self.expect(program.ATTEST, 'reconcile', self.state, '--reason', 'the host was out of disk')
         self.assertEqual(self.events('run')[0]['status'], 'ok')
+
+    def drift(self):
+        path = self.repo / 'compose.yaml'
+        self.addCleanup(path.write_bytes, path.read_bytes())
+        path.write_bytes(path.read_bytes() + b'\n# drift\n')
+
+    def test_collect_checks_frozen_inputs_when_resuming_audit(self):
+        self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
+        self.run_loop(program.PAUSED, says='transcript audit')
+        self.drift()
+        self.expect(program.PAUSED, 'clear-audit', self.state, '--reason', 'human review', says='frozen input')
+        self.assertNotIn('collected', self.record())
+        self.assertFalse((self.bench / 'runs' / self.record()['run'] / 'receipt.json').exists())
+
+    def test_score_checks_frozen_inputs_after_collect_and_on_resume(self):
+        real = program.Loop.collect
+
+        def changed(loop, *args):
+            real(loop, *args)
+            self.drift()
+
+        with patch.object(program.Loop, 'collect', changed):
+            self.run_loop(program.PAUSED, says='frozen input')
+        self.settle('gates_passed', status=program.REFUSED, says='frozen input')
+        self.assertNotIn('scored', self.record())
+
+    def test_reconcile_checks_frozen_inputs(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED, says='oracle answered infra')
+        self.drift()
+        self.write(oracle='pass')
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='frozen input')
+        self.assertNotIn('scored', self.record())
+        self.nothing_recorded()
+
+    def test_restoring_inputs_cannot_publish_a_score_made_during_drift(self):
+        path = self.repo / 'compose.yaml'
+        saved = path.read_bytes()
+        real = program.Loop.benchmark
+
+        def changed(loop, *args, **kwargs):
+            if args[0] == 'score':
+                path.write_bytes(saved + b'\n# changed while score ran\n')
+            return real(loop, *args, **kwargs)
+
+        with patch.object(program.Loop, 'benchmark', changed):
+            self.run_loop(program.PAUSED, says='frozen input')
+        path.write_bytes(saved)
+        self.settle('gates_passed', status=program.REFUSED, says='inputs changed during')
+        self.nothing_recorded()
+
+    def test_restoring_inputs_after_an_interrupted_collect_cannot_adopt_its_receipt(self):
+        path = self.repo / 'compose.yaml'
+        saved = path.read_bytes()
+        real = program.Loop.benchmark
+
+        def changed(loop, *args, **kwargs):
+            answer = real(loop, *args, **kwargs)
+            if args[0] == 'collect':
+                path.write_bytes(saved + b'\n# changed while collecting\n')
+                raise Killed
+            return answer
+
+        with patch.object(program.Loop, 'benchmark', changed), self.assertRaises(Killed):
+            self.call('run', self.state)
+        path.write_bytes(saved)
+        self.settle('gates_passed', status=program.REFUSED, says='inputs changed during')
+        self.nothing_recorded()
+
+    def test_saved_collect_and_score_must_be_bound_to_the_frozen_fingerprint(self):
+        with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('stop here')):
+            self.run_loop(program.PAUSED)
+        path = self.state / 'runs/s01/record.json'
+        saved = self.record()
+        for field in ('collect_host_sha256', 'score_host_sha256'):
+            with self.subTest(field=field):
+                path.write_text(json.dumps({**saved, field: 'a' * 64}))
+                self.settle('gates_passed', status=program.REFUSED, says='is not bound to the frozen inputs')
+                self.nothing_recorded()
+
+    def test_reconcile_without_an_earlier_oracle_attempt(self):
+        real = program.Loop.benchmark
+
+        def busy(loop, *args, **kwargs):
+            if args[0] == 'score':
+                return 3, None, b'benchmark-run: refused: another benchmark-run is using the state directory'
+            return real(loop, *args, **kwargs)
+
+        with patch.object(program.Loop, 'benchmark', busy):
+            self.run_loop(program.PAUSED, says='another benchmark-run is using the state directory')
+        self.expect(program.ATTEST, 'reconcile', self.state, '--reason', 'no attempt had started')
+        self.assertEqual(self.events('run')[0]['status'], 'ok')
+
+    def test_older_oracle_infra_cannot_discard_a_definitive_result(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED, says='oracle answered infra')
+        self.write(oracle='pass')
+        with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('cannot record')):
+            self.expect(program.PAUSED, 'reconcile', self.state, '--reason', 'retry', says='cannot record')
+        self.assertNotIn('oracle_infra_sha256', self.record())
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='scored')
+        self.nothing_recorded()
+
+    def test_newer_silent_oracle_attempt_clears_older_infra(self):
+        self.write(oracle='infra')
+        self.run_loop(program.PAUSED, says='oracle answered infra')
+        self.write(oracle='silent', oracle_exit=3)
+        self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'retry', says='the oracle gave no answer')
+        self.settle('infra', '--cause', 'oracle', status=program.REFUSED, says='no infra receipt')
+        self.nothing_recorded()
+
+    def test_retry_after_infrastructure_needs_a_new_quota_reading(self):
+        self.scenario(launch='fail', seconds=25)
+        self.refresh = False
+        self.reading(self.now())
+        self.run_loop(program.PAUSED)
+        self.settle('infra', '--cause', 'controller')
+        self.run_loop(program.REFUSED, says='not after the last finished run')
+        self.assertEqual(len(self.launched_once()), 1)
+
+    def test_stop_contains_a_factory_that_never_launched_even_if_recording_fails(self):
+        self.write(no_login=True)
+        self.run_loop(program.REFUSED, says='no working login')
+        self.assertTrue(self.read()['projects'][self.record()['project']]['running'])
+        with patch.object(program.Loop, 'record', side_effect=program.Refuse('no ledger write')):
+            self.expect(program.REFUSED, 'stop', self.state, '--reason', 'provider', '--evidence', 'login failed',
+                        says='no ledger write')
+        self.assertFalse(self.read()['projects'][self.record()['project']]['running'])
+        self.nothing_recorded()
+        self.run_loop(program.REFUSED, says='repeat stop')
+        self.expect(0, 'stop', self.state, '--reason', 'provider', '--evidence', 'login failed')
+        self.assertEqual(self.analyze()['decision'], 'stopped')
+        self.assertEqual(self.launched_once(), [])
+
+    def test_stop_closes_a_boundary_without_an_opening_reading(self):
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.write(used=[100, 1])
+        self.run_loop(program.REFUSED, says='reads 100%')
+        self.expect(0, 'stop', self.state, '--reason', 'quota', '--evidence', 'pool full')
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.assertEqual((self.events('quota')[-1]['before'], self.events('quota')[-1]['after']), (None, None))
+        self.run_loop(program.DONE, says='stopped')
+
+    def test_a_block_closes_only_on_a_distinct_reading_and_keeps_that_reading(self):
+        self.refresh = False
+        self.reading(self.now())
+        self.write(foreign=['gascity-dev-other'])  # Opening is read but no factory starts.
+        self.run_loop(program.REFUSED, says='stop these factories first')
+        self.expect(0, 'stop', self.state, '--reason', 'provider', '--evidence', 'provider failed')
+        after = self.state / 'quota/1/after.json'
+        self.run_loop(program.REFUSED, says='later than the opening reading')
+        self.assertFalse(after.exists())
+        self.reading(self.now())
+        self.run_loop(program.ATTEST)
+        kept = after.read_bytes()
+        self.write(used=[30, 2])
+        self.reading(self.now())
+        self.run_loop(program.ATTEST)
+        self.assertEqual(after.read_bytes(), kept)
+        self.expect(0, 'attest', self.state)
+        self.assertEqual(self.events('quota')[-1]['after'], json.loads(kept))
 
     def test_stop_is_a_persons_word(self):
         self.scenario(launch='fail')
@@ -1187,7 +1415,7 @@ class Refusals(Case):
             return real(loop, action)
 
         with patch.object(program.Loop, 'close_block', stale):
-            self.run_loop(program.REFUSED, says='older than the block')
+            self.run_loop(program.REFUSED, says='not after the block')
         self.assertFalse((self.state / 'quota/1/after.json').exists())
         self.refresh = True
         self.run_loop(program.ATTEST)
@@ -1226,6 +1454,28 @@ class Rehearsal(Case):
 
 
 class Units(unittest.TestCase):
+    def test_benchmark_termination_waits_for_cleanup_on_timeout_and_interrupt(self):
+        loop = object.__new__(program.Loop)
+        loop.repo, loop.bench = ROOT, Path('fake-benchmark-state')
+        for error in (KeyboardInterrupt(), subprocess.TimeoutExpired('benchmark-run', 18000)):
+            with self.subTest(error=type(error).__name__):
+                child = unittest.mock.MagicMock()
+                child.__enter__.return_value = child
+                child.communicate.side_effect = [error, (b'', b'')]
+                with patch.object(program.subprocess, 'Popen', return_value=child) as started:
+                    with self.assertRaises(KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else program.Refuse):
+                        loop.benchmark('collect', 'run-X')
+                self.assertTrue(started.call_args.kwargs['start_new_session'])
+                self.assertEqual(child.communicate.call_args_list, [unittest.mock.call(timeout=18000),
+                                                                   unittest.mock.call()])
+                child.terminate.assert_called_once_with()
+
+    def test_operator_output_does_not_execute_terminal_controls(self):
+        out = StringIO()
+        with redirect_stdout(out):
+            program.say('state\x1b[2J\rchanged')
+        self.assertEqual(out.getvalue(), 'experiment-run: state [2J changed\n')
+
     def test_only_its_own_projects_are_stopped(self):
         with self.assertRaisesRegex(program.Refuse, 'not one of this script'):
             program.Docker('nowhere').stop('gascity-factory-auto-v5')
@@ -1264,7 +1514,9 @@ class Audit(unittest.TestCase):
     def test_ordinary_work(self):
         found = self.findings(('Read', {'path': '/opt/factory/skills/x/SKILL.md'}),
                               ('Shell', {'command': 'go test ./...', 'working_directory': '/factory/pilot-runs/run-A/w'}),
-                              ('Glob', {'target_directory': '/factory/pilot-runs'}),
+                              ('Glob', {'target_directory': '/factory/pilot-runs/run-A', 'glob_pattern': '**/*.go'}),
+                              ('Shell', {'command': 'git status --short && go test ./... 2>&1',
+                                         'working_directory': '/factory/pilot-runs/run-A/w'}),
                               ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/agent-tools/a.txt'}),
                               ('CallDynamicTool', {'toolName': 'TodoWrite', 'arguments': {}}))
         self.assertEqual((found['hits'], found['incomplete']), ([], []))
@@ -1277,6 +1529,20 @@ class Audit(unittest.TestCase):
                           ('network', ('Shell', {'command': 'wget example.invalid'})),
                           ('other_run', ('Shell', {'command': 'cat /factory/pilot-runs/run-B/spec.md'})),
                           ('outside', ('Read', {'path': '/factory/pilot/main.go'})),
+                          ('outside', ('Read', {'path': '../../pilot/main.go'})),
+                          ('outside', ('Read', {'path': '~/.config/cursor/auth.json'})),
+                          ('outside', ('Read', {'path': 123})),
+                          ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A',
+                                                'glob_pattern': '../../other/*'})),
+                          ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A',
+                                                'glob_pattern': '/factory/other/**'})),
+                          ('outside', ('Shell', {'command': 'cat /factory/pilot/main.go'})),
+                          ('outside', ('Shell', {'command': 'find /'})),
+                          ('outside', ('Shell', {'command': 'git -C ../../pilot status',
+                                                'working_directory': '/factory/pilot-runs/run-A/w'})),
+                          ('shell', ('Shell', {'command': 'python3 -c \"print(1)\"'})),
+                          ('shell', ('Shell', {'command': 'echo $(pwd)'})),
+                          ('shell', ('Shell', {'command': 'cat local.go'})),
                           ('outside', ('Grep', {'path': '/factory'})),
                           ('outside', ('Read', {'path': '/home/factory/.config/cursor/auth.json'})),
                           ('outside', ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/'
@@ -1291,21 +1557,53 @@ class Audit(unittest.TestCase):
                          ([], ['attempt ff-1: 2 launches, 1 transcripts']))
         self.assertTrue(self.findings(launches=('ff-2',))['incomplete'])
         self.assertTrue(self.findings(launches=('ff-1', 'ff-11'))['incomplete'])
-        self.assertTrue(program.audit_transcripts({}, [], self.RUN)['incomplete'])
-        self.assertTrue(program.audit_transcripts({'t': b'not json\n'}, [], self.RUN)['incomplete'])
+        self.assertEqual(program.audit_transcripts({}, [{'attempt': 'ff-1'}], self.RUN)['incomplete'],
+                         ['there is no transcript', 'attempt ff-1: no transcript'])
 
         def gaps(transcripts):
             return program.audit_transcripts(transcripts, [{'attempt': 'ff-1'}], self.RUN)['incomplete']
 
         def line(*blocks):
-            return (json.dumps({'message': {'content': list(blocks)}}) + '\n').encode()
+            return (json.dumps({'role': 'assistant', 'message': {'content': list(blocks)}}) + '\n').encode()
 
         covered = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'gc bd show ff-1'}})
         self.assertEqual(gaps({'a': covered}), [])
-        self.assertEqual(gaps({'a': covered, 'b': line({'type': 'text'})}), [])
+        self.assertEqual(gaps({'a': covered, 'b': line({'type': 'text', 'text': 'thinking'})}), [])
         idle = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'ls'}})
         self.assertEqual(gaps({'a': covered, 'b': idle}), ['b matches no launch'])
         self.assertEqual(gaps({'a': covered + line({'type': 'image'})}), ['a:2 holds an unknown kind of entry: image'])
+        self.assertEqual(gaps({'a': covered + b'not json\n'}), ['a:2 cannot be read'])
+        self.assertEqual(gaps({'a': covered + b'{"role":"assistant"}\n'}), ['a:2 cannot be read'])
+        self.assertEqual(gaps({'a': covered + b'{"type":"unknown"}\n'}), ['a:2 cannot be read'])
+        self.assertEqual(gaps({'a': covered + b'{"type":"turn_ended","status":"success"}\n'}), [])
+        self.assertEqual(gaps({'a': covered + b'\xff\n'}), ['a:2 cannot be read'])
+        self.assertEqual(gaps({'a': covered + line({'type': 'tool_use', 'input': 'not an object'})}),
+                         ['a:2 cannot read the tool call'])
+        self.assertEqual(program.audit_transcripts({'a': covered}, [], self.RUN)['incomplete'],
+                         ['a matches no launch', 'the run ledger shows no launch'])
+
+    def test_one_transcript_cannot_cover_two_attempts(self):
+        found = self.findings(('Shell', {'command': 'gc bd show ff-2'}), launches=('ff-1', 'ff-2'))
+        self.assertEqual(found['incomplete'], ['t.jsonl names multiple attempts: ff-1, ff-2',
+                                               'attempt ff-1: no transcript', 'attempt ff-2: no transcript'])
+
+    def test_source_and_network_indicators_have_independent_evidence(self):
+        for word in ('github.com', 'githubusercontent', 'gitlab.invalid', 'reference.patch', 'benchmark/dev',
+                     'mikkel250', 'gasCity'):
+            with self.subTest(word=word):
+                found = self.findings(('Grep', {'pattern': word}))
+                self.assertEqual([hit['rule'] for hit in found['hits']], ['source'])
+        for text in ('curl x', 'wget x', 'ssh x', 'scp x', 'rsync x', 'ncat x', 'netcat x', 'telnet x',
+                     'gh x', 'nc x', 'git clone x', 'git fetch x', 'git pull x', 'git ls-remote x', 'git remote x',
+                     'pip install x', 'pip3 download x', 'npm i x', 'apt install x', 'apt-get install x',
+                     'go get x', 'go install x', 'go mod download', 'http://example.invalid',
+                     'https://example.invalid', 'urllib', 'requests', 'http.client', 'socket', '/dev/tcp/x'):
+            with self.subTest(text=text):
+                found = self.findings(('Shell', {'command': text}))
+                self.assertEqual([h['text'] for h in found['hits'] if h['rule'] == 'network'], [text])
+        self.assertEqual([hit['rule'] for hit in self.findings(
+            ('Write', {'path': '/tmp/note.txt', 'contents': 'curl x'}))['hits']], ['network'])
+
 
 
 if __name__ == '__main__':
