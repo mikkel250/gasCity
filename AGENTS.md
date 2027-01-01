@@ -28,7 +28,7 @@ When you reach a hard stop, finish everything else you can first, then ask once 
 
 ## Factory state, backups and restore
 
-- The live factory (`gascity-factory-auto-v3`) and other factory Compose projects and volumes are disposable. You may stop, start, rebuild, recreate, replace, migrate or reset them without asking. You may also suspend or resume the city and release dispatch.
+- The live factory (`gascity-factory-auto-v4`) and other factory Compose projects and volumes are disposable. You may stop, start, rebuild, recreate, replace, migrate or reset them without asking. You may also suspend or resume the city and release dispatch.
 - **Before any destructive change** to factory volumes (delete, reset, restore over, in-place migration), take a snapshot as described in [`docs/OPERATOR_POLICY.md`](docs/OPERATOR_POLICY.md) and verify the archive hashes against `manifest.json`, even for disposable factory or factory-rehearsal volumes. That is the whole backup requirement. One snapshot before a batch of changes is enough.
 - Keep the container's Cursor login working where you can. Reuse the `city-home` volume, or copy the login volume-to-volume into a replacement, never through Git or logs, so the owner doesn't have to sign in again. If that isn't possible, batch the login request with any other owner questions.
 - Remove disposable rehearsal resources once you no longer need them. Verify a snapshot of each affected factory or factory-rehearsal volume before deleting it. Skip and flag any deletion that lacks a verified snapshot. For other disposable resources, snapshot first only if they hold something you might want.
