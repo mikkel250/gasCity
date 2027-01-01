@@ -117,8 +117,11 @@ def exclusive(city=None):
 
 
 def subscription(city=None):
-    """Check the actual login used by the next call. Neither status nor raw usage goes to a log."""
-    probe = 'cursor-agent status 2>&1 | grep -q "Logged in" || exit 42; exec cursor-agent usage --json'
+    """Check the factory's login in its container and the allowance with the host's CLI: the image's CLI has no `usage`.
+
+    Nothing here proves that both are the same account. Neither answer goes to a log.
+    """
+    probe = 'cursor-agent status 2>&1 | grep -q "Logged in"'
     if city:
         args = ['exec', city, 'sh', '-ec', probe]
     else:
@@ -126,9 +129,11 @@ def subscription(city=None):
                 '--label', f'org.gascity.planner.pid={os.getpid()}', '--mount',
                 f'type=volume,src={LOGIN_VOLUME},volume-subpath={runner.LOGIN_FILE},'
                 f'dst={runner.CONTAINER_HOME}/{runner.LOGIN_FILE},readonly,volume-nocopy', IMAGE, '-ec', probe]
-    result = command('docker', *args, check=False)
+    if command('docker', *args, check=False).returncode:
+        raise NoResult('factory_unhealthy: login check failed')
+    result = command('cursor-agent', 'usage', '--json', check=False)
     if result.returncode:
-        raise NoResult('factory_unhealthy: login or usage check failed')
+        raise NoResult('factory_unhealthy: usage check failed')
     usage = parse(result.stdout, 'factory_unhealthy: unreadable usage')
     mode = usage.get('payAsYouGo')
     if not isinstance(mode, dict) or mode.get('mode') != 'disabled':
