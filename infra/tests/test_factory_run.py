@@ -118,6 +118,8 @@ def fake_command():
                 plan = home / 'plan.json'
                 snapshot = dict(PROFILE, run='run-1234', base=json.loads(plan.read_bytes())['base_commit'],
                                 plan_sha256=digest(plan), config_sha256='a' * 64, main='b' * 40, beads=['B1'])
+                if mode == 'wrong-beads':
+                    snapshot['beads'] = ['B2']
                 (home / 'snapshot').write_text(json.dumps(snapshot))
                 return reply('Workflow bead: w1\nLaunch snapshot:\n' + json.dumps(snapshot) + '\n')
             if action == 'wait':
@@ -137,7 +139,8 @@ def fake_command():
         if args[-1].endswith('validate-profile.py'):
             return reply(PROFILE)
         if 'status' in args:
-            return reply(dict(guard='hold' if mode == 'held' else 'clear'))
+            held = mode == 'held' and (home / 'snapshot').exists()
+            return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
             return reply('/factory/pilot-runs/.seed-12345678')
         if args[-1].endswith('/plan.json'):
@@ -252,6 +255,7 @@ class FactoryRunTests(unittest.TestCase):
 
     def test_terminal_failures_stay_stopped(self):
         for mode, reason in [('fail', 'B1 green attempt 2'), ('held', 'guard_held'), ('mismatch', 'chain_mismatch'),
+                             ('prehold', 'guard_held'), ('wrong-beads', 'chain_mismatch'),
                              ('lineage', 'green_failed'), ('blocked', 'Which records?'), ('paid', 'pay-as-you-go'),
                              ('paid-launch', 'pay-as-you-go'), ('image', 'factory_unhealthy'), ('busy', 'factory_unhealthy')]:
             with self.subTest(mode=mode):
@@ -263,7 +267,7 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertFalse((self.home / 'running').exists())
                 if mode in ('paid', 'busy'):
                     self.assertNotIn('plan ', self.calls)
-                if mode in ('paid-launch', 'image'):
+                if mode in ('paid-launch', 'image', 'prehold'):
                     self.assertFalse(any(x.startswith('launch ') for x in self.calls))
 
     def test_changed_launch_text_stops_even_when_json_is_identical(self):
@@ -274,3 +278,20 @@ class FactoryRunTests(unittest.TestCase):
         self.assertIn('launch.txt', self.command(resume=True, status=1))
         self.assertFalse((self.home / 'running').exists())
         self.assertNotIn('export ', self.calls)
+
+    def test_second_interruption_in_wait_never_buys_another_launch(self):
+        self.prepare()
+        for resume in (False, True):
+            self.command('kill-wait', resume=resume, status=-signal.SIGKILL)
+        (self.home / 'start').write_text('2027-01-02T00:00:00Z')
+        self.assertIn('needs_person', self.command(resume=True, status=1))
+        self.assertFalse((self.home / 'running').exists())
+        self.assertEqual(len([x for x in self.calls if x.startswith('launch ')]), 1)
+
+    def test_collection_can_restart_after_snapshot_without_dispatching(self):
+        self.prepare()
+        self.command('kill-export', status=-signal.SIGKILL)
+        self.assertFalse((self.home / 'running').exists())
+        self.command(resume=True)
+        self.assertEqual([t['step'] for t in self.tries], STEPS + ['collect'])
+        self.assertEqual(len([x for x in self.calls if x.startswith('launch ')]), 1)

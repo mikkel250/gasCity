@@ -65,8 +65,17 @@ def docker(*args, **kwargs):
 
 
 def running_since(project):
-    state = parse(docker('inspect', '--format', '{{json .State}}', project + '-city-1'), 'factory_unhealthy')
-    return state.get('StartedAt') if state.get('Running') is True else None
+    result = command('docker', 'inspect', '--format', '{{json .State}}', project + '-city-1', check=False)
+    if result.returncode:
+        if b'No such' in result.stderr:  # Compose may have died before creating the container.
+            return None
+        raise NoResult(f'cannot inspect {project}')
+    state = parse(result.stdout, 'factory_unhealthy')
+    if state.get('Running') is False:
+        return None
+    if state.get('Running') is not True or not state.get('StartedAt'):
+        raise NoResult(f'cannot determine start time of {project}')
+    return state['StartedAt']
 
 
 def stop(project):
@@ -200,9 +209,25 @@ def launch(seed_step, plan_step, run):
         raise Stop('prepare_refused')
     exclusive(city)
     subscription(city)
-    run.current.update(pilot=pilot, launched_at=running_since(project))
+    check_guard(city, run.out)
+    since = running_since(project)
+    if not since:
+        raise NoResult('factory_unhealthy: city stopped before launch')
+    run.current.update(pilot=pilot, launched_at=since)
     run.save()
-    docker(*inside, 'pilot-run', 'launch', pilot, output=run.out / 'launch.txt')
+    result = command('docker', *inside, 'pilot-run', 'launch', pilot, output=run.out / 'launch.txt', check=False)
+    if result.returncode:
+        if b'pilot-run:' in result.stderr:
+            raise Stop('factory_unhealthy: launch refused')
+        raise NoResult('launch interrupted')
+
+
+def check_guard(city, out):
+    guard = command('docker', 'exec', city, TOOLS + '/cursor-guard', 'status', output=out / 'guard.json', check=False)
+    if not guard.stdout and guard.returncode:
+        raise NoResult('guard unavailable')
+    if parse(guard.stdout, 'guard_held').get('guard') != 'clear' or guard.returncode:
+        raise Stop('guard_held')
 
 
 def wait(launch_step, run):
@@ -215,24 +240,21 @@ def wait(launch_step, run):
     result = command(*inside, 'pilot-run', 'wait', pilot, '--timeout', '95m', timeout=6000,
                      output=run.out / 'wait.txt', check=False)
     report = command(*inside, 'pilot-run', 'report', pilot, output=run.out / 'report.txt', check=False)
-    guard = command(*inside, TOOLS + '/cursor-guard', 'status', output=run.out / 'guard.json', check=False)
-    if not guard.stdout and guard.returncode:
-        raise NoResult('guard unavailable')
-    if parse(guard.stdout, 'guard_held').get('guard') != 'clear' or guard.returncode:
-        raise Stop('guard_held')
+    check_guard(project + '-city-1', run.out)
     if result.returncode == 2:
         raise Stop('batch_timeout')
     if result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
         lines = [line for line in report.stdout.decode().splitlines() if ' attempt ' in line]
         raise Stop('batch_failed: ' + (lines[-1] if lines else 'see report.txt'))
     if result.returncode or report.returncode:
+        if b'pilot-run:' in result.stderr + report.stderr:
+            raise Stop('batch_failed: see wait.txt and report.txt')
         raise NoResult('wait or report failed')
 
 
 def verify(run, launch_step, plan_path, base):
     launched = run.latest(launch_step)
-    project = run.current['project'] = launched['project']
-    run.save()
+    project = launched['project']
     city = project + '-city-1'
     text = run.file(launch_step, 'launch.txt').read_bytes().splitlines()
     snapshot = parse(text[-1] if text else b'', 'chain_mismatch')
@@ -247,13 +269,17 @@ def verify(run, launch_step, plan_path, base):
     main = docker('exec', city, 'python3', '-I', TOOLS + '/pilot-batch', 'git', '-C', '/factory/pilot',
                   'rev-parse', '--verify', 'refs/heads/main')
     commits = chain.get('commits')
+    plan_data = parse(plan_path.read_bytes(), 'chain_mismatch')
+    beads = list(preflight.ordered_ancestors({b['id']: b for b in plan_data['beads']}))
+    stages = [(bead, stage) for bead in beads for stage in ('red', 'green')]
     bound = dict(base=base, profile=PROFILE, config_sha256=snapshot.get('config_sha256'), plan_sha256=digest(plan_path))
     if (result.returncode or 'replay' in snapshot or snapshot.get('run') != launched['pilot']
             or snapshot.get('main') != main or not runner.COMMIT.fullmatch(main)
             or not re.fullmatch('[a-f0-9]{64}', str(bound['config_sha256']))
             or any(snapshot.get(k) != v for k, v in bound.items()) or chain != dict(bound, schema=1, commits=commits)
-            or not isinstance(commits, list) or not commits or not isinstance(commits[-1], dict)
-            or not runner.COMMIT.fullmatch(str(commits[-1].get('commit')))):
+            or snapshot.get('beads') != beads or not isinstance(commits, list) or not commits
+            or any(not isinstance(row, dict) or not runner.COMMIT.fullmatch(str(row.get('commit'))) for row in commits)
+            or [(row.get('bead'), row.get('stage')) for row in commits] != stages):
         raise Stop('chain_mismatch')
     return chain
 
@@ -308,6 +334,8 @@ def check_lineage(run, bundle, plan_path, spec, chain):
 
 
 def collect(seed_step, plan_step, launch_step, run):
+    run.current['project'] = run.latest(launch_step)['project']
+    run.save()
     base = run.latest(seed_step)['seed']
     plan_path = run.file(plan_step, 'plan.json')
     chain = verify(run, launch_step, plan_path, base)

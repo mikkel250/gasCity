@@ -80,8 +80,10 @@ class Run:
                 self.finish(last, 'no_result', 'interrupted')
             if last['outcome'] == 'no_result':
                 batch.contain(last)
+                if sum(t['step'] == last['step'] for t in self.tries) >= 2:
+                    return self.stopped(last, 'needs_person: ' + last['reason'])
             # A wait can read the original workflow again only in its original container incarnation.
-            if last.get('waiting_for') or last.get('launched_at'):
+            if last.get('launched_at') or (last.get('waiting_for') and last['outcome'] != 'pass'):
                 launch = self.latest(last.get('waiting_for', last['step']))
                 if launch['outcome'] == 'pass' and batch.running_since(launch['project']) != launch['launched_at']:
                     batch.stop(launch['project'])
@@ -143,5 +145,5 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, batch.NoResult, subprocess.SubprocessError) as exc:
+    except (OSError, batch.Stop, batch.NoResult, subprocess.SubprocessError) as exc:
         sys.exit(f'factory-run: {exc}; see {ROOT}')
