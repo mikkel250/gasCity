@@ -45,12 +45,25 @@ def _prompt(first, spec, seed, paths, declarations):
 def _ask(staging, sealed, prompt, number, output, previous, record, login_volume):
     model = record['model']
 
+    def is_plan(text):
+        return '"triage"' in text and '"plan"' in text
+
+    def diagnostic(path, limit):
+        try:
+            with path.open('rb') as stream:
+                return stream.read(limit)
+        except OSError:
+            return b''  # Docker may have failed before either stream was created.
+
     def launch(name, stdout, stderr):
         command = runner.container_command(name, record['image'], record['network'],
                                            [*runner.cli_arguments(model), prompt], staging, login_volume)
         try:
             status = runner.run_container(command, name, stdout, stderr, record['timeout'])
         except runner.Refused as exc:
+            if exc.reason in ('output_limit', 'docker_failed'):
+                review.check_provider(diagnostic(stdout, runner.STREAM_LIMIT), diagnostic(stderr, runner.STDERR_LIMIT),
+                                      None, is_plan, {}, runner.token_counts)
             if exc.reason != 'timeout':
                 raise
             status = None
@@ -62,8 +75,7 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
         stream = runner.read_stream(data)
         models = stream['models']
         entry['reported_model'] = models[0] if models else None
-        review.check_provider(data, errors, status, lambda text: '"triage"' in text and '"plan"' in text,
-                              entry, runner.token_counts)
+        review.check_provider(data, errors, status, is_plan, entry, runner.token_counts)
         try:
             answer = runner.judge_call(stream, status, model)
         except runner.Refused as exc:
@@ -93,9 +105,14 @@ def _check(text, first, spec, seed, checkout, work):
 
 def plan(first, spec, repo, candidate, output, record, *, image, login_volume, network='bridge', timeout=600, previous=()):
     """Return a checked FixPlan or raise calls.Failed. The caller checks lineage and owns the try directory."""
+    try:
+        output = Path(output).resolve(strict=True)
+        inside = packet.inside_checkout(output)
+    except (OSError, RuntimeError):
+        raise calls.Failed('invalid_arguments') from None
     if (not runner.COMMIT.fullmatch(candidate) or not runner.IMAGE_ID.fullmatch(image)
             or not runner.VOLUME.fullmatch(login_volume) or network not in ('bridge', 'none')
-            or type(timeout) is not int or not 1 <= timeout <= 3600 or packet.inside_checkout(output)):
+            or type(timeout) is not int or not 1 <= timeout <= 3600 or inside):
         raise calls.Failed('invalid_arguments')
     if first.name != 'first' or not first.usable or not any(f['fixable'] for f in first.findings):
         raise calls.Failed('invalid_review')

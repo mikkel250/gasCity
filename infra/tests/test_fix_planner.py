@@ -1,4 +1,5 @@
 """One stockroom fix plan from a reviewed commit, using only fake CLI streams."""
+from contextlib import chdir
 import csv
 import errno
 import json
@@ -166,10 +167,14 @@ class FixPlannerTests(unittest.TestCase):
         self.assertEqual((self.staging / 'spec.md').read_bytes(), self.spec)
         self.assertEqual((self.staging / 'plan-schema.json').read_bytes(), runner.PLAN_SCHEMA.read_bytes())
         data, errors, status = next(self.steps)
-        stdout.write_bytes(data)
-        stderr.write_bytes(errors)
+        if data is not None:
+            stdout.write_bytes(data)
+        if errors is not None:
+            stderr.write_bytes(errors)
         if self.effect:
             self.effect()
+        if isinstance(status, runner.Refused):
+            raise status
         if status is None:
             raise runner.Refused('timeout', 'fake CLI hung')
         return status
@@ -187,6 +192,8 @@ class FixPlannerTests(unittest.TestCase):
         with self.assertRaises(calls.Failed) as caught:
             self.plan(*steps, **options)
         self.assertEqual(caught.exception.reason, reason)
+        self.assertIs(caught.exception.stop, reason in ('model_mismatch', 'api_key_route', 'provider_error',
+                                                        'cleanup_failed', 'interrupted', 'checkout_modified', 'cli_error'))
         self.assertFalse((self.output / 'plan.json').exists())
         return caught.exception
 
@@ -293,6 +300,9 @@ class FixPlannerTests(unittest.TestCase):
                                   ('provider_error', (ambiguous, b'quota', None)),
                                   ('provider_error', (data, b'HTTP 429', None)),
                                   ('provider_error', (fake.stream('usage limit reached'), b'', None)),
+                                  ('provider_error', (fake.stream('usage limit reached'), b'', 0)),
+                                  ('provider_error', (data, b'quota', runner.Refused('output_limit', 'too large'))),
+                                  ('provider_error', (fake.stream('quota'), b'', runner.Refused('docker_failed', 'inspect'))),
                                   ('model_mismatch', (step(ready(), model='other')[0], b'', None)),
                                   ('api_key_route', (step(ready(), source='env')[0], b'', None)),
                                   ('model_mismatch', step(ready(), model='other')),
@@ -300,10 +310,18 @@ class FixPlannerTests(unittest.TestCase):
                                   ('no_result', step(ready(), is_error=True))]:
             with self.subTest(reason=reason):
                 before = len(self.commands)
-                self.refuse(reason, fake_call)
+                self.refuse(reason, fake_call, step(ready()))
                 self.assertEqual(len(self.commands), before + 1)
                 self.assertIsNone(self.plan(step(rules.answer(rules.decline(), count=0)), previous=[self.output]).plan)
                 self.assertEqual(len(self.commands), before + 2)
+
+    def test_failed_launch_only_checks_available_streams_up_to_the_limits(self):
+        with mock.patch.object(runner, 'STREAM_LIMIT', 8), mock.patch.object(runner, 'STDERR_LIMIT', 4):
+            self.refuse('output_limit', (b'12345678 quota', b'1234 quota', runner.Refused('output_limit', 'too large')))
+        self.refuse('docker_failed', (None, None, runner.Refused('docker_failed', 'create')))
+        self.refuse('provider_error', (None, b'quota', runner.Refused('docker_failed', 'inspect')))
+        self.refuse('cleanup_failed', (b'', b'quota', runner.Refused('cleanup_failed', 'still running')))
+        self.refuse('interrupted', (b'', b'quota', runner.Refused('interrupted', 'stopped')))
 
     def test_timeout_and_prompt_limit_are_final(self):
         self.refuse('timeout', (b'', b'', None))
@@ -410,6 +428,16 @@ class FixPlannerTests(unittest.TestCase):
         self.refuse('gate_file')
         self.assertFalse(self.commands)
 
+    def test_output_must_resolve_outside_the_checkout_before_staging(self):
+        link = self.work / 'link'
+        link.symlink_to(self.repo / 'internal/ledger')
+        with mock.patch.object(fix_planner.packet, 'CHECKOUT', self.repo), chdir(self.repo / 'internal'), \
+                mock.patch.object(runner, 'export_commit', side_effect=AssertionError('started staging')):
+            for output in (link, Path('ledger'), self.work / 'missing'):
+                with self.subTest(output=output), self.assertRaisesRegex(calls.Failed, 'invalid_arguments'):
+                    fix_planner.plan(self.first, rules.SPEC, self.repo, self.head, output, {}, image=fake.IMAGE,
+                                     login_volume='test-home')
+
     def test_modified_staging_and_invalid_inputs_stop(self):
         self.effect = lambda: (self.staging / 'spec.md').write_text('different')
         self.refuse('checkout_modified', step(ready()))
@@ -417,8 +445,6 @@ class FixPlannerTests(unittest.TestCase):
         for change in (dict(login_volume='/etc'), dict(network='host'), dict(timeout=0), dict(timeout=True),
                        dict(timeout=3601), dict(image='latest')):
             self.refuse('invalid_arguments', **change)
-        with mock.patch.object(fix_planner.packet, 'inside_checkout', return_value=True):
-            self.refuse('invalid_arguments')
         with mock.patch.object(self, 'head', 'HEAD'):
             self.refuse('invalid_arguments')
         self.first = fix_round.Review('recheck', True, self.first.findings)
