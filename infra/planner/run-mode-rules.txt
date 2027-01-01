@@ -2,6 +2,11 @@ Rules for a factory run. A factory builds this plan, and these rules win over
 any rule above that says otherwise:
 - Exactly one new portable *_test.go file per bead, never shared. Name exactly
   one new red.tests function. Make every criterion a subtest of that function.
+- Never split one parser, grammar or algorithm across beads, such as "and" and
+  "or" in one bead and parentheses in the next. A worker builds it whole, so
+  the next bead's tests pass before its work starts and the run fails. Put it
+  in one bead and combine related inputs to stay within the criteria limit.
+  Split only where the earlier bead could not plausibly do the later one's work.
 - Use existing buildable Go packages. A package is its full directory from the
   repository root, such as internal/query, never the bare package name.
 - Read or produce a struct field as Struct.Field where that struct is declared.
