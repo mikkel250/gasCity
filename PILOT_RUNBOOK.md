@@ -166,7 +166,7 @@ The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to na
 <a id="programs-planted-on-the-path"></a>
 **Programs planted on the PATH.** The first directory on the base image's PATH is `/go/bin`, where workers can write. On an image with that PATH, a program that a worker leaves there, such as `jq`, `python3`, `pilot-run` or `sh`, stands in for the real one in the single-bead gate, `pilot-run`, Gas City and, after a restart, the start command. With it the red and green gates accepted commits they otherwise refuse, and `pilot-run review` verified a forged record. The [Dockerfiles](infra/pilot-profile/v2/Dockerfile) of the batch images now set a PATH without `/go/bin`, and the gate sets its own.
 
-- A factory gets this only when it is recreated on an image built from a commit that has that line. A restart keeps the old PATH. `docker compose exec -T city /usr/bin/printenv PATH | tr : '\n' | grep -Fx /go/bin` must print nothing: no entry may be exactly `/go/bin` (`/usr/local/go/bin` belongs there). The image pinned in [`compose.yaml`](compose.yaml) has the new `PATH`; the images of the [previous factories](FACTORY_SETUP.md#previous-factories) still have `/go/bin` on theirs.
+- A factory gets this only when it is recreated on an image built from a commit that has that line. A restart keeps the old PATH. `docker compose exec -T city /usr/bin/printenv PATH | tr : '\n' | grep -Fx /go/bin` must print nothing: no entry may be exactly `/go/bin` (`/usr/local/go/bin` belongs there). The image pinned in [`compose.yaml`](compose.yaml) and `auto-v4`'s have the new `PATH`; the images of the other [previous factories](FACTORY_SETUP.md#previous-factories) still have `/go/bin` on theirs.
 - Still affected: the stock build ([`infra/Dockerfile`](infra/Dockerfile)), which also makes the rehearsal images, and the pinned Option C image under the batch images.
 - Not covered: a login shell of the `factory` user adds `~/bin` and `~/.local/bin` if a worker makes them. The workers' own CLIs use login shells; no gate, start script or command here does, except the `bash -lc` check for `go` above, which decides nothing. For a Claude worker, Gas City's session-start, prompt and compaction hooks all put `~/go/bin` and `~/.local/bin` first, so a `gc` planted there can put words in a later worker's prompt. No gate reads that.
 
@@ -178,7 +178,7 @@ The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to na
 2. Record the open run with `pilot-run status "$RUN"`, and `docker compose stop` the batch project. Keep its volumes as evidence.
 3. Only then select the previous project name and image ID in `compose.yaml` again, as recorded in the [current factory](FACTORY_SETUP.md#current-factory) history.
 
-Never start the old image on volumes the batch image prepared, or the reverse: each refuses the other's layout.
+Never start one factory's image on another's volumes. Before you start, check that the project and the image ID in `docker compose config` are a recorded pair. `pilot-run` refuses volumes with another layout, but not every wrong pair has one: `auto-v4` and `auto-v5` have the same layout.
 
 ### Haiku batch image (H4, offline only)
 
