@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from infra.reviewer import findings, packet, repro
+from infra.reviewer import findings, fix_round, packet, repro
 from infra.reviewer import review
 from infra.tests.reviewer import fixture
 
@@ -278,6 +278,32 @@ class PostProcessTests(unittest.TestCase):
         self.assertFalse(finding['requests_changes'])
         self.assertEqual(result['verdict'], 'no_changes_requested')
         self.assertEqual(result['counts']['not_reproduced'], 1)
+
+    def test_only_a_build_verdict_with_exit_one_means_no_build(self):
+        build = {'schema': 1, 'result': 'fail', 'reason': 'build_failed'}
+
+        def command(body, exit_code):
+            end = 'import os; os.kill(os.getpid(), 9)' if exit_code == -9 else f'raise SystemExit({exit_code})'
+            return repro.command_sandbox([sys.executable, '-c', f'print({body!r}, flush=True); {end}'])
+
+        result, finding = self.only(fixture.finding(repro=fixture.REPRO), sandbox=command(json.dumps(build), 1))
+        self.assertEqual((result['verdict'], finding['repro_result']), ('request_changes', 'no_build'))
+        self.assertEqual(result['counts']['reproduced'], 0)
+        first = fix_round.collect_review('first', [None], [dict(result, status='reviewed', bead=None,
+                                                               requirements=fixture.REQUIREMENTS)])
+        self.assertEqual(first.findings[0]['reason'], 'no_build')
+        for status, body in [(1, ''), (1, json.dumps(dict(build, reason='cleanup_failed'))),
+                             (1, '{"reason":"cleanup_failed",' + json.dumps(build)[1:]),
+                             (3, json.dumps(build)), (-9, json.dumps(build)), (0, json.dumps(build))]:
+            with self.subTest(status=status, body=body), self.assertRaisesRegex(
+                    findings.ReproFailed, f'exit status {status}' if status else 'verdict'):
+                self.only(fixture.finding(repro=fixture.REPRO), sandbox=command(body, status))
+
+    def test_candidate_timeout_or_kill_is_still_a_difference(self):
+        # bench.py answers differ for both (see test_bench_oracle), not a process failure.
+        cases = [fixture.finding(id=kind, repro=fixture.REPRO) for kind in ('timeout', 'killed')]
+        results = self.process(*cases, sandbox=sandbox('differ'))
+        self.assertEqual([f['repro_result'] for f in results['findings']], ['reproduced'] * 2)
 
     def test_sandbox_gets_only_findings_with_a_repro_and_a_real_quote(self):
         seen = []
