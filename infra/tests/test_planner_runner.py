@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / 'infra' / 'planner' / 'runner.py'
 FIXTURE = ROOT / 'infra' / 'tests' / 'cursor-agent-planner-fixture'
 SPEC = preflight.CATALOG_SPEC
+DEV = ROOT / 'benchmark' / 'dev'
 USAGE = {'inputTokens': 900, 'outputTokens': 300, 'cacheReadTokens': 50, 'cacheWriteTokens': 10}
 IMAGE = 'sha256:' + '0' * 64
 QUESTION = {'requirements': ['R5'], 'question': 'Which stream reports a failed write?', 'choices': ['stderr', 'none']}
@@ -122,6 +123,19 @@ def other_repo(directory):
     return commit_all(directory)
 
 
+def stockroom_repo(directory, task):
+    """Commit the base of a dev task, the stockroom seed with its seed patch, and return its head."""
+    shutil.copytree(ROOT / 'benchmark' / 'stockroom', directory)
+    if (patch := DEV / task / 'seed.patch').exists():
+        subprocess.run(['git', 'apply', str(patch)], cwd=directory, check=True, timeout=60,
+                       env={'PATH': os.environ['PATH'], 'GIT_CEILING_DIRECTORIES': str(directory.parent)})
+    return commit_all(directory)
+
+
+def dev_plan(task='D1'):
+    return json.loads((DEV / task / 'plan.json').read_bytes())
+
+
 def commit_all(directory):
     env = {'PATH': os.environ['PATH'], 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull}
     for command in (['init', '-q', '-b', 'main'], ['add', '-A'],
@@ -169,6 +183,7 @@ class PlannerRunnerTests(unittest.TestCase):
         self.commands, self.staged, self.modes = [], [], []
         # What the image's active profile holds, and the exit status of reading it.
         self.profile, self.profile_status = profile_text('composer-pilot-v2'), 0
+        self.bases = {}
 
     def plan(self, streams, *extra, spec=SPEC, effect=None, repo=None, head=None):
         """Run the runner in-process. Each model call gets the next canned stream."""
@@ -617,6 +632,76 @@ class PlannerRunnerTests(unittest.TestCase):
         status, record = self.plan([stream(good, model='composer-2.5', usage=None)])
         self.assertEqual((status, record['tokens']), (0, None))
 
+    def plan_stockroom(self, answers, *extra, task='D1', spec=None):
+        """Run the runner on a dev task's base and spec. Each answer is one plan the model returns."""
+        repo = self.work / f'stockroom-{task}'
+        head = self.bases[task] if task in self.bases else stockroom_repo(repo, task)
+        self.bases[task] = head
+        shutil.rmtree(self.output, ignore_errors=True)
+        return self.plan([stream(json.dumps(answer)) for answer in answers], *extra,
+                         spec=spec or DEV / task / 'spec.md', repo=repo, head=head)
+
+    def test_run_mode_accepts_the_frozen_dev_plans(self):
+        for number in range(1, 10):
+            with self.subTest(task := f'D{number}'):
+                status, record = self.plan_stockroom([dev_plan(task)], '--run-mode', task=task)
+                self.assertEqual((status, record['outcome'], len(record['attempts'])), (0, 'ready', 1),
+                                 record['detail'])
+
+    def test_run_mode_retries_with_the_exact_reason(self):
+        two_tests = dev_plan()
+        two_tests['beads'][0]['red']['tests'] = ['TestBalanceNonzero', 'TestBalanceUnchanged']
+        go_call = dev_plan()
+        go_call['beads'][0]['criteria'][0]['given'] = 'run([]string{"balance", "--nonzero"}, in, &out, &errOut)'
+        for name, bad, reason in (
+            ('two red tests', two_tests, 'B1: red.tests must name exactly one test function in a stockroom bead, not 2'),
+            ('a Go call', go_call, 'B1: the review packet builder refuses this plan text (unclassified_content): '
+                                   "'run([]string{"),
+        ):
+            with self.subTest(name):
+                # Without the flag both plans are accepted, as before.
+                status, record = self.plan_stockroom([bad])
+                self.assertEqual((status, record['outcome']), (0, 'ready'), record['detail'])
+                status, record = self.plan_stockroom([bad, dev_plan()], '--run-mode')
+                self.assertEqual((status, [attempt['outcome'] for attempt in record['attempts']]),
+                                 (0, ['invalid_plan', 'accepted']), record['detail'])
+                error = record['attempts'][0]['error']
+                self.assertTrue(error.startswith(reason), error)
+                self.assertIn(f'{runner.RETRY_NOTICE}\n{error}\n', self.commands[-1][-1])
+                status, record = self.plan_stockroom([bad, bad], '--run-mode')
+                self.assertEqual((status, record['reason'], len(record['attempts'])), (2, 'invalid_plan', 2))
+                self.assertFalse((self.output / 'plan.json').exists())
+
+    def test_run_mode_only_adds_its_rules_to_the_prompt(self):
+        prompt = self.output / 'attempt-1.prompt.txt'
+        self.plan_stockroom([dev_plan()])
+        plain = prompt.read_text(encoding='utf-8')
+        self.plan_stockroom([dev_plan()], '--run-mode')
+        rules = (runner.HERE / 'run-mode-rules.txt').read_text(encoding='utf-8')
+        self.assertNotIn(rules, plain)
+        self.assertEqual(prompt.read_text(encoding='utf-8'),
+                         plain.replace('Schema notes:', f'{rules}\nSchema notes:'))
+
+    def test_run_mode_refuses_what_no_answer_could_fix_before_any_call(self):
+        forbidden = self.work / 'forbidden.md'
+        forbidden.write_text('# Stock\n\n- **R1.** Print `{"args": [], "exit": 0, "stdout": ""}`.\n', encoding='utf-8')
+        large = self.work / 'large.md'
+        large.write_text('- **R1.** x\n' + ' ' * preflight.SPEC_LIMIT, encoding='utf-8')
+        for name, extra, spec, reason, detail in (
+            ('more beads than the judge takes', ('--max-beads', '7'), None, 'setup_failed', 'at most 6 beads'),
+            ('a spec the packet builder refuses', (), forbidden, 'invalid_spec', 'refuses the spec: oracle_file'),
+            ('a spec over the run limit', (), large, 'setup_failed', 'the spec is over'),
+        ):
+            with self.subTest(name):
+                status, record = self.plan_stockroom([], '--run-mode', *extra, spec=spec)
+                self.assertEqual((status, record['reason'], record['attempts']), (2, reason, []))
+                self.assertIn(detail, record['detail'])
+        shutil.rmtree(self.output)
+        status, record = self.plan([], '--run-mode')
+        self.assertEqual((status, record['reason'], record['detail']),
+                         (2, 'invalid_spec', '--run-mode plans only stockroom'))
+        self.assertEqual(self.commands, [])
+
     def test_total_tokens_need_usage_from_every_attempt(self):
         status, record = self.plan([stream('Here is the plan.', usage=None), stream(json.dumps(catalog_plan()))])
         self.assertEqual((status, record['tokens']), (0, None))
@@ -901,6 +986,15 @@ class PlannerRunnerStubDockerTests(unittest.TestCase):
             self.assertEqual(record['detail'], f'stopped by {stop.name}')
         self.assertEqual(list(self.temp.glob('gascity-planner-*')), [], 'the staging directory was left behind')
         return record
+
+    def test_run_mode_as_a_script_finds_the_packet_builder(self):
+        repo = self.work / 'stockroom'
+        head = stockroom_repo(repo, 'D1')
+        self.script(stdout=stream(json.dumps(dev_plan())).decode())
+        child = subprocess.run([sys.executable, '-B', str(RUNNER), *self.arguments, '--repo', str(repo),
+                                '--base-commit', head, '--spec', str(DEV / 'D1' / 'spec.md'), '--run-mode'],
+                               capture_output=True, text=True, env={**os.environ, **self.environment}, timeout=120)
+        self.assertEqual(child.returncode, 0, child.stderr)
 
     def test_stop_signal_removes_the_container_and_writes_the_record(self):
         for stop in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

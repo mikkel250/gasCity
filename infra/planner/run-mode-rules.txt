@@ -1,0 +1,15 @@
+Rules for a factory run. A factory builds this plan, and these rules win over
+any rule above that says otherwise:
+- Exactly one new portable *_test.go file per bead, never shared. Name exactly
+  one new red.tests function. Make every criterion a subtest of that function.
+- Use existing buildable Go packages.
+- Use printable ASCII without spaces for paths, test names and produced names.
+  No hidden, ignored or platform-specific Go paths. Do not edit accepted tests.
+- Never produce existing names, test names, init or _. Use literal untyped
+  constants and variables with a type. List all new symbols or none under
+  red.missing_symbols, only in the package of this bead's test file.
+- Always use "cli_changes": [], even if a schema example shows otherwise.
+  State the changed commands in criteria. No protected path approvals.
+- State each criterion with command arguments, standard input, exit status,
+  standard output and standard error, not Go calls: never write a call such as
+  run([]string{"X"}, &out, &errOut). No JSON objects or Go literals in plan text.

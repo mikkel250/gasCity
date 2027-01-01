@@ -28,6 +28,7 @@ else:
 
 HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
+RUN_MODE_RULES = HERE / 'run-mode-rules.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
 LUNA_MODEL = 'gpt-6-luna-medium'
@@ -210,12 +211,34 @@ def bead_rules(catalog, minimum, maximum):
     return '\n'.join(rules)
 
 
-def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maximum):
+def review_packet():
+    """The reviewer's packet builder. Import it only for --run-mode: the image's copy of this file has no reviewer."""
+    root = str(HERE.parents[1])
+    if root not in sys.path:
+        sys.path.append(root)
+    from infra.reviewer import packet
+    return packet
+
+
+def check_packet_text(plan):
+    """Refuse plan text that the packet builder would not send. The keys are those of its plan file."""
+    packet = review_packet()
+    for bead in plan['beads']:
+        view = {key: bead[key] for key in ('id', 'title', 'criteria', 'files', 'test_files')}
+        if reason := packet.check_plan_text(json.dumps({'beads': [view]}, indent=2, sort_keys=True)):
+            text = next((node for node in packet.json_nodes(view)
+                         if isinstance(node, str) and packet.forbidden_content(node)), '')
+            raise ValueError(f'{bead["id"]}: the review packet builder refuses this plan text ({reason}): {text!r}; '
+                             'write no JSON objects or Go literals')
+
+
+def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maximum, run_mode=False):
     rules = PROMPT_TEMPLATE.read_text(encoding='utf-8').rstrip('\n')
     rules = rules.replace('{BEAD_LIMITS}', bead_rules(catalog, minimum, maximum))
     rules = rules.replace('{SCHEMA}', PLAN_SCHEMA.read_text(encoding='utf-8').rstrip('\n'))
     return '\n'.join([
         rules, '',
+        *([RUN_MODE_RULES.read_text(encoding='utf-8')] if run_mode else []),
         'Schema notes:',
         '- A blocked plan has at least one question and no beads. A ready plan has no\n  questions.',
         '- "package" is a directory relative to the repository root, or "." for the root.',
@@ -470,7 +493,8 @@ def fill_plan(answer, spec_sha256, base_commit):
 
 
 def run(args, record):
-    spec = args.spec.read_bytes()
+    # Run mode reads the spec as `pilot-run prepare` does, with its size limit.
+    spec = preflight.read_spec(args.spec) if args.run_mode else args.spec.read_bytes()
     try:
         spec_text = spec.decode('utf-8')
     except UnicodeDecodeError:
@@ -483,17 +507,28 @@ def run(args, record):
         # No answer can fix the spec, so check it before asking for one.
         try:
             catalog, _ = preflight.check_spec(spec, args.base_commit, checkout)
+            if args.run_mode:
+                if preflight.run_target(spec, args.base_commit, checkout) != preflight.STOCKROOM:
+                    raise ValueError('--run-mode plans only stockroom')
+                packet = review_packet()
+                try:
+                    packet.check_allowed(packet.SPEC_PATH, spec_text)
+                except packet.Refused as exc:
+                    raise ValueError(f'the review packet builder refuses the spec: {exc.reason}') from None
         except preflight.CheckUnavailable:
             raise  # A host fault, which main reports as setup_failed.
         except ValueError as exc:
             raise Refused('invalid_spec', str(exc)) from None
         minimum, maximum = preflight.bead_limits(catalog, args.min_beads, args.max_beads)
+        # Preflight would refuse every plan under wider limits, whatever the model answered.
+        if args.run_mode and maximum > preflight.bead_limits(False)[1]:
+            raise ValueError(f'--run-mode takes at most {preflight.bead_limits(False)[1]} beads')
         record['limits'] = {'min_beads': minimum, 'max_beads': maximum}
         for name, data in (('spec.md', spec), ('plan-schema.json', PLAN_SCHEMA.read_bytes())):
             (staging / name).write_bytes(data)
             (staging / name).chmod(0o644)
         prompt = render_prompt(spec_text, args.base_commit, paths, go_declarations(checkout, paths), catalog,
-                               minimum, maximum)
+                               minimum, maximum, args.run_mode)
         if len(prompt.encode('utf-8')) > PROMPT_LIMIT:
             raise Refused('prompt_too_large', f'the prompt exceeds {PROMPT_LIMIT} bytes')
         sealed = tree_digest(staging)
@@ -521,8 +556,12 @@ def run(args, record):
                     raise Refused('setup_failed', f'cannot store the answer: {exc}') from None
                 checked, _, warnings = preflight.preflight_schema2(
                     plan, checkout, spec, plan_sha256=sha256(data), min_beads=args.min_beads,
-                    max_beads=args.max_beads, input_paths=[staging / 'spec.md', candidate],
+                    max_beads=args.max_beads, run_mode=args.run_mode,
+                    # In run mode preflight compares the spec's bytes itself.
+                    input_paths=[candidate] if args.run_mode else [staging / 'spec.md', candidate],
                 )
+                if args.run_mode:
+                    check_packet_text(checked)
             except Refused as exc:
                 attempt['outcome'] = exc.reason
                 raise
@@ -575,6 +614,8 @@ def main(argv=None):
                         help='container network; "none" only suits rehearsals with a fake CLI')
     parser.add_argument('--min-beads', type=int, help='minimum beads in a ready plan')
     parser.add_argument('--max-beads', type=int, help='maximum beads in a ready plan')
+    parser.add_argument('--run-mode', action='store_true',
+                        help='plan a stockroom factory run: what pilot-run prepare and the reviewer accept')
     args = parser.parse_args(argv)
     try:
         args.output.mkdir(mode=0o700)
