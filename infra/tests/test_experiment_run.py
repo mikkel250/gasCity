@@ -56,9 +56,6 @@ DOCKER = r'''
 import hashlib, json, os, sys
 from pathlib import Path
 from datetime import datetime, timezone
-sys.path.insert(0, os.environ['TESTS'])
-import test_benchmark_run as bench_tests
-gate = bench_tests.gate
 home = Path(os.environ['FAKE'])
 state = json.loads((home / 'state.json').read_text())
 args = sys.argv[1:]
@@ -78,6 +75,8 @@ def save():
     (home / 'state.json').write_text(json.dumps(state))
 
 def launch(name):
+    sys.path.insert(0, os.environ['TESTS'])
+    import test_benchmark_run as bench_tests  # Slow to import, and only a launch needs it.
     run = runs[name]
     approval = json.loads((Path(os.environ['BENCH']) / 'runs' / name / 'approval.json').read_text())
     task, told = approval['task'], approval['launch']
