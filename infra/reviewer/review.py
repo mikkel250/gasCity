@@ -89,7 +89,7 @@ def review_command(name, args, prompt_file):
     prompt = mount('type=bind', f'src={prompt_file}', 'dst=/packet/prompt.txt', 'readonly')
     if args.model == runner.HAIKU_MODEL:
         return [*isolation(name, create=True), '--mount', prompt, '--entrypoint', '/bin/sh',
-                '--env', runner.CLAUDE_LOGIN, args.image, '-c', 'exec "$@" "$(cat /packet/prompt.txt)"', '_',
+                *runner.CLAUDE_EFFORT, '--env', runner.CLAUDE_LOGIN, args.image, '-c', 'exec "$@" "$(cat /packet/prompt.txt)"', '_',
                 runner.CLAUDE, *runner.cli_arguments(args.model)]
     return [
         *isolation(name), '--mount', prompt,

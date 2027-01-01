@@ -36,6 +36,8 @@ HAIKU_MODEL = 'claude-haiku-5-5'
 HAIKU_PROFILE = 'haiku-pilot-v1'
 CLAUDE = '/opt/claude/claude'
 CLAUDE_LOGIN = 'CLAUDE_CODE_OAUTH_TOKEN'
+# The image sets low for its workers. Planning and review get more; the variable outranks any flag.
+CLAUDE_EFFORT = ('--env', 'CLAUDE_CODE_EFFORT_LEVEL=high')
 # The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
 # With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
 PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'luna-pilot-v1': LUNA_MODEL,
@@ -351,7 +353,7 @@ def container_command(name, image, network, arguments, staging=None, login_volum
                                          f'dst={CONTAINER_HOME}/{LOGIN_FILE}', 'readonly', 'volume-nocopy')]
         command += ['--workdir', CHECKOUT]
     if entrypoint == CLAUDE and '--version' not in arguments:
-        command += ['--env', CLAUDE_LOGIN]
+        command += [*CLAUDE_EFFORT, '--env', CLAUDE_LOGIN]  # the login stays last: haiku.create() reads the image after it
     return [*command, image, *arguments]
 
 
