@@ -28,6 +28,7 @@ else:
 
 HERE = Path(__file__).resolve().parent
 PROMPT_TEMPLATE = HERE / 'planner-prompt.txt'
+RUN_MODE_RULES = HERE / 'run-mode-rules.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
 LUNA_MODEL = 'gpt-6-luna-medium'
@@ -48,7 +49,7 @@ LOGIN_FILE = '.config/cursor/auth.json'
 CHECKOUT = '/planner/checkout'
 SPEC = '/planner/spec.md'
 SCHEMA = '/planner/plan-schema.json'
-# Linux passes at most 128 KiB in one argument; leave room for the retry notice.
+# Linux passes at most 128 KiB in one argument; leave room for correction history.
 PROMPT_LIMIT = 96 * 1024
 RETRY_ERROR_LIMIT = 4096
 STREAM_LIMIT = 8 * 1024 * 1024
@@ -210,12 +211,77 @@ def bead_rules(catalog, minimum, maximum):
     return '\n'.join(rules)
 
 
-def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maximum):
+def review_packet():
+    """The reviewer's packet builder. Import it only for --run-mode: the image's copy of this file has no reviewer."""
+    root = str(HERE.parents[1])
+    if root not in sys.path:
+        sys.path.append(root)
+    from infra.reviewer import packet
+    return packet
+
+
+def packet_beads_have_shape(plan):
+    """Only diagnose packet text after a preflight refusal if the packet fields can be read."""
+    try:
+        for bead in preflight.array(plan.get('beads'), 'beads'):
+            if not isinstance(bead, dict):
+                return False
+            for key in ('id', 'title'):
+                preflight.field_text(bead.get(key), key)
+            preflight.texts(bead.get('test_files'), 'test_files')
+            for file in preflight.array(bead.get('files'), 'files'):
+                preflight.shape(file, 'file', ('path', 'action'))
+                for key in file:
+                    preflight.field_text(file[key], key)
+            for criterion in preflight.array(bead.get('criteria'), 'criteria', minimum=1):
+                preflight.shape(criterion, 'criterion', ('id', 'requirements', 'given', 'expect'))
+                for key in ('id', 'given', 'expect'):
+                    preflight.field_text(criterion[key], key)
+                preflight.texts(criterion['requirements'], 'requirements', minimum=1)
+    except ValueError:
+        return False
+    return True
+
+
+def retry_error(text, limit=RETRY_ERROR_LIMIT, *, run_mode=False):
+    # The error can quote NUL or lone surrogates, which a prompt cannot carry.
+    sendable = UNSENDABLE.sub(lambda found: ascii(found[0])[1:-1], text)
+    if run_mode:
+        # Three errors fit in the command argument even when they quote multibyte text.
+        return sendable.encode('utf-8')[:limit].decode('utf-8', errors='ignore')
+    return sendable[:limit]
+
+
+def is_plan_fault(exc):
+    # A file name the file system refuses is the plan's fault. Other host errors aren't.
+    return not isinstance(exc, preflight.CheckUnavailable) and (
+        not isinstance(exc, OSError) or exc.errno == errno.ENAMETOOLONG)
+
+
+def packet_text_error(plan, *, limit=RETRY_ERROR_LIMIT):
+    """List all refused strings in the fields the review packet builder sends."""
+    packet = review_packet()
+    faults = []
+    for bead in plan['beads']:
+        view = {key: bead[key] for key in ('id', 'title', 'criteria', 'files', 'test_files')}
+        if reason := packet.check_plan_text(json.dumps({'beads': [view]}, indent=2, sort_keys=True)):
+            refused = [(node, fault) for node in packet.json_nodes(view)
+                       if isinstance(node, str) and (fault := packet.forbidden_content(node))]
+            for text, reason in refused or [('', reason)]:
+                faults.append(f'{bead["id"]}: the review packet builder refuses this plan text ({reason}): {text!r}')
+    if faults:
+        advice = ('\nWrite arguments as plain words, such as: arguments balance --nonzero. '
+                  'Write no JSON objects, JSON arrays or Go literals, and start no text or line with [ or {.')
+        return retry_error('\n'.join(faults), limit - len(advice), run_mode=True) + advice
+
+
+def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maximum, run_mode=False):
     rules = PROMPT_TEMPLATE.read_text(encoding='utf-8').rstrip('\n')
     rules = rules.replace('{BEAD_LIMITS}', bead_rules(catalog, minimum, maximum))
     rules = rules.replace('{SCHEMA}', PLAN_SCHEMA.read_text(encoding='utf-8').rstrip('\n'))
     return '\n'.join([
         rules, '',
+        *([RUN_MODE_RULES.read_text(encoding='utf-8')] if run_mode else []),
         'Schema notes:',
         '- A blocked plan has at least one question and no beads. A ready plan has no\n  questions.',
         '- "package" is a directory relative to the repository root, or "." for the root.',
@@ -470,7 +536,8 @@ def fill_plan(answer, spec_sha256, base_commit):
 
 
 def run(args, record):
-    spec = args.spec.read_bytes()
+    # Run mode reads the spec as `pilot-run prepare` does, with its size limit.
+    spec = preflight.read_spec(args.spec) if args.run_mode else args.spec.read_bytes()
     try:
         spec_text = spec.decode('utf-8')
     except UnicodeDecodeError:
@@ -479,30 +546,50 @@ def run(args, record):
     with tempfile.TemporaryDirectory(prefix='gascity-planner-') as temp:
         staging = Path(temp).resolve()
         checkout = staging / 'checkout'
+        if args.run_mode and b'\nparent ' in git(args.repo, 'cat-file', 'commit', args.base_commit).partition(b'\n\n')[0]:
+            raise Refused('invalid_base', 'pilot-run prepare takes only a base commit without a parent')
         paths = export_commit(args.repo, args.base_commit, checkout)
         # No answer can fix the spec, so check it before asking for one.
         try:
             catalog, _ = preflight.check_spec(spec, args.base_commit, checkout)
+            if args.run_mode:
+                if preflight.run_target(spec, args.base_commit, checkout) != preflight.STOCKROOM:
+                    raise ValueError('--run-mode plans only stockroom')
+                packet = review_packet()
+                try:
+                    packet.check_allowed(packet.SPEC_PATH, spec_text)
+                except packet.Refused as exc:
+                    raise ValueError(f'the review packet builder refuses the spec: {exc.reason}') from None
         except preflight.CheckUnavailable:
             raise  # A host fault, which main reports as setup_failed.
         except ValueError as exc:
             raise Refused('invalid_spec', str(exc)) from None
         minimum, maximum = preflight.bead_limits(catalog, args.min_beads, args.max_beads)
+        # Preflight would refuse every plan under wider limits, whatever the model answered.
+        if args.run_mode and maximum > preflight.bead_limits(False)[1]:
+            raise ValueError(f'--run-mode takes at most {preflight.bead_limits(False)[1]} beads')
         record['limits'] = {'min_beads': minimum, 'max_beads': maximum}
         for name, data in (('spec.md', spec), ('plan-schema.json', PLAN_SCHEMA.read_bytes())):
             (staging / name).write_bytes(data)
             (staging / name).chmod(0o644)
         prompt = render_prompt(spec_text, args.base_commit, paths, go_declarations(checkout, paths), catalog,
-                               minimum, maximum)
+                               minimum, maximum, args.run_mode)
         if len(prompt.encode('utf-8')) > PROMPT_LIMIT:
             raise Refused('prompt_too_large', f'the prompt exceeds {PROMPT_LIMIT} bytes')
         sealed = tree_digest(staging)
         record['profile'], model = planner_profile(args.image, args.output)
         record['requested_model'] = model
         record['cli_version'] = cli_version(args.image, args.output)
-        error = None
-        for number in (1, 2):
-            text = prompt if error is None else f'{prompt}\n{RETRY_NOTICE}\n{error}\n{RETRY_REQUEST}\n'
+        errors = []
+        max_calls = 4 if args.run_mode else 2
+        for number in range(1, max_calls + 1):
+            text = prompt
+            if errors and args.run_mode:
+                history = '\n'.join(f'Attempt {i}: {error}' for i, error in enumerate(errors, 1))
+                text += (f'\nThe plan checks refused these answers, in order:\n{history}\n'
+                         f'Fix every error and keep all earlier fixes.\n{RETRY_REQUEST}\n')
+            elif errors:
+                text += f'\n{RETRY_NOTICE}\n{errors[-1]}\n{RETRY_REQUEST}\n'
             attempt = {'attempt': number, 'prompt_sha256': sha256(text.encode('utf-8')), 'outcome': None}
             record['attempts'].append(attempt)
             (args.output / f'attempt-{number}.prompt.txt').write_text(text, encoding='utf-8')
@@ -519,21 +606,31 @@ def run(args, record):
                     candidate.write_bytes(data)
                 except OSError as exc:
                     raise Refused('setup_failed', f'cannot store the answer: {exc}') from None
-                checked, _, warnings = preflight.preflight_schema2(
-                    plan, checkout, spec, plan_sha256=sha256(data), min_beads=args.min_beads,
-                    max_beads=args.max_beads, input_paths=[staging / 'spec.md', candidate],
-                )
+                try:
+                    checked, _, warnings = preflight.preflight_schema2(
+                        plan, checkout, spec, plan_sha256=sha256(data), min_beads=args.min_beads,
+                        max_beads=args.max_beads, run_mode=args.run_mode,
+                        # In run mode preflight compares the spec's bytes itself.
+                        input_paths=[candidate] if args.run_mode else [staging / 'spec.md', candidate],
+                    )
+                except (ValueError, OSError, RecursionError) as exc:
+                    if args.run_mode and is_plan_fault(exc) and packet_beads_have_shape(plan):
+                        # Leave room for both diagnostics when preflight has much to report.
+                        detail = retry_error(str(exc), RETRY_ERROR_LIMIT // 2, run_mode=True)
+                        if fault := packet_text_error(plan, limit=RETRY_ERROR_LIMIT - len(detail.encode('utf-8')) - 1):
+                            raise ValueError(f'{detail}\n{fault}') from None
+                    raise
+                if args.run_mode and (fault := packet_text_error(checked)):
+                    raise ValueError(fault)
             except Refused as exc:
                 attempt['outcome'] = exc.reason
                 raise
             except (OSError, ValueError, RecursionError) as exc:
-                # A file name the file system refuses is the plan's fault. Any other host error is not.
-                if isinstance(exc, preflight.CheckUnavailable) or (
-                        isinstance(exc, OSError) and exc.errno != errno.ENAMETOOLONG):
+                if not is_plan_fault(exc):
                     attempt['outcome'] = 'setup_failed'
                     raise
-                # The error can quote the answer. Escape what a prompt cannot carry: NUL and lone surrogates.
-                error = UNSENDABLE.sub(lambda found: ascii(found[0])[1:-1], str(exc))[:RETRY_ERROR_LIMIT]
+                error = retry_error(str(exc), run_mode=args.run_mode)
+                errors.append(error)
                 attempt.update(outcome='invalid_plan', error=error)
                 continue
             # From here the run completes: a stop signal can no longer refuse a plan that is being kept.
@@ -542,7 +639,8 @@ def run(args, record):
             (args.output / 'plan.json').write_bytes(data)
             record.update(outcome=checked['status'], plan='plan.json', plan_sha256=sha256(data), warnings=warnings)
             return
-        raise Refused('invalid_plan', f'two answers failed the plan check; the last error was: {error}')
+        count = 'four' if args.run_mode else 'two'
+        raise Refused('invalid_plan', f'{count} answers failed the plan check; the last error was: {errors[-1]}')
 
 
 def pattern(regex, description):
@@ -575,6 +673,8 @@ def main(argv=None):
                         help='container network; "none" only suits rehearsals with a fake CLI')
     parser.add_argument('--min-beads', type=int, help='minimum beads in a ready plan')
     parser.add_argument('--max-beads', type=int, help='maximum beads in a ready plan')
+    parser.add_argument('--run-mode', action='store_true',
+                        help='plan a stockroom factory run: what pilot-run prepare and the reviewer accept')
     args = parser.parse_args(argv)
     try:
         args.output.mkdir(mode=0o700)
