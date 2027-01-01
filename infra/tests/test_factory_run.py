@@ -84,7 +84,7 @@ def fake_command():
 
         if args[0] == 'cursor-agent':
             assert args[1:] == ['usage', '--json']
-            paid = mode == 'paid' or (mode == 'paid-launch' and args[0] == 'exec')
+            paid = mode == 'paid' or (mode == 'paid-launch' and running.exists())
             return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
         if args[0] == 'bash':
             assert args[1].endswith('/volume-snapshot.sh') and not running.exists()
