@@ -1,0 +1,219 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "balance",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--short",
+    "6"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 40 35 5\nCD-456 W1 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "balance-limit",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--short",
+    "5"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "CD-456 W1 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "balance-filters",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "AB-123",
+    "--short",
+    "7",
+    "--wh",
+    "W2"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W2 6 0 6\n",
+   "stderr": ""
+  },
+  {
+   "id": "check-none",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "3"
+   ],
+   "stdin": "",
+   "exit": 0,
+   "stdout": "applied=0 diagnostics=0 short=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "check-all",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "9223372036854775807"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "applied=5 diagnostics=0 short=3\n",
+   "stderr": ""
+  },
+  {
+   "id": "check-zero-stock",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "applied=5 diagnostics=0 short=1\n",
+   "stderr": ""
+  },
+  {
+   "id": "check-held",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "6"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "applied=5 diagnostics=0 short=2\n",
+   "stderr": ""
+  },
+  {
+   "id": "zero",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "0"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad quantity \"0\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "no-value",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--short"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --short needs a quantity\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "repeat",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "1",
+    "--short",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--short\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "other-argument",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "now"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: check takes no arguments\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "diagnostics",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "check",
+    "--short",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\noops\n",
+   "exit": 1,
+   "stdout": "applied=5 diagnostics=1 short=1\n",
+   "stderr": "line 6: expected at least 5 fields\n"
+  },
+  {
+   "id": "without",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "applied=5 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "other-command",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--short",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 6 W2\n2026-03-01T08:30:00Z RECV CD-456 10 W1\n2026-03-01T09:00:00Z SHIP CD-456 10 W1\n2026-03-01T10:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad term \"--short\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  }
+ ]
+}

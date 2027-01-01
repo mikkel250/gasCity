@@ -31,7 +31,7 @@ import bench  # noqa: E402  the benchmark oracle, which runs and judges every ca
 from catalog import IMAGE  # noqa: E402  the pinned Go image the oracle uses
 from preflight import spec_requirements  # noqa: E402  specs follow the form the planner checks
 
-PROTECTED = ('suite.json', 'reference.patch', 'seed.patch', 'wrong')
+PROTECTED = ('suite.json', 'reference.patch', 'seed.patch', 'wrong', 'answer-key')
 ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 SHA256 = re.compile(r'[0-9a-f]{64}')
 SPEC_CONFLICT = 'spec-conflict'

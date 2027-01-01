@@ -1,0 +1,151 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "move",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W2 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 4 0 4\nAB-123 W2 10 6 4\n",
+   "stderr": ""
+  },
+  {
+   "id": "new-place",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W3 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 4 0 4\nAB-123 W2 4 0 4\nAB-123 W3 6 6 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "then-release",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W2 id=h1\n2026-03-01T10:00:03Z RELEASE AB-123 1 W1 id=h1\n2026-03-01T10:00:04Z RELEASE AB-123 6 W2 id=h1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 4 0 4\nAB-123 W2 10 0 10\n",
+   "stderr": "line 5: hold \"h1\" is for AB-123 at W2\n"
+  },
+  {
+   "id": "move-twice",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W2 id=h1\n2026-03-01T10:00:03Z MOVE AB-123 6 W2>W1 id=h1\n2026-03-01T10:00:04Z HOLD AB-123 1 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "applied=5 diagnostics=1\n",
+   "stderr": "line 6: hold \"h1\" already open (line 3)\n"
+  },
+  {
+   "id": "checks",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W2 id=h2\n2026-03-01T10:00:02Z MOVE AB-123 6 W2>W1 id=h1\n2026-03-01T10:00:02Z MOVE CD-456 7 W1>W2 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 7 W1>W2 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 5 W1>W2 id=h1\n",
+   "exit": 1,
+   "stdout": "applied=3 diagnostics=5\n",
+   "stderr": "line 4: unknown hold \"h2\"\nline 5: hold \"h1\" is for AB-123 at W1\nline 6: hold \"h1\" is for AB-123 at W1\nline 7: hold \"h1\" has 6 left, not 7\nline 8: hold \"h1\" has 6 left, not 5\n"
+  },
+  {
+   "id": "overflow",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W5\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W5 id=h1\n",
+   "exit": 1,
+   "stdout": "applied=3 diagnostics=1\n",
+   "stderr": "line 4: on-hand overflow for AB-123 at W5\n"
+  },
+  {
+   "id": "overflow-balance",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W5\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W5 id=h1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 6 4\nAB-123 W5 9223372036854775807 0 9223372036854775807\n",
+   "stderr": "line 4: on-hand overflow for AB-123 at W5\n"
+  },
+  {
+   "id": "failed-then-release",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--wh",
+    "W1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W5\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W5 id=h1\n2026-03-01T10:00:03Z RELEASE AB-123 6 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 10 0 10\n",
+   "stderr": "line 4: on-hand overflow for AB-123 at W5\n"
+  },
+  {
+   "id": "history",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W2 id=h1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +10 10 0\n2026-03-01T10:00:00Z RECV W2 +4 4 0\n2026-03-01T10:00:01Z HOLD W1 0 10 6\n2026-03-01T10:00:02Z MOVE W1 -6 4 0\n2026-03-01T10:00:02Z MOVE W2 +6 10 6\n",
+   "stderr": ""
+  },
+  {
+   "id": "report",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 6 W1>W2 id=h1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=14 shipped=0 adjusted=0 moved=6\n",
+   "stderr": ""
+  },
+  {
+   "id": "without-id",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 10 W1\n2026-03-01T10:00:00Z RECV AB-123 4 W2\n2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1\n2026-03-01T10:00:02Z MOVE AB-123 5 W1>W2\n2026-03-01T10:00:02Z MOVE AB-123 4 W1>W2\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 6 6 0\nAB-123 W2 8 0 8\n",
+   "stderr": "line 4: insufficient stock: AB-123 at W1 has 4 available, need 5\n"
+  }
+ ]
+}

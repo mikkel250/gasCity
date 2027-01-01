@@ -1,0 +1,148 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..08fa8b30404950c62d157585868bdcc70d279bebbcf18c0fb74d1d96f7d8718b 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -11,11 +11,15 @@ import (
+ // commandNames is the list the help command prints.
+ var commandNames = []string{"check", "balance", "history", "find", "report", "help"}
+ 
++// maxTop is the largest count that balance --top takes.
++const maxTop = 1000
++
+ // command is a parsed command line.
+ type command struct {
+ 	name      string
+ 	sku       string      // history; optional filter for balance
+ 	warehouse string      // optional filter for balance
++	top       int         // balance: most rows to print, 0 for all
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
+@@ -95,6 +99,16 @@ func parseBalance(cmd *command, args []string) error {
+ 				return fmt.Errorf("bad warehouse %q", value)
+ 			}
+ 			cmd.warehouse = value
++		case "--top":
++			value, err := seen.value(args, &i, "a count")
++			if err != nil {
++				return err
++			}
++			n, ok := event.ParseCount(value)
++			if !ok || n > maxTop {
++				return fmt.Errorf("bad count %q", value)
++			}
++			cmd.top = int(n)
+ 		default:
+ 			return fmt.Errorf("unknown argument %q", args[i])
+ 		}
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..e90386e49b2bf330c1b1af4aff3edf52333be78cf1eca399af62f4ea3b8146f7 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -5,6 +5,7 @@ import (
+ 	"bufio"
+ 	"fmt"
+ 	"io"
++	"sort"
+ 	"strings"
+ 
+ 	"example.invalid/gascity/stockroom/internal/ledger"
+@@ -66,7 +67,11 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	case "check":
+ 		render.Check(out, len(log.ledger.Applied()), log.diagnostics())
+ 	case "balance":
+-		render.Balance(out, filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse))
++		rows := filterRows(log.ledger.Positions(), cmd.sku, cmd.warehouse)
++		if cmd.top > 0 {
++			rows = topRows(rows, cmd.top)
++		}
++		render.Balance(out, rows)
+ 	case "history":
+ 		entries := query.History(log.ledger.Journal(), cmd.sku)
+ 		if len(entries) == 0 {
+@@ -94,6 +99,18 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 	return status
+ }
+ 
++// topRows returns the n rows with the most available stock, most first. The
++// rows come sorted by SKU and warehouse, and rows that tie stay in that order.
++func topRows(rows []ledger.Row, n int) []ledger.Row {
++	sort.Slice(rows, func(i, j int) bool {
++		return rows[i].Available() > rows[j].Available()
++	})
++	if len(rows) > n {
++		rows = rows[:n]
++	}
++	return rows
++}
++
+ // filterRows keeps the rows that match each filter that is set.
+ func filterRows(rows []ledger.Row, sku, warehouse string) []ledger.Row {
+ 	if sku == "" && warehouse == "" {
+diff --git a/internal/cli/top_test.go b/internal/cli/top_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..5f8fa575874297c2665b6b55c9aae7299c54d95d113cf6827822e288ace7a051
+--- /dev/null
++++ b/internal/cli/top_test.go
+@@ -0,0 +1,61 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const topLog = `2026-03-01T08:00:00Z RECV AB-123 40 W1
++2026-03-01T08:00:00Z RECV AB-123 12 W2
++2026-03-01T08:05:00Z RECV CD-456 30 W1
++2026-03-01T08:05:00Z RECV CD-456 12 W3
++2026-03-01T08:10:00Z RECV EF-789 12 W1
++2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1
++`
++
++func TestBalanceTop(t *testing.T) {
++	tests := []struct {
++		args string
++		want string
++	}{
++		{"balance --top 1", "CD-456 W1 30 0 30\n"},
++		// Three positions have 12 available: they stay in SKU and warehouse order.
++		{"balance --top 3", "CD-456 W1 30 0 30\nAB-123 W2 12 0 12\nCD-456 W3 12 0 12\n"},
++		{"balance --top 1000", "CD-456 W1 30 0 30\nAB-123 W2 12 0 12\nCD-456 W3 12 0 12\n" +
++			"EF-789 W1 12 0 12\nAB-123 W1 40 35 5\n"},
++		{"balance --top 1 --wh W3", "CD-456 W3 12 0 12\n"},
++		{"balance --sku AB-123 --top 1", "AB-123 W2 12 0 12\n"},
++		{"balance --sku ZZ-999 --top 5", ""},
++	}
++	for _, tt := range tests {
++		stdout, stderr, status := run(topLog, strings.Fields(tt.args)...)
++		if stdout != tt.want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", tt.args, status, stderr, stdout, tt.want)
++		}
++	}
++}
++
++func TestBalanceTopKeepsDiagnostics(t *testing.T) {
++	stdout, stderr, status := run(topLog+"oops\n", "balance", "--top", "1")
++	if stdout != "CD-456 W1 30 0 30\n" || stderr != "line 7: expected at least 5 fields\n" || status != 1 {
++		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++}
++
++func TestBalanceTopUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"balance --top":               "--top needs a count",
++		"balance --top 0":             `bad count "0"`,
++		"balance --top 007":           `bad count "007"`,
++		"balance --top -3":            `bad count "-3"`,
++		"balance --top 1001":          `bad count "1001"`,
++		"balance --top 2 --top 2":     `duplicate flag "--top"`,
++		"history AB-123 --top 2":      "history needs one SKU",
++		"report --format csv --top 2": `unknown argument "--top"`,
++	} {
++		stdout, stderr, status := run(topLog, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}

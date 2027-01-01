@@ -1,0 +1,192 @@
+diff --git a/internal/cli/move_held_test.go b/internal/cli/move_held_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..6f100d444b3630ba8cec4531b8202f1d94bf8a93ceef74a05984b600ef361750
+--- /dev/null
++++ b/internal/cli/move_held_test.go
+@@ -0,0 +1,22 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestMoveOfAHold(t *testing.T) {
++	const line = "2026-03-02T09:30:00Z MOVE AB-123 5 W2>W3 id=h1"
++	log := strings.Replace(sample, "2026-03-02T10:00:00Z", line+"\n2026-03-02T10:00:00Z", 1)
++	for args, want := range map[string]string{
++		"balance --sku AB-123": "AB-123 W1 25 0 25\nAB-123 W2 10 0 10\nAB-123 W3 5 5 0\n",
++		"find id=h1 kind=MOVE": "6: " + line + "\n",
++		"find --count id=h1":   "2\n",
++		"check":                "applied=6 diagnostics=0\n",
++	} {
++		stdout, stderr, status := run(log, strings.Fields(args)...)
++		if stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", args, status, stderr, stdout, want)
++		}
++	}
++}
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index a1e51e1785a9325883ba04978a39dfbe542485412a0285820798394caaf0d363..481efca558e72be501d48c5a332316ad1b3b8cec9b83690368f83b528523c060 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -18,7 +18,7 @@ const StampLayout = "2006-01-02T15:04:05Z"
+ var attrKinds = map[string][]Kind{
+ 	"ref":  nil,
+ 	"note": nil,
+-	"id":   {Hold, Release},
++	"id":   {Hold, Release, Move},
+ }
+ 
+ // requiredAttrs lists the attributes a kind must carry.
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index c86cc4b2ef28efc263832fe0d65768e80f0270a7f3a4131a0b7cbd31a58f2a3d..9a2abeac57f9e2bd2624562cef693df22d4fd49a798575c24c9495b70fb4724c 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -85,7 +85,11 @@ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
+ 			diag = l.remove(ev, -ev.Qty)
+ 		}
+ 	case event.Move:
+-		diag = l.move(ev)
++		if id, held := ev.Attr("id"); held {
++			diag = l.moveHeld(ev, id)
++		} else {
++			diag = l.move(ev)
++		}
+ 	case event.Hold:
+ 		diag = l.hold(ev)
+ 	case event.Release:
+@@ -164,6 +168,42 @@ func (l *Ledger) move(ev event.Event) *event.Diagnostic {
+ 	return nil
+ }
+ 
++// openHold returns the open hold with the given id, if it is for the SKU and
++// warehouse of the event.
++func (l *Ledger) openHold(ev event.Event, id string) (*hold, *event.Diagnostic) {
++	open := l.holds[id]
++	if open == nil {
++		return nil, event.Diagf(ev.Line, "unknown hold %q", id)
++	}
++	if (open.key != Key{SKU: ev.SKU, Warehouse: ev.Warehouse}) {
++		return nil, event.Diagf(ev.Line, "hold %q is for %s at %s", id, open.key.SKU, open.key.Warehouse)
++	}
++	return open, nil
++}
++
++// moveHeld moves all the stock of an open hold, which stays held at the
++// destination under the same id.
++func (l *Ledger) moveHeld(ev event.Event, id string) *event.Diagnostic {
++	open, diag := l.openHold(ev, id)
++	if diag != nil {
++		return diag
++	}
++	if ev.Qty != open.remaining {
++		return event.Diagf(ev.Line, "hold %q has %d left, not %d", id, open.remaining, ev.Qty)
++	}
++	// The held stock goes first, so that move finds it available at the source
++	// and records the held stock of both positions after the event.
++	source, dest := l.position(ev.SKU, ev.Warehouse), l.position(ev.SKU, ev.Dest)
++	source.Held -= ev.Qty
++	dest.Held += ev.Qty
++	if diag := l.move(ev); diag != nil {
++		source.Held += ev.Qty
++		return diag
++	}
++	open.key.Warehouse = ev.Dest
++	return nil
++}
++
+ func (l *Ledger) hold(ev event.Event) *event.Diagnostic {
+ 	id, _ := ev.Attr("id")
+ 	if open := l.holds[id]; open != nil {
+@@ -180,12 +220,9 @@ func (l *Ledger) hold(ev event.Event) *event.Diagnostic {
+ 
+ func (l *Ledger) release(ev event.Event) *event.Diagnostic {
+ 	id, _ := ev.Attr("id")
+-	open := l.holds[id]
+-	if open == nil {
+-		return event.Diagf(ev.Line, "unknown hold %q", id)
+-	}
+-	if (open.key != Key{SKU: ev.SKU, Warehouse: ev.Warehouse}) {
+-		return event.Diagf(ev.Line, "hold %q is for %s at %s", id, open.key.SKU, open.key.Warehouse)
++	open, diag := l.openHold(ev, id)
++	if diag != nil {
++		return diag
+ 	}
+ 	if ev.Qty > open.remaining {
+ 		return event.Diagf(ev.Line, "hold %q has only %d left", id, open.remaining)
+diff --git a/internal/ledger/move_held_test.go b/internal/ledger/move_held_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..e1ee2aa21db5c8cf143da7741a0d3eb255db9c20705cf094a805eae63bf76c29
+--- /dev/null
++++ b/internal/ledger/move_held_test.go
+@@ -0,0 +1,69 @@
++package ledger
++
++import (
++	"reflect"
++	"testing"
++
++	"example.invalid/gascity/stockroom/internal/event"
++)
++
++const heldLog = `2026-03-01T10:00:00Z RECV AB-123 10 W1
++2026-03-01T10:00:00Z RECV AB-123 4 W2
++2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W5
++2026-03-01T10:00:01Z HOLD AB-123 6 W1 id=h1
++2026-03-01T10:00:02Z RELEASE AB-123 1 W1 id=h1
++`
++
++func TestMoveHeldStock(t *testing.T) {
++	l, diags := apply(t, heldLog+`2026-03-01T10:00:03Z MOVE AB-123 5 W1>W2 id=h1 ref=tr-4
++2026-03-01T10:00:04Z RELEASE AB-123 2 W2 id=h1
++`)
++	if diags != nil {
++		t.Fatalf("diagnostics = %v", diags)
++	}
++	want := []Row{row("AB-123", "W1", 5, 0), row("AB-123", "W2", 9, 3), row("AB-123", "W5", 9223372036854775807, 0)}
++	if got := l.Positions(); !reflect.DeepEqual(got, want) {
++		t.Errorf("positions = %v, want %v", got, want)
++	}
++	const stamp = "2026-03-01T10:00:03Z"
++	entries := []Entry{
++		{Line: 6, Stamp: stamp, Kind: event.Move, SKU: "AB-123", Warehouse: "W1", Change: -5, OnHand: 5},
++		{Line: 6, Stamp: stamp, Kind: event.Move, SKU: "AB-123", Warehouse: "W2", Change: 5, OnHand: 9, Held: 5},
++	}
++	if got := l.Journal()[5:7]; !reflect.DeepEqual(got, entries) {
++		t.Errorf("journal = %+v, want %+v", got, entries)
++	}
++}
++
++func TestMoveHeldStockDiagnostics(t *testing.T) {
++	for line, want := range map[string]string{
++		"MOVE AB-123 5 W1>W2 id=h2": `line 6: unknown hold "h2"`,
++		"MOVE AB-123 5 W2>W1 id=h1": `line 6: hold "h1" is for AB-123 at W1`,
++		"MOVE CD-456 5 W1>W2 id=h1": `line 6: hold "h1" is for AB-123 at W1`,
++		"MOVE AB-123 4 W1>W2 id=h1": `line 6: hold "h1" has 5 left, not 4`,
++		"MOVE AB-123 6 W1>W2 id=h1": `line 6: hold "h1" has 5 left, not 6`,
++		"MOVE AB-123 5 W1>W5 id=h1": "line 6: on-hand overflow for AB-123 at W5",
++		"MOVE AB-123 6 W1>W2":       "line 6: insufficient stock: AB-123 at W1 has 5 available, need 6",
++	} {
++		// The hold is still open at W1 after a line that is not applied.
++		l, diags := apply(t, heldLog+"2026-03-01T10:00:03Z "+line+"\n2026-03-01T10:00:04Z RELEASE AB-123 5 W1 id=h1\n")
++		if !reflect.DeepEqual(diags, []string{want}) {
++			t.Errorf("%s: diagnostics = %q, want %q", line, diags, want)
++		}
++		if got := l.Positions()[0]; got != row("AB-123", "W1", 10, 0) {
++			t.Errorf("%s: position = %v, want 10 on hand and none held", line, got)
++		}
++	}
++}
++
++func TestMovedHoldStaysOpen(t *testing.T) {
++	_, diags := apply(t, heldLog+`2026-03-01T10:00:03Z MOVE AB-123 5 W1>W2 id=h1
++2026-03-01T10:00:04Z HOLD AB-123 1 W1 id=h1
++2026-03-01T10:00:05Z RELEASE AB-123 1 W1 id=h1
++2026-03-01T10:00:06Z RELEASE AB-123 5 W2 id=h1
++`)
++	want := []string{`line 7: hold "h1" already open (line 4)`, `line 8: hold "h1" is for AB-123 at W2`}
++	if !reflect.DeepEqual(diags, want) {
++		t.Errorf("diagnostics = %q, want %q", diags, want)
++	}
++}

@@ -4,7 +4,7 @@ The dev set of the Phase 2 benchmark: a small Go program, `stockroom`, and ten t
 [`docs/plans/frontier/phase-2-design.md`](../docs/plans/frontier/phase-2-design.md), sections 2.1 to 2.3.
 
 A factory worker may receive only the seeded repository, `spec.md` and the approved plan. `suite.json`,
-`reference.patch`, `seed.patch`, `wrong/` and `task.json` stay on the host.
+`reference.patch`, `seed.patch`, `wrong/` and `task.json` stay on the host, and so does a review package's `answer-key/`.
 `infra/tests/test_benchmark_isolation.py` checks Dockerfiles, Compose contexts and ignore files in the checkout,
 including untracked build files. It does not inspect scripts that assemble build contexts.
 
@@ -21,6 +21,7 @@ benchmark/
     reference.patch  a known-correct solution
     wrong/*.patch    at least three plausible wrong solutions
     plan.json        the frozen, preflight-approved plan (not for D10, whose right answer is a blocked plan)
+  review-dev/        changes with and without a planted defect, for developing the reviewer; see its README.md
   sandbox/caserun.go builds and tests a tree inside the admission sandbox
   admit.py           the admission script
   test_admit.py      tests of the script and static checks of the packages

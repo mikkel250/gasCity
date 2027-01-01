@@ -1,0 +1,126 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "1d25d3b0c0284c79d4d7ac81ee2550c50c7630090c4e27935b07e883d319468b",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The matches are cut after the query has run."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "find --last keeps the last matches",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/query/find.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/last_test.go",
+        "internal/cli/last_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "the sample log of cli_test.go; find --last with 1, 2, 3 and 1000000 and the query sku=AB-123",
+          "expect": "the last one, the last two, and all three matches for the other two, in log order"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the same log; find --last 2 --count sku=AB-123 and find --count --last 9 sku=AB-123",
+          "expect": "2 and 3"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "find --last, and --last with 0, 1000001 and kind=RECV; find --last 2 --last 3 kind=RECV",
+          "expect": "status 2 with --last needs a count, bad count with the value quoted, and duplicate flag \"--last\""
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4"
+          ],
+          "given": "find kind=RECV --last 2 and find --count --count kind=RECV",
+          "expect": "status 2 with query: bad term \"--last\" and query: bad term \"--count\""
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R5"
+          ],
+          "given": "report --format text --last 2",
+          "expect": "status 2 with unknown argument \"--last\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestFindLast"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "parseFind"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand"
+          ]
+        },
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "Find"
+          ]
+        },
+        {
+          "path": "internal/query/query_test.go",
+          "symbols": [
+            "sampleLedger"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "find prints matches in log order"
+      ],
+      "traps": []
+    }
+  ]
+}

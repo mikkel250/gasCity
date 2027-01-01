@@ -1,0 +1,182 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "equal",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "day=2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "2: 2026-03-01T00:00:00Z SHIP AB-123 1 W1\n3: 2026-03-01T23:59:59Z SHIP AB-123 2 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "before",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "day<2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "until",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "day<=2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "3\n",
+   "stderr": ""
+  },
+  {
+   "id": "after",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "day>2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "4: 2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "since",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "day>=2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "3\n",
+   "stderr": ""
+  },
+  {
+   "id": "years",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "day>0999-12-31"
+   ],
+   "stdin": "0999-12-31T10:00:00Z RECV AB-123 1 W1\n1000-01-01T00:00:00Z RECV AB-123 1 W1\n9999-12-31T23:59:59Z RECV AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "2\n",
+   "stderr": ""
+  },
+  {
+   "id": "not-a-date",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "day=2026-02-29"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad date \"2026-02-29\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "short-form",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "find",
+    "day=2026-3-1"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad date \"2026-3-1\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "contains",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "find",
+    "day~2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: operator \"~\" not allowed for day\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "combined",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "find",
+    "day>=2026-03-01",
+    "kind=SHIP",
+    "day<=2026-03-02",
+    "qty>1"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "3: 2026-03-01T23:59:59Z SHIP AB-123 2 W1\n",
+   "stderr": ""
+  },
+  {
+   "id": "unchanged",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "--count",
+    "sku=AB-123",
+    "qty<0"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 0,
+   "stdout": "1\n",
+   "stderr": ""
+  },
+  {
+   "id": "unchanged-error",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "qty=2026-03-01"
+   ],
+   "stdin": "2026-02-28T23:59:59Z RECV AB-123 40 W1\n2026-03-01T00:00:00Z SHIP AB-123 1 W1\n2026-03-01T23:59:59Z SHIP AB-123 2 W1\n2026-03-02T00:00:00Z ADJUST AB-123 -3 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: query: bad number \"2026-03-01\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  }
+ ]
+}

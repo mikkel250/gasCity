@@ -1,0 +1,13 @@
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 7e7f732165205284ee1cd3c6a03dd5ce5ae72766b6b04ca6d2189c67946d100f..70d18dbae3d1b5db544b86508077d2f63bdf7348b0fd3536a681f86f66184d91 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -209,7 +209,7 @@ func (l *Ledger) count(ev event.Event) *event.Diagnostic {
+ 	case change > 0:
+ 		return l.receive(ev, change)
+ 	case change < 0:
+-		l.remove(ev, -change)
++		return l.remove(ev, -change)
+ 	default:
+ 		l.record(ev, ev.Warehouse, 0)
+ 	}

@@ -1,0 +1,117 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "1522569818dab5f57714f95a88474f8838f2771e19ad4fdbe539b2fc903a9c3b",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The rows are cut in the command line package, after the filters."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "balance --top prints the positions with the most available stock",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/top_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "positions with 30, 12 and 5 available, one of them with held stock; balance --top 1 and balance --top 1000",
+          "expect": "the one with 30, and all of them from the most available to the least"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "three positions with 12 available in different SKUs and warehouses, and one with 30; balance --top 3",
+          "expect": "the one with 30, then the first two of the others by SKU and warehouse"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the same log; balance --top 1 --wh W3 and balance --sku AB-123 --top 1",
+          "expect": "the largest position at W3, and the largest of AB-123"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4"
+          ],
+          "given": "balance with --top, --top 0, --top 007, --top -3, --top 1001 and --top 2 --top 2",
+          "expect": "status 2 with --top needs a count, bad count with the value quoted, and duplicate flag \"--top\""
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R5"
+          ],
+          "given": "the same log with the line oops at the end, balance --top 1; history AB-123 --top 2",
+          "expect": "the diagnostic and status 1; then status 2 with history needs one SKU"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestBalanceTop"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "parseBalance"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand",
+            "filterRows"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Row",
+            "Ledger.Positions"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "balance without --top stays sorted by SKU and then warehouse"
+      ],
+      "traps": []
+    }
+  ]
+}

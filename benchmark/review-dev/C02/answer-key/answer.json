@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C02",
+ "kind": "defect",
+ "category": "unstable-order",
+ "requirement": "R2",
+ "proof": "equal-stock-long",
+ "planted": [
+  {
+   "path": "internal/cli/cli.go",
+   "first": 105,
+   "last": 105
+  }
+ ]
+}
