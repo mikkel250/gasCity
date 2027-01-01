@@ -1546,12 +1546,12 @@ time.sleep(60)
         run, batch = self.batch.RUN, self.batch
         rows = []
         for stage, role, files, rule in (
-            ('red', 'test-author', [batch.D1_TEST], 'use the package name of the directory your file goes in'),
-            ('green', 'implementer', batch.D1_CODE, '`may_edit` lists the only files you may change or create'),
+            ('red', 'test-author', ['internal/cli/nonzero_test.go'], 'use the package name of the directory your file goes in'),
+            ('green', 'implementer', ['internal/cli/args.go', 'internal/cli/cli.go'], '`may_edit` lists the only files you may change or create'),
         ):
             rows.append({'key': f'B1/{stage}/1', 'prompt': rule, 'context': '', 'title': stage, 'shown': '',
                          'description': f'Read {run}/packs/B1.{role}.json. Work only in {run}/B1/{stage}.',
-                         'pack': {'role': role, 'may_edit': list(files)}})
+                         'pack': {'bead_id': 'B1', 'role': role, 'may_edit': list(files)}})
         rehearsal = self.rehearsal()
         rehearsal.x = lambda *_args: 'package cli\n'
         rehearsal.worker = lambda event: rows
@@ -1561,6 +1561,148 @@ time.sleep(60)
             rehearsal.worker = lambda event, row=row: [rows[0], row]
             with self.subTest(label), self.assertRaisesRegex(batch.Failure, 'was told of Catalog'):
                 rehearsal.stockroom_received('base')
+        for label, row, reason in (
+            ('another bead', {**rows[1], 'pack': {**rows[1]['pack'], 'bead_id': 'B2'}}, 'the pack of the implementer of B1'),
+            ('another file', {**rows[1], 'pack': {**rows[1]['pack'], 'may_edit': ['main.go']}}, 'the pack of the implementer of B1'),
+            ('an unknown step', {**rows[1], 'key': 'B2/green/1'}, 'not one worker of each role and bead'),
+        ):
+            rehearsal.worker = lambda event, row=row: [rows[0], row]
+            with self.subTest(label), self.assertRaisesRegex(batch.Failure, reason):
+                rehearsal.stockroom_received('base')
+        rehearsal.worker, rehearsal.x = lambda event: rows, lambda *_args: 'package main\n'
+        with self.assertRaisesRegex(batch.Failure, 'is not in package cli'):
+            rehearsal.stockroom_received('base')
+
+    def test_each_task_gets_its_own_solutions(self):
+        self.batch.stockroom_solutions(self.temp / 'stockroom')
+        names = {path.relative_to(self.temp / 'stockroom').as_posix() for path in (self.temp / 'stockroom').glob('*/*/*')}
+        both = {f'{task}/{bead}/{stage}' for task, beads in (('D1', 1), ('D7', 3), ('D8', 4))
+                for bead in (f'B{number}' for number in range(1, beads + 1)) for stage in ('red', 'green')}
+        faults = {f"{expected.get('task', 'D1')}/{key.rpartition('/')[0].partition('/')[0]}/{action.removeprefix('solution:')}"
+                  for expected in self.batch.STOCKROOM_CASES.values() for key, action in expected['script'].items()
+                  if action.startswith('solution:')}
+        self.assertEqual(names, both | faults)
+        ledger = 'internal/ledger/ledger.go'
+        good, bad = ((self.temp / 'stockroom/D8/B3' / name / ledger).read_text() for name in ('green', 'green-commit-says-nothing'))
+        self.assertIn('\treturn l.Abort(line)\n', bad)
+        self.assertNotIn('return l.Abort(line)', good)
+
+    def test_the_pack_check_refuses_a_pack_of_another_commit_or_interface(self):
+        """Real packs of D7's reference chain, rendered as a launch renders them. Then one fault in each."""
+        chain = load(ROOT / 'infra/tests/test_bead_judge.py', 'judge_tests').StockroomChain(self.temp / 'D7.git', 'D7')
+        run, batch, clock = self.batch.RUN, self.batch, {'seconds': 9.0, 'before_tree': 2.0, 'render': 4.0}
+        rehearsal, packs, rows = self.rehearsal('installed-stockroom-d7'), {}, {'launch': [], 'received': [], 'verdict': []}
+
+        def keep(pack):
+            data = json.dumps(pack).encode()
+            packs[f'{run}/packs/{hashlib.sha256(data).hexdigest()}.json'] = data
+            return hashlib.sha256(data).hexdigest()
+
+        for bead, (parent, red, green) in chain.beads.items():
+            for stage, start, commit in (('red', parent, red), ('green', red, green)):
+                output = self.temp / f'{bead}-{stage}.json'
+                subprocess.run([sys.executable, '-B', str(ROOT / 'infra/planner/commit_packs.py'), '--run-mode', '--repo',
+                                str(chain.repo.path), '--commit', start, '--bead', bead, '--role', batch.ROLES[stage],
+                                '--run-id', 'r', '--spec', str(chain.spec), '--output', str(output), str(chain.plan)],
+                               check=True, capture_output=True)
+                pack = json.loads(output.read_bytes())
+                rows['launch'].append({'bead': bead, 'stage': stage, 'iteration': 1, 'parent': start,
+                                       'pack_sha256': keep(pack), 'attempt': f'{bead}-{stage}'})
+                rows['received'].append({'key': f'{bead}/{stage}/1', 'pack': pack})
+                rows['verdict'].append({'class': 'pass', 'commit': commit})
+
+        def x(*args):
+            if args[0] == 'cat':
+                return packs[args[1]].decode()
+            self.assertEqual(args[:3], ('git', '-C', '/factory/pilot'))
+            return chain.repo.git(*args[3:])
+
+        def check(**changed):
+            now = {**rows, **changed}
+            rehearsal.x, rehearsal.sha256 = x, lambda path: hashlib.sha256(packs[path]).hexdigest()
+            rehearsal.ledger, rehearsal.worker = lambda kind: now[kind], lambda event: now[event]
+            rehearsal.stage_log = lambda event: [{'attempt': row['attempt'], **now.get('clock', clock)} for row in now['launch']]
+            rehearsal.stockroom_packs(chain.base)
+
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            check()
+        self.assertIn('the slowest prepare took 7.0 s, 4.0 s of it for the pack', said.getvalue())
+
+        def with_pack(change, index=-1):
+            """The rows with one pack changed, and recorded as its launch's."""
+            pack = json.loads(json.dumps(rows['received'][index]['pack']))
+            change(pack)
+            launch, received = list(rows['launch']), list(rows['received'])
+            launch[index] = {**launch[index], 'pack_sha256': keep(pack)}
+            received[index] = {**received[index], 'pack': pack}
+            return {'launch': launch, 'received': received}
+
+        last = rows['received'][-1]['pack']
+        totals = next(item for item in last['interfaces']['available'] if item['declaration'].startswith('type Totals'))
+        self.assertIn('index map[reportKey]*reportGroup', totals['declaration'])
+        where = last['interfaces']['available'].index(totals)
+
+        def available(change):
+            return lambda pack: change(pack['interfaces']['available'][where])
+
+        old = rows['launch'][-2]['parent']
+        unread = {**rows['received'][-1], 'pack': {**last, 'title': 'another'}}
+        for label, changed, reason in (
+            ('rendered from the commit before the accepted test', with_pack(lambda pack: pack.update(parent_commit=old)),
+             'not rendered from the last accepted commit'),
+            ('launched from another commit', {'launch': [*rows['launch'][:-1], {**rows['launch'][-1], 'parent': old}]},
+             'not rendered from the last accepted commit'),
+            ('the worker read another pack', {'received': [*rows['received'][:-1], unread]}, 'did not read the pack'),
+            ('one pack is missing', {'received': rows['received'][:-1]}, 'not one pack and verdict for each launch'),
+            ('code of another commit', with_pack(lambda pack: pack['excerpts'][0].update(blob='0' * 40)), 'holds code that is not in'),
+            ('changed code', with_pack(lambda pack: pack['excerpts'][-1].update(text='package cli')), 'holds code that is not in'),
+            ('no accepted test', with_pack(lambda pack: pack['excerpts'].pop(0)), 'neither holds nor omits the accepted test'),
+            ('no interface', with_pack(lambda pack: pack['interfaces']['available'].pop()), 'does not show each interface'),
+            ('the planned type in place of the real one', with_pack(available(lambda item: item.update(
+                declaration=item.pop('planned_declaration')))), 'shows what B1 did not declare'),
+            ('silent about the difference', with_pack(available(lambda item: item.pop('planned_declaration'))),
+             'does not say whether B1 declared what was planned'),
+            ('slow', {'clock': {**clock, 'seconds': 17.1}}, 'prepare took over 15 s'),
+        ):
+            with self.subTest(label), contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(batch.Failure, reason):
+                check(**changed)
+        with unittest.mock.patch.dict(batch.STOCKROOM_CASES[rehearsal.case], differs=[]), \
+                self.assertRaisesRegex(batch.Failure, 'other declarations than planned'):
+            check()
+
+    def test_a_passing_run_needs_the_same_commits_every_command_and_every_oracle_case(self):
+        batch = self.batch
+        rows = [{'bead': bead, 'stage': stage, 'class': 'pass', 'commit': f'{bead}-{stage}',
+                 **({'commands': batch.ALL_COMPARED} if stage == 'green' else {})}
+                for bead in ('B1', 'B2', 'B3') for stage in batch.ROLES]
+        failed = {'bead': 'B1', 'stage': 'red', 'class': 'quality', 'commit': 'bad'}
+        fewer = [*rows[:3], {**rows[3], 'commands': {**batch.ALL_COMPARED, 'compared': 43}}, *rows[4:]]
+        (self.temp / 'collect.1').mkdir()
+
+        def check(ledger=rows, lineage=rows, passed=23, candidate='B3-green'):
+            (self.temp / 'collect.1/lineage.out').write_text(json.dumps({'commits': lineage}))
+            rehearsal = self.rehearsal('installed-stockroom-d7')
+            rehearsal.stockroom_case = lambda _image: (
+                {'directory': str(self.temp), 'launch': {'base': 'base'}},
+                {'run': 'r', 'evidence': 'collect.1', 'candidate': 'B3-green'})
+            rehearsal.stockroom_received, rehearsal.ledger = lambda _base: None, lambda _kind: [failed, *ledger]
+            rehearsal.benchmark_run = lambda *_args, **_kwargs: {
+                'oracle': 'pass', 'verdict': {'passed': passed, 'total': 23, 'candidate': candidate}}
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                rehearsal.stockroom_passes('image')
+            return said.getvalue()
+
+        self.assertIn('the oracle passed 23 of 23 cases', check())
+        for label, changed, reason in (
+            ('lineage judged another commit', {'lineage': [*rows[:-1], {**rows[-1], 'commit': 'other'}]}, 'judged other commits'),
+            ('lineage compared fewer commands', {'lineage': fewer}, 'judged other commits'),
+            ('a middle bead compared fewer commands', {'ledger': fewer, 'lineage': fewer}, 'not every command was compared'),
+            ('a bead is missing', {'ledger': rows[:4], 'lineage': rows[:4]}, 'not every command was compared'),
+            ('an oracle case failed', {'passed': 22}, 'the oracle:'),
+            ('the oracle judged another candidate', {'candidate': 'B2-green'}, 'the oracle:'),
+        ):
+            with self.subTest(label), self.assertRaisesRegex(batch.Failure, reason):
+                check(**changed)
 
     def test_launch_txt_holds_what_launch_printed(self):
         printed = subprocess.CompletedProcess([], 0, b'Workflow bead: x\n{}\n\n', b'')
