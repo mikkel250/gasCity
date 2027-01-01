@@ -18,7 +18,7 @@ Review is not enabled in any profile, and nothing here is a factory gate. No liv
 | `prompt-v1.txt` | The section 4.2 prompt, byte for byte. A changed prompt is a new file and a new arm |
 | `findings-schema-v1.txt` | The section 4.3 schema that fills `{SCHEMA}` |
 
-Use Python 3.11 or newer. Only the standard library is needed. The corpus scripts also need Git and, for the sandbox, Docker.
+Use Python 3.11 or newer. Only the standard library is needed for review. Fix planning also needs [planner dependencies](../planner/requirements.txt). The corpus scripts also need Git and, for the sandbox, Docker.
 
 ## Build a packet
 
@@ -168,7 +168,7 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 
 ### Recovering a call
 
-The host APIs `review.review` and `fix_planner.plan` take a fresh, private output directory and a record with `attempts: []`. Each model call writes `call-N.start.json` before launch, binding the actual prompt hash, model, image, CLI version, timeout and container name. Only after removal does it publish `call-N.end.json`, binding that start record to the exit status (`null` for timeout), duration in milliseconds, and hashes of `stream-N.jsonl` and `stderr-N.txt`. The review's top-level `prompt_sha256` still identifies the arm, not the filled prompt.
+The host APIs `review.review` and `fix_planner.plan` take a fresh, private output directory and a record with `attempts: []`. Each model call writes `call-N.start.json` before launch, binding the actual prompt hash, model, image, CLI version, timeout and container name. Only after removal does it publish `call-N.end.json`, binding that start record to the exit status (`null` for timeout), duration in milliseconds, and hashes of `stream-N.jsonl` and `stderr-N.txt`. A correction records the digest of the first call’s end, even when both prompts are identical. The review's top-level `prompt_sha256` still identifies the arm, not the filled prompt.
 
 For an authorized repeat, pass **all** earlier try directories for this same step and packet in `previous`, oldest first. The round owner must check lineage, serialize attempts, record the repeat reason, and confirm prior processes and containers are gone first. Neither API decides whether to authorize a repeat. The standalone review CLI still takes a new output directory; it doesn't manage rounds.
 
@@ -178,7 +178,7 @@ Both runners revalidate the recorded streams and status, not a saved answer or o
 
 `fix_planner.plan(first, spec, repo, candidate, output, record, image=..., login_volume=...)` takes an R1 `Review`, the original spec bytes, a local Git repository and the full accepted commit ID. It needs Git, Go and the planner's [Python dependencies](../planner/requirements.txt). The default timeout is 600 seconds per call. As in the planner runner, use an image ID, not a tag. Only a clean export of the commit, the spec, the schema and the login file are mounted. The prompt includes the fixable findings as JSON data, not the full review.
 
-The return value is a checked `FixPlan`. A blocked plan has questions, and a plan that declines everything is `None` in its `plan` field. Both end planning without run inputs. For a ready plan both preflight modes must pass against the cut spec and the candidate tree. Only `seed.bundle` (a parentless commit of that tree), `spec.md` and `plan.json` may enter the run. `triage.json` and all call evidence stay on the host. A refused answer earns one correction with the check error. The 96 KiB limit applies to each prompt including any correction; no input is truncated. On `calls.Failed`, use its `reason` and the logical attempt count with `fix_round.has_result`; an infrastructure failure is not a rejected plan.
+The return value is a checked `FixPlan`. A blocked plan has questions, and a plan that declines everything is `None` in its `plan` field. Both end planning without run inputs. For a ready plan both preflight modes must pass against the cut spec and the candidate tree. Only `seed.bundle` (a parentless commit of that tree), `spec.md` and `plan.json` may enter the run. `triage.json` and all call evidence stay on the host. A refused answer earns one correction with the exact check error as a JSON string. An image or version probe timeout is `setup_failed`, not a model timeout. The 96 KiB limit applies to each prompt including any correction; no input is truncated. On `calls.Failed`, use its `reason` and the logical attempt count with `fix_round.has_result`; an infrastructure failure is not a rejected plan.
 
 ## Tests
 

@@ -29,11 +29,13 @@ def digest(data):
 
 def publish(path, record):
     """Publish a whole record or none, without replacing an earlier one."""
+    data = (json.dumps(record, sort_keys=True) + '\n').encode()
     with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
-        temp.write((json.dumps(record, sort_keys=True) + '\n').encode())
+        temp.write(data)
         temp.flush()
         os.fsync(temp.fileno())
         os.link(temp.name, path)
+    return digest(data)
 
 
 def _load(path):
@@ -64,7 +66,7 @@ def _read(directory, number, inputs):
         raise Failed('invalid_call_record', detail='wrong call inputs')
     if end_path.name not in names:
         return None
-    end, _ = _load(end_path)
+    end, end_digest = _load(end_path)
     try:
         data, errors = stdout.read_bytes(), stderr.read_bytes()
     except FileNotFoundError:
@@ -74,7 +76,7 @@ def _read(directory, number, inputs):
             or end != dict(start_sha256=start_digest, stdout_sha256=digest(data), stderr_sha256=digest(errors),
                            exit_code=status, duration_ms=elapsed)):
         raise Failed('invalid_call_record', detail='bad call end or stream digest')
-    return data, errors, status, elapsed
+    return data, errors, status, elapsed, end_digest
 
 
 def obtain(output, previous, number, inputs, attempts, launch, judge):
@@ -83,6 +85,10 @@ def obtain(output, previous, number, inputs, attempts, launch, judge):
     Output/schema checks follow this function, even on replay: refused answers
     still count, including the first answer that determines the retry prompt.
     """
+    if number == 2:
+        # Review repeats the very same prompt. Bind the correction to the
+        # specific refused answer, not just its inputs.
+        inputs = dict(inputs, corrects=attempts[0]['end_sha256'])
     stream, stderr = f'stream-{number}.jsonl', f'stderr-{number}.txt'
     for directory in (*previous, output):
         replayed = directory != output
@@ -93,14 +99,14 @@ def obtain(output, previous, number, inputs, attempts, launch, judge):
             saved = _read(directory, number, inputs)
             if saved is None:
                 continue
-            data, errors, status, elapsed = saved
+            data, errors, status, elapsed, end_digest = saved
         else:
             if number == 1 and any({'call-2.start.json', 'call-2.end.json'}.intersection(os.listdir(old))
                                    for old in previous):
                 raise Failed('invalid_call_record', detail='correction without first answer')
             name = f'gascity-{inputs["role"]}-{uuid.uuid4().hex}'
             start = output / f'call-{number}.start.json'
-            publish(start, dict(inputs, container=name, number=number))
+            start_digest = publish(start, dict(inputs, container=name, number=number))
             started = time.monotonic()
             try:
                 status = launch(name, output / stream, output / stderr)
@@ -111,9 +117,12 @@ def obtain(output, previous, number, inputs, attempts, launch, judge):
                 raise
             elapsed = round((time.monotonic() - started) * 1000)
             data, errors = (output / stream).read_bytes(), (output / stderr).read_bytes()
-            publish(output / f'call-{number}.end.json', dict(start_sha256=digest(start.read_bytes()),
-                    stdout_sha256=digest(data), stderr_sha256=digest(errors), exit_code=status, duration_ms=elapsed))
-        entry.update(exit_code=status, duration_ms=elapsed)
+            if digest(start.read_bytes()) != start_digest:
+                raise Failed('invalid_call_record', detail='call start changed during launch')
+            end = dict(start_sha256=start_digest, stdout_sha256=digest(data), stderr_sha256=digest(errors),
+                       exit_code=status, duration_ms=elapsed)
+            end_digest = publish(output / f'call-{number}.end.json', end)
+        entry.update(exit_code=status, duration_ms=elapsed, end_sha256=end_digest)
         attempts.append(entry)
         try:
             return judge(data, errors, status, entry)

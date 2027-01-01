@@ -537,6 +537,19 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result['verdict'], 'no_changes_requested' if cut == 'after' else 'request_changes')
                 self.assertEqual(len(self.review_calls()), 2 if cut == 'during' else 1)
 
+    def test_correction_is_bound_to_the_refusal_even_when_the_prompt_is_identical(self):
+        self.run_review(step('invalid'), answered())
+        # A different valid first-call record for the same packet must not
+        # authorize this correction. Both calls still pass individual checks.
+        start = self.output / 'call-1.start.json'
+        start.write_text(json.dumps(dict(json.loads(start.read_bytes()), container='gascity-review-' + 'a' * 32)))
+        end = self.output / 'call-1.end.json'
+        digest = hashlib.sha256(start.read_bytes()).hexdigest()
+        end.write_text(json.dumps(dict(json.loads(end.read_bytes()), start_sha256=digest)))
+        with self.assertRaisesRegex(review.Failed, 'invalid_call_record'):
+            self.replay(self.output)
+        self.assertEqual(len(self.review_calls()), 2)
+
     def test_invalid_evidence_never_allows_a_new_call(self):
         for change in ('start', 'end', 'stdout', 'stderr', 'packet', 'missing_start', 'wrong_status'):
             with self.subTest(change=change):

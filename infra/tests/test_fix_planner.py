@@ -71,6 +71,16 @@ class CallRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(calls.Failed, 'invalid_call_record'):
             self.call([self.one])
 
+    def test_start_must_survive_the_launch_unchanged(self):
+        def changed(name, stdout, stderr):
+            status = self.launch(name, stdout, stderr)
+            self.start.write_bytes(self.start.read_bytes() + b' ')
+            return status
+
+        with self.assertRaisesRegex(calls.Failed, 'invalid_call_record'):
+            calls.obtain(self.one, (), 1, self.inputs, [], changed, self.fail)
+        self.assertFalse(self.end.exists())
+
     def test_damaged_start_and_orphaned_correction_stop_before_a_new_call(self):
         self.call()
         start = json.loads(self.start.read_bytes())
@@ -204,6 +214,14 @@ class FixPlannerTests(unittest.TestCase):
         self.assertEqual(self.record['profile'], self.profile)
         self.assertEqual(self.record['attempts'][0]['reported_model'], 'GPT-6 Luna 272K Medium')
 
+    def test_finding_id_stays_data_even_in_the_correction(self):
+        self.first = rules.reviewed(rules.reported(PLANTED))
+        id_ = self.first.findings[0]['id']
+        self.plan(step(rules.answer(count=0)), step(ready(rules.assignment(id_))))
+        prompt = self.commands[1][-1]
+        self.assertNotIn(PLANTED, prompt)
+        self.assertEqual(json.loads(prompt.splitlines()[-2]), 'missing findings: ' + id_)
+
     def test_refusals_retry_once_with_the_exact_error_and_recover_both_slots(self):
         bad = ready()
         bad['plan']['beads'][0]['cli_changes'] = [['--new']]
@@ -211,7 +229,7 @@ class FixPlannerTests(unittest.TestCase):
         first, second = self.commands
         message = self.record['attempts'][0]['error']
         self.assertIn('cli_changes must be empty', message)
-        self.assertEqual(second[-1], first[-1] + f'\n{runner.RETRY_NOTICE}\n{message}\n{runner.RETRY_REQUEST}\n')
+        self.assertEqual(second[-1], first[-1] + f'\n{runner.RETRY_NOTICE}\n{json.dumps(message)}\n{runner.RETRY_REQUEST}\n')
         self.assertEqual(result, self.plan(previous=iter([self.output])))
         self.assertEqual(len(self.commands), 2)
         self.assertTrue(all(a['replayed'] for a in self.record['attempts']))
@@ -227,6 +245,9 @@ class FixPlannerTests(unittest.TestCase):
         data, _, _ = step(ready())
         for reason, fake_call in [('cli_failed', (data, b'', 1)), ('provider_error', (data, b'quota', 0)),
                                   ('provider_error', (data, b'HTTP 429', None)),
+                                  ('provider_error', (fake.stream('usage limit reached'), b'', None)),
+                                  ('model_mismatch', (step(ready(), model='other')[0], b'', None)),
+                                  ('api_key_route', (step(ready(), source='env')[0], b'', None)),
                                   ('model_mismatch', step(ready(), model='other')),
                                   ('api_key_route', step(ready(), source='env')),
                                   ('no_result', step(ready(), is_error=True))]:
@@ -238,11 +259,12 @@ class FixPlannerTests(unittest.TestCase):
                 self.assertEqual(len(self.commands), before + 2)
 
     def test_timeout_and_prompt_limit_are_final(self):
+        self.refuse('timeout', (b'', b'', None))
         self.refuse('timeout', (step(ready())[0], b'', None))
         self.refuse('timeout', previous=[self.output])
         self.first = rules.reviewed(rules.reported(title='x' * runner.PROMPT_LIMIT))
         self.refuse('prompt_too_large')
-        self.assertEqual(len(self.commands), 1)
+        self.assertEqual(len(self.commands), 2)
 
     def test_cut_before_during_and_after_the_call(self):
         self.refuse('invalid_arguments', image='latest')
@@ -260,12 +282,46 @@ class FixPlannerTests(unittest.TestCase):
         self.assertEqual(self.plan(previous=[before, during, after]).plan['status'], 'ready')
         self.assertEqual(len(self.commands), 2)
 
+    def test_probe_timeout_is_not_a_model_timeout(self):
+        for probe in ('planner_profile', 'cli_version'):
+            with self.subTest(probe=probe), mock.patch.object(runner, probe, side_effect=runner.Refused('timeout', probe)):
+                self.refuse('setup_failed')
+                self.assertFalse(self.record['attempts'])
+                self.assertFalse((self.output / 'call-1.start.json').exists())
+        self.plan(step(ready()), previous=self.outputs[:])
+        self.assertEqual(len(self.commands), 1)
+
+    def test_output_failure_replays_the_validated_plan(self):
+        publish = calls.publish
+
+        def no_space(path, data):
+            if path.name == 'triage.json':
+                raise OSError('disk full')
+            return publish(path, data)
+
+        with mock.patch.object(calls, 'publish', no_space):
+            self.refuse('setup_failed', step(ready()))
+        prior = self.output
+        self.assertEqual(self.plan(previous=[prior]).plan['status'], 'ready')
+        self.assertEqual(len(self.commands), 1)
+
     def test_only_the_second_call_is_replaced_after_a_failed_correction(self):
         self.refuse('provider_error', step({}), (b'', b'quota', 1))
         self.plan(step(ready()), previous=[self.output])
         self.assertEqual([a['replayed'] for a in self.record['attempts']], [True, False])
         self.assertEqual(len(self.commands), 3)
         self.assertEqual(self.commands[1][-1], self.commands[2][-1])
+
+    def test_interrupted_correction_only_replaces_the_unfinished_slot(self):
+        self.effect = mock.Mock(side_effect=[None, runner.Refused('interrupted', 'stopped')])
+        self.refuse('interrupted', step({}), step(ready()))
+        prior = self.output
+        self.assertFalse((prior / 'call-2.end.json').exists())
+        self.effect = None
+        result = self.plan(step(rules.answer(rules.decline(), count=0)), previous=[prior])
+        self.assertIsNone(result.plan)
+        self.assertEqual(self.plan(previous=self.outputs[:]), result)
+        self.assertEqual(len(self.commands), 3)
 
     def test_wrong_inputs_or_changed_streams_stop_without_spending(self):
         self.plan(step(ready()))

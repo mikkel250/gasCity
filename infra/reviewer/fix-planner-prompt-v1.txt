@@ -11,8 +11,9 @@ Return exactly one JSON object, without prose or a code fence:
 {{"schema":1,"triage":[{{"finding":"first/whole/F1","bead":"B1","criterion":"B1.1"}},
 {{"finding":"first/whole/F2","declined":"spec_silent","quote":"exact spec text"}}],
 "plan": <schema 2 plan or null>}}
-- Use each supplied finding ID exactly once, with either a bead and criterion
-  or a reason and a nonblank exact quote from the specification. No other IDs.
+- Unless blocked, use each supplied finding ID exactly once, with either a bead
+  and criterion or a reason and a nonblank exact quote from the specification.
+  No other IDs.
 - Decline only as spec_disagrees (the spec asks for what the code does) or
   spec_silent (the spec does not settle it). If all are declined, plan is null.
 - Otherwise give a ready plan, or a blocked plan with questions, no beads and

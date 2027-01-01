@@ -135,11 +135,12 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
                             isinstance(exc, OSError) and exc.errno != errno.ENAMETOOLONG):
                         entry['outcome'] = 'setup_failed'
                         raise
-                    error = runner.UNSENDABLE.sub(lambda found: ascii(found[0])[1:-1], str(exc))
+                    error = str(exc)
                     entry.update(outcome='invalid_plan', error=error)
                     if number == 2:
                         raise calls.Failed('invalid_plan', detail=error) from None
-                    prompt += f'\n{runner.RETRY_NOTICE}\n{error}\n{runner.RETRY_REQUEST}\n'
+                    # The error can include an untrusted finding ID or model text.
+                    prompt += f'\n{runner.RETRY_NOTICE}\n{json.dumps(error)}\n{runner.RETRY_REQUEST}\n'
                     if len(prompt.encode()) > runner.PROMPT_LIMIT:
                         raise calls.Failed('prompt_too_large')
                     continue
@@ -151,6 +152,8 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
                             handle.write((work / name).read_bytes())
                 return result
     except (runner.Refused, packet.Refused) as exc:
-        raise calls.Failed(exc.reason, detail=exc.detail, stop=exc.reason in ('cleanup_failed', 'interrupted')) from None
+        # _ask handles model timeouts. A timeout probing the image gives no result.
+        reason = 'setup_failed' if exc.reason == 'timeout' else exc.reason
+        raise calls.Failed(reason, detail=exc.detail, stop=reason in ('cleanup_failed', 'interrupted')) from None
     except (ValueError, RecursionError, OSError, subprocess.SubprocessError) as exc:
         raise calls.Failed('setup_failed', detail=str(exc)) from None
