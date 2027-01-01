@@ -360,6 +360,15 @@ class LedgerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not for the current half-block'):
             ledger.apply(reading(1, 3))
 
+    def test_a_replacement_for_the_other_pool_keeps_the_idle_attestation_of_the_arm_pool(self):
+        ledger = Ledger(*fixture('e0-v1', 6))
+        action = run_to_quota(ledger, choose_worker())
+        busy = quota_event(action, 0, 0, 10, idle=False)
+        busy['after']['third_party']['usedPercent'] = 100
+        ledger.apply(busy)
+        ledger.apply(quota_event(action, 0, 0, 10, idle=True))
+        self.assertEqual([(block['used_after'], block['idle']) for block in ledger.quota], [(10, False)])
+
     def test_final_cap_still_allows_oracle_scoring_but_never_extension(self):
         for points in (40, 41):
             reg, units = fixture()

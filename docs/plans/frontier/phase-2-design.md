@@ -255,7 +255,7 @@ Commit `docs/experiments/<id>.json` before the first run. The runner refuses to 
   "order_seed": 20270105,
   "primary": "task_success",
   "rule_id": "aa-v1",
-  "quota_cap_points": 40,
+  "quota_caps": {"cursor:own": 40, "cursor:third_party": 10},
   "exclusions": "infra-v1",
   "extension": "none"
 }
@@ -723,7 +723,7 @@ The owner approved all of these on January 1, 2027, and the charter now carries 
 **Decisions (owner, January 1, 2027)**
 
 1. **E4's alternative reviewer** is `gpt-6-luna-medium` through Cursor, on the third-party pool. Luna is used only on the included Cursor subscription: never an API, paid overage, a premium speed variant or another billing route. Confirm that it still draws on that pool before E4 starts.
-2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool, which the owner also uses. These are ceilings, not targets. E1 and later are sized from E0's measurement. If 12 × 2 doesn't fit, replay frozen tests; don't shrink the benchmark. **Not enforced yet:** the ledger has one Cursor pool, one cap and one combined reading. Build separate ceilings before registering any experiment that relies on them, E4 at the latest.
+2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool, which the owner also uses. These are ceilings, not targets. E1 and later are sized from E0's measurement. If 12 × 2 doesn't fit, replay frozen tests; don't shrink the benchmark. The ledger enforces both: a registration names a cap for each pool, every quota snapshot reads both, and reaching either one stops further runs.
 3. **The charter items marked † above** are approved. Item 1 replaces the five-task start of the December 25 scope limit; "only comparisons that can change a default" stays.
 4. **Profile for E0 to E4:** `composer-pilot-v2`, after the Cursor pools reset on January 6. Until then the Cursor account is out of quota and all factory work runs on Auto. Auto can't be pinned and a full pool shows no cost, so registered experiments wait for the reset. Confirm its time from the provider data. Development, rehearsals and live tests go on meanwhile, and the Composer batch image is built and qualified as far as Auto allows.
 5. **A failed review of a clean packet** (section 4.6) is recorded as its own outcome and counts toward E2's limit of 2 in 12, as a failed review of a faulty packet counts as a miss. It is never reported as a false alarm or as a clean review. Sections 3.5 and 4.6 have the exact rule, and the ledger applies it.

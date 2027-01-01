@@ -27,7 +27,8 @@ API keys and base-URL overrides never reach them. Each snapshot goes to a **new*
 with a 30-second timeout. It requires the CLI to report
 `payAsYouGo.mode: "disabled"` and saves the local UTC `captured_at`, numeric
 `usedPercent`, UTC `resetsAt` and `payAsYouGo: {"mode": "disabled"}`. A Cursor
-snapshot has no provider tag.
+snapshot has no provider tag. It holds one figure, so the
+[Phase 2 ledger](#phase-2-experiments) refuses it: it needs both Cursor pools.
 
 **Claude** has no usage command, so it makes one small model call on the
 subscription, from an empty temporary directory, with a 60-second timeout:
@@ -193,7 +194,7 @@ python3 -B infra/tests/test_model_attribution.py
 ## Phase 2 experiments
 
 `experiment.py` uses committed [registrations](../../docs/experiments/README.md),
-W6 batch manifests and saved quota snapshots. It does not launch runs, collect
+W6 batch manifests and quota snapshots. It does not launch runs, collect
 quota, open an oracle suite, read transcripts or enforce live isolation. The
 operator gathers receipts, keeps the account idle, and admits only the approved
 inputs. `--repo` optionally selects the checkout holding the registration.
@@ -239,10 +240,24 @@ Each `event.json` holds one event:
 | `event` | Other fields |
 |---|---|
 | `run` | `slot` (the scheduled `number`), `status`, `data` (see below). |
-| `quota` | `block`, `arm`, `before`, `after` (W6 snapshot objects or `null` if missing). The receipts must bracket all recorded W6 attempts in the half. For E0 add `idle`: true only if there was no other account use during this half or the gap since the preceding half. An E0 reset, missing snapshot or inter-half drift invalidates calibration. |
+| `quota` | `block`, `arm`, `before`, `after` (ledger snapshots, below, or `null` if missing). The receipts must bracket all recorded W6 attempts in the half. For E0 add `idle`: true only if there was no other account use during this half or the gap since the preceding half. An E0 reset, missing snapshot or inter-half drift invalidates calibration. |
 | `oracle` | `slot`, exported `candidate_sha`, `verdict` (`pass` or `fail`). Only record when prompted, after that round's runs and quota are complete. Check for infrastructure errors during runs without revealing quality outcomes. |
 | `extend` | No other fields. Accepted once if `ab-v1` requires it after the first two repetitions per arm. |
 | `stop` | `reason` (`provider` or `quota`) and `receipt_sha256`. Save the evidence; never retry the slot. The open half may still record its final quota. |
+
+A Claude ledger snapshot is the W6 one. A Cursor one reads both pools:
+
+```json
+{"provider": "cursor", "captured_at": "2027-01-07T10:00:00Z", "payAsYouGo": {"mode": "disabled"},
+ "own": {"usedPercent": 12, "resetsAt": "2027-02-06T00:00:00Z"},
+ "third_party": {"usedPercent": 40, "resetsAt": "2027-02-06T00:00:00Z"}}
+```
+
+A snapshot that lacks either reading is refused, never read as zero. Each half
+accounts for every pool of its arm's provider, under the registration's
+`quota_caps`: reaching any cap stops further runs. A pool that reads 100 is
+unmeasured, since a full meter shows no use. E0 calibration, E3's added quota
+and the totals by arm use only the arm's own pool.
 
 For `run` with `status: "ok"`:
 
@@ -272,15 +287,16 @@ quality failures as such; they are not exclusions.
 
 The JSON report keeps reviewer-artifact scores separate from oracle outcomes.
 Its paired table includes class, attempts, wall time and escape outcomes. It
-lists exclusions and each measured half-block plus totals by arm and pool. The
+lists exclusions and each measured half-block plus totals by arm and pool, and
+`quota_used`, the points that count against each cap. The
 quota ranges allow ±1 point per snapshot pair and are account-level estimates,
 not per-task charges; E0 instead uses the outer pair for its calibration range.
-An unaccounted quota gap blocks more runs in that pool and any extension that
-uses it. If the before snapshot is missing but the preceding same-pool after
+An unaccounted quota gap in any pool blocks more runs and any extension on that
+provider. If the before snapshot is missing but the preceding same-provider after
 snapshot and this half's after snapshot are in the same reset period, the
 runner uses the enclosing delta plus one point for cap accounting only. For
 an unresolved gap, record another `quota` event for that half with a valid,
-bracketing pair. Do not run ahead of the ledger to get a new reading. Missing
+bracketing pair; it fills only the pools that were unmeasured. Do not run ahead of the ledger to get a new reading. Missing
 quota cannot justify E3 adoption. When all runs are finished, the ledger still
 scores their results and reports any quota gaps or pools at the cap; the cap
 blocks extensions. Do not compare or sum different pools.

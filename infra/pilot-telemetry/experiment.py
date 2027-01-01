@@ -329,14 +329,18 @@ class Ledger:
     def unaccounted(reading):
         return reading['points'] is None and reading['bounded_points'] is None
 
-    def cap_reached(self):
+    def quota_used(self):
+        """Points that count against each pool's cap: measured, or else the bound."""
         totals = defaultdict(Decimal)
         for block in self.quota:
             for pool, reading in block['pools'].items():
                 amount = reading['points'] if reading['points'] is not None else reading['bounded_points']
                 if amount is not None:
                     totals[pool] += amount
-        return {pool: amount for pool, amount in totals.items()
+        return dict(totals)
+
+    def cap_reached(self):
+        return {pool: amount for pool, amount in self.quota_used().items()
                 if amount >= Decimal(str(self.reg['quota_caps'][pool]))}
 
     def quota_blocker(self, pools):
@@ -391,7 +395,7 @@ class Ledger:
                 **{key: self.reg[key] for key in ('retry_of', 'replacement') if key in self.reg},
                 'exclusions': list(self.exclusions.values()), 'dropped_pairs': len(self.exclusions),
                 'infrastructure_retries': self.infra_retries,
-                'quota_cap_reached': self.cap_reached(),
+                'quota_used': self.quota_used(), 'quota_cap_reached': self.cap_reached(),
                 'quota_by_block': [{k: v for k, v in block.items()
                                     if k not in ('last_capture', 'after_snapshot', 'attempt_bounds')} |
                                    {'scored_runs': scored[block['block'], block['arm']]} for block in self.quota],
