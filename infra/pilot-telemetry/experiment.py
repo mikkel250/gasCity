@@ -15,10 +15,11 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider, require,
-                   validate_manifest, validate_quota_bounds, validate_snapshot, window_readings)
+                   validate_manifest, validate_quota_bounds, window_readings)
 from experiment_contract import (FingerprintDrift, REVIEW_RULES, analyzer_sha256, check_fingerprint,
-                                 check_inputs, profile_sha256, read_registration, schedule, units_sha256)
-from experiment_rules import FAILED_REVIEW, decide, full_meter, result, simulate
+                                 check_inputs, ledger_snapshot, profile_sha256, read_registration, schedule,
+                                 sibling_pools, units_sha256)
+from experiment_rules import FAILED_REVIEW, decide, result, simulate
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +47,30 @@ def write_ledger(path, ledger, new=False):
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def usable_readings(before, after, window):
+    readings, reason = window_readings(before, after, window)
+    if readings is not None and max(readings) >= 100:
+        return None, 'the pool read 100%, and a full meter shows no use'
+    return readings, reason
+
+
+def pool_reading(before, after, previous_after, window):
+    """One pool's use in a half-block. Without usable edges, only a bound from the preceding edge can account it."""
+    readings, reason = usable_readings(before, after, window)
+    old, new = (Decimal(str(value)) for value in readings) if readings is not None else (None, None)
+    points = new - old if readings is not None else None
+    bounded = None
+    if before is None and previous_after is not None:
+        # The preceding same-provider edge can only overcount this half, including rounding.
+        edges, _ = usable_readings(previous_after, after, window)
+        if edges is not None:
+            bounded = Decimal(str(edges[1])) - Decimal(str(edges[0])) + 1
+    return {'points': points, 'bounded_points': bounded,
+            'range': [max(0, points - 1), points + 1] if points is not None else None,
+            'unavailable': reason, 'used_before': old, 'used_after': new,
+            'reset': before[2][window][1].isoformat() if readings is not None else None}
 
 
 def validate_hygiene(value):
@@ -258,41 +283,41 @@ class Ledger:
         require(type(event['block']) is int and isinstance(event['arm'], str) and event['arm'] in self.reg['pools'],
                 'quota is not for the current half-block')
         pool = self.reg['pools'][event['arm']]
-        prior = [(i, block) for i, block in enumerate(self.quota) if block['pool'] == pool]
-        replacement = None
+        pools = sibling_pools(pool)
+        prior = [(i, block) for i, block in enumerate(self.quota) if block['pool'] in pools]
+        replacement = previous = None
         if pending and pending['event'] == 'quota' and half == self.open_half:
             bounds = self.attempt_bounds
         else:
             require(prior and (prior[-1][1]['block'], prior[-1][1]['arm']) == half and
-                    self.unaccounted(prior[-1][1]), 'quota is not for the current half-block or an unresolved gap')
+                    any(map(self.unaccounted, prior[-1][1]['pools'].values())),
+                    'quota is not for the current half-block or an unresolved gap')
             replacement, previous = prior.pop()
             bounds = previous['attempt_bounds']
-        provider, _, window = pool.partition(':')
-        before, after = [validate_snapshot(event[key]) if event[key] is not None else None
+        before, after = [ledger_snapshot(event[key]) if event[key] is not None else None
                          for key in ('before', 'after')]
-        require(all(snap is None or snap[0] == provider for snap in (before, after)), 'quota pool differs from registration')
+        require(all(snap is None or snap[0] == pool.split(':')[0] for snap in (before, after)),
+                'quota pool differs from registration')
         times = [snap[1] for snap in (before, after) if snap is not None]
         last = next((block['last_capture'] for _, block in reversed(prior) if block['last_capture'] is not None), None)
         require((last is None or not times or last <= times[0]) and (len(times) < 2 or times[0] < times[1]),
-                'quota snapshots out of order or overlapping in the same pool')
+                'quota snapshots out of order or overlapping for the same provider')
         validate_quota_bounds(before[1] if before else None, after[1] if after else None, *bounds)
-        readings, reason = window_readings(before, after, window)
-        require(replacement is None or readings is not None, 'replacement quota must have usable readings')
-        old, new = (Decimal(str(value)) for value in readings) if readings is not None else (None, None)
-        points = new - old if readings is not None else None
-        bounded = None
-        if before is None and prior:
-            # The preceding same-pool edge can only overcount this half, including rounding.
-            edges, _ = window_readings(prior[-1][1]['after_snapshot'], after, window)
-            if edges is not None:
-                bounded = Decimal(str(edges[1])) - Decimal(str(edges[0])) + 1
-        interval = [max(0, points - 1), points + 1] if points is not None else None
-        block = {'block': event['block'], 'arm': event['arm'], 'pool': pool, 'points': points,
-                 'bounded_points': bounded, 'range': interval, 'unavailable': reason,
+        previous_after = prior[-1][1]['after_snapshot'] if prior else None
+        readings = {name: pool_reading(before, after, previous_after, name.split(':')[1]) for name in pools}
+        idle = event.get('idle')
+        if previous is not None:
+            for name, earlier in previous['pools'].items():
+                if self.unaccounted(earlier):
+                    require(readings[name]['points'] is not None, 'replacement quota must have usable readings')
+                else:
+                    readings[name] = earlier
+            if not self.unaccounted(previous):
+                idle = previous.get('idle')
+        # The figures at the top are the arm's own pool, which calibration and attribution use.
+        block = {'block': event['block'], 'arm': event['arm'], 'pool': pool, **readings[pool], 'pools': readings,
                  'last_capture': times[-1] if times else None, 'after_snapshot': after, 'attempt_bounds': bounds,
-                 'used_before': old, 'used_after': new,
-                 'reset': before[2][window][1].isoformat() if readings is not None else None,
-                 **({'idle': event['idle']} if calibration else {})}
+                 **({'idle': idle} if calibration else {})}
         if replacement is None:
             self.quota.append(block)
             self.open_half = None
@@ -301,27 +326,28 @@ class Ledger:
             self.quota[replacement] = block
 
     @staticmethod
-    def unaccounted(block):
-        return block['points'] is None and block['bounded_points'] is None
+    def unaccounted(reading):
+        return reading['points'] is None and reading['bounded_points'] is None
 
     def cap_reached(self):
         totals = defaultdict(Decimal)
         for block in self.quota:
-            amount = block['points'] if block['points'] is not None else block['bounded_points']
-            if amount is not None:
-                totals[block['pool']] += amount
-        cap = Decimal(str(self.reg['quota_cap_points']))
-        return {pool: amount for pool, amount in totals.items() if amount >= cap}
+            for pool, reading in block['pools'].items():
+                amount = reading['points'] if reading['points'] is not None else reading['bounded_points']
+                if amount is not None:
+                    totals[pool] += amount
+        return {pool: amount for pool, amount in totals.items()
+                if amount >= Decimal(str(self.reg['quota_caps'][pool]))}
 
     def quota_blocker(self, pools):
-        if self.rule == 'e0-v1' and (full := full_meter(self.quota)):
-            return full
         reached = self.cap_reached()
         if reached:
             return f'{next(iter(reached))} reached the registered quota cap.'
+        wanted = {sibling for pool in pools for sibling in sibling_pools(pool)}
         for block in self.quota:
-            if block['pool'] in pools and self.unaccounted(block):
-                return f"Unresolved quota gap in {block['pool']} half-block {block['block']}/{block['arm']}: {block['unavailable']}."
+            for pool, reading in block['pools'].items():
+                if pool in wanted and self.unaccounted(reading):
+                    return f"Unresolved quota gap in {pool} half-block {block['block']}/{block['arm']}: {reading['unavailable']}."
         return None
 
     def included_rows(self):
@@ -352,8 +378,7 @@ class Ledger:
             group = groups[row['unit']]
             arm = ('A' if not group else 'B') if self.rule == 'aa-v1' else row['arm']
             group[arm].append(row)
-        def total_quota(key, value):
-            blocks = [block for block in self.quota if block[key] == value]
+        def total_quota(blocks):
             observed = [block for block in blocks if block['points'] is not None]
             return {'observed_points': sum(block['points'] for block in observed) if observed else None,
                     'range': [sum(block['range'][i] for block in observed) for i in (0, 1)] if observed else None,
@@ -370,9 +395,10 @@ class Ledger:
                 'quota_by_block': [{k: v for k, v in block.items()
                                     if k not in ('last_capture', 'after_snapshot', 'attempt_bounds')} |
                                    {'scored_runs': scored[block['block'], block['arm']]} for block in self.quota],
-                'quota_by_arm': {arm: {'pool': pool, **total_quota('arm', arm)}
+                'quota_by_arm': {arm: {'pool': pool, **total_quota([b for b in self.quota if b['arm'] == arm])}
                                  for arm, pool in self.reg['pools'].items()},
-                'quota_by_pool': {pool: total_quota('pool', pool) for pool in sorted(set(self.reg['pools'].values()))}}
+                'quota_by_pool': {pool: total_quota([b['pools'][pool] for b in self.quota if pool in b['pools']])
+                                  for pool in sorted(self.reg['quota_caps'])}}
 
 
 def resume_with_reserves(root, reg, units, prior):

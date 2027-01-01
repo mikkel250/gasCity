@@ -45,7 +45,7 @@ def e0(reg, rows, quota):
     sizing_points = points + 1 if low_precision else points
     n = len(scored)
     q = points / n
-    cap = Decimal(str(reg['quota_cap_points']))
+    cap = Decimal(str(reg['quota_caps'][reg['pools']['A']]))
     decision, reason = (
         ('two_arms', 'The two-arm 12 × 2 design fits the cap.') if sizing_points * 48 < cap * n else
         ('one_arm', 'Only the single-arm 12 × 2 design fits the cap.') if sizing_points * 24 < cap * n else
@@ -54,13 +54,6 @@ def e0(reg, rows, quota):
                   low_precision=low_precision, window_points=points, scored_runs=n, sizing_q=sizing_points / n,
                   single_arm_points=sizing_points * 24 / n, two_arm_points=sizing_points * 48 / n,
                   pass_rate=rate, difficulty=difficulty)
-
-
-def full_meter(quota):
-    """Say so if any edge of these half-blocks read 100%: a full meter shows no use."""
-    if any(edge is not None and edge >= 100 for block in quota for edge in (block['used_before'], block['used_after'])):
-        return 'The pool read 100% in the E0 quota window, and a full meter shows no use.'
-    return None
 
 
 def calibration_error(quota):
@@ -75,7 +68,7 @@ def calibration_error(quota):
             return 'Quota pool or reset changed inside the E0 quota window.'
         if i and block['used_before'] != quota[i - 1]['used_after']:
             return 'Quota usage changed in a gap between E0 half-blocks.'
-    return full_meter(quota)
+    return None
 
 
 def aa(reg, rows):

@@ -25,6 +25,25 @@ def extension_outcome(action):
     return 'pass' if action['arm'] == 'B' and action['repetition'] == 1 and action['unit'] in ('T00', 'T01', 'T02') else 'blocked'
 
 
+def spent(own, third_party):
+    """The first half-block uses these points of each Cursor pool, and the later ones nothing."""
+    def change(event, index):
+        for edge in ('before', 'after'):
+            for pool, points in (('own', own), ('third_party', third_party)):
+                event[edge][pool]['usedPercent'] = points if index or edge == 'after' else 0
+        return event
+    return change
+
+
+def run_to_quota(ledger, choose):
+    """Apply runs until the ledger asks for a quota reading, and return that action."""
+    while (action := ledger.next_action())['event'] == 'run':
+        event = choose(ledger, action)
+        event.pop('_fixture_oracle', None)
+        ledger.apply(event)
+    return action
+
+
 class RecordingLedger(Ledger):
     def __init__(self, reg, units):
         super().__init__(reg, units)
@@ -184,11 +203,13 @@ class LedgerTest(unittest.TestCase):
                 ledger = Ledger(reg, units)
                 out = finish(ledger, choose_worker(), lambda i: 20 if i == 0 else points - 20 if i == 1 else 0)
                 self.assertEqual(out['decision'], expected)
-                self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], points)
-        for window, expected, points in (('weekly', 'keep_composer', 21), ('five_hour', 'stopped', 40)):
+                self.assertEqual(out['quota_by_pool']['cursor:own']['observed_points'], points)
+        # A five-hour window at its cap stops the run whichever of the two Claude pools the arm names.
+        for window, expected, points in (('weekly', 'stopped', 21), ('five_hour', 'stopped', 40)):
             with self.subTest(window=window):
                 reg, units = fixture('e4-v1')
                 reg['pools']['B'] = f'claude:{window}'
+                reg['quota_caps'] |= {'claude:five_hour': 40, 'claude:weekly': 40}
 
                 def windows(q, i):
                     if i == 1:
@@ -198,8 +219,146 @@ class LedgerTest(unittest.TestCase):
                 out = finish(Ledger(reg, units), choose_review(lambda _: False),
                              lambda i: 21 if i < 2 else 0, windows)
                 self.assertEqual(out['decision'], expected)
-                self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 21)
+                self.assertEqual(out['quota_by_pool']['cursor:own']['observed_points'], 21)
                 self.assertEqual(out['quota_by_pool'][f'claude:{window}']['observed_points'], points)
+
+    def test_either_cursor_cap_stops_the_next_run_whichever_pool_the_arm_names(self):
+        # Composer arms name their own pool, and a leak into the third-party one stops them all the same.
+        for arm in ('own', 'third_party'):
+            for own, third, reached in ((40, 9, 'cursor:own'), (39, 10, 'cursor:third_party'), (39, 9, None)):
+                with self.subTest(arm=arm, own=own, third=third):
+                    reg, units = fixture()
+                    reg['pools'] = dict.fromkeys(reg['arms'], f'cursor:{arm}')
+                    ledger = Ledger(reg, units)
+                    out = finish(ledger, choose_worker(), alter_quota=spent(own, third))
+                    used = {'cursor:own': own, 'cursor:third_party': third}
+                    self.assertEqual({pool: total['observed_points'] for pool, total in out['quota_by_pool'].items()},
+                                     used)
+                    self.assertEqual(out['quota_by_arm']['A']['observed_points'], used[f'cursor:{arm}'])
+                    if reached:
+                        self.assertEqual((out['decision'], out['next']), ('stopped', None))
+                        self.assertEqual(out['reason'], f'{reached} reached the registered quota cap.')
+                        self.assertEqual(out['quota_cap_reached'], {reached: used[reached]})
+                        self.assertEqual(len(ledger.quota), 1)
+                    else:
+                        self.assertEqual((out['decision'], out['quota_cap_reached']), ('replace_with_reserves', {}))
+                        self.assertEqual(len(ledger.quota), 8)
+
+    def test_a_quota_event_without_both_readings_is_refused(self):
+        ledger = Ledger(*fixture())
+        action = run_to_quota(ledger, choose_worker(lambda _: 'blocked'))
+        good = quota_event(action, 0, 0, 1)
+        prior = ledger.report()
+        for edge in ('before', 'after'):
+            one_figure = {'captured_at': good[edge]['captured_at'], **good[edge]['own'],
+                          'payAsYouGo': good[edge]['payAsYouGo']}
+            without = {key: value for key, value in good[edge].items() if key != 'third_party'}
+            unread = good[edge] | {'third_party': good[edge]['third_party'] | {'usedPercent': None}}
+            for bad in (one_figure, without, unread):
+                with self.subTest(edge=edge, bad=bad), self.assertRaisesRegex(ValueError, 'fields|usedPercent'):
+                    ledger.apply(good | {edge: bad})
+                self.assertEqual(ledger.report(), prior)
+        ledger.apply(good)
+        self.assertEqual(ledger.next_action()['event'], 'run')
+
+    def test_a_reset_of_one_pool_leaves_only_that_pool_unmeasured_and_blocks(self):
+        for reset, other in (('own', 'third_party'), ('third_party', 'own')):
+            with self.subTest(reset=reset):
+                def change(event, _):
+                    event['after'][reset]['resetsAt'] = '2027-01-09T00:00:00Z'
+                    return event
+
+                ledger = Ledger(*fixture())
+                out = finish(ledger, choose_worker(), alter_quota=change)
+                self.assertEqual((out['decision'], len(ledger.quota)), ('stopped', 1))
+                self.assertIn(f'Unresolved quota gap in cursor:{reset} half-block 1/A: reset period changed',
+                              out['reason'])
+                self.assertEqual(out['quota_by_pool'][f'cursor:{reset}']['unavailable_blocks'], 1)
+                self.assertEqual(out['quota_by_pool'][f'cursor:{other}']['observed_points'], 0)
+
+    def test_a_full_pool_shows_no_use_of_its_cap(self):
+        for full in ('own', 'third_party'):
+            for before, after, blocked in ((100, 100, True), (99, 100, True), (99, 99, False)):
+                with self.subTest(full=full, before=before, after=after):
+                    def change(event, i):
+                        event['before'][full]['usedPercent'] = after if i else before
+                        event['after'][full]['usedPercent'] = after
+                        return event
+
+                    ledger = Ledger(*fixture())
+                    out = finish(ledger, choose_worker(), alter_quota=change)
+                    self.assertEqual(len(ledger.quota), 1 if blocked else 8)
+                    if blocked:
+                        self.assertIn(f'Unresolved quota gap in cursor:{full}', out['reason'])
+                        self.assertIn('read 100%', out['reason'])
+                        self.assertIsNone(out['quota_by_pool'][f'cursor:{full}']['observed_points'])
+
+        def unbounded(event, i):
+            if i == 1:
+                event['before'] = None
+                event['after']['third_party']['usedPercent'] = 100
+            return event
+
+        out = finish(Ledger(*fixture('e4-v1')), choose_review(lambda _: False), alter_quota=unbounded)
+        self.assertEqual(out['decision'], 'stopped')
+        self.assertIsNone(out['quota_by_block'][1]['pools']['cursor:third_party']['bounded_points'])
+        self.assertEqual(out['quota_by_block'][1]['pools']['cursor:own']['bounded_points'], 1)
+
+    def test_e0_calibrates_on_the_arm_pool_alone(self):
+        def third_party_used_between_blocks(event, i):
+            event['before']['third_party']['usedPercent'] = event['after']['third_party']['usedPercent'] = i
+            return event
+
+        out = finish(Ledger(*fixture('e0-v1', 6)), choose_worker(), lambda i: 10 if i == 0 else 0,
+                     third_party_used_between_blocks)
+        self.assertEqual((out['decision'], out['metrics']['window_points']), ('one_arm', 10))
+
+    def test_e4_arms_on_two_cursor_pools_share_one_stream_of_snapshots(self):
+        reg, units = fixture('e4-v1')
+        reg['pools']['B'] = 'cursor:third_party'
+        review = choose_review(lambda _: False)
+        ledger = Ledger(reg, units)
+        out = finish(ledger, review, lambda _: 1)
+        halves = len(ledger.quota) // 2
+        self.assertEqual(out['decision'], 'keep_composer')
+        self.assertEqual({arm: total['observed_points'] for arm, total in out['quota_by_arm'].items()},
+                         {'A': halves, 'B': halves})
+        self.assertEqual({pool: total['observed_points'] for pool, total in out['quota_by_pool'].items()},
+                         {'cursor:own': halves, 'cursor:third_party': halves})
+        ledger = Ledger(reg, units)
+        out = finish(ledger, review, lambda _: 2)
+        self.assertEqual((out['decision'], out['quota_cap_reached']), ('stopped', {'cursor:third_party': 10}))
+
+        # The second half-block belongs to the other pool, and still follows and is bounded by the first.
+        ledger = Ledger(reg, units)
+        ledger.apply(quota_event(run_to_quota(ledger, review), 1, 0, 1))
+        action = run_to_quota(ledger, review)
+        self.assertEqual(action['arm'], 'B')
+        with self.assertRaisesRegex(ValueError, 'out of order or overlapping'):
+            ledger.apply(quota_event(action, 0, 0, 1, pool='third_party', other=1))
+        ledger.apply(quota_event(action, 2, 0, 1, pool='third_party', other=1) | {'before': None})
+        self.assertEqual({pool: reading['bounded_points'] for pool, reading in ledger.quota[1]['pools'].items()},
+                         {'cursor:own': 1, 'cursor:third_party': 2})
+
+    def test_a_replacement_fills_only_the_unmeasured_pool(self):
+        ledger = Ledger(*fixture())
+        action = run_to_quota(ledger, choose_worker(lambda _: 'blocked'))
+
+        def reading(own, third_party):
+            event = quota_event(action, 0, 0, own)
+            event['after']['third_party']['usedPercent'] = third_party
+            return event
+
+        ledger.apply(reading(20, 100))
+        self.assertIsNone(ledger.next_action())
+        with self.assertRaisesRegex(ValueError, 'replacement quota must have usable readings'):
+            ledger.apply(reading(1, 100))
+        ledger.apply(reading(1, 3))
+        self.assertEqual({pool: total['observed_points'] for pool, total in ledger.report()['quota_by_pool'].items()},
+                         {'cursor:own': 20, 'cursor:third_party': 3})
+        self.assertEqual(ledger.next_action()['event'], 'run')
+        with self.assertRaisesRegex(ValueError, 'not for the current half-block'):
+            ledger.apply(reading(1, 3))
 
     def test_final_cap_still_allows_oracle_scoring_but_never_extension(self):
         for points in (40, 41):
@@ -207,7 +366,7 @@ class LedgerTest(unittest.TestCase):
             out = finish(Ledger(reg, units), choose_worker(), lambda i: points if i == 7 else 0)
             self.assertEqual(out['decision'], 'replace_with_reserves')
             self.assertEqual(out['metrics']['first_passes'], 12)
-            self.assertEqual(out['quota_cap_reached'], {'cursor': points})
+            self.assertEqual(out['quota_cap_reached'], {'cursor:own': points})
 
         reg, units = fixture('ab-v1')
         ledger = Ledger(reg, units)
@@ -233,8 +392,8 @@ class LedgerTest(unittest.TestCase):
         ledger.apply(full[0])
         out = finish(ledger, choose, lambda _: 2)
         self.assertEqual(out['decision'], 'keep_a')
-        self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 24)
-        self.assertEqual(out['quota_by_pool']['cursor']['unavailable_blocks'], 0)
+        self.assertEqual(out['quota_by_pool']['cursor:own']['observed_points'], 24)
+        self.assertEqual(out['quota_by_pool']['cursor:own']['unavailable_blocks'], 0)
 
     def test_missing_before_can_be_bounded_by_previous_after_in_same_reset(self):
         reg, units = fixture('e4-v1')
@@ -245,7 +404,7 @@ class LedgerTest(unittest.TestCase):
                     if i == 1:
                         q['before'] = None
                         if change_reset:
-                            q['after']['resetsAt'] = '2027-01-09T00:00:00Z'
+                            q['after']['own']['resetsAt'] = '2027-01-09T00:00:00Z'
                     return q
 
                 out = finish(Ledger(reg, units), choose_review(lambda _: False),
@@ -262,7 +421,7 @@ class LedgerTest(unittest.TestCase):
             out = finish(ledger, choose_worker(outcome),
                          alter_quota=lambda q, i: q | {'after': None} if i == 11 else q)
             self.assertEqual(out['decision'], expected)
-            self.assertEqual(out['quota_by_pool']['cursor']['unavailable_blocks'], 1)
+            self.assertEqual(out['quota_by_pool']['cursor:own']['unavailable_blocks'], 1)
             self.assertIsNone(out['next'])
             with self.assertRaisesRegex(ValueError, 'no registered extension'):
                 ledger.apply({'event': 'extend'})
@@ -270,13 +429,14 @@ class LedgerTest(unittest.TestCase):
     def test_quota_gap_stops_only_its_pool_until_the_next_required_half(self):
         reg, units = fixture('e4-v1')
         reg['pools']['B'] = 'claude:weekly'
+        reg['quota_caps'] |= {'claude:five_hour': 40, 'claude:weekly': 40}
         ledger = Ledger(reg, units)
         out = finish(ledger, choose_review(lambda _: False),
                      alter_quota=lambda q, i: q | {'after': None} if i == 0 else q)
         self.assertEqual(out['decision'], 'stopped')
-        self.assertIn('Unresolved quota gap in cursor', out['reason'])
+        self.assertIn('Unresolved quota gap in cursor:own', out['reason'])
         self.assertEqual([block['pool'] for block in out['quota_by_block']],
-                         ['cursor', 'claude:weekly', 'claude:weekly'])
+                         ['cursor:own', 'claude:weekly', 'claude:weekly'])
 
     def test_quota_snapshots_must_enclose_recorded_attempts(self):
         reg, units = fixture()
@@ -638,7 +798,7 @@ class ExperimentCliTest(unittest.TestCase):
     def finish_replacement(self, order):
         at_start = self.report()
         index = len(at_start['quota_by_block'])
-        used = at_start['quota_by_pool']['cursor']['observed_points']
+        used = at_start['quota_by_pool']['cursor:own']['observed_points']
         while (action := self.report()['next']) is not None:
             if action['event'] == 'run':
                 self.assertEqual(action['number'], order.pop(0)['number'])
@@ -668,7 +828,7 @@ class ExperimentCliTest(unittest.TestCase):
         self.assertEqual([row for row in out['paired_outcomes'] if row['unit'] not in replacements.values()], retained)
         self.assertEqual(out['decision'], 'continue')
         self.assertEqual(out['metrics']['first_passes'], 4)
-        self.assertEqual(out['quota_by_pool']['cursor']['observed_points'], 8)
+        self.assertEqual(out['quota_by_pool']['cursor:own']['observed_points'], 8)
         self.assertEqual(out['replacement'], self.reg['replacement'])
         altered = json.loads(self.ledger.read_bytes())
         altered['prior']['events'].pop()
@@ -826,7 +986,7 @@ class ExperimentCliTest(unittest.TestCase):
         self.assertEqual(closed, self.report())
         self.assertEqual(closed['decision'], 'void')
         self.assertEqual(closed['reason'], voided['reason'])
-        self.assertEqual(closed['quota_by_pool']['cursor']['observed_points'], 2)
+        self.assertEqual(closed['quota_by_pool']['cursor:own']['observed_points'], 2)
         self.assertIsNone(closed['next'])
 
     def test_observed_drift_at_extension_handoff_persists_the_void(self):
