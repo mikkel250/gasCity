@@ -364,10 +364,11 @@ class Suite:
     def detail(self):
         """The output for a retry, which has little room: without the tests that passed, if another failed.
 
+        After a hang or a crash nothing is left out: go test can credit the trace to a parallel test that passed.
         No check reads this.
         """
         final = self.final()
-        if not any('fail' in actions for actions in final.values()):
+        if self.abnormal or self.crashed or not any('fail' in actions for actions in final.values()):
             return self.output
         return ''.join(text for key, text in self.lines if final.get(key) != {'pass'}) or self.output
 
@@ -1020,8 +1021,12 @@ class Judge:
             suite = self.suite_twice_if_abnormal(source, private)
             problem = self.not_failing(suite, accepted, passing_rule)
             if attempt == 2 and (problem or suite.final() != final):
+                # Named here, because a subtest that passed isn't in the detail.
+                now = suite.final()
+                changed = sorted({name for package, name in now.keys() | final.keys()
+                                  if now.get((package, name)) != final.get((package, name))})
                 raise Quality('red:not-repeatable', 'the second run differed: '
-                              + (problem[1] if problem else 'other subtests failed'), suite.detail)
+                              + (problem[1] if problem else 'other results for ' + ', '.join(changed)), suite.detail)
             if problem:
                 raise Quality(f'red:{problem[0]}', problem[1], suite.detail)
             if changed := self.differences(self.tests, source, extra):
