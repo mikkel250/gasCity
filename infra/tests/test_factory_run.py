@@ -19,6 +19,7 @@ BATCH = ['seed', 'plan', 'launch', 'wait', 'collect']
 STEPS = BATCH + ['review', 'check-publish']
 FIX = ['fix-plan', 'fix-launch', 'fix-wait', 'fix-collect', 'recheck']
 URL = 'https://github.com/mikkel250/gascity-stockroom-pilot/pull/7'
+FAKE_COMMAND = 'import sys; sys.path.insert(0, "."); from infra.tests.test_factory_run import fake_command; fake_command()'
 
 
 def digest(path):
@@ -33,6 +34,11 @@ def fake_command():
 
     home = Path.home()
     mode = os.environ['SCENARIO']
+    is_haiku = 'TEST_HAIKU' in os.environ
+    batch.haiku.IMAGE = None if mode == 'unpinned' else 'sha256:' + 'd' * 64
+    profile = (dict(profile='haiku-pilot-v1', requested_model='claude-haiku-5-5', provider='claude')
+               if is_haiku else PROFILE)
+    image_id = batch.haiku.IMAGE if is_haiku else batch.IMAGE
     running = home / 'running'
     git = subprocess.run
     seed = batch.fix_planner._seed
@@ -48,18 +54,23 @@ def fake_command():
         event('seed')
         return base
 
-    def review(bundle, base, candidate, spec, plan, output, *, run, image, login_volume):
+    def check_options(image, login_volume, model):
+        assert (image, login_volume, model) == (image_id, None if is_haiku else batch.LOGIN_VOLUME,
+                                                profile['requested_model'])
+
+    def review(bundle, base, candidate, spec, plan, output, *, run, image, login_volume, model='auto'):
         assert bundle.read_bytes() == b'candidate' and candidate == '2' * 40
         assert json.loads(plan.read_bytes())['base_commit'] == base
         assert spec.read_bytes() == (ROOT / 'benchmark/dev/D1/spec.md').read_bytes()
-        assert (image, login_volume) == (batch.IMAGE, batch.LOGIN_VOLUME)
+        check_options(image, login_volume, model)
         event('review')
         outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person'}.get(
             mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch') else 'clean')
         (output / 'outcome.json').write_text(json.dumps(dict(run=run, outcome=outcome)))
         return dict(outcome=outcome, reason='missing_packet' if mode == 'partial' else '')
 
-    def fix_plan(review_dir, bundle, spec, output, *, image, login_volume):
+    def fix_plan(review_dir, bundle, spec, output, *, image, login_volume, model='auto'):
+        check_options(image, login_volume, model)
         assert json.loads((review_dir / 'outcome.json').read_bytes())['outcome'] == 'fix_needed'
         assert bundle.read_bytes() == b'candidate' and spec.name == 'spec.md'
         event('fix-plan')
@@ -69,7 +80,9 @@ def fake_command():
         (output / 'planner-run.json').write_text('{}')
         return dict(outcome='ready', reason='', seed='c' * 40)
 
-    def recheck(review_dir, fix_dir, bundle, spec, fix_bundle, candidate, output, *, run, image, login_volume):
+    def recheck(review_dir, fix_dir, bundle, spec, fix_bundle, candidate, output, *, run, image, login_volume,
+                model='auto'):
+        check_options(image, login_volume, model)
         assert bundle.read_bytes() == b'candidate' and fix_bundle.read_bytes() == b'fixed' and candidate == '4' * 40
         assert spec.read_bytes() != (fix_dir / 'spec.md').read_bytes()
         event('recheck')
@@ -110,7 +123,8 @@ def fake_command():
         return dict(reason='pass', state='open_pr', candidate='9' * 40, url=URL)
 
     def planner(argv):
-        assert '--run-mode' in argv
+        assert '--run-mode' in argv and argv[argv.index('--image') + 1] == image_id
+        assert ('--login-volume' in argv) == (not is_haiku)
         out = Path(argv[argv.index('--output') + 1])
         out.mkdir()
         base = argv[argv.index('--base-commit') + 1]
@@ -120,11 +134,23 @@ def fake_command():
         if mode == 'blocked':
             plan.update(status='blocked', questions=[{'question': 'Which records?'}])
         (out / 'plan.json').write_text(json.dumps(plan))
-        record = dict(PROFILE, outcome=plan['status'], plan_sha256=digest(out / 'plan.json'))
+        record = dict(profile, outcome=plan['status'], plan_sha256=digest(out / 'plan.json'))
         if mode == 'provider':
             record.update(outcome='refused', reason='cli_failed')
         (out / 'planner-run.json').write_text(json.dumps(record))
         return {'blocked': 3, 'provider': 2}.get(mode, 0)
+
+    def quota(command, name, stdout, stderr, timeout):
+        from infra.tests.test_planner_runner import claude_stream
+        assert is_haiku and image_id in command and '/opt/claude/claude' in command
+        assert command[command.index('--model') + 1] == 'claude-haiku-5-5'
+        assert command[command.index('--tools') + 1] == ''
+        assert command[-1] == 'Reply OK' and 'CLAUDE_CODE_OAUTH_TOKEN' in command
+        event('quota')
+        paid = mode == 'paid' or (mode == 'paid-launch' and running.exists())
+        high = mode == 'weekly' or (mode == 'weekly-launch' and running.exists())
+        stdout.write_bytes(claude_stream('OK', paid=paid, used=0.75 if high else 0.749, is_error=mode == 'error'))
+        return 0
 
     def tool(argv, **kwargs):
         args = list(map(str, argv))
@@ -135,7 +161,13 @@ def fake_command():
             text = value if isinstance(value, str) else json.dumps(value)
             return subprocess.CompletedProcess(args, code, text.encode(), b'')
 
+        if args[0] == 'infra/operator/claude-factory-up':
+            assert is_haiku and args[2] == image_id and not running.exists()
+            event('haiku-up')
+            running.write_text(args[1] + '-city-1')
+            return reply('NOT_FOR_LOGS')
         if args[0] == 'cursor-agent':
+            assert not is_haiku
             assert args[1:] == ['usage', '--json']
             event('usage')
             paid = (mode == 'paid' or (mode == 'paid-launch' and running.exists())
@@ -163,15 +195,15 @@ def fake_command():
         if args[0] == 'volume':
             return reply(batch.LOGIN_VOLUME)
         if args[0] == 'image':
-            return reply(batch.IMAGE)
+            return reply(image_id)
         if args[0] == 'compose':
-            assert not running.exists()
+            assert not is_haiku and not running.exists()
             assert '--wait' in args and '--no-build' in args and 'never' in args
             running.write_text(args[args.index('-p') + 1] + '-city-1')
             return reply()
         if args[0] == 'inspect':
             if '{{.Image}}' in args:
-                return reply('other' if mode == 'image' else batch.IMAGE)
+                return reply('other' if mode == 'image' else image_id)
             return reply(dict(Running=running.exists(), StartedAt=(home / 'start').read_text()))
         if args[0] == 'stop':
             event('stop', args[-1])
@@ -181,6 +213,7 @@ def fake_command():
             assert 'usage' not in args[-1]  # The image's CLI doesn't have that command.
             return reply()
         if args[0] == 'run':
+            assert not is_haiku
             return reply()
         assert args[0] == 'exec' and running.read_text() in args, args
         if 'pilot-run' in args:
@@ -193,7 +226,7 @@ def fake_command():
                 plan = home / 'plan.json'
                 if args[-1] == 'run-fix':
                     event('fix-launch')
-                snapshot = dict(PROFILE, run=args[-1], base=json.loads(plan.read_bytes())['base_commit'],
+                snapshot = dict(profile, run=args[-1], base=json.loads(plan.read_bytes())['base_commit'],
                                 plan_sha256=digest(plan), config_sha256='a' * 64, main='b' * 40, beads=['B1'])
                 if mode == 'wrong-beads':
                     snapshot['beads'] = ['B2']
@@ -215,8 +248,9 @@ def fake_command():
             return reply(dict(schema=1, commits=commits, **{k: snap[k] for k in
                               ('base', 'profile', 'config_sha256', 'plan_sha256')}))
         if args[-1].endswith('validate-profile.py'):
-            return reply(PROFILE)
+            return reply(profile)
         if 'status' in args:
+            assert args[-2].endswith('/' + profile['provider'] + '-guard')
             held = mode == 'held' and (home / 'snapshot').exists()
             return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
@@ -250,7 +284,8 @@ def fake_command():
         return 0, dict(result, reason='pass')
 
     with (patch.object(subprocess, 'run', tool), patch.object(batch.fix_planner, '_seed', make_seed),
-          patch.object(batch.runner, 'main', planner), patch.object(batch.export_candidate, 'export', export),
+          patch.object(batch.runner, 'run_container', quota), patch.object(batch.runner, 'main', planner),
+          patch.object(batch.export_candidate, 'export', export),
           patch.object(batch.lineage, 'run', lineage), patch.object(review_steps, 'review', review),
           patch.object(review_steps, 'plan_fix', fix_plan), patch.object(review_steps, 'recheck', recheck),
           patch.object(stockroom, 'run', publisher)):
@@ -279,8 +314,7 @@ class FactoryRunTests(unittest.TestCase):
         args = ['resume', self.directory.name] if resume else self.new
         if publish:
             args = [*args, '--publish']
-        script = 'import sys; sys.path.insert(0,"."); from infra.tests.test_factory_run import fake_command; fake_command()'
-        p = subprocess.run([sys.executable, '-IBc', script, *args], env=dict(self.env, SCENARIO=mode), cwd=ROOT,
+        p = subprocess.run([sys.executable, '-IBc', FAKE_COMMAND, *args], env=dict(self.env, SCENARIO=mode), cwd=ROOT,
                            text=True, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, status, p.stdout + p.stderr)
         state, = self.root.glob('*/run.json')
@@ -324,6 +358,56 @@ class FactoryRunTests(unittest.TestCase):
         self.assertGreater(summary['total_seconds'], 0)
         self.assertEqual(self.calls.count('review '), 1)
         self.assertEqual(self.calls.count('create '), 1)
+
+    def haiku(self):
+        self.prepare()
+        self.env['TEST_HAIKU'] = '1'
+        self.new.extend(['--profile', 'haiku-pilot-v1'])
+
+    def test_haiku_survives_resume_and_runs_both_batches_without_cursor(self):
+        self.haiku()
+        self.command('kill-plan', status=-signal.SIGKILL)
+        self.assertEqual(self.data['profile'], 'haiku-pilot-v1')
+        self.assertIn('ready to publish', self.command('fix', resume=True))
+        self.assertEqual([t['step'] for t in self.tries], ['seed', 'plan'] + BATCH[1:] + ['review'] + FIX + ['check-publish'])
+        self.assertEqual(self.calls.count('haiku-up '), 2)
+        self.assertEqual(self.calls.count('quota '), 7)
+        for attempt in self.tries:
+            self.assertEqual((attempt['profile'], attempt['requested_model']), ('haiku-pilot-v1', 'claude-haiku-5-5'))
+        for path in self.directory.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'NOT_FOR_LOGS', path.read_bytes())
+
+    def test_old_run_resumes_on_auto_only(self):
+        self.prepare()
+        self.command('kill-plan', status=-signal.SIGKILL)
+        self.assertEqual(self.data.pop('profile'), 'auto-pilot-v1')
+        (self.directory / 'run.json').write_text(json.dumps(self.data))
+        self.assertIn('ready to publish', self.command(resume=True))
+        self.assertTrue(all(t['profile'] == 'auto-pilot-v1' for t in self.tries))
+
+    def test_haiku_refuses_overage_weekly_limit_and_provider_errors(self):
+        for mode, reason in [('paid', 'overage'), ('paid-launch', 'overage'), ('weekly', '75%'),
+                             ('weekly-launch', '75%'), ('error', 'provider_error')]:
+            with self.subTest(mode=mode):
+                self.haiku()
+                self.assertIn(reason, self.command(mode, status=1))
+                self.assertEqual(self.tries[-1]['step'], 'launch' if 'launch' in mode else 'plan')
+                self.assertNotIn('check-publish ', self.calls)
+                self.assertFalse(any(call.startswith('launch ') for call in self.calls))
+
+    def test_haiku_refuses_shell_credentials_even_when_empty_and_unpinned_image(self):
+        self.haiku()
+        for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', None):
+            with self.subTest(key=key):
+                env = dict(self.env)
+                if key:
+                    env[key] = ''
+                done = subprocess.run([sys.executable, '-IBc', FAKE_COMMAND, *self.new], cwd=ROOT, capture_output=True,
+                                      text=True, env=dict(env, SCENARIO='unpinned'), timeout=10)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(key or 'qualified Haiku image ID', done.stderr)
+                self.assertFalse(list(self.root.glob('*/run.json')))
 
     def test_kill_and_resume_once_at_every_step(self):
         for index, step in enumerate(STEPS):

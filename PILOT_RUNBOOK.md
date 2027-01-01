@@ -98,6 +98,8 @@ Who decides what during a batch:
 
 ### Plan a batch
 
+For Haiku, use the [stockroom command](#from-a-stockroom-spec-to-an-open-pr) below. The following example is for Cursor.
+
 The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, `auto` on the [Auto image](#auto-batch-image), or `gpt-6-luna-medium` on the [Luna image](#luna-batch-image)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has made live calls on Auto, and on Luna on December 29, 2026: twice the Luna CLI exited 1 with `Checkpoint persistence failed`, a fault that comes and goes, and in the one call that finished, preflight refused both answers. Take a quota snapshot before and after it.
 
 The image and the login volume come from the same running Compose `city` container, which must run a [batch image](#batch-image-build-install-and-roll-back): the pinned Option C image has no active profile, so the runner refuses it (`invalid_profile`). The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
@@ -182,7 +184,7 @@ Never start one factory's image on another's volumes. Before you start, check th
 
 ### Haiku batch image (H4, offline only)
 
-**Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
+**The updated planner needs a newly built and qualified image.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs the planner and both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
 
 Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts four profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
@@ -207,7 +209,7 @@ The Haiku image is the same pinned Option C image plus three layers. The first h
 
 - **Install** it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`. A city that a Composer image created is not migrated: the validator refuses it because its provider and agents differ from the profile.
 - **Login:** start it only as described under [Install and qualify a Haiku factory](#install-and-qualify-a-haiku-factory). A plain `docker compose up` gives it no login.
-- **Plans:** this profile's planner is Composer, and the profile records that. A Haiku batch needs a plan that was [accepted earlier](#plan-a-batch). If Cursor is out of quota and no accepted plan exists, there is nothing to dispatch on Haiku.
+- **Plans:** rebuild the batch image for the Haiku planner. Earlier Haiku images name Composer and cannot run this workflow. After qualification, set `IMAGE` in [`infra/operator/haiku.py`](infra/operator/haiku.py) to the printed batch image ID, not `CLAUDE_IMAGE`.
 - **Manual probe:** the `cursor-smoke` agent stays in the city, but its guard refuses to start Cursor while the active profile names Claude (`profile launches claude through another command`).
 - **Records:** `prepare` and `launch` record `haiku-pilot-v1`, its hash, `claude` and `claude-haiku-5-5` as they do for Composer, and `config_sha256` also covers `claude-guard`.
 - **Quota:** a Haiku quota error pauses dispatch like any provider error; nothing switches profiles. Pause Haiku dispatch at 75% of the Claude week.
@@ -218,7 +220,7 @@ With no network and a fake token, the real pinned CLI, started by Gas City, got 
 
 #### Install and qualify a Haiku factory
 
-Not done yet: everything here has run only offline with a fake token. Don't run a live Haiku batch before the live `help` pilot in step 5 has passed.
+Don't run a live Haiku batch before the live `help` pilot in step 5 has passed.
 
 1. **Owner, once:** store the token in Keychain ([subscription login](#claude-code-image-and-subscription-login)).
 2. Build the image and run its checks (above), plus the login rehearsal, which uses a fake token and no network. Keep the image ID.
@@ -384,7 +386,7 @@ Each worker gets a new context pack just before it starts, after its clean tree 
 
 ### From a stockroom spec to an open PR
 
-Run on the host with the [planner dependencies](infra/planner/requirements.txt), the qualified Auto image and login, and no other factory running. Use a trusted local stockroom repository and the full SHA of the real `main` commit, **not** the batch's parentless seed. The default `--target` is `mikkel250/gascity-stockroom-pilot`.
+Run on the host with the [planner dependencies](infra/planner/requirements.txt), a qualified image and login (Auto by default), and no other factory running. Use a trusted local stockroom repository and the full SHA of the real `main` commit, **not** the batch's parentless seed. The default `--target` is `mikkel250/gascity-stockroom-pilot`.
 
 ```sh
 factory=infra/operator/factory-run
@@ -392,6 +394,8 @@ factory=infra/operator/factory-run
 # Or start at host lineage, using candidate.bundle, chain.json, plan.json and spec.md:
 "$factory" new --candidate "$dir" --repo "$repo" --base "$base"
 ```
+
+For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps a short Haiku call checks that paid overage is disabled and weekly use is below 75%. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
 
 Add `--publish` to either `new` command to open a PR after a clean review or one verified fix. Without it, the publisher checks locally and stops at **ready to publish**. Run `infra/operator/factory-run resume ID --publish` to open that PR. The [publisher setup](infra/publisher/README.md#stockroom-publisher) must be complete first. Nothing merges the PR or runs a held-out oracle.
 

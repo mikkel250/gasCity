@@ -28,6 +28,20 @@ class Run:
     def __init__(self, path, data):
         self.path, self.data = path, data
         self.tries = data['tries']
+        self.profile = data.get('profile', batch.PROFILE)
+        self.haiku = self.profile == batch.runner.HAIKU_PROFILE
+        if not self.haiku and self.profile != batch.PROFILE:
+            raise batch.Stop('unrecognized run profile')
+        self.model = batch.runner.PLANNER_MODELS[self.profile]
+        if any(t['profile'] != self.profile or t['requested_model'] != self.model for t in self.tries):
+            raise batch.Stop('run profile or model changed')
+        self.image = batch.haiku.IMAGE if self.haiku else batch.IMAGE
+        self.provider = 'claude' if self.haiku else 'cursor'
+        if self.haiku:
+            try:
+                batch.haiku.check(self.image)
+            except ValueError as exc:
+                raise batch.Stop(str(exc)) from None
         self.seed, self.plan, self.collect = ('lineage',) * 3 if data.get('candidate') else ('seed', 'plan', 'collect')
 
     def save(self):
@@ -53,7 +67,7 @@ class Run:
 
     def attempt(self, name, number, work):
         self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
-                            outcome='running', reason=None, hashes={}, profile=batch.PROFILE, requested_model=batch.MODEL,
+                            outcome='running', reason=None, hashes={}, profile=self.profile, requested_model=self.model,
                             model_reason='only approved profile with quota')
         self.out = self.path / self.current['directory']
         self.data.pop('summary', None)
@@ -193,8 +207,8 @@ def review(run):
     step = run.current['step']
     spec = run.file(run.seed, 'spec.md')
     bundle = run.file(run.collect, 'candidate.bundle')
-    options = dict(image=batch.IMAGE, login_volume=batch.LOGIN_VOLUME)
-    batch.subscription()
+    options = dict(image=run.image, model=run.model, login_volume=None if run.haiku else batch.LOGIN_VOLUME)
+    batch.subscription(run)
     if step == 'review':
         result = review_steps.review(bundle, run.latest(run.seed)['seed'], run.latest(run.collect)['candidate'],
                                      spec, run.file(run.plan, 'plan.json'), run.out, run=pilot(run), **options)
@@ -262,9 +276,10 @@ def workflow(run):
 
 def new(args):
     path = ROOT / uuid.uuid4().hex[:16]
+    run = Run(path, dict(profile=args.profile, repo=str(args.repo.resolve()), base=args.base, target=args.target,
+                         publish=args.publish, candidate=str(args.candidate.resolve()) if args.candidate else None,
+                         tries=[]))
     path.mkdir()
-    run = Run(path, dict(repo=str(args.repo.resolve()), base=args.base, target=args.target, publish=args.publish,
-                         candidate=str(args.candidate.resolve()) if args.candidate else None, tries=[]))
     if args.spec:
         spec = path / 'spec.md'
         spec.write_bytes(args.spec.read_bytes())
@@ -280,6 +295,7 @@ def main():
     inputs = start.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--spec', type=Path)
     inputs.add_argument('--candidate', type=Path)
+    start.add_argument('--profile', choices=(batch.PROFILE, batch.runner.HAIKU_PROFILE), default=batch.PROFILE)
     start.add_argument('--target', default='mikkel250/' + stockroom.PREVIEW)
     start.add_argument('--publish', action='store_true')
     start.add_argument('--repo', type=Path, required=True)
