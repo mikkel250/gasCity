@@ -2,6 +2,7 @@
 import csv
 import errno
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -72,14 +73,49 @@ class CallRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(calls.Failed, 'invalid_call_record'):
             self.call([self.one])
 
+    def test_start_is_synced_before_launch_and_streams_before_the_end(self):
+        synced = []
+        fsync = os.fsync
+
+        def track(fd):
+            fsync(fd)
+            for path in (self.one, self.one / 'stream-1.jsonl', self.one / 'stderr-1.txt'):
+                if path.exists() and os.path.samefile(path, fd):
+                    synced.append((path.name, self.start.exists(), self.end.exists()))
+
+        def launch(*args):
+            self.assertEqual(synced, [('1', True, False)])
+            return self.launch(*args)
+
+        with mock.patch.object(os, 'fsync', track):
+            calls.obtain(self.one, (), 1, self.inputs, [], launch, mock.Mock())
+        self.assertCountEqual(synced, [('1', True, False), ('stream-1.jsonl', True, False),
+                                       ('stderr-1.txt', True, False), ('1', True, True)])
+
+    def test_unknown_transport_refusal_is_not_a_result_on_an_authorized_repeat(self):
+        self.call()
+
+        def launch(name, stdout, stderr):
+            stdout.write_bytes(b'new')
+            stderr.write_bytes(b'')
+            return 0
+
+        judge = mock.Mock(side_effect=[calls.Failed('new_transport_failure'), 'fresh answer'])
+        attempts = []
+        self.assertEqual(calls.obtain(self.two, [self.one], 1, self.inputs, attempts, launch, judge), 'fresh answer')
+        self.assertEqual(judge.call_args.args[0], b'new')
+        self.assertEqual([a['replayed'] for a in attempts], [False])
+
     def test_start_must_survive_the_launch_unchanged(self):
         def changed(name, stdout, stderr):
             status = self.launch(name, stdout, stderr)
             self.start.write_bytes(self.start.read_bytes() + b' ')
             return status
 
+        attempts = []
         with self.assertRaisesRegex(calls.Failed, 'invalid_call_record'):
-            calls.obtain(self.one, (), 1, self.inputs, [], changed, self.fail)
+            calls.obtain(self.one, (), 1, self.inputs, attempts, changed, self.fail)
+        self.assertEqual([a['outcome'] for a in attempts], ['invalid_call_record'])
         self.assertFalse(self.end.exists())
 
     def test_damaged_start_and_orphaned_correction_stop_before_a_new_call(self):
@@ -118,7 +154,7 @@ class FixPlannerTests(unittest.TestCase):
             stderr.write_bytes(b'')
             return 0
         self.commands.append(command)
-        number = len(self.record['attempts']) + 1
+        number = len(self.record['attempts'])
         start = json.loads((self.output / f'call-{number}.start.json').read_text())
         self.assertEqual(start['container'], name)
         self.assertEqual(start['prompt_sha256'], runner.sha256(command[-1].encode()))

@@ -13,6 +13,8 @@ import time
 import uuid
 
 from infra.planner.preflight import unique_json_object
+from infra.reviewer import fix_round
+from infra.reviewer.findings import InvalidOutput
 
 
 class Failed(Exception):
@@ -27,6 +29,14 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def publish(path, record):
     """Publish a whole record or none, without replacing an earlier one."""
     data = (json.dumps(record, sort_keys=True) + '\n').encode()
@@ -35,6 +45,7 @@ def publish(path, record):
         temp.flush()
         os.fsync(temp.fileno())
         os.link(temp.name, path)
+    _sync(path.parent)
     return digest(data)
 
 
@@ -100,6 +111,8 @@ def obtain(output, previous, number, inputs, attempts, launch, judge):
             if saved is None:
                 continue
             data, errors, status, elapsed, end_digest = saved
+            entry.update(exit_code=status, duration_ms=elapsed, end_sha256=end_digest)
+            attempts.append(entry)
         else:
             if number == 1 and any({'call-2.start.json', 'call-2.end.json'}.intersection(os.listdir(old))
                                    for old in previous):
@@ -107,28 +120,47 @@ def obtain(output, previous, number, inputs, attempts, launch, judge):
             name = f'gascity-{inputs["role"]}-{uuid.uuid4().hex}'
             start = output / f'call-{number}.start.json'
             start_digest = publish(start, dict(inputs, container=name, number=number))
+            attempts.append(entry)
             started = time.monotonic()
+            data = errors = b''
             try:
                 status = launch(name, output / stream, output / stderr)
+                elapsed = round((time.monotonic() - started) * 1000)
+                entry.update(exit_code=status, duration_ms=elapsed)
+                try:
+                    data = (output / stream).read_bytes()
+                except OSError:
+                    errors = (output / stderr).read_bytes()
+                    raise
+                errors = (output / stderr).read_bytes()
+                if digest(start.read_bytes()) != start_digest:
+                    raise Failed('invalid_call_record', detail='call start changed during launch')
+                _sync(output / stream)
+                _sync(output / stderr)
+                end = dict(start_sha256=start_digest, stdout_sha256=digest(data), stderr_sha256=digest(errors),
+                           exit_code=status, duration_ms=elapsed)
+                entry['end_sha256'] = publish(output / f'call-{number}.end.json', end)
             except BaseException as exc:
-                entry.update(outcome=getattr(exc, 'reason', 'infra_error'),
-                             duration_ms=round((time.monotonic() - started) * 1000))
-                attempts.append(entry)
+                entry['outcome'] = getattr(exc, 'reason', 'infra_error')
+                if entry['duration_ms'] is None:
+                    entry['duration_ms'] = round((time.monotonic() - started) * 1000)
+                if isinstance(exc, OSError) and (data or errors):
+                    # Look for stops even if only one stream is readable. Without
+                    # an end record neither the answer nor its usage can count.
+                    try:
+                        judge(data, errors, status if data else None, entry.copy())
+                    except InvalidOutput:
+                        pass
+                    except Failed as failure:
+                        if failure.stop:
+                            entry['outcome'] = failure.reason
+                            raise
                 raise
-            elapsed = round((time.monotonic() - started) * 1000)
-            data, errors = (output / stream).read_bytes(), (output / stderr).read_bytes()
-            if digest(start.read_bytes()) != start_digest:
-                raise Failed('invalid_call_record', detail='call start changed during launch')
-            end = dict(start_sha256=start_digest, stdout_sha256=digest(data), stderr_sha256=digest(errors),
-                       exit_code=status, duration_ms=elapsed)
-            end_digest = publish(output / f'call-{number}.end.json', end)
-        entry.update(exit_code=status, duration_ms=elapsed, end_sha256=end_digest)
-        attempts.append(entry)
         try:
             return judge(data, errors, status, entry)
         except Failed as exc:
             entry['outcome'] = exc.reason
-            if not replayed or exc.reason not in ('provider_error', 'model_mismatch', 'model_missing', 'api_key_route',
-                                                    'cli_exit', 'cli_error', 'cli_failed', 'no_result'):
+            step = 'review' if inputs['role'] == 'review' else 'plan-fix'
+            if not replayed or fix_round.has_result(step, exc.reason):
                 raise
             attempts.pop()  # This unanswered call is counted in its own try, not as the correction.

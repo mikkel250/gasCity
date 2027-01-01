@@ -383,6 +383,57 @@ class RunnerTests(unittest.TestCase):
         self.assertIsNone(summary['findings'])
         self.assertFalse((self.output / 'findings.json').exists())
 
+    def test_end_write_failure_counts_the_call_but_never_uses_its_answer(self):
+        publish = review.calls.publish
+        for steps, failure, reason, status in (
+                ([answered()], OSError('disk full'), 'infra_error', 3),
+                ([step('invalid')], OSError('disk full'), 'infra_error', 3),
+                ([dict(answered(), exit=1)], OSError('disk full'), 'infra_error', 3),
+                ([dict(answered(), stderr=QUOTA, exit=1)], OSError('disk full'), 'provider_error', 4),
+                ([step('invalid'), answered()], OSError('disk full'), 'infra_error', 3),
+                ([answered()], review.Failed('interrupted', stop=True), 'interrupted', 4)):
+            with self.subTest(reason=reason, calls=len(steps)):
+                self.setUp()
+                end = self.output / f'call-{len(steps)}.end.json'
+
+                def fail_end(path, data):
+                    if path == end:
+                        raise failure
+                    return publish(path, data)
+
+                (self.fake / 'scenario.json').write_text(json.dumps(steps))
+                with mock.patch.dict(os.environ, self.environment()), mock.patch.object(review.calls, 'publish', fail_end):
+                    code, summary = self.run_main()
+                record = json.loads(Path(summary['findings']).read_text())
+                self.assert_failed((code, summary, record), reason, status=status, calls=len(steps))
+                entry = record['attempts'][-1]
+                self.assertEqual((entry['outcome'], entry['exit_code']), (reason, steps[-1].get('exit', 0)))
+                self.assertIsInstance(entry['duration_ms'], int)
+                self.assertIsNone(record['tokens'])
+                self.assertFalse(end.exists())
+
+    def test_unreadable_stream_does_not_hide_a_stop_in_the_other(self):
+        read_bytes = Path.read_bytes
+        for missing, answer, reason in [('stderr-1.txt', answered(), 'infra_error'),
+                                        ('stderr-1.txt', step(QUOTA), 'provider_error'),
+                                        ('stream-1.jsonl', dict(answered(), stderr=QUOTA), 'provider_error')]:
+            with self.subTest(missing=missing, reason=reason):
+                self.setUp()
+                (self.fake / 'scenario.json').write_text(json.dumps([answer]))
+
+                def read(path):
+                    if path.name == missing:
+                        raise OSError('read failed')
+                    return read_bytes(path)
+
+                with mock.patch.dict(os.environ, self.environment()), mock.patch.object(Path, 'read_bytes', read):
+                    code, summary = self.run_main()
+                record = json.loads(Path(summary['findings']).read_text())
+                self.assert_failed((code, summary, record), reason, status=4 if reason == 'provider_error' else 3)
+                self.assertEqual(record['attempts'][0]['outcome'], reason)
+                self.assertIsNone(record['tokens'])
+                self.assertFalse((self.output / 'call-1.end.json').exists())
+
     def test_findings_that_cannot_be_written_are_a_failure(self):
         def changes_requested(_args, _output, record):
             record.update(status='reviewed', verdict='request_changes')
@@ -738,6 +789,9 @@ class RunnerTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self.environment()), mock.patch.object(subprocess, 'run', fail_model_removal):
             status, summary = self.run_main()
         self.assertEqual((status, summary['reason']), (4, 'cleanup_failed'))
+        entry, = json.loads(Path(summary['findings']).read_text())['attempts']
+        self.assertEqual(entry['outcome'], 'cleanup_failed')
+        self.assertIsInstance(entry['duration_ms'], int)
         self.assertFalse((self.output / 'call-1.end.json').exists())
         self.assertEqual(self.replay(self.output)['verdict'], 'request_changes')
         self.assertEqual(len(self.review_calls()), 2)
