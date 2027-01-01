@@ -17,7 +17,7 @@ After a run's launch-intent marker, anything that is not clean pauses that run f
 Also: status, report, measure and template. A rehearsal only reports quota readings; it has no registration
 or ledger, and its runs can't be recorded.
 
-Exit status: 0 done, 2 refused (nothing about a launched run changed; fix it and repeat), 4 paused for a person,
+Exit status: 0 done, 2 refused (read the reason before repeating), 4 paused for a person,
 5 waiting for `attest`.
 """
 
@@ -735,7 +735,7 @@ class Loop:
             self.measure(record, container)
             self.prepare_run(record, container)
             self.launch(record, reading)
-        require(not record.get('decision'), 'repeat settle with the saved decision')
+        require(not (record.get('decision') or record.get('oracle_disposition')), 'repeat settle with the saved decision')
         if record.get('paused'):
             raise Pause(f'{record["key"]} ({record["unit"]}, project {record["project"]}): {record["paused"]}')
         try:
@@ -1136,10 +1136,6 @@ class Loop:
         require((end == 'infra') == bool(cause), 'infra, and only infra, takes --cause')
         require(outage_started_at is None or end == 'infra' and cause == 'docker',
                 '--outage-started-at is only for infra with cause docker')
-        if retry_collect is not None:
-            require(end == 'gates_passed' and not record.get('collected'),
-                    '--retry-collect is only with gates_passed before a receipt was collected')
-            require(retry_collect, '--retry-collect needs a nonblank reason')
         if end == 'infra':
             require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
         if cause == 'oracle':
@@ -1173,10 +1169,18 @@ class Loop:
         record = self.paused_run()
         reason = reason.strip()
         retry = retry_collect.strip() if retry_collect is not None else None
-        decision = {'end': end, 'reason': reason, 'cause': cause, 'outage_started_at': outage_started_at,
-                    'retry_collect': retry}
-        if 'decision' in record:
-            require(record['decision'] == decision, 'repeat settle with the saved decision')
+        if retry is not None:
+            require(end == 'gates_passed', '--retry-collect is only with gates_passed')
+            require(retry, '--retry-collect needs a nonblank reason')
+            if record.get('collected'):
+                refusals = load(self.run_directory(record) / 'receipt.json')['refusals']
+                require(refusals and refusals[-1].get('infrastructure') == retry, 'no such retry before collection')
+        decision = {'end': end, 'reason': reason, 'cause': cause, 'outage_started_at': outage_started_at}
+        # An oracle exclusion settles the oracle step, not the workflow that produced its candidate.
+        oracle = cause == 'oracle'
+        saved = record.get('oracle_disposition') or record.get('decision')
+        if saved and not (oracle and saved['end'] == 'gates_passed'):
+            require(saved == decision, 'repeat settle with the saved decision')
         else:
             try:
                 details = self.check_settlement(record, end, reason, cause, outage_started_at, retry)
@@ -1184,7 +1188,10 @@ class Loop:
                 if reason:
                     self.note(record, f'refused settle {end}', reason)
                 raise
-            self.keep(record, decision=decision, decided_at=utc(self.now()), **details)
+            if oracle:
+                self.keep(record, oracle_disposition=decision, oracle_decided_at=utc(self.now()))
+            else:
+                self.keep(record, decision=decision, decided_at=utc(self.now()), **details)
         if not record.get('collected'):
             self.collect(record, end, reason if end in ('infra', 'contaminated') else None, retry)
         if end == 'gates_passed' and not record.get('scored'):
@@ -1241,6 +1248,9 @@ class Loop:
             save(path, {'reason': reason, 'evidence': evidence.strip(), 'at': utc(self.now()),
                         'run': record and record['run'], 'paused': record and record.get('paused')})
         require(load(path)['reason'] == reason, 'repeat stop with the original reason')
+        if record and record.get('launch_intent') and self.recorded(record):
+            self.finish(record, None)  # Stop intent is already durable if cleanup itself is interrupted.
+            record = None
         if record:
             self.docker.stop(record['project'])  # Contain first, even if the ledger write later fails.
         if not self.stopped():
@@ -1580,18 +1590,19 @@ def dispatch(args, **clock):
         return measure(args)
     loop = Loop(args.state, **clock)
     with state_lock(loop.directory):
+        if args.command == 'stop':
+            return loop.stop(args.reason, args.evidence)
         if args.command not in ('status', 'report'):
             pending = loop.pending()
             if pending and loop.registered and loop.recorded(pending):
                 loop.finish(pending, None)  # Only local cleanup remains, regardless of the resume command.
-                if args.command != 'run':
-                    return DONE
+                require(args.command == 'run', f'only cleanup was needed; {args.command} was not performed')
             elif pending:
-                decision = pending.get('decision')
-                require(not decision or args.command in ('run', 'settle', 'stop') or
+                decision = pending.get('oracle_disposition') or pending.get('decision')
+                require(not decision or args.command in ('run', 'settle') or
                         args.command == 'reconcile' and decision['end'] == 'gates_passed',
                         'repeat settle with the saved decision')
-                require(args.command == 'stop' or not (loop.directory / 'stop-evidence.json').exists(),
+                require(not (loop.directory / 'stop-evidence.json').exists(),
                         'repeat stop to finish the recorded stop intent')
         if args.command == 'attest':
             return loop.attest((args.idle or '').strip() or None)
@@ -1599,8 +1610,6 @@ def dispatch(args, **clock):
             return loop.settle(args.end, args.reason, args.cause, args.outage_started_at, args.retry_collect)
         if args.command in ('cancel', 'clear-audit', 'reconcile'):
             return getattr(loop, args.command.replace('-', '_'))(args.reason)
-        if args.command == 'stop':
-            return loop.stop(args.reason, args.evidence)
         return getattr(loop, args.command)()
 
 

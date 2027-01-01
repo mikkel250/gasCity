@@ -779,7 +779,7 @@ class Pauses(Case):
                 with patch.object(program.Loop, 'record_run', die), self.assertRaises(Killed):
                     self.settle(end, *extra)
                 count = len(self.events('run'))
-                self.settle(end, *extra)
+                self.settle(end, *extra, status=program.REFUSED, says='only cleanup')
                 self.assertEqual(len(self.events('run')), count)
                 self.assertTrue(self.record('s01-r' if slot['retry'] else 's01')['done'])
 
@@ -825,7 +825,7 @@ class Pauses(Case):
         self.outage(start + 60)
         self.assertEqual(self.events('run')[0]['data']['reason'], 'docker')
         self.assertEqual(self.record()['decision'], {'end': 'infra', 'reason': 'seen', 'cause': 'docker',
-                                                     'outage_started_at': program.utc(start + 60), 'retry_collect': None})
+                                                     'outage_started_at': program.utc(start + 60)})
         self.assertTrue(self.record()['closure_checked'])
         self.assertTrue(self.record()['operator_attests_containment'])
 
@@ -1176,7 +1176,7 @@ result = state['oracle']"""))
             self.settle('infra', '--cause', 'oracle')
         self.write(oracle='pass')
         with patch.object(program.Loop, 'score', side_effect=AssertionError('scored after recording')):
-            self.expect(0, 'reconcile', self.state, '--reason', 'restart')
+            self.expect(program.REFUSED, 'reconcile', self.state, '--reason', 'restart', says='only cleanup')
         self.assertEqual(self.record()['oracle_infra_sha256'], sha)
         self.assertTrue(self.record()['done'])
         event, = self.events('run')
@@ -1208,15 +1208,17 @@ result = state['oracle']"""))
 
     def checkpoint(self):
         start = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.work)))
-        for tree in (self.bench, self.state, self.home):
+        # Leave measured task files in place: even a hard link changes their ctime.
+        trees = (self.bench / 'runs', self.bench / 'sealed', self.bench / 'stopped', self.state, self.home)
+        for tree in trees:
             # Benchmark evidence is immutable. Link the fake results without opening a single sealed file.
-            shutil.copytree(tree, start / tree.name, copy_function=os.link if tree == self.bench else shutil.copy2)
+            shutil.copytree(tree, start / tree.name, copy_function=os.link if tree.parent == self.bench else shutil.copy2)
         shutil.copy2(self.ledger, start / self.ledger.name)
 
         def restore():
-            for tree in (self.bench, self.state, self.home):
+            for tree in trees:
                 shutil.rmtree(tree)
-                shutil.copytree(start / tree.name, tree, copy_function=os.link if tree == self.bench else shutil.copy2)
+                shutil.copytree(start / tree.name, tree, copy_function=os.link if tree.parent == self.bench else shutil.copy2)
             shutil.copy2(start / self.ledger.name, self.ledger)
 
         return restore
@@ -1342,7 +1344,10 @@ result = state['oracle']"""))
                             self.assertEqual([e['event'] for e in self.events()], ['run', 'stop'])
                             self.assertEqual(self.analyze()['decision'], 'stopped')
                         elif not self.record().get('done'):
-                            self.expect(0, *resume())
+                            if self.events('run'):
+                                self.expect(program.REFUSED, *resume(), says='only cleanup')
+                            else:
+                                self.expect(0, *resume())
                         self.assertTrue(self.record()['done'])
                         event, = self.events('run')
                         self.assertEqual(event['status'], expected)
@@ -1548,7 +1553,10 @@ result = state['oracle']"""))
         self.write(snapshot='ok')
         self.settle('gates_passed', '--retry-collect', 'snapshot disk full')
         self.assertEqual(self.events('run')[0]['status'], 'ok')
-        self.assertEqual(self.record()['decision']['retry_collect'], 'snapshot disk full')
+        self.assertNotIn('retry_collect', self.record()['decision'])
+        note = program.load(self.bench / 'runs' / self.record()['run'] / 'collect.2/retry.json')
+        self.assertEqual(note['reason'], 'snapshot disk full')
+        self.assertEqual(note['refusals'], [{'collection': 'collect.1', 'tool': 'snapshot'}])
 
     def test_retry_collect_still_needs_a_cleared_audit(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
