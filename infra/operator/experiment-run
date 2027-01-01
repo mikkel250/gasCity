@@ -942,13 +942,19 @@ class Loop:
         require(self.registered, 'a rehearsal has no ledger to stop')
         require(evidence.strip(), 'write the evidence')
         record = self.pending()
-        path = self.directory / 'stop-evidence.json'
-        save(path, {'reason': reason, 'evidence': evidence.strip(), 'at': utc(self.now()),
-                    'run': record and record['run'], 'paused': record and record.get('paused')})
-        sha = record.get('receipt_sha256') if record else None
-        self.record({'event': 'stop', 'reason': reason, 'receipt_sha256': sha or digest(path.read_bytes())},
-                    self.directory, observed=self.last_observed())
-        say('the experiment is stopped. The factories and their evidence are kept')
+        if not any(event.get('event') == 'stop' for event in self.ledger()['events']):  # Else: finish a stop.
+            path = self.directory / 'stop-evidence.json'
+            save(path, {'reason': reason, 'evidence': evidence.strip(), 'at': utc(self.now()),
+                        'run': record and record['run'], 'paused': record and record.get('paused')})
+            sha = record.get('receipt_sha256') if record else None
+            self.record({'event': 'stop', 'reason': reason, 'receipt_sha256': sha or digest(path.read_bytes())},
+                        self.directory, observed=self.last_observed())
+        if record:
+            # The open run gets no event. Its factory stops, so that the block's quota reading can close.
+            self.docker.stop(record['project'])
+            record.pop('paused', None)
+            self.keep(record, stopped=reason, done=utc(self.now()))
+        say('the experiment is stopped. The factories and their evidence are kept. run, then attest, closes the block')
         return DONE
 
     def status(self):

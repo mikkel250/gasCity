@@ -525,14 +525,12 @@ class Interrupted(Case):
 
         return patch.object(owner, name, dying), fired
 
-    def through(self):
-        """Run to the end, whatever dies once on the way."""
+    def through(self, fired, whole):
+        """Go on, whatever dies once on the way, to the end of the block in which it died or of the schedule."""
         for _ in range(60):
             try:
                 status, out = self.call('run', self.state)
-                if status == program.DONE:
-                    return status, out
-                if status != program.ATTEST:
+                if status != program.ATTEST or (fired and not whole):
                     return status, out
                 self.expect(0, 'attest', self.state)
             except Killed:
@@ -549,12 +547,15 @@ class Interrupted(Case):
                     shutil.rmtree(self.work)
                     shutil.copytree(self.shared / 'start', self.work)
                     dying, fired = self.die(owner, step, when)
+                    whole = step == 'record_oracle'  # Verdicts are recorded after the last run.
                     with dying:
-                        status, out = self.through()
+                        status, out = self.through(fired, whole)
                     self.assertTrue(fired, f'{step} never ran')
-                    self.assertEqual(status, program.DONE, out)
-                    self.assertEqual(len(self.launched_once()), 8)
-                    self.assertEqual([len(self.events(kind)) for kind in ('run', 'oracle')], [8, 8])
+                    self.assertEqual(status, program.DONE if whole else program.ATTEST, out)
+                    launches = len(self.launched_once())
+                    self.assertEqual(launches, 8 if whole else 4)
+                    self.assertEqual(len(self.events('run')), launches)
+                    self.assertEqual(len(self.events('oracle')), 8 if whole else 0)
         shutil.rmtree(self.shared / 'start')
 
     def test_around_the_launch_command(self):
@@ -762,6 +763,12 @@ class Pauses(Case):
         self.expect(0, 'stop', self.state, '--reason', 'quota', '--evidence', 'the CLI said so')
         self.assertEqual(self.events()[-1]['event'], 'stop')
         self.assertEqual(self.analyze()['decision'], 'stopped')
+        self.assertFalse(any(project['running'] for project in self.read()['projects'].values()))
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.assertEqual([event['event'] for event in self.events()], ['stop', 'quota'])
+        self.run_loop(program.DONE, says='stopped')
+        self.assertEqual(len(self.read()['launches']), 1)
 
 
 class Refusals(Case):
