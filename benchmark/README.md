@@ -167,14 +167,18 @@ into a directory of its own (`collect.1`, `collect.2` and so on), and only a who
   backups directory.
 - `receipt_sha256` in the output is the hash that [`experiment.py`](../infra/pilot-telemetry/README.md#phase-2-experiments)
   asks for.
-- A receipt is final. A repeat prints it again, and refuses if a kept file has changed.
+- `--check-end` checks the same end and retry prerequisites without a collection attempt, snapshot, export or receipt. It does not certify the candidate or run lineage.
+- `inputs_sha256` identifies the host code and task inputs at collection and at each oracle try. With `approve … --experiment ID --units FILE`, the approval keeps the selected dev units and their digest. The benchmark measures the registration's task, plan, oracle, analyzer and unit fields itself. Without those units the hash covers the standalone task and host code and cannot stand in for registered provenance.
+- A receipt is final. A repeat prints it again, and refuses if a kept file changed. Older receipts without input provenance are refused explicitly; do not edit them.
 
 **`score RUN`** runs the [benchmark oracle](../infra/oracle/README.md#benchmark-oracle) on a `gates_passed` candidate.
 
 - A dev task outside an experiment: it prints the whole verdict.
-- **In an experiment: it prints only that the oracle ran.** The verdict goes to `sealed/`; don't open it. Once the
+- **In an experiment: it prints that the oracle ran and the non-secret input hash, not the verdict.** The verdict goes to `sealed/`; don't open it. Once the
   round's runs and quota are recorded, `score RUN --ledger LEDGER` shows whether it is a pass or a fail, if
   `experiment.py` asks for that very run's verdict next.
+- Each try records its starting measurement before invoking the oracle. The benchmark remeasures before saving a result, including when recovering interrupted output. A mismatch yields no usable result. A cached answer carries the producing try's hash, never a new measurement.
+- `score RUN --cached` reads only the latest complete, unreconciled try. It cannot reveal a sealed verdict, run the oracle or change state. An unfinished, unreadable or reconciled latest try is a refusal, not permission to use an older one.
 - `infra` is reported at once, with the hash of its receipt. **A pass or a fail is never run again**, even if the command
   was killed right after the oracle answered.
 - **After anything else, `infra` included, the oracle runs again only with `--reconcile TEXT`**, which records why there
