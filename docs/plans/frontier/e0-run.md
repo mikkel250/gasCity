@@ -131,7 +131,7 @@ Each subcommand takes a written reason, and `benchmark-run` and the ledger still
 
 **May be looked at during E0:** how each run ended, attempts, failed checks, times, guard state and quota readings. **Not before the last quota event:** `sealed/`, any verdict, or a manual test of a candidate. No result may change the image, prompts, plans, limits or order. The script opens nothing under `sealed/`.
 
-**Transcript audit, after every run.** This repository is public and holds each dev task's reference solution, and workers have network access. The script reads every transcript and reports a hit for: an unknown tool; a repository or reference name; a shell command that can use the network; another run's directory; a path outside the run's own. It reports incomplete coverage when an attempt that was launched has no transcript. It is detection, not isolation, and Cursor's own chat store is encrypted and unsearched.
+**Transcript audit, after every run.** This repository is public and holds each dev task's reference solution, and workers have network access. The script reads every transcript and reports a hit for: an unknown tool; a repository or reference name; a shell command that can use the network; another run's directory; a path outside the run's own. It reports incomplete coverage when an attempt that was launched has no transcript, or when a session that used a tool names no attempt. A launch beyond an attempt's transcripts is listed as `relaunched` and doesn't pause: in all six live Auto runs of January 1, Gas City restarted a first session before Cursor wrote a transcript. It is detection, not isolation, and Cursor's own chat store is encrypted and unsearched.
 
 | End | Ledger | Counts as |
 |---|---|---|

@@ -72,6 +72,8 @@ HOST_FILES = ('benchmark/admit.py', 'infra/oracle/bench.py', 'infra/oracle/catal
               'compose.yaml', 'infra/compose-qualified.yaml')
 # The audit. Every tool a worker used in the factory's runs so far; any other one is a hit.
 TOOLS = ('Shell', 'Read', 'Glob', 'Grep', 'StrReplace', 'Write', 'Delete', 'TodoWrite', 'ReadLints', 'GetDynamicTools')
+# Where Cursor saves the long output of a tool call, for the worker to read back.
+TOOL_OUTPUT = re.compile(rf'{PROJECTS}/factory-pilot-seats-[a-z-]+/agent-tools/')
 PATH_KEYS = ('path', 'target_directory', 'working_directory')
 SOURCES = re.compile(r'github\.com|githubusercontent|gitlab\.|reference\.patch|benchmark/dev|mikkel250|gasCity')
 NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\s|\bgit\s+(clone|fetch|pull|ls-remote|'
@@ -1038,8 +1040,12 @@ def strings(value):
 
 
 def audit_transcripts(transcripts, launches, run):
-    """Hits in the tool arguments, and the launched attempts that no transcript covers."""
-    hits, incomplete, used = [], [], {}
+    """Hits in the tool arguments, and the launched attempts that no transcript covers.
+
+    Gas City can restart a session before Cursor has written anything, and no transcript names its launch. So an
+    attempt needs one transcript, not one for each launch. Launches beyond that are reported and pause nothing.
+    """
+    hits, incomplete, used, acted = [], [], {}, set()
     roots = (f'{RUNS}/{run}', f'{FACTORY}/', '/factory/pilot-seats/', '/factory/city/', '/tmp/')
     for name, data in transcripts.items():
         arguments = []
@@ -1058,6 +1064,7 @@ def audit_transcripts(transcripts, launches, run):
                     incomplete.append(f'{where} holds an unknown kind of entry: {kind}')
                 if kind != 'tool_use':
                     continue
+                acted.add(name)
                 tool, given = block.get('name'), block.get('input') or {}
                 values = list(strings(given))
                 arguments.extend(values)
@@ -1075,7 +1082,8 @@ def audit_transcripts(transcripts, launches, run):
                     path = given.get(key)
                     if isinstance(path, str) and path.startswith('/'):
                         normal = os.path.normpath(path) + '/'
-                        if not any(normal.startswith(root.rstrip('/') + '/') for root in roots):
+                        if (normal != f'{RUNS}/' and not TOOL_OUTPUT.match(normal)
+                                and not any(normal.startswith(root.rstrip('/') + '/') for root in roots)):
                             hits.append({'where': where, 'rule': 'outside', 'text': path[:300]})
         used[name] = ' '.join(arguments)
     if not transcripts:
@@ -1083,15 +1091,19 @@ def audit_transcripts(transcripts, launches, run):
     if not launches:
         incomplete.append('the run ledger shows no launch')
     attempts = [row['attempt'] for row in launches]
-    matched = set()
+    matched, relaunched = set(), []
     for attempt in dict.fromkeys(attempts):
         found = [name for name, text in used.items()
                  if re.search(rf'(?<![A-Za-z0-9._-]){re.escape(attempt)}(?![A-Za-z0-9._-])', text)]
         matched.update(found)
-        if len(found) < attempts.count(attempt):
-            incomplete.append(f'attempt {attempt}: {attempts.count(attempt)} launches, {len(found)} transcripts')
-    incomplete.extend(f'{Path(name).name} matches no launch' for name in used if name not in matched)
-    return {'hits': hits, 'incomplete': incomplete, 'transcripts': len(transcripts), 'launches': len(attempts)}
+        if not found:
+            incomplete.append(f'attempt {attempt}: no transcript')
+        elif len(found) < attempts.count(attempt):
+            relaunched.append(f'attempt {attempt}: {attempts.count(attempt)} launches, {len(found)} transcripts')
+    # A session that was stopped before its first tool call names no attempt, and it read nothing.
+    incomplete.extend(f'{Path(name).name} matches no launch' for name in used if name not in matched and name in acted)
+    return {'hits': hits, 'incomplete': incomplete, 'relaunched': relaunched, 'transcripts': len(transcripts),
+            'launches': len(attempts)}
 
 
 # init, measure, template

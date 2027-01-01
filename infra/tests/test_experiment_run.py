@@ -1138,6 +1138,8 @@ class Audit(unittest.TestCase):
     def test_ordinary_work(self):
         found = self.findings(('Read', {'path': '/opt/factory/skills/x/SKILL.md'}),
                               ('Shell', {'command': 'go test ./...', 'working_directory': '/factory/pilot-runs/run-A/w'}),
+                              ('Glob', {'target_directory': '/factory/pilot-runs'}),
+                              ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/agent-tools/a.txt'}),
                               ('CallDynamicTool', {'toolName': 'TodoWrite', 'arguments': {}}))
         self.assertEqual((found['hits'], found['incomplete']), ([], []))
 
@@ -1149,12 +1151,18 @@ class Audit(unittest.TestCase):
                           ('network', ('Shell', {'command': 'wget example.invalid'})),
                           ('other_run', ('Shell', {'command': 'cat /factory/pilot-runs/run-B/spec.md'})),
                           ('outside', ('Read', {'path': '/factory/pilot/main.go'})),
+                          ('outside', ('Grep', {'path': '/factory'})),
+                          ('outside', ('Read', {'path': '/home/factory/.config/cursor/auth.json'})),
+                          ('outside', ('Read', {'path': f'{program.PROJECTS}/factory-pilot-seats-test-author/'
+                                                        'agent-tools/../../../chats/a'})),
                           ('outside', ('Glob', {'target_directory': '/factory/pilot-runs/run-A/../run-B'}))):
             with self.subTest(use=use):
                 self.assertIn(rule, [hit['rule'] for hit in self.findings(use)['hits']])
 
     def test_coverage(self):
-        self.assertTrue(self.findings(launches=('ff-1', 'ff-1'))['incomplete'])
+        twice = self.findings(launches=('ff-1', 'ff-1'))
+        self.assertEqual((twice['incomplete'], twice['relaunched']),
+                         ([], ['attempt ff-1: 2 launches, 1 transcripts']))
         self.assertTrue(self.findings(launches=('ff-2',))['incomplete'])
         self.assertTrue(self.findings(launches=('ff-1', 'ff-11'))['incomplete'])
         self.assertTrue(program.audit_transcripts({}, [], self.RUN)['incomplete'])
@@ -1168,7 +1176,9 @@ class Audit(unittest.TestCase):
 
         covered = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'gc bd show ff-1'}})
         self.assertEqual(gaps({'a': covered}), [])
-        self.assertEqual(gaps({'a': covered, 'b': line({'type': 'text'})}), ['b matches no launch'])
+        self.assertEqual(gaps({'a': covered, 'b': line({'type': 'text'})}), [])
+        idle = line({'type': 'tool_use', 'name': 'Shell', 'input': {'command': 'ls'}})
+        self.assertEqual(gaps({'a': covered, 'b': idle}), ['b matches no launch'])
         self.assertEqual(gaps({'a': covered + line({'type': 'image'})}), ['a:2 holds an unknown kind of entry: image'])
 
 
