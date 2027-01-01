@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 import uuid
 
+from infra.operator import haiku
 from infra.oracle.catalog import IMAGE as GO_IMAGE
 from infra.planner import preflight, runner, scope
 
@@ -53,6 +54,21 @@ def log(text):
         file.write(text + '\n')
 
 
+if verb == 'context' and script.get('haiku'):
+    print('unix:///fake.sock')
+    sys.exit(0)
+if script.get('haiku'):
+    assert all('FAKE-LOGIN' not in arg for arg in sys.argv)
+    if verb == 'create' and '--print' in sys.argv:
+        assert os.environ.get('CLAUDE_CODE_OAUTH_TOKEN') == 'FAKE-LOGIN'
+        assert '--env' == sys.argv[sys.argv.index('CLAUDE_CODE_OAUTH_TOKEN') - 1]
+        assert sys.argv[sys.argv.index('--entrypoint') + 1] == '/opt/claude/claude'
+        assert sys.argv[sys.argv.index('--tools') + 1] == ''
+        assert sys.argv[sys.argv.index('--model') + 1] == 'claude-haiku-5-5'
+        assert '--verbose' in sys.argv and 'stream-json' in sys.argv
+        assert not any('type=volume' in arg for arg in sys.argv)
+    else:
+        assert 'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ
 if verb == 'create':
     name = sys.argv[sys.argv.index('--name') + 1]
     called = {'--version': 'version', '/opt/factory/profiles/active.json': 'profile'}.get(sys.argv[-1], 'model')
@@ -64,11 +80,12 @@ if verb == 'create':
     time.sleep(model.get('create_sleep', 0))
     log(f'created {kind} {name}')
 elif verb == 'start' and kind == 'profile':
-    print('{"name": "composer-pilot-v2", "planner": {"model": "composer-2.5"}}')
+    print(script.get('haiku') or '{"name": "composer-pilot-v2", "planner": {"model": "composer-2.5"}}')
 elif verb == 'start' and kind == 'version':
     print('stub-docker')
 elif verb == 'start':
     sys.stdout.write(model.get('stdout', ''))
+    sys.stderr.write(model.get('stderr', ''))
     sys.stdout.flush()
     time.sleep(model.get('sleep', 0))
     sys.exit(model.get('exit', 0))
@@ -157,6 +174,19 @@ def stream(text, *, model='Composer 2.5', source='login', preamble=None, usage=U
     return ''.join(json.dumps(event) + '\n' for event in events).encode('utf-8')
 
 
+def claude_stream(text, *, model=runner.HAIKU_MODEL, source='none', assistant=runner.HAIKU_MODEL,
+                  used=0.5, paid=False, **result):
+    info = dict(status='allowed', isUsingOverage=False, overageStatus='allowed' if paid else 'rejected',
+                unifiedWindows=dict(seven_day=dict(utilization=used)))
+    events = [dict(type='system', subtype='init', model=model, apiKeySource=source, tools=[]),
+              dict(type='rate_limit_event', rate_limit_info=info),
+              dict(type='assistant', message=dict(model=assistant, content=[dict(type='text', text=text)])),
+              dict(type='result', subtype='success', is_error=False, result=text, modelUsage={runner.HAIKU_MODEL: {}},
+                   usage=dict(input_tokens=42, output_tokens=7))]
+    events[-1].update(result)
+    return b''.join(json.dumps(event).encode() + b'\n' for event in events)
+
+
 def profile_text(name):
     return (ROOT / 'profiles' / f'{name}.json').read_bytes()
 
@@ -239,7 +269,6 @@ class PlannerRunnerTests(unittest.TestCase):
     def test_the_active_profile_names_the_requested_model(self):
         good = json.dumps(catalog_plan())
         for name, model, reported in (('composer-pilot-v2', 'composer-2.5', 'Composer 2.5'),
-                                      ('haiku-pilot-v1', 'composer-2.5', 'Composer 2.5'),
                                       ('auto-pilot-v1', 'auto', 'Auto'),
                                       ('luna-pilot-v1', 'gpt-6-luna-medium', 'GPT-6 Luna 272K Medium'),
                                       ('luna-pilot-v1', 'gpt-6-luna-medium', 'GPT-6 Luna Medium'),
@@ -252,6 +281,14 @@ class PlannerRunnerTests(unittest.TestCase):
                 self.assertEqual((status, record['profile'], record['requested_model']), (0, name, model))
                 call = self.commands[-1]
                 self.assertEqual(call[call.index('--model') + 1], model)
+
+    def test_claude_refuses_wrong_model_route_or_failed_result(self):
+        for fields, reason in [(dict(model='auto'), 'model_mismatch'), (dict(assistant='other'), 'model_mismatch'),
+                               (dict(modelUsage={'other': {}}), 'model_mismatch'), (dict(is_error=True), 'provider_error'),
+                               (dict(subtype='error'), 'no_result'), (dict(source='ANTHROPIC_API_KEY'), 'api_key_route')]:
+            with self.subTest(fields=fields), self.assertRaises(runner.Refused) as exc:
+                runner.judge_claude(runner.read_claude_stream(claude_stream('OK', **fields)), 0)
+            self.assertEqual(exc.exception.reason, reason)
 
     def test_the_planner_models_are_the_ones_the_profile_validator_approves(self):
         validator = runpy.run_path(str(ROOT / 'infra/pilot-profile/v2/validate-profile.py'))
@@ -1100,6 +1137,30 @@ class PlannerRunnerStubDockerTests(unittest.TestCase):
             self.assertEqual(record['detail'], f'stopped by {stop.name}')
         self.assertEqual(list(self.temp.glob('gascity-planner-*')), [], 'the staging directory was left behind')
         return record
+
+    def test_haiku_uses_only_the_keychain_environment_and_discards_a_credential_echo(self):
+        security = self.work / 'bin/security'
+        security.write_text('#!/bin/sh\n[ "$*" = "find-generic-password -a fake -s gascity-factory-claude -w" ] '
+                            '|| exit 1\necho FAKE-LOGIN\n')
+        security.chmod(0o755)
+        self.environment.update(USER='fake', HOME=os.environ['HOME'], DOCKER_CONTEXT='desktop-linux')
+        self.arguments.remove('--login-volume')
+        self.arguments.remove('test-home')
+        opts = dict(haiku=profile_text('haiku-pilot-v1').decode(), stdout=claude_stream(json.dumps(catalog_plan())).decode())
+        with mock.patch.object(haiku, 'IMAGE', IMAGE), mock.patch.dict(os.environ, self.environment, clear=True):
+            status, record = self.plan(**opts)
+            self.assertEqual((status, record['profile'], record['requested_model']),
+                             (0, 'haiku-pilot-v1', runner.HAIKU_MODEL), record)
+            self.assertEqual(record['tokens'], dict(input_tokens=42, output_tokens=7))
+            self.assert_model_container_removed()
+            for path in self.output.iterdir():
+                self.assertNotIn(b'FAKE-LOGIN', path.read_bytes())
+            for echo, reason in [('unexpected FAKE-LOGIN', 'cli_failed'), ('usage limit reached', 'provider_error')]:
+                status, record = self.plan(**opts, stderr=echo)
+                self.assertEqual((status, record['reason']), (2, reason))
+                self.assert_model_container_removed()
+                for path in self.output.iterdir():
+                    self.assertNotIn(b'FAKE-LOGIN', path.read_bytes())
 
     def test_run_mode_as_a_script_finds_the_packet_builder(self):
         repo = self.work / 'stockroom'

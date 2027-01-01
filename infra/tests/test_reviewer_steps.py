@@ -156,6 +156,53 @@ class ReviewStepsTests(unittest.TestCase):
                     self.assertNotEqual(self.plan_fix()['outcome'], 'ready')
                     plan.assert_not_called()
 
+    def test_haiku_reviews_plans_fix_and_rechecks_without_cursor_or_tools(self):
+        self.options.update(model=runner.HAIKU_MODEL, login_volume=None)
+        reported = fixture.finding(repro=fixture.REPRO)
+        answers = iter([fixture.answer(reported), test_fix_planner.ready(), fixture.answer()])
+        roles = []
+
+        def claude(command, name, stdout, stderr, timeout, **kwargs):
+            stderr.write_bytes(b'')
+            if command[-1] == runner.PROFILE:
+                stdout.write_bytes(fake.profile_text('haiku-pilot-v1'))
+            elif command[-1] == '--version':
+                self.assertIn(runner.CLAUDE, command)
+                stdout.write_bytes(b'fake-cli')
+            else:
+                self.assertIn(runner.CLAUDE, command)
+                self.assertEqual(command[command.index('--model') + 1], 'claude-haiku-5-5')
+                self.assertEqual(command[command.index('--tools') + 1], '')
+                self.assertIn('CLAUDE_CODE_OAUTH_TOKEN', command)
+                self.assertIn('--read-only', command)
+                self.assertNotIn('type=volume', ' '.join(command))
+                roles.append(name.split('-')[1])
+                stdout.write_bytes(fake.claude_stream(json.dumps(next(answers))))
+            return 0
+
+        with mock.patch.object(runner, 'run_container', claude):
+            self.prepare_fix(answered())
+            result = self.recheck()
+        self.assertEqual(result['outcome'], 'fixed', result)
+        self.assertEqual(roles, ['review', 'planner', 'review'])
+        for path in (self.first / 'whole', self.fix, self.last / 'whole'):
+            self.assertEqual(json.loads((path / 'call-1.start.json').read_bytes())['model'], runner.HAIKU_MODEL)
+        versions = [json.loads(line) for line in (self.work / 'calls.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(runner.CLAUDE in call and call[-1] == '--version' for call in versions), 2)
+
+    def test_haiku_cannot_accept_clean_text_from_a_wrong_model_or_error_result(self):
+        self.options.update(model=runner.HAIKU_MODEL, login_volume=None)
+        for changes, reason in [(dict(assistant='other'), 'model_mismatch'), (dict(is_error=True), 'provider_error')]:
+            def claude(command, name, stdout, stderr, timeout, **kwargs):
+                stdout.write_bytes(fake.claude_stream(json.dumps(fixture.answer()), **changes))
+                stderr.write_bytes(b'')
+                return 0
+
+            self.first = self.work / reason
+            with self.subTest(reason=reason), mock.patch.object(runner, 'run_container', claude):
+                result = self.start()
+                self.assertEqual((result['outcome'], result['reason']), ('no_result', reason))
+
     def test_recheck_uses_original_spec_and_counts_only_accepted_fixes(self):
         self.prepare_fix(answered())
         result = self.recheck()

@@ -60,7 +60,7 @@ def _repo(output, bundle, base, candidate, digest):
     return repo, lineage.linear_history(repo, base, candidate)
 
 
-def _packets(output, repo, base, candidate, spec, plan, bundle, receipt, *, name, image, login_volume, timeout):
+def _packets(output, repo, base, candidate, spec, plan, bundle, receipt, *, name, image, login_volume, model, timeout):
     runner.export_commit(repo, base, output / 'base')
     runner.export_commit(repo, candidate, output / 'candidate')
     built = packet.build(spec, plan, output / 'base', output / 'candidate')
@@ -79,7 +79,8 @@ def _packets(output, repo, base, candidate, spec, plan, bundle, receipt, *, name
     for item, saved in zip(built, summary, strict=True):
         key = item['bead'] or 'whole'
         record, path = reviewer.run([
-            '--model', 'auto', '--reported-model', 'Auto', '--image', image, '--login-volume', login_volume,
+            '--model', model, '--reported-model', 'Auto' if model == 'auto' else model, '--image', image,
+            *(['--login-volume', login_volume] if login_volume is not None else []),
             '--timeout', str(timeout), '--repro-command', json.dumps(repro.bench_command(bundle, base, candidate)),
             '--output', str(output / key), str(directory / saved['path']),
         ])
@@ -131,7 +132,7 @@ def _counts(rows):
     return {state: sum(row['state'] == state for row in rows) for state in ('fixed', 'advisory', 'declined')}
 
 
-def review(bundle, base, candidate, spec, plan, output, *, run, image, login_volume, timeout=900):
+def review(bundle, base, candidate, spec, plan, output, *, run, image, login_volume, model='auto', timeout=900):
     """Review B to R. Only clean passes directly; only fix_needed permits planning."""
     try:
         output = _output(output)
@@ -144,7 +145,7 @@ def review(bundle, base, candidate, spec, plan, output, *, run, image, login_vol
             raise calls.Failed('plan_mismatch')
         repo, _ = _repo(output, bundle, base, candidate, receipt['bundle_sha256'])
         first = _packets(output, repo, base, candidate, spec, plan, bundle, receipt, name='first',
-                         image=image, login_volume=login_volume, timeout=timeout)
+                         image=image, login_volume=login_volume, model=model, timeout=timeout)
         outcome, reason = _requests(first)
         if outcome == 'clean':
             receipt['counts'] = _counts(fix_round.decide(candidate, first)['findings'])
@@ -179,7 +180,7 @@ def _first(review_dir, bundle, spec):
     return receipt, first
 
 
-def plan_fix(review_dir, bundle, spec, output, *, image, login_volume, timeout=900):
+def plan_fix(review_dir, bundle, spec, output, *, image, login_volume, model='auto', timeout=900):
     """Plan one fix from a complete, actionable first review. Only ready has run inputs."""
     record = {'attempts': []}
     try:
@@ -187,7 +188,7 @@ def plan_fix(review_dir, bundle, spec, output, *, image, login_volume, timeout=9
         receipt, first = _first(review_dir, bundle, spec)
         repo, _ = _repo(output, bundle, receipt['base'], receipt['candidate'], receipt['bundle_sha256'])
         result = fix_planner.plan(first, spec.read_bytes(), repo, receipt['candidate'], output, record,
-                                  image=image, login_volume=login_volume, timeout=timeout)
+                                  image=image, login_volume=login_volume, expected_model=model, timeout=timeout)
         if result.plan is None:
             answer = dict(outcome='all_declined', reason='all_declined')
         elif result.spec is None:
@@ -221,7 +222,8 @@ def _repros(bundle, base, original, fix_bundle, seed, graft, first, plan):
     return answers
 
 
-def recheck(review_dir, fix_dir, bundle, spec, fix_bundle, candidate, output, *, run, image, login_volume, timeout=900):
+def recheck(review_dir, fix_dir, bundle, spec, fix_bundle, candidate, output, *, run, image, login_volume,
+            model='auto', timeout=900):
     """Reproduce at R and each green, then review S to F against the original spec."""
     try:
         output = _output(output)
@@ -250,7 +252,7 @@ def recheck(review_dir, fix_dir, bundle, spec, fix_bundle, candidate, output, *,
             view = output / 'recheck-plan.json'
             calls.publish(view, dict(plan.plan, spec_sha256=receipt['spec_sha256']))
             checked = _packets(output, repo, seed, candidate, spec, view, fix_bundle, fix, name='recheck',
-                               image=image, login_volume=login_volume, timeout=timeout)
+                               image=image, login_volume=login_volume, model=model, timeout=timeout)
             if any(f['repro_result'] == 'no_build' for f in checked.findings):
                 raise packet.CannotReview('no_build')
         decision = fix_round.decide(original, first, plan=plan, run=dict(source='collector', reason='gates_passed'),

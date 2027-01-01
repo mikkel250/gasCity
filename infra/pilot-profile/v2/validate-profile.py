@@ -50,9 +50,8 @@ ROUTES = {
     'haiku-pilot-v1': ('claude', ['--disallowedTools=Agent,Task,Workflow,Skill'],
                        {'model': 'claude-haiku-5-5', 'permission_mode': 'unrestricted', 'effort': 'low'}),
 }
-# The model runner.py is told to ask for, by profile. The Claude route plans on Composer too.
-PLANNER_MODELS = {'composer-pilot-v2': 'composer-2.5', 'auto-pilot-v1': 'auto', 'luna-pilot-v1': 'gpt-6-luna-medium',
-                  'haiku-pilot-v1': 'composer-2.5'}
+# The host planner uses the same provider and model as the workers.
+PLANNER_MODELS = {name: options['model'] for name, (_, _, options) in ROUTES.items()}
 # The flags a provider may turn a permission mode into: none for Cursor, the built-in's for Claude.
 PERMISSION_MODES = {
     'cursor': None,
@@ -197,7 +196,8 @@ def validate():
         require_equal(key, profile[key], value)
     # runner.py launches the planner on the host: one call, this model, this limit.
     require_equal('planner', profile['planner'], {
-        'mode': 'one-shot', 'provider': 'cursor', 'model': PLANNER_MODELS[profile['name']], 'timeout': '10m'})
+        'mode': 'one-shot', 'provider': ROUTES[profile['name']][0],
+        'model': PLANNER_MODELS[profile['name']], 'timeout': '10m'})
     batch = {key: profile[key] for key in SINGLE_BEAD}
     require_equal('formulas', profile['formulas'], {
         **{f'catalog-batch-{count}': batch for count in DECLARED_BATCH_COUNTS},

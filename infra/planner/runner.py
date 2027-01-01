@@ -32,10 +32,14 @@ RUN_MODE_RULES = HERE / 'run-mode-rules.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
 LUNA_MODEL = 'gpt-6-luna-medium'
+HAIKU_MODEL = 'claude-haiku-5-5'
+HAIKU_PROFILE = 'haiku-pilot-v1'
+CLAUDE = '/opt/claude/claude'
+CLAUDE_LOGIN = 'CLAUDE_CODE_OAUTH_TOKEN'
 # The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
 # With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
 PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'luna-pilot-v1': LUNA_MODEL,
-                  'haiku-pilot-v1': MODEL}
+                  HAIKU_PROFILE: HAIKU_MODEL}
 # The names accepted in the CLI's report, by requested model: the display name its init event gives, or the slug.
 # For Luna the CLI's model list says 'GPT-6 Luna Medium', and a live init event (December 29, 2026) added the
 # context size: 'GPT-6 Luna 272K Medium'. The CLI's own state gave that name to gpt-6-luna, medium, not fast.
@@ -62,6 +66,14 @@ VOLUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 UNSAFE_PATH = re.compile(r'[\\\x00-\x1f\x7f]')
 UNSENDABLE = re.compile(r'[\x00\ud800-\udfff]')
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Wording is unverified against a live quota stop, so the match is broad. A
+# match only ever stops work; it never turns a failure into a result.
+# The gaps are bounded so that one long line cannot stall the search.
+PROVIDER_ERROR = re.compile(
+    r'usage limit|quota|rate.?limit|too many requests|\b429\b|billing|payment'
+    r'|authentication (?:failed|required)|not logged in|please (?:log in|sign in)|invalid api key|unauthorized'
+    r'|model\b[^\n]{0,200}\b(?:unavailable|not available|not found|unknown|invalid|unsupported)'
+    r'|(?:unavailable|unknown|invalid|unsupported)\b[^\n]{0,200}\bmodel', re.I)
 
 
 class Refused(Exception):
@@ -311,6 +323,9 @@ def mount(*fields):
 
 
 def cli_arguments(model):
+    if model == HAIKU_MODEL:
+        return ('--print', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
+                '--model', model, '--output-format', 'stream-json', '--verbose')
     return ('--print', '--mode', 'ask', '--model', model, '--output-format', 'stream-json', '--trust')
 
 
@@ -324,16 +339,19 @@ def container_command(name, image, network, arguments, staging=None, login_volum
         '--tmpfs', '/tmp:rw,nosuid,nodev,size=256m,mode=1777',
         '--tmpfs', f'{CONTAINER_HOME}:rw,nosuid,nodev,size=256m,uid={CONTAINER_UID},gid={CONTAINER_UID},mode=0700',
         # Hide the tools and factory files baked into the image. Only reading the profile needs the latter.
-        *(['--tmpfs', '/opt/factory:ro,size=4k'] if entrypoint == CLI else []),
+        *(['--tmpfs', '/opt/factory:ro,size=4k'] if entrypoint != '/bin/cat' else []),
         '--tmpfs', '/usr/local/bin:ro,size=4k',
         '--entrypoint', entrypoint,
     ]
     if staging is not None:
         for source, target in (('checkout', CHECKOUT), ('spec.md', SPEC), ('plan-schema.json', SCHEMA)):
             command += ['--mount', mount('type=bind', f'src={staging / source}', f'dst={target}', 'readonly')]
-        command += ['--mount', mount('type=volume', f'src={login_volume}', f'volume-subpath={LOGIN_FILE}',
-                                     f'dst={CONTAINER_HOME}/{LOGIN_FILE}', 'readonly', 'volume-nocopy'),
-                    '--workdir', CHECKOUT]
+        if entrypoint == CLI:
+            command += ['--mount', mount('type=volume', f'src={login_volume}', f'volume-subpath={LOGIN_FILE}',
+                                         f'dst={CONTAINER_HOME}/{LOGIN_FILE}', 'readonly', 'volume-nocopy')]
+        command += ['--workdir', CHECKOUT]
+    if entrypoint == CLAUDE and '--version' not in arguments:
+        command += ['--env', CLAUDE_LOGIN]
     return [*command, image, *arguments]
 
 
@@ -346,32 +364,57 @@ def docker(*args):
         raise Refused('docker_failed', f'docker {args[0]}: {type(exc).__name__} {detail}'.strip()) from None
 
 
-def run_container(command, name, stdout_path, stderr_path, timeout):
+def run_container(command, name, stdout_path, stderr_path, timeout, *, limits=None):
     """Run a created container to its exit and return the status. The container is always removed."""
+    limits = limits or (STREAM_LIMIT, STDERR_LIMIT)
+
     def check_output_size():
-        if stdout_path.stat().st_size > STREAM_LIMIT or stderr_path.stat().st_size > STDERR_LIMIT:
+        if stdout_path.stat().st_size > limits[0] or stderr_path.stat().st_size > limits[1]:
             raise Refused('output_limit', 'the CLI wrote more output than the runner keeps')
 
     child = earlier = None
     try:
         # Finish the create request before honoring a stop signal, so cleanup can see the container.
-        with defer_interrupts():
-            docker(*command[1:])
-        with stdout_path.open('xb') as stdout, stderr_path.open('xb') as stderr:
-            child = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL, stdout=stdout,
-                                     stderr=stderr, start_new_session=True)
-            deadline = time.monotonic() + timeout
-            while child.poll() is None:
-                if time.monotonic() >= deadline:
-                    raise Refused('timeout', f'no result within {timeout} seconds')
-                check_output_size()
-                time.sleep(0.05)
+        if CLAUDE_LOGIN in command:
+            # Only the host checkout has the Keychain helper, never the copy installed in a worker image.
+            if not __package__:
+                sys.path.append(str(HERE.parents[1]))
+            from infra.operator import haiku
+            try:
+                with defer_interrupts():
+                    token = haiku.create(command)
+                child = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                stdout, stderr = haiku.capture(child, token, timeout, limits)
+            except subprocess.TimeoutExpired:
+                raise Refused('timeout', f'no result within {timeout} seconds') from None
+            except OverflowError:
+                raise Refused('output_limit', 'the CLI wrote more output than the runner keeps') from None
+            except ValueError as exc:
+                raise Refused('cli_failed', str(exc)) from None
+            with stdout_path.open('xb') as out, stderr_path.open('xb') as err:
+                out.write(stdout)
+                err.write(stderr)
+        else:
+            with defer_interrupts():
+                docker(*command[1:])
+            with stdout_path.open('xb') as stdout, stderr_path.open('xb') as stderr:
+                child = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL, stdout=stdout,
+                                         stderr=stderr, start_new_session=True)
+                deadline = time.monotonic() + timeout
+                while child.poll() is None:
+                    if time.monotonic() >= deadline:
+                        raise Refused('timeout', f'no result within {timeout} seconds')
+                    check_output_size()
+                    time.sleep(0.05)
         # The CLI can write past the limit and exit between two polls.
         check_output_size()
         # Do not count a Docker client failure as the CLI's exit status.
         state = json.loads(docker('inspect', '--format', '{{json .State}}', name))
         if state['Status'] != 'exited' or state['Error'] or state['ExitCode'] != child.returncode:
             raise Refused('docker_failed', 'the container did not exit normally')
+        if CLAUDE_LOGIN in command and PROVIDER_ERROR.search(stderr.decode('utf-8', 'replace')):
+            raise Refused('provider_error', 'Claude reported a provider error')
         return child.returncode
     except BaseException as exc:
         earlier = exc
@@ -403,10 +446,11 @@ def run_container(command, name, stdout_path, stderr_path, timeout):
                 raise Refused('cleanup_failed', detail) from None
 
 
-def cli_version(image, output):
+def cli_version(image, output, model):
     name = f'gascity-planner-{uuid.uuid4().hex}'
     path = output / 'cli-version.txt'
-    status = run_container(container_command(name, image, 'none', ['--version']), name, path,
+    status = run_container(container_command(name, image, 'none', ['--version'],
+                                             entrypoint=CLAUDE if model == HAIKU_MODEL else CLI), name, path,
                            output / 'cli-version.stderr', 60)
     version = path.read_text(encoding='utf-8', errors='replace').strip()
     if status or not re.fullmatch(r'[\w .()\[\]+-]{1,100}', version):
@@ -431,6 +475,8 @@ def planner_profile(image, output):
         approved = PLANNER_MODELS.get(profile['name'])
         if approved is None:
             raise ValueError(f'profile {profile["name"]!r:.80} is not one of {", ".join(PLANNER_MODELS)}')
+        if approved == HAIKU_MODEL and (not isinstance(planner, dict) or planner.get('provider') != 'claude'):
+            raise ValueError('the Haiku planner must use Claude')
         if model != approved:
             raise ValueError(f'profile {profile["name"]} names planner model {model!r:.80}, not {approved}')
     except (ValueError, RecursionError) as exc:
@@ -438,11 +484,17 @@ def planner_profile(image, output):
     return profile['name'], model
 
 
+def check_login(model, login_volume):
+    if (model == HAIKU_MODEL) != (login_volume is None):
+        raise Refused('invalid_profile', 'only the Claude profile runs without a Cursor login volume')
+
+
 def token_counts(usage):
     if not isinstance(usage, dict):
         return None
     counts = {key: value for key, value in usage.items() if type(value) is int and value >= 0}
-    return counts if {'inputTokens', 'outputTokens'} <= counts.keys() else None
+    return counts if ({'inputTokens', 'outputTokens'} <= counts.keys()
+                      or {'input_tokens', 'output_tokens'} <= counts.keys()) else None
 
 
 def read_stream(data):
@@ -469,8 +521,80 @@ def read_stream(data):
     return seen
 
 
+def read_claude_stream(data):
+    """Claude reports the subscription as 'none' and names models in messages and result.modelUsage too."""
+    seen = dict(models=[], api_key_sources=[], text=None, result=None, limits=[], failure=None)
+    try:
+        events = [json.loads(line, object_pairs_hook=preflight.unique_json_object)
+                  for line in data.split(b'\n') if line.strip()]
+        if not events or not all(isinstance(event, dict) for event in events):
+            raise ValueError
+        for event in events:
+            kind = event.get('type')
+            if 'model' in event:
+                seen['models'].append(event['model'])
+            if 'apiKeySource' in event and event['apiKeySource'] != 'none':
+                seen['failure'] = 'api_key_route'
+            if kind == 'system' and event.get('subtype') == 'init':
+                seen['api_key_sources'].append(event.get('apiKeySource'))
+                if 'model' not in event:
+                    seen['models'].append(None)
+                if event.get('tools'):
+                    seen['failure'] = 'tool_used'
+            elif kind == 'assistant':
+                message = event.get('message')
+                if not isinstance(message, dict) or not isinstance(message.get('content'), list):
+                    raise ValueError
+                if 'model' in message:
+                    seen['models'].append(message['model'])
+                parts = message['content']
+                if not all(isinstance(part, dict) for part in parts):
+                    raise ValueError
+                if any(part.get('type') in ('tool_use', 'tool_result', 'server_tool_use') for part in parts):
+                    seen['failure'] = 'tool_used'
+                seen['text'] = ''.join(part['text'] for part in parts if isinstance(part.get('text'), str))
+            elif kind == 'rate_limit_event':
+                info = event.get('rate_limit_info')
+                if not isinstance(info, dict):
+                    raise ValueError
+                seen['limits'].append(info)
+                if (info.get('status') == 'rejected' or info.get('isUsingOverage')
+                        or info.get('overageStatus', 'rejected') != 'rejected'):
+                    seen['failure'] = 'provider_error'
+            elif kind == 'result':
+                if event is not events[-1] or not isinstance(event.get('modelUsage', {}), dict):
+                    raise ValueError
+                seen['models'].extend(event.get('modelUsage', {}))
+                seen['result'] = event
+            elif kind in ('tool_call', 'tool_use', 'tool_result'):
+                seen['failure'] = 'tool_used'
+            if kind == 'error' or event.get('error') or event.get('is_error') or event.get('errors'):
+                seen['failure'] = 'provider_error'
+    except (ValueError, RecursionError):
+        seen['failure'] = 'no_result'
+    return seen
+
+
+def judge_claude(stream, status):
+    if not stream['models'] or any(name != HAIKU_MODEL for name in stream['models']):
+        raise Refused('model_mismatch', f'Claude must report only {HAIKU_MODEL}')
+    if stream['api_key_sources'] != ['none']:
+        raise Refused('api_key_route', 'Claude did not use the subscription login')
+    if stream['failure']:
+        raise Refused(stream['failure'], 'invalid or failed Claude call')
+    if status != 0:
+        raise Refused('cli_failed', 'Claude did not exit successfully')
+    result = stream['result'] or {}
+    if (result.get('subtype') != 'success' or result.get('is_error') is not False or not stream['text']
+            or result.get('result') != stream['text']):
+        raise Refused('no_result', 'Claude did not finish with a successful assistant answer')
+    return stream['text']
+
+
 def judge_call(stream, status, model):
     """Return the model's answer, or refuse a call that cannot be trusted. None of these is retried."""
+    if model == HAIKU_MODEL:
+        return judge_claude(stream, status)
     models = stream['models']
     if len(set(map(repr, models))) > 1:
         raise Refused('model_mismatch', f'the CLI reported several models: {models!r:.200}')
@@ -497,7 +621,7 @@ def ask(args, staging, sealed, model, number, prompt, attempt):
     name = f'gascity-planner-{uuid.uuid4().hex}'
     stream_path = args.output / f'attempt-{number}.stream.jsonl'
     command = container_command(name, args.image, args.network, [*cli_arguments(model), prompt], staging,
-                                args.login_volume)
+                                args.login_volume, entrypoint=CLAUDE if model == HAIKU_MODEL else CLI)
     started = time.monotonic()
     try:
         status = run_container(command, name, stream_path, args.output / f'attempt-{number}.stderr',
@@ -509,7 +633,7 @@ def ask(args, staging, sealed, model, number, prompt, attempt):
             # Read no more than the limit, also when the call was refused for writing more.
             with stream_path.open('rb') as file:
                 data = file.read(STREAM_LIMIT)
-        stream = read_stream(data)
+        stream = read_claude_stream(data) if model == HAIKU_MODEL else read_stream(data)
         result = stream['result'] or {}
         duration = result.get('duration_ms')
         attempt.update(reported_model=stream['models'][0] if stream['models'] else None,
@@ -579,7 +703,8 @@ def run(args, record):
         sealed = tree_digest(staging)
         record['profile'], model = planner_profile(args.image, args.output)
         record['requested_model'] = model
-        record['cli_version'] = cli_version(args.image, args.output)
+        check_login(model, args.login_volume)
+        record['cli_version'] = cli_version(args.image, args.output, model)
         errors = []
         max_calls = 4 if args.run_mode else 2
         for number in range(1, max_calls + 1):
@@ -664,9 +789,9 @@ def main(argv=None):
     parser.add_argument('--base-commit', type=pattern(COMMIT, 'a full Git commit ID'), required=True)
     parser.add_argument('--spec', type=Path, required=True, help='approved spec Markdown')
     parser.add_argument('--image', type=pattern(IMAGE_ID, 'an image ID such as sha256:...'), required=True,
-                        help='ID of the local factory image that holds the Cursor CLI')
-    parser.add_argument('--login-volume', type=pattern(VOLUME, 'a Docker volume name'), required=True,
-                        help='home volume of the current factory; only its CLI login file is mounted')
+                        help='ID of the local factory image that holds the CLI')
+    parser.add_argument('--login-volume', type=pattern(VOLUME, 'a Docker volume name'),
+                        help='Cursor home volume; omit for the pinned Haiku image')
     parser.add_argument('--output', type=Path, required=True, help='new directory for the plan and run record')
     parser.add_argument('--timeout-seconds', type=timeout_seconds, default=600, help='limit for each model call')
     parser.add_argument('--network', choices=('bridge', 'none'), default='bridge',
