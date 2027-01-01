@@ -810,6 +810,45 @@ class Collect(Case):
         self.assertEqual([self.called(name) for name in ('stop', 'snapshot', 'export', 'lineage')], [0, 0, 0, 0])
         self.assertFalse((self.directory / 'receipt.json').exists())
 
+    def test_check_end_is_read_only_and_agrees_with_collect(self):
+        def contents():
+            return {p.relative_to(self.state): p.read_bytes() if p.is_file() else None
+                    for p in self.state.rglob('*')}
+
+        for actual in ('gates_passed', 'blocked', 'capped', 'timeout'):
+            self.close('fail' if actual in ('blocked', 'capped') else 'pass', 4000 if actual == 'timeout' else 1200)
+            if actual in ('blocked', 'capped'):
+                self.tell([('B1', 'red', 1, 'red:compile'),
+                           ('B1', 'red', 2, 'worker:blocked' if actual == 'blocked' else 'red:compile')])
+            else:
+                self.tell_pass()
+            for end in ('gates_passed', 'blocked', 'capped', 'timeout', 'infra', 'contaminated'):
+                with self.subTest(actual=actual, end=end):
+                    self.start_again()
+                    args = self.end(end, *(['--reason', 'contained'] if end in program.WRITTEN else []))
+                    before, calls = contents(), len(self.calls())
+                    code, out, err = self.call(*args, '--check-end')
+                    self.assertEqual(contents(), before)
+                    self.assertFalse(any(c[0] in ('stop', 'start', 'snapshot', 'export', 'lineage')
+                                         for c in self.calls()[calls:]))
+                    self.assertEqual(code, self.call(*args)[0], err)
+                    if not code:
+                        self.assertEqual(json.loads(out), {'fits': True})
+        self.start_again()
+        self.close(None, status='open')
+        self.refused('not closed', *self.PASS, '--check-end')
+        self.refused('written --reason', *self.end('infra'), '--check-end')
+
+    def test_collect_measures_inputs_at_both_ends(self):
+        with patch.object(program.Run, 'inputs', side_effect=[{'inputs_sha256': 'a' * 64},
+                                                             {'inputs_sha256': 'b' * 64}]):
+            self.refused('inputs', *self.PASS)
+        self.assertFalse((self.directory / 'receipt.json').exists())
+        answer = self.passes(*self.PASS)
+        self.assertEqual(answer['inputs_sha256'], self.receipt()['inputs_sha256'])
+        with patch.object(program.Run, 'inputs', side_effect=AssertionError('relabelled cached receipt')):
+            self.assertEqual(answer, self.passes(*self.PASS))
+
     def test_a_run_that_passed(self):
         answer = self.passes(*self.PASS)
         receipt, data = self.receipt(), (self.directory / 'receipt.json').read_bytes()
@@ -1446,7 +1485,7 @@ class Collect(Case):
                 self.tell(lost)
                 self.withheld('end', secret, *self.end('blocked'))
                 answer = self.passes(*self.end('capped'))
-                self.assertEqual(answer.keys(), {'run', 'end', 'receipt', 'receipt_sha256'})
+                self.assertEqual(answer.keys(), {'run', 'end', 'receipt', 'receipt_sha256', 'inputs_sha256'})
                 self.assertIn(secret, self.receipt()['reason'])
                 self.withheld('collected', 'capped', *self.PASS)
                 (self.directory / 'receipt.json').unlink()
@@ -1687,6 +1726,87 @@ class Score(Case):
         self.write(next={'event': 'oracle', 'slot': slot, 'candidate_sha': candidate, **changes},
                    paired_outcomes=[{'unit': 'D1', 'class': 'bugfix', 'kind': 'scored', 'A': [row, *rows]}])
 
+    def test_cached_verdict_keeps_its_inputs_even_after_a_kill(self):
+        self.collected()
+        actual = program.Run(self.state, self.RUN).inputs()
+        self.write(oracle='fail')
+        real = program.save
+
+        def cut(path, *args, **kwargs):
+            if path.name == '1.json':
+                raise SystemExit(143)
+            real(path, *args, **kwargs)
+
+        with patch.object(program, 'save', cut), self.assertRaises(SystemExit):
+            self.call(*self.SCORE)
+        other = {**actual, 'inputs_sha256': '1' * 64}
+        with patch.object(program.Run, 'inputs', return_value=other):
+            self.refused('inputs', *self.SCORE)
+            self.refused('inputs', *self.SCORE, '--reconcile', 'try again')
+        self.refused('inputs', *self.SCORE)
+        self.assertEqual(self.called('oracle'), 1)
+
+    def test_score_never_relabels_cached_or_legacy_answers(self):
+        self.collected()
+        first = self.passes(*self.SCORE)
+        self.assertRegex(first['inputs_sha256'], '^[0-9a-f]{64}$')
+        with patch.object(program.Run, 'inputs', side_effect=AssertionError('rehashing a cached score')):
+            self.assertEqual(first, self.passes(*self.SCORE))
+        path = self.directory / 'score/1.json'
+        old = json.loads(path.read_bytes())
+        self.assertEqual(old.pop('inputs_sha256'), first['inputs_sha256'])
+        path.write_text(json.dumps(old))
+        self.refused('inputs', *self.SCORE)
+        receipt = self.receipt()
+        receipt.pop('inputs_sha256')
+        (self.directory / 'receipt.json').write_text(json.dumps(receipt))
+        self.refused('inputs', 'collect', self.RUN, '--end', 'gates_passed')
+        self.assertEqual(self.called('oracle'), 1)
+
+    def test_cached_is_read_only_and_only_answers_for_the_latest_try(self):
+        self.collected('--experiment', 'E9-test')
+        cached = (*self.SCORE, '--cached')
+
+        def check(*more, refuses=None, expected=None):
+            def snapshot():
+                return {p.relative_to(self.state): p.stat().st_mtime_ns for p in self.state.rglob('*')}
+
+            before, calls = snapshot(), self.called('oracle')
+            code, out, err = self.call(*cached, *more)
+            self.assertEqual((snapshot(), self.called('oracle')), (before, calls))
+            self.assertNotRegex(out + err, r'\b(pass|fail)\b')
+            if refuses:
+                self.assertEqual((code, out), (3, ''))
+                self.assertIn(refuses, err)
+            else:
+                self.assertEqual((json.loads(out), err), (expected, ''))
+
+        check(refuses='no completed try')
+        check('--reconcile', 'try again', refuses='--cached')
+        check('--ledger', 'ledger.json', refuses='--cached')
+        self.write(oracle='infra')
+        first = self.passes(*self.SCORE, status=3)
+        check(expected=first)
+        self.write(oracle='silent', oracle_exit=3)
+        with patch.object(program.Oracle, 'ask', side_effect=SystemExit(143)), self.assertRaises(SystemExit):
+            self.call(*self.SCORE, '--reconcile', 'retry')
+        check(refuses='reconciled')
+        self.refused('no whole verdict', *self.SCORE)
+        check(refuses='unfinished')
+        self.write(oracle='fail', oracle_exit=None)
+        last = self.passes(*self.SCORE, '--reconcile', 'retry')
+        self.assertEqual(last['oracle'], 'ran')
+        check(expected=last)
+        real = Path.read_bytes
+
+        def unreadable(path):
+            if path.name == '3.json':
+                raise OSError('disk error')
+            return real(path)
+
+        with patch.object(Path, 'read_bytes', unreadable):
+            check(refuses='unreadable')
+
     def test_a_dev_trial_shows_everything(self):
         self.collected()
         for result, status in (('fail', 1), ('pass', 0)):
@@ -1740,7 +1860,7 @@ class Score(Case):
                                manifest={'sha256': 'b' * 64, 'value': self.manifest(task=task)})
                     self.collected('--experiment', 'E9-test', task=package)
                     code, out, err = self.call(*self.SCORE)
-                    self.assertEqual((code, json.loads(out), err), (0, {'run': self.RUN, 'oracle': 'ran'}, ''))
+                    self.assertEqual((code, json.loads(out), err), (0, {'run': self.RUN, 'oracle': 'ran', 'inputs_sha256': self.receipt()['inputs_sha256']}, ''))
                     self.assertEqual({path.name for path in self.directory.iterdir()},
                                      {'approval.json', 'launch.txt', 'receipt.json', 'collect.1'})
                     # Not before the round ends, whatever ledger is given.
@@ -1761,7 +1881,7 @@ class Score(Case):
                     self.due(slot=2, rows=[{'number': 1, 'run_id': 'run-Other', 'candidate_sha': self.candidate}])
                     answer = self.passes(*unseal, status={'pass': 0, 'fail': 1}[result])
                     self.assertEqual(answer['oracle'], result)
-                    self.assertEqual(answer.keys(), {'run', 'oracle', 'receipt', 'receipt_sha256'})
+                    self.assertEqual(answer.keys(), {'run', 'oracle', 'receipt', 'receipt_sha256', 'inputs_sha256'})
                     self.assertIn(result, Path(answer['receipt']).read_text())
 
     def test_an_infrastructure_failure_is_reported_at_once_and_can_be_repeated(self):
@@ -1778,13 +1898,13 @@ class Score(Case):
                 for number, more in ((1, ()), (1, ()), (2, ('--reconcile', 'the disk was full')), (2, ())):
                     answer = self.passes(*self.SCORE, *more, status=3)
                     self.assertEqual((answer.keys(), answer['oracle'], Path(answer['receipt']).name),
-                                     ({'run', 'oracle', 'receipt', 'receipt_sha256'}, 'infra', f'{number}.json'))
+                                     ({'run', 'oracle', 'receipt', 'receipt_sha256', 'inputs_sha256'}, 'infra', f'{number}.json'))
                     self.assertEqual(self.called('oracle'), asked + number)
                     kept = Path(answer['receipt']).read_bytes()
                     self.assertEqual(SHA(kept).hexdigest(), answer['receipt_sha256'])
-                    self.assertEqual({**json.loads(kept), 'at': 0}, {'schema': 1, 'result': 'infra', 'reason': None, 'at': 0})
+                    self.assertEqual({**json.loads(kept), 'at': 0}, {'schema': 1, 'result': 'infra', 'reason': None, 'at': 0, 'inputs_sha256': answer['inputs_sha256']})
                 self.write(oracle='pass', oracle_verdict={})
-                self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'x'), {'run': self.RUN, 'oracle': 'ran'})
+                self.assertEqual(self.passes(*self.SCORE, '--reconcile', 'x'), {'run': self.RUN, 'oracle': 'ran', 'inputs_sha256': self.receipt()['inputs_sha256']})
                 self.assertEqual(self.passes('collect', self.RUN, '--end', 'gates_passed')['end'], 'gates_passed')
 
     def test_a_dev_infrastructure_failure_says_why(self):
@@ -1817,7 +1937,7 @@ class Score(Case):
         self.collected()
         with patch.object(program.sys, 'executable', '/nonexistent/python'):
             self.refused('/nonexistent/python did not start', *self.SCORE)
-        self.assertEqual(list((self.directory / 'score').iterdir()), [])
+        self.assertEqual([p.name for p in (self.directory / 'score').iterdir()], ['1.inputs.json'])
         self.assertEqual(self.passes(*self.SCORE)['oracle'], 'pass')
         # The operator's word is on record, and the command was cut off before it asked again.
         shutil.rmtree(self.directory / 'score')
