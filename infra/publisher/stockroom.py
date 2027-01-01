@@ -17,9 +17,10 @@ from planner.preflight import STOCKROOM, STOCKROOM_GO_MOD  # noqa: E402
 from publisher import catalog as pub  # noqa: E402
 from publisher.catalog import Refused, git  # noqa: E402
 
-# Owner approval and a pinned repository pair are required before any GitHub access.
-REPOSITORY = UPSTREAM_ID = FORK_ID = None
-PREVIEW = 'gascity-stockroom-pilot'
+# The pinned repository pair, approved by the owner on January 1, 2027. Without all three, --publish refuses.
+REPOSITORY = PREVIEW = 'gascity-stockroom-pilot'
+UPSTREAM_ID = 1521062631
+FORK_ID = 1521062715
 RUN_OPTIONS = ('run_id', 'bundle', 'plan', 'chain', 'lineage')
 DIGESTS = {'plan_sha256', 'spec_sha256', 'bundle_sha256'}
 

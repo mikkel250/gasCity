@@ -353,9 +353,11 @@ The [receipt states](#receipts) are the same as Catalog's. A repeat looks up
 `stockroom-<grafted head SHA>` and certifies the original PR only if its title
 and whole body still match (CRLF allowed). It never repairs or replaces a PR.
 
-### Owner setup (not yet approved)
+### Owner setup
 
-1. Approve public `mikkel250/gascity-stockroom-pilot` with `main` at
+Approved by the owner and done on January 1, 2027. To repeat it for another pair:
+
+1. Create public `mikkel250/gascity-stockroom-pilot` with `main` at
    `d7b47a5d79910278d00c9fbb4055224a335f8d79`, and its same-name fork under
    `mikkel250-alt` (account ID `371598472`). That account must have push access
    on the fork but **not** upstream. Its `gh` login is the only credential used.
@@ -372,7 +374,7 @@ and whole body still match (CRLF allowed). It never repairs or replaces a PR.
    ```
 
 3. Record `REPOSITORY` (name only), `UPSTREAM_ID` and `FORK_ID` from those
-   repositories in `stockroom.py` through an owner-approved change. Until then
+   repositories in `stockroom.py` through an owner-approved change. With any of them unset,
    `--publish` refuses `target_not_configured` before requesting credentials.
    After any human merge, sync fork `main` before the next run. Both refs must
    match `--base`; candidates from another seed tree cannot be published.

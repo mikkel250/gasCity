@@ -1,5 +1,4 @@
 """Stockroom publication with real Git and the Catalog publisher's offline fakes."""
-from contextlib import nullcontext
 import dataclasses
 import hashlib
 import json
@@ -115,7 +114,7 @@ class StockroomTests(catalog.Fixture):
 
     def publish(self, *, preview=False, configured=True):
         (self.root / 'review.json').write_text(json.dumps(self.review))
-        with mock.patch.multiple(stockroom, **self.config) if configured else nullcontext():
+        with mock.patch.multiple(stockroom, **(self.config if configured else dict.fromkeys(self.config))):
             result = stockroom.run([*self.args, '--check-only' if preview else '--publish'])
         for marker in ('test-token', catalog.synthetic('secret'), str(self.root)):
             self.assertNotIn(marker, json.dumps(result))
