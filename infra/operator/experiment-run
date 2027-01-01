@@ -87,8 +87,10 @@ NETWORK = re.compile(r'\b(curl|wget|ssh|scp|rsync|ncat|netcat|telnet|gh)\b|\bnc\
                      r'\bgo\s+mod\s+download\b|https?://|\b(urllib|requests|http\.client|socket)\b|/dev/tcp/')
 
 # Literal access indicators, not a shell parser. Include quoted, redirected and embedded program text.
-SHELL_PATH = re.compile(r"""(?:(?<![\w./-])|(?<=-[CIo]))(?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*""")
-TRAVERSAL = re.compile(r"""(?<![\w.])\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
+SHELL_PATH = re.compile(r"""(?<![\w./-])(?:-[A-Za-z]+)?((?:/(?!/\s)|~|\$HOME\b|\$\{HOME\})[^\s'"`;,|&()<>:]*)""")
+TRAVERSAL = re.compile(r"""(?<![\w.])(?:-[A-Za-z]+)?\.\.(?=/|[\s'"`;,|&()<>:]|$)""")
+# A division inside a call or assignment has a left operand, unlike a shell command taking / as a path.
+DIVIDEND = re.compile(r'(?:[=(,:+*]|\breturn\s)\s*[\w.)]+\s+$')
 
 
 class Refuse(Exception):
@@ -1404,11 +1406,11 @@ def audit_transcripts(transcripts, launches, run):
                     if TRAVERSAL.search(command):
                         hit('outside', '..')
                     for found in SHELL_PATH.finditer(command):
-                        path = found[0]
-                        # A slash separating words in a comment (e.g. 'parse / quoting') isn't a root operand.
-                        if (path == '/' and re.search(r'#[^\n]*\w $', command[:found.start()])
-                                and re.match(r' \w', command[found.end():])):
-                            continue
+                        path = found[1]
+                        if path == '/' and re.match(r'\s+\w', command[found.end():]):
+                            before = command[:found.start(1)]
+                            if DIVIDEND.search(before) or re.search(r'#[^\n]*\w $', before):
+                                continue
                         if outside(path, run):
                             hit('outside', path)
         mentioned = [attempt for attempt in attempt_ids if any(
