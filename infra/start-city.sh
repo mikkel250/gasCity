@@ -18,7 +18,18 @@ if ! git config --global --get beads.role >/dev/null 2>&1; then
     git config --global beads.role maintainer
 fi
 
-mkdir -p "$city" "$pilot" /factory/pilot-seats/test-author /factory/pilot-seats/implementer
+mkdir -p "$city" "$pilot"
+# Gas City 1.5.1 fingerprints CopyFiles before writing these hooks on first use.
+# Seed only images that ship the Cursor hooks, without replacing existing files.
+seed=/opt/factory/gc-cursor-hooks.json
+for seat in /factory/pilot-seats/test-author /factory/pilot-seats/implementer; do
+    mkdir -p "$seat"
+    hooks=$seat/.cursor/hooks.json
+    if [ -f "$seed" ] && [ ! -e "$hooks" ] && [ ! -L "$hooks" ]; then
+        mkdir -p "${hooks%/*}"
+        cp "$seed" "$hooks"
+    fi
+done
 if ! git -C "$pilot" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$pilot" init --initial-branch=main
     cp /opt/factory/pilot/go.mod /opt/factory/pilot/main.go /opt/factory/pilot/main_test.go "$pilot/"
