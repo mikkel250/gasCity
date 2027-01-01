@@ -82,6 +82,10 @@ def fake_command():
             text = value if isinstance(value, str) else json.dumps(value)
             return subprocess.CompletedProcess(args, code, text.encode(), b'')
 
+        if args[0] == 'cursor-agent':
+            assert args[1:] == ['usage', '--json']
+            paid = mode == 'paid' or (mode == 'paid-launch' and args[0] == 'exec')
+            return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
         if args[0] == 'bash':
             assert args[1].endswith('/volume-snapshot.sh') and not running.exists()
             snapshot = Path(args[args.index('--backup-dir') + 1])
@@ -118,10 +122,9 @@ def fake_command():
             event('stop', args[-1])
             running.unlink(missing_ok=True)
             return reply()
-        if 'usage' in ' '.join(args):
-            assert 'cursor-agent status' in args[-1]
-            paid = mode == 'paid' or (mode == 'paid-launch' and args[0] == 'exec')
-            return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
+        if 'cursor-agent status' in args[-1]:
+            assert 'usage' not in args[-1]  # The image's CLI doesn't have that command.
+            return reply()
         if args[0] == 'run':
             return reply()
         assert args[0] == 'exec' and running.read_text() in args, args
