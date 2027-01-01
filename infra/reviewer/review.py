@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Review one packet with a pinned model in a disposable container, then compute the verdict.
+"""Review one packet with the selected model in a disposable container, then compute the verdict.
 
 Exit status: 0 reviewed with no changes requested, 1 reviewed with changes
 requested, 2 cannot review (a human must look), 3 the review failed, 4 the
@@ -257,10 +257,10 @@ def last_message(events):
     return None
 
 
-def check_provider(data, errors, status, answer_like, entry, count_tokens):
+def check_provider(data, errors, status, answer_like, entry, count_tokens, *, record_tools=False):
     """A provider stop takes precedence even over a timeout or nonzero exit."""
     events, other, ambiguous = read_stream(data)
-    if answer_like is is_review_text:
+    if record_tools:
         # Record calls even on provider stops. Tool results stay in the private stream.
         tools = [node for event in events for node in review_packet.json_nodes(event)
                  if isinstance(node, dict) and node.get('type') in TOOL_EVENTS]
@@ -277,8 +277,11 @@ def check_provider(data, errors, status, answer_like, entry, count_tokens):
     failed = status != 0 or result.get('is_error') not in (None, False)
     complaints = [errors.decode('utf-8', 'replace'), *other]
     complaints.extend(event_complaint(event, result) for event in events)
-    if isinstance(text, str) and (failed or not answer_like(last_message(events) or text)):
+    answer = last_message(events)
+    if isinstance(text, str) and (failed or not (answer and text.endswith(answer) and answer_like(answer))):
         complaints.append(text)
+    if answer and not answer_like(answer):
+        complaints.append(answer)
     if any(PROVIDER_ERROR.search(complaint) for complaint in complaints):
         raise Failed('provider_error', stop=True)
     if ambiguous:
@@ -292,7 +295,8 @@ def attempt(args, prompt_file, output, number, record, previous):
             return run_container(review_command(name, args, prompt_file), name, stdout, stderr, args.timeout)
 
     def judge(data, errors, status, entry):
-        events, result, failed = check_provider(data, errors, status, is_review_text, entry, token_counts)
+        events, result, failed = check_provider(data, errors, status, is_review_text, entry, token_counts,
+                                               record_tools=True)
         inits = [event for event in events if event.get('type') == 'system' and event.get('subtype') == 'init']
         models = [event.get('model') for event in inits]
         reported = [model for model in models if model is not None and str(model).strip()]
@@ -395,7 +399,7 @@ def parse_arguments(argv):
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--image', required=True, help='pinned factory image: sha256:<id> or name@sha256:<digest>')
     parser.add_argument('--login-volume', required=True, help='Docker volume that holds the CLI login file')
-    parser.add_argument('--model', required=True, help='pinned model slug')
+    parser.add_argument('--model', required=True, help='model slug or auto')
     parser.add_argument('--reported-model', required=True,
                         help='expected model name (auto accepts any single nonblank name)')
     parser.add_argument('--timeout', type=int, default=DEFAULT_TIMEOUT_SECONDS, help='seconds per model call')
@@ -428,9 +432,8 @@ def interrupted(_signum, _frame):
     raise Failed('interrupted', stop=True)
 
 
-def main(argv=None):
-    for stop in STOP_SIGNALS:
-        signal.signal(stop, interrupted)
+def run(argv):
+    """Review one packet and return the record and the directory it was written to."""
     record = {'schema': 1, 'status': 'review_failed', 'reason': '', 'stop': False, 'verdict': None, 'attempts': []}
     output = None
     try:
@@ -475,6 +478,13 @@ def main(argv=None):
             with contextlib.suppress(OSError):
                 (output / 'findings.json').unlink(missing_ok=True)
             output = None
+    return record, output
+
+
+def main(argv=None):
+    for stop in STOP_SIGNALS:
+        signal.signal(stop, interrupted)
+    record, output = run(argv)
     summary = {key: record.get(key) for key in ('schema', 'status', 'reason', 'stop', 'verdict')}
     if record.get('reason') == 'invalid_arguments':
         summary['detail'] = record.get('detail', '')

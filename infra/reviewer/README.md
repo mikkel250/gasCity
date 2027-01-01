@@ -7,11 +7,12 @@ Review is not enabled in any profile, and nothing here is a factory gate.
 | File | Purpose |
 |---|---|
 | `packet.py` | Builds review packets from the spec, the plan, and clean exports of the base and candidate |
-| `review.py` | Runs one packet through a pinned model in a disposable container, then computes the verdict |
+| `review.py` | Runs one packet through the selected model in a disposable container, then computes the verdict |
 | `findings.py` | Validates the model's answer and applies the section 4.4 steps |
 | `repro.py` | The interface to the oracle sandbox for `repro`, and the command that serves it |
 | `corpus.py` | Checks a review corpus, and prepares one of its packets for a review |
 | `corpus_score.py` | Scores a review of a corpus package (section 4.6) |
+| `review_steps.py` | Reviews a collected candidate, plans a fix and rechecks the collected fix for `factory-run` |
 | `fix_round.py` | Applies the offline P8 rules to reviews, planner answers and repro results |
 | `calls.py` | Records model calls before launch and after cleanup, and recovers calls on a repeat |
 | `fix_planner.py` | Plans one stockroom fix with the image's planner profile and `fix-planner-prompt-v1.txt` |
@@ -160,7 +161,7 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 
 ## One fix round (P8, R1 and R2)
 
-[`fix_round.py`](fix_round.py) implements the [decision rules](../../docs/plans/frontier/review-fix-round.md#3-who-decides-and-by-what-rule). It makes no calls, starts no runs and stores no state. The operator wiring comes later.
+[`fix_round.py`](fix_round.py) implements the [decision rules](../../docs/plans/frontier/review-fix-round.md#3-who-decides-and-by-what-rule). It makes no calls, starts no runs and stores no state.
 
 1. `collect_review` takes one validated runner record per packet. `first/B2/F1` and `first/B3/F1` are different findings; `whole` names an unsplit packet. A request becomes fixable only with a differing repro, a requirement from that packet and encoded `given` and `expect` fields of at most 600 characters each. `repro_results` distinguishes a build failure from an unanswered command.
 2. `check_answer` checks the planner's JSON, including quoted declines, and returns a `FixPlan`. For each assigned criterion it replaces the planner's example and requirement list with those of the findings. Other criteria keep their examples. The script follows references in each criterion’s requirements until it finds no new IDs. `cut_spec` copies just those requirement blocks and all surrounding text. The caller still runs both preflights on the new seed.
@@ -168,6 +169,27 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 4. `decide` returns the outcome, counting candidate, gaps and final dispositions. `carried` uses candidate commit IDs: a differing command is `confirmed`, an absent check or build failure is `not_checked`, and a match is omitted. Only `fixed` counts the graft.
 
 `has_result` distinguishes a finished step from a missing result. A packet write failure is not a refused model answer. On `NoResult`, stop for a person without closing the round. A bad planner answer instead raises `ValueError` with the reason for the one retry.
+
+### Calling the three host steps
+
+Pass `Path` objects, a fresh `output` directory (empty or not yet created) outside the checkout, the Auto image ID and the login volume. The caller must have verified lineage for each run. Each function returns a dict with `outcome` and `reason`. A new try makes new calls.
+
+```python
+from infra.reviewer.review_steps import review, plan_fix, recheck
+
+options = dict(image=image_id, login_volume=login_volume, timeout=900)
+first = review(bundle, base, candidate, spec, plan, review_dir, run=run_id, **options)
+# Only after fix_needed:
+fix = plan_fix(review_dir, bundle, spec, fix_dir, **options)
+# Only after ready and a second collected run:
+last = recheck(review_dir, fix_dir, bundle, spec, fix_bundle, fix_candidate, output, run=fix_run_id, **options)
+```
+
+- `base` is the parentless seed of the original run. `clean` needs a complete review of every packet. An unfixable request (including one without a command) or a build failure gives `needs_person`, even alongside a fixable request. A refusal gives `cannot_review` or `review_failed`.
+- `ready` gives `seed` (commit ID), `bundle`, `spec` and `plan` (paths as strings). Keep `planner-run.json` and `triage.json` with this try. `all_declined` and `fix_plan_failed` stop the run.
+- Recheck runs assigned commands against the original candidate and every green commit of the fix. Its single packet shows the fix diff and the original spec, without earlier findings. A private copy of the fix plan names the original spec hash for this packet only. A gap or a new request gives `returned_to_planner`; an unusable or split recheck gives `recheck_failed`. Only `fixed` passes.
+- `no_result` stops the current try. `reason` distinguishes a provider or login stop from an infrastructure fault. Do not retry an ordinary refusal as a missing result.
+- Pass the publisher `outcome.json` from the `clean` or `fixed` try. It names both runs for a fix, binds the inputs and packet reviews by hash, and counts dispositions. The unsplit packet is `whole`. Each packet's `findings.json` lives under its name in that try.
 
 ### Recovering a call
 
