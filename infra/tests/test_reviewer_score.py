@@ -133,6 +133,16 @@ class Scoring(unittest.TestCase):
         receipt = self.score(self.record(claimed, package=CLEAN), CLEAN)
         self.assertEqual((receipt['outcome'], [item['id'] for item in receipt['corpus_questions']]), ('false_alarm', ['F1']))
 
+    def test_no_build_on_a_clean_packet_is_an_oracle_failure_not_a_false_alarm(self):
+        finding = self.finding(repro=fixture.REPRO, repro_result='no_build')
+        receipt = self.score(self.record(finding, package=CLEAN), CLEAN)
+        self.assertEqual((receipt['outcome'], receipt['review_reason']), ('failed_review', 'repro_failed'))
+        self.assertEqual(receipt['corpus_questions'], [])
+        event, why = corpus_score.ledger_event(receipt, 'd' * 64)
+        self.assertEqual(event, {'event': 'run', 'status': 'infra',
+                                 'data': {'reason': 'oracle', 'receipt_sha256': 'd' * 64}})
+        self.assertFalse(why)
+
     def test_a_failed_review_is_never_a_clean_one(self):
         for reason in ('timeout', 'invalid_output', 'reviewer_declined', 'repro_failed', 'provider_error', 'invalid_packet'):
             for package in (FAULTY, CLEAN):
