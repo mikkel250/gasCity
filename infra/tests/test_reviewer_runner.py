@@ -471,6 +471,93 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(record['detail'], 'the sandbox command returned exit status 3')
         self.assertNotIn('Synthetic sandbox-only diagnostic', json.dumps(record))
 
+    def replay(self, *previous, repro=('--no-repro',), packet_path=None, timeout='20'):
+        args = review.parse_arguments(self.command(repro=repro, packet_path=packet_path, timeout=timeout)[3:])
+        output = self.work / f'replay-{len(previous)}'
+        output.mkdir(mode=0o700, exist_ok=True)
+        record = {'attempts': []}
+        with mock.patch.dict(os.environ, self.environment()):
+            review.review(args, output, record, previous=previous)
+        return record
+
+    def test_replay_after_sandbox_failure_rechecks_coverage_and_repro_without_new_calls(self):
+        bad = answered(requirements=['R2'])
+        good = answered(fixture.finding(repro=fixture.REPRO))
+        sandbox = [sys.executable, str(FAKES / 'fake-sandbox')]
+        failed = self.run_review(bad, good, repro=('--repro-command', json.dumps([*sandbox, 'fail'])))
+        self.assert_failed(failed, 'repro_failed', calls=2)
+        result = self.replay(self.output, repro=('--repro-command', json.dumps([*sandbox, 'match'])))
+        self.assertEqual(result['verdict'], 'no_changes_requested')
+        self.assertEqual([a['outcome'] for a in result['attempts']], ['incomplete_coverage', 'ok'])
+        self.assertTrue(all(a['replayed'] for a in result['attempts']))
+        self.assertEqual(len(self.review_calls()), 2)
+
+    def test_replay_only_replaces_an_unanswered_call(self):
+        for reason, fake, stop in [('cli_exit', dict(answered(), exit=1), False),
+                                   ('provider_error', dict(answered(), stderr=QUOTA), True),
+                                   ('model_mismatch', step(json.dumps(fixture.answer()), model='Wrong'), True),
+                                   ('model_missing', step(json.dumps(fixture.answer()), model=None), False)]:
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.assert_failed(self.run_review(fake, answered(fixture.finding())), reason, status=4 if stop else 3)
+                result = self.replay(self.output)
+                self.assertEqual(result['verdict'], 'request_changes')
+                again = self.replay(self.output, self.work / 'replay-1')
+                self.assertEqual(again['verdict'], 'request_changes')
+                self.assertEqual(len(self.review_calls()), 2)
+
+    def test_no_repeat_of_tool_timeout_or_two_refusals(self):
+        tool = answered()
+        tool['lines'].insert(1, json.dumps({'type': 'tool_use'}))
+        for expected, answers in [('tool_used', [tool]), ('timeout', [dict(answered(), sleep=60)]),
+                                  ('invalid_output', [step('invalid')] * 2)]:
+            with self.subTest(reason=expected):
+                self.setUp()
+                self.assert_failed(self.run_review(*answers, timeout='1'), expected, calls=len(answers))
+                with self.assertRaises((review.Failed, review.review_findings.InvalidOutput)) as caught:
+                    self.replay(self.output, timeout='1')
+                self.assertEqual(caught.exception.reason, expected)
+                self.assertEqual(len(self.review_calls()), len(answers))
+
+    def test_cut_before_during_or_after_call(self):
+        for cut in ('before', 'during', 'after'):
+            with self.subTest(cut=cut):
+                self.setUp()
+                if cut == 'before':
+                    self.assert_failed(self.run_review(answered(fixture.finding()), settings={'version_exit': 1}),
+                                       'cli_version_unavailable', calls=0)
+                    (self.fake / 'settings.json').unlink()
+                else:
+                    self.run_review(answered(), answered(fixture.finding()))
+                    (self.output / 'findings.json').unlink()
+                    if cut == 'during':
+                        (self.output / 'call-1.end.json').unlink()
+                result = self.replay(self.output)
+                self.assertEqual(result['verdict'], 'no_changes_requested' if cut == 'after' else 'request_changes')
+                self.assertEqual(len(self.review_calls()), 2 if cut == 'during' else 1)
+
+    def test_invalid_evidence_never_allows_a_new_call(self):
+        for change in ('start', 'end', 'stdout', 'stderr', 'packet', 'missing_start', 'wrong_status'):
+            with self.subTest(change=change):
+                self.setUp()
+                self.run_review(answered(), answered())
+                start = self.output / 'call-1.start.json'
+                end = self.output / 'call-1.end.json'
+                path = self.packet
+                if change == 'packet':
+                    path = self.build('other', spec=fixture.SPEC.replace('Holds', 'Other'))
+                elif change == 'missing_start':
+                    start.unlink()
+                elif change == 'wrong_status':
+                    end.write_text(json.dumps(dict(json.loads(end.read_text()), exit_code=False)))
+                else:
+                    file = {'start': start, 'end': end, 'stdout': self.output / 'stream-1.jsonl',
+                            'stderr': self.output / 'stderr-1.txt'}[change]
+                    file.write_bytes(file.read_bytes() + b'x')
+                with self.assertRaisesRegex(review.Failed, 'invalid_call_record'):
+                    self.replay(self.output, packet_path=path)
+                self.assertEqual(len(self.review_calls()), 1)
+
     def test_without_a_sandbox_the_repro_is_recorded_as_not_run(self):
         code, _, record = self.run_review(answered(fixture.finding(severity='P0', repro=fixture.REPRO)))
         self.assertEqual((code, record['findings'][0]['repro_result'], record['repro_sandbox']), (1, 'not_run', 'none'))
