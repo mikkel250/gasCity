@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run experiment E0's loop, one fresh factory per task-run. Only the clean path is automatic.
 
-    experiment-run init STATE --registration ID --ledger FILE --units FILE --login-volume VOLUME
+    experiment-run init STATE --registration ID --ledger FILE --units FILE --login-volume VOLUME --confirm-same-account
     experiment-run init STATE --rehearsal NAME --image sha256:... --login-volume VOLUME --tasks D1 D2 ...
     experiment-run run STATE                  runs until a block ends, the schedule ends or something is not clean
     experiment-run attest STATE [--idle TEXT] closes a block; without --idle the event says idle: false
@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -47,7 +48,6 @@ CANCEL_MARGIN = 60  # A workflow is cancelled only this far past the limit.
 READING_AGE = 600  # Seconds for which a quota reading still counts.
 PREFIX = 'gascity-e0-'
 FACTORY = '/opt/factory'
-PILOT_BATCH = ('python3', '-I', f'{FACTORY}/pilot-workflow/pilot-batch')
 RUNS = '/factory/pilot-runs'
 PROJECTS = '/home/factory/.cursor/projects'
 GUARD_CHECKS = 'config-valid,config-refs,config-semantics,controller'
@@ -95,7 +95,8 @@ def require(condition, message):
 
 
 def say(message):
-    print(f'experiment-run: {message}', flush=True)
+    safe = ''.join(char if char.isprintable() else ' ' for char in message)
+    print(f'experiment-run: {safe}', flush=True)
 
 
 def digest(data):
@@ -138,10 +139,10 @@ def load(path):
         raise Refuse(f'cannot read {path}: {exc}') from None
 
 
-def command(*argv, what, cwd=ROOT, env=None, seconds=600, data=None, ok=(0,)):
+def command(*argv, what, cwd=None, env=None, seconds=600, data=None, ok=(0,)):
     """Run a program and return (status, output). A status that is not in `ok` is a refusal."""
     try:
-        done = subprocess.run([str(word) for word in argv], cwd=cwd, env=env, input=data, timeout=seconds,
+        done = subprocess.run([str(word) for word in argv], cwd=cwd or ROOT, env=env, input=data, timeout=seconds,
                               stdin=subprocess.DEVNULL if data is None else None,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -172,6 +173,21 @@ def read_run_ledger(data, approval):
 # Quota
 
 
+def fresh_quota(fetched, now):
+    require(-60 <= now - fetched <= READING_AGE,
+            f'the Cursor reading is from {utc(fetched)}; refresh it (/multi-account accounts refresh in Pi)')
+
+
+def require_overage_off(status, output, label):
+    require(status == 0, f'{label} usage check failed')
+    try:
+        usage = batch.parse_json(output)
+    except (ValueError, RecursionError):
+        raise Refuse(f'{label} usage did not return valid JSON') from None
+    mode = usage.get('payAsYouGo') if isinstance(usage, dict) else None
+    require(isinstance(mode, dict) and mode.get('mode') == 'disabled', f'{label} pay-as-you-go must be disabled')
+
+
 def quota_reading(config, now):
     """Both pools, from Pi's dashboard reading, and that pay-as-you-go is off, from the CLI."""
     path = Path(config['quota_file'])
@@ -180,18 +196,16 @@ def quota_reading(config, now):
     fetched = found.get('fetchedAt')
     require(type(fetched) in (int, float), 'the Cursor reading has no time')
     fetched /= 1000
-    require(-60 <= now - fetched <= READING_AGE,
-            f'the Cursor reading is from {utc(fetched)}; refresh it (/multi-account accounts refresh in Pi)')
+    fresh_quota(fetched, now)
     pools = {}
     for name, key in (('own', 'primary'), ('third_party', 'secondary')):
         pool = found.get(key)
         require(isinstance(pool, dict) and batch.is_percent(pool.get('usedPercent'))
                 and type(pool.get('resetAt')) in (int, float), f'no reading of the {name} pool')
         pools[name] = {'usedPercent': pool['usedPercent'], 'resetsAt': utc(pool['resetAt'] / 1000)}
-    _, output = command('cursor-agent', 'usage', '--json', what='cursor-agent usage', seconds=60)
-    usage = batch.parse_json(output)
-    require(isinstance(usage, dict) and usage.get('payAsYouGo', {}).get('mode') == 'disabled',
-            'pay-as-you-go must be disabled')
+    status, output = command('cursor-agent', 'usage', '--json', what='cursor-agent usage',
+                             env=batch.host_env(), seconds=60, ok=())
+    require_overage_off(status, output, 'host')
     snapshot = {'provider': 'cursor', 'captured_at': utc(fetched), 'payAsYouGo': {'mode': 'disabled'}, **pools}
     contract.ledger_snapshot(snapshot)
     return snapshot
@@ -275,13 +289,8 @@ def file_list(paths, root):
     return digest(''.join(lines).encode())
 
 
-def same_code(repo):
-    """What is hashed from `repo` must be what runs: this script and the analyzer modules that it imports."""
-    names = ['infra/operator/experiment-run',
-             *(f'infra/pilot-telemetry/{path.name}' for path in sorted((ROOT / 'infra/pilot-telemetry').glob('*.py')))]
-    for name in names:
-        require((repo / name).is_file() and (repo / name).read_bytes() == (ROOT / name).read_bytes(),
-                f'{name} of {repo} is not the one that runs; use the experiment-run of that checkout')
+def same_checkout(repo):
+    require(repo.resolve() == ROOT, f'{repo} is not the running checkout; use the experiment-run of that checkout')
 
 
 def measure_host(root, units):
@@ -349,6 +358,15 @@ def pinned_profile(docker, container):
 # State
 
 
+def ledger_binding(ledger):
+    return ledger.with_name(ledger.name + '.experiment-run-state')
+
+
+def check_binding(ledger, directory):
+    link = ledger_binding(ledger)
+    require(link.is_symlink() and link.readlink() == directory, 'the ledger is unbound or bound to another state')
+
+
 class Loop:
     def __init__(self, directory, now=time.time, sleep=time.sleep):
         self.directory, self.now, self.sleep = Path(directory).resolve(), now, sleep
@@ -357,7 +375,9 @@ class Loop:
         self.repo = Path(self.config['repo'])
         self.docker = Docker(self.config['context'])
         self.bench = Path(self.config['benchmark_state'])
-        same_code(self.repo)
+        same_checkout(self.repo)
+        if self.registered:
+            check_binding(Path(self.config['ledger']), self.directory)
 
     # The experiment ledger, through experiment.py's own commands.
 
@@ -452,8 +472,9 @@ class Loop:
         self.docker.inside(container, 'gc', 'doctor', '--check', GUARD_CHECKS, what='gc doctor')
         self.keep(record, checked=True)
         self.copy_login(record)
-        _, account = self.docker.inside(container, 'cursor-agent', 'status', what='cursor-agent status')
-        require(b'Logged in' in account and b'Not logged in' not in account, f'{project} has no working login')
+        status, account = self.docker.inside(container, 'cursor-agent', 'status', what='cursor-agent status', ok=())
+        require(status == 0 and b'Logged in' in account and b'Not logged in' not in account,
+                f'{project} has no working login')
         return container
 
     def copy_login(self, record):
@@ -513,9 +534,18 @@ class Loop:
         self.benchmark('approve', task, '--project', record['project'], '--run', record['run'], '--context',
                        self.config['context'], '--wall-limit', str(WALL_LIMIT), *experiment)
 
-    def launch(self, record):
+    def launch(self, record, reading):
         container = self.docker.city(record['project'])
         others_stopped(self.docker, record['project'])
+        if self.registered:
+            require(container, 'the prepared factory has no city container')
+            confirmed = self.config.get('same_account_confirmed_at')
+            require(isinstance(confirmed, str) and confirmed.endswith('Z') and moment(confirmed) <= self.now(),
+                    'the registered state has no valid same-account confirmation')
+            status, output = self.docker.inside(container, 'cursor-agent', 'usage', '--json',
+                                                what='factory cursor-agent usage', seconds=60, ok=())
+            require_overage_off(status, output, 'factory')
+            fresh_quota(moment(reading['captured_at']), self.now())
         self.keep(record, launch_intent=utc(self.now()))  # On disk before the launch can start.
         try:
             status, output = command('docker', '--context', self.config['context'], 'exec', '-w', '/factory/city',
@@ -604,12 +634,12 @@ class Loop:
 
     # One run
 
-    def run_slot(self, record):
+    def run_slot(self, record, reading=None):
         if not record.get('launch_intent'):
             container = self.prepare_factory(record)
             self.measure(record, container)
             self.prepare_run(record, container)
-            self.launch(record)
+            self.launch(record, reading)
         if record.get('paused'):
             raise Pause(f'{record["key"]} ({record["unit"]}, project {record["project"]}): {record["paused"]}')
         try:
@@ -781,6 +811,9 @@ class Loop:
         block = str(action['block'])
         directory = self.block_directory(block)
         reading = quota_reading(self.config, self.now())
+        ended = [moment(record['done']) for record in self.records().values() if record.get('done')]
+        require(not ended or moment(reading['captured_at']) > max(ended),
+                'the quota reading is older than or not after the last finished run; refresh it and repeat')
         reg = self.registration()
         opening = not (directory / 'before.json').exists()
         for name in ('own', 'third_party'):
@@ -802,6 +835,7 @@ class Loop:
             spent = used_points(used.get(pool, 0), pool, before, reading)
             require(spent < Decimal(str(cap)),
                     f'the {pool.partition(":")[2]} pool used {spent} points, and its ceiling is {cap}')
+        return reading
 
     def next_action(self):
         """The due action of the ledger, or of a rehearsal's task list."""
@@ -845,9 +879,8 @@ class Loop:
             require(action['event'] == 'run', f'a person decides on {action["event"]}')
             record = self.record_for(action['number'], action['retry'], action['unit'], action['block'])
             require(not record.get('done'), f'{record["key"]} is done, and the ledger asks for it again')
-            if self.registered:
-                self.check_quota(action, report['quota_used'])
-            self.run_slot(record)
+            reading = self.check_quota(action, report['quota_used']) if self.registered else None
+            self.run_slot(record, reading)
 
     def attest(self, idle):
         action = self.analyze()['next']
@@ -1090,15 +1123,16 @@ def audit_transcripts(transcripts, launches, run):
 # init, measure, template
 
 
-def init(args):
+def init(args, now=time.time, **_clock):
     directory = args.state.resolve()
     require(not (directory / 'config.json').exists(), f'{directory} is already set up')
     require(not directory.is_relative_to(ROOT), 'keep the state outside the checkout')
     repo = args.repo.resolve()
+    same_checkout(repo)
     config = {'repo': str(repo), 'context': args.context, 'benchmark_state': str(args.benchmark_state.resolve()),
               'login_volume': args.login_volume, 'quota_file': str(args.quota_file.resolve())}
     if args.rehearsal:
-        require(not args.registration and args.image and args.tasks, 'a rehearsal takes --image and --tasks')
+        require(not (args.registration or args.confirm_same_account) and args.image and args.tasks, 'a rehearsal takes --image and --tasks')
         for task in args.tasks:
             require(re.fullmatch(r'D[0-9]+', task) and (repo / 'benchmark/dev' / task / 'task.json').is_file(),
                     f'{task} is not a dev task')
@@ -1106,14 +1140,25 @@ def init(args):
     else:
         require(args.registration and args.ledger and args.units and not (args.image or args.tasks),
                 'an experiment takes --registration, --ledger and --units, and nothing of a rehearsal')
+        require(args.confirm_same_account, 'registered init needs --confirm-same-account')
         reg, _ = contract.read_registration(repo, args.registration)
         config |= {'mode': 'registered', 'registration': args.registration, 'slug': slug(args.registration),
                    'image': 'sha256:' + reg['freeze']['image_sha256'], 'ledger': str(args.ledger.resolve()),
-                   'units': str(args.units.resolve())}
+                   'units': str(args.units.resolve()), 'same_account_confirmed_at': utc(now())}
         require(args.ledger.is_file(), 'make the ledger first, with experiment.py init')
     require(re.fullmatch(r'sha256:[0-9a-f]{64}', config['image']), 'give the image as sha256:...')
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    save(directory / 'config.json', config)
+    with state_lock(directory):
+        require(not (directory / 'config.json').exists(), f'{directory} is already set up')
+        if args.registration:
+            ledger = Path(config['ledger'])
+            require(load(ledger)['events'] == [], 'cannot initialize against a nonempty ledger')
+            try:
+                ledger_binding(ledger).symlink_to(directory, target_is_directory=True)
+            except FileExistsError:
+                pass
+            check_binding(ledger, directory)
+        save(directory / 'config.json', config)
     return DONE
 
 
@@ -1133,7 +1178,7 @@ def units_of(repo):
 def measure(args):
     """Measure every frozen input in a running container: for a registration, and for observed.json."""
     repo, docker = args.repo.resolve(), Docker(args.context)
-    same_code(repo)
+    same_checkout(repo)
     units = load(args.units) if args.units else units_of(repo)
     observed = {**measure_host(repo, units), **measure_container(docker, args.container, {'A': 'cursor:own'})}
     if args.command == 'measure':
@@ -1178,6 +1223,8 @@ def parser():
     sub.add_argument('--units', type=Path)
     sub.add_argument('--tasks', nargs='+')
     sub.add_argument('--login-volume', required=True)
+    sub.add_argument('--confirm-same-account', action='store_true',
+                     help='confirm that the login volume, host CLI and Pi quota reading use the same Cursor account')
     sub.add_argument('--context', default='desktop-linux')
     sub.add_argument('--repo', type=Path, default=ROOT)
     sub.add_argument('--benchmark-state', type=Path, default=Path.home() / '.local/state/gascity/benchmark')
@@ -1210,17 +1257,23 @@ def parser():
     return main_parser
 
 
-def dispatch(args, **clock):
-    if args.command == 'init':
-        return init(args)
-    if args.command in ('measure', 'template'):
-        return measure(args)
-    loop = Loop(args.state, **clock)
-    with open(loop.directory / 'lock', 'a') as lock:
+@contextmanager
+def state_lock(directory):
+    with open(directory / 'lock', 'a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Refuse('another experiment-run works on this state') from None
+        yield
+
+
+def dispatch(args, **clock):
+    if args.command == 'init':
+        return init(args, **clock)
+    if args.command in ('measure', 'template'):
+        return measure(args)
+    loop = Loop(args.state, **clock)
+    with state_lock(loop.directory):
         if args.command == 'attest':
             return loop.attest((args.idle or '').strip() or None)
         if args.command == 'settle':

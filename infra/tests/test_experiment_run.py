@@ -45,9 +45,9 @@ sys.exit(program.main(sys.argv[1:]))
 '''
 
 AGENT = '''
-import json, os
+import json
 from pathlib import Path
-state = json.loads((Path(os.environ['FAKE']) / 'state.json').read_text())
+state = json.loads((Path(__file__).resolve().parents[1] / 'state.json').read_text())
 print(json.dumps({'payAsYouGo': {'mode': state['pay_as_you_go']}}))
 '''
 
@@ -212,6 +212,8 @@ elif args[0] == 'exec':
         print('1.5.1')
     elif inner == ['cursor-agent', 'status']:
         print(f'Logged in as {state["secret"]}' if project['login'] and not state.get('no_login') else 'Not logged in')
+    elif inner == ['cursor-agent', 'usage', '--json']:
+        print(json.dumps({'payAsYouGo': {'mode': state.get('factory_pay_as_you_go', 'disabled')}}))
     elif inner == ['cursor-agent', '--version']:
         print(state['cli'])
     elif inner[:2] == ['pilot-run', 'prepare']:
@@ -325,6 +327,7 @@ class Case(unittest.TestCase):
             body = body.replace("'bench-1_city-data'", "value['--project'] + '_city-data'")
             (self.home / f'{name.lower()}.py').write_text(bench_tests.FAKE_TOOL + body)
         (self.home / 'snapshot.sh').write_text(f'exec {sys.executable} {self.home / "snapshot.py"} "$@"\n')
+        self.enterContext(patch.object(program, 'ROOT', self.repo))
         self.enterContext(patch.dict(os.environ, {
             'FAKE': str(self.home), 'BENCH': str(self.bench), 'TESTS': str(ROOT / 'infra/tests'),
             'PYTHONDONTWRITEBYTECODE': '1', 'PATH': f'{binaries}:{os.environ["PATH"]}'}))
@@ -370,8 +373,6 @@ class Case(unittest.TestCase):
     def now(self):
         value = float((self.home / 'now').read_text()) + 1
         self.set_clock(value)
-        if self.refresh:
-            self.reading(value)
         return value
 
     def sleep(self, seconds):
@@ -387,7 +388,21 @@ class Case(unittest.TestCase):
 
     def call(self, *args):
         out = StringIO()
-        with redirect_stdout(out):
+        # Simulate a separate dashboard refresh at entry and when another run has finished, not on clock reads.
+        last_done = None
+        next_action = program.Loop.next_action
+
+        def dashboard(loop):
+            nonlocal last_done
+            done = tuple(row.get('done') for row in loop.records().values() if row.get('done'))
+            if self.refresh and done != last_done:
+                self.reading(self.now())
+                last_done = done
+            return next_action(loop)
+
+        if self.refresh:
+            self.reading(self.now())
+        with redirect_stdout(out), patch.object(program.Loop, 'next_action', dashboard):
             status = program.main([str(arg) for arg in args], now=self.now, sleep=self.sleep)
         self.assertNotIn(SECRET, out.getvalue())
         return status, out.getvalue()
@@ -419,7 +434,7 @@ class Case(unittest.TestCase):
         self.write(projects=projects)
         return result
 
-    def register(self):
+    def register(self, *more, init_status=0, says=''):
         out = self.repo / 'docs/experiments/E0-test.json'
         self.template(out)
         units = out.with_name('E0-test.units.json')
@@ -431,8 +446,15 @@ class Case(unittest.TestCase):
         git(self.repo, 'commit', '-qm', 'register')
         subprocess.run([sys.executable, '-I', str(self.repo / 'infra/pilot-telemetry/experiment.py'), 'init', 'E0-test',
                         str(self.ledger), '--units', str(units), '--observed', str(observed)], check=True)
-        self.expect(0, *self.init_args('--registration', 'E0-test', '--ledger', self.ledger, '--units', units))
         self.units = units
+        args = self.registered_init(*more)
+        if init_status != 0:
+            args.remove('--confirm-same-account')
+        self.expect(init_status, *args, says=says)
+
+    def registered_init(self, *more):
+        return self.init_args('--registration', 'E0-test', '--ledger', self.ledger, '--units', self.units,
+                             '--confirm-same-account', *more)
 
     def events(self, kind=None):
         events = json.loads(self.ledger.read_text())['events']
@@ -878,6 +900,27 @@ class Pauses(Case):
         self.assertEqual(len(self.read()['launches']), 1)
 
 
+class Account(Case):
+    def test_registered_init_requires_same_account_confirmation(self):
+        self.register(init_status=program.REFUSED, says='--confirm-same-account')
+        self.assertFalse((self.state / 'config.json').exists())
+
+    def test_registered_launch_verifies_overage_on_the_factory_login(self):
+        self.register()
+        self.write(factory_pay_as_you_go='enabled')
+        self.run_loop(program.REFUSED, says='factory pay-as-you-go must be disabled')
+        self.assertEqual(self.launched_once(), [])
+
+    def test_resume_requires_the_recorded_same_account_confirmation(self):
+        self.register()
+        path = self.state / 'config.json'
+        config = json.loads(path.read_text())
+        config.pop('same_account_confirmed_at', None)
+        path.write_text(json.dumps(config))
+        self.run_loop(program.REFUSED, says='same-account confirmation')
+        self.assertEqual(self.launched_once(), [])
+
+
 class Refusals(Case):
     def setUp(self):
         super().setUp()
@@ -939,10 +982,63 @@ class Refusals(Case):
         self.expect(program.REFUSED, 'attest', self.state, says='Nothing was recorded')
         self.assertEqual(self.events(), recorded)  # No drift event: that would void the experiment.
 
-    def test_the_script_of_another_checkout(self):
-        path = self.repo / 'infra/operator/experiment-run'
-        path.write_text(path.read_text() + '\n# x\n')
-        self.refused_before_launch('is not the one that runs')
+    def test_the_repo_must_be_the_checkout_running_the_script(self):
+        config = self.state / 'config.json'
+        config.write_text(json.dumps({**json.loads(config.read_text()), 'repo': str(ROOT)}))
+        self.refused_before_launch('use the experiment-run of that checkout')
+        self.state = self.work / 'elsewhere'
+        self.expect(program.REFUSED, *self.registered_init('--repo', ROOT),
+                    says='use the experiment-run of that checkout')
+
+    def test_a_fresh_but_pre_run_reading_does_not_allow_another_dispatch(self):
+        self.write(scenario={self.analyze()['next']['unit']: {'seconds': 25}}, burn=[40, 0])
+        self.refresh = False
+        self.reading(self.now())
+        self.run_loop(program.REFUSED, says='not after the last finished run')
+        self.assertEqual(len(self.launched_once()), 1)
+
+    def test_the_reading_has_to_remain_fresh_at_launch(self):
+        real = program.Loop.prepare_run
+
+        def slow(loop, *args):
+            real(loop, *args)
+            self.sleep(program.READING_AGE + 1)
+
+        with patch.object(program.Loop, 'prepare_run', slow):
+            self.refused_before_launch('refresh it')
+        self.assertNotIn('launch_intent', self.record())
+
+    def test_init_refuses_a_second_state_on_a_used_ledger(self):
+        self.write(burn=[0, 2.5])
+        self.run_loop(program.ATTEST)
+        self.expect(0, 'attest', self.state)
+        self.assertEqual(self.analyze()['quota_used']['cursor:third_party'], 10)
+        self.run_loop(program.DONE)
+        self.assertEqual(len(self.events('run')), 4)
+        self.state = self.work / 'second'
+        self.expect(program.REFUSED, *self.registered_init(), says='nonempty ledger')
+
+    def test_init_and_resume_obey_the_ledger_binding(self):
+        first = self.state
+        self.state = self.work / 'second'
+        self.expect(program.REFUSED, *self.registered_init(), says='bound to another state')
+        shutil.copytree(first, self.state, dirs_exist_ok=True)
+        self.refused_before_launch('bound to another state')
+
+    def test_allowlisted_env_for_cursor_usage(self):
+        seen = []
+        real = program.command
+
+        def capture(*args, **kwargs):
+            if args[:2] == ('cursor-agent', 'usage'):
+                seen.append(kwargs.get('env'))
+            return real(*args, **kwargs)
+
+        self.write(used=[100, 1])  # Only the quota check runs, not a factory.
+        with patch.dict(os.environ, {'CURSOR_API_KEY': 'override'}), patch.object(program, 'command', capture):
+            self.refused_before_launch('reads 100%')
+        self.assertEqual(seen, [program.batch.host_env()])
+
 
     def test_an_unmeasurable_input(self):
         for change, says in (({'missing': ['skills/test-driven-development/SKILL.md']}, 'is not in the container'),
