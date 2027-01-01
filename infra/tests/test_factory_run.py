@@ -42,6 +42,20 @@ def fake_command():
         event('seed')
         return base
 
+    def fix_plan(run):
+        run.current['seed'] = 'c' * 40
+        (run.out / 'spec.md').write_bytes(b'fix spec')
+        (run.out / 'seed.bundle').write_bytes(b'fix seed')
+        (run.out / 'plan.json').write_text(json.dumps(dict(base_commit='c' * 40, beads=[dict(id='B1', needs=[])])))
+
+    steps = batch.steps
+
+    def workflow(*args):
+        first = steps(*args)
+        if mode == 'fix':
+            return first + [('fix-plan', fix_plan)] + steps('fix-plan', 'fix-plan', prefix='fix-')
+        return first
+
     def planner(argv):
         assert '--run-mode' in argv
         out = Path(argv[argv.index('--output') + 1])
@@ -92,6 +106,7 @@ def fake_command():
         if args[0] == 'image':
             return reply(batch.IMAGE)
         if args[0] == 'compose':
+            assert not running.exists()
             assert '--wait' in args and '--no-build' in args and 'never' in args
             running.write_text(args[args.index('-p') + 1] + '-city-1')
             return reply()
@@ -104,6 +119,7 @@ def fake_command():
             running.unlink(missing_ok=True)
             return reply()
         if 'usage' in ' '.join(args):
+            assert 'cursor-agent status' in args[-1]
             paid = mode == 'paid' or (mode == 'paid-launch' and args[0] == 'exec')
             return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
         if args[0] == 'run':
@@ -143,6 +159,8 @@ def fake_command():
             return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
             return reply('/factory/pilot-runs/.seed-12345678')
+        if args[-1].endswith(('/spec.md', '/seed.bundle')) and kwargs['input'].startswith(b'fix '):
+            event('upload', kwargs['input'].decode())
         if args[-1].endswith('/plan.json'):
             (home / 'plan.json').write_bytes(kwargs['input'])
         if 'refs/heads/main' in args:
@@ -167,7 +185,7 @@ def fake_command():
 
     with (patch.object(subprocess, 'run', tool), patch.object(batch.fix_planner, '_seed', make_seed),
           patch.object(batch.runner, 'main', planner), patch.object(batch.export_candidate, 'export', export),
-          patch.object(batch.lineage, 'run', lineage)):
+          patch.object(batch.lineage, 'run', lineage), patch.object(batch, 'steps', workflow)):
         runpy.run_path(str(ROOT / 'infra/operator/factory-run'), run_name='__main__')
 
 
@@ -213,7 +231,7 @@ class FactoryRunTests(unittest.TestCase):
         seed = self.tries[0]['seed']
         self.assertEqual(len(seed), 40)
         bundle, = self.directory.glob('*/seed.bundle')
-        self.git('fetch', str(bundle), 'refs/heads/seed')
+        self.git('fetch', '-q', str(bundle), 'refs/heads/seed')
         self.assertEqual(self.git('rev-list', '--parents', '-1', seed), seed)
         self.assertEqual(self.git('rev-parse', seed + '^{tree}'), self.git('rev-parse', 'HEAD^{tree}'))
         self.assertFalse((self.home / 'running').exists())
@@ -295,3 +313,14 @@ class FactoryRunTests(unittest.TestCase):
         self.command(resume=True)
         self.assertEqual([t['step'] for t in self.tries], STEPS + ['collect'])
         self.assertEqual(len([x for x in self.calls if x.startswith('launch ')]), 1)
+
+    def test_second_batch_uses_fix_inputs_and_a_new_project(self):
+        self.prepare()
+        self.command('fix')
+        self.assertEqual([t['step'] for t in self.tries], STEPS + ['fix-plan', 'fix-launch', 'fix-wait', 'fix-collect'])
+        self.assertEqual(len({x for x in self.calls if x.startswith('launch ')}), 2)
+        self.assertIn('upload fix spec', self.calls)
+        self.assertIn('upload fix seed', self.calls)
+        chain = json.loads((self.directory / 'fix-collect.1/chain.json').read_bytes())
+        self.assertEqual(chain['base'], 'c' * 40)
+        self.assertEqual(chain['plan_sha256'], digest(self.directory / 'fix-plan.1/plan.json'))
