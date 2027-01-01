@@ -457,7 +457,7 @@ The model does not issue a verdict. The script does, in this order:
 
 A planted defect is **caught** if a finding's `repro` fails on the faulty version and passes on the clean one. Without a `repro`, it is caught if the finding names the right requirement and a line within three lines of the planted change. Other cases go to a blind adjudicator who does not know which model wrote the finding, and so does a `repro` that timed out or was killed on either version. For the held-out corpus, that is the separate benchmark-author session.
 
-**A failed review.** On a faulty packet it is a miss if the reviewer got the packet and gave no usable review: a timeout, invalid output, missing coverage, a tool call, or an answer of `cannot_review`. A failure of Docker, the oracle or the runner is infrastructure. Any other failure needs a person ([table](../../../infra/reviewer/README.md#the-dev-review-corpus)). On a clean packet a failed review is neither clean nor a false alarm, and the ledger has no form for it. Settle that before registering E2.
+**A failed review.** On a faulty packet it is a miss if the reviewer got the packet and gave no usable review: a timeout, invalid output, missing coverage, a tool call, or an answer of `cannot_review`. A failure of Docker, the oracle or the runner is infrastructure. Any other failure needs a person ([table](../../../infra/reviewer/README.md#the-dev-review-corpus)). On a clean packet a failed review is an outcome of its own: neither clean nor a false alarm, but it counts toward E2's limit of 2 in 12 (owner, January 1, 2027). The ledger has no form for it yet, and needs one before E2 is registered.
 
 A finding that proves a "clean" diff is wrong is a corpus fault. Remove that packet for every arm.
 
@@ -722,11 +722,17 @@ The owner approved all of these on January 1, 2027, and the charter now carries 
 
 **Decisions (owner, January 1, 2027)**
 
-1. **E4's alternative reviewer** is `gpt-6-luna-medium` through Cursor, on the third-party pool. Luna is used only on the Cursor subscription.
-2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool. Revisit it after E0.
+1. **E4's alternative reviewer** is `gpt-6-luna-medium` through Cursor, on the third-party pool. Luna is used only on the included Cursor subscription: never an API, paid overage, a premium speed variant or another billing route. Confirm that it still draws on that pool before E4 starts.
+2. **Quota cap per experiment:** 40 points of Cursor's own monthly pool and 10 points of the third-party pool, which the owner also uses. These are ceilings, not targets. E1 and later are sized from E0's measurement. If 12 × 2 doesn't fit, replay frozen tests; don't shrink the benchmark.
 3. **The charter items marked † above** are approved. Item 1 replaces the five-task start of the December 25 scope limit; "only comparisons that can change a default" stays.
-4. **Profile for E0 to E4:** `composer-pilot-v2`, after the Cursor pools reset on January 6. Until then the Cursor account is out of quota and all factory work runs on Auto. Auto can't be pinned and a full pool shows no cost, so registered experiments wait for the reset.
-5. **A failed review of a clean packet** (section 4.6) is recorded as its own outcome and counts toward E2's limit of 2 in 12, as a failed review of a faulty packet counts as a miss. The ledger needs this before E2 is registered.
+4. **Profile for E0 to E4:** `composer-pilot-v2`, after the Cursor pools reset on January 6. Until then the Cursor account is out of quota and all factory work runs on Auto. Auto can't be pinned and a full pool shows no cost, so registered experiments wait for the reset. Confirm its time from the provider data. Development, rehearsals and live tests go on meanwhile, and the Composer batch image is built and qualified as far as Auto allows.
+5. **A failed review of a clean packet** (section 4.6) is recorded as its own outcome and counts toward E2's limit of 2 in 12, as a failed review of a faulty packet counts as a miss. It is never reported as a false alarm or as a clean review. The ledger and section 4.6 need the exact rule before E2 is registered.
+6. **Auto runs are operational evidence only.** They never enter a registered experiment, a model comparison or a quota calibration. Exploratory runs and registered experiments have separate records.
+7. **While an experiment block runs, nothing else uses Cursor on the account,** host reviews and delegates included.
+8. **E3 scores the original candidate** when the recheck finds a gap that needs redesign.
+9. **An inconclusive result keeps the baseline.** Phase 2 results may set development defaults that are easy to undo. An improvement becomes a production default only after it is confirmed on real software in Phase 3.
+
+These decisions concern factory workloads. Host sessions and delegates keep the routing rules in `AGENTS.md`.
 
 **Risks that remain**
 
