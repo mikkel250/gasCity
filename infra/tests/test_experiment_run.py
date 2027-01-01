@@ -1074,6 +1074,7 @@ class Pauses(Case):
         path.write_bytes(saved)
         self.assertEqual(direct['oracle'], 'ran')
         self.settle('gates_passed', status=program.REFUSED, says='frozen input')
+        self.assertNotIn('scored', self.record())
         self.nothing_recorded()
 
     def test_busy_resume_cannot_lose_detached_scorer_provenance(self):
@@ -1142,7 +1143,8 @@ result = state['oracle']"""))
         bad = json.loads(saved)
         del bad['inputs_sha256']
         path.write_text(json.dumps(bad))
-        with patch.object(loop, 'benchmark') as benchmark, self.assertRaisesRegex(program.Refuse, 'frozen input'):
+        with patch.object(loop, 'benchmark', side_effect=AssertionError('used an unbound receipt')) as benchmark, \
+                self.assertRaisesRegex(program.Refuse, 'frozen input'):
             loop.score(record)
         benchmark.assert_not_called()
         path.write_bytes(saved)
@@ -1160,7 +1162,8 @@ result = state['oracle']"""))
             with self.assertRaisesRegex(program.Refuse, 'frozen input'):
                 loop.record_oracle(reveal)
         path.write_text(json.dumps(bad))
-        with patch.object(loop, 'benchmark') as benchmark, self.assertRaisesRegex(program.Refuse, 'frozen input'):
+        with patch.object(loop, 'benchmark', side_effect=AssertionError('used an unbound receipt')) as benchmark, \
+                self.assertRaisesRegex(program.Refuse, 'frozen input'):
             loop.record_oracle(reveal)
         benchmark.assert_not_called()
         self.assertEqual(self.events('oracle'), [])

@@ -1782,11 +1782,11 @@ class Score(Case):
         old = json.loads(path.read_bytes())
         self.assertEqual(old.pop('inputs_sha256'), first['inputs_sha256'])
         path.write_text(json.dumps(old))
-        self.refused('inputs', *self.SCORE)
+        self.refused(program.REASONS['cached_invalid'], *self.SCORE)
         receipt = self.receipt()
         receipt.pop('inputs_sha256')
         (self.directory / 'receipt.json').write_text(json.dumps(receipt))
-        self.refused('inputs', 'collect', self.RUN, '--end', 'gates_passed')
+        self.refused(program.REASONS['inputs'], 'collect', self.RUN, '--end', 'gates_passed')
         self.assertEqual(self.called('oracle'), 1)
 
     def test_cached_is_read_only_and_only_answers_for_the_latest_try(self):
@@ -2003,7 +2003,7 @@ class Score(Case):
         measured = self.directory / 'score/1.inputs.json'
         before = measured.read_bytes()
         measured.unlink()
-        self.refused('inputs', *self.SCORE)
+        self.refused(program.REASONS['inputs'], *self.SCORE)
         measured.write_bytes(before)
         self.assertEqual(self.passes(*self.SCORE, status=1)['oracle'], 'fail')
         self.assertEqual(self.called('oracle'), 1)
