@@ -891,6 +891,17 @@ class Collect(Case):
         note = json.loads((self.evidence() / 'retry.json').read_bytes())
         self.assertEqual(note['refusals'], [{'collection': 'collect.1', 'tool': 'snapshot'}])
 
+    def test_retry_names_the_exact_outstanding_collection_and_tool(self):
+        self.write(snapshot='fail')
+        self.refused('volume-snapshot', *self.PASS)
+        self.write(snapshot='ok')
+        (self.directory / 'collect.2').mkdir()
+        for number, tool in ((1, 'lineage'), (3, 'snapshot')):
+            with self.subTest(number=number, tool=tool):
+                note = {'reason': 'fixed', 'refusals': [{'collection': f'collect.{number}', 'tool': tool}]}
+                (self.evidence() / 'retry.json').write_text(json.dumps(note))
+                self.refused('changed', *self.PASS, '--check-end')
+
     def test_interrupted_retry_finds_its_authorization_across_empty_directories(self):
         self.write(snapshot='fail')
         self.refused('volume-snapshot', *self.PASS)
@@ -1208,7 +1219,7 @@ class Collect(Case):
                                ('does not match its manifest', {'archive_sha256': {'data': '0' * 64}})):
             with self.subTest(change=change):
                 self.write(snapshot='ok', snapshot_manifest=change)
-                self.refused(reason, *self.RETRY)
+                self.refused(reason, *self.PASS, '--retry', f'fixed snapshot {self.evidence().name}')
         self.assertEqual(self.called('export'), 0)
         self.assertEqual(sorted(path.name for path in (self.work / 'backups').iterdir()),
                          [f'{self.RUN}-bench-1-{number}' for number in (1, 2, 3, 4)], 'no backup was reused or removed')

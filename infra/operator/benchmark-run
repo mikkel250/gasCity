@@ -363,18 +363,18 @@ def running_since(context, container):
     return f'{since[1]}.{since[2] or ""}' if since and state.get('Running') is True else None
 
 
-def settle_stop(state, marker):
-    """Clear the record of a stop if the container was started after it, and say so if not.
-
-    A container that still runs proves nothing, because Docker may be about to stop it. Only a start later than the one
-    on record does, both by Docker's own clock.
-    """
-    left = parse(marker.read_bytes())
+def restarted(left):
+    """A running container may still be stopping. Only a later start by Docker's clock proves a restart."""
     try:
         since = running_since(left['context'], left['container'])
     except Refused:
-        since = None
-    if since and since > left['running_since']:
+        return False
+    return since is not None and since > left['running_since']
+
+
+def settle_stop(state, marker):
+    left = parse(marker.read_bytes())
+    if restarted(left):
         marker.unlink()
     else:
         show(state, left['shown'], 'stopped', f'{left["project"]}, by {left["run"]}. If it is stopped, start it with: '
@@ -726,15 +726,22 @@ class Run:
         for number in range(1, last_number(self.directory, 'collect.') + 1):
             evidence = self.directory / f'collect.{number}'
             if (evidence / 'retry.json').exists():
-                note = parse((evidence / 'retry.json').read_bytes())['reason']
+                note = parse((evidence / 'retry.json').read_bytes())
+                standing = outstanding(found)
+                require(standing and note.get('refusals') == standing, 'changed', 'retry targets')
                 for refusal in found:
-                    refusal.setdefault('infrastructure', note)
+                    refusal.setdefault('infrastructure', note['reason'])
             for step in STEPS:
                 if (evidence / f'{step}.json').exists():
                     decision = parse((evidence / f'{step}.json').read_bytes())
                     if decision['decision'] != 'pass':
                         found.append({'collection': evidence.name, 'tool': step, 'reason': decision['reason']})
         return found
+
+
+def outstanding(refusals):
+    return [{'collection': old['collection'], 'tool': old['tool']}
+            for old in refusals if 'infrastructure' not in old]
 
 
 def read_launch(run, evidence):
@@ -1051,15 +1058,21 @@ def collect(args):
         require(receipt['end'] == end and (end not in WRITTEN or receipt['reason'] == given), 'collected',
                 receipt['end'])
         return ({'fits': True}, 0) if args.check_end else answer(run, receipt)
-    standing = [refusal for refusal in run.refusals() if 'infrastructure' not in refusal]
-    if retry and not standing:
-        # An interrupted retry may already have put its explanation on disk, consuming the refusal.
-        previous = run.directory / f'collect.{last_number(run.directory, "collect.")}' / 'retry.json'
-        require(previous.is_file() and parse(previous.read_bytes())['reason'] == retry, 'no_retry')
-    require(not retry or end == 'gates_passed', 'no_retry')
+    refusals = run.refusals()
+    standing = outstanding(refusals)
+    if retry:
+        require(end == 'gates_passed', 'no_retry')
+        # Repeating an explanation resumes its own permission, never one for a newer refusal.
+        if standing:
+            require(not any(old.get('infrastructure') == retry for old in refusals), 'stands',
+                    'give a new explanation for the new refusal')
+        else:
+            require(refusals and refusals[-1].get('infrastructure') == retry, 'no_retry')
     if end == 'gates_passed':
-        require(retry or not standing, 'stands', ', '.join(f'{old["collection"]}: {old["reason"]}' for old in standing))
-        require(not run.stop_marker.exists(), 'unsettled')
+        require(retry or not standing, 'stands', ', '.join(f'{old["collection"]}: {old["reason"]}'
+                                                          for old in refusals if 'infrastructure' not in old))
+        require(not run.stop_marker.exists() or args.check_end and restarted(parse(run.stop_marker.read_bytes())),
+                'unsettled')
     if args.check_end:
         with tempfile.TemporaryDirectory() as scratch:
             examine(run, Path(scratch), end, given, check_end=True)
@@ -1067,8 +1080,9 @@ def collect(args):
     inputs = run.inputs()
     evidence = run.directory / f'collect.{last_number(run.directory, "collect.") + 1}'
     evidence.mkdir()
-    if retry:
-        save(evidence / 'retry.json', text_of({'reason': retry, 'at': now()}))
+    if retry and standing:
+        sync(run.directory)
+        save(evidence / 'retry.json', text_of({'reason': retry, 'refusals': standing, 'at': now()}))
     receipt = examine(run, evidence, end, given)
     files = {str(path.relative_to(run.directory)): file_sha256(path)
              for path in [run.directory / 'approval.json', *sorted(evidence.iterdir())]}
@@ -1100,7 +1114,7 @@ class Oracle:
     def path(self, number, kind='json'):
         return self.directory / f'{number}.{kind}'
 
-    def verdict(self, number, *, cached=False):
+    def verdict(self, number, *, cached=False, reconcile=False):
         """The whole verdict of try N, or None if it gave none: it may have judged the candidate all the same."""
         if cached:
             require(number, 'cached_empty')
@@ -1123,11 +1137,13 @@ class Oracle:
         start = self.path(number, 'inputs.json')
         require(start.is_file(), 'inputs')
         inputs = parse(start.read_bytes())
-        try:
-            require(inputs == self.run.inputs(self.suite()), 'inputs')
-        except Exception:
+        # A failed measurement says nothing about drift. Keep the start so the answer can be checked again.
+        if inputs != {'invalid': True} and inputs != self.run.inputs(self.suite()):
             save(start, text_of({'invalid': True}), replace=True)
-            raise
+            raise Refused('inputs')
+        if inputs == {'invalid': True}:
+            require(reconcile or self.path(number, 'reconciled.json').exists(), 'inputs')
+            return None
         exited = self.path(number, 'exit')
         status = int(exited.read_text()) if exited.exists() else None  # None if this command was killed.
         try:
@@ -1189,7 +1205,7 @@ def score(args):
     number = last_number(oracle.directory, '', '.out')
     if args.cached:
         number = max(number, last_number(oracle.directory, '', '.inputs.json'), last_number(oracle.directory, '', '.json'))
-    verdict = oracle.verdict(number, cached=args.cached) if number or args.cached else None
+    verdict = oracle.verdict(number, cached=args.cached, reconcile=bool(note)) if number or args.cached else None
     open_try = number and (verdict is None or verdict['result'] == 'infra')
     require(open_try or not note, 'no_reconcile')
     reconciled = oracle.path(number, 'reconciled.json')
