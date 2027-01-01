@@ -29,7 +29,7 @@ from infra.reviewer import findings as review_findings  # noqa: E402
 from infra.reviewer import packet as review_packet  # noqa: E402
 from infra.reviewer.repro import command_sandbox  # noqa: E402
 
-PROMPT_TEMPLATE = Path(__file__).with_name('prompt-v1.txt')
+PROMPT_TEMPLATE = Path(__file__).with_name('prompt-v2.txt')
 DEFAULT_TIMEOUT_SECONDS = 300
 VERSION_TIMEOUT_SECONDS = 60
 STREAM_LIMIT_BYTES = 16 * 1024 * 1024
@@ -46,6 +46,7 @@ MODEL = re.compile(r'[a-z0-9][a-z0-9.-]*')
 # The gaps are bounded so that one long line cannot stall the search.
 PROVIDER_ERROR = re.compile(
     r'usage limit|quota|rate.?limit|too many requests|\b429\b|billing|payment'
+    r'|authentication (?:failed|required)|not logged in|please (?:log in|sign in)|invalid api key|unauthorized'
     r'|model\b[^\n]{0,200}\b(?:unavailable|not available|not found|unknown|invalid|unsupported)'
     r'|(?:unavailable|unknown|invalid|unsupported)\b[^\n]{0,200}\bmodel', re.I)
 TOOL_EVENTS = ('tool_call', 'tool_use', 'tool_result')
@@ -208,16 +209,75 @@ def token_counts(usage):
     return None
 
 
+def packet_lookup(event):
+    """Accept only known Cursor lookups in the two read-only packet directories."""
+    call = event.get('tool_call')
+    if (event.get('type') != 'tool_call' or event.get('subtype') not in ('started', 'completed')
+            or not isinstance(call, dict)):
+        return False
+    keys = call.keys() - {'hookAdditionalContexts', 'toolCallId', 'startedAtMs', 'completedAtMs'}
+    if len(keys) != 1:
+        return False
+    key, = keys
+    tool = call[key]
+    args = tool.get('args') if isinstance(tool, dict) else None
+    if not isinstance(args, dict) or tool.keys() - {'args', 'result'}:
+        return False
+    if key == 'getMcpToolsToolCall':
+        return (args.keys() <= {'server', 'toolName', 'toolCallId'} and args.get('server') == 'cursor'
+                and isinstance(args.get('toolName'), str) and bool(args['toolName']))
+    fields = {
+        'readToolCall': {'path', 'offset', 'limit'}, 'globToolCall': {'targetDirectory', 'globPattern'},
+        'grepToolCall': {'path', 'pattern', 'glob', 'outputMode', 'caseInsensitive', 'headLimit'},
+        'listToolCall': {'path'}, 'lsToolCall': {'path'},
+    }
+    if key not in fields or not args.keys() <= fields[key]:
+        return False
+    path = args.get('targetDirectory' if key == 'globToolCall' else 'path')
+    if not isinstance(path, str) or not path or '..' in Path(path).parts or '\x00' in path:
+        return False
+    # Relative paths start in /review. Glob patterns must not redirect the search.
+    pattern = args.get('globPattern', args.get('glob', '*'))
+    target = Path('/review') / path
+    return ((target.is_relative_to('/review') or target.is_relative_to('/packet'))
+            and isinstance(pattern, str) and not pattern.startswith('/') and '..' not in pattern
+            and re.fullmatch(r'[a-zA-Z0-9_.*?/-]+', pattern) is not None)
+
+
+def last_message(events):
+    # Cursor joins all assistant messages in result, including any preamble.
+    for event in reversed(events):
+        if event.get('type') == 'assistant':
+            message = event.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            if isinstance(content, list):
+                return ''.join(part['text'] for part in content
+                               if isinstance(part, dict) and isinstance(part.get('text'), str))
+            break
+    return None
+
+
 def check_provider(data, errors, status, answer_like, entry, count_tokens):
     """A provider stop takes precedence even over a timeout or nonzero exit."""
     events, other, ambiguous = read_stream(data)
+    if answer_like is is_review_text:
+        # Record calls even on provider stops. Tool results stay in the private stream.
+        tools = [node for event in events for node in review_packet.json_nodes(event)
+                 if isinstance(node, dict) and node.get('type') in TOOL_EVENTS]
+        entry['tool_calls'] = [{k: v for k, v in tool.items() if k in ('type', 'subtype', 'call_id', 'tool_call')}
+                               for tool in tools]
+        for tool in tools:
+            if isinstance(call := tool.get('tool_call'), dict):
+                for value in call.values():
+                    if isinstance(value, dict):
+                        value.pop('result', None)
     result = next((event for event in reversed(events) if event.get('type') == 'result'), {})
     entry['tokens'] = count_tokens(result.get('usage'))
     text = result.get('result')
     failed = status != 0 or result.get('is_error') not in (None, False)
     complaints = [errors.decode('utf-8', 'replace'), *other]
     complaints.extend(event_complaint(event, result) for event in events)
-    if isinstance(text, str) and (failed or not answer_like(text)):
+    if isinstance(text, str) and (failed or not answer_like(last_message(events) or text)):
         complaints.append(text)
     if any(PROVIDER_ERROR.search(complaint) for complaint in complaints):
         raise Failed('provider_error', stop=True)
@@ -233,29 +293,29 @@ def attempt(args, prompt_file, output, number, record, previous):
 
     def judge(data, errors, status, entry):
         events, result, failed = check_provider(data, errors, status, is_review_text, entry, token_counts)
-        text = result.get('result')
-        models = [event.get('model') for event in events
-                  if event.get('type') == 'system' and event.get('subtype') == 'init']
+        inits = [event for event in events if event.get('type') == 'system' and event.get('subtype') == 'init']
+        models = [event.get('model') for event in inits]
         reported = [model for model in models if model is not None and str(model).strip()]
-        others = [model for model in reported if model != args.reported_model]
-        if others:
-            # Another model answered. More calls would spend an unapproved route.
-            entry['reported_model'] = str(others[0])
-            raise Failed('model_mismatch', stop=True)
-        named = len(models) == 1 and len(reported) == 1
-        if named:
-            entry['reported_model'] = args.reported_model
-        if any(node.get('type') in TOOL_EVENTS for event in events for node in review_packet.json_nodes(event)
-               if isinstance(node, dict)):
+        # Auto selects its own model. Still require one nonblank name, and record what answered.
+        expected = reported[0] if args.model == 'auto' and reported else args.reported_model
+        for model in reported:
+            entry['reported_model'] = str(model)
+            if not isinstance(model, str) or model != expected:
+                raise Failed('model_mismatch', stop=True)
+        if any(event.get('apiKeySource') != 'login' for event in inits):
+            raise Failed('api_key_route', stop=True)
+        if not all(packet_lookup(tool) for tool in entry.get('tool_calls', [])):
             raise Failed('tool_used')
         if status is None:
             raise Failed('timeout')
         if failed:
             raise Failed('cli_exit' if status else 'cli_error')
-        if not named:
+        if len(models) != 1 or len(reported) != 1:
             raise Failed('model_missing')
-        if not isinstance(text, str):
-            raise review_findings.InvalidOutput('invalid_output', 'the stream has no result text')
+        text = last_message(events)
+        if (text is None or result.get('subtype') != 'success' or result.get('is_error') is not False
+                or events[-1] is not result):
+            raise Failed('cli_error')
         output_json = review_findings.parse(text)
         if output_json['status'] == 'reviewed':
             review_findings.check_coverage(output_json, record['requirements'])
@@ -337,7 +397,7 @@ def parse_arguments(argv):
     parser.add_argument('--login-volume', required=True, help='Docker volume that holds the CLI login file')
     parser.add_argument('--model', required=True, help='pinned model slug')
     parser.add_argument('--reported-model', required=True,
-                        help='exact model name the CLI reports for that slug; anything else fails the review')
+                        help='expected model name (auto accepts any single nonblank name)')
     parser.add_argument('--timeout', type=int, default=DEFAULT_TIMEOUT_SECONDS, help='seconds per model call')
     repro = parser.add_mutually_exclusive_group(required=True)
     repro.add_argument('--repro-command', help='JSON array: the sandbox command bound to this candidate')
