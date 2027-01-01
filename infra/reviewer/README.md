@@ -2,7 +2,7 @@
 
 Host-side tools for the Phase 2 reviewer ([design, section 4](../../docs/plans/frontier/phase-2-design.md#4-reviewer-contract)). A candidate and its spec go in; a validated findings file with a computed verdict comes out. The model reports; a script decides. A failure is never reported as a clean review.
 
-Review is not enabled in any profile, and nothing here is a factory gate. No live review has been run with these tools.
+Review is not enabled in any profile, and nothing here is a factory gate.
 
 | File | Purpose |
 |---|---|
@@ -15,7 +15,7 @@ Review is not enabled in any profile, and nothing here is a factory gate. No liv
 | `fix_round.py` | Applies the offline P8 rules to reviews, planner answers and repro results |
 | `calls.py` | Records model calls before launch and after cleanup, and recovers calls on a repeat |
 | `fix_planner.py` | Plans one stockroom fix with the image's planner profile and `fix-planner-prompt-v1.txt` |
-| `prompt-v1.txt` | The section 4.2 prompt, byte for byte. A changed prompt is a new file and a new arm |
+| `prompt-v1.txt`, `prompt-v2.txt` | The section 4.2 prompt and the current arm, which explicitly forbids tools and preambles |
 | `findings-schema-v1.txt` | The section 4.3 schema that fills `{SCHEMA}` |
 
 Use Python 3.11 or newer. Only the standard library is needed for review. Fix planning also needs [planner dependencies](../planner/requirements.txt). The corpus scripts also need Git and, for the sandbox, Docker.
@@ -41,12 +41,12 @@ A packet holds `spec.md`; each bead's ID, title, criteria, `files` and `test_fil
 
 ## Review a packet
 
-Documented, not yet run against a real CLI:
+For Cursor Auto on the subscription login:
 
 ```sh
 python3 -I infra/reviewer/review.py \
   --image "$image_id" --login-volume "$compose_project"_city-home \
-  --model composer-2.5 --reported-model "$model_name_the_cli_reports" \
+  --model auto --reported-model Auto --timeout 900 \
   --repro-command "$sandbox_argv_json" --output "$private/review-1" "$private/packets/packet.json"
 ```
 
@@ -70,21 +70,22 @@ A failed review has `verdict: null` and no `findings` or `coverage`. A failed or
 |---|---:|---|
 | `timeout`, `cli_exit`, `cli_error` | 3 | The call timed out, exited nonzero, or reported an error result |
 | `model_missing` | 3 | The stream names no other model, but does not report the expected one exactly once |
-| `tool_used` | 3 | The stream reports tool activity. No tools are allowed; this detects usage, not prevention |
+| `tool_used` | 3 | Only packet-local read, glob, grep or list calls and Cursor tool description requests are tolerated. Each attempt records tool events in `tool_calls`. This detects usage, not prevention |
 | `invalid_output`, `incomplete_coverage` | 3 | Two answers in a row were not valid, or did not cover every requirement exactly once |
 | `repro_failed` | 3 | The sandbox gave no answer for a `repro`; `detail` explains why without copying sandbox output |
 | `internal_error` | 3 | The runner itself crashed or could not write `findings.json`; a call may already have been made |
 | `cli_version_unavailable`, `invalid_packet`, `gate_file`, `oracle_file`, `transcript`, `unclassified_content`, `invalid_arguments` | 3 | Nothing was sent to the model |
 | `infra_error` | 3 | A host file or process error; a call may already have been made (see `attempts`) |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
-| `model_mismatch` | 4 | Any `system`/`init` event reports a model other than `--reported-model` |
+| `model_mismatch` | 4 | A model other than `--reported-model` answered (Auto accepts any single nonblank model name) |
+| `api_key_route` | 4 | An init event did not report `apiKeySource: login` |
 | `cli_error` with `stop: true` | 4 | A duplicate JSON key in a CLI event makes the stream ambiguous |
 | `cleanup_failed` | 4 | A container may still be running; `detail` names it |
 | `interrupted` | 4 | The runner received a stop signal; any failed container cleanup is reported as `cleanup_failed` instead |
 
 `provider_error` and `model_mismatch` are judged before `timeout` and `cli_exit`. The quota and model wording is searched in stderr, in stdout lines that are not events, in every event except `system`/`init` and those that can quote the packet (`user`, `assistant`, `thinking`, and tool events), and in a result text that does not read as a review.
 
-Only invalid output earns a rerun, once, with the same prompt. Both calls' tokens are counted. `tokens` is `null` when any call reported none, so a total never leaves a call out.
+The answer is the last assistant message before a successful result, not the result text that joins all messages. Only invalid output earns a rerun, once, with the same prompt. Both calls' tokens are counted. `tokens` is `null` when any call reported none, so a total never leaves a call out.
 
 `findings.json` records the packet hash, prompt hash, slug, CLI version, expected and reported model, tokens, duration, timeout, and one entry per call with its raw stream path. For a completed review it adds the reviewer's `coverage`, the `verdict`, `counts`, and every finding with:
 
@@ -195,8 +196,7 @@ They use synthetic trees, the dev tasks and the dev corpus, a fake `docker` that
 
 - **Live reviews of the corpus.** No model has reviewed it, so how hard the planted defects are is unknown.
 - **Resource defects.** The `repro` format has no memory limit and no generated input, so a defect that only shows in memory can be caught by requirement and line, or by a person, but not by a `repro`.
-- **Real CLI stream.** The runner expects a `system`/`init` event with `model`, and a final `result` event with `result`, `is_error` and `usage`. These names, the model name the CLI reports for a slug, and the wording of a real quota error are unverified. Check them on the first live call; an unexpected stream fails the review, it does not pass it.
-- **Real Docker.** The `docker run` arguments have not been run against a daemon.
+- **Real quota error.** The exact wording of a live quota stop is unverified.
 - **Profile.** The 300-second timeout is the runner's default and is recorded in each findings file, not yet in a profile.
 - **Context packs.** Unchanged files come from the plan's `reads`. Packs with excerpts (P4) are not read.
-- **Reported model.** `--reported-model` must match exactly, so a CLI update that renames the model fails every review until the operator updates it.
+- **Reported model.** Outside Auto, `--reported-model` must match exactly, so a CLI update that renames the model fails every review until the operator updates it.
