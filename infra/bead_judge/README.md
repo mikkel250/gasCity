@@ -27,7 +27,7 @@ The command prints one JSON object.
 
 **Treat every other exit status, and any run without a verdict, as infrastructure.** Python exits 1 when it crashes, so 1 never means a quality failure. The caller must check that `plan_sha256` in the verdict is the digest it accepted.
 
-`check` is a stable identifier such as `red:scope`, `red:test-passes-early`, `green:test-modified` or `green:test:TestCatalogC2`. [Check identifiers](#check-identifiers) lists them all. `reason` is one line, and `detail` holds at most 4 KiB of tool output for a retry. `seed` is always recorded.
+`check` is a stable identifier such as `red:scope`, `red:test-passes-early`, `green:test-modified` or `green:test:TestCatalogC2`. [Check identifiers](#check-identifiers) lists them all. `reason` is one line, and `detail` holds at most 4 KiB of tool output for a retry. If a test failed, the output of the tests that passed is left out first. `seed` is always recorded.
 
 A verdict on a green commit also says what the [command comparison](#command-sets) covered:
 

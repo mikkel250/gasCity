@@ -457,6 +457,21 @@ class RedRules(JudgeCase):
         verdict = self.red('C4', source)
         self.assertEqual((verdict['result'], verdict['check']), ('pass', 'red:pass'), verdict)
 
+    def test_retry_detail_keeps_the_failure_between_passing_tests(self):
+        noise = ('\tfor i := range 200 {\n\t\tt.Run(fmt.Sprintf("a passing subtest with a long name %d", i), '
+                 'func(t *testing.T) { t.Log("nothing wrong") })\n\t}\n')
+        body = ('records, _ := readRecords(strings.NewReader("a"))\n' + noise
+                + '\tt.Run("bad", func(t *testing.T) {\n\t\tif len(records) != 9 {\n\t\t\tt.Error("the failed assertion")\n\t\t}\n\t})\n'
+                + noise)
+        red = self.repo.commit([CHAIN.beads['C2'][0]],
+                               {'catalog_c2_test.go': self.c2(body, '"fmt"\n\t"strings"\n\t"testing"').encode()})
+        verdict = self.green('C2', {'batch.go': self.reference('C2', 'batch.go').encode()}, on=red, test_commit=red)
+        self.refused(verdict, 'green:test:TestCatalogC2', detail='the failed assertion')
+        self.assertNotIn('a passing subtest', verdict['detail'])
+        # Without a failed test, nothing is left out.
+        suite = bead_judge.Suite({('p', 'TestA'): ['run', 'pass']}, [], 0, False, 'all', [(('p', 'TestA'), 'all')])
+        self.assertEqual(suite.detail, 'all')
+
     def test_unbuildable_test_file_is_the_commits_fault(self):
         # The go command names no line for these, and the parent builds.
         good = fixture_test('C2').decode()
