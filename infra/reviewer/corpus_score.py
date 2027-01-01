@@ -125,14 +125,18 @@ def score(package, record, review_sha256, adjudication=None):
     if record.get('packet_sha256') != packet_sha256 and (record['status'] == 'reviewed' or 'packet_sha256' in record):
         raise Unusable('the review is of another packet')
     attempts = record.get('attempts') or [{}]
-    findings = record.get('findings') or []
+    # Only these can hold findings that count. A review that stopped or failed can have kept some.
+    verified, stopped = 'packet_sha256' in record, record.get('stop') is not False
+    scorable = verified and not stopped and (record['status'] == 'reviewed' or (
+        record['status'], record.get('reason')) == ('cannot_review', 'unresolved_requirement'))
+    findings = (record.get('findings') or []) if scorable else []
     live = [finding for finding in findings if finding['quote_found']]
-    completed = record['status'] == 'reviewed'
+    completed = scorable and record['status'] == 'reviewed'
     receipt = {
         'schema': 1, 'id': answer['id'], 'kind': answer['kind'], 'class': answer.get('category', 'clean'),
         'packet_sha256': packet_sha256, 'review_sha256': review_sha256, 'review_status': record['status'],
-        'review_reason': '' if completed else record.get('reason', ''), 'review_stop': record.get('stop') is not False,
-        'review_exit_code': attempts[-1].get('exit_code'), 'packet_verified': 'packet_sha256' in record,
+        'review_reason': '' if completed else record.get('reason', ''), 'review_stop': stopped,
+        'review_exit_code': attempts[-1].get('exit_code'), 'packet_verified': verified,
         'outcome': None, 'caught_by': {},
         'dropped_findings': len(findings) - len(live), 'open_findings': [], 'corpus_questions': [],
         'wall_seconds': (record.get('duration_ms') or 0) / 1000,

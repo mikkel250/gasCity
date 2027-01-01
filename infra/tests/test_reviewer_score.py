@@ -22,9 +22,10 @@ FAULTY, CLEAN = corpus.CORPUS / 'C07', corpus.CORPUS / 'C08'
 PLANTED = {'requirement': 'R1', 'file': 'internal/query/history.go', 'line': 22}
 
 
-# The line of the faulty package that its correction changes, which tells the two trees apart.
-FAULTY_LINE = next(line[1:] for line in (FAULTY / corpus.KEY / 'clean.patch').read_text().split('\n')
-                   if line.startswith('-') and not line.startswith('---'))
+# The line of the faulty package that its correction changes, before and after. Each tree must hold exactly one.
+FAULTY_LINE, FIXED_LINE = (next(
+    line[1:] for line in (FAULTY / corpus.KEY / 'clean.patch').read_text().split('\n')
+    if line.startswith(sign) and not line.startswith(sign * 3)) for sign in '-+')
 
 
 def sandbox(faulty, correct):
@@ -32,8 +33,9 @@ def sandbox(faulty, correct):
     def run_oracle(directory, names, trees, cases, _deadline):
         assert names[0] == 'seed' and not trees['seed']['built']
         for name in names[1:]:
-            has_defect = FAULTY_LINE in (directory / name / PLANTED['file']).read_text().split('\n')
-            trees[name].update(outcomes=[faulty if has_defect else correct] * len(cases), cases=[{}] * len(cases))
+            lines = (directory / name / PLANTED['file']).read_text().split('\n')
+            assert (FAULTY_LINE in lines) != (FIXED_LINE in lines), name
+            trees[name].update(outcomes=[faulty if FAULTY_LINE in lines else correct] * len(cases), cases=[{}] * len(cases))
     return run_oracle
 
 
@@ -169,6 +171,22 @@ class Scoring(unittest.TestCase):
                     event, why = corpus_score.ledger_event(
                         self.score(self.failure(reason, package, **fields), package), 'd' * 64)
                     self.assertEqual((event, bool(why)), (expected, expected is None))
+
+    def test_findings_kept_by_a_review_that_stopped_or_failed_earn_nothing(self):
+        for reason, status, fields in (('interrupted', 'review_failed', {'stop': True}), ('infra_error', 'review_failed', {}),
+                                       ('unresolved_requirement', 'cannot_review', {'stop': True}),
+                                       ('unresolved_requirement', 'cannot_review', {'stop': None})):
+            with self.subTest(reason=reason, fields=fields):
+                receipt = self.score(self.failure(reason, status=status, findings=[self.finding(**PLANTED)], **fields))
+                self.assertEqual((receipt['outcome'], receipt['caught_by']), ('failed_review', {}))
+                event = corpus_score.ledger_event(receipt, 'd' * 64)[0]
+                self.assertFalse(event and event['status'] == 'ok')
+        record = self.failure('unresolved_requirement', status='cannot_review', findings=[self.finding(**PLANTED)])
+        del record['packet_sha256']
+        self.assertEqual(self.score(record)['outcome'], 'failed_review')
+        for package in (FAULTY, CLEAN):
+            receipt = self.score(self.record(self.finding(**PLANTED), package=package, stop=True), package)
+            self.assertEqual((receipt['outcome'], corpus_score.ledger_event(receipt, 'd' * 64)[0]), ('failed_review', None))
 
     def test_no_event_without_proof_that_the_reviewer_got_this_packet(self):
         for reason in ('timeout', 'packet_too_large', 'infra_error', 'provider_error'):

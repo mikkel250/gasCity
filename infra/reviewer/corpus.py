@@ -239,10 +239,11 @@ def check_static(package, answer, work):
 def only_compile_tests(tree):
     """Make every test binary of a tree exit before it runs a test, so that `go test` fails only if one doesn't build."""
     for directory in {path.parent for path in tree.rglob('*_test.go')}:
-        clause = review_packet.GO_PACKAGE.match(review_packet.GO_TOKEN.sub(' ', next(
-            iter(sorted(directory.glob('*_test.go')))).read_text(encoding='utf-8')))
-        (directory / 'zz_only_compile_test.go').write_text(
-            f'{clause[0].strip()}\n\nimport "os"\n\nfunc init() {{ os.Exit(0) }}\n', encoding='utf-8')
+        first, added = min(directory.glob('*_test.go')), directory / 'zz_only_compile_test.go'
+        clause = re.search(r'(?m)^package[ \t]+([A-Za-z_]\w*)', first.read_text(encoding='utf-8'))
+        if clause is None or added.exists():
+            raise Problem(f'{first.name}: no package clause at the start of a line, or {added.name} exists')
+        added.write_text(f'package {clause[1]}\n\nimport "os"\n\nfunc init() {{ os.Exit(0) }}\n', encoding='utf-8')
 
 
 def run_trees(package, answer, cases, work, sandbox, deadline):

@@ -85,8 +85,7 @@ class Package(unittest.TestCase):
 
     def test_a_hint_in_the_spec_the_diff_or_a_file_name_is_named(self):
         for path, old, new in (('candidate.patch', '// Between leaves out', '// Between has a bug and leaves out'),
-                               ('candidate.patch', 'TestBetween(', 'TestBetweenDefect('),
-                               ('candidate.patch', 'between_test.go', 'planted_test.go')):
+                               ('candidate.patch', 'TestBetween(', 'TestBetweenDefect(')):
             with self.subTest(new):
                 package = self.copy()
                 file = package / path
@@ -96,6 +95,49 @@ class Package(unittest.TestCase):
                 plan.write_text(plan.read_text().replace(old, new))
                 self.assertIn('can be a hint', ' '.join(self.problems(package)))
                 shutil.rmtree(package)
+
+    def test_a_hint_in_a_file_name_alone_is_named(self):
+        package = self.copy()
+        with open(package / 'candidate.patch', 'a') as patch:
+            patch.write('diff --git a/internal/query/planted.go b/internal/query/planted.go\nnew file mode 100644\n'
+                        '--- /dev/null\n+++ b/internal/query/planted.go\n@@ -0,0 +1 @@\n+package query\n')
+        self.assertEqual(self.problems(package), ["internal/query/planted.go: the word 'planted' can be a hint"])
+
+    def test_a_planted_line_in_a_file_that_the_candidate_does_not_change_is_named(self):
+        package = self.copy()
+        first = (corpus.admit.SEED / 'main.go').read_text().split('\n')[:2]
+        with open(package / corpus.KEY / 'clean.patch', 'a') as patch:
+            patch.write('diff --git a/main.go b/main.go\n--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,2 @@\n'
+                        f'-{first[0]}\n+// Changed.\n {first[1]}\n')
+        self.rewrite(package, planted=[{'path': 'main.go', 'first': 1, 'last': 1}])
+        self.assertEqual(self.problems(package), ['answer.json: main.go:1-1 is not what clean.patch changes'])
+
+    def test_each_tree_is_made_from_its_own_patches(self):
+        def trees(name):
+            package = corpus.CORPUS / name
+            return {tree: [path.relative_to(package).as_posix() for path in applied]
+                    for tree, applied in corpus.patches(package, corpus.load_answer(package)).items()}
+        candidate, clean, wrong = 'candidate.patch', 'answer-key/clean.patch', 'answer-key/wrong.patch'
+        faulty = {'seed': [], 'reference': [candidate, clean], 'candidate': [candidate]}
+        self.assertEqual(trees('C08'), {'seed': [], 'reference': [candidate]})
+        self.assertEqual(trees('C07'), faulty)
+        self.assertEqual(trees('C05'), {**faulty, 'wrong': [candidate, wrong],
+                                        'wrong-with-proper-test': [candidate, wrong, clean],
+                                        'wrong-compiles-proper-test': [candidate, wrong, clean]})
+
+    def test_the_compile_check_never_replaces_a_test(self):
+        for name, text, ok in (('a_test.go', 'package  query\n', True), ('a_test.go', '// Doc.\npackage\tquery_test // x\n', True),
+                               ('zz_only_compile_test.go', 'package query\n', False), ('a_test.go', '/**/ package query\n', False)):
+            with self.subTest(name=name, text=text), tempfile.TemporaryDirectory() as temp:
+                file = Path(temp) / name
+                file.write_text(text)
+                if ok:
+                    corpus.only_compile_tests(Path(temp))
+                    self.assertRegex((Path(temp) / 'zz_only_compile_test.go').read_text(), r'\Apackage query(_test)?\n')
+                else:
+                    with self.assertRaisesRegex(corpus.Problem, 'zz_only_compile_test.go exists'):
+                        corpus.only_compile_tests(Path(temp))
+                self.assertEqual(file.read_text(), text)
 
     def test_a_hint_in_the_spec_or_the_plan_alone_is_named(self):
         for name, old, new in (('spec.md', '# A range', '# A wrong range'), ('plan.json', 'prints a range', 'prints a buggy range')):
