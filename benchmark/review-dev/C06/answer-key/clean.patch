@@ -1,0 +1,12 @@
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 9a2abeac57f9e2bd2624562cef693df22d4fd49a798575c24c9495b70fb4724c..5ed3029bfa5f34ec9edd92cd90849c5557a3e34b42a8094561fb3ec6a85f0726 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -198,6 +198,7 @@ func (l *Ledger) moveHeld(ev event.Event, id string) *event.Diagnostic {
+ 	dest.Held += ev.Qty
+ 	if diag := l.move(ev); diag != nil {
+ 		source.Held += ev.Qty
++		dest.Held -= ev.Qty
+ 		return diag
+ 	}
+ 	open.key.Warehouse = ev.Dest

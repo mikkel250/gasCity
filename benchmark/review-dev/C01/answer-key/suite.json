@@ -1,0 +1,155 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "open-holds",
+   "requirements": [
+    "R1",
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--holds"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "\"order 9\" CD-456 W2 4 4\na2 AB-123 W1 6 5\nh1 AB-123 W1 2 8\n",
+   "stderr": ""
+  },
+  {
+   "id": "line-order",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--holds"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 1000 W1\n2026-03-01T08:00:00Z HOLD AB-123 1 W1 id=x0\n2026-03-01T08:00:00Z HOLD AB-123 2 W1 id=x11\n2026-03-01T08:00:00Z HOLD AB-123 3 W1 id=x22\n2026-03-01T08:00:00Z HOLD AB-123 4 W1 id=x3\n2026-03-01T08:00:00Z HOLD AB-123 5 W1 id=x14\n2026-03-01T08:00:00Z HOLD AB-123 6 W1 id=x25\n2026-03-01T08:00:00Z HOLD AB-123 7 W1 id=x6\n2026-03-01T08:00:00Z HOLD AB-123 8 W1 id=x17\n2026-03-01T08:00:00Z HOLD AB-123 9 W1 id=x28\n2026-03-01T08:00:00Z HOLD AB-123 10 W1 id=x9\n2026-03-01T08:00:00Z HOLD AB-123 11 W1 id=x20\n2026-03-01T08:00:00Z HOLD AB-123 12 W1 id=x1\n2026-03-01T08:00:00Z HOLD AB-123 13 W1 id=x12\n2026-03-01T08:00:00Z HOLD AB-123 14 W1 id=x23\n2026-03-01T08:00:00Z HOLD AB-123 15 W1 id=x4\n2026-03-01T08:00:00Z HOLD AB-123 16 W1 id=x15\n2026-03-01T08:00:00Z HOLD AB-123 17 W1 id=x26\n2026-03-01T08:00:00Z HOLD AB-123 18 W1 id=x7\n2026-03-01T08:00:00Z HOLD AB-123 19 W1 id=x18\n2026-03-01T08:00:00Z HOLD AB-123 20 W1 id=x29\n2026-03-01T08:00:00Z HOLD AB-123 21 W1 id=x10\n2026-03-01T08:00:00Z HOLD AB-123 22 W1 id=x21\n2026-03-01T08:00:00Z HOLD AB-123 23 W1 id=x2\n2026-03-01T08:00:00Z HOLD AB-123 24 W1 id=x13\n2026-03-01T08:00:00Z HOLD AB-123 25 W1 id=x24\n2026-03-01T08:00:00Z HOLD AB-123 26 W1 id=x5\n2026-03-01T08:00:00Z HOLD AB-123 27 W1 id=x16\n2026-03-01T08:00:00Z HOLD AB-123 28 W1 id=x27\n2026-03-01T08:00:00Z HOLD AB-123 29 W1 id=x8\n2026-03-01T08:00:00Z HOLD AB-123 30 W1 id=x19\n",
+   "exit": 0,
+   "stdout": "x0 AB-123 W1 1 2\nx11 AB-123 W1 2 3\nx22 AB-123 W1 3 4\nx3 AB-123 W1 4 5\nx14 AB-123 W1 5 6\nx25 AB-123 W1 6 7\nx6 AB-123 W1 7 8\nx17 AB-123 W1 8 9\nx28 AB-123 W1 9 10\nx9 AB-123 W1 10 11\nx20 AB-123 W1 11 12\nx1 AB-123 W1 12 13\nx12 AB-123 W1 13 14\nx23 AB-123 W1 14 15\nx4 AB-123 W1 15 16\nx15 AB-123 W1 16 17\nx26 AB-123 W1 17 18\nx7 AB-123 W1 18 19\nx18 AB-123 W1 19 20\nx29 AB-123 W1 20 21\nx10 AB-123 W1 21 22\nx21 AB-123 W1 22 23\nx2 AB-123 W1 23 24\nx13 AB-123 W1 24 25\nx24 AB-123 W1 25 26\nx5 AB-123 W1 26 27\nx16 AB-123 W1 27 28\nx27 AB-123 W1 28 29\nx8 AB-123 W1 29 30\nx19 AB-123 W1 30 31\n",
+   "stderr": ""
+  },
+  {
+   "id": "filters",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--sku",
+    "AB-123",
+    "--holds",
+    "--wh",
+    "W1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "a2 AB-123 W1 6 5\nh1 AB-123 W1 2 8\n",
+   "stderr": ""
+  },
+  {
+   "id": "filter-none",
+   "requirements": [
+    "R4",
+    "R6"
+   ],
+   "args": [
+    "balance",
+    "--holds",
+    "--wh",
+    "W9"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "twice",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance",
+    "--holds",
+    "--holds"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--holds\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "with-value",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance",
+    "--holds",
+    "h1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: unknown argument \"h1\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "history-takes-none",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "history",
+    "--holds"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad sku \"--holds\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "empty",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance",
+    "--holds"
+   ],
+   "stdin": "",
+   "exit": 0,
+   "stdout": "",
+   "stderr": ""
+  },
+  {
+   "id": "diagnostics",
+   "requirements": [
+    "R6",
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--holds"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 4 W1\n2026-03-01T08:00:01Z HOLD AB-123 5 W1 id=h1\n2026-03-01T08:00:02Z HOLD AB-123 4 W1 id=\"a\\\"b\"\n",
+   "exit": 1,
+   "stdout": "\"a\\\"b\" AB-123 W1 4 3\n",
+   "stderr": "line 2: insufficient stock: AB-123 at W1 has 4 available, need 5\n"
+  },
+  {
+   "id": "positions",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV CD-456 30 W2\n2026-03-01T09:00:00Z HOLD AB-123 5 W1 id=h1\n2026-03-01T09:01:00Z HOLD CD-456 7 W2 id=\"order 9\"\n2026-03-01T09:02:00Z HOLD AB-123 6 W1 id=a2\n2026-03-01T09:03:00Z RELEASE AB-123 5 W1 id=h1\n2026-03-01T09:04:00Z RELEASE CD-456 3 W2 id=\"order 9\"\n2026-03-01T09:05:00Z HOLD AB-123 2 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 40 8 32\nCD-456 W2 30 4 26\n",
+   "stderr": ""
+  }
+ ]
+}

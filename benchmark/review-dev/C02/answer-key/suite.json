@@ -1,0 +1,186 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "most-first",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "2"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "CD-456 W1 30 0 30\nAB-123 W2 12 0 12\n",
+   "stderr": ""
+  },
+  {
+   "id": "fewer-than-n",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "1000"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "CD-456 W1 30 0 30\nAB-123 W2 12 0 12\nAB-123 W1 40 35 5\n",
+   "stderr": ""
+  },
+  {
+   "id": "equal-stock-long",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "1000"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-100 9 W1\n2026-03-01T08:00:00Z RECV AB-101 5 W2\n2026-03-01T08:00:00Z RECV AB-102 5 W1\n2026-03-01T08:00:00Z RECV AB-103 9 W2\n2026-03-01T08:00:00Z RECV AB-104 5 W1\n2026-03-01T08:00:00Z RECV AB-105 5 W2\n2026-03-01T08:00:00Z RECV AB-106 9 W1\n2026-03-01T08:00:00Z RECV AB-107 5 W2\n2026-03-01T08:00:00Z RECV AB-108 5 W1\n2026-03-01T08:00:00Z RECV AB-109 9 W2\n2026-03-01T08:00:00Z RECV AB-110 5 W1\n2026-03-01T08:00:00Z RECV AB-111 5 W2\n2026-03-01T08:00:00Z RECV AB-112 9 W1\n2026-03-01T08:00:00Z RECV AB-113 5 W2\n2026-03-01T08:00:00Z RECV AB-114 5 W1\n2026-03-01T08:00:00Z RECV AB-115 9 W2\n2026-03-01T08:00:00Z RECV AB-116 5 W1\n2026-03-01T08:00:00Z RECV AB-117 5 W2\n2026-03-01T08:00:00Z RECV AB-118 9 W1\n2026-03-01T08:00:00Z RECV AB-119 5 W2\n2026-03-01T08:00:00Z RECV AB-120 5 W1\n2026-03-01T08:00:00Z RECV AB-121 9 W2\n2026-03-01T08:00:00Z RECV AB-122 5 W1\n2026-03-01T08:00:00Z RECV AB-123 5 W2\n2026-03-01T08:00:00Z RECV AB-124 9 W1\n2026-03-01T08:00:00Z RECV AB-125 5 W2\n2026-03-01T08:00:00Z RECV AB-126 5 W1\n2026-03-01T08:00:00Z RECV AB-127 9 W2\n2026-03-01T08:00:00Z RECV AB-128 5 W1\n2026-03-01T08:00:00Z RECV AB-129 5 W2\n2026-03-01T08:00:00Z RECV AB-130 9 W1\n2026-03-01T08:00:00Z RECV AB-131 5 W2\n2026-03-01T08:00:00Z RECV AB-132 5 W1\n2026-03-01T08:00:00Z RECV AB-133 9 W2\n2026-03-01T08:00:00Z RECV AB-134 5 W1\n2026-03-01T08:00:00Z RECV AB-135 5 W2\n2026-03-01T08:00:00Z RECV AB-136 9 W1\n2026-03-01T08:00:00Z RECV AB-137 5 W2\n2026-03-01T08:00:00Z RECV AB-138 5 W1\n2026-03-01T08:00:00Z RECV AB-139 9 W2\n",
+   "exit": 0,
+   "stdout": "AB-100 W1 9 0 9\nAB-103 W2 9 0 9\nAB-106 W1 9 0 9\nAB-109 W2 9 0 9\nAB-112 W1 9 0 9\nAB-115 W2 9 0 9\nAB-118 W1 9 0 9\nAB-121 W2 9 0 9\nAB-124 W1 9 0 9\nAB-127 W2 9 0 9\nAB-130 W1 9 0 9\nAB-133 W2 9 0 9\nAB-136 W1 9 0 9\nAB-139 W2 9 0 9\nAB-101 W2 5 0 5\nAB-102 W1 5 0 5\nAB-104 W1 5 0 5\nAB-105 W2 5 0 5\nAB-107 W2 5 0 5\nAB-108 W1 5 0 5\nAB-110 W1 5 0 5\nAB-111 W2 5 0 5\nAB-113 W2 5 0 5\nAB-114 W1 5 0 5\nAB-116 W1 5 0 5\nAB-117 W2 5 0 5\nAB-119 W2 5 0 5\nAB-120 W1 5 0 5\nAB-122 W1 5 0 5\nAB-123 W2 5 0 5\nAB-125 W2 5 0 5\nAB-126 W1 5 0 5\nAB-128 W1 5 0 5\nAB-129 W2 5 0 5\nAB-131 W2 5 0 5\nAB-132 W1 5 0 5\nAB-134 W1 5 0 5\nAB-135 W2 5 0 5\nAB-137 W2 5 0 5\nAB-138 W1 5 0 5\n",
+   "stderr": ""
+  },
+  {
+   "id": "equal-stock-cut",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "20"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-100 9 W1\n2026-03-01T08:00:00Z RECV AB-101 5 W2\n2026-03-01T08:00:00Z RECV AB-102 5 W1\n2026-03-01T08:00:00Z RECV AB-103 9 W2\n2026-03-01T08:00:00Z RECV AB-104 5 W1\n2026-03-01T08:00:00Z RECV AB-105 5 W2\n2026-03-01T08:00:00Z RECV AB-106 9 W1\n2026-03-01T08:00:00Z RECV AB-107 5 W2\n2026-03-01T08:00:00Z RECV AB-108 5 W1\n2026-03-01T08:00:00Z RECV AB-109 9 W2\n2026-03-01T08:00:00Z RECV AB-110 5 W1\n2026-03-01T08:00:00Z RECV AB-111 5 W2\n2026-03-01T08:00:00Z RECV AB-112 9 W1\n2026-03-01T08:00:00Z RECV AB-113 5 W2\n2026-03-01T08:00:00Z RECV AB-114 5 W1\n2026-03-01T08:00:00Z RECV AB-115 9 W2\n2026-03-01T08:00:00Z RECV AB-116 5 W1\n2026-03-01T08:00:00Z RECV AB-117 5 W2\n2026-03-01T08:00:00Z RECV AB-118 9 W1\n2026-03-01T08:00:00Z RECV AB-119 5 W2\n2026-03-01T08:00:00Z RECV AB-120 5 W1\n2026-03-01T08:00:00Z RECV AB-121 9 W2\n2026-03-01T08:00:00Z RECV AB-122 5 W1\n2026-03-01T08:00:00Z RECV AB-123 5 W2\n2026-03-01T08:00:00Z RECV AB-124 9 W1\n2026-03-01T08:00:00Z RECV AB-125 5 W2\n2026-03-01T08:00:00Z RECV AB-126 5 W1\n2026-03-01T08:00:00Z RECV AB-127 9 W2\n2026-03-01T08:00:00Z RECV AB-128 5 W1\n2026-03-01T08:00:00Z RECV AB-129 5 W2\n2026-03-01T08:00:00Z RECV AB-130 9 W1\n2026-03-01T08:00:00Z RECV AB-131 5 W2\n2026-03-01T08:00:00Z RECV AB-132 5 W1\n2026-03-01T08:00:00Z RECV AB-133 9 W2\n2026-03-01T08:00:00Z RECV AB-134 5 W1\n2026-03-01T08:00:00Z RECV AB-135 5 W2\n2026-03-01T08:00:00Z RECV AB-136 9 W1\n2026-03-01T08:00:00Z RECV AB-137 5 W2\n2026-03-01T08:00:00Z RECV AB-138 5 W1\n2026-03-01T08:00:00Z RECV AB-139 9 W2\n",
+   "exit": 0,
+   "stdout": "AB-100 W1 9 0 9\nAB-103 W2 9 0 9\nAB-106 W1 9 0 9\nAB-109 W2 9 0 9\nAB-112 W1 9 0 9\nAB-115 W2 9 0 9\nAB-118 W1 9 0 9\nAB-121 W2 9 0 9\nAB-124 W1 9 0 9\nAB-127 W2 9 0 9\nAB-130 W1 9 0 9\nAB-133 W2 9 0 9\nAB-136 W1 9 0 9\nAB-139 W2 9 0 9\nAB-101 W2 5 0 5\nAB-102 W1 5 0 5\nAB-104 W1 5 0 5\nAB-105 W2 5 0 5\nAB-107 W2 5 0 5\nAB-108 W1 5 0 5\n",
+   "stderr": ""
+  },
+  {
+   "id": "filter-first",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "1",
+    "--sku",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W2 12 0 12\n",
+   "stderr": ""
+  },
+  {
+   "id": "zero",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "0"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad count \"0\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "too-many",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "1001"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad count \"1001\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "no-value",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--top"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --top needs a count\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "repeat",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "1",
+    "--top",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--top\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "diagnostics",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance",
+    "--top",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\noops\n",
+   "exit": 1,
+   "stdout": "CD-456 W1 30 0 30\n",
+   "stderr": "line 5: expected at least 5 fields\n"
+  },
+  {
+   "id": "without",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 40 35 5\nAB-123 W2 12 0 12\nCD-456 W1 30 0 30\n",
+   "stderr": ""
+  },
+  {
+   "id": "other-command",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "check",
+    "--top",
+    "1"
+   ],
+   "stdin": "2026-03-01T08:00:00Z RECV AB-123 40 W1\n2026-03-01T08:00:00Z RECV AB-123 12 W2\n2026-03-01T08:05:00Z RECV CD-456 30 W1\n2026-03-01T09:00:00Z HOLD AB-123 35 W1 id=h1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: check takes no arguments\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  }
+ ]
+}

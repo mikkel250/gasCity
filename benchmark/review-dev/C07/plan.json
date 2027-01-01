@@ -1,0 +1,133 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "a70843d2c7cf1bb9f3ad00c38739a815a3a3fa8672b2e1618dce2184081cd90f",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The range is applied to the journal entries of the SKU."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "history prints a range of dates",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/query/history.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/between_test.go",
+        "internal/cli/range_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "events on March 1, 2 and 3; history AB-123 with --from 2026-03-02, with --to 2026-03-02, and with both",
+          "expect": "the lines of March 2 and 3, of March 1 and 2, and of March 2"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R3"
+          ],
+          "given": "history AB-123 with --from, --to 2026-02-30, --from 2026-3-1, --to twice, and --from 2026-03-03 --to 2026-03-02",
+          "expect": "status 2 with --from needs a date, bad date with the value quoted, duplicate flag \"--to\" and --from is after --to"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R4"
+          ],
+          "given": "history AB-123 2026-03-01 and history --from 2026-03-01 AB-123",
+          "expect": "status 2 with history needs one SKU and bad sku \"--from\""
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R5"
+          ],
+          "given": "a RECV on March 1 and a MOVE on March 2; history AB-123 --from 2026-03-02",
+          "expect": "both lines of the MOVE, with on-hand stock that includes the RECV"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R6"
+          ],
+          "given": "history AB-123 --from 2026-03-04, and history ZZ-999 --from 2026-03-01",
+          "expect": "nothing and status 0; then no events for ZZ-999 and status 3"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestHistoryBetweenDates"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "parseHistory"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand"
+          ]
+        },
+        {
+          "path": "internal/query/history.go",
+          "symbols": [
+            "History"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Entry"
+          ]
+        },
+        {
+          "path": "internal/query/query_test.go",
+          "symbols": [
+            "sampleLedger"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "history without flags prints every line"
+      ],
+      "traps": []
+    }
+  ]
+}

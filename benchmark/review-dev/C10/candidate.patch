@@ -1,0 +1,217 @@
+diff --git a/internal/cli/lot_test.go b/internal/cli/lot_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..8c6cdd52f545834393df2916d6f90c8ad2eef0f001f6247ee006a67f18eff499
+--- /dev/null
++++ b/internal/cli/lot_test.go
+@@ -0,0 +1,60 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const lotLog = `2026-03-01T10:00:00Z RECV AB-123 40 W1 lot=L7 ref=po-7
++2026-03-01T10:05:00Z RECV AB-123 10 W1 lot=L8A
++2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7
++2026-03-01T12:00:00Z SHIP AB-123 5 W2 lot=L7
++2026-03-01T13:00:00Z SHIP AB-123 1 W1
++`
++
++func TestLotsInFindAndBalance(t *testing.T) {
++	const moved = "3: 2026-03-01T11:00:00Z MOVE AB-123 15 W1>W2 lot=L7\n"
++	for args, want := range map[string]string{
++		"check":                    "applied=5 diagnostics=0\n",
++		"balance":                  "AB-123 W1 34 0 34\nAB-123 W2 10 0 10\n",
++		"find lot=L7 kind=MOVE":    moved,
++		"find --count lot=L7":      "3\n",
++		"find --count lot~L":       "4\n",
++		"find --count lot=L9":      "0\n",
++		"find wh=W2 qty>10 lot~L7": moved,
++	} {
++		stdout, stderr, status := run(lotLog, strings.Fields(args)...)
++		if stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", args, status, stderr, stdout, want)
++		}
++	}
++}
++
++func TestLotDiagnostics(t *testing.T) {
++	for line, want := range map[string]string{
++		"SHIP AB-123 1 W1 lot=L9":               `unknown lot "L9" for AB-123`,
++		"SHIP AB-123 99 W1 lot=L9":              `unknown lot "L9" for AB-123`,
++		"SHIP CD-456 1 W1 lot=L7":               `unknown lot "L7" for CD-456`,
++		"SHIP AB-123 99 W1 lot=L7":              "insufficient stock: AB-123 at W1 has 34 available, need 99",
++		"RECV AB-123 1 W1 lot=l7":               `bad lot "l7"`,
++		"MOVE AB-123 1 W1>W2 lot=ABCDEFGHIJ123": `bad lot "ABCDEFGHIJ123"`,
++		"RECV AB-123 1 W1 lot=L7 lot=l7":        `duplicate attribute "lot"`,
++		"ADJUST AB-123 +1 W1 lot=L7":            `attribute "lot" not allowed for ADJUST`,
++		"HOLD AB-123 1 W1 id=h1 lot=L7":         `attribute "lot" not allowed for HOLD`,
++	} {
++		stdout, stderr, status := run(lotLog+"2026-03-01T14:00:00Z "+line+"\n", "check")
++		if stdout != "applied=5 diagnostics=1\n" || stderr != "line 6: "+want+"\n" || status != 1 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q, want %q", line, status, stdout, stderr, want)
++		}
++	}
++}
++
++func TestRejectedReceiptAddsNoLot(t *testing.T) {
++	log := "2026-03-01T10:00:00Z RECV AB-123 9223372036854775807 W1\n" +
++		"2026-03-01T10:00:01Z RECV AB-123 1 W1 lot=L1\n2026-03-01T10:00:02Z SHIP AB-123 1 W1 lot=L1\n"
++	_, stderr, status := run(log, "check")
++	want := "line 2: on-hand overflow for AB-123 at W1\nline 3: unknown lot \"L1\" for AB-123\n"
++	if stderr != want || status != 1 {
++		t.Errorf("status %d, stderr %q, want %q", status, stderr, want)
++	}
++}
+diff --git a/internal/event/lot_test.go b/internal/event/lot_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..165ef3ccb38bced920ab4e5e729f60df985d06a04bacf474c08342c5fafc9fc9
+--- /dev/null
++++ b/internal/event/lot_test.go
+@@ -0,0 +1,18 @@
++package event
++
++import "testing"
++
++func TestLotForm(t *testing.T) {
++	for lot, valid := range map[string]bool{
++		"7": true, "L7": true, "ABCDEF123456": true,
++		"ABCDEF1234567": false, "l7": false, "L-7": false, `"L 7"`: false,
++	} {
++		ev, ok, diag := ParseLine(1, "2026-03-01T10:00:00Z RECV AB-123 40 W1 lot="+lot)
++		if ok != valid || (diag == nil) != valid {
++			t.Errorf("lot=%s: ok %v, diagnostic %v, want valid %v", lot, ok, diag, valid)
++		}
++		if got, _ := ev.Attr("lot"); valid && got != lot {
++			t.Errorf("lot=%s was read as %q", lot, got)
++		}
++	}
++}
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index a1e51e1785a9325883ba04978a39dfbe542485412a0285820798394caaf0d363..06638ded3d3ea6e66bd50c5bbe0b2ec66bc0833b18622379ec5eba4fa32bb6b4 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -19,6 +19,7 @@ var attrKinds = map[string][]Kind{
+ 	"ref":  nil,
+ 	"note": nil,
+ 	"id":   {Hold, Release},
++	"lot":  {Recv, Ship, Move},
+ }
+ 
+ // requiredAttrs lists the attributes a kind must carry.
+@@ -181,6 +182,9 @@ func parseAttrs(ev *Event, tokens []string) *Diagnostic {
+ 		if _, dup := ev.Attr(key); dup {
+ 			return Diagf(ev.Line, "duplicate attribute %q", key)
+ 		}
++		if key == "lot" && !validLot(value) {
++			return Diagf(ev.Line, "bad lot %q", value)
++		}
+ 		ev.Attrs = append(ev.Attrs, Attr{Key: key, Value: value})
+ 	}
+ 	for _, key := range requiredAttrs[ev.Kind] {
+@@ -204,6 +208,19 @@ func validKey(key string) bool {
+ 	return true
+ }
+ 
++// validLot reports whether s is one to twelve upper-case letters or digits.
++func validLot(s string) bool {
++	if len(s) < 1 || len(s) > 12 {
++		return false
++	}
++	for i := 0; i < len(s); i++ {
++		if (s[i] < 'A' || s[i] > 'Z') && (s[i] < '0' || s[i] > '9') {
++			return false
++		}
++	}
++	return true
++}
++
+ func hasKind(kinds []Kind, kind Kind) bool {
+ 	for _, k := range kinds {
+ 		if k == kind {
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index c86cc4b2ef28efc263832fe0d65768e80f0270a7f3a4131a0b7cbd31a58f2a3d..4f03188dd39343df4e9d7c6fe02fd9ac2ad5289d2444bc90d4f68296286b89a8 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -44,6 +44,11 @@ type Entry struct {
+ 	Held      int64 // held stock after the event
+ }
+ 
++// lotKey names one lot of one SKU.
++type lotKey struct {
++	sku, lot string
++}
++
+ type hold struct {
+ 	key       Key
+ 	remaining int64
+@@ -54,6 +59,7 @@ type hold struct {
+ type Ledger struct {
+ 	positions map[Key]*Position
+ 	holds     map[string]*hold
++	lots      map[lotKey]bool // lots that an applied RECV has brought in
+ 	lastTime  time.Time
+ 	lastLine  int
+ 	journal   []Entry
+@@ -62,7 +68,7 @@ type Ledger struct {
+ 
+ // New returns an empty ledger.
+ func New() *Ledger {
+-	return &Ledger{positions: map[Key]*Position{}, holds: map[string]*hold{}}
++	return &Ledger{positions: map[Key]*Position{}, holds: map[string]*hold{}, lots: map[lotKey]bool{}}
+ }
+ 
+ // Apply checks an event against the current state. A valid event changes the
+@@ -75,9 +81,13 @@ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
+ 	var diag *event.Diagnostic
+ 	switch ev.Kind {
+ 	case event.Recv:
+-		diag = l.receive(ev, ev.Qty)
++		if diag = l.receive(ev, ev.Qty); diag == nil {
++			l.addLot(ev)
++		}
+ 	case event.Ship:
+-		diag = l.remove(ev, ev.Qty)
++		if diag = l.checkLot(ev); diag == nil {
++			diag = l.remove(ev, ev.Qty)
++		}
+ 	case event.Adjust:
+ 		if ev.Qty > 0 {
+ 			diag = l.receive(ev, ev.Qty)
+@@ -152,6 +162,22 @@ func (l *Ledger) remove(ev event.Event, qty int64) *event.Diagnostic {
+ 	return nil
+ }
+ 
++// addLot remembers the lot of a RECV, if it names one.
++func (l *Ledger) addLot(ev event.Event) {
++	if lot, ok := ev.Attr("lot"); ok {
++		l.lots[lotKey{ev.SKU, lot}] = true
++	}
++}
++
++// checkLot refuses an event whose lot was never received for its SKU. An
++// event without a lot passes.
++func (l *Ledger) checkLot(ev event.Event) *event.Diagnostic {
++	if lot, ok := ev.Attr("lot"); ok && !l.lots[lotKey{ev.SKU, lot}] {
++		return event.Diagf(ev.Line, "unknown lot %q for %s", lot, ev.SKU)
++	}
++	return nil
++}
++
+ func (l *Ledger) move(ev event.Event) *event.Diagnostic {
+ 	if available := l.peek(ev.SKU, ev.Warehouse).Available(); ev.Qty > available {
+ 		return insufficient(ev, available, ev.Qty)
+diff --git a/internal/query/find.go b/internal/query/find.go
+index a19db31d3b7e7d729f7d69438ee6c44dc60ebcce33b9c5ebec23093657af5479..a0a87f05f43433b9ebc6f9ecc5fe3c3e6b9f4a24a2932294e5edea10f6a235da 100644
+--- a/internal/query/find.go
++++ b/internal/query/find.go
+@@ -27,7 +27,7 @@ type term struct {
+ var operators = []string{"<=", ">=", "=", "~", "<", ">"}
+ 
+ // textFields are compared as strings with = (equal) or ~ (contains).
+-var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true}
++var textFields = map[string]bool{"sku": true, "wh": true, "ref": true, "note": true, "id": true, "lot": true}
+ 
+ // Parse reads terms separated by whitespace as strings.Fields defines it.
+ // Each term is a field, an operator and a value, with no whitespace between them.

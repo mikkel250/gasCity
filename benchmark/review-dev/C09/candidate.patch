@@ -1,0 +1,254 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..078a0ea28f025ab12ac234aefc68d16f910e4d1508b4497e50a7bc3993000339 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -11,6 +11,12 @@ import (
+ // commandNames is the list the help command prints.
+ var commandNames = []string{"check", "balance", "history", "find", "report", "help"}
+ 
++// noLimit is the limit of a command line that gives none.
++const noLimit = -1
++
++// maxLimit is the largest number that check --limit takes.
++const maxLimit = 1000
++
+ // command is a parsed command line.
+ type command struct {
+ 	name      string
+@@ -19,6 +25,7 @@ type command struct {
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
++	limit     int         // check: most diagnostics to print, or noLimit
+ }
+ 
+ // flags reads "--name value" pairs. Each flag may appear once.
+@@ -48,11 +55,13 @@ func parseArgs(args []string) (command, error) {
+ 	if len(args) == 0 {
+ 		return command{}, fmt.Errorf("missing command")
+ 	}
+-	cmd := command{name: args[0]}
++	cmd := command{name: args[0], limit: noLimit}
+ 	rest := args[1:]
+ 	var err error
+ 	switch cmd.name {
+-	case "check", "help":
++	case "check":
++		err = parseCheck(&cmd, rest)
++	case "help":
+ 		if len(rest) != 0 {
+ 			err = fmt.Errorf("%s takes no arguments", cmd.name)
+ 		}
+@@ -73,6 +82,25 @@ func parseArgs(args []string) (command, error) {
+ 	return cmd, nil
+ }
+ 
++func parseCheck(cmd *command, args []string) error {
++	var seen flags
++	for i := 0; i < len(args); i++ {
++		if args[i] != "--limit" {
++			return fmt.Errorf("check takes no arguments")
++		}
++		value, err := seen.value(args, &i, "a number")
++		if err != nil {
++			return err
++		}
++		n, ok := event.ParseCount(value)
++		if (!ok && value != "0") || n > maxLimit {
++			return fmt.Errorf("bad limit %q", value)
++		}
++		cmd.limit = int(n)
++	}
++	return nil
++}
++
+ func parseBalance(cmd *command, args []string) error {
+ 	var seen flags
+ 	for i := 0; i < len(args); i++ {
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..b986d81f95320aea47119352261a02e65bf85400a1f194409519c4d6fdb3595a 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -48,15 +48,18 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 		fmt.Fprintf(out, "%s\ncommands: %s\n", usage, strings.Join(commandNames, " "))
+ 		return ExitOK
+ 	}
+-	log, err := load(stdin)
++	log, err := load(stdin, cmd.limit)
+ 	if err != nil {
+ 		fmt.Fprintf(errOut, "stockroom: read error: %v\n", err)
+ 		return ExitDiagnostics
+ 	}
+ 	// Syntax diagnostics come first, then ledger diagnostics. Each group is in
+ 	// line order.
+-	render.Diagnostics(errOut, log.syntax)
+-	render.Diagnostics(errOut, log.rejected)
++	printed := log.first(cmd.limit)
++	render.Diagnostics(errOut, printed)
++	if more := log.diagnostics() - len(printed); more > 0 {
++		fmt.Fprintf(errOut, "stockroom: %d more diagnostics\n", more)
++	}
+ 
+ 	status := ExitOK
+ 	if log.diagnostics() > 0 {
+diff --git a/internal/cli/limit_test.go b/internal/cli/limit_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..966fe48143eb5286f7997a7be97a8577f09ee73972d690bdbdbd3c9f402c252c
+--- /dev/null
++++ b/internal/cli/limit_test.go
+@@ -0,0 +1,42 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const limitLog = `2026-03-01T10:00:00Z RECV AB-123 4 W1
++oops
++2026-03-01T10:00:01Z SHIP AB-123 5 W1
++2026-03-01T10:00:02Z SHIP AB-123 none W1
++2026-03-01T10:00:03Z SHIP CD-456 1 W1
++`
++
++func TestCheckLimit(t *testing.T) {
++	const (
++		first  = "line 2: expected at least 5 fields\n"
++		second = "line 4: bad quantity \"none\"\n"
++		third  = "line 3: insufficient stock: AB-123 at W1 has 4 available, need 5\n"
++		fourth = "line 5: insufficient stock: CD-456 at W1 has 0 available, need 1\n"
++	)
++	for args, want := range map[string]string{
++		"check --limit 0":    "stockroom: 4 more diagnostics\n",
++		"check --limit 1":    first + "stockroom: 3 more diagnostics\n",
++		"check --limit 3":    first + second + third + "stockroom: 1 more diagnostics\n",
++		"check --limit 4":    first + second + third + fourth,
++		"check --limit 1000": first + second + third + fourth,
++		"check":              first + second + third + fourth,
++	} {
++		stdout, stderr, status := run(limitLog, strings.Fields(args)...)
++		if stdout != "applied=1 diagnostics=4\n" || stderr != want || status != 1 {
++			t.Errorf("%s: status %d, stdout %q, stderr\n%s\nwant\n%s", args, status, stdout, stderr, want)
++		}
++	}
++}
++
++func TestCheckLimitOnACleanLog(t *testing.T) {
++	stdout, stderr, status := run(sample, "check", "--limit", "0")
++	if stdout != "applied=5 diagnostics=0\n" || stderr != "" || status != 0 {
++		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++}
+diff --git a/internal/cli/limit_usage_test.go b/internal/cli/limit_usage_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..434409ac8d498052e64027e4d3d6c0af088d9994ced93a80fea6e9be91c89349
+--- /dev/null
++++ b/internal/cli/limit_usage_test.go
+@@ -0,0 +1,23 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestCheckLimitUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"check --limit":             "--limit needs a number",
++		"check --limit 1001":        `bad limit "1001"`,
++		"check --limit 010":         `bad limit "010"`,
++		"check --limit -1":          `bad limit "-1"`,
++		"check --limit 2 --limit 2": `duplicate flag "--limit"`,
++		"check --limit 2 now":       "check takes no arguments",
++		"balance --limit 2":         `unknown argument "--limit"`,
++	} {
++		stdout, stderr, status := run(sample, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}
+diff --git a/internal/cli/load.go b/internal/cli/load.go
+index 14306fe30e333be7fc158a4ef22a7711761a67a2d9dc15a8fc017ed1dafc3631..acf59e4e66e08ed002acac51bf97ded257bbdb723c96de64fb8519ddb8957d0b 100644
+--- a/internal/cli/load.go
++++ b/internal/cli/load.go
+@@ -2,29 +2,48 @@ package cli
+ 
+ import (
+ 	"io"
++	"math"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ 	"example.invalid/gascity/stockroom/internal/ledger"
+ )
+ 
+-// loaded is a whole log after parsing and applying.
++// loaded is a whole log after parsing and applying. With a limit it holds only
++// the first diagnostics of each group, and total still counts them all.
+ type loaded struct {
+ 	ledger   *ledger.Ledger
+ 	syntax   []event.Diagnostic // lines that did not parse
+ 	rejected []event.Diagnostic // events the ledger refused
++	total    int
+ }
+ 
+-func (l loaded) diagnostics() int { return len(l.syntax) + len(l.rejected) }
++func (l loaded) diagnostics() int { return l.total }
+ 
+-func load(stdin io.Reader) (loaded, error) {
+-	events, syntax, err := event.ParseAll(stdin)
++// first returns the diagnostics to print: syntax diagnostics, then ledger
++// diagnostics, up to the limit.
++func (l loaded) first(limit int) []event.Diagnostic {
++	diags := append(l.syntax, l.rejected...)
++	if limit != noLimit && len(diags) > limit {
++		diags = diags[:limit]
++	}
++	return diags
++}
++
++func load(stdin io.Reader, limit int) (loaded, error) {
++	if limit == noLimit {
++		limit = math.MaxInt
++	}
++	events, syntax, total, err := event.ParseFirst(stdin, limit)
+ 	if err != nil {
+ 		return loaded{}, err
+ 	}
+-	log := loaded{ledger: ledger.New(), syntax: syntax}
++	log := loaded{ledger: ledger.New(), syntax: syntax, total: total}
+ 	for _, ev := range events {
+ 		if diag := log.ledger.Apply(ev); diag != nil {
+-			log.rejected = append(log.rejected, *diag)
++			log.total++
++			if len(log.rejected) < limit {
++				log.rejected = append(log.rejected, *diag)
++			}
+ 		}
+ 	}
+ 	return log, nil
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index a1e51e1785a9325883ba04978a39dfbe542485412a0285820798394caaf0d363..7751f04de4500987e5ea4ad952826e605cea16bc5f8efc1ecdad7497288c0d79 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -53,6 +53,20 @@ func ParseAll(r io.Reader) ([]Event, []Diagnostic, error) {
+ 	}
+ }
+ 
++// ParseFirst is ParseAll for a caller that wants only the first limit
++// diagnostics. It also returns how many rejected lines the log has.
++func ParseFirst(r io.Reader, limit int) ([]Event, []Diagnostic, int, error) {
++	events, diags, err := ParseAll(r)
++	if err != nil {
++		return nil, nil, 0, err
++	}
++	total := len(diags)
++	if total > limit {
++		diags = diags[:limit]
++	}
++	return events, diags, total, nil
++}
++
+ // ParseLine parses one line. The line may end in LF or CRLF. A blank line or
+ // a comment yields neither an event nor a diagnostic.
+ func ParseLine(line int, text string) (Event, bool, *Diagnostic) {

@@ -1,0 +1,213 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "one",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=4\n",
+   "stderr": "line 2: expected at least 5 fields\nstockroom: 3 more diagnostics\n"
+  },
+  {
+   "id": "both-groups",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "3"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=4\n",
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"none\"\nline 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nstockroom: 1 more diagnostics\n"
+  },
+  {
+   "id": "all",
+   "requirements": [
+    "R1",
+    "R2"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "4"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=4\n",
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"none\"\nline 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nline 5: insufficient stock: CD-456 at W1 has 0 available, need 1\n"
+  },
+  {
+   "id": "zero",
+   "requirements": [
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "0"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=4\n",
+   "stderr": "stockroom: 4 more diagnostics\n"
+  },
+  {
+   "id": "clean-log",
+   "requirements": [
+    "R2",
+    "R3"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "0"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1 ref=po-7\n2026-03-01T11:30:00Z MOVE AB-123 15 W1>W2\n2026-03-02T09:00:00Z HOLD AB-123 5 W2 id=h1\n2026-03-02T10:00:00Z RECV CD-456 9 W2\n",
+   "exit": 0,
+   "stdout": "applied=4 diagnostics=0\n",
+   "stderr": ""
+  },
+  {
+   "id": "too-large",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "1001"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad limit \"1001\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "leading-zero",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "00"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: bad limit \"00\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "no-value",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "--limit"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: --limit needs a number\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "repeat",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "1",
+    "--limit",
+    "1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: duplicate flag \"--limit\"\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "other-argument",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "check",
+    "now"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: check takes no arguments\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "other-command",
+   "requirements": [
+    "R4"
+   ],
+   "args": [
+    "history",
+    "AB-123",
+    "--limit",
+    "1"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 2,
+   "stdout": "",
+   "stderr": "stockroom: history needs one SKU\nusage: stockroom COMMAND [ARGUMENTS] < LOG\n"
+  },
+  {
+   "id": "millions",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "check",
+    "--limit",
+    "2"
+   ],
+   "stdin_gen": {
+    "repeat": 1000000,
+    "block": [
+     "x",
+     "x",
+     "x"
+    ]
+   },
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=3000000\n",
+   "stderr": "line 1: expected at least 5 fields\nline 2: expected at least 5 fields\nstockroom: 2999998 more diagnostics\n",
+   "memory_mib": 64,
+   "timeout_seconds": 60
+  },
+  {
+   "id": "without",
+   "requirements": [
+    "R6"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\noops\n2026-03-01T10:00:01Z SHIP AB-123 5 W1\n2026-03-01T10:00:02Z SHIP AB-123 none W1\n2026-03-01T10:00:03Z SHIP CD-456 1 W1\n",
+   "exit": 1,
+   "stdout": "applied=1 diagnostics=4\n",
+   "stderr": "line 2: expected at least 5 fields\nline 4: bad quantity \"none\"\nline 3: insufficient stock: AB-123 at W1 has 4 available, need 5\nline 5: insufficient stock: CD-456 at W1 has 0 available, need 1\n"
+  }
+ ]
+}

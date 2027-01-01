@@ -1,0 +1,141 @@
+{
+ "schema": 1,
+ "cases": [
+  {
+   "id": "down",
+   "requirements": [
+    "R1",
+    "R4"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1\n2026-03-01T10:00:01Z HOLD AB-123 5 W1 id=h1\n2026-03-01T10:00:02Z COUNT AB-123 38 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:00Z RECV W1 +40 40 0\n2026-03-01T10:00:01Z HOLD W1 0 40 5\n2026-03-01T10:00:02Z COUNT W1 -2 38 5\n",
+   "stderr": ""
+  },
+  {
+   "id": "up-and-same",
+   "requirements": [
+    "R1",
+    "R4"
+   ],
+   "args": [
+    "history",
+    "AB-123"
+   ],
+   "stdin": "2026-03-01T10:00:02Z COUNT AB-123 7 W1 note=shelf\n2026-03-01T10:00:03Z COUNT AB-123 7 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01T10:00:02Z COUNT W1 +7 7 0\n2026-03-01T10:00:03Z COUNT W1 0 7 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "to-zero",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 4 W1\n2026-03-01T10:00:01Z COUNT AB-123 0 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 0 0 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "bad-quantities",
+   "requirements": [
+    "R2"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z COUNT AB-123 00 W1\n2026-03-01T10:00:00Z RECV AB-123 0 W1\n2026-03-01T10:00:00Z COUNT AB-123 +1 W1\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=3\n",
+   "stderr": "line 1: bad quantity \"00\"\nline 2: bad quantity \"0\"\nline 3: bad quantity \"+1\"\n"
+  },
+  {
+   "id": "attributes",
+   "requirements": [
+    "R1"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z COUNT AB-123 1 W1 id=h1\n",
+   "exit": 1,
+   "stdout": "applied=0 diagnostics=1\n",
+   "stderr": "line 1: attribute \"id\" not allowed for COUNT\n"
+  },
+  {
+   "id": "held-exactly",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1\n2026-03-01T10:00:01Z HOLD AB-123 5 W1 id=h1\n2026-03-01T10:00:02Z COUNT AB-123 5 W1\n",
+   "exit": 0,
+   "stdout": "AB-123 W1 5 5 0\n",
+   "stderr": ""
+  },
+  {
+   "id": "below-held",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "check"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1\n2026-03-01T10:00:01Z HOLD AB-123 5 W1 id=h1\n2026-03-01T10:00:02Z COUNT AB-123 4 W1\n",
+   "exit": 1,
+   "stdout": "applied=2 diagnostics=1\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 35 available, need 36\n"
+  },
+  {
+   "id": "below-held-balance",
+   "requirements": [
+    "R3"
+   ],
+   "args": [
+    "balance"
+   ],
+   "stdin": "2026-03-01T10:00:00Z RECV AB-123 40 W1\n2026-03-01T10:00:01Z HOLD AB-123 5 W1 id=h1\n2026-03-01T10:00:02Z COUNT AB-123 0 W1\n",
+   "exit": 1,
+   "stdout": "AB-123 W1 40 5 35\n",
+   "stderr": "line 3: insufficient stock: AB-123 at W1 has 35 available, need 40\n"
+  },
+  {
+   "id": "find",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "find",
+    "kind=COUNT",
+    "qty<5"
+   ],
+   "stdin": "2026-03-01T10:00:00Z COUNT AB-123 4 W1 ref=c-1 note=\"aisle 3\"\n2026-03-01T10:00:01Z COUNT AB-123 9 W1\n",
+   "exit": 0,
+   "stdout": "1: 2026-03-01T10:00:00Z COUNT AB-123 4 W1 note=\"aisle 3\" ref=c-1\n",
+   "stderr": ""
+  },
+  {
+   "id": "report",
+   "requirements": [
+    "R5"
+   ],
+   "args": [
+    "report"
+   ],
+   "stdin": "2026-03-01T10:00:00Z COUNT AB-123 4 W1 ref=c-1\n2026-03-01T10:00:01Z SHIP AB-123 1 W1\n",
+   "exit": 0,
+   "stdout": "2026-03-01 AB-123 received=0 shipped=1 adjusted=0 moved=0\n",
+   "stderr": ""
+  }
+ ]
+}

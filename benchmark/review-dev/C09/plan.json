@@ -1,0 +1,166 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "2d522200488fae296f1b3682fa1940b3bb568bdb600f3ee9ed82eb6eb76df428",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The limit applies to each group while the log is read, and to the two together when they are printed."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "check takes --limit",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/limit_usage_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R4"
+          ],
+          "given": "check with --limit, --limit 1001, --limit 010, --limit -1, --limit 2 --limit 2 and --limit 2 now; balance --limit 2",
+          "expect": "status 2 with --limit needs a number, bad limit with the value quoted, duplicate flag \"--limit\", check takes no arguments and unknown argument \"--limit\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCheckLimitUsageErrors"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "parseArgs"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [],
+      "traps": []
+    },
+    {
+      "id": "B2",
+      "title": "Parsing can stop keeping diagnostics at a limit",
+      "needs": [
+        "B1"
+      ],
+      "files": [
+        {
+          "path": "internal/event/parse.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/load.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/limit_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B2.1",
+          "requirements": [
+            "R1",
+            "R3"
+          ],
+          "given": "a log with the syntax errors on lines 2 and 4 and the ledger errors on lines 3 and 5; check --limit 3",
+          "expect": "the diagnostics for lines 2, 4 and 3, then applied=1 diagnostics=4 and status 1"
+        },
+        {
+          "id": "B2.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the same log; check --limit 0 and check --limit 4",
+          "expect": "only stockroom: 4 more diagnostics; then all four and no such line"
+        },
+        {
+          "id": "B2.3",
+          "requirements": [
+            "R5"
+          ],
+          "given": "a log with many more rejected lines than the limit",
+          "expect": "the limit bounds the diagnostics that are kept, not only those that are printed"
+        },
+        {
+          "id": "B2.4",
+          "requirements": [
+            "R6"
+          ],
+          "given": "the same log; check",
+          "expect": "all four diagnostics, as today"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestCheckLimit"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/event/parse.go",
+          "symbols": [
+            "ParseAll"
+          ]
+        },
+        {
+          "path": "internal/cli/load.go",
+          "symbols": [
+            "loaded",
+            "load"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "Syntax diagnostics come before ledger diagnostics"
+      ],
+      "traps": []
+    }
+  ]
+}

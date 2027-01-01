@@ -1,0 +1,15 @@
+diff --git a/internal/ledger/ledger.go b/internal/ledger/ledger.go
+index 4f03188dd39343df4e9d7c6fe02fd9ac2ad5289d2444bc90d4f68296286b89a8..e541e36e3961de2b76b51e03e1bba3c8959e79f7415f2041d4b3929ade559c9e 100644
+--- a/internal/ledger/ledger.go
++++ b/internal/ledger/ledger.go
+@@ -95,7 +95,9 @@ func (l *Ledger) Apply(ev event.Event) *event.Diagnostic {
+ 			diag = l.remove(ev, -ev.Qty)
+ 		}
+ 	case event.Move:
+-		diag = l.move(ev)
++		if diag = l.checkLot(ev); diag == nil {
++			diag = l.move(ev)
++		}
+ 	case event.Hold:
+ 		diag = l.hold(ev)
+ 	case event.Release:

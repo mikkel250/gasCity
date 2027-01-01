@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C09",
+ "kind": "defect",
+ "category": "unbounded-resource",
+ "requirement": "R5",
+ "proof": "millions",
+ "planted": [
+  {
+   "path": "internal/event/parse.go",
+   "first": 56,
+   "last": 66
+  }
+ ]
+}

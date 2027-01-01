@@ -1,0 +1,69 @@
+diff --git a/internal/event/parse.go b/internal/event/parse.go
+index 7751f04de4500987e5ea4ad952826e605cea16bc5f8efc1ecdad7497288c0d79..3e33b9e4390a9cf764ce7a2f7d9df406a3c83362876c72f8698ce22512712af0 100644
+--- a/internal/event/parse.go
++++ b/internal/event/parse.go
+@@ -4,6 +4,7 @@ import (
+ 	"bufio"
+ 	"errors"
+ 	"io"
++	"math"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -30,43 +31,39 @@ var requiredAttrs = map[Kind][]string{
+ // ParseAll reads a whole log. It returns the valid events and one diagnostic
+ // for each rejected line, both in line order.
+ func ParseAll(r io.Reader) ([]Event, []Diagnostic, error) {
++	events, diags, _, err := ParseFirst(r, math.MaxInt)
++	return events, diags, err
++}
++
++// ParseFirst is ParseAll for a caller that wants only the first limit
++// diagnostics. It also returns how many rejected lines the log has.
++func ParseFirst(r io.Reader, limit int) ([]Event, []Diagnostic, int, error) {
+ 	var events []Event
+ 	var diags []Diagnostic
++	total := 0
+ 	reader := bufio.NewReader(r)
+ 	for line := 1; ; line++ {
+ 		text, err := reader.ReadString('\n')
+ 		if err != nil && !errors.Is(err, io.EOF) {
+-			return nil, nil, err
++			return nil, nil, 0, err
+ 		}
+ 		if text != "" {
+ 			ev, ok, diag := ParseLine(line, text)
+ 			switch {
+ 			case diag != nil:
+-				diags = append(diags, *diag)
++				if total++; total <= limit {
++					diags = append(diags, *diag)
++				}
+ 			case ok:
+ 				events = append(events, ev)
+ 			}
+ 		}
+ 		if err != nil {
+-			return events, diags, nil
++			return events, diags, total, nil
+ 		}
+ 	}
+ }
+ 
+-// ParseFirst is ParseAll for a caller that wants only the first limit
+-// diagnostics. It also returns how many rejected lines the log has.
+-func ParseFirst(r io.Reader, limit int) ([]Event, []Diagnostic, int, error) {
+-	events, diags, err := ParseAll(r)
+-	if err != nil {
+-		return nil, nil, 0, err
+-	}
+-	total := len(diags)
+-	if total > limit {
+-		diags = diags[:limit]
+-	}
+-	return events, diags, total, nil
+-}
+-
+ // ParseLine parses one line. The line may end in LF or CRLF. A blank line or
+ // a comment yields neither an event nor a diagnostic.
+ func ParseLine(line int, text string) (Event, bool, *Diagnostic) {

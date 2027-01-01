@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "id": "C10",
+ "kind": "defect",
+ "category": "omitted-requirement",
+ "requirement": "R4",
+ "proof": "move-unknown",
+ "planted": [
+  {
+   "path": "internal/ledger/ledger.go",
+   "first": 98,
+   "last": 98
+  }
+ ]
+}

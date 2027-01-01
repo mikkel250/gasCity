@@ -1,0 +1,107 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "2475eb4b2f2e59cce6fad93876ea4dde5f03587758f93e0296e14fc885ca8fad",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "The date of an event is compared in its written form."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "find compares the day of an event",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/query/find.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/query/day_test.go",
+        "internal/cli/day_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1"
+          ],
+          "given": "events at 2026-02-28T23:59:59Z, 2026-03-01T00:00:00Z, 2026-03-01T23:59:59Z, 2026-03-02T00:00:00Z and in 2027; each operator with 2026-03-01",
+          "expect": "= matches the two on that date; < the first; <= the first three; > the last two; >= all but the first"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "day=2026-02-29, day=2026-3-1, day>2026-03 and day=today",
+          "expect": "bad date with the value quoted"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "day~2026",
+          "expect": "operator \"~\" not allowed for day"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4"
+          ],
+          "given": "day>=2026-03-01 day<2026-03-02, and kind=SHIP day<=2026-12-31 qty>1",
+          "expect": "the two events of that date, and the one SHIP of more than 1"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R5"
+          ],
+          "given": "days=2026-03-01, and find day=2026-02-30 on the command line",
+          "expect": "unknown field \"days\"; then status 2 with stockroom: query: bad date \"2026-02-30\" and the usage line"
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestFindByDay"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/query/find.go",
+          "symbols": [
+            "term",
+            "parseTerm",
+            "term.match",
+            "compare"
+          ]
+        },
+        {
+          "path": "internal/event/event.go",
+          "symbols": [
+            "Event"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "Queries without day select the same events"
+      ],
+      "traps": []
+    }
+  ]
+}

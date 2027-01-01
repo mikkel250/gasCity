@@ -1,0 +1,11 @@
+diff --git a/internal/query/find.go b/internal/query/find.go
+index 8dda07c590473427cf391e843d0f9c5d6380c7e8ae4313ac754840faf0d053b2..c9f84fabc0fe710cf4e39701b000ddb7575dd30f67ff3280a3926e51d2e1d67d 100644
+--- a/internal/query/find.go
++++ b/internal/query/find.go
+@@ -156,5 +156,5 @@ func Last(events []event.Event, n int) []event.Event {
+ 	if len(events) <= n {
+ 		return events
+ 	}
+-	return events[len(events)-n:]
++	return events[:n]
+ }

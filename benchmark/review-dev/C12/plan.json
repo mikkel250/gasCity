@@ -1,0 +1,129 @@
+{
+  "schema": 2,
+  "status": "ready",
+  "spec_sha256": "2e4e46995da5b3083a47185b8e91b1d328441eb332a034a22a1bb05000411755",
+  "base_commit": "d7b47a5d79910278d00c9fbb4055224a335f8d79",
+  "questions": [],
+  "decisions": [
+    "check counts the positions itself and prints no rows."
+  ],
+  "beads": [
+    {
+      "id": "B1",
+      "title": "balance and check report positions that are short",
+      "needs": [],
+      "files": [
+        {
+          "path": "internal/cli/args.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "action": "modify"
+        },
+        {
+          "path": "internal/render/text.go",
+          "action": "modify"
+        }
+      ],
+      "test_files": [
+        "internal/cli/short_test.go"
+      ],
+      "cli_changes": [],
+      "criteria": [
+        {
+          "id": "B1.1",
+          "requirements": [
+            "R1",
+            "R2"
+          ],
+          "given": "RECV AB-123 40 W1, RECV AB-123 6 W2, and CD-456 back at 0; balance --short 7 and balance --short 6, and again after HOLD AB-123 35 W1 id=h1",
+          "expect": "the positions with fewer than 7 and fewer than 6 available; after the HOLD, AB-123 at W1 with 5 available is one of them"
+        },
+        {
+          "id": "B1.2",
+          "requirements": [
+            "R2"
+          ],
+          "given": "the log with the HOLD; balance --wh W1 --short 100 --sku AB-123",
+          "expect": "only AB-123 at W1"
+        },
+        {
+          "id": "B1.3",
+          "requirements": [
+            "R3"
+          ],
+          "given": "the same positions; check --short 1, check --short 7 and check --short 9223372036854775807",
+          "expect": "the line of check with short=1, short=2 and short=3 at the end"
+        },
+        {
+          "id": "B1.4",
+          "requirements": [
+            "R4"
+          ],
+          "given": "balance and check with --short, --short 0, --short +5, --short 05 and the flag twice; check --short 5 now",
+          "expect": "status 2 with --short needs a quantity, bad quantity with the value quoted, duplicate flag \"--short\" and check takes no arguments"
+        },
+        {
+          "id": "B1.5",
+          "requirements": [
+            "R5"
+          ],
+          "given": "check; history AB-123 --short 5; report --format csv --short 5",
+          "expect": "the line of today; then status 2 with history needs one SKU and unknown argument \"--short\""
+        }
+      ],
+      "red": {
+        "tests": [
+          "TestShortPositions"
+        ],
+        "missing_symbols": []
+      },
+      "consumes": [],
+      "produces": [],
+      "reads": [
+        {
+          "path": "internal/cli/args.go",
+          "symbols": [
+            "command",
+            "flags",
+            "parseArgs",
+            "parseBalance"
+          ]
+        },
+        {
+          "path": "internal/cli/cli.go",
+          "symbols": [
+            "runCommand",
+            "filterRows"
+          ]
+        },
+        {
+          "path": "internal/ledger/ledger.go",
+          "symbols": [
+            "Row",
+            "Position.Available"
+          ]
+        },
+        {
+          "path": "internal/render/text.go",
+          "symbols": [
+            "Check"
+          ]
+        },
+        {
+          "path": "internal/cli/cli_test.go",
+          "symbols": [
+            "run",
+            "usageLine",
+            "sample"
+          ]
+        }
+      ],
+      "keep": [
+        "Balance rows stay sorted by SKU and then warehouse"
+      ],
+      "traps": []
+    }
+  ]
+}

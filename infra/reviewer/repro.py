@@ -16,16 +16,25 @@ on stdin, and prints
 
 with exit status 0. The stated outputs are a reviewer's claim, not oracle
 cases, but the command must still compare them on the host and keep them out
-of any container, as the oracle does with its own.
+of any container, as the oracle does with its own. `bench_command` is the
+command that runs them in the benchmark oracle's sandbox.
 """
 import json
+from pathlib import Path
 import subprocess
+import sys
 
+BENCH = Path(__file__).resolve().parents[1] / 'oracle' / 'bench.py'
 RESULTS = ('match', 'differ')
 
 
 class SandboxError(Exception):
     pass
+
+
+def bench_command(bundle, base, candidate):
+    """The benchmark oracle's `repro`, bound to one candidate commit of a Git bundle and the base it descends from."""
+    return [sys.executable, '-I', '-B', str(BENCH), 'repro', str(Path(bundle).resolve()), base, candidate]
 
 
 def command_sandbox(argv, timeout=300):  # infra/oracle/bench.py's REPRO_CALLER_SECONDS is this limit

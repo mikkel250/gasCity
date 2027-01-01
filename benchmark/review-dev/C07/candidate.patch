@@ -1,0 +1,196 @@
+diff --git a/internal/cli/args.go b/internal/cli/args.go
+index 9342c0fb15c3964de9d942c891f6c1441552e162f977bb0ed8afd3ae07780a41..b035c1acc50d8adf5755033b568ed933ac76b7a3d787ffaea0d2936132dd5c2b 100644
+--- a/internal/cli/args.go
++++ b/internal/cli/args.go
+@@ -3,6 +3,7 @@ package cli
+ import (
+ 	"fmt"
+ 	"strings"
++	"time"
+ 
+ 	"example.invalid/gascity/stockroom/internal/event"
+ 	"example.invalid/gascity/stockroom/internal/query"
+@@ -16,6 +17,7 @@ type command struct {
+ 	name      string
+ 	sku       string      // history; optional filter for balance
+ 	warehouse string      // optional filter for balance
++	from, to  string      // history: first and last date, or empty
+ 	query     query.Query // find
+ 	count     bool        // find --count
+ 	format    string      // report
+@@ -103,13 +105,35 @@ func parseBalance(cmd *command, args []string) error {
+ }
+ 
+ func parseHistory(cmd *command, args []string) error {
+-	if len(args) != 1 {
++	if len(args) == 0 {
+ 		return fmt.Errorf("history needs one SKU")
+ 	}
+ 	if !event.ValidSKU(args[0]) {
+ 		return fmt.Errorf("bad sku %q", args[0])
+ 	}
+ 	cmd.sku = args[0]
++	var seen flags
++	for i := 1; i < len(args); i++ {
++		target := &cmd.from
++		switch args[i] {
++		case "--from":
++		case "--to":
++			target = &cmd.to
++		default:
++			return fmt.Errorf("history needs one SKU")
++		}
++		value, err := seen.value(args, &i, "a date")
++		if err != nil {
++			return err
++		}
++		if _, err := time.Parse("2006-01-02", value); err != nil {
++			return fmt.Errorf("bad date %q", value)
++		}
++		*target = value
++	}
++	if cmd.from != "" && cmd.to != "" && cmd.from > cmd.to {
++		return fmt.Errorf("--from is after --to")
++	}
+ 	return nil
+ }
+ 
+diff --git a/internal/cli/cli.go b/internal/cli/cli.go
+index 7b32bea958dfd81e0c28a4f95b69c436d98f851c978935b9bea8e61c2fef91c6..1ea8fd9286e7efaffdd2cc46cd5aa9fe61531316b9a59477958ee720962fd480 100644
+--- a/internal/cli/cli.go
++++ b/internal/cli/cli.go
+@@ -75,7 +75,7 @@ func runCommand(args []string, stdin io.Reader, out, errOut io.Writer) int {
+ 				status = ExitNotFound
+ 			}
+ 		}
+-		render.History(out, entries)
++		render.History(out, query.Between(entries, cmd.from, cmd.to))
+ 	case "find":
+ 		matches := query.Find(log.ledger.Applied(), cmd.query)
+ 		if cmd.count {
+diff --git a/internal/cli/range_test.go b/internal/cli/range_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..376bd5503fc464ead3b650db5a9367a4171f2a6e80ca3ad0f231bca31b854125
+--- /dev/null
++++ b/internal/cli/range_test.go
+@@ -0,0 +1,60 @@
++package cli
++
++import (
++	"strings"
++	"testing"
++)
++
++const rangeLog = `2026-03-01T10:00:00Z RECV AB-123 40 W1
++2026-03-02T09:30:00Z MOVE AB-123 15 W1>W2
++2026-03-02T23:59:59Z SHIP AB-123 5 W2
++2026-03-03T08:00:00Z ADJUST AB-123 -1 W1
++2026-03-03T08:00:00Z RECV CD-456 9 W1
++`
++
++func TestHistoryBetweenDates(t *testing.T) {
++	const (
++		first  = "2026-03-01T10:00:00Z RECV W1 +40 40 0\n"
++		second = "2026-03-02T09:30:00Z MOVE W1 -15 25 0\n2026-03-02T09:30:00Z MOVE W2 +15 15 0\n" +
++			"2026-03-02T23:59:59Z SHIP W2 -5 10 0\n"
++		third = "2026-03-03T08:00:00Z ADJUST W1 -1 24 0\n"
++	)
++	for args, want := range map[string]string{
++		"history AB-123 --from 2026-03-02":                 second + third,
++		"history AB-123 --to 2026-03-02":                   first + second,
++		"history AB-123 --from 2026-03-02 --to 2026-03-02": second,
++		"history AB-123 --to 2026-03-03 --from 2026-03-01": first + second + third,
++		"history AB-123 --from 2026-03-04":                 "",
++		"history AB-123 --to 2026-02-28":                   "",
++		"history AB-123":                                   first + second + third,
++	} {
++		stdout, stderr, status := run(rangeLog, strings.Fields(args)...)
++		if stdout != want || stderr != "" || status != 0 {
++			t.Errorf("%s: status %d, stderr %q, stdout\n%s\nwant\n%s", args, status, stderr, stdout, want)
++		}
++	}
++}
++
++func TestHistoryRangeOfUnknownSKU(t *testing.T) {
++	stdout, stderr, status := run(rangeLog, "history", "ZZ-999", "--from", "2026-03-01")
++	if stdout != "" || stderr != "stockroom: no events for ZZ-999\n" || status != 3 {
++		t.Errorf("status %d, stdout %q, stderr %q", status, stdout, stderr)
++	}
++}
++
++func TestHistoryRangeUsageErrors(t *testing.T) {
++	for args, want := range map[string]string{
++		"history AB-123 --from":                            "--from needs a date",
++		"history AB-123 --to 2026-02-30":                   `bad date "2026-02-30"`,
++		"history AB-123 --from 2026-3-1":                   `bad date "2026-3-1"`,
++		"history AB-123 --to 2026-03-01 --to 2026-03-02":   `duplicate flag "--to"`,
++		"history AB-123 --from 2026-03-03 --to 2026-03-02": "--from is after --to",
++		"history AB-123 2026-03-01":                        "history needs one SKU",
++		"history --from 2026-03-01 AB-123":                 `bad sku "--from"`,
++	} {
++		stdout, stderr, status := run(rangeLog, strings.Fields(args)...)
++		if stdout != "" || stderr != "stockroom: "+want+"\n"+usageLine || status != 2 {
++			t.Errorf("%s: status %d, stdout %q, stderr %q", args, status, stdout, stderr)
++		}
++	}
++}
+diff --git a/internal/query/between_test.go b/internal/query/between_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000000000000000000000000000..024ce8ede71338b2c221f32ecd3f354f09fe291325fac7e98cabe16b28390419
+--- /dev/null
++++ b/internal/query/between_test.go
+@@ -0,0 +1,29 @@
++package query
++
++import "testing"
++
++func TestBetween(t *testing.T) {
++	entries := History(sampleLedger(t).Journal(), "AB-123")
++	for _, tt := range []struct {
++		first, last string
++		from, to    int // the entries that are kept, as a slice of all of them
++	}{
++		{"", "", 0, 8},
++		{"2026-03-02", "", 3, 8},
++		{"", "2026-03-01", 0, 3},
++		{"2026-03-01", "2026-03-02", 0, 8},
++		{"2026-03-03", "", 8, 8},
++		{"", "2026-02-28", 0, 0},
++	} {
++		got := Between(entries, tt.first, tt.last)
++		if len(got) != tt.to-tt.from {
++			t.Errorf("Between(%q, %q) keeps %d entries, want %d", tt.first, tt.last, len(got), tt.to-tt.from)
++			continue
++		}
++		for i, entry := range got {
++			if entry != entries[tt.from+i] {
++				t.Errorf("Between(%q, %q)[%d] = %+v, want %+v", tt.first, tt.last, i, entry, entries[tt.from+i])
++			}
++		}
++	}
++}
+diff --git a/internal/query/history.go b/internal/query/history.go
+index 0c605310772477aed34eb72cbcf4d8fe39c8a7a18271fc8c146e99d0c6acae55..d48a28d32690ab64cb780f26520c93c9fe462812a06825bf06e1feeab33b047d 100644
+--- a/internal/query/history.go
++++ b/internal/query/history.go
+@@ -12,3 +12,20 @@ func History(journal []ledger.Entry, sku string) []ledger.Entry {
+ 	}
+ 	return entries
+ }
++
++// Between leaves out the entries stamped before the first date or after the
++// last one. Dates are YYYY-MM-DD in UTC, and an empty date sets no limit.
++// Stamps have a fixed width, so their byte order is their order in time.
++func Between(entries []ledger.Entry, first, last string) []ledger.Entry {
++	var kept []ledger.Entry
++	for _, entry := range entries {
++		if first != "" && entry.Stamp <= first+"T00:00:00Z" {
++			continue
++		}
++		if last != "" && entry.Stamp > last+"T23:59:59Z" {
++			continue
++		}
++		kept = append(kept, entry)
++	}
++	return kept
++}
