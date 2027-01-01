@@ -253,7 +253,7 @@ class PacketTests(unittest.TestCase):
             'gate record': (head + f'const c = `{gate}`\n', 'gate_file'),
             'transcript': (head + f'/*\n{message}\n*/\n', 'transcript'),
             'a suite that is only named Go': (f'[{oracle}]\n', 'oracle_file'),
-            'a cut-off suite that is only named Go': ('{"args": ["balance"], "stdout":\n', 'unclassified_content'),
+            'a cut-off suite that is only named Go': ('{"args": ["balance"], "stdout":\n', 'oracle_file'),
             'damaged JSON before the package clause': ('{"opaque": \npackage cli\n', 'unclassified_content'),
             'damaged JSON with the word package in it': ('{"opaque": "package cli\n', 'unclassified_content'),
         }
