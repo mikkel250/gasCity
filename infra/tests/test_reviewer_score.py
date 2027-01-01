@@ -61,6 +61,7 @@ class Scoring(unittest.TestCase):
     def record(self, *findings, package=FAULTY, verdict='request_changes', **fields):
         return {'schema': 1, 'status': 'reviewed', 'reason': '', 'verdict': verdict, 'model': 'SECRET-MODEL',
                 'reported_model': 'SECRET-MODEL', 'packet_sha256': self.packets[package], 'duration_ms': 8000, 'stop': False,
+                'attempts': [{'exit_code': 0, 'reported_model': 'SECRET-MODEL'}],
                 'findings': list(findings), **fields}
 
     def failure(self, reason, package=FAULTY, status='review_failed', **fields):
@@ -154,6 +155,8 @@ class Scoring(unittest.TestCase):
         for reason, fields, faulty, clean in (
                 *((reason, {}, failed, failed) for reason in ('timeout', 'invalid_output', 'incomplete_coverage', 'tool_used',
                                                             'reviewer_declined', 'unresolved_requirement')),
+                *(('timeout', {'attempts': tries}, None, None) for tries in (
+                    [], [{'reported_model': None}], [{'reported_model': 'SECRET-MODEL'}, {'reported_model': None}])),
                 ('repro_failed', {}, infra('oracle'), infra('oracle')),
                 ('cli_version_unavailable', {}, infra('docker'), infra('docker')),
                 ('infra_error', {}, infra('controller'), infra('controller')),

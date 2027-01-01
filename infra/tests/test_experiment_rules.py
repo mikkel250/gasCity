@@ -262,7 +262,8 @@ class RuleDecisionTest(unittest.TestCase):
 
     def test_e4_failed_reviews_of_clean_packets_add_to_the_false_alarms(self):
         for a_failed, b_alarms, b_failed, expected in ((0, 0, 1, 'prefer_alternative'), (0, 0, 2, 'keep_composer'),
-                                                       (0, 1, 1, 'keep_composer'), (1, 1, 1, 'prefer_alternative')):
+                                                       (0, 1, 1, 'keep_composer'), (1, 1, 1, 'prefer_alternative'),
+                                                       (1, 2, 0, 'keep_composer')):
             with self.subTest(a_failed=a_failed, b_alarms=b_alarms, b_failed=b_failed):
                 def signal(action):
                     n, second = int(action['unit'][1:]), action['arm'] == 'B'
@@ -288,6 +289,19 @@ class RuleDecisionTest(unittest.TestCase):
                 out = finish(Ledger(*fixture('e0-v1', 3)), choose_worker(), lambda _: 0, near_the_top)
                 self.assertEqual(out['decision'] == 'calibrate_again', full)
                 self.assertEqual('read 100%' in out['reason'], full)
+
+    def test_e0_stops_at_the_first_full_reading(self):
+        for full_at in (0, 1):
+            with self.subTest(full_at=full_at):
+                def fill(event, i):
+                    event['before']['usedPercent'] = 98
+                    event['after']['usedPercent'] = 100 if i == full_at else 98
+                    return event
+                ledger = Ledger(*fixture('e0-v1', 3))
+                out = finish(ledger, choose_worker(), lambda _: 0, fill)
+                self.assertEqual(out['decision'], 'calibrate_again')
+                self.assertIn('read 100%', out['reason'])
+                self.assertEqual(len(ledger.quota), full_at + 1)
 
     def test_ab_thresholds_single_extension_escapes_and_hygiene(self):
         def run(initial, later=None, escapes=0, hygiene=(), hygiene_arm='B', a_escapes=0):

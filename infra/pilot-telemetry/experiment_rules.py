@@ -56,21 +56,26 @@ def e0(reg, rows, quota):
                   pass_rate=rate, difficulty=difficulty)
 
 
+def full_meter(quota):
+    """Say so if any edge of these half-blocks read 100%: a full meter shows no use."""
+    if any(edge is not None and edge >= 100 for block in quota for edge in (block['used_before'], block['used_after'])):
+        return 'The pool read 100% in the E0 quota window, and a full meter shows no use.'
+    return None
+
+
 def calibration_error(quota):
     if not quota:
         return 'No E0 quota window was recorded.'
     for i, block in enumerate(quota):
         if block['unavailable']:
             return f"Invalid E0 quota window: {block['unavailable']}."
-        if max(block['used_before'], block['used_after']) >= 100:
-            return 'The pool read 100% in the E0 quota window, and a full meter shows no use.'
         if not block['idle']:
             return 'Other account use was not ruled out for the whole E0 quota window.'
         if i and (block['pool'], block['reset']) != (quota[i - 1]['pool'], quota[i - 1]['reset']):
             return 'Quota pool or reset changed inside the E0 quota window.'
         if i and block['used_before'] != quota[i - 1]['used_after']:
             return 'Quota usage changed in a gap between E0 half-blocks.'
-    return None
+    return full_meter(quota)
 
 
 def aa(reg, rows):
@@ -163,7 +168,8 @@ def e4(rows):
     a, b = catches['A'], catches['B']
     a_only, b_only = sorted(a - b), sorted(b - a)
     against = {arm: alarms[arm] + failed[arm]['clean'] for arm in 'AB'}
-    gained = len(b) - len(a) >= 4 and against['B'] - against['A'] <= 1
+    # Both margins: Composer's failed reviews must not excuse the alternative's false alarms.
+    gained = len(b) - len(a) >= 4 and alarms['B'] - alarms['A'] <= 1 and against['B'] - against['A'] <= 1
     if len(a_only) >= 4 and len(b_only) >= 4:
         decision, reason = 'follow_up_both', 'Each reviewer had at least four unique catches; test using both.'
     elif gained:

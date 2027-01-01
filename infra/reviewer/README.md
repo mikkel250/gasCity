@@ -150,7 +150,9 @@ On a clean package, a finding with a `repro` that was not refuted is listed unde
 
 **For the experiment runner.** `review` prints the `event` that [`experiment.py`](../pilot-telemetry/README.md#phase-2-experiments) records; add the `slot` to a `run` event. `corpus.py units` prints the unit metadata. Both work for a private corpus with the same layout outside this checkout.
 
-**One gap is left: a package found to be at fault can't be removed.** The ledger requires 24 faulty and 12 clean packets and can only exclude a pair for infrastructure or contamination.
+**A `timeout` counts only if the reviewer had reported its model.** Before that, Docker may have been what hung, so it gives no event and needs a person.
+
+**Still open in the ledger:** the two Cursor pools share one cap and one reading. **And a package found to be at fault can't be removed.** The ledger requires 24 faulty and 12 clean packets and can only exclude a pair for infrastructure or contamination.
 
 ## One fix round (P8, R1)
 

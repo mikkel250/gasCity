@@ -18,7 +18,7 @@ from batch import (COMMIT, SHA256, fields, matches, parse_json, profile_provider
                    validate_manifest, validate_quota_bounds, validate_snapshot, window_readings)
 from experiment_contract import (FingerprintDrift, REVIEW_RULES, analyzer_sha256, check_fingerprint,
                                  check_inputs, profile_sha256, read_registration, schedule, units_sha256)
-from experiment_rules import FAILED_REVIEW, decide, result, simulate
+from experiment_rules import FAILED_REVIEW, decide, full_meter, result, simulate
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -314,6 +314,8 @@ class Ledger:
         return {pool: amount for pool, amount in totals.items() if amount >= cap}
 
     def quota_blocker(self, pools):
+        if self.rule == 'e0-v1' and (full := full_meter(self.quota)):
+            return full
         reached = self.cap_reached()
         if reached:
             return f'{next(iter(reached))} reached the registered quota cap.'
