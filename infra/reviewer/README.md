@@ -9,6 +9,7 @@ Review is not enabled in any profile, and nothing here is a factory gate. No liv
 | `packet.py` | Builds review packets from the spec, the plan, and clean exports of the base and candidate |
 | `review.py` | Runs one packet through a pinned model in a disposable container, then computes the verdict |
 | `findings.py` | Validates the model's answer and applies the section 4.4 steps |
+| `fix_round.py` | Applies the offline P8 rules to reviews, planner answers and repro results |
 | `repro.py` | The interface to the oracle sandbox for `repro` |
 | `prompt-v1.txt` | The section 4.2 prompt, byte for byte. A changed prompt is a new file and a new arm |
 | `findings-schema-v1.txt` | The section 4.3 schema that fills `{SCHEMA}` |
@@ -91,12 +92,24 @@ Reproduction shows what the code does. Whether the stated expectation follows fr
 
 `--repro-command` is a JSON array: a command already bound to one candidate. It reads `{"schema": 1, "cases": [...]}` on stdin, where each case is in the oracle's case format plus an `id`, and prints `{"schema": 1, "results": {"<id>": "match" | "differ"}}`. `match` means the candidate produced exactly the stated exit status and output, so the claimed failure did not happen. Any other output, a missing case or a nonzero exit fails the review.
 
-Until the benchmark oracle (`infra/oracle/bench.py`, prompt P2) exists, no real command implements this. Tests use `infra/tests/reviewer/fake-sandbox`.
+`infra/oracle/bench.py repro` implements this interface. Tests use `infra/tests/reviewer/fake-sandbox`.
+
+## One fix round (P8, R1)
+
+[`fix_round.py`](fix_round.py) implements the [decision rules](../../docs/plans/frontier/review-fix-round.md#3-who-decides-and-by-what-rule). It makes no calls, starts no runs and stores no state. The runner and operator wiring are separate units.
+
+1. `collect_review` takes one validated runner record per packet. `first/B2/F1` and `first/B3/F1` are different findings; `whole` names an unsplit packet. A request becomes fixable only with a differing repro, a requirement from that packet and encoded `given` and `expect` fields of at most 600 characters each. `repro_results` distinguishes a build failure from an unanswered command.
+2. `check_answer` checks the planner's JSON, including quoted declines, and returns a `FixPlan`. For each assigned criterion it replaces the planner's example and requirement list with those of the findings. Other criteria keep their examples. The script follows references in each criterion’s requirements until it finds no new IDs. `cut_spec` copies just those requirement blocks and all surrounding text. The caller still runs both preflights on the new seed.
+3. `repro_gaps` needs an answer for each assigned finding on the original candidate and every green commit of the graft. Only an empty list permits a recheck. `defects_text` is the limited view of the first review for that single packet.
+4. `decide` returns the outcome, counting candidate, gaps and final dispositions. `carried` uses candidate commit IDs: a differing command is `confirmed`, an absent check or build failure is `not_checked`, and a match is omitted. Only `fixed` counts the graft.
+
+`has_result` distinguishes a finished step from a missing result. A packet write failure is not a refused model answer. On `NoResult`, stop for a person without closing the round. A bad planner answer instead raises `ValueError` with the reason for the one retry.
 
 ## Tests
 
 ```sh
 python3 -B -m unittest discover -s infra/tests -p 'test_reviewer*.py' -v
+python3 -B -m unittest infra.tests.test_fix_round -v
 ```
 
 They use synthetic trees, a fake `docker` that plays the CLI (`infra/tests/reviewer/docker`), and the fake sandbox. They start no container, call no model and read no login.

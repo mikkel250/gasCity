@@ -16,7 +16,7 @@ This file wins on order, dependencies and merge class. The [Haiku contingency pl
 
 ## Status
 
-Updated December 31, 2026. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
+Updated January 1, 2027. Update this section in the PR that changes an item's state. It replaces every handoff written before this date; those are history.
 
 | Item | State |
 |---|---|
@@ -34,6 +34,7 @@ Updated December 31, 2026. Update this section in the PR that changes an item's 
 | 9 (W7) | Publisher merged in [PR #75](https://github.com/mikkel250/gasCity/pull/75). The Catalog fork is recorded in `infra/publisher/catalog.py`, and the publisher opened run A's PR (item 17) |
 | 11 (A2) | Host lineage verifier merged in [PR #89](https://github.com/mikkel250/gasCity/pull/89) |
 | 20 (P6) | Offline reviewer runner merged in [PR #72](https://github.com/mikkel250/gasCity/pull/72). No profile enables it, and it has not run against a real model |
+| 20 (P8) | [Review-to-fix round](review-fix-round.md). R1's rules are implemented and tested offline. R2 to R5 (calls, run, recheck and rehearsal) remain |
 | 20 (P2-P1) | Benchmark seed merged in [PR #76](https://github.com/mikkel250/gasCity/pull/76). D1 to D10 are admitted on the host and in Docker |
 | 20 (U1 to U4) | [Stronger worker tests](worker-test-strength.md). U1, the mutant report, is merged in [PR #128](https://github.com/mikkel250/gasCity/pull/128), and U2 and U3, the planner and implementer rules, in [PR #127](https://github.com/mikkel250/gasCity/pull/127). U4 is done: [three batches](../../evidence/2026-12-30-auto-batches.md) on the rebuilt image passed the gates and the oracle, and one of them had a test that rejects correct code. A [blinded assessment](../../evidence/2026-12-30-auto-batches.md#blinded-assessment) found fewer untested cases than before |
 | 20 (P2-P4) | Merged in [PR #126](https://github.com/mikkel250/gasCity/pull/126): packs from a commit, and plans for D1 to D9. Each launch renders its worker's pack since S3 |
