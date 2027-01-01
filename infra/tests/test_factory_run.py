@@ -293,6 +293,7 @@ class FactoryRunTests(unittest.TestCase):
         self.command('kill-wait', status=-signal.SIGKILL)
         launch, = self.directory.glob('*/launch.txt')
         launch.write_bytes(b'changed\n' + launch.read_bytes())
+        (self.home / 'start').write_text('2027-01-02T00:00:00Z')
         self.assertIn('launch.txt', self.command(resume=True, status=1))
         self.assertFalse((self.home / 'running').exists())
         self.assertNotIn('export ', self.calls)

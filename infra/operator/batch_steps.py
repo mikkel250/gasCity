@@ -143,18 +143,22 @@ def plan(run):
     out = run.out / 'planner'
     spec = run.file('seed', 'spec.md')
     base = run.latest('seed')['seed']
+    args = ['--run-mode', '--repo', str(spec.parent / 'seed.git'), '--base-commit', base, '--spec', str(spec),
+            '--image', IMAGE, '--login-volume', LOGIN_VOLUME, '--timeout-seconds', '900', '--output', str(out)]
     with (run.out / 'planner.log').open('w') as log, redirect_stdout(log), redirect_stderr(log):
-        status = runner.main(['--run-mode', '--repo', str(spec.parent / 'seed.git'), '--base-commit', base,
-                              '--spec', str(spec), '--image', IMAGE, '--login-volume', LOGIN_VOLUME,
-                              '--timeout-seconds', '900', '--output', str(out)])
-    record = parse((out / 'planner-run.json').read_bytes(), 'plan_refused')
+        try:
+            status = runner.main(args)
+        except SystemExit:
+            raise NoResult('planner did not start: see planner.log') from None
+    record_path = (out / 'planner-run.json').rename(run.out / 'planner-run.json')
+    record = parse(record_path.read_bytes(), 'plan_refused')
     if record.get('outcome') == 'refused':
         reason = record.get('reason')
         if reason in ('cli_failed', 'timeout', 'docker_failed', 'setup_failed', 'cleanup_failed', 'no_result',
                       'interrupted', 'output_limit'):
             raise NoResult(reason)
         raise Stop(f'plan_refused: {reason}')
-    path = out / 'plan.json'
+    path = (out / 'plan.json').rename(run.out / 'plan.json')
     proposal = parse(path.read_bytes(), 'plan_refused')
     if status == 3 and record.get('outcome') == 'blocked':
         raise Stop('plan_blocked: ' + json.dumps(proposal.get('questions')))
@@ -163,13 +167,12 @@ def plan(run):
             or record.get('plan_sha256') != digest(path) or proposal.get('base_commit') != base
             or proposal.get('spec_sha256') != digest(spec)):
         raise Stop('plan_refused: planner record does not match the request')
-    (run.out / 'plan.json').write_bytes(path.read_bytes())
 
 
-def up(project):
+def up(project, out):
     docker('compose', '-p', project, '-f', 'compose.yaml', '-f', 'infra/compose-qualified.yaml', 'up',
            '--no-build', '--no-recreate', '--pull', 'never', '-d', '--wait', '--wait-timeout', '240', 'city',
-           timeout=300)
+           timeout=300, output=out / 'up.log')
     if docker('inspect', '-f', '{{.Image}}', project + '-city-1') != IMAGE:
         raise Stop('factory_unhealthy: wrong image')
 
@@ -184,7 +187,7 @@ def launch(seed_step, plan_step, run):
         raise Stop('factory_unhealthy: project already exists')
     run.current.update(project=project)
     run.save()
-    up(project)
+    up(project, run.out)
     inside = ('exec', '-w', '/factory/city', city)
     profile = parse(docker(*inside, 'python3', '-I', TOOLS + '/validate-profile.py', output=run.out / 'profile.json'),
                     'factory_unhealthy: invalid profile')
@@ -260,7 +263,7 @@ def verify(run, launch_step, plan_path, base):
     snapshot = parse(text[-1] if text else b'', 'chain_mismatch')
     if not running_since(project):
         exclusive()
-        up(project)  # A previous collection may have stopped the factory for the snapshot.
+        up(project, run.out)  # A previous collection may have stopped the factory for the snapshot.
     result = command('docker', 'exec', city, 'pilot-run', 'verify', launched['pilot'],
                      output=run.out / 'chain.json', timeout=4 * 3600, check=False)
     if result.returncode and b'pilot-run:' not in result.stderr:
