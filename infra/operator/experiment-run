@@ -750,7 +750,6 @@ class Loop:
     def record_run(self, record, settled):
         event = self.run_event(record, self.analyze()['next'], settled)
         self.record(event, self.directory_of(record))
-        self.keep(record, event=event)
 
     def record(self, event, directory, observed=None):
         """Back up the ledger, then let experiment.py decide whether the event may be in it."""
@@ -855,8 +854,9 @@ class Loop:
         return self.directory / 'observed.json'
 
     def record_oracle(self, action):
-        found = [record for record in self.records().values() if record.get('done') and record.get('event')
-                 and record['slot'] == action['slot'] and record.get('collected') == 'gates_passed']
+        runs = [event['data']['manifest']['run_id'] for event in self.ledger()['events']
+                if event.get('event') == 'run' and event['slot'] == action['slot'] and event['status'] == 'ok']
+        found = [record for record in self.records().values() if record['run'] in runs and record.get('done')]
         require(len(found) == 1, f'{len(found)} records could own the verdict of slot {action["slot"]}')
         record, = found
         receipt = load(self.run_directory(record) / 'receipt.json')
