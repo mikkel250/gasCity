@@ -1,8 +1,8 @@
-name: gascity-factory-auto-v4
+name: gascity-factory-auto-v5
 
 services:
   city:
-    image: ${GASCITY_FACTORY_IMAGE:-sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b}
+    image: ${GASCITY_FACTORY_IMAGE:-sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967}
     pull_policy: never
     init: true
     stop_grace_period: 45s
