@@ -416,7 +416,13 @@ RUN=$(
 - **A volume belongs to one seed, for good.** Before the import, `prepare` writes the seed's commit to `/factory/pilot-runs/seed.claim`. From then on it refuses every other seed, and `launch` starts a `stockroom` run only if the claim names its base. Two tasks can start from one program with and without a planted fault, so the second seed would show the fix. If `prepare` is killed, or runs out of disk or time, repeat it with the same seed: whatever it left belongs to that seed. For another seed use fresh volumes; never edit or remove the claim. `prepare` also refuses if `/factory/pilot` holds any other commit without a parent whose `go.mod` is `stockroom`'s, whether or not a ref reaches it. Tasks with the same seed can share a volume as far as `pilot-run` is concerned. Catalog runs don't need the claim or change it.
 - A `stockroom` run can't be [replayed](#replay-one-implementation-step).
 
-The offline tests are `python3 -B -m unittest infra/tests/test_pilot_batch.py` and `infra/tests/pilot-run-v2-seed.sh IMAGE`.
+The offline tests are `python3 -B -m unittest infra/tests/test_pilot_batch.py` and `infra/tests/pilot-run-v2-seed.sh IMAGE`. The whole path, from the approval to the oracle, is rehearsed without a model on D1, D7 and D8. Run it on an image before its first benchmark run ([cases](infra/tests/catalog-batch/README.md#a-stockroom-task-from-its-approval-to-the-oracle)), with a Python that has `infra/planner/requirements.txt` installed:
+
+```sh
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-stockroom-pass installed-stockroom-red \
+    installed-stockroom-green installed-stockroom-blocked installed-stockroom-d7 installed-stockroom-d8
+```
 
 ### Replay one implementation step
 

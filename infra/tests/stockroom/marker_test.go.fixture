@@ -40,9 +40,11 @@ func TestParseLog(t *testing.T) {
 		{"mixed", at + "BEGIN\n\n" + at + "RECV AB-123 5 W1 ref=BEGIN\noops\n# BEGIN BEGIN\n\t2026-03-01T10:00:00Z\t\tCOMMIT\r\n" + at + "ABORT",
 			[]string{"line 1: marker BEGIN", "line 3: RECV AB-123", "line 4: expected at least 5 fields",
 				"line 6: marker COMMIT", "line 7: marker ABORT"}},
-		{"rejected markers", "x BEGIN\nBEGIN BEGIN\n2026-02-30T10:00:00Z COMMIT\n" + at + "ABORT now\n" + at + "BEGIN a b c d\nx COMMIT now\n",
+		{"rejected markers", "x BEGIN\nBEGIN BEGIN\n2026-02-30T10:00:00Z COMMIT\n" + at + "ABORT now\n" + at + "BEGIN a b c d\nx COMMIT now\n" +
+			"2026-03-01T9:00:00Z BEGIN\n",
 			[]string{`line 1: bad timestamp "x"`, `line 2: bad timestamp "BEGIN"`, `line 3: bad timestamp "2026-02-30T10:00:00Z"`,
-				"line 4: ABORT takes no fields", "line 5: BEGIN takes no fields", `line 6: bad timestamp "x"`}},
+				"line 4: ABORT takes no fields", "line 5: BEGIN takes no fields", `line 6: bad timestamp "x"`,
+				`line 7: bad timestamp "2026-03-01T9:00:00Z"`}},
 		{"open quote", `x BEGIN "y`, []string{"line 1: unterminated quote"}},
 		{"not markers", at + "begin\n" + at + "BEGINS\nBEGIN\n" + at + "begin AB-123 5 W1\n",
 			[]string{"line 1: expected at least 5 fields", "line 2: expected at least 5 fields",
