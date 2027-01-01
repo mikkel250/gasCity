@@ -310,3 +310,71 @@ The suite uses temporary repositories, a local bare fork, mock GitHub responses
 and synthetic input, with fixture plans, chains and lineage verdicts. It never
 requests credentials or contacts GitHub. Omit `CATALOG_PUBLISHER_DOCKER=1` to
 skip real scanner, Go and oracle cases.
+
+## Stockroom publisher
+
+`stockroom.py` uses the same host, pinned bundle reader, secret scanner and
+GitHub checks as Catalog. It never runs candidate code or a held-out oracle.
+Use the operator's files, never copies from a worker. `--repo` is a trusted
+local Git repository containing the real `--base` commit (use Git with
+`--no-lazy-fetch`). The plan and chain name the run's parentless seed,
+which may be a different commit but must have that exact tree.
+
+```sh
+python3 -I infra/publisher/stockroom.py --check-only \
+  --target mikkel250/gascity-stockroom-pilot --repo "$repo" --base "$base" \
+  --run-id "$run" --bundle "$bundle" --plan "$plan" --chain "$chain" \
+  --lineage "$lineage" --review "$review"
+```
+
+For a fixed candidate add all five options: `--fix-run-id`, `--fix-bundle`,
+`--fix-plan`, `--fix-chain` and `--fix-lineage`, each with the fix run's own
+value. Its seed tree must be the first candidate's tree. Both runs must have an
+[approved chain](#approved-chain) and a [lineage pass](../lineage/README.md)
+for the exact plan, bundle, commits, tree and Stockroom command comparisons.
+The publisher checks file scope at every step, then changes only the parent
+header of each commit. It scans raw commits, paths and blobs across the full
+outgoing history, including intermediate versions. The same [scanner
+limits](#check-a-catalog-batch-without-github) apply.
+
+`--review` is the trusted host's schema 1 outcome. It binds the original run ID,
+seed (`base`), candidate, spec, plan and bundle digests and, for `fixed`, the
+same values for `fix` (`seed` instead of `base`). `clean` needs every expected
+packet reviewed with `no_changes_requested` and no fix. `fixed` needs a complete
+first review, a positive fixed count and every expected recheck packet reviewed
+with `no_changes_requested`. Packet names must be unique within each review.
+The publisher checks these records, not the underlying findings or model text.
+Only run identifiers, hashes, bead identifiers, outcome and counts go into the
+host-written PR, with a notice that no held-out oracle was run.
+
+`--check-only` prints the proposed head, branch, title and body without any
+GitHub access. Replace it with `--publish` to open the PR once configured.
+The [receipt states](#receipts) are the same as Catalog's. A repeat looks up
+`stockroom-<grafted head SHA>` and certifies the original PR only if its title
+and whole body still match (CRLF allowed). It never repairs or replaces a PR.
+
+### Owner setup (not yet approved)
+
+1. Approve public `mikkel250/gascity-stockroom-pilot` with `main` at
+   `d7b47a5d79910278d00c9fbb4055224a335f8d79`, and its same-name fork under
+   `mikkel250-alt` (account ID `371598472`). That account must have push access
+   on the fork but **not** upstream. Its `gh` login is the only credential used.
+2. As `mikkel250-alt`, create one active branch ruleset on the fork:
+
+   ```sh
+   gh api --method POST repos/mikkel250-alt/gascity-stockroom-pilot/rulesets --input - <<'EOF'
+   {"name":"stockroom branches are create-only","target":"branch",
+    "enforcement":"active","bypass_actors":[],
+    "conditions":{"ref_name":{"include":["refs/heads/stockroom-*"],"exclude":[]}},
+    "rules":[{"type":"update","parameters":{"update_allows_fetch_and_merge":false}},
+             {"type":"deletion"}]}
+   EOF
+   ```
+
+3. Record `REPOSITORY` (name only), `UPSTREAM_ID` and `FORK_ID` from those
+   repositories in `stockroom.py` through an owner-approved change. Until then
+   `--publish` refuses `target_not_configured` before requesting credentials.
+   After any human merge, sync fork `main` before the next run. Both refs must
+   match `--base`; candidates from another seed tree cannot be published.
+
+Offline tests: `python3 -B -m unittest infra.tests.test_stockroom_publisher`.

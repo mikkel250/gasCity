@@ -296,6 +296,7 @@ def lineage_verdict(args, target, commits, tree):
                       bundle_sha256=args.bundle_sha256, tree=tree)
             or judged != [(entry['bead'], entry['stage'], entry['commit']) for entry in commits]):
         raise Refused('lineage_mismatch')
+    return verdict
 
 
 def import_history(target, scope, approved, candidate, data, repo):
@@ -845,7 +846,7 @@ def push(repo, token, target, branch, candidate):
         raise Refused('creation_unconfirmed')
 
 
-def certify_pr(token, target, branch, result, number, *, existing=False):
+def certify_pr(token, target, branch, result, number, *, existing=False, pr_text=None):
     """Read PR `number` back and refuse unless it is open, unmerged and exactly this branch at this candidate.
 
     An `existing` PR must also describe this run: its title and provenance lines are the ones this run would write.
@@ -865,8 +866,11 @@ def certify_pr(token, target, branch, result, number, *, existing=False):
             or head['repo']['id'] != target.fork_id or head['ref'] != branch or head['sha'] != result['candidate']):
         raise Refused('pr_mismatch')
     if existing:
-        title, body = pull_request(target, result)
-        if pr['title'].strip() != title or provenance(pr['body'] or '') != provenance(body):
+        title, body = pr_text or pull_request(target, result)
+        # Stockroom supplies a complete host-written receipt, not Catalog's provenance lines.
+        actual = pr['body'] or ''
+        matches = actual.replace('\r\n', '\n') == body if pr_text else provenance(actual) == provenance(body)
+        if pr['title'].strip() != title or not matches:
             raise Refused('provenance_mismatch')
     result.update(state='open_pr', url=f'https://github.com/{upstream}/pull/{number}')
 
@@ -879,7 +883,7 @@ def earlier_pulls(token, target, branch):
     return pulls
 
 
-def report_earlier_run(token, target, branch, result, pulls):
+def report_earlier_run(token, target, branch, result, pulls, *, pr_text=None):
     """An earlier run of this batch created `branch`. Certify its one PR, or refuse.
 
     This pushes nothing, opens nothing and changes nothing: one batch gets at most one branch and one PR.
@@ -891,10 +895,10 @@ def report_earlier_run(token, target, branch, result, pulls):
         raise Refused('branch_exists')  # The earlier run opened no PR that GitHub lists. The owner reconciles.
     if len(pulls) != 1:
         raise Refused('pr_mismatch')
-    certify_pr(token, target, branch, result, pulls[0]['number'], existing=True)
+    certify_pr(token, target, branch, result, pulls[0]['number'], existing=True, pr_text=pr_text)
 
 
-def publish(target, repo, result):
+def publish(target, repo, result, *, pr_text=None):
     upstream, fork, base = target.upstream, target.fork, target.base
     token = publisher_token()
     verify_actor(api(token, '/user'))
@@ -920,7 +924,7 @@ def publish(target, repo, result):
         pulls = earlier_pulls(token, target, branch)
     verify_actor(api(token, '/user'))
     if exists:
-        report_earlier_run(token, target, branch, result, pulls)
+        report_earlier_run(token, target, branch, result, pulls, pr_text=pr_text)
         return
     if pulls:
         raise Refused('already_published')  # Its branch was removed since. The owner reconciles.
@@ -932,7 +936,7 @@ def publish(target, repo, result):
     if target.batch:
         # Again: the PR must not open on a branch that could since be moved.
         verify_ruleset(token, target, branch)
-    title, body = pull_request(target, result)
+    title, body = pr_text or pull_request(target, result)
     result['state'] = 'pr_unconfirmed'
     created = api(token, f'/repos/{upstream}/pulls', {
         'head': f'{ACTOR}:{branch}', 'base': 'main', 'maintainer_can_modify': False, 'title': title, 'body': body,
