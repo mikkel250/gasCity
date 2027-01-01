@@ -13,18 +13,18 @@ On December 6, 2026, the workspace contained the setup brief but no Git repo, ci
 
 ## Current factory
 
-On the `desktop-linux` Docker context, project `gascity-factory-auto-v4` runs service `city` with the batch image and [`auto-pilot-v1`](profiles/auto-pilot-v1.json) on a normal Compose network. It was installed on December 31, 2026 on fresh volumes, with the Cursor login copied volume to volume from `gascity-factory-auto-v3`. A single-bead `help` pilot, `run-oBcnEKMk`, and then one live batch, `run-RBAguapA`, passed on it ([record](docs/evidence/2026-12-31-auto-v4-install.md)).
+On the `desktop-linux` Docker context, project `gascity-factory-auto-v5` runs service `city` with the batch image and [`auto-pilot-v1`](profiles/auto-pilot-v1.json) on a normal Compose network. It was installed on January 1, 2027 on fresh volumes, with the Cursor login copied volume to volume from `gascity-factory-auto-v4`. A single-bead `help` pilot, `run-BUBfqXeO`, and then one live batch, `run-g7VHDGkY`, passed on it ([record](docs/evidence/2027-01-01-auto-v5-install.md)).
 
 Both worker roles and the planner ask for `auto`: Cursor picks the model for each call, so results name no model. Don't pool them with those of another profile ([Auto batch image](PILOT_RUNBOOK.md#auto-batch-image)). Auto is third in the [model order](AGENTS.md#model-runs-and-dispatch); both Cursor pools read 100% for these runs.
 
-Compose defaults to the local image ID `sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b`. It was built from commit `9e81116` on the pinned Option C image. On the factory host it is tagged `gascity-factory-batch:auto-pilot-v1-auto-v4`. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
+Compose defaults to the local image ID `sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967`. It was built from commit `7965bf6` on the pinned Option C image. On the factory host it is tagged `gascity-factory-batch:auto-pilot-v1-auto-v5`. Compose never pulls or builds the live image. `GASCITY_FACTORY_IMAGE` is an explicit override for a separately qualified local image. Do not use the stock build on these volumes.
 
-SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `9e81116`:
+SHA-256 of the gate files under `/opt/factory` in the running container, each equal to the source at `7965bf6`:
 
 | File | Source | SHA-256 |
 | --- | --- | --- |
 | `pilot-workflow/check` | [`infra/pilot-workflow/check`](infra/pilot-workflow/check) | `74fa7825c886da0ca94757e6b3411151c76f4dcb52d075a9448f27e47b1e75fe` |
-| `bead_judge/judge.py` | [`infra/bead_judge/judge.py`](infra/bead_judge/judge.py) | `b76bf2b455b0e912420b37962f43ef9086ad03883b2abf75404d291489c3526b` |
+| `bead_judge/judge.py` | [`infra/bead_judge/judge.py`](infra/bead_judge/judge.py) | `c853e866d6fe8da670085c2ccbf62969dc46cf5ba1d342b6011c9215335417cc` |
 | `pilot-workflow/batch-stage` | [`infra/pilot-workflow/batch-stage`](infra/pilot-workflow/batch-stage) | `4da446e1187d9c5ab864feefb072852bb3dfcacd876bb7ae4e838b67353989ef` |
 
 ### Previous factories
@@ -34,7 +34,8 @@ All are stopped, with their volumes kept. To go back to one, follow [the batch i
 | Project | Profile | Image |
 | --- | --- | --- |
 | `gascity-factory-luna-v2` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) ([record](docs/evidence/2026-12-29-phase-1b-live-batches.md)) | `sha256:a9859aa2cf339228447751600602b848647d52b6e86c398a830797d07817f0bb` (`gascity-factory-batch:luna-pilot-v1`), built from `f639302`. It lacks [#121](https://github.com/mikkel250/gasCity/pull/121)'s test-author prompt and the later implementer prompt. For new Luna runs, build and qualify a new `--luna` image on fresh volumes |
-| `gascity-factory-auto-v3` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-30-auto-batches.md)) | `sha256:31f1bfc9c1b33d39e4044aa972587271b5a40dfc21798cb2a91ca49a458630c6` (`gascity-factory-batch:auto-pilot-v1-u4`), built from `76c9a1e`. It lacks the 1 to 4 bead formulas, `stockroom` support, the single-bead gate's own Go build cache and the fixed `PATH`, so workers can plant programs on its `PATH` ([what changed](docs/evidence/2026-12-31-auto-v4-install.md#what-auto-v3-lacks)) |
+| `gascity-factory-auto-v4` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-31-auto-v4-install.md)) | `sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b` (`gascity-factory-batch:auto-pilot-v1-auto-v4`), built from `9e81116`. A retry on it can miss the failed assertion ([#151](https://github.com/mikkel250/gasCity/pull/151)) |
+| `gascity-factory-auto-v3` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-30-auto-batches.md)) | `sha256:31f1bfc9c1b33d39e4044aa972587271b5a40dfc21798cb2a91ca49a458630c6` (`gascity-factory-batch:auto-pilot-v1-u4`), built from `76c9a1e`. It lacks the 1 to 4 bead formulas, `stockroom` support, the single-bead gate's own Go build cache and the fixed `PATH`, so workers can plant programs on its `PATH` ([what changed](docs/evidence/2026-12-31-auto-v5-install.md#what-auto-v3-lacks)) |
 | `gascity-factory-auto-v2` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-30-auto-batches.md)) | `sha256:508244620f0f6f57dac1ce5c1e520a530194d3fdd429e82dddd7977ebe005681` (`gascity-factory-batch:auto-pilot-v1-auto-v2`) |
 | `gascity-factory-luna-v1` | [`luna-pilot-v1`](profiles/luna-pilot-v1.json) | `sha256:131534231038cf3ac0e1f2fda3f6b167b569591b4e44c5b61c36bba17d673ae5`; its workers can't find `go` in a login shell |
 | `gascity-factory-auto-v1` | [`auto-pilot-v1`](profiles/auto-pilot-v1.json) ([record](docs/evidence/2026-12-29-auto-factory-install.md)) | `sha256:aaeb18730c8aa2a1b5e950177ccee495780c0b0ff784a34b6f6259c0068416b0` (`gascity-factory-batch:auto-pilot-v1`) |
@@ -49,12 +50,12 @@ Export from the factory host. `docker save` does not include live volumes or Cur
 ```sh
 (
   set -eu
-  recorded=sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b
+  recorded=sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967
   unset GASCITY_FACTORY_IMAGE COMPOSE_FILE
   image=$(docker compose --env-file /dev/null -f compose.yaml config --images)
   test "$image" = "$recorded" || { echo "compose.yaml does not pin $recorded" >&2; exit 1; }
-  docker image tag "$recorded" gascity-factory-batch:auto-pilot-v1-auto-v4
-  docker image save -o gascity-auto-image.tar gascity-factory-batch:auto-pilot-v1-auto-v4
+  docker image tag "$recorded" gascity-factory-batch:auto-pilot-v1-auto-v5
+  docker image save -o gascity-auto-image.tar gascity-factory-batch:auto-pilot-v1-auto-v5
 )
 ```
 
@@ -63,12 +64,12 @@ Transfer the archive privately to the new Linux ARM64 Docker host. From the chec
 ```sh
 (
   set -eu
-  recorded=sha256:cd4bd23f7e4773dea1e8dd5f57ec112d82d20e66eaa525dff8fbf2986085179b
+  recorded=sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967
   unset GASCITY_FACTORY_IMAGE COMPOSE_FILE
   image=$(docker compose --env-file /dev/null -f compose.yaml config --images)
   test "$image" = "$recorded" || { echo "compose.yaml does not pin $recorded" >&2; exit 1; }
   docker image load -i gascity-auto-image.tar
-  loaded=$(docker image inspect --format '{{.Id}}' gascity-factory-batch:auto-pilot-v1-auto-v4)
+  loaded=$(docker image inspect --format '{{.Id}}' gascity-factory-batch:auto-pilot-v1-auto-v5)
   test "$loaded" = "$recorded" || { echo "loaded image is $loaded, not $recorded" >&2; exit 1; }
 )
 ```

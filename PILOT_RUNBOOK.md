@@ -1,6 +1,6 @@
 # Catalog CLI pilot workflows
 
-**Live factory:** On the Docker context in the [current factory record](FACTORY_SETUP.md#current-factory), plain `docker compose` from the repo root defaults to `gascity-factory-auto-v4` and its qualified local image, which runs [`auto-pilot-v1`](#auto-batch-image). Clear any rehearsal overrides (`COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `GASCITY_FACTORY_IMAGE`) before running the live examples. Agents may launch within the included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
+**Live factory:** On the Docker context in the [current factory record](FACTORY_SETUP.md#current-factory), plain `docker compose` from the repo root defaults to `gascity-factory-auto-v5` and its qualified local image, which runs [`auto-pilot-v1`](#auto-batch-image). Clear any rehearsal overrides (`COMPOSE_FILE`, `COMPOSE_PROJECT_NAME`, and `GASCITY_FACTORY_IMAGE`) before running the live examples. Agents may launch within the included Cursor allowance (`AGENTS.md`). The original guarded install and its rollback instructions are historical.
 
 The original pilot task is to accept surrounding whitespace on an otherwise valid catalog code: ` AB-123 ` should print `AB-123`; malformed codes, lowercase, and internal whitespace should still be rejected. Task implementations stay on run-specific branches. Nothing is pushed, merged, or published.
 
@@ -277,7 +277,7 @@ Not done yet: everything here has run only offline with a fake token. Don't run 
 
 **When to use it:** [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` sets the order of models. On December 29, 2026 Cursor's own pool reached 100% in the middle of a batch. Auto then drew on the separate third-party pool, which rose from 84.5% to 92.2% over four worker launches.
 
-**This is the [current factory's](FACTORY_SETUP.md#current-factory) image**, on `gascity-factory-auto-v4`. A live single-bead pilot and one live batch passed on it on December 31, 2026 ([evidence](docs/evidence/2026-12-31-auto-v4-install.md)). Older builds of this image are on `gascity-factory-auto-v1`, `-v2` and `-v3`, all [previous factories](FACTORY_SETUP.md#previous-factories). [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
+**This is the [current factory's](FACTORY_SETUP.md#current-factory) image**, on `gascity-factory-auto-v5`. A live single-bead pilot and one live batch passed on it on January 1, 2027 ([evidence](docs/evidence/2027-01-01-auto-v5-install.md)). Older builds of this image are on `gascity-factory-auto-v1`, `-v2`, `-v3` and `-v4`, all [previous factories](FACTORY_SETUP.md#previous-factories). [`auto-pilot-v1`](profiles/auto-pilot-v1.json) is `composer-pilot-v2` with the model `auto` for both worker roles and the planner: Cursor picks the model for each call. The owner approved it for test and development runs, such as when the Composer pool is used up. It uses the same included Cursor allowance, CLI, login and `cursor-guard`. Never change the profile inside a run or batch.
 
 **Results name no model.** A run records `requested_model: auto`, which says nothing about which model did the work, and different calls in one run may use different models. Don't pool Auto results with Composer or Haiku results, and don't cite them as evidence about any model.
 
@@ -292,7 +292,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     --python-dependencies /tmp/lane-b-deps --profile auto-pilot-v1 installed-single installed-planted
 ```
 
-Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated. The current factory's image is tagged `gascity-factory-batch:auto-pilot-v1-auto-v4`; `gascity-factory-batch:auto-pilot-v1` still names `auto-v1`'s. Build under a candidate tag, and don't move the tag of a kept factory's image.
+Install it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/auto-pilot-v1.json`. A city that a Composer image created is not migrated. The current factory's image is tagged `gascity-factory-batch:auto-pilot-v1-auto-v5`; `gascity-factory-batch:auto-pilot-v1` still names `auto-v1`'s. Build under a candidate tag, and don't move the tag of a kept factory's image.
 
 [Plan a batch](#plan-a-batch) on this image asks for `auto`, because the runner takes the model from the image's active profile. `planner-run.json` records `requested_model: auto` and whatever name the CLI reported.
 

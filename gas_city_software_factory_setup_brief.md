@@ -41,7 +41,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 *Full verification history and commands: `FACTORY_SETUP.md` and `PILOT_RUNBOOK.md`.*
 
 ### 2.1 Verified environment & live city
-- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory-auto-v4`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
+- **Runtime:** `first-factory` in Docker Compose (`compose.yaml`, project `gascity-factory-auto-v5`) on Linux ARM64. Gas City **1.5.1**, Beads **1.3.2**, Dolt **2.6.0**, Go **1.27.3**, Cursor CLI **2026.11.11-043ef28**.
 - **Pilot rig:** Dependency-free Go CLI (`pilot/`, rig `pilot`, prefix `plt`, branch `main`), local-only, no Git remote or publishing credentials.
 - **Live config notes:** `city.toml` sets `max_active_sessions = 2` (1 deterministic Formula v2 control dispatcher + 1 sequential model seat), `base = "builtin:cursor"`, `command = "/opt/factory/pilot-workflow/cursor-guard"`, `option_defaults = { model = "auto" }` (the current factory's image seed is the [Auto city](infra/pilot-profile/v2/auto/city.toml)), and `orders.skip = ["mol-dog-stale-db"]`. Observed on the earlier Composer install, not rechecked on the current factory: its live `city.toml` also carried `ready_delay_ms = 0` and `[[rigs]]`, stock `dog` and `cursor` pack agents remained in resolved config, and no active or sleeping sessions remained at the suspended install.
 - **Billing (Dec 6, external dashboard — not inspectable in container):** on-demand usage off; pre-smoke snapshot 0% first-party, 7% third-party.
@@ -79,7 +79,7 @@ This charter changes rarely. Live operational history lives in `FACTORY_SETUP.md
 - The Phase 2 reviewer has an offline runner and has never run on a real model. Replay of one step works offline and has not run live. Behavior when quota runs out mid-session is unobserved. The Phase 1b items are built ([results](#13-phases-and-exit-gates)).
 
 ### 2.6 Next action
-Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). The [current factory](FACTORY_SETUP.md) runs the batch image with `auto-pilot-v1`, installed on December 31, 2026. Phase 1b [closed](#13-phases-and-exit-gates) on December 30, 2026: a live batch passed every gate and the held-out oracle and ended at an open Catalog PR ([evidence](docs/evidence/2026-12-29-phase-1b-live-batches.md)). Phase 2 is next (§13). [Parallel work lanes](docs/plans/parallel-lanes.md) lists which ones can run at the same time and which must stay serial.
+Phase 1a closed on `gascity-factory-clean-v1` after the verified live `help` run `run-w91FG31z` (`ff-cq3`). The [current factory](FACTORY_SETUP.md) runs the batch image with `auto-pilot-v1`, installed on January 1, 2027. Phase 1b [closed](#13-phases-and-exit-gates) on December 30, 2026: a live batch passed every gate and the held-out oracle and ended at an open Catalog PR ([evidence](docs/evidence/2026-12-29-phase-1b-live-batches.md)). Phase 2 is next (§13). [Parallel work lanes](docs/plans/parallel-lanes.md) lists which ones can run at the same time and which must stay serial.
 
 ## 3. Goal, constraints, launch scope
 

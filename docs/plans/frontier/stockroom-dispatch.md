@@ -226,7 +226,7 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 
 **Then, before E0 starts:**
 
-1. **Done on January 1, 2027.** Rehearse D7 and D8 without a model, D8 for its four beads. Both pass from the approval to the oracle (23 of 23 and 37 of 37 cases) on the current factory's image, `gascity-factory-batch:auto-pilot-v1-auto-v4` ([cases](../../../infra/tests/catalog-batch/README.md#a-stockroom-task-from-its-approval-to-the-oracle)).
+1. **Done on January 1, 2027.** Rehearse D7 and D8 without a model, D8 for its four beads. Both pass from the approval to the oracle (23 of 23 and 37 of 37 cases) on `auto-v4`'s image, `gascity-factory-batch:auto-pilot-v1-auto-v4` ([cases](../../../infra/tests/catalog-batch/README.md#a-stockroom-task-from-its-approval-to-the-oracle)).
    - **Gates:** in D8 the third bead's first implementation passed its own test and broke the second bead's. The gate refused it (`green:test:TestCommitBlock`), and the second attempt passed.
    - **Packs:** each of the 15 launches got a pack rendered from its own parent commit. Later beads saw the declarations that earlier ones had really made, D7's `Totals` with its real field beside the planned `struct{}` included. No excerpt had to be left out; the largest pack was 23 KB of 32.
    - **Time:** the slowest whole prepare took 8.3 s, 7.0 s of it for the pack. No launch had to wait for a claim. The workflows took 6 and 10 minutes.
