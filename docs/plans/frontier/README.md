@@ -10,6 +10,7 @@ December 22, 2026. Four designs take the factory from its current state to Phase
 | [phase-2-design.md](phase-2-design.md) | Benchmark, experiments, reviewer, planner. Prompts P1 to P9 | Plan schema and Phase 2 |
 | [worker-test-strength.md](worker-test-strength.md) | Why worker tests miss faults, and units U1 to U4 | Rules for choosing test cases |
 | [stockroom-dispatch.md](stockroom-dispatch.md) | Running `stockroom` tasks through the factory. Units S1 to S8 | Units S1 to S8 |
+| [review-fix-round.md](review-fix-round.md) | One review-to-fix round per candidate (P8). Units R1 to R5, and what E3's wiring must meet | Units R1 to R5, and how a fix run starts |
 
 This file wins on order, dependencies and merge class. The [Haiku contingency plan](../2026-12-25-haiku-contingency.md) adds side work H1 to H6 and the restart script. The temporary host-merge exception ended with Phase 1b acceptance on December 30, 2026, so "Owner" merge class means the owner again.
 
