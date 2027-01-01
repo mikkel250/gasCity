@@ -141,8 +141,8 @@ def claude_quota(image):
     used = week.get('utilization') if isinstance(week, dict) else None
     if type(used) not in (float, int) or not 0 <= used <= 1:
         raise NoResult('Claude weekly usage is missing or unreadable')
-    if used >= 0.75:
-        raise Stop('Claude weekly usage is at or above 75%')
+    if used >= 0.85:
+        raise Stop('Claude weekly usage is at or above 85%')
 
 
 def subscription(run, city=None):

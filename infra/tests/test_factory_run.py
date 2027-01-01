@@ -149,7 +149,7 @@ def fake_command():
         event('quota')
         paid = mode == 'paid' or (mode == 'paid-launch' and running.exists())
         high = mode == 'weekly' or (mode == 'weekly-launch' and running.exists())
-        stdout.write_bytes(claude_stream('OK', paid=paid, used=0.75 if high else 0.749, is_error=mode == 'error'))
+        stdout.write_bytes(claude_stream('OK', paid=paid, used=0.85 if high else 0.849, is_error=mode == 'error'))
         return 0
 
     def tool(argv, **kwargs):
@@ -387,8 +387,8 @@ class FactoryRunTests(unittest.TestCase):
         self.assertTrue(all(t['profile'] == 'auto-pilot-v1' for t in self.tries))
 
     def test_haiku_refuses_overage_weekly_limit_and_provider_errors(self):
-        for mode, reason in [('paid', 'overage'), ('paid-launch', 'overage'), ('weekly', '75%'),
-                             ('weekly-launch', '75%'), ('error', 'provider_error')]:
+        for mode, reason in [('paid', 'overage'), ('paid-launch', 'overage'), ('weekly', '85%'),
+                             ('weekly-launch', '85%'), ('error', 'provider_error')]:
             with self.subTest(mode=mode):
                 self.haiku()
                 self.assertIn(reason, self.command(mode, status=1))

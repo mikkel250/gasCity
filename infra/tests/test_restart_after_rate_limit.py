@@ -504,7 +504,7 @@ class RestartAfterRateLimitTest(unittest.TestCase):
                 incident = self.marker(**marker)
                 self.claude(five=(1.0, NOW + 2 * HOUR), exit_code=1)
                 self.run_pass(NOW, 'claude')
-                self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.74, NOW + 100 * HOUR))
+                self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.84, NOW + 100 * HOUR))
                 self.run_pass(NOW + 2 * HOUR + 60, 'claude')
                 self.assertEqual(self.stage(incident), 'resumed')
                 self.assertFalse(self.suspended())
@@ -576,9 +576,9 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         incident = self.marker(cli='claude')
         self.claude(five=(1.0, NOW + 2 * HOUR))
         self.run_pass(NOW, 'claude')
-        self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.75, NOW + 100 * HOUR))
+        self.claude(five=(0.01, NOW + 7 * HOUR), week=(0.85, NOW + 100 * HOUR))
         self.run_pass(NOW + 2 * HOUR + 60, 'claude')
-        self.assert_owner(incident, 'Claude weekly usage is 75%')
+        self.assert_owner(incident, 'Claude weekly usage is 85%')
 
     def test_claude_call_is_made_only_after_a_stop_and_at_the_reset_time(self):
         def model_calls():

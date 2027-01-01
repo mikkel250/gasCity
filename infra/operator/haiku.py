@@ -5,7 +5,7 @@ import selectors
 import subprocess
 import time
 
-IMAGE = None  # Set to the qualified haiku-pilot-v1 batch image ID (sha256:...).
+IMAGE = 'sha256:0a6059a841b70c919a35aba3a49d87fa629f7e89b2f28e81062c17e53ba1e6a6'  # haiku-pilot-v1, canaries passed January 1, 2027
 TOKEN = 'CLAUDE_CODE_OAUTH_TOKEN'
 SERVICE = 'gascity-factory-claude'
 

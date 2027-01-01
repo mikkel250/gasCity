@@ -94,7 +94,7 @@ RELOAD_TIMEOUT_SECONDS = 60
 # How long `cursor-guard status` may go unanswered before the owner is told.
 GUARD_SILENCE_SECONDS = 15 * 60
 # Switching rule 6: Haiku dispatch pauses at this share of the Claude week.
-CLAUDE_WEEKLY_PAUSE_PERCENT = 75
+CLAUDE_WEEKLY_PAUSE_PERCENT = 85
 # Guard hold classes a provider limit can produce: the CLI exited, or it hung until the deadline.
 RATE_LIMIT_CLASSES = ('cli_exit_failure', 'worker_wall_time_exceeded')
 # What a resume without a finished gc reload costs.
