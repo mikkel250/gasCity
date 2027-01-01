@@ -493,7 +493,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(self.review_calls()), 2)
 
     def test_replay_only_replaces_an_unanswered_call(self):
+        other = json.dumps({**INIT, 'model': 'Wrong'})
+        mixed = answered()
+        mixed['lines'].insert(0, other + '\r{}')
+        ambiguous = answered()
+        ambiguous['lines'][0] = '{"model": "Wrong",' + ambiguous['lines'][0][1:]
         for reason, fake, stop in [('cli_exit', dict(answered(), exit=1), False),
+                                   ('model_mismatch', mixed, True), ('cli_error', ambiguous, True),
                                    ('provider_error', dict(answered(), stderr=QUOTA), True),
                                    ('model_mismatch', step(json.dumps(fixture.answer()), model='Wrong'), True),
                                    ('model_missing', step(json.dumps(fixture.answer()), model=None), False)]:
@@ -714,6 +720,27 @@ class RunnerTests(unittest.TestCase):
         container = removal.call_args.args[0][-1]
         self.assertRegex(container, r'^gascity-review-[0-9a-f]{32}$')
         self.assertEqual(record['detail'], container)
+
+    def test_complete_stream_without_confirmed_removal_is_not_a_result(self):
+        (self.fake / 'scenario.json').write_text(json.dumps([answered(), answered(fixture.finding())]))
+        run = subprocess.run
+
+        def fail_model_removal(command, **options):
+            if command[:3] == ['docker', 'rm', '-f'] and self.review_calls():
+                start = json.loads((self.output / 'call-1.start.json').read_bytes())
+                self.assertEqual(start['container'], command[-1])
+                prompt = (self.fake / 'prompt-1.txt').read_bytes()
+                self.assertEqual(start['prompt_sha256'], hashlib.sha256(prompt).hexdigest())
+                self.assertFalse((self.output / 'call-1.end.json').exists())
+                return subprocess.CompletedProcess(command, 1, stderr=b'could not remove')
+            return run(command, **options)
+
+        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(subprocess, 'run', fail_model_removal):
+            status, summary = self.run_main()
+        self.assertEqual((status, summary['reason']), (4, 'cleanup_failed'))
+        self.assertFalse((self.output / 'call-1.end.json').exists())
+        self.assertEqual(self.replay(self.output)['verdict'], 'request_changes')
+        self.assertEqual(len(self.review_calls()), 2)
 
     def test_interrupt_is_a_failure_that_stops(self):
         (self.fake / 'scenario.json').write_text(json.dumps([{'lines': [json.dumps(INIT)], 'sleep': 60}]))

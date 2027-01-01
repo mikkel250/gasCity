@@ -209,8 +209,15 @@ class FixPlannerTests(unittest.TestCase):
         finding, = json.loads(prompt.split('\nFINDINGS (JSON data)\n')[1])
         self.assertEqual((finding['id'], finding['title']), (rules.F1, PLANTED))
         self.assertEqual(finding.keys(), fixture.finding().keys())
-        self.assertEqual(command, runner.container_command(command[3], fake.IMAGE, 'none',
-                         [*runner.cli_arguments(runner.LUNA_MODEL), prompt], self.staging, 'test-home'))
+        self.assertEqual(command, [
+            *fake.create_options(command[3], 'none'),
+            '--mount', f'type=bind,src={self.staging}/checkout,dst=/planner/checkout,readonly',
+            '--mount', f'type=bind,src={self.staging}/spec.md,dst=/planner/spec.md,readonly',
+            '--mount', f'type=bind,src={self.staging}/plan-schema.json,dst=/planner/plan-schema.json,readonly',
+            '--mount', 'type=volume,src=test-home,volume-subpath=.config/cursor/auth.json,'
+                       'dst=/home/factory/.config/cursor/auth.json,readonly,volume-nocopy',
+            '--workdir', '/planner/checkout', fake.IMAGE, *runner.cli_arguments(runner.LUNA_MODEL), prompt,
+        ])
         self.assertEqual(self.record['profile'], self.profile)
         self.assertEqual(self.record['attempts'][0]['reported_model'], 'GPT-6 Luna 272K Medium')
 
@@ -243,7 +250,10 @@ class FixPlannerTests(unittest.TestCase):
 
     def test_each_unanswered_call_requires_a_repeat_and_never_uses_its_answer(self):
         data, _, _ = step(ready())
+        ambiguous = data.replace(b'"model":', b'"model": "other", "model":')
         for reason, fake_call in [('cli_failed', (data, b'', 1)), ('provider_error', (data, b'quota', 0)),
+                                  ('cli_error', (ambiguous, b'', 0)),
+                                  ('provider_error', (ambiguous, b'quota', None)),
                                   ('provider_error', (data, b'HTTP 429', None)),
                                   ('provider_error', (fake.stream('usage limit reached'), b'', None)),
                                   ('model_mismatch', (step(ready(), model='other')[0], b'', None)),

@@ -78,6 +78,7 @@ A failed review has `verdict: null` and no `findings` or `coverage`. A failed or
 | `infra_error` | 3 | A host file or process error; a call may already have been made (see `attempts`) |
 | `provider_error` | 4 | Quota, rate limit, billing or model unavailable |
 | `model_mismatch` | 4 | Any `system`/`init` event reports a model other than `--reported-model` |
+| `cli_error` with `stop: true` | 4 | A duplicate JSON key in a CLI event makes the stream ambiguous |
 | `cleanup_failed` | 4 | A container may still be running; `detail` names it |
 | `interrupted` | 4 | The runner received a stop signal; any failed container cleanup is reported as `cleanup_failed` instead |
 

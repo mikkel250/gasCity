@@ -155,12 +155,22 @@ def cli_version(args, scratch, output):
 
 
 def read_stream(data):
-    """The stream's events, and the lines that are not events."""
+    """Read all events and diagnostic lines before deciding whether the call is usable."""
+    ambiguous = False
+
+    def fields(pairs):
+        # A duplicate key could hide another model. Finish collecting provider
+        # diagnostics, but never trust this stream as a response.
+        nonlocal ambiguous
+        obj = dict(pairs)
+        ambiguous |= len(obj) != len(pairs)
+        return obj
+
     events, other = [], []
-    with io.StringIO(data.decode('utf-8', 'replace')) as stream:
+    with io.StringIO(data.decode('utf-8', 'replace'), newline=None) as stream:
         for line in stream:
             try:
-                event = json.loads(line)
+                event = json.loads(line, object_pairs_hook=fields)
             except (ValueError, RecursionError):
                 event = None
             if isinstance(event, dict):
@@ -171,7 +181,7 @@ def read_stream(data):
                     events.append({'type': match[1]})
             else:
                 other.append(line)
-    return events, other
+    return events, other, ambiguous
 
 
 def event_complaint(event, result):
@@ -200,7 +210,7 @@ def token_counts(usage):
 
 def check_provider(data, errors, status, answer_like, entry, count_tokens):
     """A provider stop takes precedence even over a timeout or nonzero exit."""
-    events, other = read_stream(data)
+    events, other, ambiguous = read_stream(data)
     result = next((event for event in reversed(events) if event.get('type') == 'result'), {})
     entry['tokens'] = count_tokens(result.get('usage'))
     text = result.get('result')
@@ -211,6 +221,8 @@ def check_provider(data, errors, status, answer_like, entry, count_tokens):
         complaints.append(text)
     if any(PROVIDER_ERROR.search(complaint) for complaint in complaints):
         raise Failed('provider_error', stop=True)
+    if ambiguous:
+        raise Failed('cli_error', stop=True, detail='duplicate JSON key in CLI stream')
     return events, result, failed
 
 
