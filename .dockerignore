@@ -3,6 +3,9 @@
 !infra/Dockerfile
 !infra/install-tools.sh
 !infra/start-city.sh
+!infra/pilot-profile/
+!infra/pilot-profile/v2/
+!infra/pilot-profile/v2/gc-cursor-hooks.json
 !infra/start-worker-guard-city.sh
 !infra/worker-guard.sha256
 !infra/experimental/

@@ -66,6 +66,10 @@ put() {
 }
 # The image starts with this script, which copies the pilot's .gitignore; the pinned image predates both.
 put 0644 . infra/start-city.sh
+# An older source commit may predate the Cursor hook seed.
+if [[ -z $claude_image && -f $v2/gc-cursor-hooks.json ]]; then
+    put 0644 . "$v2/gc-cursor-hooks.json"
+fi
 put 0644 pilot pilot/.gitignore
 put 0755 pilot-workflow infra/experimental/cursor-guard infra/pilot-workflow/{batch-stage,check} "$v2"/{pilot-run,pilot-batch}
 put 0644 pilot-workflow infra/pilot-workflow/flat-test.go "$v2"/{verification.sh,validate-profile.py}
