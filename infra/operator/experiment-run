@@ -8,12 +8,14 @@
 
 After a run's launch-intent marker, anything that is not clean pauses that run for a person:
 
-    settle STATE --end END --reason TEXT [--cause CAUSE]    cancel STATE --reason TEXT
+    settle STATE --end END --reason TEXT [--cause CAUSE] [--outage-started-at UTC] [--retry-collect TEXT]
+    cancel STATE --reason TEXT
     clear-audit STATE --reason TEXT                          reconcile STATE --reason TEXT
+        These finish the paused run and may continue dispatch through the block.
     stop STATE --reason provider|quota --evidence TEXT
 
-Also: status, report, measure and template. A rehearsal has no registration, no ledger and no quota; it writes no
-ledger event, and its runs can't be recorded.
+Also: status, report, measure and template. A rehearsal only reports quota readings; it has no registration
+or ledger, and its runs can't be recorded.
 
 Exit status: 0 done, 2 refused (nothing about a launched run changed; fix it and repeat), 4 paused for a person,
 5 waiting for `attest`.
@@ -534,12 +536,19 @@ class Loop:
         host = self.verified_host(record)
         pending = record.get('frozen_operation')
         require(pending in (None, [operation, host]), 'frozen inputs changed during an unfinished benchmark operation')
-        if operation == 'collect' and pending is None:
-            require(not (self.run_directory(record) / 'receipt.json').exists(),
-                    'the existing collection was not started with frozen inputs')
+        receipt = self.run_directory(record) / 'receipt.json' if operation == 'collect' else None
+        if receipt is not None:
+            require(not receipt.exists(), 'an unbound collection receipt already exists; investigate it before proceeding')
         if pending is None:
             self.keep(record, frozen_operation=[operation, host])
-        answer = self.benchmark(*args, **kwargs)
+        try:
+            answer = self.benchmark(*args, **kwargs)
+        except Refuse:
+            if receipt is not None and not receipt.exists():
+                require(host == self.verified_host(record), 'frozen inputs changed during the benchmark operation')
+                record.pop('frozen_operation')
+                self.keep(record)  # A verified refusal with no receipt can be retried under a new stamp.
+            raise
         require(host == self.verified_host(record), 'frozen inputs changed during the benchmark operation')
         record.pop('frozen_operation')  # The caller commits this together with its result, never before.
         return answer, host[0]
@@ -711,7 +720,7 @@ class Loop:
                     return
                 before = self.now()
                 self.docker.inside(container, 'pilot-run', 'wait', record['run'], '--timeout', '10m',
-                                   what='pilot-run wait', ok=(), seconds=900)
+                                   what='pilot-run wait', ok=(0, 1, 2), seconds=900)
                 if self.now() - before < 5:
                     self.sleep(10)
         except (Exception, KeyboardInterrupt) as exc:
@@ -788,9 +797,10 @@ class Loop:
         except Exception as exc:  # Whatever it is, a launched run that meets it waits for a person.
             self.pause(record, str(exc) if isinstance(exc, Refuse) else repr(exc))
 
-    def collect(self, record, end, reason=None):
+    def collect(self, record, end, reason=None, retry=None):
         (_, answer, _), host = self.frozen_benchmark(record, 'collect', 'collect', record['run'], '--end', end,
-                                                     *(['--reason', reason] if reason else []))
+                                                     *(['--reason', reason] if reason else []),
+                                                     *(['--retry', retry] if retry else []))
         require(answer and answer['end'] == end and answer['run'] == record['run'], 'collect answered for another run')
         self.keep(record, collected=end, receipt_sha256=answer['receipt_sha256'], collect_host_sha256=host)
 
@@ -1032,8 +1042,22 @@ class Loop:
             require(action['event'] == 'run', f'a person decides on {action["event"]}')
             record = self.record_for(action['number'], action['retry'], action['unit'], action['block'])
             require(not record.get('done'), f'{record["key"]} is done, and the ledger asks for it again')
-            reading = self.check_quota(action, report['quota_used']) if self.registered else None
+            if self.registered:
+                reading = self.check_quota(action, report['quota_used'])
+            else:
+                self.rehearsal_quota()
+                reading = None
             self.run_slot(record, reading)
+
+    def rehearsal_quota(self):
+        try:
+            now = self.now()
+            reading = quota_reading(self.config, now)
+            age = int(now - moment(reading['captured_at']))
+            say(f'rehearsal quota: own {reading["own"]["usedPercent"]}%, '
+                f'third-party {reading["third_party"]["usedPercent"]}%, {age} seconds old')
+        except (Refuse, ValueError, TypeError, KeyError) as exc:
+            say(f'rehearsal quota unavailable: {exc}')
 
     def attest(self, idle):
         action = self.analyze()['next']
@@ -1086,10 +1110,10 @@ class Loop:
         require(record is not None, 'no launched run is open')
         return record
 
-    def note(self, record, what, reason):
+    def note(self, record, what, reason, **details):
         require(reason.strip(), 'write the reason')
-        notes = record.get('notes', []) + [{'what': what, 'reason': reason.strip(), 'at': utc(self.now())}]
-        self.keep(record, notes=notes)
+        notes = record.get('notes', []) + [{'what': what, 'reason': reason.strip(), 'at': utc(self.now()), **details}]
+        self.keep(record, notes=notes, **details)
 
     def oracle_infra(self, record):
         require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
@@ -1097,18 +1121,45 @@ class Loop:
                 'there is no infra receipt of an oracle for this run')
         return record['oracle_infra_sha256']
 
-    def require_no_gate_end(self, record):
-        """Do not turn decided gates into a free retry. Missing controller/Docker evidence can still be infra."""
+    def settlement_workflow(self, record):
         try:
             root = self.root_of(record)
             container = self.docker.city(record['project'])
-            if not container or self.workflow(container, root)['status'] != 'closed':
-                return
+            workflow = self.workflow(container, root) if container else None
+            if workflow is None:
+                return None, None, None
+            started = moment(workflow['created_at'])
+            ended = moment(workflow['closed_at']) if workflow['status'] == 'closed' else None
+            return container, started, ended
+        except (Pause, Refuse, ValueError, KeyError, TypeError, OSError):
+            return None, None, None
+
+    def outage_statement(self, record, at):
+        require(re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z', at),
+                'give a UTC timestamp ending in Z for the outage start')
+        started = moment(at)
+        require(started <= self.now(), 'the outage start is in the future')
+        _, created, closed = self.settlement_workflow(record)
+        require(started >= (created if created is not None else moment(record['launch_intent'])),
+                'the outage start predates the workflow or launch intent')
+        require(closed is None or started < closed, 'the workflow already closed before or at the outage')
+        statement = {'at': utc(started), 'closure_checked': created is not None}
+        require(record.get('operator_outage', statement)['at'] == statement['at'],
+                'repeat settle with the original outage start time')
+        return statement
+
+    def require_no_gate_end(self, record):
+        """Do not turn decided gates or a timeout into a free retry without evidence of a preceding outage."""
+        container, started, ended = self.settlement_workflow(record)
+        if ended is None:
+            return
+        require(ended - started <= WALL_LIMIT, 'the workflow already closed late; settle it as timeout')
+        try:
             approval = load(self.run_directory(record) / 'approval.json')
             raw = self.docker.inside(container, 'timeout', '20', 'cat', '--', f'{RUNS}/{record["run"]}/ledger.jsonl',
                                      what='reading the run ledger')[1]
             verdicts = [row for row in read_run_ledger(raw, approval) if row['type'] == 'verdict']
-        except (Pause, Refuse, ValueError, KeyError, TypeError, OSError):
+        except (Refuse, ValueError, KeyError, TypeError, OSError):
             return
         passed = {(row['bead'], row['stage']) for row in verdicts if row['class'] == 'pass'}
         expected = {(bead, stage) for bead in approval['task']['beads'] for stage in ('red', 'green')}
@@ -1120,19 +1171,30 @@ class Loop:
             capped = last['iteration'] == approval['max_attempts'] and last['class'] != 'pass' and not step_lost
             require(not capped, 'the gates already failed this run; settle the quality end')
 
-    def settle(self, end, reason, cause):
+    def settle(self, end, reason, cause, outage_started_at=None, retry_collect=None):
         record = self.paused_run()
         require(reason.strip(), 'write the reason')
         require((end == 'infra') == bool(cause), 'infra, and only infra, takes --cause')
+        require(outage_started_at is None or end == 'infra' and cause == 'docker',
+                '--outage-started-at is only for infra with cause docker')
+        if retry_collect is not None:
+            require(end == 'gates_passed' and not record.get('collected'),
+                    '--retry-collect is only with gates_passed before a receipt was collected')
+            require(retry_collect.strip(), '--retry-collect needs a nonblank reason')
+        if end == 'infra':
+            require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
         if cause == 'oracle':
             self.oracle_infra(record)
         else:
             require(record.get('collected') in (None, end), f'the run was collected as {record.get("collected")}')
-        if end == 'infra':
-            require(not record.get('scored'), 'a scored run cannot be settled as infrastructure')
-            if cause != 'oracle' and not record.get('collected'):
-                self.require_no_gate_end(record)
-        self.note(record, f'settle {end}', reason)
+        details = {}
+        if outage_started_at is not None:
+            details['operator_outage'] = self.outage_statement(record, outage_started_at)
+        elif end == 'infra' and cause != 'oracle' and not record.get('collected'):
+            self.require_no_gate_end(record)
+        if retry_collect is not None:
+            details['retry_collect'] = retry_collect.strip()
+        self.note(record, f'settle {end}', reason, **details)
         # A run that counts needs its audit: passed, or cleared by a person.
         if end not in ('infra', 'contaminated') and not (record.get('audited') or record.get('audit_cleared')):
             container = self.docker.city(record['project'])
@@ -1143,7 +1205,8 @@ class Loop:
                     'the workflow is open; cancel it or let it close, then settle')
             self.audit(record, container)
         if not record.get('collected'):
-            self.collect(record, end, reason.strip() if end in ('infra', 'contaminated') else None)
+            self.collect(record, end, reason.strip() if end in ('infra', 'contaminated') else None,
+                         retry=details.get('retry_collect'))
         if end == 'gates_passed' and not record.get('scored'):
             self.score(record)
         status = end if end in ('infra', 'contaminated') else 'ok'
@@ -1576,6 +1639,8 @@ def parser():
                      choices=['gates_passed', 'blocked', 'capped', 'timeout', 'infra', 'contaminated'])
     sub.add_argument('--reason', required=True)
     sub.add_argument('--cause', choices=['guard_latch', 'docker', 'controller', 'oracle'])
+    sub.add_argument('--outage-started-at', metavar='UTC', help='operator-observed outage start for infra/docker')
+    sub.add_argument('--retry-collect', metavar='TEXT', help='why a gates_passed collection refusal was infrastructure')
     for name in ('cancel', 'clear-audit', 'reconcile'):
         add(name).add_argument('--reason', required=True)
     sub = add('stop')
@@ -1616,7 +1681,7 @@ def dispatch(args, **clock):
         if args.command == 'attest':
             return loop.attest((args.idle or '').strip() or None)
         if args.command == 'settle':
-            return loop.settle(args.end, args.reason, args.cause)
+            return loop.settle(args.end, args.reason, args.cause, args.outage_started_at, args.retry_collect)
         if args.command in ('cancel', 'clear-audit', 'reconcile'):
             return getattr(loop, args.command.replace('-', '_'))(args.reason)
         if args.command == 'stop':

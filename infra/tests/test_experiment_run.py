@@ -256,8 +256,13 @@ elif args[0] == 'exec':
         run = mine[inner[2]]
         run['waits'] = run.get('waits', 0) + 1
         (home / 'now').write_text(str(clock() + 600))
-        if 'close_after' in state['scenario'].get(run['task'], {}) and run['waits'] == 2:
-            seconds = state['scenario'][run['task']]['close_after']
+        scenario = state['scenario'].get(run['task'], {})
+        if scenario.get('wait_failure') and run['waits'] == 1:
+            save()
+            print('workflow read failed', file=sys.stderr)
+            sys.exit(3)
+        if 'close_after' in scenario and run['waits'] == 2:
+            seconds = scenario['close_after']
             end = datetime.fromisoformat(run['workflow']['created_at']).timestamp() + seconds
             run['workflow'].update(status='closed', closed_at=utc(end))
             run['workflow']['metadata']['gc.outcome'] = 'pass'
@@ -734,6 +739,11 @@ class Pauses(Case):
             self.run_loop(program.PAUSED, says='cannot read workflow')
         self.assertTrue(self.read()['projects'][self.record()['project']].get('suspended'))
 
+    def test_a_pilot_wait_failure_suspends_dispatch(self):
+        self.scenario(open=True, close_after=1270, wait_failure=True)
+        self.run_loop(program.PAUSED, says='pilot-run wait failed with status 3')
+        self.assertTrue(self.read()['projects'][self.record()['project']].get('suspended'))
+
     def test_clear_audit_requires_a_waiting_audit(self):
         self.scenario(launch='fail')
         self.run_loop(program.PAUSED)
@@ -771,6 +781,73 @@ class Pauses(Case):
             self.run_loop(program.PAUSED)
         self.settle('infra', '--cause', 'docker', status=program.REFUSED, says='gates already')
         self.nothing_recorded()
+
+    def outage(self, at, **expected):
+        return self.settle('infra', '--cause', 'docker', '--outage-started-at', program.utc(at), **expected)
+
+    def workflow_times(self):
+        flow = self.read()['runs'][self.record()['run']]['workflow']
+        return program.moment(flow['created_at']), program.moment(flow['closed_at']) if flow['closed_at'] else None
+
+    def test_outage_before_closure_allows_infrastructure_on_an_open_run(self):
+        self.scenario(open=True)
+        self.run_loop(program.PAUSED, says='It is open')
+        start, _ = self.workflow_times()
+        self.outage(start + 60)
+        self.assertEqual(self.events('run')[0]['data']['reason'], 'docker')
+        statement = {'at': program.utc(start + 60), 'closure_checked': True}
+        self.assertEqual(self.record()['operator_outage'], statement)
+        self.assertEqual(self.record()['notes'][-1]['operator_outage'], statement)
+
+    def test_outage_before_closure_takes_precedence_over_a_late_pass(self):
+        self.scenario(seconds=9395)
+        self.run_loop(program.PAUSED, says='late: 9395 seconds')
+        start, end = self.workflow_times()
+        self.assertEqual(end - start, 9395)
+        self.settle('infra', '--cause', 'docker', status=program.REFUSED, says='already closed late')
+        self.outage(start + 240)
+        self.assertEqual(self.events('run')[0]['status'], 'infra')
+        self.assertNotIn('scored', self.record())
+
+    def test_outage_at_or_after_closure_does_not_replace_the_end(self):
+        self.scenario(seconds=9395)
+        self.run_loop(program.PAUSED)
+        _, end = self.workflow_times()
+        self.sleep(120)
+        for at in (end, end + 30):
+            with self.subTest(at=at):
+                self.outage(at, status=program.REFUSED, says='the workflow already closed before or at the outage')
+        self.nothing_recorded()
+
+    def test_outage_time_must_be_utc_after_launch_and_not_in_the_future(self):
+        self.scenario(open=True)
+        self.run_loop(program.PAUSED)
+        start, _ = self.workflow_times()
+        for at, says in ((start - 1, 'predates the workflow'), (self.now() + 180, 'is in the future')):
+            with self.subTest(at=at):
+                self.outage(at, status=program.REFUSED, says=says)
+        self.settle('infra', '--cause', 'docker', '--outage-started-at', '2027-01-02T18:00:00+02:00',
+                    status=program.REFUSED, says='UTC timestamp')
+        self.settle('infra', '--cause', 'controller', '--outage-started-at', program.utc(start + 1),
+                    status=program.REFUSED, says='only for infra with cause docker')
+        self.nothing_recorded()
+
+    def test_outage_never_discards_a_scored_run(self):
+        with patch.object(program.Loop, 'record_run', side_effect=program.Refuse('stop here')):
+            self.run_loop(program.PAUSED)
+        start, _ = self.workflow_times()
+        self.outage(start + 30, status=program.REFUSED, says='a scored run')
+        self.nothing_recorded()
+
+    def test_outage_notes_unreadable_workflow(self):
+        self.scenario(open=True)
+        self.run_loop(program.PAUSED)
+        started = program.moment(self.record()['launch_intent'])
+        self.write(broken=['show'])
+        self.outage(started - 1, status=program.REFUSED, says='predates the workflow')
+        self.outage(started + 10)
+        self.assertEqual(self.events('run')[0]['status'], 'infra')
+        self.assertFalse(self.record()['operator_outage']['closure_checked'])
 
     def test_contamination_after_a_gate_pass_is_collected_as_such_and_never_scored(self):
         self.scenario(tools=[{'type': 'tool_use', 'name': 'Shell',
@@ -1029,6 +1106,63 @@ class Pauses(Case):
                 path.write_text(json.dumps({**saved, field: 'a' * 64}))
                 self.settle('gates_passed', status=program.REFUSED, says='is not bound to the frozen inputs')
                 self.nothing_recorded()
+
+    def test_retry_collect_uses_benchmark_run_and_keeps_the_reason(self):
+        self.write(snapshot='fail')
+        self.run_loop(program.PAUSED, says='benchmark-run collect failed')
+        self.write(snapshot='ok')
+        self.settle('gates_passed', '--retry-collect', 'snapshot disk full')
+        self.assertEqual(self.events('run')[0]['status'], 'ok')
+        self.assertEqual(self.record()['notes'][-1]['retry_collect'], 'snapshot disk full')
+
+    def test_retry_collect_still_needs_a_cleared_audit(self):
+        self.scenario(tools=[{'type': 'tool_use', 'name': 'Read', 'input': {'path': '/etc/hosts'}}])
+        self.run_loop(program.PAUSED, says='transcript audit')
+        self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.PAUSED,
+                    says='transcript audit')
+        self.assertNotIn('collected', self.record())
+
+    def test_retry_collect_rejects_another_end_or_blank_note_and_preserves_a_benchmark_refusal(self):
+        with patch.object(program.Loop, 'audit', side_effect=program.Pause('before audit')):
+            self.run_loop(program.PAUSED)
+        self.settle('timeout', '--retry-collect', 'disk full', status=program.REFUSED, says='only with gates_passed')
+        self.settle('gates_passed', '--retry-collect', ' ', status=program.REFUSED, says='nonblank')
+        self.settle('gates_passed', '--retry-collect', 'disk full', status=program.REFUSED,
+                    says='there is no refusal to --retry')
+        self.nothing_recorded()
+
+    def test_retry_collect_cannot_run_or_keep_a_result_under_frozen_input_drift(self):
+        path = self.repo / 'compose.yaml'
+        saved = path.read_bytes()
+        self.write(snapshot='fail')
+        self.run_loop(program.PAUSED)
+        path.write_bytes(saved + b'\n# drift before retry\n')
+        self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.REFUSED, says='frozen input')
+        path.write_bytes(saved)
+        self.write(snapshot='ok')
+        real = program.Loop.benchmark
+
+        def changed(loop, *args, **kwargs):
+            answer = real(loop, *args, **kwargs)
+            if args[0] == 'collect':
+                path.write_bytes(saved + b'\n# drift during retry\n')
+            return answer
+
+        with patch.object(program.Loop, 'benchmark', changed):
+            self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.REFUSED, says='frozen input')
+        path.write_bytes(saved)
+        self.settle('gates_passed', '--retry-collect', 'snapshot error', status=program.REFUSED, says='inputs changed')
+        self.assertNotIn('collected', self.record())
+        self.nothing_recorded()
+
+    def test_a_direct_collection_is_not_adopted_after_a_refusal(self):
+        self.write(snapshot='fail')
+        self.run_loop(program.PAUSED)
+        self.write(snapshot='ok')
+        loop = program.Loop(self.state, now=self.now)
+        loop.benchmark('collect', self.record()['run'], '--end', 'gates_passed', '--retry', 'outside the driver')
+        self.settle('gates_passed', status=program.REFUSED, says='unbound collection receipt')
+        self.nothing_recorded()
 
     def test_reconcile_without_an_earlier_oracle_attempt(self):
         real = program.Loop.benchmark
@@ -1447,6 +1581,14 @@ class Rehearsal(Case):
         action = {'event': 'run', 'number': record['slot'], 'retry': False, 'unit': record['unit']}
         with self.assertRaisesRegex(program.Refuse, 'not of this experiment'):
             loop.run_event(record, action, {'status': 'ok'})
+
+    def test_rehearsal_reports_quota_without_enforcing_it(self):
+        self.use_profile('auto-pilot-v1')
+        self.write(used=[100, 100])
+        self.expect(0, *self.init_args('--rehearsal', 'quota', '--image', IMAGE, '--tasks', 'D1'))
+        self.run_loop(program.DONE, says='rehearsal quota: own 100%, third-party 100%')
+        self.assertEqual(len(self.launched_once()), 1)
+        self.assertFalse((self.state / 'quota').exists())
 
     def test_only_dev_tasks(self):
         self.expect(program.REFUSED, *self.init_args('--rehearsal', 'x', '--image', IMAGE, '--tasks', '../x'),
