@@ -284,6 +284,12 @@ class PacketTests(unittest.TestCase):
         for stream in ('"stdin_gen": {}', '"stdout_sha256": "x"', '"stderr": ""'):
             self.assertEqual(packet.source_content('notes.txt', f'{{"args": [], "exit": 0, {stream}}}'), 'oracle_file')
 
+    def test_an_unusual_package_clause_does_not_avoid_the_go_rule(self):
+        case = 'const c = "{\\"schema\\":1,\\"id\\":\\"C01\\",\\"kind\\":\\"clean\\"}"\n'
+        for start in ('package cli\n', '\ufeffpackage cli\n', 'package  cli\n', 'package\tcli\n', '/**/ package cli\n', ''):
+            with self.subTest(start):
+                self.assertEqual(packet.source_content('c.go', start + case), 'oracle_file')
+
     def test_only_go_files_get_the_go_rule(self):
         go = 'package cli\n\nvar names = []string{"a", "b"}\n'
         self.assertIsNone(packet.source_content('names.go', go))

@@ -156,10 +156,16 @@ def go_content(text):
 
 
 def source_content(path, text):
-    """The content rule for one whole file. Only a .go file whose package clause comes before any JSON is Go."""
-    if path.endswith('.go') and (clause := GO_PACKAGE.search(text)) and not forbidden_content(text[:clause.start()]):
-        return go_content(text)
-    return forbidden_content(text)
+    """The content rule for one whole file. Every .go file gets the Go rule.
+
+    One whose package clause is not found, or comes after JSON, gets the strict rule as well.
+    """
+    if not path.endswith('.go'):
+        return forbidden_content(text)
+    if reason := go_content(text):
+        return reason
+    clause = GO_PACKAGE.search(text)
+    return forbidden_content(text[:clause.start()] if clause else text)
 
 
 def check_plan_text(text):
