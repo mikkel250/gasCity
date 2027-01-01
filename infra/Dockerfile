@@ -17,7 +17,7 @@ RUN useradd --create-home --uid 10001 --shell /bin/bash factory \
 
 COPY city/ /opt/factory/city-template/
 COPY pilot/ /opt/factory/pilot/
-COPY infra/start-city.sh /opt/factory/start-city.sh
+COPY infra/start-city.sh infra/pilot-profile/v2/gc-cursor-hooks.json /opt/factory/
 COPY --chmod=0755 infra/pilot-workflow/ /opt/factory/pilot-workflow/
 RUN /opt/factory/pilot-workflow/install-skills \
     && ln -s /opt/factory/pilot-workflow/pilot-run /usr/local/bin/pilot-run \
