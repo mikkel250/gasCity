@@ -250,7 +250,7 @@ All are owner-merge unless the owner has said otherwise for the session, and all
 
 ## 7. Fit with P8 and U4
 
-**P8 (review-to-fix round).** A fix round is a new run whose plan starts from the reviewed candidate. It can reuse the formulas, packs, run mode and lineage. It can't use `--seed`, which takes only a parentless commit. P8 needs its own input: a bundle of the reviewed chain that the host has verified to descend from the approved seed. It must also let a fix plan cover only the findings, because preflight refuses a plan that leaves a requirement uncovered.
+**P8 (review-to-fix round).** [The fix-round plan](review-fix-round.md#21-where-a-fix-run-starts) uses a new, parentless seed with the reviewed candidate's tree. The fix plan covers a cut spec, including requirements the kept ones cite. The recheck uses the original spec. This needs no change to the launcher or factory gates.
 
 **U4 in [`worker-test-strength.md`](worker-test-strength.md).** Its three Catalog batches measure the U2 and U3 prompts. Its image is built from `main` right after #130 and pinned by digest, so S1 and S4 can merge while the batches run.
 
