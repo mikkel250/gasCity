@@ -33,8 +33,16 @@ The owner asked to pause this session at 09:45 local time, or at 99% of Claude's
 |---|---|
 | [#154](https://github.com/mikkel250/gasCity/pull/154) charter decisions | Owner-merge. Compared with his message and completed at `bc19434` |
 | [#153](https://github.com/mikkel250/gasCity/pull/153) records `gascity-factory-auto-v5` as current | Owner-merge. Reviewed, all findings fixed, checks green. Until it merges, `main` still names `auto-v4` |
-| [#155](https://github.com/mikkel250/gasCity/pull/155) a failed review as its own outcome | Based on #154. Review running: folder in `N/e2/REVIEW`. Needs triage, a review-log row and a merge class (it changes experiment scoring, not a gate). **Owner must confirm** using the same sum for E4 |
+| [#155](https://github.com/mikkel250/gasCity/pull/155) a failed review as its own outcome | Based on #154. Reviewed, findings open (below). **Owner must confirm** counting failed reviews in E4 |
 | [#152](https://github.com/mikkel250/gasCity/pull/152) zizmor bump | Dependabot, ordinary. Not looked at |
+
+**Findings on #155, all valid in my view, none fixed yet** (`~/.local/state/pi-reviews/gasCity-e2-pr155-20270101T074856/`, worktree `../gasCity-e2`). The P1 means an Astra recheck after the fix, and the review-log row is still missing.
+
+1. **P1:** the ledger has one `cursor` pool, one cap and one combined reading, so it can't enforce 40 and 10 points separately. Split the pools in registrations and snapshots, and refuse E4 without both readings. This may fit better in a PR of its own; then say in `phase-2-design.md` §8 that it is not enforced yet.
+2. **P2:** in E4, Composer's failed reviews can excuse the alternative's false alarms. Require both margins: false alarms alone, and false alarms plus failed reviews.
+3. **P2:** a timeout before the reviewer's first stream event is charged to the reviewer. It needs proof of delivery, such as the reported model; otherwise a person decides.
+4. **P2:** E0 goes on dispatching after a pool reads 100. Stop at the first such reading.
+5. **P3:** test a pool that fills during E0, such as 98 to 100.
 
 Also waiting for the owner: [Catalog PR #1](https://github.com/mikkel250/gascity-catalog-pilot/pull/1).
 
