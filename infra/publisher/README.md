@@ -355,10 +355,15 @@ and whole body still match (CRLF allowed). It never repairs or replaces a PR.
 
 Only `factory-run --merge` continues past publication. It checks the recorded
 PR and head against GitHub, requires a non-draft PR to `main`, and refuses
-if `main` moved or any head check or status hasn't passed. It uses the host's
-`mikkel250` login for a merge commit pinned to that head. It verifies upstream
-`main`, both parents and the published tree before `mikkel250-alt` fast-forwards
-and verifies fork `main`. After an interruption, `factory-run resume ID` checks
+if `main` moved. It reads only checks and statuses already present on that
+head in the upstream and fork. It waits up to ten minutes for unfinished ones,
+then pauses. All must succeed except a completed `skipped` check from the
+`coderabbitai` app, which can mean no review took place.
+
+The host uses the `mikkel250` login for a merge commit pinned to that head.
+It verifies both parents, the published tree and that upstream `main` contains
+the merge. Then `mikkel250-alt` fast-forwards fork `main` to the current upstream
+tip and verifies it. After an interruption, `factory-run resume ID` checks
 for that exact merge before trying again. Only the Stockroom pilot is on the
 `MERGEABLE` list; a new target needs the owner's approval.
 

@@ -79,8 +79,8 @@ jq .summary ~/.local/state/gascity/factory-runs/$ID/run.json
 | `merged` | Done and merged. The link is in `url` | Nothing. To undo it, press **Revert** on the PR and merge the revert |
 | `open_pr` | Done, waiting for you. The link is in `url` | Read the PR. Then `python3 infra/operator/factory-run resume $ID --merge`, or close it |
 | `ready to publish` | Done, no PR yet | `python3 infra/operator/factory-run resume $ID --merge` |
-| `paused` | Claude reached 85% of the week | After the reset: `python3 infra/operator/factory-run resume $ID` |
-| `no_result` | Something was interrupted: network, Docker, the provider, sleep | Fix the cause, then `resume $ID` as above. You get one retry |
+| `paused` | Claude reached 85% of the week, or GitHub checks are still running (`checks_pending`) | After the reset or when checks finish: `python3 infra/operator/factory-run resume $ID` |
+| `no_result` | Something was interrupted: network, Docker, the provider, sleep | Fix the cause, then `resume $ID` as above. You get one retry. For a merge, only requests to merge count |
 | `fail` | A real refusal, such as a bad plan or a failed build | Don't resume. Read `reason`, improve the spec, and start a new run |
 | `fail` with `merged_unverified` | The PR was merged, but not on top of the code that was checked | Don't start another run. Revert that PR on GitHub, then ask a strong model to look at the run ID |
 | `needs_person` | It ran out of retries | Ask a strong model to look at the run ID |

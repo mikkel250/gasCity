@@ -403,9 +403,9 @@ Choose where to stop after a clean review or one verified fix. Stockroom runs no
 - `--publish`: open the PR and stop at **open_pr**. You can also use `infra/operator/factory-run resume ID --publish` after a local check.
 - `--merge`: open the PR, merge it and fast-forward the bot fork. Only `mikkel250/gascity-stockroom-pilot` is approved. Use `infra/operator/factory-run resume ID --merge` from **ready to publish** or **open_pr**. On **merged**, `summary.url` and `summary.merge_commit` identify the PR and commit. Pull the new `main` before the next run.
 
-If `main` moved before the merge (`base_drift`), start a new run from that base. If the merge response was lost, `resume ID` checks GitHub first. If only `sync-fork` failed, the merge commit is already recorded; `resume ID` retries only the sync.
+For `checks_pending`, wait for the checks, then `resume ID`. For `checks_not_passed`, fix the failure in a new run. On `base_drift`, start from the new `main`. For `pr_mismatch` or `merge_refused`, compare the PR with `publisher.json` and check GitHub's merge rules. After a lost reply, `resume ID` checks GitHub first. Only merge requests count toward the two-try limit. If both were sent and the PR is still open, inspect it before taking further action. If only `sync-fork` failed, `resume ID` retries just the sync.
 
-Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists each try and its evidence directory. After an interruption or `no_result` (provider, Docker or incomplete evidence), resolve the fault and run `infra/operator/factory-run resume ID`. It keeps the publication choice, contains the interrupted try and allows one new try. A restarted factory needs a new launch in a fresh project. Two missing results need a person. A pass or a real refusal is never retried. After collection or a final stop, the command removes the project’s container and network but keeps both volumes.
+Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists each try and its evidence directory. After an interruption or `no_result` (provider, Docker or incomplete evidence), resolve the fault and run `infra/operator/factory-run resume ID`. It keeps the publication choice, contains the interrupted try and allows one new try. A restarted factory needs a new launch in a fresh project. Outside the merge step, two missing results need a person. A pass or a real refusal is never retried. After collection or a final stop, the command removes the project’s container and network but keeps both volumes.
 
 | Stop | What to check before a new run |
 |---|---|
@@ -414,6 +414,7 @@ Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists eac
 | `changed`, `chain_mismatch`, invalid input, snapshot/export mismatch or [lineage refusal](infra/lineage/README.md) | The evidence changed, did not match or failed host checks. Recover the correct inputs; don't edit a try. |
 | `review_failed`, `cannot_review`, `needs_person` | The review was unusable, a request lacks a working reproducer, the program did not build, or retries ran out. Inspect the reason and findings. |
 | `fix_plan_failed`, `all_declined`, `returned_to_planner`, `recheck_failed` | No accepted fix plan, an outstanding request or repro gap, or no usable recheck. Inspect the fix plan and recheck; there is no second fix round. |
+| `merged_unverified` | GitHub merged the PR, but its parents or tree didn't match. Don't start another run. Use `summary.url` and `summary.merge_commit` to open a revert PR, notify the owner and record an escape. |
 | `secret_found`, `base_drift`, `target_not_configured`, other publisher refusals | Remove the secret, check both `main` refs and target setup, or reconcile the branch and PR using `publisher.json`. |
 
 ### Run a stockroom task
