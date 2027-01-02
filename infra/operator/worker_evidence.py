@@ -66,13 +66,27 @@ def report_lines(raw):
             if not line.startswith('sk-') and (match := pattern.match(line))]
 
 
+GUARD_WORDS = {
+    'guard': ('clear', 'hold', 'inflight'), 'phase': ('prepare', 'worker'),
+    'cli': ('cursor', 'claude'), 'provider': ('cursor', 'claude'),
+    'class': ('reservation', 'cli_exit_failure', 'worker_wall_time_exceeded', 'worker_stop_incomplete',
+              'prepare_failed', 'relaunch_limit'),
+}
+INCIDENT = re.compile(r'[a-fA-F0-9-]{1,128}')
+TIMESTAMP = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z')
+
+
 def guard_summary(status):
     def fields(marker):
-        return {key: value for key, value in marker.items()
-                if (key in ('guard', 'id', 'class', 'cli', 'provider', 'at', 'phase') and isinstance(value, str)
-                    and re.fullmatch(r'[a-zA-Z0-9_.:+-]{1,128}', value) and not value.startswith('sk-'))
-                or (key in ('overdue', 'reaped_all') and type(value) is bool)
-                or (key in ('cli_exit_code', 'exit_code') and type(value) is int)}
+        saved = {k: marker[k] for k, choices in GUARD_WORDS.items() if marker.get(k) in choices}
+        for key, pattern in (('id', INCIDENT), ('at', TIMESTAMP)):
+            if isinstance(marker.get(key), str) and pattern.fullmatch(marker[key]):
+                saved[key] = marker[key]
+        for key in ('overdue', 'reaped_all', 'cli_exit_code', 'exit_code'):
+            if type(marker.get(key)) in (bool, int):
+                saved[key] = marker[key]
+        return saved
+
     markers = status.get('markers')
     return dict(fields(status), markers=[fields(m) for m in markers if isinstance(m, dict)]
                 if isinstance(markers, list) else [])
@@ -84,16 +98,22 @@ def held_limit(status, provider, launched):
         return None
     hold = markers[0]
     if (hold.get('guard') != 'hold' or hold.get('phase') != 'worker' or hold.get('reaped_all') is not True
-            or not isinstance(hold.get('id'), str) or not re.fullmatch(r'[a-zA-Z0-9-]{1,128}', hold['id'])
-            or hold['id'].startswith('sk-')
-            or any(status.get(k) != hold.get(k) for k in ('guard', 'id', 'class', 'cli', 'provider', 'at'))
-            or hold.get('class') not in ('cli_exit_failure', 'worker_wall_time_exceeded')
-            or hold.get('cli') != provider or hold.get('provider') not in (None, provider)
-            or (hold['class'] == 'cli_exit_failure' and hold.get('provider') != provider)):
+            or not isinstance(hold.get('id'), str) or not INCIDENT.fullmatch(hold['id'])
+            or any(status.get(k) != hold.get(k) for k in (*GUARD_WORDS, 'id', 'at', 'reaped_all',
+                                                         'exit_code', 'cli_exit_code', 'rate_limit_event'))
+            or hold.get('cli') != provider or not isinstance(hold.get('at'), str) or not TIMESTAMP.fullmatch(hold['at'])
+            or type(hold.get('exit_code')) is not int or not hold['exit_code']):
+        return None
+    if hold.get('class') == 'cli_exit_failure':
+        if (hold.get('provider') != provider or type(hold.get('cli_exit_code')) is not int
+                or hold['cli_exit_code'] != hold['exit_code']):
+            return None
+    elif (hold.get('class') != 'worker_wall_time_exceeded' or hold['exit_code'] != 124
+          or hold.get('provider') is not None):
         return None
     try:
         at = datetime.fromisoformat(hold['at']).timestamp()
-        if not hold['at'].endswith('Z') or not launched['dispatched'] <= at <= time.time():
+        if not launched['dispatched'] <= at <= time.time():
             return None
     except (KeyError, ValueError, TypeError, OverflowError):
         return None

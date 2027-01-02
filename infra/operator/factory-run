@@ -127,6 +127,13 @@ class Run:
         try:
             self.out.mkdir()
             if waking and name not in ('plan', 'review', 'fix-plan', 'recheck'):
+                if 'waiting_for' in self.current:
+                    # A failed wake probe must never explain away a worker's existing hold.
+                    try:
+                        batch.wait_guard(self)
+                    except batch.Stop:
+                        batch.diagnostics(self, self.current)
+                        raise
                 batch.subscription(self)
             work(self)
         except batch.Pause as exc:

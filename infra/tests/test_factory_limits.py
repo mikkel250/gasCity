@@ -79,6 +79,30 @@ class LimitTests(unittest.TestCase):
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0]['record'], self.event)
 
+    def test_only_complete_matching_worker_exit_can_pause(self):
+        event = dict(type='rate_limit_event', rate_limit_info=self.event)
+        marker = dict(guard='hold', id='abc-123', phase='worker', cli='claude', provider='claude',
+                      reaped_all=True, at=limits.utc(NOW), exit_code=1, cli_exit_code=1,
+                      rate_limit_event=event, **{'class': 'cli_exit_failure'})
+        launch = dict(dispatched=NOW)
+        status = dict(marker, markers=[marker])
+        self.assertEqual(worker_evidence.held_limit(status, 'claude', launch)['incident'], marker['id'])
+        self.assertIsNone(worker_evidence.held_limit(status, 'cursor', launch))
+        for change in (dict(phase='prepare'), dict(reaped_all=False), dict(exit_code=0), dict(cli_exit_code=None),
+                       dict(provider='cursor'), dict(at=limits.utc(NOW + 1)), dict(at='2027-01-02 00:00:00Z'),
+                       dict(rate_limit_event=None), {'class': 'gate_failure'}):
+            with self.subTest(change=change):
+                modified = dict(marker, **change)
+                self.assertIsNone(worker_evidence.held_limit(dict(modified, markers=[modified]), 'claude', launch))
+                self.assertIsNone(worker_evidence.held_limit(dict(modified, markers=[marker]), 'claude', launch))
+
+    def test_guard_diagnostics_drop_unrecognized_values(self):
+        status = dict(guard='hold', provider='NOT_FOR_LOGS', phase='NOT_FOR_LOGS', cli='NOT_FOR_LOGS',
+                      at='NOT_FOR_LOGS', id='NOT_FOR_LOGS', **{'class': 'NOT_FOR_LOGS'})
+        saved = worker_evidence.guard_summary(dict(status, markers=[status]))
+        self.assertNotIn('NOT_FOR_LOGS', json.dumps(saved))
+        self.assertEqual(saved['markers'][0]['guard'], 'hold')
+
     def test_worker_session_tail_is_diagnostic_and_does_not_save_messages(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         directory = home / '.claude/projects/worker'

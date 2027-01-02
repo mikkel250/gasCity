@@ -313,6 +313,18 @@ def diagnostics(run, record, *, worker=True):
         return None, []
 
 
+def wait_guard(run):
+    launched = run.latest(run.current['waiting_for'])
+    project = launched['project']
+    status = guard_status(project + '-city-1', run)
+    if status.get('guard') == 'hold' and running_since(project) == launched['launched_at']:
+        if limit := worker_evidence.held_limit(status, run.provider, launched):
+            run.pause(limit)
+    if status.get('guard') not in ('clear', 'inflight'):
+        raise Stop('guard_held')
+    return status['guard']
+
+
 def wait(launch_step, run):
     launched = run.latest(launch_step)
     project, pilot = launched['project'], launched['pilot']
@@ -322,18 +334,16 @@ def wait(launch_step, run):
     deadline = monotonic() + remaining
     while True:
         result = command('docker', 'exec', city, 'pilot-run', 'wait', pilot, '--timeout', f'{min(60, remaining)}s',
-                         timeout=180, output=run.out / 'wait.txt', check=False)
+                         timeout=180, check=False)
+        (run.out / 'wait.txt').write_text(f'Run {pilot}: wait exit {result.returncode}\n')
         remaining = int(deadline - monotonic())
         if result.returncode and b'pilot-run: wait interrupted' in result.stderr:
             raise NoResult('wait interrupted')
         try:
-            status = guard_status(city, run)
-            if status.get('guard') == 'hold' and running_since(project) == launched['launched_at']:
-                if limit := worker_evidence.held_limit(status, run.provider, launched):
-                    run.pause(limit)
-            if result.returncode == 2 and remaining > 0 and status.get('guard') in ('clear', 'inflight'):
+            guard = wait_guard(run)
+            if result.returncode == 2 and remaining > 0:
                 continue
-            guard_error = None if status.get('guard') == 'clear' else Stop('guard_held')
+            guard_error = None if guard == 'clear' else Stop('guard_held')
         except (Stop, NoResult, OSError, subprocess.SubprocessError) as exc:
             if result.returncode == 2 and remaining > 0 and not isinstance(exc, Stop):
                 continue

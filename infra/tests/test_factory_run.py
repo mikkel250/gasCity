@@ -253,7 +253,7 @@ def fake_command():
                   'missing-week': dict(unifiedWindows={})}.get(mode)
         if high:
             limits = dict(unifiedWindows=dict(seven_day=dict(utilization=0.85, resetsAt=int(time.time()) + 600)))
-        if mode in ('limit', 'limit-launch', 'success-rejected') and (mode != 'limit-launch' or running.exists()):
+        if mode in ('limit', 'limit-launch', 'success-rejected', 'held-on-wake') and (mode != 'limit-launch' or running.exists()):
             limits = rejection()
         failed = (limits or {}).get('status') == 'rejected' and mode != 'success-rejected'
         data = claude_stream('OK', paid=paid, is_error=mode == 'error' or failed, limits=limits)
@@ -429,6 +429,7 @@ def fake_command():
             if (home / 'snapshot').exists() and (home / 'calls').read_text().splitlines()[-1] == 'wait ' and (
                     'batch-limit' in mode or mode in ('batch-hold', 'stale-hold', 'mixed-hold')):
                 marker = dict(guard='hold', id='abc-123', phase='worker', cli='claude', provider='claude',
+                              exit_code=1, cli_exit_code=1,
                               reaped_all=True, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time())), **{'class': 'cli_exit_failure'})
                 if mode != 'batch-hold':
                     marker['rate_limit_event'] = dict(type='rate_limit_event', rate_limit_info=rejection())
@@ -438,7 +439,7 @@ def fake_command():
             assert args[-2].endswith('/' + profile['provider'] + '-guard')
             if mode == 'timeout-guard' and (home / 'snapshot').exists():
                 return reply(code=1)
-            held = mode == 'held' and (home / 'snapshot').exists()
+            held = mode in ('held', 'held-on-wake') and (home / 'snapshot').exists()
             return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
             return reply('/factory/pilot-runs/.seed-12345678')
@@ -953,6 +954,21 @@ class FactoryRunTests(unittest.TestCase):
         self.assertEqual(self.calls.count('plan '), 1)
         self.assertEqual(len(set(x for x in self.calls if x.startswith('launch '))), 2)
         self.assertEqual(self.calls.count('collect '), 1)
+
+    def test_wake_probe_cannot_explain_existing_guard_hold(self):
+        self.haiku()
+        self.command('kill-wait', status=-signal.SIGKILL)
+        self.assertIn('guard_held', self.command('held-on-wake', resume=True, status=1))
+        self.assertEqual(self.tries[-1]['outcome'], 'fail')
+        self.assertNotIn('limit', self.tries[-1])
+        self.assertIn('worker-log ', self.calls)
+
+    def test_last_poll_limit_outranks_batch_timeout(self):
+        self.haiku()
+        self.env['POLL_SECONDS'] = '5700'
+        self.command('batch-limit', status=75)
+        self.assertEqual(self.tries[-1]['outcome'], 'paused')
+        self.assertEqual(self.tries[-2]['outcome'], 'invalidated')
 
     def test_second_limit_in_same_batch_stops_even_after_new_launch(self):
         self.haiku()
