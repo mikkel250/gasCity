@@ -10,7 +10,8 @@ import time
 
 
 AUTH, OVERFLOW, SECRET = 70, 71, 72
-TOKEN = re.compile(rb'eyJ[\w-]*\.[\w-]+\.[\w-]+|sk-[\w-]{16,}')
+TOKEN = re.compile(rb'(?<![\w-])eyJ[\w-]*\.[\w-]+\.[\w-]+|sk-[\w-]{16,}')
+ASCII_ESCAPE = re.compile(rb'\\{1,2}u00([0-7][a-fA-F0-9])')
 
 
 def capture(child, limits, timeout=None):
@@ -39,8 +40,8 @@ def login_tokens(path):
     login = json.loads(path.read_bytes())
     tokens = login.get('tokens') if isinstance(login, dict) else None
     if (not isinstance(tokens, dict) or login.get('auth_mode') != 'chatgpt' or login.get('OPENAI_API_KEY') is not None
-            or tokens.get('refresh_token') != '' or not all(isinstance(tokens.get(key), str) and tokens[key]
-                                                        for key in ('id_token', 'access_token'))):
+            or tokens.get('refresh_token') != ''
+            or not all(isinstance(tokens.get(key), str) and tokens[key] for key in ('id_token', 'access_token'))):
         raise ValueError
     return [tokens[key].encode() for key in ('access_token', 'id_token')]
 
@@ -52,14 +53,10 @@ def sensitive(streams, tokens=()):
     for data in streams:
         if contains(data):
             return True
-        # An escaped JSON string can become a literal token when the host saves the answer.
-        for line in data.splitlines():
-            if b'\\u' in line:
-                try:
-                    if contains(json.dumps(json.loads(line), ensure_ascii=False).encode()):
-                        return True
-                except (ValueError, RecursionError):
-                    return True
+        # The answer is itself JSON inside a JSON event. Check ASCII token characters even
+        # when either serialization escapes them, before saving either representation.
+        if b'\\u' in data and contains(ASCII_ESCAPE.sub(lambda match: bytes([int(match[1], 16)]), data)):
+            return True
     return False
 
 
@@ -79,6 +76,8 @@ def summary(rows):
 def session(home):
     try:
         path, = (home / 'sessions').rglob('rollout-*.jsonl')
+        if path.stat().st_size > 32 * 1024 * 1024:
+            return summary([])
         with path.open('rb') as lines:
             return summary(json.loads(line) for line in lines)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):

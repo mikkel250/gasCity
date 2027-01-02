@@ -706,6 +706,7 @@ def read_codex_stream(data):
             seen['models'] = [CODEX_MODEL]
         seen['error'] = session['codex_error_info']
         seen['completed'] = session['completed'] is True
+        failed = False
         for required in ('thread.started', 'turn.started'):
             if json.loads(next(lines), object_pairs_hook=preflight.unique_json_object)['type'] != required:
                 raise ValueError
@@ -730,8 +731,14 @@ def read_codex_stream(data):
                         seen['text'] = item['text']
                 elif item['type'] != 'reasoning':
                     seen['failure'] = seen['failure'] or 'tool_used'
-            elif kind != 'error':
+            elif kind == 'error':
+                # 0.180.0 reports reconnects as errors even before successful HTTPS fallback.
+                if not event['message'].startswith('Reconnecting... '):
+                    failed = True
+            else:
                 raise ValueError
+        if failed and seen['result'] and seen['result']['type'] == 'turn.completed':
+            raise ValueError
         if not data.endswith(b'\n'):
             raise ValueError
     except (ValueError, KeyError, TypeError, AttributeError, StopIteration, RecursionError):

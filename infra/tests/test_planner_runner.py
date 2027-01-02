@@ -260,6 +260,7 @@ class CodexCallTests(unittest.TestCase):
 
     def test_rejects_an_incomplete_or_extra_turn_or_tool_or_changed_request(self):
         for change in (lambda e, s: e.pop(), lambda e, s: e.pop(-2), lambda e, s: e.append(e[-1]),
+                       lambda e, s: e.insert(-1, {'type': 'error', 'message': 'failed to complete'}),
                        lambda e, s: e.append({'type': 'error'}), lambda e, s: e[-2]['item'].update(phase='commentary'),
                        lambda e, s: e[-2]['item'].update(text=None, phase=None), lambda e, s: e.insert(-1, e[-2])):
             with self.assertRaisesRegex(runner.Refused, '^no_result:'):
@@ -290,7 +291,7 @@ class CodexCallTests(unittest.TestCase):
             tokens = bridge.login_tokens(auth)
             self.assertEqual(set(tokens), {b'marker-access', b'marker-id'})
             for echo in (*tokens, b'eyJheader.eyJbody.signature', b'sk-proj-' + b'x' * 40,
-                         br'{"text":"marker-\u0069d"}'):
+                         br'{"text":"marker-\u0069d"}', br'{"text":"marker-\\u0069d"}'):
                 for streams in ((b'output', echo), (echo, b'warning')):
                     self.assertTrue(bridge.sensitive(streams, tokens))
 
