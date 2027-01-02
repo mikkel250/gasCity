@@ -221,7 +221,7 @@ This deletes it here but doesn't end the session at OpenAI. **To revoke it,** fo
 
 **Known gaps.**
 - **A rerouted worker can't be detected.** If OpenAI answers a worker with another model, neither the session file nor the guard shows it. Planner, reviewer and fix planner do stop on a reroute.
-- Workers can read their login copy while they run, as on the other routes. A changed account is noticed at the next poll, but not one that was changed back in between.
+- Workers can read their login copy while they run, as on the other routes. A copy that was removed, damaged or changed to another account stops the run at the next poll, but not one that was changed back in between. If the copy can't be read, the batch doesn't pass: it is asked again.
 
 Offline checks: `infra/tests/codex/login.py IMAGE` (sign-in, check, copies and reviewer with the real CLI) and `infra.tests.test_factory_codex`.
 

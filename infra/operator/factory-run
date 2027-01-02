@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Take an approved stockroom spec or exported candidate through review to a checked, open or merged PR."""
 import argparse
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from datetime import datetime, timezone
 import fcntl
 import http.client
@@ -113,6 +113,14 @@ class Run:
         self.save()  # A kill before finish must not turn a recorded refusal into a spent try.
         raise batch.Pause(reason)
 
+    def finish_refusal(self, record):
+        """A saved Codex refusal always ends as a pause or a stop, also when reading its reset was interrupted or killed."""
+        if 'rejection' in record and not {'limit', 'billing_stop'} & record.keys():
+            print('Codex refused a call at its limit. Reading when that resets; if you stop this, the next resume or tick reads it.',
+                  flush=True)
+            with suppress(batch.Pause, batch.Stop):  # Saved in the record, and settled by the caller.
+                batch.codex.refused(self, record['rejection'])
+
     def settle_limit(self, record):
         if record.get('waiting_for'):
             batch.diagnostics(self, record)
@@ -160,6 +168,7 @@ class Run:
             outcome, reason = 'pass', None
         finally:
             batch.haiku.observe_call.reset(observer)
+        self.finish_refusal(self.current)
         if 'billing_stop' in self.current:
             self.finish(self.current, 'fail', self.current['billing_stop'])
         elif 'limit' in self.current:
@@ -228,12 +237,9 @@ class Run:
 
     def recover(self):
         last = self.tries[-1]
-        if last['outcome'] == 'running' and 'rejection' in last and not {'limit', 'billing_stop'} & last.keys():
+        if last['outcome'] == 'running':
             self.current = last
-            try:
-                batch.codex.refused(self, last['rejection'])  # Killed before the reset was read.
-            except (batch.Pause, batch.Stop):
-                pass  # Saved in the record, and settled below.
+            self.finish_refusal(last)
         if last['outcome'] == 'running' and 'billing_stop' in last:
             self.finish(last, 'fail', last['billing_stop'])
         if last['outcome'] == 'running' and 'limit' in last:

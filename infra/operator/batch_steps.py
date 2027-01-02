@@ -351,6 +351,11 @@ def diagnostics(run, record, *, worker=True):
         return None, []
 
 
+def batch_failed(result, pilot):
+    """pilot-run read the whole batch and says that it failed. Exit 1 alone can also be a lost `docker exec`."""
+    return result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode())
+
+
 def wait_guard(run, result, settled=False):
     launched = run.latest(run.current['waiting_for'])
     project = launched['project']
@@ -386,6 +391,12 @@ def wait(launch_step, run):
         remaining = int(deadline - monotonic())
         if result.returncode and b'pilot-run: wait interrupted' in result.stderr:
             raise NoResult('wait interrupted')
+        if run.provider == 'codex' and result.returncode == 3:
+            # pilot-run found the batch's own records damaged or changed. No session file can explain that.
+            guard_error = Stop('batch_failed: see wait.txt and report.txt')
+            break
+        if run.provider == 'codex' and result.returncode not in (0, 2) and not batch_failed(result, pilot):
+            raise NoResult('the result of the batch could not be read')  # Neither a failure nor a limit.
         try:
             guard = wait_guard(run, result, settled=result.returncode != 2 or remaining <= 0)
             if result.returncode == 2 and remaining > 0:
@@ -401,7 +412,7 @@ def wait(launch_step, run):
     failure = None
     if result.returncode == 2 and remaining <= 0:
         failure = 'batch_timeout'
-    elif result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
+    elif batch_failed(result, pilot):
         failure = 'batch_failed'
     elif isinstance(guard_error, Stop):
         failure = str(guard_error)

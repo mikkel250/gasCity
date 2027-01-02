@@ -33,7 +33,7 @@ Only needed for GPT-6 Luna. There's room for two accounts, 1 and 2.
 3. Open the address it prints in a browser signed in to the **same** account, and enter the code. If ChatGPT says device codes are off, turn them on in its settings.
 4. The last line should look like `account 2: plus, week 57% (resets …), 5-hour 12% (resets …), no credits`.
 
-Run it again to replace a login. It refuses an account that isn't on Plus, one with credits, and an account you already use under the other number. An earlier login then stays as it was. It also waits its turn: it stops if a factory step is running.
+Run it again to replace a login. It refuses an account that isn't on Plus, one with credits, and an account you already use under the other number. An earlier login then stays as it was. If you press Ctrl-C while it replaces a login, it finishes that first and tells you which login is saved. It also waits its turn: it stops if a factory step is running.
 
 ## 1. Write the spec
 
@@ -115,8 +115,9 @@ A pause saves the run and exits with code 75. It costs no try. The factory never
 - Claude can pause automatically during planning, review or a quota check. The failed call must name a rejected window and a valid reset time. A later quota reading can't explain a failure.
 - Cursor can keep working at 100%. Its errors haven't included a structured refusal. A failed call counts as a fault. It won't restart at the reset.
 - A held Claude or Cursor worker needs a person today. The guard doesn't report structured refusals. Worker logs are for diagnosis only. The factory checks every minute. Only a complete, matching hold with its own rejection can pause the batch. After a pause it repeats the batch, not the plan.
-- **ChatGPT Plus** pauses when Codex itself refuses a call, in planning, in review or in a worker. A worker's refusal is seen within about three minutes. The run wakes when the spent window resets. If both are spent, it waits for the later one. If the reset can't be read, it tries again after 15 minutes. A window at 100% never stops anything by itself.
-- **ChatGPT Plus stops for good** if the account has credits, isn't on Plus or is a different account than earlier in the run, if Codex reports another model, or if the login no longer works. For the last one, run `codex-login` again and start a new run. Codex spends credits without asking, so keep them at zero.
+- **ChatGPT Plus** pauses when Codex itself refuses a call, in planning, in review or in a worker. A worker's refusal is seen within about three minutes. The run wakes when the spent window resets. If both are spent, it waits for the later one. If the reset can't be read, it tries again after 15 minutes. Pressing Ctrl-C at that moment still gives a pause. A window at 100% never stops anything by itself.
+- **ChatGPT Plus stops for good** if the account has credits, isn't on Plus or is a different account than earlier in the run, if Codex reports another model, if the workers' copy of the login was removed, damaged or changed, or if the login no longer works. For the last one, run `codex-login` again and start a new run. Codex spends credits without asking, so keep them at zero.
+- If credits turn up right after a step, that step's result is kept, the command prints `STOP` and the run makes no further Codex call.
 - A Codex run uses the account you chose. It doesn't switch to the other one.
 - At the end, a Codex run prints the week and 5-hour points it used under `cost`. Anything else you do on that account counts too. `unavailable` means a window reset during the run or a reading is missing.
 - A container from planning or review can hold the login. It is removed before the run settles. If that fails, the command says so and the next `tick` or `resume` tries again.

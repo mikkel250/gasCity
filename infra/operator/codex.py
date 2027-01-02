@@ -66,7 +66,10 @@ def container(action, *args, mounts, network='none', interactive=False, label=()
 
 
 def ask(action, *args, **options):
-    result = batch.command(*container(action, *args, **options), timeout=90, check=False)
+    try:
+        result = batch.command(*container(action, *args, **options), timeout=90, check=False)
+    except subprocess.TimeoutExpired:  # Its own text is the whole command, program included.
+        raise batch.NoResult(f'the Codex login container did not answer in time ({action})') from None
     if result.returncode:
         raise batch.NoResult(f'the Codex login container failed ({action}, exit {result.returncode})')
     try:
@@ -148,12 +151,17 @@ def read(account, *, refresh=True, login='home'):
 
 
 def epoch(stamp):
+    """Seconds since 1970. ValueError for anything but a real UTC time."""
+    if not isinstance(stamp, str) or not STAMP.fullmatch(stamp):
+        raise ValueError('not a UTC time')
     return datetime.fromisoformat(stamp).timestamp()
 
 
 def probe(run, seconds=0, *, refresh=True):
     """Read and refresh the account of this try. Every stop is saved before any caller can turn it into a retry."""
     account = run.current['account']
+    if stop := run.data.get('account_stops', {}).get(str(account)):
+        run.refuse(stop)
     try:
         reading = read(account, refresh=refresh)
     except batch.Stop as exc:
@@ -179,7 +187,10 @@ def subscription(run, seconds):
 
 
 def refused(run, record):
-    """Codex itself refused this call at a limit. Save that first: only the reset comes from the next reading."""
+    """Codex itself refused this call at a limit. Save that first: only the reset comes from the next reading.
+
+    If that reading is interrupted or killed, factory-run calls this again with the saved record.
+    """
     run.current['rejection'] = record = dict(record, seen=record.get('seen') or limits.utc(time.time()))
     run.save()
     spent = []
@@ -226,27 +237,36 @@ def checked_calls(run):
         entry = dict(call=name, tokens=None)
         run.current['usage'].append(entry)
         run.save()
-        reason = None
+        failure = status = None
         try:
             status = start(command, name, stdout, stderr, timeout, **options)
-        except runner.Refused as exc:
-            reason, stream = exc.reason, None
-            raise
-        else:
+        except (runner.Refused, KeyboardInterrupt) as exc:
+            failure = exc
+            # A failed `docker rm` is raised over the call's own refusal. The refusal decides what happens next. The
+            # container is removed before the run settles, or at the next wake (remove_one_shots).
+            if getattr(exc, 'reason', None) == 'cleanup_failed' and isinstance(exc.__context__, runner.Refused):
+                failure = exc.__context__
+        reason = getattr(failure, 'reason', None)
+        if stdout.exists():  # Saved only once it is complete and holds no login value, whatever Docker did after that.
             stream = runner.read_codex_stream(stdout.read_bytes())
-            entry['tokens'] = runner.token_counts((stream['result'] or {}).get('usage'))
-            try:
-                runner.judge_codex(stream, status)
-            except runner.Refused as exc:
-                reason = exc.reason
+            result = stream['result'] or {}
+            entry['tokens'] = runner.token_counts(result.get('usage'))
             run.save()
-        finally:
-            if reason == 'auth':
-                run.refuse(sign_in_again(run.current['account'], 'Codex rejected the login'))
-            if reason in CALL_STOPS:
-                run.refuse(CALL_STOPS[reason])
-            if reason == 'quota':
-                refused(run, dict(codex_error_info=stream['error'], call=name))
+            try:
+                runner.judge_codex(stream, int(result.get('type') == 'turn.failed') if failure else status)
+            except runner.Refused as exc:
+                if not failure:
+                    reason = exc.reason  # The caller judges the same stream.
+                elif exc.reason != 'no_result':
+                    failure, reason = exc, exc.reason
+        if reason == 'auth':
+            run.refuse(sign_in_again(run.current['account'], 'Codex rejected the login'))
+        if reason in CALL_STOPS:
+            run.refuse(CALL_STOPS[reason])
+        if reason == 'quota':
+            refused(run, dict(codex_error_info=stream['error'], call=name))
+        if failure:
+            raise failure
         return status
 
     runner.run_container = call
@@ -257,26 +277,38 @@ def checked_calls(run):
 
 
 def sessions(command, city):
-    """The workers' own session files, reduced to fields that hold no text."""
-    result = command('docker', 'exec', city, 'python3', '-I', '-c', PROGRAM.read_text(), 'sessions', timeout=30, check=False)
+    """The workers' login, and their session files oldest first, reduced to fields that hold no text.
+
+    The workers can write all of it. A session that can't be read keeps its place with no state, so that an older one
+    is never taken for the newest.
+    """
+    try:
+        result = command('docker', 'exec', city, 'python3', '-I', '-c', PROGRAM.read_text(), 'sessions', timeout=30, check=False)
+    except subprocess.TimeoutExpired:
+        raise limits.NoResult('the worker sessions could not be read in time') from None
     if result.returncode:
         raise limits.NoResult('cannot read the worker sessions')
     login, rows = None, []
     for line in result.stdout.splitlines():
         try:
             row = json.loads(line)
-            if row['type'] == 'login' and HASH.fullmatch(row['account']):
-                login = row['account']
-            elif (row['type'] == 'session' and SESSION.fullmatch(row['id']) and row['file'].endswith(row['id'] + '.jsonl')
-                    and STAMP.fullmatch(row['started']) and (row['at'] is None or STAMP.fullmatch(row['at']))):
-                rows.append(dict(session=row['id'], started=row['started'], at=row['at'], state=row['state'] if row['state'] in
-                                 ('task_started', 'task_complete', 'turn_aborted') else None,
-                                 seat=row['cwd'] if row['cwd'] in SEATS else None,
-                                 requested=row['models'] == [[runner.CODEX_MODEL, 'medium']],
-                                 error=row['error'] if row['error'] in (None, REFUSED) else 'other'))
+            if row['type'] == 'login':
+                if row['state'] in ('missing', 'damaged') or row['state'] == 'valid' and HASH.fullmatch(row['account']):
+                    login = dict(state=row['state'], account=row.get('account'))
+                continue
+            if not SESSION.fullmatch(row['id']) or not row['file'].endswith(row['id'] + '.jsonl'):
+                raise ValueError
+            epoch(row['started'])
+            if row['at'] is not None or row['state'] in ('task_complete', 'turn_aborted'):
+                epoch(row['at'])
+            rows.append(dict(session=row['id'], started=row['started'], at=row['at'], state=row['state'] if row['state'] in
+                             ('task_started', 'task_complete', 'turn_aborted') else None,
+                             seat=row['cwd'] if row['cwd'] in SEATS else None,
+                             requested=row['models'] == [[runner.CODEX_MODEL, 'medium']],
+                             error=row['error'] if row['error'] in (None, REFUSED) else 'other'))
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            continue
-    return login, sorted(rows, key=lambda row: epoch(row['started']))
+            rows.append(dict.fromkeys(('session', 'started', 'at', 'state', 'seat', 'requested', 'error')))
+    return login, rows
 
 
 def explains(row, launched, status):
@@ -292,9 +324,12 @@ def explains(row, launched, status):
     if not markers:
         return True
     marker = markers[0]
-    if not isinstance(marker, dict) or marker.get('cli') != 'codex' or not STAMP.fullmatch(str(marker.get('at'))):
+    if not isinstance(marker, dict) or marker.get('cli') != 'codex':
         return False
-    at, kind = epoch(marker['at']), marker.get('class')
+    try:
+        at, kind = epoch(marker.get('at')), marker.get('class')
+    except ValueError:
+        return False
     if marker.get('guard') == 'inflight':  # Still at its prompt: started before the session, not since.
         return marker.get('phase') == 'worker' and at <= began + 1
     # Gas City keeps ending a refused worker and starting another. In a batch step the guard allows two starts.
@@ -304,12 +339,17 @@ def explains(row, launched, status):
 
 
 def check_workers(run, launched, city, status, returncode, settled):
-    """One poll of a batch. Pause only for a refusal in the newest session, not for a batch that has passed.
+    """One poll of a batch. No answer about the workers' login is never a pass: NoResult, and it is asked again.
 
+    returncode: 0 when the batch passed, 1 when it failed, 2 while it runs. wait() sorts out every other ending first.
     settled: the batch has ended or run out of time, so there is no next poll.
     """
     login, rows = sessions(batch.command, city)
-    if login and login != launched['account_hash']:
+    if login is None:
+        raise batch.NoResult('the workers\' login could not be read')
+    if login['state'] != 'valid':
+        run.refuse({'missing': 'the workers\' login was removed', 'damaged': 'the workers\' login was damaged'}[login['state']])
+    if login['account'] != launched['account_hash']:
         run.refuse('the workers\' login was changed to another account')
     newest = rows[-1] if rows else None
     if returncode == 0 or newest is None or newest['state'] in (None, 'task_started'):
@@ -352,10 +392,15 @@ def remove_login(record):
 
 def closing_reading(run):
     """What the last calls used. The step's result is already saved, so a failure only leaves the cost unknown."""
+    account = run.current['account']
     try:
-        run.current.setdefault('usage', []).append(dict(reading=read(run.current['account'], refresh=False)))
+        run.current.setdefault('usage', []).append(dict(reading=read(account, refresh=False)))
         run.save()
-    except (batch.Stop, batch.NoResult, OSError, subprocess.SubprocessError):
+    except batch.Stop as exc:  # This step made its calls before, so it keeps its result. probe() refuses the next one.
+        run.data.setdefault('account_stops', {})[str(account)] = str(exc)
+        run.save()
+        print(f'STOP: {exc}. This run makes no further Codex call.', flush=True)
+    except (batch.NoResult, OSError, subprocess.SubprocessError):
         print('Codex usage after this step could not be read.', flush=True)
 
 

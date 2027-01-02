@@ -1,5 +1,7 @@
 """factory-run on a Codex account: a fake host with no Docker, login or model call. See codex/login.py for the real CLI."""
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -7,11 +9,13 @@ import runpy
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from infra.operator import codex, factory_limits as limits
+from infra.operator import codex, codex_container as container, factory_limits as limits
 from infra.planner import runner
 from infra.tests import test_factory_run as host
 from infra.tests.test_planner_runner import codex_stream
@@ -76,8 +80,11 @@ def fake_command():
             probes[0] += 1
             event('probe', refresh)
             value = usage(**case.get('usage', {}))
-            if (at := case.get('from_probe')) and probes[0] < at:
+            if (at := case.get('from_probe')) and probes[0] < at or probes[0] > case.get('until_probe', 99):
                 value = usage()
+            if spent.exists() and case.get('stops', 0) >= (refusals := (home / 'calls').read_text().count('reset-read ') + 1):
+                event('reset-read', refusals)
+                signal.raise_signal(getattr(signal, case['signal']))
             if 'CLIMB' in os.environ:  # Three points per reading.
                 count = (home / 'calls').read_text().count('probe ')
                 value['limits']['windows'][0]['usedPercent'] += 3 * count
@@ -102,7 +109,7 @@ def fake_command():
                     if case.get('unreadable'):
                         return subprocess.CompletedProcess((), 1, b'', b'')
                     now = int(time.time())
-                    rows = [dict(type='login', account=case.get('worker_account', ACCOUNT))]
+                    rows = [dict(dict(type='login', state='valid', account=ACCOUNT), **case.get('worker_login', {}))]
                     if case.get('limit') == 'batch' and (home / 'snapshot').exists():
                         refuse()
                         rows.append(session(now, **case.get('session', {})))
@@ -136,6 +143,8 @@ def fake_command():
                 assert (home / 'login-copy').exists()
             if 'pilot-run' in args and args[args.index('pilot-run') + 1] == 'wait' and case.get('limit') == 'batch':
                 event('wait')
+                if 'wait_error' in case:
+                    return subprocess.CompletedProcess((), case['wait'], b'', case['wait_error'].encode())
                 return subprocess.CompletedProcess((), case.get('wait', 2), b'Run run-1234: fail', b'')
             if args[-1] == 'status' and case.get('limit') == 'batch' and (home / 'snapshot').exists():
                 if case.get('wait') == 0:
@@ -150,11 +159,16 @@ def fake_command():
             failure = case.get('call', {}).get(step) or ('limit' if case.get('limit') == step else None)
             if failure == 'limit':
                 refuse()
-            if failure in ('auth-bridge', 'credential_leak', 'timeout'):
-                raise runner.Refused({'auth-bridge': 'auth'}.get(failure, failure), 'NOT_FOR_LOGS')
-            stdout.write_bytes(codex_stream(failure or 'ok'))
-            stderr.write_bytes(b'')
-            return {'limit': 1, 'auth': 1}.get(failure, 0)
+            try:
+                if failure in ('auth-bridge', 'credential_leak', 'timeout'):
+                    raise runner.Refused({'auth-bridge': 'auth'}.get(failure, failure), 'NOT_FOR_LOGS')
+                stdout.write_bytes(codex_stream(failure or 'ok'))
+                stderr.write_bytes(b'')
+                return {'limit': 1, 'auth': 1}.get(failure, 0)
+            finally:  # As the runner does. CallTests uses the real one.
+                if case.get('left_behind'):
+                    (home / 'login-container').write_text(str(os.getpid()))
+                    raise runner.Refused('cleanup_failed', 'NOT_FOR_LOGS') from None
 
         def model(out, volume):
             assert volume == 'gascity-codex-login-2'
@@ -166,9 +180,18 @@ def fake_command():
 
         def plan(argv):
             out = Path(argv[argv.index('--output') + 1])
-            for _ in range(case.get('calls', 1)):
-                status = model(out.parent, argv[argv.index('--login-volume') + 1])
-                assert status == 0
+            before = {stop: signal.signal(stop, runner.interrupted) for stop in runner.STOP_SIGNALS}
+            try:
+                for _ in range(case.get('calls', 1)):
+                    status = model(out.parent, argv[argv.index('--login-volume') + 1])
+                    assert status == 0
+            except runner.Refused as exc:
+                out.mkdir()
+                (out / 'planner-run.json').write_text(json.dumps(dict(outcome='refused', reason=exc.reason)))
+                return 2
+            finally:
+                for stop, handler in before.items():
+                    signal.signal(stop, handler)
             return planner(argv)
 
         def reviewed(name):
@@ -343,9 +366,29 @@ class CodexRunTests(unittest.TestCase):
         self.assertEqual(self.tries[-1]['account_hash'], OTHER)
         self.assertEqual(self.count('call'), 1)
         self.setUp()
-        self.assertIn('login was changed', self.invoke(*self.new, worker_account=OTHER, status=1))
+        self.assertIn('login was changed', self.invoke(*self.new, worker_login=dict(account=OTHER), status=1))
         self.assertEqual(self.tries[-1]['outcome'], 'fail')
         self.assertFalse((self.home / 'login-copy').exists())
+
+    def test_a_batch_passes_only_with_the_login_it_was_launched_with(self):
+        for state in ('missing', 'damaged'):
+            for limit in ({}, dict(limit='batch')):  # A passed batch, and one whose worker was also refused.
+                with self.subTest(state=state, limit=limit):
+                    self.setUp()
+                    word = {'missing': 'removed'}.get(state, state)
+                    self.assertIn(f"workers' login was {word}", self.invoke(*self.new, worker_login=dict(state=state), status=1, **limit))
+                    self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome'], self.count('collect')), ('wait', 'fail', 0))
+                    self.assertFalse((self.home / 'login-copy').exists() or (self.home / 'city').exists())
+                    self.resume(status=1)
+                    self.assertEqual((self.count('wait'), self.count('call')), (1, 1))
+        # No answer is neither a pass nor a stop. The factory stays for the next look.
+        for case in (dict(worker_login=dict(state='unreadable')), dict(worker_login=dict(account='short')), dict(unreadable=True)):
+            with self.subTest(case=case):
+                self.setUp()
+                self.invoke(*self.new, status=1, **case)
+                self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome'], self.count('collect')), ('wait', 'no_result', 0))
+                self.resume()
+                self.assertEqual((self.outcomes('wait'), self.count('launch')), (['no_result', 'pass'], 1))
 
     def test_a_limit_pauses_every_headless_step(self):
         for step in ('plan', 'review', 'fix-plan', 'recheck'):
@@ -402,6 +445,53 @@ class CodexRunTests(unittest.TestCase):
                     self.setUp()
                     self.assertIn(reason, self.invoke(*self.new, mode='fix', call={step: failure}, status=1))
                     self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome']), (step, 'fail'))
+
+    def test_a_failed_container_removal_changes_no_refusal(self):
+        for step in ('plan', 'review'):
+            for failure, reason in (('auth', 'codex-login 2 again'), ('auth-bridge', 'codex-login 2 again'),
+                                    ('reroute', 'another model'), ('credential_leak', 'login value'), ('limit', None)):
+                with self.subTest(step=step, failure=failure):
+                    self.setUp()
+                    self.env['RM_FAILS'] = '1'
+                    case = dict(call={step: failure}, left_behind=True)
+                    if step == 'review':  # Only the review's container stays.
+                        self.invoke(*self.new, kill='collect')
+                    calls = self.count('call') if step == 'review' else 0
+                    for again in (False, True):
+                        said = self.invoke(*(['resume', self.path.parent.name] if again or step == 'review' else self.new), status=1, **case)
+                        self.assertIn('could not be removed', said)
+                        self.assertNotIn('summary', self.data)
+                        self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome']), (step, 'fail' if reason else 'paused'))
+                        self.assertEqual(self.count('call'), calls + 1)
+                    del self.env['RM_FAILS']
+                    said = self.resume(status=1 if reason else 75)
+                    self.assertIn(reason or 'five_hour refusal', said)
+                    self.assertFalse((self.home / 'login-container').exists())
+                    self.assertEqual(self.count('call'), calls + 1)
+        # An answer that was fine is still worth nothing while its container may run.
+        self.setUp()
+        self.invoke(*self.new, left_behind=True, status=1)
+        self.assertEqual((self.tries[-1]['outcome'], self.tries[-1]['reason']), ('no_result', 'cleanup_failed'))
+
+    def test_interrupts_while_the_reset_is_read_never_spend_a_try(self):
+        for step in ('plan', 'review', 'batch'):
+            for name in ('SIGINT', 'SIGTERM'):
+                with self.subTest(step=step, name=name):
+                    self.setUp()
+                    self.invoke(*self.new, limit=step, stops=1, signal=name, status=75)
+                    last = self.tries[-1]
+                    self.assertEqual((last['outcome'], last['until'], last['limit']['window']), ('paused', limits.utc(NOW + 600), 'five_hour'))
+                    self.assertFalse((self.home / 'city').exists() or (self.home / 'login-copy').exists())
+                    # A second one leaves the reading to the next wake, as a kill does.
+                    self.setUp()
+                    self.invoke(*self.new, limit=step, stops=2, signal=name, status=-signal.SIGINT)
+                    self.assertEqual((self.tries[-1]['outcome'], 'limit' in self.tries[-1]), ('running', False))
+                    self.resume(limit=step, status=75)
+                    self.assertEqual(self.tries[-1]['until'], limits.utc(NOW + 600))
+                    self.advance()
+                    self.resume()
+                    self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
+                    self.assertNotIn('no_result', [t['outcome'] for t in self.tries])
 
     def test_kills_around_a_refused_call_keep_it_a_pause(self):
         for point in ('pause-running', 'pause-paused', 'pause-summary'):
@@ -475,6 +565,46 @@ class CodexRunTests(unittest.TestCase):
         self.env['POLL_SECONDS'] = '5700'
         self.invoke(*self.new, limit='batch', status=75)
         self.assertEqual((self.count('wait'), self.outcomes('wait')), (1, ['paused']))
+
+    def test_damaged_records_are_final_whatever_a_session_says(self):
+        for case in ({}, dict(unreadable=True), dict(worker_login=dict(state='unreadable'))):
+            with self.subTest(case=case):
+                self.setUp()
+                self.invoke(*self.new, limit='batch', wait=3, status=1,
+                            wait_error='pilot-run: workflow w1 reports pass but the ledger is damaged', **case)
+                self.assertEqual((self.tries[-1]['outcome'], self.outcomes('launch')), ('fail', ['pass']))
+                self.assertIn('batch_failed', self.tries[-1]['reason'])
+                self.assertNotIn('rejection', self.tries[-1])
+                self.assertFalse((self.home / 'city').exists() or (self.home / 'login-copy').exists())
+                self.resume(status=1)
+                self.assertEqual(self.count('launch'), 1)
+        # Exit 1 without the batch's own line is a lost connection. It says nothing, so a limit can't explain it.
+        self.setUp()
+        self.invoke(*self.new, limit='batch', wait=1, wait_error='error during connect', status=1)
+        self.assertEqual((self.tries[-1]['outcome'], self.outcomes('launch')), ('no_result', ['pass']))
+
+    def test_bad_times_in_a_session_file_end_the_batch_as_a_failure(self):
+        for change in (dict(started='2027-13-45T00:00:00Z'), dict(at='2027-01-01T99:00:00Z'), dict(at=None)):
+            with self.subTest(change=change):
+                self.setUp()
+                self.assertIn('batch_failed', self.invoke(*self.new, limit='batch', wait=1, session=change, status=1))
+                self.assertEqual(self.tries[-1]['outcome'], 'fail')
+                self.assertFalse((self.home / 'city').exists() or (self.home / 'login-copy').exists())
+
+    def test_credits_at_the_closing_reading_stop_the_run_before_its_next_call(self):
+        credits = dict(credits=dict(hasCredits=True, unlimited=False, balance='5'))
+        # Seen after the batch, and gone again at the next reading: still a stop, without that reading.
+        said = self.invoke(*self.new, usage=credits, from_probe=3, until_probe=3, status=1)
+        self.assertIn('STOP: codex-2: it has credits', said)
+        self.assertNotIn('could not be read', said)
+        self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome']), ('review', 'fail'))
+        self.assertIn('credits', self.tries[-1]['reason'])
+        self.assertEqual((self.count('call'), self.count('probe')), (1, 3))
+        # After the last call there is nothing left to stop, but the reason is said and saved.
+        self.setUp()
+        self.assertIn('STOP: codex-2: it has credits', self.invoke(*self.new, usage=credits, from_probe=5))
+        self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
+        self.assertIn('credits', self.data['account_stops']['2'])
 
     def test_batch_that_passed_ignores_a_late_refusal(self):
         self.invoke(*self.new, limit='batch', wait=0)
@@ -581,6 +711,358 @@ class ContainerTests(unittest.TestCase):
             with patch.object(codex.batch, 'command', return_value=subprocess.CompletedProcess((), 0, output, b'')):
                 with self.assertRaises(limits.NoResult):
                     codex.ask('probe', mounts=())
+
+    def test_a_timeout_names_the_step_and_not_the_program(self):
+        with patch.object(subprocess, 'run', side_effect=lambda argv, **kwargs: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(argv, kwargs['timeout']))):
+            for call in (lambda: codex.ask('copy', mounts=()), lambda: codex.sessions(codex.batch.command, 'city')):
+                with self.assertRaises(limits.NoResult) as caught:
+                    call()
+                self.assertIn('in time', str(caught.exception))
+                self.assertLess(len(str(caught.exception)), 100)
+
+    def test_only_one_container_at_a_time_has_a_login_volume(self):
+        done = []
+
+        def command(*args, **kwargs):
+            done.append(args)
+            return subprocess.CompletedProcess(args, 0, b'abc\n' if args[1] == 'ps' else json.dumps(usage()).encode(), b'')
+
+        with patch.object(codex.batch, 'command', command):
+            codex.read(2)
+        label = 'org.gascity.codex.login=gascity-codex-login-2'
+        self.assertEqual([args[1] for args in done], ['ps', 'wait', 'ps', 'rm', 'run'])  # Wait for the other one first.
+        self.assertEqual({args[-1] for args in done if args[1] == 'ps'}, {'label=' + label})
+        self.assertIn(('--label', label), list(zip(done[-1], done[-1][1:])))
+
+    def test_every_limit_counts_for_credits_and_spending(self):
+        row = dict(usage()['limits'], credits=None)
+        self.assertEqual(codex.checked(2, usage(others=[row]))['plan'], 'plus')
+        paid = dict(hasCredits=True, unlimited=False, balance='0')
+        for change, reason in ((dict(credits=paid), 'credits'), (dict(credits=dict(paid, hasCredits='no')), 'missing or unclear'),
+                               (dict(spendLimit=True), 'spending'), (dict(spendLimit=None), 'spending')):
+            with self.subTest(change=change), self.assertRaisesRegex(limits.Stop, reason):
+                codex.checked(2, usage(others=[row, dict(row, **change)]))
+
+
+class CallTests(unittest.TestCase):
+    """checked_calls around the planner's real run_container, with only Docker faked."""
+
+    def call(self, case='ok', status=None, *, inspect=None, removed=1):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        stream = codex_stream(case)
+        status = {'limit': 1, 'auth': 1}.get(case, 0) if status is None else status
+        run = SimpleNamespace(current=dict(account=2, usage=[]), probed=True, save=lambda: None, refuse=self.refuse)
+        child = SimpleNamespace(returncode=status, poll=lambda: status)
+        run.current['usage'].append(dict(reading=dict(token_expires='2099-01-01T00:00:00Z')))
+
+        def docker(*args):
+            if args[0] == 'inspect' and inspect:
+                raise inspect
+            return json.dumps(dict(Status='exited', Error='', ExitCode=status)).encode()
+
+        with (patch.object(runner, 'docker', docker), patch.object(subprocess, 'Popen', return_value=child),
+              patch.object(runner.codex_exec, 'capture', return_value=(stream, b'')), patch.object(runner, 'ignore_stop_signals'),
+              patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess((), removed, b'', b'daemon is busy')),
+              patch.object(codex, 'refused', lambda run, record: self.refuse(record['codex_error_info'])), codex.checked_calls(run)):
+            return runner.run_container(['docker', 'create', runner.CODEX_EXEC], 'x', directory / 'out', directory / 'err', 60)
+
+    def refuse(self, reason):
+        raise limits.Stop(reason)
+
+    def test_the_calls_own_refusal_outlives_a_failed_removal(self):
+        for removed in (0, 1):
+            for case, status, reason in (('limit', 1, codex.REFUSED), ('auth', 1, 'codex-login 2 again'), ('reroute', 0, 'another model'),
+                                         ('ok', runner.codex_exec.AUTH, 'codex-login 2 again'),
+                                         ('ok', runner.codex_exec.SECRET, 'login value')):
+                with self.subTest(case=case, status=status, removed=removed), self.assertRaisesRegex(limits.Stop, reason):
+                    self.call(case, status, removed=removed)
+        self.assertEqual(self.call(removed=0), 0)
+        with self.assertRaises(runner.Refused) as caught:  # A good answer is no answer while its container may run.
+            self.call(removed=1)
+        self.assertEqual(caught.exception.reason, 'cleanup_failed')
+
+    def test_a_saved_refusal_counts_when_docker_fails_or_the_owner_stops_after_it(self):
+        for error in (runner.Refused('docker_failed', ''), KeyboardInterrupt()):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(limits.Stop, codex.REFUSED):
+                    self.call('limit', inspect=error, removed=0)
+                with self.assertRaises(type(error)):  # And without one, the failure stays what it was.
+                    self.call(inspect=error, removed=0)
+
+
+class WorkerTests(unittest.TestCase):
+    """One poll of a batch, from the container's own lines."""
+
+    def poll(self, *rows, polls=1, markers=(), returncode=2, settled=False):
+        lines = [dict(type='login', state='valid', account=ACCOUNT), *rows]
+        answer = subprocess.CompletedProcess((), 0, '\n'.join(map(json.dumps, lines)).encode(), b'')
+        run = SimpleNamespace(limit_seen=False, refuse=self.fail)
+        guard = markers[0]['guard'] if markers else 'clear'
+        with (patch.object(codex.batch, 'command', return_value=answer), patch.object(time, 'time', return_value=NOW + 40),
+              patch.object(codex, 'refused', side_effect=limits.Pause('limit')) as refused):
+            try:
+                for _ in range(polls):
+                    codex.check_workers(run, dict(account_hash=ACCOUNT, dispatched=NOW), 'city', dict(guard=guard, markers=list(markers)),
+                                        returncode, settled)
+            except limits.Pause:
+                return refused.call_args.args[1]['started']
+        return None
+
+    def test_only_the_newest_session_explains_a_batch(self):
+        old, new = session(NOW), session(NOW + 9, id='01a2d687-0730-7db1-8c0c-e144a62d68bc',
+                                         file='rollout-y-01a2d687-0730-7db1-8c0c-e144a62d68bc.jsonl')
+        inflight = [marker(NOW + 9)]
+        self.assertEqual(self.poll(dict(old, error=None), new, settled=True, markers=inflight), new['started'])
+        for name, change in dict(passed=dict(error=None), running=dict(state='task_started', error=None), other=dict(error='unauthorized'),
+                                 date=dict(started='2027-13-45T00:00:00Z'), hour=dict(at='2027-01-01T99:00:00Z'), endless=dict(at=None),
+                                 aborted=dict(state='turn_aborted', at=None), number=dict(started=5), name=dict(id='x')).items():
+            with self.subTest(name):
+                self.assertIsNone(self.poll(old, dict(new, **change), settled=True))
+        self.assertIsNone(self.poll(old, dict(type='session', file=new['file']), settled=True))  # Unusable in the container.
+        self.assertIsNone(self.poll(settled=True))
+
+    def test_when_one_look_is_enough(self):
+        row, hold = session(NOW), marker(NOW + 30, guard='hold', reaped_all=True, **{'class': 'relaunch_limit'})
+        self.assertIsNone(self.poll(row, markers=[marker(NOW)]))  # The worker may have finished its task first.
+        self.assertTrue(self.poll(row, markers=[marker(NOW)], polls=2))
+        self.assertIsNone(self.poll(row, polls=2))  # Nobody is at the prompt any more, so the batch may be moving on.
+        self.assertTrue(self.poll(row, settled=True))
+        self.assertTrue(self.poll(row, markers=[hold]))
+        self.assertIsNone(self.poll(row, markers=[hold], returncode=0))
+
+    def test_a_different_ending_in_between_starts_the_count_again(self):
+        run = SimpleNamespace(limit_seen=True, refuse=self.fail)
+        answer = subprocess.CompletedProcess((), 0, '\n'.join(map(json.dumps, [
+            dict(type='login', state='valid', account=ACCOUNT), session(NOW, error=None)])).encode(), b'')
+        with patch.object(codex.batch, 'command', return_value=answer):
+            codex.check_workers(run, dict(account_hash=ACCOUNT, dispatched=NOW), 'city', dict(guard='inflight', markers=[marker(NOW)]), 2, False)
+        self.assertFalse(run.limit_seen)
+
+    def test_each_part_of_the_guards_state_must_follow_from_the_refusal(self):
+        row = dict(session=session(NOW)['id'], started=limits.utc(NOW), at=limits.utc(NOW + 5), state='task_complete', seat=codex.SEATS[0],
+                   requested=True, error=codex.REFUSED)
+        hold = marker(NOW + 30, guard='hold', reaped_all=True, **{'class': 'worker_wall_time_exceeded'})
+        left = dict(hold, **{'class': 'cli_exit_failure', 'provider': 'codex'})
+
+        def explains(row=row, *markers):
+            with patch.object(time, 'time', return_value=NOW + 40):
+                return codex.explains(row, dict(dispatched=NOW), dict(markers=list(markers)))
+
+        for good in (marker(NOW), hold, left, dict(hold, phase='prepare', **{'class': 'relaunch_limit'})):
+            self.assertTrue(explains(row, good))
+        for name, bad in {'inflight for later': marker(NOW + 30), 'inflight in prepare': marker(NOW, phase='prepare'),
+                          'inflight of another CLI': marker(NOW, cli='claude'), 'hold of another CLI': dict(hold, cli='claude'),
+                          'hold in prepare': dict(hold, phase='prepare'), 'exit in prepare': dict(left, phase='prepare'),
+                          'exit without the provider': dict(left, provider=None), 'exit of another provider': dict(left, provider='claude'),
+                          'other class': dict(hold, **{'class': 'worker_stop_incomplete'}), 'not reaped': dict(hold, reaped_all=False),
+                          'before the refusal': dict(hold, at=limits.utc(NOW + 4)), 'bad date': dict(hold, at='2027-13-45T00:00:00Z'),
+                          'no date': dict(hold, at=None), 'other state': dict(hold, guard='clear'), 'no marker': 'x'}.items():
+            with self.subTest(name):
+                self.assertFalse(explains(row, bad))
+        for name, change in {'before the launch': dict(started=limits.utc(NOW - 61)), 'ends first': dict(at=limits.utc(NOW - 1)),
+                             'in the future': dict(at=limits.utc(NOW + 101)), 'seat': dict(seat=None), 'model': dict(requested=False),
+                             'aborted': dict(state='turn_aborted'), 'error': dict(error='other')}.items():
+            with self.subTest(name):
+                self.assertFalse(explains(dict(row, **change)))
+        self.assertTrue(explains(row))
+        self.assertFalse(codex.explains(row, dict(dispatched=NOW), dict(markers=None)))
+
+
+class Logins:
+    """codex_container.py itself, on temporary directories instead of volumes."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ('home', 'run', 'new', 'city'):
+            (self.root / name).mkdir()
+        self.enterContext(patch.multiple(container, LOGIN=self.root, SOURCE=self.root / 'run/auth.json', TARGET=self.root / 'city'))
+
+    def login(self, account='first account', **changes):
+        return dict(dict(auth_mode='chatgpt', OPENAI_API_KEY=None, last_refresh='then', tokens=dict(
+            id_token='id', access_token='access', refresh_token='REFRESH', account_id=account)), **changes)
+
+    def write(self, place, login):
+        (self.root / place / 'auth.json').write_text(json.dumps(login))
+
+    def saved(self, place):
+        return json.loads((self.root / place / 'auth.json').read_bytes())
+
+    def main(self, *args):
+        handlers = {stop: signal.getsignal(stop) for stop in runner.STOP_SIGNALS}
+        old, out = os.umask(0o077), io.StringIO()
+        try:
+            with redirect_stdout(out):
+                container.main(*args)
+        finally:
+            os.umask(old)
+            for stop, handler in handlers.items():
+                signal.signal(stop, handler)
+        return json.loads(out.getvalue())
+
+
+class CustodyTests(Logins, unittest.TestCase):
+    def test_the_refresh_token_never_leaves_the_home_login(self):
+        login = self.login()
+        self.write('home', login)
+        container.publish(login, login['tokens'])
+        self.assertEqual(self.saved('home'), login)
+        self.assertEqual(self.saved('run'), self.login(tokens=dict(login['tokens'], refresh_token='')))
+        self.assertEqual(self.main('copy'), dict(copied=True))
+        self.assertEqual(self.saved('city/.codex'), self.saved('run'))
+        self.assertNotIn('REFRESH', (self.root / 'city/.codex/auth.json').read_text())
+        self.assertEqual((self.root / 'city/.codex/auth.json').stat().st_mode & 0o777, 0o600)
+        # If the published file ever held one, no factory gets it.
+        (self.root / 'city/.codex/auth.json').unlink()
+        self.write('run', login)
+        self.assertEqual(self.main('copy'), dict(error='login'))
+        self.assertFalse((self.root / 'city/.codex/auth.json').exists())
+
+    def test_only_a_chatgpt_login_is_usable(self):
+        self.write('home', self.login())
+        self.assertEqual(self.main('identity'), dict(account=ACCOUNT))
+        tokens = self.login()['tokens']
+        for name, login in {'key': self.login(OPENAI_API_KEY='sk-x'), 'mode': self.login(auth_mode='apikey'), 'no mode': self.login(auth_mode=None),
+                            'no account': self.login(tokens=dict(tokens, account_id='')), 'no tokens': self.login(tokens=None),
+                            'list': []}.items():
+            with self.subTest(name):
+                self.write('home', login)
+                self.assertEqual(self.main('identity'), dict(error='login'))
+                # Nor does it replace a good one.
+                self.write('home', self.login())
+                self.write('new', login)
+                self.assertEqual(self.main('accept'), dict(error='login'))
+                self.assertEqual(self.saved('home'), self.login())
+
+    def test_accepting_can_be_repeated_from_any_point(self):
+        other = self.login('another account')
+        for point in ('start', 'moved', 'published', 'done'):
+            with self.subTest(point):
+                self.setUp()
+                self.write('home', self.login())
+                self.write('new', other)
+                if stop := {'moved': 'publish', 'published': 'forget'}.get(point):
+                    with patch.object(container, stop, side_effect=OSError), self.assertRaises(OSError):
+                        container.accept()
+                elif point == 'done':
+                    container.accept()
+                self.assertEqual(self.main('accept'), dict(account=OTHER))
+                self.assertEqual(self.saved('home'), other)
+                self.assertEqual(self.saved('run')['tokens']['account_id'], 'another account')
+                self.assertEqual(os.listdir(self.root / 'new'), [])
+
+    def sessions(self):
+        """The program as the city runs it, and the host's reading of it."""
+        env = dict(HOME=str(self.root / 'city'), PATH=os.environ['PATH'])
+        return codex.sessions(lambda *args, **kwargs: subprocess.run(
+            [sys.executable, '-I', *args[args.index('-c'):]], env=env, capture_output=True, timeout=20), 'city')
+
+    def rollout(self, number, *events, tail=b''):
+        name = f'01a2d687-0730-7db1-8c0c-e144a62d68b{number}'
+        day = self.root / 'city/.codex/sessions/2027/01/02'
+        day.mkdir(parents=True, exist_ok=True)
+        meta = dict(type='session_meta', payload=dict(id=name, cwd=codex.SEATS[0], timestamp='2027-01-02T00:00:00.1Z'))
+        turn = dict(type='turn_context', payload=dict(model='gpt-6-luna', effort='medium', text='NOT_FOR_LOGS'))
+        path = day / f'rollout-2027-01-02T00-00-0{number}-{name}.jsonl'
+        path.write_bytes(b''.join(json.dumps(row).encode() + b'\n' for row in (meta, turn, *events)) + tail)
+        return path
+
+    def ending(self, error=codex.REFUSED, kind='task_complete', at='2027-01-02T00:00:05.1Z'):
+        return dict(type='event_msg', timestamp=at, payload=dict(type=kind, error=error and dict(codex_error_info=error, message='NOT_FOR_LOGS')))
+
+    def test_a_workers_ending_is_read_from_its_session_file(self):
+        (self.root / 'city/.codex').mkdir()
+        self.write('city/.codex', self.login(tokens=dict(self.login()['tokens'], refresh_token='')))
+        self.rollout(1, self.ending())
+        self.rollout(2, self.ending(None))
+        self.rollout(3, self.ending(), self.ending(None, 'task_started'))
+        self.rollout(4, self.ending(dict(nested='error')))
+        self.rollout(5, self.ending(), tail=json.dumps(self.ending(None, 'task_started')).encode())  # A line still being written.
+        login, rows = self.sessions()
+        self.assertEqual(login, dict(state='valid', account=ACCOUNT))
+        self.assertEqual([(row['state'], row['error']) for row in rows],
+                         [('task_complete', codex.REFUSED), ('task_complete', None), ('task_started', None), ('task_complete', 'other'),
+                          ('task_complete', codex.REFUSED)])
+        self.assertTrue(all(row['seat'] and row['requested'] for row in rows))
+        self.assertNotIn('NOT_FOR_LOGS', json.dumps(rows))
+        # Files that can't be used stay in line, the newest included.
+        self.rollout(6, self.ending(at=None))
+        self.rollout(7, tail=b'{]\n')
+        self.rollout(8).write_bytes(b'')
+        with self.rollout(9).open('ab') as big:
+            big.truncate(65 * 1024 * 1024)
+        _, rows = self.sessions()
+        self.assertEqual([row['state'] for row in rows[-4:]], [None] * 4)
+        self.assertEqual(len(rows), 9)
+
+    def test_what_became_of_the_workers_login(self):
+        home = self.root / 'city/.codex'
+        with patch.object(time, 'sleep'):
+            self.assertEqual(container.worker_login(home)['state'], 'missing')
+            home.mkdir()
+            self.assertEqual(container.worker_login(home)['state'], 'missing')
+            for data in (b'', b'{', json.dumps(self.login(OPENAI_API_KEY='sk-x')).encode(),
+                         json.dumps(self.login(account='\ud800')).encode()):
+                (home / 'auth.json').write_bytes(data)
+                self.assertEqual(container.worker_login(home)['state'], 'damaged')
+            (home / 'auth.json').unlink()
+            (home / 'auth.json').mkdir()
+            self.assertEqual(container.worker_login(home)['state'], 'unreadable')
+            (home / 'auth.json').rmdir()
+        # A write that is half done at the first look is no damage.
+        (home / 'auth.json').write_bytes(b'{')
+        with patch.object(time, 'sleep', lambda _: self.write('city/.codex', self.login('another account'))):
+            self.assertEqual(container.worker_login(home), dict(type='login', state='valid', account=OTHER))
+
+
+class SignInTests(Logins, unittest.TestCase):
+    """codex-login while it replaces a login. Its container is codex_container.py on the temporary directories."""
+
+    def save(self, *faults):
+        """Each fault hits one accept container: before it runs, after it (its answer is lost), or Ctrl-C at that moment."""
+        self.write('home', self.login())
+        self.write('new', self.login('another account'))
+        faults = iter(faults)
+
+        def ask(action, **options):
+            self.assertEqual(action, 'accept')
+            fault = next(faults, None)
+            if fault == 'before':
+                raise limits.NoResult('NOT_FOR_LOGS')
+            answer = self.main('accept')
+            if fault == 'interrupt':
+                signal.raise_signal(signal.SIGINT)
+            if fault == 'after':
+                raise limits.NoResult('NOT_FOR_LOGS')
+            return answer
+
+        script = runpy.run_path(str(host.ROOT / 'infra/operator/codex-login'))['save']
+        with patch.object(codex, 'ask', ask), patch.object(codex, 'finish_containers') as finished:
+            try:
+                script(1, dict(account=OTHER))
+                raised = None
+            except (limits.Stop, KeyboardInterrupt) as exc:
+                raised = exc
+        self.assertTrue(finished.called)
+        return script.__globals__['state'], raised
+
+    def test_it_says_what_is_true_of_the_saved_login(self):
+        for faults in ((), ('before',), ('after',), ('interrupt',)):
+            with self.subTest(faults):
+                state, raised = self.save(*faults)
+                self.assertEqual(state, 'the new login is saved')
+                self.assertEqual(type(raised), KeyboardInterrupt if 'interrupt' in faults else type(None))
+                self.assertEqual(self.saved('home'), self.login('another account'))
+        for faults in (('before', 'before'), ('after', 'after')):
+            with self.subTest(faults):
+                state, raised = self.save(*faults)
+                self.assertIn('may or may not', str(raised))
+                self.assertIn('codex-login 1 --check', str(raised))
+                self.assertNotIn('unchanged', str(raised))
+        self.login, good = (lambda *args: dict(good(), auth_mode='x') if args else good()), self.login
+        state, raised = self.save()
+        self.assertIn('an earlier login is unchanged', str(raised))
+        self.assertEqual(self.saved('home'), good())
 
 
 class CostTests(unittest.TestCase):

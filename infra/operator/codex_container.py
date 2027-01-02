@@ -18,6 +18,7 @@ import time
 CODEX = '/opt/codex/codex'
 SETTINGS = ('cli_auth_credentials_store=file', 'check_for_update_on_startup=false', 'features.apps=false',
             'features.plugins=false', 'web_search=disabled')
+LOGIN, SOURCE, TARGET = Path('/login'), Path('/from/auth.json'), Path('/to')  # Where codex.py mounts them.
 SECONDS = 45  # For one probe. codex.py waits longer, so a refreshed login is always saved.
 
 
@@ -96,7 +97,7 @@ def publish(login, tokens):
     """The copy that model containers and workers get. It can't refresh the login."""
     copy = dict(auth_mode='chatgpt', OPENAI_API_KEY=None, last_refresh=login.get('last_refresh'),
                 tokens=dict({k: tokens[k] for k in ('id_token', 'access_token', 'account_id')}, refresh_token=''))
-    directory = open_directory('/login/run')
+    directory = open_directory(LOGIN / 'run')
     replace(directory, 'auth.json', json.dumps(copy).encode())
     os.close(directory)
 
@@ -157,7 +158,7 @@ def snapshot(value):
 
 
 def probe(name, refresh):
-    directory = Path('/login') / name
+    directory = LOGIN / name
     _, before = read_login(directory)
     found, usage = server(directory, [
         ('initialize', dict(clientInfo=dict(name='gascity', version='1'))),
@@ -181,7 +182,7 @@ def probe(name, refresh):
 
 
 def forget():
-    for path in Path('/login/new').iterdir():
+    for path in (LOGIN / 'new').iterdir():
         shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
     return dict(forgotten=True)
 
@@ -189,14 +190,17 @@ def forget():
 def sign_in():
     forget()
     return subprocess.call([CODEX, 'login', '--device-auth', *arguments(), '-c', 'forced_login_method=chatgpt'],
-                           env=environment('/login/new'), cwd='/tmp')
+                           env=environment(LOGIN / 'new'), cwd='/tmp')
 
 
 def accept():
-    login, tokens = read_login(Path('/login/new'))
-    os.replace('/login/new/auth.json', '/login/home/auth.json')
-    for path in ('/login/home', '/login/new'):
-        sync(open_directory(path))
+    """Replace the saved login. codex-login repeats this after a lost answer, so a login that has moved stays moved."""
+    if (LOGIN / 'new/auth.json').exists():
+        read_login(LOGIN / 'new')
+        os.replace(LOGIN / 'new/auth.json', LOGIN / 'home/auth.json')
+        for name in ('home', 'new'):
+            sync(open_directory(LOGIN / name))
+    login, tokens = read_login(LOGIN / 'home')
     publish(login, tokens)
     forget()
     return dict(account=account(tokens))
@@ -204,10 +208,10 @@ def accept():
 
 def copy():
     """Put the checked copy in a city's home. Workers can write there, so follow no link."""
-    data = Path('/from/auth.json').read_bytes()
+    data = SOURCE.read_bytes()
     if json.loads(data)['tokens']['refresh_token'] != '':
         raise Unusable('login')
-    home = open_directory('/to')
+    home = open_directory(TARGET)
     try:
         os.mkdir('.codex', 0o700, dir_fd=home)
     except FileExistsError:
@@ -218,7 +222,7 @@ def copy():
 
 
 def remove():
-    home = open_directory('/to')
+    home = open_directory(TARGET)
     try:
         directory = open_directory('.codex', dir_fd=home)
     except FileNotFoundError:
@@ -232,6 +236,22 @@ def remove():
             discard(directory, name)
     os.fsync(directory)
     return dict(removed=not any(name.startswith('auth.json') for name in os.listdir(directory)))
+
+
+def worker_login(directory):
+    """Say what became of the workers' copy. Look again before calling it missing or damaged: a write may be half done."""
+    for wait in (1, 1, 0):
+        try:
+            (directory / 'auth.json').read_bytes()
+            return dict(type='login', state='valid', account=account(read_login(directory)[1]))
+        except (FileNotFoundError, NotADirectoryError):
+            state = 'missing'
+        except OSError:
+            state = 'unreadable'  # codex.py takes this for no answer, and asks again.
+        except (Unusable, ValueError):
+            state = 'damaged'
+        time.sleep(wait)
+    return dict(type='login', state=state)
 
 
 def session(path):
@@ -260,16 +280,15 @@ def session(path):
 def sessions():
     """Run in the city itself: how each worker's last turn ended, and whose login the workers have."""
     home = Path.home() / '.codex'
-    try:
-        print(json.dumps(dict(type='login', account=account(read_login(home)[1]))))
-    except Unusable:
-        pass
+    print(json.dumps(worker_login(home)))
     for path in sorted(home.glob('sessions/*/*/*/rollout-*.jsonl'), key=lambda path: path.name)[-20:]:
         try:
-            if path.lstat().st_size <= 64 * 1024 * 1024:
-                print(json.dumps(session(path)))
+            if path.lstat().st_size > 64 * 1024 * 1024:
+                raise ValueError
+            row = session(path)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            continue
+            row = dict(type='session', file=path.name)  # Unusable, but it keeps its place.
+        print(json.dumps(row))
 
 
 def main(action, *args):
@@ -282,7 +301,7 @@ def main(action, *args):
         return sessions()
     try:
         answer = {'probe': probe, 'accept': accept, 'copy': copy, 'remove': remove, 'forget': forget,
-                  'identity': lambda: dict(account=account(read_login(Path('/login/home'))[1]))}[action](*args)
+                  'identity': lambda: dict(account=account(read_login(LOGIN / 'home')[1]))}[action](*args)
     except Unusable as exc:
         answer = dict(error=str(exc))
     print(json.dumps(answer))

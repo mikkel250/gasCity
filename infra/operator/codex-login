@@ -17,9 +17,12 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from infra.operator import batch_steps as batch, codex  # noqa: E402
+from infra.planner import runner  # noqa: E402
 
 # Root, because Docker creates a volume that only root can write. It reads nothing.
 PREPARE = ('for d in home run new; do [ -d "/login/$d" ] || { mkdir -m 0700 "/login/$d" && chown 10001:10001 "/login/$d"; }; done')
+UNCHANGED, SAVED = 'an earlier login is unchanged', 'the new login is saved'
+state = UNCHANGED  # What is true of the saved login if this command stops now.
 
 
 def prepare(account):
@@ -39,13 +42,34 @@ def same_as_other(account, reading):
                for other, volume in codex.VOLUMES.items() if other != account and volume in volumes)
 
 
+def save(account, reading):
+    """Replace the saved login with the one just checked. From here the earlier one may be gone, so finish before stopping."""
+    global state
+    answer = {}
+    with runner.defer_interrupts():
+        state = ('the new login may or may not have replaced the earlier one; '
+                 f'run infra/operator/codex-login {account} --check to see which works')
+        for _ in range(2):  # Accepting twice is safe. The first answer can be lost after the login was replaced.
+            try:
+                codex.finish_containers(codex.whole_login(account))
+                answer = ask('accept', account)
+                break
+            except (batch.NoResult, OSError, subprocess.SubprocessError):
+                continue
+        if answer == dict(account=reading['account']):
+            state = SAVED
+        elif 'error' in answer:  # The container found the new login unusable, and then it replaces nothing.
+            state = UNCHANGED
+    if state != SAVED:
+        raise batch.Stop('the new login could not be saved; ' + state)
+
+
 def sign_in(account):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise batch.Stop('run this yourself, in your own Terminal')
     label = codex.whole_login(account)
     codex.finish_containers(label)
     prepare(account)
-    accepted = False
     try:
         environment = {k: os.environ[k] for k in ('HOME', 'PATH', 'USER', 'TMPDIR', 'TERM') if k in os.environ}
         status = subprocess.call(codex.container('login', mounts=codex.mount(codex.VOLUMES[account], '/login'), network='bridge',
@@ -56,12 +80,10 @@ def sign_in(account):
         reading = codex.read(account, login='new')
         if same_as_other(account, reading):
             raise batch.Stop('this is the same ChatGPT account as the other login; sign in to the other account in the browser')
-        accepted = ask('accept', account).get('account') == reading['account']
-        if not accepted:
-            raise batch.Stop('the new login could not be saved')
+        save(account, reading)
         return reading
     finally:
-        if not accepted:
+        if state != SAVED:
             try:
                 codex.finish_containers(label)
                 ask('forget', account)
@@ -98,7 +120,7 @@ if __name__ == '__main__':
     try:
         main()
     except KeyboardInterrupt:
-        sys.exit('codex-login: stopped; an earlier login is unchanged')
+        sys.exit('codex-login: stopped; ' + state)
     except (batch.Stop, batch.NoResult, OSError, subprocess.SubprocessError) as exc:
         reason = exc if isinstance(exc, (batch.Stop, batch.NoResult)) else type(exc).__name__
         sys.exit(f'codex-login: {reason}')
