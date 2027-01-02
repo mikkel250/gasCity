@@ -75,14 +75,19 @@ def clear(token, restart=False):
         assert (STATE / 'history' / token / 'recovery.json').is_file()
 
 
+def lines():
+    """A reader can catch the CLI halfway through its last line, so leave that one for the next read."""
+    return EVENTS.read_text().rpartition('\n')[0].splitlines()
+
+
 def events():
-    return {e['name']: e for e in map(json.loads, EVENTS.read_text().splitlines())}
+    return {e['name']: e for e in map(json.loads, lines())}
 
 
 def started():
     # Every event but `late`: the stopped CLI's last fork may report itself at any time
     # after the CLI exits, or never if the CLI was killed first. A new launch reports `cli`.
-    return [line for line in EVENTS.read_text().splitlines() if json.loads(line)['name'] != 'late']
+    return [line for line in lines() if json.loads(line)['name'] != 'late']
 
 
 def gone(pid):
@@ -365,6 +370,13 @@ def saved_settings():
 
     plant(outside / 'file', 'mine')
     plant(home / 'auth.json', 'login')
+    # Variables inherited from the tmux server do not move the reset or the programs the hooks run.
+    run('0', HOME='/tmp/outside', GC_BIN='/tmp/outside/gc', PATH='/tmp/outside:' + os.environ['PATH'])
+    assert events()['cli']['environment'] == [
+        '/home/factory', '/usr/local/bin/gc',
+        '/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'], events()['cli']
+    EVENTS.unlink()
+    assert os.listdir(outside) == ['file']
     (home / 'auth.json').chmod(0o400)
     plant(home / 'sessions/2026/rollout.jsonl', 'record')
     restored()  # Nothing is there yet.

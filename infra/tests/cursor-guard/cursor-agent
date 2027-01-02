@@ -20,7 +20,8 @@ CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_T
 
 def identity():
     return dict(comm=Path('/proc/self/comm').read_text().strip(),
-                credentials=sorted(set(CREDENTIALS) & os.environ.keys()))
+                credentials=sorted(set(CREDENTIALS) & os.environ.keys()),
+                environment=[os.environ.get(name) for name in ('HOME', 'GC_BIN', 'PATH')])
 
 
 if sys.argv[1:] in (['--help'], ['--version']):

@@ -113,6 +113,8 @@ def plant_for_worker(home):
     for directory in (home, *(seat / '.codex' for seat in SEATS), Path('/factory/pilot-seats/.codex'),
                       Path('/factory/.codex'), Path('/factory/pilot/.codex')):
         plant(directory)
+    # Make the folder above the seats a project root, so the CLI would look there too.
+    Path('/factory/pilot-seats/.git').mkdir(exist_ok=True)
     # The CLI loads this file into its own environment.
     (home / '.env').write_text(f'HTTPS_PROXY={ELSEWHERE}\nhttps_proxy={ELSEWHERE}\nOPENAI_BASE_URL={ELSEWHERE}/env\n')
 
