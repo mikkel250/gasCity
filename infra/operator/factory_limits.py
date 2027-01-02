@@ -103,14 +103,15 @@ def claude_call(data, status):
 
 
 def reserve(run, used, reset):
-    stop = run.stops.get(run.provider)
+    name = run.current['subscription']
+    stop = run.stops.get(name)
     if stop is None:
         return
     if type(used) not in (int, float) or not 0 <= used <= 100:
-        raise NoResult(f'{run.provider} usage is missing or unreadable')
+        raise NoResult(f'{name} usage is missing or unreadable')
     if used < stop:
         return
-    if run.haiku:
+    if run.provider != 'cursor':
         window, length = 'seven_day', WEEK
     else:
         window, length = 'allowance', 31 * 86400
@@ -122,6 +123,6 @@ def reserve(run, used, reset):
             raise NoResult('Cursor allowance reset is missing or unreadable') from None
     now = time.time()
     if type(reset) is not int or not now < reset <= now + length:
-        raise NoResult(f'{run.provider} {window} reset is missing or unreadable')
-    run.pause(dict(provider=run.provider, kind='reserve', window=window, reset=reset,
+        raise NoResult(f'{name} {window} reset is missing or unreadable')
+    run.pause(dict(provider=name, kind='reserve', window=window, reset=reset,
                    record=dict(usedPercent=used, stopPercent=stop, resetsAt=reset)))

@@ -31,7 +31,7 @@ for path in root.glob('*/*.jsonl'):
 '''
 
 
-def worker_log(command, city, directory, haiku):
+def worker_log(command, city, directory, haiku, sessions=None):
     inside = ('docker', 'exec', city)
     log = directory / 'worker.log'
     try:
@@ -39,6 +39,10 @@ def worker_log(command, city, directory, haiku):
         lines = [line for line in result.stdout.splitlines() if re.fullmatch(rb'(start|returned) -?\d{1,10}', line)]
         if lines:
             log.write_bytes(b'\n'.join(lines) + b'\n')
+        if sessions:
+            with log.open('a') as f:
+                for row in sessions(command, city)[1]:
+                    print(json.dumps(row), file=f)
         if haiku:
             result = command(*inside, 'python3', '-I', '-c', SESSION_TAIL, timeout=10, check=False)
             for line in result.stdout.splitlines():
@@ -53,7 +57,7 @@ def worker_log(command, city, directory, haiku):
                         safe['model'] = row['model']
                     with log.open('a') as f:
                         print(json.dumps(safe), file=f)
-    except (OSError, subprocess.SubprocessError, ValueError, RecursionError):
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError, limits.NoResult):
         pass  # The worker may already be gone.
 
 
@@ -61,14 +65,14 @@ def report_lines(raw):
     # The batch reporter includes free text (trial reasons and check details). Keep just structured fields.
     pattern = re.compile(r'(?:[A-Za-z0-9_-]+ (?:green|red)(?: attempt [0-9]+: (?:no verdict|pass|quality|infra|fail)|: not launched)'
                          r'|Accepted [0-9]+ of [0-9]+ stages|Run run-[a-zA-Z0-9]+: [0-9]+ beads, plan [0-9a-f]{64}'
-                         r'|Base [a-f0-9]{40}, profile (?:auto|haiku)-pilot-v1, config [0-9a-f]{64})')
+                         r'|Base [a-f0-9]{40}, profile (?:auto|haiku|codex)-pilot-v1, config [0-9a-f]{64})')
     return [match[0] for line in raw.decode(errors='replace').splitlines()
             if not line.startswith('sk-') and (match := pattern.match(line))]
 
 
 GUARD_WORDS = {
     'guard': ('clear', 'hold', 'inflight'), 'phase': ('prepare', 'worker'),
-    'cli': ('cursor', 'claude'), 'provider': ('cursor', 'claude'),
+    'cli': ('cursor', 'claude', 'codex'), 'provider': ('cursor', 'claude', 'codex'),
     'class': ('reservation', 'cli_exit_failure', 'worker_wall_time_exceeded', 'worker_stop_incomplete',
               'prepare_failed', 'relaunch_limit'),
 }

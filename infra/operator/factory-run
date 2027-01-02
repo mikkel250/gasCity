@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Take an approved stockroom spec or exported candidate through review to a checked, open or merged PR."""
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import fcntl
 import http.client
@@ -23,7 +24,7 @@ from infra.publisher import stockroom  # noqa: E402
 from infra.reviewer import review_steps  # noqa: E402
 
 ROOT = Path.home() / '.local/state/gascity/factory-runs'
-SECRET = re.compile(r'sk-ant-[\w-]+|gh[a-z]_\w+|github_pat_\w+|[^\s@]+@[^\s@]+')
+SECRET = re.compile(r'\bsk-[\w-]+|eyJ[\w.-]+|gh[a-z]_\w+|github_pat_\w+|[^\s@]+@[^\s@]+')
 
 
 def now():
@@ -42,17 +43,18 @@ class Run:
             except stockroom.Refused as exc:
                 raise batch.Stop(exc.reason) from None
         self.profile = data.get('profile', batch.PROFILE)
-        self.haiku = self.profile == batch.runner.HAIKU_PROFILE
-        if not self.haiku and self.profile != batch.PROFILE:
+        route = batch.routes().get(self.profile)
+        if not route:
             raise batch.Stop('unrecognized run profile')
+        self.provider, self.image = route.provider, route.image
+        if (data.get('account') in batch.codex.VOLUMES) != (self.provider == 'codex'):
+            raise batch.Stop('a Codex run, and only that, needs --account 1 or 2')
         self.model = batch.runner.PLANNER_MODELS[self.profile]
         if any(t['profile'] != self.profile or t['requested_model'] != self.model for t in self.tries):
             raise batch.Stop('run profile or model changed')
-        self.image = batch.haiku.IMAGE if self.haiku else batch.IMAGE
-        self.provider = 'claude' if self.haiku else 'cursor'
-        if self.haiku:
+        if route.check:
             try:
-                batch.haiku.check(self.image)
+                route.check(self.image)
             except ValueError as exc:
                 raise batch.Stop(str(exc)) from None
         self.seed, self.plan, self.collect = ('lineage',) * 3 if data.get('candidate') else ('seed', 'plan', 'collect')
@@ -82,14 +84,17 @@ class Run:
         record.update(end=now(), outcome=outcome, reason=reason, hashes=hashes)
         self.save()
 
+    def refuse(self, reason):
+        """A stop over billing, the login or the model. Saved first, because callers can translate the exception."""
+        self.current['billing_stop'] = reason
+        self.save()
+        raise batch.Stop(reason)
+
     def observe(self, data, status):
         try:
             limit = limits.claude_call(data, status)
         except batch.Stop as exc:
-            # The reviewer can translate exceptions into a generic no_result. Keep the billing stop final.
-            self.current['billing_stop'] = str(exc)
-            self.save()
-            raise
+            self.refuse(str(exc))
         if limit:
             self.pause(limit)
 
@@ -119,6 +124,11 @@ class Run:
         self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
                             outcome='running', reason=None, hashes={}, profile=self.profile, requested_model=self.model,
                             subscription=self.provider, model_reason='only approved profile with quota')
+        if self.provider == 'codex':  # The account belongs to the try, never to the whole run.
+            account = self.data['account']
+            if name in ('wait', 'fix-wait'):
+                account = self.latest(name.replace('wait', 'launch'))['account']
+            self.current.update(account=account, subscription=f'codex-{account}')
         if name == 'merge':
             self.current['merge_requested'] = False
         if name in ('wait', 'fix-wait'):
@@ -131,10 +141,12 @@ class Run:
         self.tries.append(self.current)
         self.save()
         print(f'{name}: {self.out}', flush=True)
-        observer = batch.haiku.observe_call.set(self.observe if self.haiku else None)
+        observer = batch.haiku.observe_call.set(self.observe if self.provider == 'claude' else None)
+        self.probed = self.limit_seen = False
         try:
             self.out.mkdir()
-            work(self)
+            with batch.codex.checked_calls(self) if self.provider == 'codex' else nullcontext():
+                work(self)
         except batch.Pause as exc:
             outcome, reason = 'paused', str(exc)
         except batch.Stop as exc:
@@ -154,6 +166,16 @@ class Run:
             self.settle_limit(self.current)
         else:
             self.finish(self.current, outcome, reason)
+            if self.provider == 'codex' and name in ('wait', 'fix-wait', 'review', 'recheck') and outcome != 'no_result':
+                batch.codex.closing_reading(self)
+
+    def remove_login_copies(self, used=None):
+        """A Codex login copy stays in a factory's volume after its container. Keep only the one in use."""
+        for t in self.tries:
+            if t.get('login_copy') and t is not used:
+                batch.codex.remove_login(t)
+                t['login_copy'] = False
+                self.save()
 
     def summary(self, outcome, reason=None):
         latest = {t['step']: t for t in self.tries}
@@ -176,6 +198,8 @@ class Run:
             summary.update(candidate=latest['publish']['head'], url=latest['publish']['url'])
             if 'merge_commit' in latest['merge']:
                 summary['merge_commit'] = latest['merge']['merge_commit']
+        if self.provider == 'codex':
+            summary['cost'] = batch.codex.cost(self.tries)
         if outcome == 'ready to publish':
             summary['command'] = f'infra/operator/factory-run resume {self.path.name} --publish'
         self.data['summary'] = summary
@@ -190,18 +214,26 @@ class Run:
         retry = record['outcome'] == 'no_result' and not needs_person
         if retry and record.get('waiting_for'):
             print('Leaving the factory running; resume to wait again.', file=sys.stderr)
-        elif retry and record['step'] in ('collect', 'fix-collect'):
-            batch.stop(record.get('project'))
         else:
-            if not retry:
-                batch.remove_one_shots(record)
-            batch.down(record.get('project'))
+            if retry and record['step'] in ('collect', 'fix-collect'):
+                batch.stop(record.get('project'))
+            else:
+                if not retry:
+                    batch.remove_one_shots(record)
+                batch.down(record.get('project'))
+            self.remove_login_copies()
         # A summary makes the run idle. Publish it only after cleanup, which can itself fail or be interrupted.
         self.summary('needs_person' if needs_person else record['outcome'], reason)
         return 75 if record['outcome'] == 'paused' and not needs_person else 1
 
     def recover(self):
         last = self.tries[-1]
+        if last['outcome'] == 'running' and 'rejection' in last and not {'limit', 'billing_stop'} & last.keys():
+            self.current = last
+            try:
+                batch.codex.refused(self, last['rejection'])  # Killed before the reset was read.
+            except (batch.Pause, batch.Stop):
+                pass  # Saved in the record, and settled below.
         if last['outcome'] == 'running' and 'billing_stop' in last:
             self.finish(last, 'fail', last['billing_stop'])
         if last['outcome'] == 'running' and 'limit' in last:
@@ -278,6 +310,7 @@ class Run:
             spent = 0 if name == 'merge' else sum(t['outcome'] not in ('paused', 'invalidated') for t in prior)
             if spent >= 2:
                 return self.stopped(prior[-1], 'needs_person: ' + prior[-1]['reason'])
+            self.remove_login_copies(self.latest(name.replace('wait', 'launch')) if name in ('wait', 'fix-wait') else None)
             self.attempt(name, len(prior) + 1, work)
             if self.current['outcome'] != 'pass':
                 reason = self.current['reason']
@@ -362,7 +395,7 @@ def review(run):
     step = run.current['step']
     spec = run.file(run.seed, 'spec.md')
     bundle = run.file(run.collect, 'candidate.bundle')
-    options = dict(image=run.image, model=run.model, login_volume=None if run.haiku else batch.LOGIN_VOLUME)
+    options = dict(image=run.image, model=run.model, login_volume=batch.login_volume(run))
     batch.subscription(run)
     if step == 'review':
         result = review_steps.review(bundle, run.latest(run.seed)['seed'], run.latest(run.collect)['candidate'],
@@ -514,7 +547,9 @@ def park(path, data):
         raise batch.Stop('this run may have a finished batch to read; resume it')
     batch.remove_one_shots(last)
     batch.down(last.get('project'))
-    Run(path, data).summary('parked', last['reason'])
+    run = Run(path, data)
+    run.remove_login_copies()
+    run.summary('parked', last['reason'])
 
 
 def needs_person(path, data, queued):
@@ -621,7 +656,9 @@ def main():
     inputs.add_argument('--spec', type=Path)
     inputs.add_argument('--candidate', type=Path)
     for command in (start, add):
-        command.add_argument('--profile', choices=(batch.PROFILE, batch.runner.HAIKU_PROFILE), default=batch.PROFILE)
+        command.add_argument('--profile', choices=tuple(batch.routes()), default=batch.PROFILE)
+        command.add_argument('--account', type=int, choices=tuple(batch.codex.VOLUMES),
+                             help='the ChatGPT login a Codex run starts on')
         command.add_argument('--target', default='mikkel250/' + stockroom.PREVIEW)
         command.add_argument('--repo', type=Path, required=True)
         command.add_argument('--base', required=command is start,
@@ -634,6 +671,8 @@ def main():
     for command in (resume, parked):
         command.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
     args = parser.parse_args()
+    if getattr(args, 'profile', None) and (args.profile == batch.runner.CODEX_PROFILE) != (args.account is not None):
+        parser.error('--account 1 or 2 goes with --profile codex-pilot-v1, and that profile needs it')
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.default_int_handler)
     os.umask(0o077)

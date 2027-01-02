@@ -91,6 +91,9 @@ class Stub(BaseHTTPRequestHandler):
             Path('/tmp/received').touch()
         message = dict(type='message', id='msg_1', role='assistant', status='completed', phase='final_answer',
                        content=[dict(type='output_text', text='OK')])
+        if limited:
+            return self.reply(429, {'error': dict(type='usage_limit_reached', plan_type='plus', message='stub limit',
+                                                  resets_at=int(time.time()) + 600)})
         response = dict(id='resp_1', model='gpt-6-luna')
         rows = [dict(type='response.created', response=response),
                 dict(type='response.output_item.added', item={**message, 'content': []}),
@@ -127,6 +130,7 @@ if __name__ == '__main__':
                                           refresh_token='', account_id='probe'))))
     else:
         worker = sys.argv[1] == 'worker'
+        limited = sys.argv[2:] == ['limit']  # Every model call is refused the way the service refuses a spent plan.
         access = json.loads(login.read_bytes())['tokens']['access_token']
         if worker:
             plant_for_worker(login.parent)

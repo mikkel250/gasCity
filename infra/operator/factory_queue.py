@@ -40,7 +40,8 @@ def read(path, default=None):
 
 def options(args):
     return dict(profile=args.profile, repo=str(args.repo.resolve()), base=args.base, target=args.target,
-                publish=args.publish or args.merge, merge=args.merge, automatic=True)
+                publish=args.publish or args.merge, merge=args.merge, automatic=True,
+                **({'account': args.account} if args.account else {}))
 
 
 def items(root):
@@ -96,7 +97,9 @@ def show(root):
         data = read(root / item['id'] / 'run.json')
         summary = data.get('summary', {}) if data else {}
         state = summary.get('outcome', 'running' if data else 'queued')
-        print(item['id'], state, summary.get('until', ''), item['options']['profile'], item['spec_sha256'])
+        account = item['options'].get('account')
+        print(item['id'], state, summary.get('until', ''), item['options']['profile'],
+              *([f'account {account}'] if account else []), item['spec_sha256'])
 
 
 def clear(root):
