@@ -64,10 +64,24 @@ def fake_command():
         assert spec.read_bytes() == (ROOT / 'benchmark/dev/D1/spec.md').read_bytes()
         check_options(image, login_volume, model)
         event('review')
-        outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person'}.get(
-            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch') else 'clean')
-        (output / 'outcome.json').write_text(json.dumps(dict(run=run, outcome=outcome)))
-        return dict(outcome=outcome, reason='missing_packet' if mode == 'partial' else '')
+        if mode in ('SIGHUP', 'SIGTERM'):
+            with patch.object(subprocess, 'Popen') as popen:
+                child = popen.return_value.__enter__.return_value
+                child.wait.side_effect = lambda **kwargs: signal.raise_signal(getattr(signal, mode))
+                review_steps.reviewer.run_container(['docker', 'run'], 'fake-review', None, None, 10)
+        outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person',
+                   'kill-refusal': 'needs_person', 'interrupt-refusal': 'needs_person'}.get(
+            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch', 'kill-recheck-answer') else 'clean')
+        reason = {'no_result': 'missing_packet', 'needs_person': 'no_command'}.get(outcome, '')
+        receipt = dict(schema=1, run=run, base=base, candidate=candidate, outcome=outcome, fix=None,
+                       **review_steps._inputs(bundle, spec, plan))
+        if reason:
+            receipt['reason'] = reason
+        (output / 'outcome.json').write_text(json.dumps(receipt))
+        event('refusal' if outcome == 'needs_person' else 'review-answer')
+        if mode == 'interrupt-refusal':
+            raise KeyboardInterrupt
+        return dict(outcome=outcome, reason=reason)
 
     def fix_plan(review_dir, bundle, spec, output, *, image, login_volume, model='auto'):
         check_options(image, login_volume, model)
@@ -87,8 +101,11 @@ def fake_command():
         assert spec.read_bytes() != (fix_dir / 'spec.md').read_bytes()
         event('recheck')
         receipt = json.loads((review_dir / 'outcome.json').read_bytes())
-        outcome = 'returned_to_planner' if mode == 'recheck-refused' else 'fixed'
-        (output / 'outcome.json').write_text(json.dumps(dict(receipt, outcome=outcome, fix=dict(run=run))))
+        outcome = 'returned_to_planner' if mode in ('recheck-refused', 'kill-recheck-answer') else 'fixed'
+        fix = dict(run=run, seed='c' * 40, candidate=candidate,
+                   **review_steps._inputs(fix_bundle, fix_dir / 'spec.md', fix_dir / 'plan.json'))
+        (output / 'outcome.json').write_text(json.dumps(dict(receipt, outcome=outcome, fix=fix)))
+        event('recheck-answer')
         return dict(outcome=outcome, reason='', gaps=[dict(id='F1')] if mode == 'recheck-refused' else [])
 
     def publisher(argv):
@@ -168,6 +185,8 @@ def fake_command():
             return reply('NOT_FOR_LOGS')
         if args[0] == 'cursor-agent':
             assert not is_haiku
+            if args[1:] == ['status']:
+                return reply('✓ Logged in as NOT_FOR_LOGS@example.invalid\n')
             assert args[1:] == ['usage', '--json']
             event('usage')
             paid = (mode == 'paid' or (mode == 'paid-launch' and running.exists())
@@ -209,9 +228,17 @@ def fake_command():
             event('stop', args[-1])
             running.unlink(missing_ok=True)
             return reply()
+        if args[0] == 'rm':
+            assert args[1:] == ['-f', 'fake-review']
+            event('removed')
+            return reply()
         if 'cursor-agent status' in args[-1]:
             assert 'usage' not in args[-1]  # The image's CLI doesn't have that command.
-            return reply()
+            if mode == 'unknown-login':
+                return reply('✓ Logged in')
+            if mode == 'wrong-login' and args[0] == 'exec':
+                return reply('✓ Logged in as OTHER_NOT_FOR_LOGS@example.invalid')
+            return reply('✓ Logged in as NOT_FOR_LOGS@example.invalid')
         if args[0] == 'run':
             assert not is_haiku
             return reply()
@@ -234,10 +261,22 @@ def fake_command():
                 return reply('Workflow bead: w1\nLaunch snapshot:\n' + json.dumps(snapshot) + '\n')
             if action == 'wait':
                 event('wait')
-                if mode == 'fail':
+                if mode == 'interrupt-wait':
+                    raise KeyboardInterrupt
+                if mode == 'lost-wait':
+                    return reply(code=1)
+                if mode == 'remote-interrupt':
+                    return subprocess.CompletedProcess(args, 3, b'', b'pilot-run: wait interrupted')
+                if mode == 'timeout-guard':
+                    return reply(code=2)
+                if mode in ('fail', 'fail-report', 'fail-killed-report'):
                     return reply('Run run-1234: fail (workflow w1)', 1)
                 return reply('Run run-1234: pass (workflow w1)')
             if action == 'report':
+                if mode == 'fail-report':
+                    raise subprocess.TimeoutExpired(args, 120)
+                if mode == 'fail-killed-report':
+                    os.kill(os.getpid(), signal.SIGKILL)
                 return reply('B1 green attempt 2: quality (bad test)\nAccepted 1 of 2 stages')
             assert action == 'verify'
             event('collect')
@@ -251,6 +290,8 @@ def fake_command():
             return reply(profile)
         if 'status' in args:
             assert args[-2].endswith('/' + profile['provider'] + '-guard')
+            if mode == 'timeout-guard' and (home / 'snapshot').exists():
+                return reply(code=1)
             held = mode == 'held' and (home / 'snapshot').exists()
             return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
@@ -424,6 +465,45 @@ class FactoryRunTests(unittest.TestCase):
                 if step == 'plan':
                     self.assertIn(f'label=org.gascity.planner.pid={pid}', '\n'.join(self.calls))
 
+    def test_lost_wait_resumes_the_running_launch(self):
+        for mode in ('interrupt-wait', 'lost-wait', 'remote-interrupt'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1)
+                self.assertTrue((self.home / 'running').exists())
+                self.command(resume=True)
+                self.assertEqual(self.calls.count('wait '), 2)
+                self.assertEqual(sum(x.startswith('launch ') for x in self.calls), 1)
+
+    def test_wait_failure_is_final_before_report_and_guard(self):
+        for mode, reason in [('fail-report', 'batch_failed'), ('fail-killed-report', 'batch_failed'),
+                             ('timeout-guard', 'batch_timeout')]:
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=-signal.SIGKILL if mode == 'fail-killed-report' else 1)
+                self.assertIn(reason, self.command(resume=True, status=1))
+                self.assertFalse((self.home / 'running').exists())
+                self.assertEqual(self.calls.count('wait '), 1)
+                self.assertEqual(sum(x.startswith('launch ') for x in self.calls), 1)
+
+    def test_allowance_requires_one_matching_private_login(self):
+        for mode in ('wrong-login', 'unknown-login'):
+            with self.subTest(mode):
+                self.prepare()
+                self.assertIn('factory_unhealthy', self.command(mode, status=1))
+                self.assertFalse(any(x.startswith('launch ') for x in self.calls))
+                for path in self.directory.rglob('*'):
+                    if path.is_file():
+                        self.assertNotIn(b'NOT_FOR_LOGS', path.read_bytes())
+
+    def test_stop_signals_remove_review_container(self):
+        for mode in ('SIGHUP', 'SIGTERM'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1)
+                self.assertIn('removed ', self.calls)
+                self.assertEqual(self.tries[-1]['outcome'], 'no_result')
+
     def test_restart_during_wait_loses_launch_not_plan(self):
         self.prepare()
         self.command('kill-wait', status=-signal.SIGKILL)
@@ -515,6 +595,35 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertIn(reason, self.command(resume=True, status=1))
                 self.assertEqual(before, self.tries)
                 self.assertNotIn('create ', self.calls)
+
+    def test_resume_uses_completed_review_receipt_without_another_call(self):
+        for mode, step, expected in [('kill-review-answer', 'review', 'clean'),
+                                     ('kill-refusal', 'review', 'needs_person'),
+                                     ('interrupt-refusal', 'review', 'needs_person'),
+                                     ('kill-recheck-answer', 'recheck', 'returned_to_planner')]:
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1 if mode == 'interrupt-refusal' else -signal.SIGKILL)
+                screen = self.command(resume=True, status=0 if expected == 'clean' else 1)
+                self.assertIn(expected, screen)
+                self.assertEqual(self.calls.count(step + ' '), 1)
+                self.assertEqual(sum(t['step'] == step for t in self.tries), 1)
+                if expected == 'needs_person':
+                    self.assertIn('no_command', screen)
+
+    def test_resume_rejects_receipt_for_different_inputs(self):
+        for mode in ('kill-review-answer', 'kill-recheck-answer'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=-signal.SIGKILL)
+                step = self.tries[-1]['step']
+                path = self.directory / self.tries[-1]['directory'] / 'outcome.json'
+                receipt = json.loads(path.read_bytes())
+                (receipt['fix'] or receipt)['bundle_sha256'] = '0' * 64
+                path.write_text(json.dumps(receipt))
+                self.assertIn('review_mismatch', self.command(resume=True, status=1))
+                self.assertEqual(self.calls.count(step + ' '), 1)
+                self.assertNotIn('check-publish ', self.calls)
 
     def test_incomplete_review_stops_after_one_new_try(self):
         self.prepare()

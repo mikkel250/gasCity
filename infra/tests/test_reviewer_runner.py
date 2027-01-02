@@ -189,9 +189,26 @@ class RunnerTests(unittest.TestCase):
                 first['lines'].pop(missing)
                 self.assert_failed(self.run_review(first, answered()), 'cli_error')
 
+    def test_result_must_end_with_the_last_intact_assistant_answer(self):
+        for case in ('cut-off', 'mismatch', 'not text'):
+            with self.subTest(case):
+                self.setUp()
+                lines = answered()['lines']
+                if case == 'cut-off':
+                    lines.insert(-1, '{"type":"assistant","message":')
+                else:
+                    text = json.dumps(fixture.answer(fixture.finding())) if case == 'mismatch' else None
+                    lines[-1] = json.dumps(dict(json.loads(lines[-1]), result=text))
+                self.assert_failed(self.run_review({'lines': lines}), 'cli_error')
+
     def test_only_read_only_packet_lookups_are_allowed(self):
         for key, args in [('readToolCall', {'path': '/home/factory/.config/cursor/auth.json'}),
                           ('readToolCall', {'path': '/review/../etc/passwd'}),
+                          ('readToolCall', {'path': '~/.config/cursor/auth.json'}),
+                          ('readToolCall', {'path': 'file:///home/factory/.config/cursor/auth.json'}),
+                          ('globToolCall', {'targetDirectory': '~', 'globPattern': '*'}),
+                          ('globToolCall', {'targetDirectory': '.', 'globPattern': '~/*'}),
+                          ('grepToolCall', {'path': '.', 'glob': 'file:///etc/*'}),
                           ('globToolCall', {'targetDirectory': '/review', 'globPattern': '../*'}),
                           ('grepToolCall', {'path': '/review', 'paths': ['/etc']}),
                           ('shellToolCall', {'command': 'ls /review'}), ('writeToolCall', {'path': '/packet/x'}),

@@ -41,6 +41,8 @@ def _error(exc):
 
 def _finish(output, receipt, outcome, reason='', **fields):
     receipt['outcome'] = outcome
+    if reason:  # Keep refusal details for resume, without changing the publisher's passing schema.
+        receipt.update(reason=reason, **fields)
     try:
         calls.publish(output / 'outcome.json', receipt)
     except OSError as exc:
@@ -99,7 +101,18 @@ def _packets(output, repo, base, candidate, spec, plan, bundle, receipt, *, name
             raise calls.Failed(reason)
         if record['status'] == 'reviewed':
             findings.check_coverage(record, item['requirements'])
+            if name == 'first' and record['unresolved_requirements']:
+                raise packet.CannotReview('unresolved_requirement')
         records.append(record)
+        if len(records) < len(beads):
+            # A later provider error must not turn a decisive refusal into a retry.
+            partial = fix_round.collect_review(name, [item['bead']], [record])
+            if not partial.usable:
+                if record['status'] == 'cannot_review':
+                    raise packet.CannotReview(reason)
+                raise packet.Refused(reason)
+            if _requests(partial)[0] == 'needs_person':
+                return partial
     collected = fix_round.collect_review(name, beads, records)
     if not collected.usable:
         failed = next(record for record in records if record['status'] != 'reviewed')
@@ -172,6 +185,8 @@ def _first(review_dir, bundle, spec):
         if (calls.digest(raw) != entry['findings_sha256'] or record['packet_sha256'] != entry['packet_sha256']
                 or record['status'] != 'reviewed' or record['verdict'] != entry['verdict']):
             raise calls.Failed('review_mismatch')
+        if record['unresolved_requirements']:
+            raise calls.Failed('invalid_review')
         beads.append(None if name == 'whole' else name)
         records.append(record)
     first = fix_round.collect_review('first', beads, records)

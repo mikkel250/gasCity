@@ -149,8 +149,16 @@ def subscription(run, city=None):
     """Check the selected subscription before planning, review or worker dispatch."""
     if run.haiku:
         return claude_quota(run.image)
-    # The Cursor image lacks `usage`: check login there and usage on the host. Accounts could differ.
-    probe = 'cursor-agent status 2>&1 | grep -q "Logged in"'
+    # The Cursor image has no usage command. Match both logins privately before using host usage.
+    def login(*args):
+        status = command(*args, check=False)
+        accounts = re.findall(rb'(?m)^\s*(?:\xe2\x9c\x93\s*)?Logged in as ([^\s@]+@[^\s@]+)\s*$',
+                              status.stdout + b'\n' + status.stderr)
+        if status.returncode or len(accounts) != 1:
+            raise NoResult('factory_unhealthy: login check failed')
+        return accounts[0]
+
+    probe = 'cursor-agent status 2>&1'
     if city:
         args = ['exec', city, 'sh', '-ec', probe]
     else:
@@ -158,8 +166,8 @@ def subscription(run, city=None):
                 '--label', f'org.gascity.planner.pid={os.getpid()}', '--mount',
                 f'type=volume,src={LOGIN_VOLUME},volume-subpath={runner.LOGIN_FILE},'
                 f'dst={runner.CONTAINER_HOME}/{runner.LOGIN_FILE},readonly,volume-nocopy', IMAGE, '-ec', probe]
-    if command('docker', *args, check=False).returncode:
-        raise NoResult('factory_unhealthy: login check failed')
+    if login('docker', *args) != login('cursor-agent', 'status'):
+        raise Stop('factory_unhealthy: Cursor logins differ')
     result = command('cursor-agent', 'usage', '--json', check=False)
     if result.returncode:
         raise NoResult('factory_unhealthy: usage check failed')
@@ -284,13 +292,26 @@ def wait(launch_step, run):
     inside = ('docker', 'exec', project + '-city-1')
     result = command(*inside, 'pilot-run', 'wait', pilot, '--timeout', '95m', timeout=6000,
                      output=run.out / 'wait.txt', check=False)
-    report = command(*inside, 'pilot-run', 'report', pilot, output=run.out / 'report.txt', check=False)
-    check_guard(project + '-city-1', run)
+    failure = None
     if result.returncode == 2:
-        raise Stop('batch_timeout')
-    if result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
-        lines = [line for line in report.stdout.decode().splitlines() if ' attempt ' in line]
-        raise Stop('batch_failed: ' + (lines[-1] if lines else 'see report.txt'))
+        failure = 'batch_timeout'
+    elif result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
+        failure = 'batch_failed'
+    elif result.returncode and b'pilot-run: wait interrupted' in result.stderr:
+        raise NoResult('wait interrupted')
+    if failure:
+        run.finish(run.current, 'fail', failure)  # Diagnostics can fail or be interrupted.
+    try:
+        report = command(*inside, 'pilot-run', 'report', pilot, output=run.out / 'report.txt', check=False)
+        if failure == 'batch_failed':
+            lines = [line for line in report.stdout.decode(errors='replace').splitlines() if ' attempt ' in line]
+            failure += ': ' + (lines[-1] if lines else 'see report.txt')
+        check_guard(project + '-city-1', run)
+    except (Stop, NoResult, KeyboardInterrupt, OSError, subprocess.SubprocessError):
+        if not failure:
+            raise
+    if failure:
+        raise Stop(failure)
     if result.returncode or report.returncode:
         if b'pilot-run:' in result.stderr + report.stderr:
             raise Stop('batch_failed: see wait.txt and report.txt')
