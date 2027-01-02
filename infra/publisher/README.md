@@ -353,6 +353,15 @@ The [receipt states](#receipts) are the same as Catalog's. A repeat looks up
 `stockroom-<grafted head SHA>` and certifies the original PR only if its title
 and whole body still match (CRLF allowed). It never repairs or replaces a PR.
 
+Only `factory-run --merge` continues past publication. It checks the recorded
+PR and head against GitHub, requires a non-draft PR to `main`, and refuses
+if `main` moved or any head check or status hasn't passed. It uses the host's
+`mikkel250` login for a merge commit pinned to that head. It verifies upstream
+`main`, both parents and the published tree before `mikkel250-alt` fast-forwards
+and verifies fork `main`. After an interruption, `factory-run resume ID` checks
+for that exact merge before trying again. Only the Stockroom pilot is on the
+`MERGEABLE` list; a new target needs the owner's approval.
+
 ### Owner setup
 
 Approved by the owner and done on January 1, 2027. To repeat it for another pair:
@@ -360,7 +369,8 @@ Approved by the owner and done on January 1, 2027. To repeat it for another pair
 1. Create public `mikkel250/gascity-stockroom-pilot` with `main` at
    `d7b47a5d79910278d00c9fbb4055224a335f8d79`, and its same-name fork under
    `mikkel250-alt` (account ID `371598472`). That account must have push access
-   on the fork but **not** upstream. Its `gh` login is the only credential used.
+   on the fork but **not** upstream. Publishing uses only its `gh` login. For
+   `--merge`, also sign in to `gh` as `mikkel250` on the host.
 2. As `mikkel250-alt`, create one active branch ruleset on the fork:
 
    ```sh

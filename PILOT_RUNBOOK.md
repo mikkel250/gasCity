@@ -397,7 +397,13 @@ factory=infra/operator/factory-run
 
 For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `DOCKER_HOST` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps a short Haiku call checks that paid overage is disabled and weekly use is below 85%. At 85% or more the run pauses without spending a try. Resume when usage falls below 85%. Paid overage ends the run. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
 
-Add `--publish` to either `new` command to open a PR after a clean review or one verified fix. Without it, the publisher checks locally and stops at **ready to publish**. Run `infra/operator/factory-run resume ID --publish` to open that PR. The [publisher setup](infra/publisher/README.md#stockroom-publisher) must be complete first. Nothing merges the PR or runs a held-out oracle.
+Choose where to stop after a clean review or one verified fix. Stockroom runs no held-out oracle. Complete the [publisher setup](infra/publisher/README.md#stockroom-publisher) before publishing.
+
+- Neither flag: check locally and stop at **ready to publish**.
+- `--publish`: open the PR and stop at **open_pr**. You can also use `infra/operator/factory-run resume ID --publish` after a local check.
+- `--merge`: open the PR, merge it and fast-forward the bot fork. Only `mikkel250/gascity-stockroom-pilot` is approved. Use `infra/operator/factory-run resume ID --merge` from **ready to publish** or **open_pr**. On **merged**, `summary.url` and `summary.merge_commit` identify the PR and commit. Pull the new `main` before the next run.
+
+If `main` moved before the merge (`base_drift`), start a new run from that base. If the merge response was lost, `resume ID` checks GitHub first. If only `sync-fork` failed, the merge commit is already recorded; `resume ID` retries only the sync.
 
 Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists each try and its evidence directory. After an interruption or `no_result` (provider, Docker or incomplete evidence), resolve the fault and run `infra/operator/factory-run resume ID`. It keeps the publication choice, contains the interrupted try and allows one new try. A restarted factory needs a new launch in a fresh project. Two missing results need a person. A pass or a real refusal is never retried. After collection or a final stop, the command removes the project’s container and network but keeps both volumes.
 
