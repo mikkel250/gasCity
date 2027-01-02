@@ -54,6 +54,11 @@ def fake_command():
         assert spec.read_bytes() == (ROOT / 'benchmark/dev/D1/spec.md').read_bytes()
         assert (image, login_volume) == (batch.IMAGE, batch.LOGIN_VOLUME)
         event('review')
+        if mode in ('SIGHUP', 'SIGTERM'):
+            with patch.object(subprocess, 'Popen') as popen:
+                child = popen.return_value.__enter__.return_value
+                child.wait.side_effect = lambda **kwargs: signal.raise_signal(getattr(signal, mode))
+                review_steps.reviewer.run_container(['docker', 'run'], 'fake-review', None, None, 10)
         outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person'}.get(
             mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch') else 'clean')
         (output / 'outcome.json').write_text(json.dumps(dict(run=run, outcome=outcome)))
@@ -136,6 +141,8 @@ def fake_command():
             return subprocess.CompletedProcess(args, code, text.encode(), b'')
 
         if args[0] == 'cursor-agent':
+            if args[1:] == ['status']:
+                return reply('✓ Logged in as NOT_FOR_LOGS@example.invalid\n')
             assert args[1:] == ['usage', '--json']
             event('usage')
             paid = (mode == 'paid' or (mode == 'paid-launch' and running.exists())
@@ -177,9 +184,17 @@ def fake_command():
             event('stop', args[-1])
             running.unlink(missing_ok=True)
             return reply()
+        if args[0] == 'rm':
+            assert args[1:] == ['-f', 'fake-review']
+            event('removed')
+            return reply()
         if 'cursor-agent status' in args[-1]:
             assert 'usage' not in args[-1]  # The image's CLI doesn't have that command.
-            return reply()
+            if mode == 'unknown-login':
+                return reply('✓ Logged in')
+            if mode == 'wrong-login' and args[0] == 'exec':
+                return reply('✓ Logged in as OTHER_NOT_FOR_LOGS@example.invalid')
+            return reply('✓ Logged in as NOT_FOR_LOGS@example.invalid')
         if args[0] == 'run':
             return reply()
         assert args[0] == 'exec' and running.read_text() in args, args
@@ -201,10 +216,22 @@ def fake_command():
                 return reply('Workflow bead: w1\nLaunch snapshot:\n' + json.dumps(snapshot) + '\n')
             if action == 'wait':
                 event('wait')
-                if mode == 'fail':
+                if mode == 'interrupt-wait':
+                    raise KeyboardInterrupt
+                if mode == 'lost-wait':
+                    return reply(code=1)
+                if mode == 'remote-interrupt':
+                    return subprocess.CompletedProcess(args, 3, b'', b'pilot-run: wait interrupted')
+                if mode == 'timeout-guard':
+                    return reply(code=2)
+                if mode in ('fail', 'fail-report', 'fail-killed-report'):
                     return reply('Run run-1234: fail (workflow w1)', 1)
                 return reply('Run run-1234: pass (workflow w1)')
             if action == 'report':
+                if mode == 'fail-report':
+                    raise subprocess.TimeoutExpired(args, 120)
+                if mode == 'fail-killed-report':
+                    os.kill(os.getpid(), signal.SIGKILL)
                 return reply('B1 green attempt 2: quality (bad test)\nAccepted 1 of 2 stages')
             assert action == 'verify'
             event('collect')
@@ -217,6 +244,8 @@ def fake_command():
         if args[-1].endswith('validate-profile.py'):
             return reply(PROFILE)
         if 'status' in args:
+            if mode == 'timeout-guard' and (home / 'snapshot').exists():
+                return reply(code=1)
             held = mode == 'held' and (home / 'snapshot').exists()
             return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
@@ -339,6 +368,45 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertEqual(len(set(projects)), len(projects))
                 if step == 'plan':
                     self.assertIn(f'label=org.gascity.planner.pid={pid}', '\n'.join(self.calls))
+
+    def test_lost_wait_resumes_the_running_launch(self):
+        for mode in ('interrupt-wait', 'lost-wait', 'remote-interrupt'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1)
+                self.assertTrue((self.home / 'running').exists())
+                self.command(resume=True)
+                self.assertEqual(self.calls.count('wait '), 2)
+                self.assertEqual(sum(x.startswith('launch ') for x in self.calls), 1)
+
+    def test_wait_failure_is_final_before_report_and_guard(self):
+        for mode, reason in [('fail-report', 'batch_failed'), ('fail-killed-report', 'batch_failed'),
+                             ('timeout-guard', 'batch_timeout')]:
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=-signal.SIGKILL if mode == 'fail-killed-report' else 1)
+                self.assertIn(reason, self.command(resume=True, status=1))
+                self.assertFalse((self.home / 'running').exists())
+                self.assertEqual(self.calls.count('wait '), 1)
+                self.assertEqual(sum(x.startswith('launch ') for x in self.calls), 1)
+
+    def test_allowance_requires_one_matching_private_login(self):
+        for mode in ('wrong-login', 'unknown-login'):
+            with self.subTest(mode):
+                self.prepare()
+                self.assertIn('factory_unhealthy', self.command(mode, status=1))
+                self.assertFalse(any(x.startswith('launch ') for x in self.calls))
+                for path in self.directory.rglob('*'):
+                    if path.is_file():
+                        self.assertNotIn(b'NOT_FOR_LOGS', path.read_bytes())
+
+    def test_stop_signals_remove_review_container(self):
+        for mode in ('SIGHUP', 'SIGTERM'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1)
+                self.assertIn('removed ', self.calls)
+                self.assertEqual(self.tries[-1]['outcome'], 'no_result')
 
     def test_restart_during_wait_loses_launch_not_plan(self):
         self.prepare()

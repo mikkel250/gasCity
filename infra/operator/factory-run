@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import uuid
@@ -96,7 +97,10 @@ class Run:
     def stopped(self, record, reason):
         print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
         self.summary('needs_person' if reason.startswith('needs_person') else record['outcome'], reason)
-        batch.stop(record.get('project'))
+        if record.get('waiting_for') and record['outcome'] == 'no_result' and not reason.startswith('needs_person'):
+            print('Leaving the factory running; resume to wait again.', file=sys.stderr)
+        else:
+            batch.stop(record.get('project'))
         return 1
 
     def recover(self):
@@ -288,6 +292,8 @@ def main():
     resume.add_argument('--publish', action='store_true')
     resume.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
     args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
     os.umask(0o077)
     os.environ['DOCKER_CONTEXT'] = batch.CONTEXT
     ROOT.mkdir(parents=True, exist_ok=True)
