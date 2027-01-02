@@ -3,7 +3,7 @@
 Only codex-login and the probe mount a whole login volume. Every other container gets the single file run/auth.json,
 which has no refresh token. Nothing here sees a login value: codex_container.py checks and replaces them in place.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import json
@@ -49,7 +49,8 @@ def mount(volume, target, *options):
 def finish_containers(label):
     """Let a login container end by itself: it may be replacing the refresh token, and the old one is dead by then."""
     for name in batch.docker('ps', '-q', '--filter', 'label=' + label).split():
-        batch.command('docker', 'wait', name, timeout=75, check=False)
+        with suppress(subprocess.TimeoutExpired):
+            batch.command('docker', 'wait', name, timeout=75, check=False)
     if ids := batch.docker('ps', '-aq', '--filter', 'label=' + label).split():
         batch.docker('rm', '-f', *ids)
 
@@ -68,11 +69,14 @@ def ask(action, *args, **options):
     result = batch.command(*container(action, *args, **options), timeout=90, check=False)
     if result.returncode:
         raise batch.NoResult(f'the Codex login container failed ({action}, exit {result.returncode})')
-    return batch.parse(result.stdout, f'unreadable answer from the Codex login container ({action})')
+    try:
+        return batch.parse(result.stdout, '')
+    except batch.Stop:
+        raise batch.NoResult(f'unreadable answer from the Codex login container ({action})') from None
 
 
 def whole(number, name):
-    if type(number) is not int:
+    if type(number) is not int or not 0 <= number < 2**33:
         raise batch.NoResult(f'Codex {name} is missing or unreadable')
     return number
 
@@ -126,9 +130,9 @@ def checked(account, answer):
         for key, length in WINDOWS.items():
             if type(minutes) is int and minutes * 60 == length:
                 used = whole(window.get('usedPercent'), 'usage')
-                if reading[key] or not 0 <= used <= 100:
+                if reading[key]:
                     raise batch.NoResult(f'{name}: usage is unreadable')
-                reading[key] = dict(used=used, reset=whole(window.get('resetsAt'), 'reset time'))
+                reading[key] = dict(used=min(used, 100), reset=whole(window.get('resetsAt'), 'reset time'))
     return reading
 
 
@@ -293,7 +297,7 @@ def explains(row, launched, status):
     at, kind = epoch(marker['at']), marker.get('class')
     if marker.get('guard') == 'inflight':  # Still at its prompt: started before the session, not since.
         return marker.get('phase') == 'worker' and at <= began + 1
-    # Gas City starts a worker that only sits there again. The guard holds the route at the third start.
+    # Gas City keeps ending a refused worker and starting another. In a batch step the guard allows two starts.
     return (marker.get('guard') == 'hold' and marker.get('reaped_all') is True and at >= int(ended)
             and (kind == 'relaunch_limit' or marker.get('phase') == 'worker'
                  and (kind == 'worker_wall_time_exceeded' or kind == 'cli_exit_failure' and marker.get('provider') == 'codex')))
@@ -326,8 +330,8 @@ def install_login(run, project):
     """Journal the copy before it is made, so that a kill can't leave one that nobody removes."""
     run.current['login_copy'] = True
     run.save()
-    answer = ask('copy', mounts=[*mount(VOLUMES[run.current['account']], '/from/auth.json', 'volume-subpath=run/auth.json', 'readonly'),
-                                 *mount(project + '_city-home', '/to')])
+    login = mount(VOLUMES[run.current['account']], '/from/auth.json', 'volume-subpath=run/auth.json', 'readonly')
+    answer = ask('copy', mounts=[*login, *mount(project + '_city-home', '/to')])
     if answer != dict(copied=True):
         raise batch.NoResult('the login could not be copied into the factory')
 

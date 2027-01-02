@@ -327,7 +327,9 @@ class CodexRunTests(unittest.TestCase):
 
     def test_unreadable_usage_is_a_fault_not_zero(self):
         for change in (dict(error='usage'), dict(windows=[dict(usedPercent='1', windowDurationMins=300, resetsAt=NOW + 9)]),
-                       dict(windows=[dict(usedPercent=1, windowDurationMins=300, resetsAt=None)]), dict(expires=None)):
+                       dict(windows=[dict(usedPercent=1, windowDurationMins=300, resetsAt=None)]), dict(expires=None),
+                       dict(windows=[dict(usedPercent=1, windowDurationMins=300, resetsAt=NOW + 9)] * 2), dict(expires=10**15),
+                       dict(limits=None), dict(error='unexpected')):
             with self.subTest(change=change):
                 self.setUp()
                 self.invoke(*self.new, usage=change, status=1)
@@ -368,7 +370,7 @@ class CodexRunTests(unittest.TestCase):
         self.assertEqual((self.tries[-1]['limit']['window'], self.tries[-1]['limit']['reset']), ('seven_day', week))
 
     def test_full_windows_alone_never_stop_a_run(self):
-        windows = [dict(usedPercent=100, windowDurationMins=minutes, resetsAt=NOW + 600) for minutes in (300, 10080)]
+        windows = [dict(usedPercent=101, windowDurationMins=minutes, resetsAt=NOW + 600) for minutes in (300, 10080)]
         self.invoke(*self.new, usage=dict(windows=windows))
         self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
         # Nor do they explain another failure.
@@ -557,6 +559,28 @@ class CodexRunTests(unittest.TestCase):
         setting.write_text('{}')
         self.invoke('tick', usage=dict(windows=windows))
         self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
+
+
+class ContainerTests(unittest.TestCase):
+    def test_a_login_container_gets_time_to_finish_and_then_goes(self):
+        done = []
+
+        def command(*args, **kwargs):
+            done.append(args[1:])
+            if args[1] == 'wait':
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+            return subprocess.CompletedProcess(args, 0, b'abc\n' if args[1] == 'ps' else b'', b'')
+
+        with patch.object(codex.batch, 'command', command):
+            codex.finish_containers('x=1')
+        self.assertEqual([args[0] for args in done], ['ps', 'wait', 'ps', 'rm'])
+        self.assertEqual(done[-1], ('rm', '-f', 'abc'))
+
+    def test_a_damaged_answer_is_a_fault_and_not_a_verdict(self):
+        for output in (b'', b'{"account":', b'[]'):
+            with patch.object(codex.batch, 'command', return_value=subprocess.CompletedProcess((), 0, output, b'')):
+                with self.assertRaises(limits.NoResult):
+                    codex.ask('probe', mounts=())
 
 
 class CostTests(unittest.TestCase):

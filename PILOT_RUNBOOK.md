@@ -217,7 +217,7 @@ This deletes it here but doesn't end the session at OpenAI. **To revoke it,** fo
 
 **If a login copy can't be removed,** the command names the volume (`gascity-frun-…_city-home`) and doesn't settle the run. The next `tick` or `resume` tries again. Deleting that volume also removes it.
 
-**What a worker does at its limit** (real CLI, guard and Gas City, offline): it stays at its prompt. Gas City nudges it after about 100 seconds, ends it after about 150, and starts another, which is refused too. The guard reports nothing wrong while this goes on. So `factory-run` reads the workers' session files at each poll and pauses at the second sighting. `infra/tests/codex/worker_limit.py IMAGE` repeats the check.
+**What a worker does at its limit** (real CLI, guard and Gas City, offline): it stays at its prompt. Gas City nudges it after about 100 seconds, ends it after about 150, and starts another, which is refused too. This happens whether or not the worker had claimed its task, and went on for the full 36 minutes watched. The guard reported nothing wrong. In a batch step its code allows two starts and then holds, which wasn't run here. So `factory-run` reads the workers' session files at each poll and pauses at the second sighting. `infra/tests/codex/worker_limit.py IMAGE` repeats the check.
 
 **Known gaps.**
 - **A rerouted worker can't be detected.** If OpenAI answers a worker with another model, neither the session file nor the guard shows it. Planner, reviewer and fix planner do stop on a reroute.
