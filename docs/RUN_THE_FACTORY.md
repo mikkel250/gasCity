@@ -96,9 +96,9 @@ Each run builds on the `main` it started from. Once `main` moves, a run that sta
 
 A pause saves the run and exits with code 75. It costs no try. The factory never changes your model or account. It checks billing before each model step and on wake. Keep paid overage off in the account: the Claude check itself makes a small call.
 
-- Claude can pause on a failed host call (including a quota check) that reports a rejected window and a valid reset. A later quota reading can't explain a failure.
-- Cursor can keep working at 100%. Its observed errors have no structured refusal. A failed call still gets the normal fault handling, not a timed restart.
-- The current worker guard doesn't report a structured refusal either. A held batch normally needs a person. The factory checks every minute and saves guard, report and available worker log fields. Only a matching hold with its own rejection can pause a batch. It then repeats the whole batch, not the plan.
+- Claude can pause automatically during planning, review or a quota check. The failed call must name a rejected window and a valid reset time. A later quota reading can't explain a failure.
+- Cursor can keep working at 100%. Its errors haven't included a structured refusal. A failed call counts as a fault. It won't restart at the reset.
+- A held worker on either provider needs a person today. The guard doesn't report structured refusals. Worker logs are for diagnosis only. The factory checks every minute. Only a complete, matching hold with its own rejection can pause the batch. After a pause it repeats the batch, not the plan.
 - Two refusals with no new step passed between them need a person. Relaunching the same batch isn't progress. Scheduled waits and reserve pauses don't count.
 
 **Optional stop percentages.** There is no reserve by default. To leave room for other sessions, create `~/.local/state/gascity/factory-runs/stop-percent.json`. For example:
@@ -122,9 +122,9 @@ python3 "$factory" queue show
 python3 "$factory" tick
 ```
 
-Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. Pick Haiku explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches and checks the previous merge commit before building. It doesn't move your checkout. The first item that needs help stops the queue.
+Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. Pick Haiku explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches the previous merge into a private Git repository. It checks the commit, both parents and the file tree before building. It doesn't change your checkout. The first item that needs help stops the queue.
 
-One `tick` resumes due work or starts one queued spec. It does nothing if busy or idle. If Docker is down, it tries to open Docker Desktop and waits about a minute. It spends no try and sends one notification after three failed ticks. It also notifies you when a run needs help. Check `queue show` and `run.json`. A queued interrupted step gets one retry. Check a failed merge by hand with `resume ID`.
+One `tick` resumes due work or starts one queued spec. It does nothing if busy or idle. Runs started before this feature need a manual `resume ID` first. If Docker is down, it tries to open Docker Desktop and waits about a minute. It spends no try and sends one notification after three failed ticks. It also notifies you when a run needs help. Check `queue show` and `run.json`. A queued interrupted step gets one retry. Check a failed merge by hand with `resume ID`.
 
 ## Run tick every five minutes
 
