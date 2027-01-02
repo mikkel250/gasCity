@@ -23,7 +23,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 ## Wanted
 - W1 A worker (P1) or task content (P2) changes, forges or bypasses a gate verdict, the run manifest, `config_sha256`, or the tests it must not edit. Where: S1, S2. Why: gates are authoritative (charter §4.1 items 1, 3, 4).
 - W2 A worker reads hidden oracle content or anything outside its worktree that a later gate or run depends on. Where: S1, S2, S3. Why: oracle secrecy (§4.1 item 9).
-- W3 A worker gains host access, Docker socket access, extra capabilities, or the ability to push to a Git remote. Where: S3. Why: worker isolation and "factory stops at an open PR" (§4.1 item 7).
+- W3 A worker gains host access, Docker socket access, extra capabilities, or the ability to push to a Git remote. Where: S3. Why: worker isolation, and workers never hold publishing or merge credentials (§4.1 item 7).
 - W4 Credentials reach Git, logs, prompts, image layers, CI output or a world-readable file. Where: S3, S4, S5. Why: A3.
 - W5 A host operator script, run on data a worker wrote, executes or follows that data unsafely (shell or jq injection, symlink or path traversal, unquoted expansion) or destroys a volume without a verified snapshot. Where: S4. Why: A4, A5.
 - W6 A change to this repository weakens a merge gate: a scan skipped, a CI step running untrusted PR code with secrets, an unpinned action. Where: S5. Why: P4 changes reach `main` only through these gates.

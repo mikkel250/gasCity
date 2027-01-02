@@ -63,7 +63,7 @@ caffeinate -ims python3 infra/operator/factory-run new \
   --merge
 ```
 
-For Cursor Auto, delete the `--profile` line. To look at the PR before it's merged, use `--publish` instead of `--merge`. To stop before opening a PR, delete that line and the backslash on the line above it.
+For Cursor Auto, delete the `--profile` line. To look at the PR before it's merged, use `--publish` instead of `--merge`. Always do that for logins, secrets, security, database changes, big dependency upgrades or deployment. To stop before opening a PR, delete that line and the backslash on the line above it.
 
 It prints `Run` and a 16-character ID. **Keep the ID.** Leave the window open and the Mac awake.
 
@@ -82,6 +82,7 @@ jq .summary ~/.local/state/gascity/factory-runs/$ID/run.json
 | `paused` | Claude reached 85% of the week | After the reset: `python3 infra/operator/factory-run resume $ID` |
 | `no_result` | Something was interrupted: network, Docker, the provider, sleep | Fix the cause, then `resume $ID` as above. You get one retry |
 | `fail` | A real refusal, such as a bad plan or a failed build | Don't resume. Read `reason`, improve the spec, and start a new run |
+| `fail` with `merged_unverified` | The PR was merged, but not on top of the code that was checked | Don't start another run. Revert that PR on GitHub, then ask a strong model to look at the run ID |
 | `needs_person` | It ran out of retries | Ask a strong model to look at the run ID |
 
 A new Terminal window needs the `cd`, `export` and `unset` lines again before `resume`.
