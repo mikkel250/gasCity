@@ -149,6 +149,7 @@ class ReviewStepsTests(unittest.TestCase):
     def test_declined_review_is_a_result_but_is_not_clean(self):
         result = self.start(answered(status='cannot_review', status_reason='Not enough context', coverage=[]))
         self.assertEqual((result['outcome'], result['reason']), ('cannot_review', 'reviewer_declined'))
+        self.assertEqual(json.loads((self.first / 'outcome.json').read_bytes())['reason'], result['reason'])
 
     def test_unusable_answer_is_not_a_provider_error(self):
         result = self.start(step('invalid'), step('invalid'))

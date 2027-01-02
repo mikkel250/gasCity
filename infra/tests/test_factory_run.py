@@ -59,10 +59,19 @@ def fake_command():
                 child = popen.return_value.__enter__.return_value
                 child.wait.side_effect = lambda **kwargs: signal.raise_signal(getattr(signal, mode))
                 review_steps.reviewer.run_container(['docker', 'run'], 'fake-review', None, None, 10)
-        outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person'}.get(
-            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch') else 'clean')
-        (output / 'outcome.json').write_text(json.dumps(dict(run=run, outcome=outcome)))
-        return dict(outcome=outcome, reason='missing_packet' if mode == 'partial' else '')
+        outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person',
+                   'kill-refusal': 'needs_person', 'interrupt-refusal': 'needs_person'}.get(
+            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch', 'kill-recheck-answer') else 'clean')
+        reason = {'no_result': 'missing_packet', 'needs_person': 'no_command'}.get(outcome, '')
+        receipt = dict(schema=1, run=run, base=base, candidate=candidate, outcome=outcome, fix=None,
+                       **review_steps._inputs(bundle, spec, plan))
+        if reason:
+            receipt['reason'] = reason
+        (output / 'outcome.json').write_text(json.dumps(receipt))
+        event('refusal' if outcome == 'needs_person' else 'review-answer')
+        if mode == 'interrupt-refusal':
+            raise KeyboardInterrupt
+        return dict(outcome=outcome, reason=reason)
 
     def fix_plan(review_dir, bundle, spec, output, *, image, login_volume):
         assert json.loads((review_dir / 'outcome.json').read_bytes())['outcome'] == 'fix_needed'
@@ -79,8 +88,11 @@ def fake_command():
         assert spec.read_bytes() != (fix_dir / 'spec.md').read_bytes()
         event('recheck')
         receipt = json.loads((review_dir / 'outcome.json').read_bytes())
-        outcome = 'returned_to_planner' if mode == 'recheck-refused' else 'fixed'
-        (output / 'outcome.json').write_text(json.dumps(dict(receipt, outcome=outcome, fix=dict(run=run))))
+        outcome = 'returned_to_planner' if mode in ('recheck-refused', 'kill-recheck-answer') else 'fixed'
+        fix = dict(run=run, seed='c' * 40, candidate=candidate,
+                   **review_steps._inputs(fix_bundle, fix_dir / 'spec.md', fix_dir / 'plan.json'))
+        (output / 'outcome.json').write_text(json.dumps(dict(receipt, outcome=outcome, fix=fix)))
+        event('recheck-answer')
         return dict(outcome=outcome, reason='', gaps=[dict(id='F1')] if mode == 'recheck-refused' else [])
 
     def publisher(argv):
@@ -499,6 +511,35 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertIn(reason, self.command(resume=True, status=1))
                 self.assertEqual(before, self.tries)
                 self.assertNotIn('create ', self.calls)
+
+    def test_resume_uses_completed_review_receipt_without_another_call(self):
+        for mode, step, expected in [('kill-review-answer', 'review', 'clean'),
+                                     ('kill-refusal', 'review', 'needs_person'),
+                                     ('interrupt-refusal', 'review', 'needs_person'),
+                                     ('kill-recheck-answer', 'recheck', 'returned_to_planner')]:
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1 if mode == 'interrupt-refusal' else -signal.SIGKILL)
+                screen = self.command(resume=True, status=0 if expected == 'clean' else 1)
+                self.assertIn(expected, screen)
+                self.assertEqual(self.calls.count(step + ' '), 1)
+                self.assertEqual(sum(t['step'] == step for t in self.tries), 1)
+                if expected == 'needs_person':
+                    self.assertIn('no_command', screen)
+
+    def test_resume_rejects_receipt_for_different_inputs(self):
+        for mode in ('kill-review-answer', 'kill-recheck-answer'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=-signal.SIGKILL)
+                step = self.tries[-1]['step']
+                path = self.directory / self.tries[-1]['directory'] / 'outcome.json'
+                receipt = json.loads(path.read_bytes())
+                (receipt['fix'] or receipt)['bundle_sha256'] = '0' * 64
+                path.write_text(json.dumps(receipt))
+                self.assertIn('review_mismatch', self.command(resume=True, status=1))
+                self.assertEqual(self.calls.count(step + ' '), 1)
+                self.assertNotIn('check-publish ', self.calls)
 
     def test_incomplete_review_stops_after_one_new_try(self):
         self.prepare()

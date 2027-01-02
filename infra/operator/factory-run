@@ -110,6 +110,16 @@ class Run:
         if last['outcome'] == 'running':
             self.finish(last, 'no_result', 'interrupted')
         if last['outcome'] == 'no_result':
+            if last['step'] in ('review', 'recheck') and 'outcome.json' in last['hashes']:
+                try:
+                    result = saved_review(self, last['step'])
+                    if result['outcome'] != 'no_result':
+                        review_result(last, result)
+                        self.finish(last, 'pass', None)
+                        return
+                except batch.Stop as exc:
+                    self.finish(last, 'fail', str(exc))
+                    return self.stopped(last, str(exc))
             batch.contain(last)
             if sum(t['step'] == last['step'] for t in self.tries) >= 2:
                 return self.stopped(last, 'needs_person: ' + last['reason'])
@@ -193,6 +203,30 @@ def pilot(run, prefix=''):
     return run.latest(prefix + 'launch')['pilot']
 
 
+def saved_review(run, step):
+    receipt = batch.parse(run.file(step, 'outcome.json').read_bytes(), 'review_mismatch')
+
+    def check(record, seed, plan, collect, prefix=''):
+        inputs = review_steps._inputs(run.file(collect, 'candidate.bundle'), run.file(seed, 'spec.md'),
+                                      run.file(plan, 'plan.json'))
+        inputs.update(run=pilot(run, prefix), candidate=run.latest(collect)['candidate'])
+        inputs['seed' if prefix else 'base'] = run.latest(seed)['seed']
+        if not isinstance(record, dict) or any(record.get(k) != v for k, v in inputs.items()):
+            raise batch.Stop('review_mismatch')
+
+    if receipt.get('schema') != 1 or not isinstance(receipt.get('outcome'), str):
+        raise batch.Stop('review_mismatch')
+    check(receipt, run.seed, run.plan, run.collect)
+    if step == 'recheck':
+        first = batch.parse(run.file('review', 'outcome.json').read_bytes(), 'review_mismatch')
+        if receipt.get('packets') != first.get('packets'):
+            raise batch.Stop('review_mismatch')
+        check(receipt.get('fix'), 'fix-plan', 'fix-plan', 'fix-collect', 'fix-')
+    elif receipt.get('fix') is not None:
+        raise batch.Stop('review_mismatch')
+    return receipt
+
+
 def review(run):
     step = run.current['step']
     spec = run.file(run.seed, 'spec.md')
@@ -202,10 +236,8 @@ def review(run):
     if step == 'review':
         result = review_steps.review(bundle, run.latest(run.seed)['seed'], run.latest(run.collect)['candidate'],
                                      spec, run.file(run.plan, 'plan.json'), run.out, run=pilot(run), **options)
-        passes = ('clean', 'fix_needed')
     elif step == 'fix-plan':
         result = review_steps.plan_fix(run.file('review', 'outcome.json').parent, bundle, spec, run.out, **options)
-        passes = ('ready',)
         if result['outcome'] == 'ready':
             run.current['seed'] = result['seed']
     else:
@@ -213,13 +245,17 @@ def review(run):
                                       run.file('fix-plan', 'planner-run.json').parent, bundle, spec,
                                       run.file('fix-collect', 'candidate.bundle'), run.latest('fix-collect')['candidate'],
                                       run.out, run=pilot(run, 'fix-'), **options)
-        passes = ('fixed',)
-    outcome = run.current['result'] = result['outcome']
+    review_result(run.current, result)
+
+
+def review_result(record, result):
+    passes = {'review': ('clean', 'fix_needed'), 'fix-plan': ('ready',), 'recheck': ('fixed',)}
+    outcome = record['result'] = result['outcome']
     if outcome == 'no_result':
         raise batch.NoResult(result['reason'])
-    if outcome not in passes:
+    if outcome not in passes[record['step']]:
         detail = result.get('gaps') or result.get('questions')
-        reason = outcome + (': ' + result['reason'] if result['reason'] else '')
+        reason = outcome + (': ' + result['reason'] if result.get('reason') else '')
         raise batch.Stop(reason + (' ' + json.dumps(detail) if detail else ''))
 
 

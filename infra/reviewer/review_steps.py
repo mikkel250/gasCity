@@ -41,6 +41,8 @@ def _error(exc):
 
 def _finish(output, receipt, outcome, reason='', **fields):
     receipt['outcome'] = outcome
+    if reason:  # Keep refusal details for resume, without changing the publisher's passing schema.
+        receipt.update(reason=reason, **fields)
     try:
         calls.publish(output / 'outcome.json', receipt)
     except OSError as exc:
