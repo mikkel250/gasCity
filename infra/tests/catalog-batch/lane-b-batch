@@ -2099,8 +2099,9 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         require(status == 0, f'prepare failed: {err}')
         status, out, err = self.pilot_run('launch', run)
         require(status == 0, f'launch failed: {err}')
-        wait('a response to the real interactive CLI, past its first screens',
-             lambda: self.x('sh', '-c', "grep -rl '\"last_agent_message\":\"OK\"' ~/.codex/sessions || :"), seconds=180)
+        answer = wait('a response to the real interactive CLI, past its first screens', lambda: self.x('sh', '-c', (
+            "ls /tmp/redirected 2>/dev/null || grep -rl '\"last_agent_message\":\"OK\"' ~/.codex/sessions || :")), seconds=180)
+        require(answer != '/tmp/redirected', 'the planted settings sent the CLI to another endpoint')
         self.x('sh', '-ec', 'test -f /tmp/received; test ! -f /tmp/rejected; test ! -f /tmp/mcp-started; test ! -w ~/.codex/auth.json')
         self.x('sh', '-ec', '''test ! -e /tmp/redirected; test ! -e ~/.codex/.env
             # The CLI itself appends to this file after it has read it.
