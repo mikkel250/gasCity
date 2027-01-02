@@ -11,9 +11,10 @@ import subprocess
 import tempfile
 import time
 from time import monotonic
+from typing import Callable, NamedTuple
 import uuid
 
-from infra.operator import haiku, worker_evidence
+from infra.operator import codex, haiku, worker_evidence
 from infra.operator.factory_limits import NoResult, Pause, Stop, reserve
 from infra.planner import preflight, runner
 from infra.reviewer import fix_planner
@@ -26,6 +27,23 @@ IMAGE = 'sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967
 LOGIN_VOLUME = 'gascity-factory-auto-v5_city-home'
 PROFILE = 'auto-pilot-v1'
 TOOLS = '/opt/factory/pilot-workflow'
+
+
+class Route(NamedTuple):
+    """What differs between the approved profiles: the worker CLI, the image that holds it and where its login lives."""
+    provider: str
+    image: str
+    check: Callable = None  # Refuses a wrong image, or credentials in the shell.
+
+
+def routes():
+    return {PROFILE: Route('cursor', IMAGE), runner.HAIKU_PROFILE: Route('claude', haiku.IMAGE, haiku.check),
+            runner.CODEX_PROFILE: Route('codex', codex.IMAGE, codex.check)}
+
+
+def login_volume(run):
+    """The volume that one-shot model containers mount one file of. The Claude login comes from the Keychain."""
+    return {'cursor': LOGIN_VOLUME, 'claude': None, 'codex': codex.VOLUMES.get(run.current.get('account'))}[run.provider]
 
 
 def digest(path):
@@ -43,9 +61,9 @@ def parse(data, reason):
     raise Stop(reason)
 
 
-def command(*args, output=None, data=b'', timeout=120, check=True):
+def command(*args, output=None, data=b'', timeout=120, check=True, image=None):
     env = {k: os.environ[k] for k in ('HOME', 'PATH', 'USER', 'TMPDIR') if k in os.environ}
-    env.update(DOCKER_CONTEXT=CONTEXT, GASCITY_FACTORY_IMAGE=IMAGE)
+    env.update(DOCKER_CONTEXT=CONTEXT, GASCITY_FACTORY_IMAGE=image or IMAGE)
     result = subprocess.run(args, cwd=ROOT, env=env, input=data, capture_output=True, timeout=timeout)
     if output:
         output.write_bytes(result.stdout)
@@ -95,6 +113,8 @@ def remove_one_shots(record):
             ids = docker('ps', '-aq', '--filter', f"label=org.gascity.{tool}.pid={record['pid']}").split()
             if ids:
                 docker('rm', '-f', *ids)
+        if record.get('account'):
+            codex.finish_containers(f"org.gascity.codex.pid={record['pid']}")
     except (NoResult, OSError, subprocess.SubprocessError) as exc:
         reason = exc if isinstance(exc, NoResult) else type(exc).__name__
         raise NoResult(f"{record['directory']}: a container that may hold the login could not be removed "
@@ -158,8 +178,10 @@ def claude_quota(run):
 
 def subscription(run, city=None):
     """Check the selected subscription before planning, review or worker dispatch."""
-    if run.haiku:
+    if run.provider == 'claude':
         return claude_quota(run)
+    if run.provider == 'codex':
+        return codex.subscription(run, codex.BATCH_SECONDS if city else 900 + codex.MARGIN)
     # The Cursor image has no usage command. Match both logins privately before using host usage.
     def login(*args):
         status = command(*args, check=False)
@@ -197,8 +219,9 @@ def plan(run):
     out = run.out / 'planner'
     spec = run.file('seed', 'spec.md')
     base = run.latest('seed')['seed']
+    login = login_volume(run)
     args = ['--run-mode', '--repo', str(spec.parent / 'seed.git'), '--base-commit', base, '--spec', str(spec),
-            '--image', run.image, *([] if run.haiku else ['--login-volume', LOGIN_VOLUME]),
+            '--image', run.image, *(['--login-volume', login] if login else []),
             '--timeout-seconds', '900', '--output', str(out)]
     with (run.out / 'planner.log').open('w') as log, redirect_stdout(log), redirect_stderr(log):
         try:
@@ -225,7 +248,7 @@ def plan(run):
 
 
 def up(project, run):
-    if run.haiku:
+    if run.provider == 'claude':
         try:
             result = command('infra/operator/claude-factory-up', project, run.image, timeout=300, check=False)
             failure = f'exited {result.returncode}' if result.returncode else None
@@ -239,7 +262,7 @@ def up(project, run):
     else:
         docker('compose', '-p', project, '-f', 'compose.yaml', '-f', 'infra/compose-qualified.yaml', 'up',
                '--no-build', '--no-recreate', '--pull', 'never', '-d', '--wait', '--wait-timeout', '240', 'city',
-               timeout=300, output=run.out / 'up.log')
+               timeout=300, output=run.out / 'up.log', image=run.image)
     if docker('inspect', '-f', '{{.Image}}', project + '-city-1') != run.image:
         raise Stop('factory_unhealthy: wrong image')
 
@@ -263,7 +286,7 @@ def launch(seed_step, plan_step, run):
         raise Stop('factory_unhealthy: wrong profile')
     docker(*inside, 'gc', 'doctor', '--check', 'config-valid,config-refs,config-semantics,controller',
            output=run.out / 'doctor.txt')
-    if not run.haiku:
+    if run.provider == 'cursor':
         docker('run', '--rm', '--pull', 'never', '--network', 'none', '--user', '0', '--entrypoint', 'sh',
                '--label', f'org.gascity.planner.pid={os.getpid()}', '-v', LOGIN_VOLUME + ':/from:ro',
                '-v', project + '_city-home:/to', IMAGE, '-ec', 'umask 077; mkdir -p /to/.config/cursor; '
@@ -281,6 +304,8 @@ def launch(seed_step, plan_step, run):
         raise Stop('prepare_refused')
     exclusive(city)
     subscription(run, city)
+    if run.provider == 'codex':
+        codex.install_login(run, project)  # After the check, which may have refreshed the login.
     check_guard(city, run)
     since = running_since(project)
     if not since:
@@ -315,7 +340,8 @@ def diagnostics(run, record, *, worker=True):
     city = launched['project'] + '-city-1'
     directory = run.path / record['directory']
     if worker:
-        worker_evidence.worker_log(command, city, directory, run.haiku)
+        worker_evidence.worker_log(command, city, directory, run.provider == 'claude',
+                                   codex.sessions if run.provider == 'codex' else None)
     try:
         report = command('docker', 'exec', city, 'pilot-run', 'report', launched['pilot'], check=False)
         lines = worker_evidence.report_lines(report.stdout)
@@ -325,11 +351,18 @@ def diagnostics(run, record, *, worker=True):
         return None, []
 
 
-def wait_guard(run):
+def batch_failed(result, pilot):
+    """pilot-run read the whole batch and says that it failed. Exit 1 alone can also be a lost `docker exec`."""
+    return result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode())
+
+
+def wait_guard(run, result, settled=False):
     launched = run.latest(run.current['waiting_for'])
     project = launched['project']
     status = guard_status(project + '-city-1', run)
-    if status.get('guard') == 'hold' and running_since(project) == launched['launched_at']:
+    if run.provider == 'codex':
+        codex.check_workers(run, launched, project + '-city-1', status, result.returncode, settled)
+    elif status.get('guard') == 'hold' and running_since(project) == launched['launched_at']:
         if limit := worker_evidence.held_limit(status, run.provider, launched):
             run.pause(limit)
     if status.get('guard') not in ('clear', 'inflight'):
@@ -358,8 +391,14 @@ def wait(launch_step, run):
         remaining = int(deadline - monotonic())
         if result.returncode and b'pilot-run: wait interrupted' in result.stderr:
             raise NoResult('wait interrupted')
+        if run.provider == 'codex' and result.returncode == 3:
+            # pilot-run found the batch's own records damaged or changed. No session file can explain that.
+            guard_error = Stop('batch_failed: see wait.txt and report.txt')
+            break
+        if run.provider == 'codex' and result.returncode not in (0, 2) and not batch_failed(result, pilot):
+            raise NoResult('the result of the batch could not be read')  # Neither a failure nor a limit.
         try:
-            guard = wait_guard(run)
+            guard = wait_guard(run, result, settled=result.returncode != 2 or remaining <= 0)
             if result.returncode == 2 and remaining > 0:
                 continue
             guard_error = None if guard == 'clear' else Stop('guard_held')
@@ -368,10 +407,12 @@ def wait(launch_step, run):
                 continue
             guard_error = exc
         break
+    if run.provider == 'codex' and result.returncode and guard_error and not isinstance(guard_error, Stop):
+        raise guard_error  # The evidence of a limit couldn't be read, so this is not a final failure yet.
     failure = None
     if result.returncode == 2 and remaining <= 0:
         failure = 'batch_timeout'
-    elif result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
+    elif batch_failed(result, pilot):
         failure = 'batch_failed'
     elif isinstance(guard_error, Stop):
         failure = str(guard_error)

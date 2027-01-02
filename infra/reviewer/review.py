@@ -91,6 +91,9 @@ def review_command(name, args, prompt_file):
         return [*isolation(name, create=True), '--mount', prompt, '--entrypoint', '/bin/sh',
                 *runner.CLAUDE_EFFORT, '--env', runner.CLAUDE_LOGIN, args.image, '-c', 'exec "$@" "$(cat /packet/prompt.txt)"', '_',
                 runner.CLAUDE, *runner.cli_arguments(args.model)]
+    if args.model == runner.CODEX_MODEL:  # The planner's own call: no tools, the prompt on stdin, one file of the login.
+        return runner.container_command(name, args.image, 'bridge', runner.cli_arguments(args.model),
+                                        login_volume=args.login_volume, entrypoint=runner.CODEX, prompt_file=prompt_file)
     return [
         *isolation(name), '--mount', prompt,
         '--mount', mount('type=volume', f'source={args.login_volume}', f'volume-subpath={LOGIN_SUBPATH}',
@@ -100,7 +103,7 @@ def review_command(name, args, prompt_file):
 
 
 def version_command(name, args):
-    cli = runner.CLAUDE if args.model == runner.HAIKU_MODEL else CLI
+    cli = {runner.HAIKU_MODEL: runner.CLAUDE, runner.CODEX_MODEL: runner.CODEX}.get(args.model, CLI)
     return [*isolation(name), '--network', 'none', '--entrypoint', cli, args.image, '--version']
 
 
@@ -304,15 +307,28 @@ def claude_answer(data, errors, status, answer_like, entry, *, tools=()):
         raise Failed(exc.reason, stop=exc.reason != 'tool_used') from None
 
 
+def codex_answer(data, status, entry):
+    """The stream was checked for login values before it was saved. A limit, login or model refusal is a stop."""
+    stream = runner.read_codex_stream(data)
+    entry['tokens'] = runner.token_counts((stream['result'] or {}).get('usage'))  # It never names the served model.
+    if status is None:
+        raise Failed('timeout')
+    try:
+        return runner.judge_codex(stream, status)
+    except runner.Refused as exc:
+        raise Failed(exc.reason, stop=exc.reason not in ('tool_used', 'no_result')) from None
+
+
 def attempt(args, prompt_file, output, number, record, previous):
     def launch(name, stream, errors):
         command = review_command(name, args, prompt_file)
-        if args.model == runner.HAIKU_MODEL:
+        if args.model in (runner.HAIKU_MODEL, runner.CODEX_MODEL):
+            limits = (STREAM_LIMIT_BYTES,) * 2 if args.model == runner.HAIKU_MODEL else None
             try:
-                return runner.run_container(command, name, stream, errors, args.timeout, limits=(STREAM_LIMIT_BYTES,) * 2)
+                return runner.run_container(command, name, stream, errors, args.timeout, limits=limits)
             except runner.Refused as exc:
                 if exc.reason == 'timeout':
-                    # Claude discards partial streams. Record a completed timeout like Cursor for replay.
+                    # Both discard partial streams. Record a completed timeout like Cursor for replay.
                     stream.touch()
                     errors.touch()
                     return None
@@ -352,6 +368,8 @@ def attempt(args, prompt_file, output, number, record, previous):
     def judge(data, errors, status, entry):
         if args.model == runner.HAIKU_MODEL:
             text = claude_answer(data, errors, status, is_review_text, entry)
+        elif args.model == runner.CODEX_MODEL:
+            text = codex_answer(data, status, entry)
         else:
             text = cursor_answer(data, errors, status, entry)
         output_json = review_findings.parse(text)
@@ -432,7 +450,7 @@ def parse_arguments(argv):
     parser = Arguments(description=__doc__, allow_abbrev=False,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--image', required=True, help='pinned factory image: sha256:<id> or name@sha256:<digest>')
-    parser.add_argument('--login-volume', help='Docker volume with the Cursor login; omit for Claude')
+    parser.add_argument('--login-volume', help='Docker volume with the Cursor or Codex login; omit for Claude')
     parser.add_argument('--model', required=True, help='model slug or auto')
     parser.add_argument('--reported-model', required=True,
                         help='expected model name (auto accepts any single nonblank name)')
@@ -450,6 +468,8 @@ def parse_arguments(argv):
             parser.error('Haiku uses the Claude subscription and must report the requested model')
     elif not args.login_volume or not VOLUME.fullmatch(args.login_volume):
         parser.error('invalid login volume name')
+    if args.model == runner.CODEX_MODEL and args.reported_model != args.model:
+        parser.error('Codex cannot report the model that answered; give the requested one')
     if not MODEL.fullmatch(args.model) or args.model.endswith('-fast'):
         parser.error('invalid model slug, or a fast variant')
     if not args.reported_model.strip() or not 1 <= args.timeout <= 3600:

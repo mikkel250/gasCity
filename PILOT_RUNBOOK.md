@@ -182,9 +182,9 @@ The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to na
 
 Never start one factory's image on another's volumes. Before you start, check that the project and the image ID in `docker compose config` are a recorded pair. `pilot-run` refuses volumes with another layout, but not every wrong pair has one: `auto-v4` and `auto-v5` have the same layout.
 
-### Codex batch image (offline only)
+### Codex batch image
 
-[`codex-pilot-v1`](profiles/codex-pilot-v1.json) requests GPT-6 Luna at Standard speed through Codex CLI 0.180.0. Workers request medium effort, the planner high. This is not the Cursor Luna profile. Do not dispatch it with a real login yet.
+[`codex-pilot-v1`](profiles/codex-pilot-v1.json) requests GPT-6 Luna at Standard speed through Codex CLI 0.180.0. Workers request medium effort, the planner high. This is not the Cursor Luna profile. [`factory-run`](#codex-logins) runs it on a ChatGPT Plus login; no live run has been done yet.
 
 The image pins the CLI and two Luna-only catalogs (including automatic titles), and seeds the two worker seats with Gas City’s hooks and their exact trust hashes. `/etc/codex/requirements.toml` disables MCP servers and lets no saved setting name another provider or endpoint. A worker can write `~/.codex` and its seat, so before each launch `codex-guard` puts back the image’s `config.toml` and `hooks.json` and deletes everything else there except `auth.json` and `sessions`. If it can’t, it suspends the city and starts nothing. The tool-free planner gets the repository and instructions on stdin, at most 512 KiB. It checks the **requested** model in the session record and stops on a reroute in the headless event stream. Interactive worker records do not contain that reroute event. Neither record proves which model served a request.
 
@@ -203,11 +203,33 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
     installed-full installed-single installed-planted installed-login
 ```
 
+### Codex logins
+
+`infra/operator/codex-login 1` (or `2`) signs an account in, as described in [the short guide](docs/RUN_THE_FACTORY.md#sign-in-to-chatgpt-plus-once-per-account). `--check` refreshes the login and prints plan and usage without a model call. The login lives in the Docker volume `gascity-codex-login-1` or `-2`. Only sign-in and the check before each call mount it whole. Planner, reviewer and fix planner mount one file from it, which can't refresh the login. Each launch copies that file into the factory, and it is removed when the batch is collected, or the run pauses, stops or is parked.
+
+**Remove a login.** With no run active or paused on it:
+
+```sh
+docker --context desktop-linux volume rm gascity-codex-login-1
+```
+
+This deletes it here but doesn't end the session at OpenAI. **To revoke it,** for example after a leak, also log out of all devices in ChatGPT's settings, and sign in again where you need it. A copy in a stopped factory can stay usable until it expires. The check prints no expiry; each reading in `run.json` has it as `token_expires`.
+
+**If a login copy can't be removed,** the command names the volume (`gascity-frun-…_city-home`) and doesn't settle the run. The next `tick` or `resume` tries again. Deleting that volume also removes it.
+
+**What a worker does at its limit** (real CLI, guard and Gas City, offline): it stays at its prompt. Gas City nudges it after about 100 seconds, ends it after about 150, and starts another, which is refused too. This happens whether or not the worker had claimed its task, and went on for the full 36 minutes watched. The guard reported nothing wrong. In a batch step its code allows two starts and then holds, which wasn't run here. So `factory-run` reads the workers' session files at each poll and pauses at the second sighting. `infra/tests/codex/worker_limit.py IMAGE` repeats the check.
+
+**Known gaps.**
+- **A rerouted worker can't be detected.** If OpenAI answers a worker with another model, neither the session file nor the guard shows it. Planner, reviewer and fix planner do stop on a reroute.
+- Workers can read their login copy while they run, as on the other routes. A copy that was removed, damaged or changed to another account stops the run at the next poll, but not one that was changed back in between. If the copy can't be read, the batch doesn't pass: it is asked again.
+
+Offline checks: `infra/tests/codex/login.py IMAGE` (sign-in, check, copies and reviewer with the real CLI) and `infra.tests.test_factory_codex`.
+
 ### Haiku batch image (H4, offline only)
 
 **The updated planner needs a newly built and qualified image.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs `claude-haiku-5-5` through Claude Code. Both worker roles use `low` effort; the planner and reviewer use `high`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
 
-Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts five profiles and nothing else: [Codex](#codex-batch-image-offline-only) with `codex` and `gpt-6-luna`, `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
+Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts five profiles and nothing else: [Codex](#codex-batch-image) with `codex` and `gpt-6-luna`, `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
 ```sh
 CLAUDE_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)   # needs the network once
@@ -416,7 +438,7 @@ factory=infra/operator/factory-run
 "$factory" new --candidate "$dir" --repo "$repo" --base "$base"
 ```
 
-For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `DOCKER_HOST` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps a short Haiku call checks that paid overage is disabled. Paid overage ends the run. `factory-run` has no built-in reserve. See [pauses and limits](docs/RUN_THE_FACTORY.md#pauses-and-limits) for optional stop percentages, `tick` and the queue. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
+For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. For GPT-6 Luna on ChatGPT Plus, add `--profile codex-pilot-v1 --account 1` or `2` and see [Codex logins](#codex-logins). Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `DOCKER_HOST` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps a short Haiku call checks that paid overage is disabled. Paid overage ends the run. `factory-run` has no built-in reserve. See [pauses and limits](docs/RUN_THE_FACTORY.md#pauses-and-limits) for optional stop percentages, `tick` and the queue. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
 
 Choose where to stop after a clean review or one verified fix. Stockroom runs no held-out oracle. Complete the [publisher setup](infra/publisher/README.md#stockroom-publisher) before publishing.
 

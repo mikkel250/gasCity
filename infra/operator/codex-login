@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Sign one of the factory's ChatGPT Plus accounts in to Codex, or check it. Run it yourself, in your own Terminal.
+
+    infra/operator/codex-login 1          sign in, or replace the login
+    infra/operator/codex-login 1 --check  refresh the login and print plan, usage and credits
+
+The login stays in a Docker volume. This prints no email address, token or account ID.
+"""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from infra.operator import batch_steps as batch, codex  # noqa: E402
+from infra.planner import runner  # noqa: E402
+
+# Root, because Docker creates a volume that only root can write. It reads nothing.
+PREPARE = ('for d in home run new; do [ -d "/login/$d" ] || { mkdir -m 0700 "/login/$d" && chown 10001:10001 "/login/$d"; }; done')
+UNCHANGED, SAVED = 'an earlier login is unchanged', 'the new login is saved'
+state = UNCHANGED  # What is true of the saved login if this command stops now.
+
+
+def prepare(account):
+    batch.docker('run', '--rm', '--pull', 'never', '--log-driver', 'none', '--network', 'none', '--read-only', '--user', '0',
+                 '--cap-drop', 'ALL', '--cap-add', 'CHOWN', '--security-opt', 'no-new-privileges',
+                 *codex.mount(codex.VOLUMES[account], '/login'), '--entrypoint', '/bin/sh', codex.IMAGE, '-ec', PREPARE)
+
+
+def ask(action, account):
+    return codex.ask(action, mounts=codex.mount(codex.VOLUMES[account], '/login'),
+                     label=('--label', codex.whole_login(account)))
+
+
+def same_as_other(account, reading):
+    volumes = batch.docker('volume', 'ls', '-q').split()
+    return any(ask('identity', other).get('account') == reading['account']
+               for other, volume in codex.VOLUMES.items() if other != account and volume in volumes)
+
+
+def save(account, reading):
+    """Replace the saved login with the one just checked. From here the earlier one may be gone, so finish before stopping."""
+    global state
+    answer = {}
+    with runner.defer_interrupts():
+        state = ('the new login may or may not have replaced the earlier one; '
+                 f'run infra/operator/codex-login {account} --check to see which works')
+        for _ in range(2):  # Accepting twice is safe. The first answer can be lost after the login was replaced.
+            try:
+                codex.finish_containers(codex.whole_login(account))
+                answer = ask('accept', account)
+                break
+            except (batch.NoResult, OSError, subprocess.SubprocessError):
+                continue
+        if answer == dict(account=reading['account']):
+            state = SAVED
+        elif 'error' in answer:  # The container found the new login unusable, and then it replaces nothing.
+            state = UNCHANGED
+    if state != SAVED:
+        raise batch.Stop('the new login could not be saved; ' + state)
+
+
+def sign_in(account):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise batch.Stop('run this yourself, in your own Terminal')
+    label = codex.whole_login(account)
+    codex.finish_containers(label)
+    prepare(account)
+    try:
+        environment = {k: os.environ[k] for k in ('HOME', 'PATH', 'USER', 'TMPDIR', 'TERM') if k in os.environ}
+        status = subprocess.call(codex.container('login', mounts=codex.mount(codex.VOLUMES[account], '/login'), network='bridge',
+                                                 interactive=True, label=('--label', label)),
+                                 env=dict(environment, DOCKER_CONTEXT=batch.CONTEXT))
+        if status:
+            raise batch.Stop('the sign-in did not finish')
+        reading = codex.read(account, login='new')
+        if same_as_other(account, reading):
+            raise batch.Stop('this is the same ChatGPT account as the other login; sign in to the other account in the browser')
+        save(account, reading)
+        return reading
+    finally:
+        if state != SAVED:
+            try:
+                codex.finish_containers(label)
+                ask('forget', account)
+            except (batch.Stop, batch.NoResult, OSError, subprocess.SubprocessError):
+                print('The refused sign-in could not be deleted yet. Running this command again deletes it.', file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('account', type=int, choices=tuple(codex.VOLUMES))
+    parser.add_argument('--check', action='store_true')
+    args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
+    os.umask(0o077)
+    try:
+        codex.check(codex.IMAGE)
+    except ValueError as exc:
+        raise batch.Stop(str(exc)) from None
+    root = Path.home() / '.local/state/gascity/factory-runs'
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / 'lock').open('a') as lock:  # A factory step could refresh the same login at this moment.
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise batch.Stop('a factory-run is active; try again when it has ended or paused') from None
+        if not batch.docker('context', 'inspect', batch.CONTEXT, '--format', '{{.Endpoints.docker.Host}}').startswith('unix:///'):
+            raise batch.Stop(f'Docker context {batch.CONTEXT} is not on this Mac')
+        reading = codex.read(args.account) if args.check else sign_in(args.account)
+    print(f'account {args.account}: {codex.describe(reading)}')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit('codex-login: stopped; ' + state)
+    except (batch.Stop, batch.NoResult, OSError, subprocess.SubprocessError) as exc:
+        reason = exc if isinstance(exc, (batch.Stop, batch.NoResult)) else type(exc).__name__
+        sys.exit(f'codex-login: {reason}')

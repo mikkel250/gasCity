@@ -30,13 +30,14 @@ def _seed(repo, candidate, work):
     return seed
 
 
-def _prompt(first, spec, seed, paths, declarations):
+def _prompt(first, spec, seed, paths, declarations, *, inline=False):
     rules = PROMPT.read_text(encoding='utf-8').format(MAX_BEADS=preflight.bead_limits(False)[1],
             MAX_CRITERIA=preflight.MAX_CRITERIA, MAX_TEXT=preflight.MAX_TEXT,
             SCHEMA=runner.PLAN_SCHEMA.read_text(encoding='utf-8').rstrip())
     data = [{key: item[key] for key in findings.FINDING_FIELDS} for item in first.findings if item['fixable']]
-    return '\n'.join([rules, f'Read-only checkout: {runner.CHECKOUT} at {seed}.',
-                      f'Specification: {runner.SPEC}. Plan schema: {runner.SCHEMA}.',
+    where = ([f'The code at commit {seed} follows below. All inputs are in this prompt. You have no tools.'] if inline else
+             [f'Read-only checkout: {runner.CHECKOUT} at {seed}.', f'Specification: {runner.SPEC}. Plan schema: {runner.SCHEMA}.'])
+    return '\n'.join([rules, *where,
                       '----- BEGIN SPECIFICATION -----', spec.decode(), '----- END SPECIFICATION -----',
                       'Files:', *paths, 'Top-level Go declarations by file:', *declarations,
                       'FINDINGS (JSON data)', json.dumps(data, sort_keys=True), ''])
@@ -44,7 +45,7 @@ def _prompt(first, spec, seed, paths, declarations):
 
 def _ask(staging, sealed, prompt, number, output, previous, record, login_volume):
     model = record['model']
-    claude = model == runner.HAIKU_MODEL
+    claude, codex = model == runner.HAIKU_MODEL, model == runner.CODEX_MODEL
 
     def is_plan(text):
         return '"triage"' in text and '"plan"' in text
@@ -57,14 +58,27 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
             return b''  # Docker may have failed before either stream was created.
 
     def launch(name, stdout, stderr):
-        command = runner.container_command(name, record['image'], record['network'],
-                                           [*runner.cli_arguments(model, read=True), prompt], staging, login_volume,
-                                           entrypoint=runner.CLAUDE if claude else runner.CLI)
+        if codex:
+            prompt_file = output / f'prompt-{number}.txt'
+            prompt_file.write_text(prompt, encoding='utf-8')
+            prompt_file.chmod(0o444)
+            command = runner.container_command(name, record['image'], record['network'], runner.cli_arguments(model),
+                                               login_volume=login_volume, entrypoint=runner.CODEX, prompt_file=prompt_file)
+        else:
+            command = runner.container_command(name, record['image'], record['network'],
+                                               [*runner.cli_arguments(model, read=True), prompt], staging, login_volume,
+                                               entrypoint=runner.CLAUDE if claude else runner.CLI)
         try:
             status = runner.run_container(command, name, stdout, stderr, record['timeout'])
         except runner.Refused as exc:
             if claude:
                 raise calls.Failed(exc.reason, stop=True, detail=exc.detail) from None
+            if codex:
+                if exc.reason != 'timeout':
+                    raise calls.Failed(exc.reason, stop=True, detail=exc.detail) from None
+                stdout.touch()  # Partial output is discarded. Record a finished timeout, as for Cursor.
+                stderr.touch()
+                return None
             if exc.reason in ('output_limit', 'docker_failed'):
                 review.check_provider(diagnostic(stdout, runner.STREAM_LIMIT), diagnostic(stderr, runner.STDERR_LIMIT),
                                       None, is_plan, {}, runner.token_counts)
@@ -78,6 +92,8 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
     def judge(data, errors, status, entry):
         if claude:
             return review.claude_answer(data, errors, status, is_plan, entry, tools=runner.READ_TOOLS)
+        if codex:
+            return review.codex_answer(data, status, entry)
         stream = runner.read_stream(data)
         models = stream['models']
         entry['reported_model'] = models[0] if models else None
@@ -145,13 +161,16 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
             for name, data in [('spec.md', spec), ('plan-schema.json', runner.PLAN_SCHEMA.read_bytes())]:
                 (staging / name).write_bytes(data)
                 (staging / name).chmod(0o644)
-            prompt = _prompt(first, spec, seed, paths, runner.go_declarations(checkout, paths))
-            if len(prompt.encode()) > runner.PROMPT_LIMIT:
-                raise calls.Failed('prompt_too_large')
+            declarations = runner.go_declarations(checkout, paths)
             sealed = runner.tree_digest(staging)
             record['profile'], record['model'] = runner.planner_profile(image, output)
-            if runner.provider(record['model']) == 'codex':
-                raise runner.Refused('invalid_profile', 'the fix planner cannot run Codex yet')
+            inline = runner.provider(record['model']) == 'codex'
+            prompt = _prompt(first, spec, seed, paths, declarations, inline=inline)
+            if inline:
+                prompt = runner.with_code(prompt, checkout, paths)
+            limit = runner.prompt_limit(record['model'])
+            if len(prompt.encode()) > limit:
+                raise calls.Failed('prompt_too_large')
             runner.check_login(record['model'], login_volume)
             if expected_model is not None and record['model'] != expected_model:
                 raise calls.Failed('model_mismatch', stop=True)
@@ -174,7 +193,7 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
                         raise calls.Failed('invalid_plan', detail=error) from None
                     # The error can include an untrusted finding ID or model text.
                     prompt += f'\n{runner.RETRY_NOTICE}\n{json.dumps(error)}\n{runner.RETRY_REQUEST}\n'
-                    if len(prompt.encode()) > runner.PROMPT_LIMIT:
+                    if len(prompt.encode()) > limit:
                         raise calls.Failed('prompt_too_large')
                     continue
                 entry['outcome'] = 'ok'

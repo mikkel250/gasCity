@@ -1125,8 +1125,9 @@ class RestartAfterRateLimitTest(unittest.TestCase):
         guard.incarnation = lambda: self.incarnation
         guard.suspend = lambda marker=None, recovery=False: True
         module = load_script()
-        self.assertEqual(set(guard.CLIS), set(module.QUOTA_READERS))  # One quota reader per CLI the guard runs.
-        for cli in guard.CLIS:
+        # One quota reader per CLI the guard runs, except Codex: factory-run alone pauses and resumes its runs.
+        self.assertEqual(set(guard.CLIS) - {'codex'}, set(module.QUOTA_READERS))
+        for cli in module.QUOTA_READERS:
             for kind, code in (('cli_exit_failure', 1), ('worker_wall_time_exceeded', 124)):
                 with self.subTest(cli=cli, kind=kind):
                     data = guard.reserve('pilot-implementer', 1800, cli)  # As launch() does, from the profile.

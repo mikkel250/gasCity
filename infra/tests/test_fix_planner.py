@@ -158,14 +158,17 @@ class FixPlannerTests(unittest.TestCase):
         number = len(self.record['attempts'])
         start = json.loads((self.output / f'call-{number}.start.json').read_text())
         self.assertEqual(start['container'], name)
-        self.assertEqual(start['prompt_sha256'], runner.sha256(command[-1].encode()))
+        codex = runner.CODEX_EXEC in command
+        prompt = (self.output / f'prompt-{number}.txt').read_bytes() if codex else command[-1].encode()
+        self.assertEqual(start['prompt_sha256'], runner.sha256(prompt))
         self.assertEqual(start['model'], command[command.index('--model') + 1])
         self.assertFalse((self.output / f'call-{number}.end.json').exists())
-        self.staging = Path(next(csv.reader([command[command.index('--mount') + 1]]))[1][4:]).parent
-        self.assertEqual(sorted(p.name for p in self.staging.iterdir()), ['checkout', 'plan-schema.json', 'spec.md'])
-        self.assertFalse((self.staging / 'checkout/uncommitted').exists())
-        self.assertEqual((self.staging / 'spec.md').read_bytes(), self.spec)
-        self.assertEqual((self.staging / 'plan-schema.json').read_bytes(), runner.PLAN_SCHEMA.read_bytes())
+        if not codex:  # Codex gets no checkout.
+            self.staging = Path(next(csv.reader([command[command.index('--mount') + 1]]))[1][4:]).parent
+            self.assertEqual(sorted(p.name for p in self.staging.iterdir()), ['checkout', 'plan-schema.json', 'spec.md'])
+            self.assertFalse((self.staging / 'checkout/uncommitted').exists())
+            self.assertEqual((self.staging / 'spec.md').read_bytes(), self.spec)
+            self.assertEqual((self.staging / 'plan-schema.json').read_bytes(), runner.PLAN_SCHEMA.read_bytes())
         data, errors, status = next(self.steps)
         if data is not None:
             stdout.write_bytes(data)
@@ -197,11 +200,43 @@ class FixPlannerTests(unittest.TestCase):
         self.assertFalse((self.output / 'plan.json').exists())
         return caught.exception
 
-    def test_refuses_a_codex_image_before_any_model_call(self):
+    def codex_step(self, answer, case='ok', change=None):
+        return fake.codex_stream(case, answer if isinstance(answer, str) else json.dumps(answer), change), b'', int(case in ('limit', 'auth'))
+
+    def test_codex_gets_everything_in_its_prompt_and_corrects_once(self):
         self.profile = 'codex-pilot-v1'
-        for model in (None, runner.CODEX_MODEL):
-            self.refuse('invalid_profile', step(ready()), expected_model=model)
-        self.assertEqual(self.commands, [])
+        self.plan(self.codex_step('{"not":"a plan"}'), self.codex_step(ready()), login_volume='gascity-codex-login-2',
+                  expected_model=runner.CODEX_MODEL)
+        first, second = (self.output / f'prompt-{number}.txt' for number in (1, 2))
+        text = first.read_text()
+        self.assertIn('You have no tools.', text)
+        self.assertNotIn(runner.CHECKOUT, text)
+        self.assertIn(json.dumps((self.repo / 'internal/ledger/hold.go').read_text(), ensure_ascii=False), text)
+        self.assertNotIn('must not mount this', text)
+        self.assertTrue(second.read_text().startswith(text))
+        self.assertIn(runner.RETRY_NOTICE, second.read_text())
+        for command in self.commands:
+            line = ' '.join(command)
+            self.assertIn('src=gascity-codex-login-2,volume-subpath=run/auth.json', line)
+            self.assertNotIn('dst=/planner/checkout', line)
+            self.assertIn('features.shell_tool=false', command)
+        self.assertIsNotNone(self.record['attempts'][0]['tokens'])
+
+    def test_codex_refusals_keep_their_reason(self):
+        self.profile = 'codex-pilot-v1'
+
+        def tool(events, _):
+            events.insert(3, {'type': 'item.completed', 'item': {'type': 'command_execution', 'id': 'item_9'}})
+
+        for step_, reason in ((self.codex_step('', 'limit'), 'quota'), (self.codex_step('', 'auth'), 'auth'),
+                              (self.codex_step(ready(), 'reroute'), 'model_rerouted'),
+                              (self.codex_step(ready(), change=tool), 'tool_used'),
+                              ((None, None, runner.Refused('credential_leak', 'x')), 'credential_leak'),
+                              ((None, None, None), 'timeout')):
+            with self.subTest(reason), self.assertRaises(calls.Failed) as caught:
+                self.plan(step_, login_volume='gascity-codex-login-2', expected_model=runner.CODEX_MODEL)
+            self.assertEqual(caught.exception.reason, reason)
+            self.assertFalse((self.output / 'plan.json').exists())
 
     def test_ready_merges_and_emits_a_parentless_seed_and_preflighted_cut_plan(self):
         self.first = rules.reviewed(rules.reported(), rules.reported('F2'))

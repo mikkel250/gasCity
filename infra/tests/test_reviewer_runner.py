@@ -14,6 +14,7 @@ import time
 import unittest
 from unittest import mock
 
+from infra.planner import runner
 from infra.reviewer import packet, review
 from infra.tests.reviewer import fixture
 
@@ -892,6 +893,70 @@ class RunnerTests(unittest.TestCase):
         # Not just any removal: the version check's container is always removed too.
         name = self.review_calls()[0][self.review_calls()[0].index('--name') + 1]
         self.assertIn(['rm', '-f', name], self.calls())
+
+
+
+class CodexReviewTests(unittest.TestCase):
+    """The reviewer on Codex, with the pinned CLI's recorded events and no container."""
+    setUp, build, environment, calls = (getattr(RunnerTests, name) for name in ('setUp', 'build', 'environment', 'calls'))
+
+    def codex(self, *answers):
+        from infra.tests.test_planner_runner import codex_stream
+        answers, self.commands = iter(answers), []
+
+        def start(command, name, stdout, stderr, timeout, *, limits=None):
+            self.commands.append(command)
+            self.assertIsNone(limits)  # Codex output keeps the bounds that its bridge enforces in the container.
+            self.prompt = Path(next(a for a in command if 'dst=/planner/prompt.txt' in a).split('src=')[1].split(',')[0]).read_text()
+            answer = next(answers)
+            if isinstance(answer, runner.Refused):
+                raise answer
+            case, text, change = answer
+            stdout.write_bytes(codex_stream(case, text, change))
+            stderr.write_bytes(b'')
+            return {'limit': 1, 'auth': 1}.get(case, 0)
+
+        (self.fake / 'scenario.json').write_text('[]')
+        output = self.work / f'codex-{len(list(self.work.glob("codex-*")))}'
+        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(runner, 'run_container', start):
+            record, _ = review.run(['--image', IMAGE, '--login-volume', 'gascity-codex-login-2', '--model', runner.CODEX_MODEL,
+                                    '--reported-model', runner.CODEX_MODEL, '--timeout', '20', '--no-repro',
+                                    '--output', str(output), str(self.packet)])
+        return record
+
+    def test_codex_reviews_without_tools_on_stdin_with_one_login_file(self):
+        record = self.codex(('ok', json.dumps(fixture.answer()), None))
+        self.assertEqual((record['status'], record['verdict']), ('reviewed', 'no_changes_requested'), record)
+        command, = self.commands
+        line = ' '.join(command)
+        self.assertIn('src=gascity-codex-login-2,volume-subpath=run/auth.json', line)
+        self.assertEqual(line.count('type=volume'), 1)
+        for setting in ('features.shell_tool=false', 'agents.enabled=false', 'model_reasoning_effort=high'):
+            self.assertIn(setting, command)
+        self.assertEqual(command[-1], '-')
+        self.assertIn('PACKET START', self.prompt)
+        self.assertNotIn('PACKET START', line)
+        self.assertIsNone(record['reported_model'])  # Nothing in the CLI's output proves which model answered.
+        self.assertEqual(record['tokens']['output_tokens'], record['attempts'][0]['tokens']['output_tokens'])
+        version = next(call for call in self.calls() if call[-1] == '--version')
+        self.assertEqual(version[version.index('--entrypoint') + 1], runner.CODEX)
+
+    def test_codex_refusals_are_named_and_tools_or_leaks_never_reviewed(self):
+        def tool(events, _):
+            events.insert(3, {'type': 'item.completed', 'item': {'type': 'command_execution', 'id': 'item_9'}})
+
+        good = json.dumps(fixture.answer())
+        for answer, reason, stop in ((('ok', good, tool), 'tool_used', False), (('limit', '', None), 'quota', True),
+                                     (('auth', '', None), 'auth', True), (('reroute', good, None), 'model_rerouted', True),
+                                     (runner.Refused('credential_leak', 'x'), 'credential_leak', True),
+                                     (runner.Refused('output_limit', 'x'), 'output_limit', True),
+                                     (runner.Refused('timeout', 'x'), 'timeout', False)):
+            with self.subTest(reason):
+                record = self.codex(answer)
+                self.assertEqual((record['status'], record['reason'], record['stop'], record['verdict']),
+                                 ('review_failed', reason, stop, None))
+        record = self.codex(('ok', 'not JSON', None), ('ok', good, None))
+        self.assertEqual((record['status'], len(record['attempts'])), ('reviewed', 2))
 
 
 if __name__ == '__main__':
