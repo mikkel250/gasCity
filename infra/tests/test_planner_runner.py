@@ -705,7 +705,11 @@ class PlannerRunnerTests(unittest.TestCase):
         two_tests['beads'][0]['red']['tests'] = ['TestBalanceNonzero', 'TestBalanceUnchanged']
         go_call = dev_plan()
         go_call['beads'][0]['criteria'][0]['given'] = 'run([]string{"balance", "--nonzero"}, in, &out, &errOut)'
+        no_entry = dev_plan()
+        no_entry['beads'][0]['reads'] = [read for read in no_entry['beads'][0]['reads']
+                                         if not read['path'].startswith('internal/cli/')]
         for name, bad, reason in (
+            ('no entry point', no_entry, 'B1: the test author cannot find what to call'),
             ('two red tests', two_tests, 'B1: red.tests must name exactly one test function in a stockroom bead, not 2'),
             ('a Go call', go_call, 'B1: the review packet builder refuses this plan text (unclassified_content): '
                                    "'run([]string{"),
@@ -769,6 +773,7 @@ class PlannerRunnerTests(unittest.TestCase):
         )]}
         third = json.loads(json.dumps(second))
         third['beads'][0]['produces'][0]['package'] = 'internal/query'
+        third['beads'][0]['reads'].append({'path': cli, 'symbols': ['Run']})
         status, record = self.plan_stockroom([first, second, third], '--run-mode', task='D9')
         self.assertEqual((status, record['outcome']), (0, 'ready'), record['detail'])
         first_attempt, second_attempt, third_attempt = record['attempts']

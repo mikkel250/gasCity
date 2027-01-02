@@ -291,6 +291,17 @@ def packet_text_error(plan, *, limit=RETRY_ERROR_LIMIT):
         return retry_error('\n'.join(faults), limit - len(advice), run_mode=True) + advice
 
 
+def entry_point_error(plan):
+    """Test authors may not search the source, so their bead must name what a command-line test calls."""
+    entry = {('internal/cli/cli.go', 'Run'), ('internal/cli/cli_test.go', 'run')}
+    faults = [bead['id'] for bead in plan['beads']
+              if any(path.startswith('internal/cli/') for path in bead['test_files'])
+              and not entry & {(read['path'], symbol) for read in bead['reads'] for symbol in read['symbols']}]
+    if faults:
+        return (f'{", ".join(faults)}: the test author cannot find what to call; list under "reads" the symbol run in '
+                'internal/cli/cli_test.go and the symbol Run in internal/cli/cli.go')
+
+
 def render_prompt(spec, base_commit, paths, declarations, catalog, minimum, maximum, run_mode=False):
     rules = PROMPT_TEMPLATE.read_text(encoding='utf-8').rstrip('\n')
     rules = rules.replace('{BEAD_LIMITS}', bead_rules(catalog, minimum, maximum))
@@ -751,7 +762,7 @@ def run(args, record):
                         if fault := packet_text_error(plan, limit=RETRY_ERROR_LIMIT - len(detail.encode('utf-8')) - 1):
                             raise ValueError(f'{detail}\n{fault}') from None
                     raise
-                if args.run_mode and (fault := packet_text_error(checked)):
+                if args.run_mode and (fault := packet_text_error(checked) or entry_point_error(checked)):
                     raise ValueError(fault)
             except Refused as exc:
                 attempt['outcome'] = exc.reason

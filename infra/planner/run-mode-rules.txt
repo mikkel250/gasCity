@@ -23,6 +23,9 @@ any rule above that says otherwise:
   full stop makes a test that no correct program can pass. If the program
   itself prints a number or prefix before each line, as in "3: TEXT", say so
   in words. Compare every expected line with the existing tests and README.
+- For every bead tested in internal/cli, list under "reads" the symbol run in
+  internal/cli/cli_test.go and the symbol Run in internal/cli/cli.go. The test
+  author may not search the source for the function to call.
 - State each criterion with command arguments, standard input, exit status,
   standard output and standard error, not Go calls: never write a call such as
   run([]string{"X"}, &out, &errOut). Write arguments as plain words, such as:
