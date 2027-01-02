@@ -5,7 +5,7 @@ import selectors
 import subprocess
 import time
 
-IMAGE = 'sha256:0a6059a841b70c919a35aba3a49d87fa629f7e89b2f28e81062c17e53ba1e6a6'  # haiku-pilot-v1, canaries passed January 1, 2027
+IMAGE = 'sha256:fe4dce0b6003b9c49ec666f0dfce446d23e93fc8074dfdbd1c189a29fcfc8464'  # haiku-pilot-v1, canaries passed January 2, 2027
 TOKEN = 'CLAUDE_CODE_OAUTH_TOKEN'
 SERVICE = 'gascity-factory-claude'
 
