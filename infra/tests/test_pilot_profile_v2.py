@@ -989,6 +989,22 @@ class RehearsalLaunchCheck(unittest.TestCase):
         with self.assertRaisesRegex(self.batch.Failure, f'not launched as {profile} says'):
             self.check(profile, **launch)
 
+    def test_codex_launch_and_project_session_start(self):
+        route = self.batch.PROFILES['codex-pilot-v1']
+        row = dict(comm='codex', credentials=[], effort_variable=None)
+        self.check('codex-pilot-v1', **row, argv=route['argv'])
+        for extra in ('resume', '-mfast', '-c'):
+            self.refused('codex-pilot-v1', **row, argv=[extra, *route['argv']])
+        settings = (V2 / 'codex/hooks.json').read_text()
+        with unittest.mock.patch.object(Path, 'read_bytes', return_value=settings.encode()) as read, \
+                unittest.mock.patch.object(self.worker.subprocess, 'run') as run:
+            self.worker.start_session('codex', route['argv'])
+        read.assert_called_once_with()
+        self.assertIn('prime --hook --hook-format codex', run.call_args.args[0][-1])
+        event = json.loads(run.call_args.kwargs['input'])
+        self.assertEqual((event['hook_event_name'], event['source']), ('SessionStart', 'startup'))
+        self.assertTrue(event['session_id'])
+
     def test_accepts_the_recorded_composer_launches_and_refuses_altered_ones(self):
         # The argument lists Gas City gave the Composer baseline's workers on December 7.
         calls = ROOT / 'docs/evidence/2026-12-07-guard-diagnosis/final-rate-limit/probe/calls.jsonl'
@@ -1156,8 +1172,7 @@ class RehearsalLaunchCheck(unittest.TestCase):
 
     def test_installed_single_needs_a_launch_record_from_the_blocked_run(self):
         profiles = self.batch.PROFILES
-        for profile in ('composer-pilot-v2', 'auto-pilot-v1', 'luna-pilot-v1', 'haiku-pilot-v1'):
-            route = profiles[profile]
+        for profile, route in profiles.items():
             row = {'comm': route['comm'], 'argv': route['argv'], 'credentials': [],
                    'effort_variable': route['effort_variable']}
             for recorded, result in ((True, 'pass'), (False, 'fail')):
