@@ -9,7 +9,7 @@ You don't need an AI session open. The command runs by itself and stops when it'
 ## Before you start
 
 - Docker Desktop is running, and the Mac is plugged in.
-- No other factory run is going. The command refuses to start a second one.
+- No other factory run is going. A second one pauses until the first is done.
 - There's quota on the model you pick:
 
 | Model | Add to the command | Check quota | Stops itself when |
@@ -78,11 +78,11 @@ jq .summary ~/.local/state/gascity/factory-runs/$ID/run.json
 | `merged` | Done and merged. The link is in `url` | Nothing. To undo it, press **Revert** on the PR and merge the revert |
 | `open_pr` | Done, waiting for you. The link is in `url` | Read the PR. Then `python3 infra/operator/factory-run resume $ID --merge`, or close it |
 | `ready to publish` | Done, no PR yet | `python3 infra/operator/factory-run resume $ID --merge` |
-| `paused` | Waiting for `until` (UTC), or for GitHub checks (`checks_pending`) | Run `python3 infra/operator/factory-run tick`, or let the job below do it |
+| `paused` | Waiting for `until` (UTC), for GitHub checks (`checks_pending`) or for another factory to stop | Run `python3 infra/operator/factory-run tick`, or let the job below do it |
 | `no_result` | Something was interrupted: network, Docker, the provider, sleep | Fix the cause, then `resume $ID` as above. You get one retry. For a merge, only requests to merge count |
 | `fail` | A real refusal, such as a bad plan or a failed build | Don't resume. Read `reason`, improve the spec, and start a new run |
 | `fail` with `merged_unverified` | The PR was merged, but not on top of the code that was checked | Don't start another run. Revert that PR on GitHub, then ask a strong model to look at the run ID |
-| `needs_person` | It ran out of retries | Ask a strong model to look at the run ID |
+| `needs_person` | It ran out of retries, or GitHub checks took over an hour (`checks_pending`) | For `checks_pending`, look at the PR's checks, then `resume $ID`. Otherwise ask a strong model to look at the run ID |
 
 A new Terminal window needs the `cd`, `export` and `unset` lines again before `resume`.
 
@@ -94,11 +94,12 @@ Each run builds on the `main` it started from. Once `main` moves, a run that sta
 
 ## Pauses and limits
 
-A pause saves the run and exits with code 75. It costs no try. The factory never changes your model or account. It checks billing before each model step and on wake. Keep paid overage off in the account: the Claude check itself makes a small call.
+A pause saves the run and exits with code 75. It costs no try. The factory never changes your model or account. It checks billing before each step that uses the model. Waiting for a batch, collecting it, publishing and merging use no quota, so they finish even if quota or billing has changed. Keep paid overage off in the account: the Claude check itself makes a small call.
 
 - Claude can pause automatically during planning, review or a quota check. The failed call must name a rejected window and a valid reset time. A later quota reading can't explain a failure.
 - Cursor can keep working at 100%. Its errors haven't included a structured refusal. A failed call counts as a fault. It won't restart at the reset.
 - A held worker on either provider needs a person today. The guard doesn't report structured refusals. Worker logs are for diagnosis only. The factory checks every minute. Only a complete, matching hold with its own rejection can pause the batch. After a pause it repeats the batch, not the plan.
+- A container from planning or review can hold the login. It is removed before the run settles. If that fails, the command says so and the next `tick` or `resume` tries again.
 - Two refusals with no new step passed between them need a person. Relaunching the same batch isn't progress. Scheduled waits and reserve pauses don't count.
 
 **Optional stop percentages.** There is no reserve by default. To leave room for other sessions, create `~/.local/state/gascity/factory-runs/stop-percent.json`. For example:
@@ -124,11 +125,21 @@ python3 "$factory" tick
 
 Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. You can add and show specs while a run is active. Pick Haiku explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches the previous merge into a private Git repository. It checks the commit, both parents and the file tree before building. It doesn't change your checkout. The first item that needs help stops the queue.
 
-One `tick` resumes due work or starts one queued spec. It does nothing if busy or idle. Runs started before this feature need a manual `resume ID` first. If Docker is down, it tries to open Docker Desktop and waits about a minute. It spends no try and sends one notification after three failed ticks. It also notifies you when a run needs help. Check `queue show` and `run.json`. A queued interrupted step gets one retry. Check a failed merge by hand with `resume ID`.
+The queue also waits while a run you started with `new` or `resume` is unfinished. `tick` says which one. Finish that run first: let `tick` wake a paused one, and use `resume ID` for an interrupted one.
+
+**Start the queue again.** Once every item has merged, just add the next spec with a new `--base`. If an item failed or needs a person, clear the queue first:
+
+```sh
+python3 "$factory" queue clear
+```
+
+It prints what it dropped, moves `queue.json` to a dated file beside it and keeps every run folder. It refuses while a run is active or a queued run is unfinished. Then add your specs again, the first with `--base`.
+
+One `tick` resumes due work or starts one queued spec. It does nothing if busy or idle. Runs started before this feature need a manual `resume ID` first. If Docker is down, it tries to open Docker Desktop and waits about a minute. It spends no try and sends one notification after three failed ticks. It also notifies you once when a run needs help, waits for another factory, or `tick` itself fails. The log has the reason. A notice that couldn't be delivered is tried again on the next tick, and a badly timed crash can repeat one. Check `queue show` and `run.json`. A queued interrupted step gets one retry. Check a failed merge by hand with `resume ID`.
 
 ## Run tick every five minutes
 
-Optional, on this Mac. Use a dedicated `~/coding/gasCity-run` checkout at a reviewed, merged commit, not a branch under development. The example uses the Python paths in step 2. Check those and the Docker and Cursor paths before installing. It starts at login, including after a reboot. The Mac must be awake and logged in. Keychain access from launchd hasn't been verified.
+Optional, on this Mac. Use a dedicated `~/coding/gasCity-run` checkout at a reviewed, merged commit, not a branch under development. The example uses the Python paths in step 2. Check those and the Docker and Cursor paths before installing. It starts at login, including after a reboot. The job keeps an idle Mac awake while `tick` works, but not with the lid closed. The Mac must be awake and logged in for it to start. Keychain access from launchd hasn't been verified.
 
 ```sh
 cd ~/coding/gasCity-run
