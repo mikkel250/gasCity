@@ -30,7 +30,7 @@ Only needed for GPT-6 Luna. There's room for two accounts, 1 and 2.
    ```sh
    python3 infra/operator/codex-login 2
    ```
-3. Open the address it prints in a browser signed in to the **same** account, and enter the code. If ChatGPT says device codes are off, turn them on under Settings, Security.
+3. Open the address it prints in a browser signed in to the **same** account, and enter the code. If ChatGPT says device codes are off, turn them on in its settings.
 4. The last line should look like `account 2: plus, week 57% (resets …), 5-hour 12% (resets …), no credits`.
 
 Run it again to replace a login. It refuses an account that isn't on Plus, one with credits, and an account you already use under the other number. An earlier login then stays as it was. It also waits its turn: it stops if a factory step is running.

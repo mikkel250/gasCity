@@ -213,7 +213,7 @@ python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence -
 docker --context desktop-linux volume rm gascity-codex-login-1
 ```
 
-This deletes it here but doesn't end the session at OpenAI. **To revoke it,** for example after a leak, also log out of all devices in ChatGPT, under Settings, Security, and sign in again where you need it. A copy in a stopped factory can stay usable until it expires. The check prints no expiry; each reading in `run.json` has it as `token_expires`.
+This deletes it here but doesn't end the session at OpenAI. **To revoke it,** for example after a leak, also log out of all devices in ChatGPT's settings, and sign in again where you need it. A copy in a stopped factory can stay usable until it expires. The check prints no expiry; each reading in `run.json` has it as `token_expires`.
 
 **If a login copy can't be removed,** the command names the volume (`gascity-frun-…_city-home`) and doesn't settle the run. The next `tick` or `resume` tries again. Deleting that volume also removes it.
 

@@ -117,6 +117,8 @@ def fake_command():
                     assert 'volume-subpath=run/auth.json' in mounts and '_city-home,dst=/to' in mounts
                     event('copying')
                     (home / 'login-copy').write_text(mounts.split('src=')[-1].split(',')[0])
+                    if case.get('copy') == 'hangs':
+                        raise subprocess.TimeoutExpired('docker', 90)
                     event('copied')
                     return answer(dict(copied=True))
                 event('removing')
@@ -135,7 +137,9 @@ def fake_command():
             if 'pilot-run' in args and args[args.index('pilot-run') + 1] == 'wait' and case.get('limit') == 'batch':
                 event('wait')
                 return subprocess.CompletedProcess((), case.get('wait', 2), b'Run run-1234: fail', b'')
-            if args[-1] == 'status' and case.get('limit') == 'batch' and case.get('wait') != 0 and (home / 'snapshot').exists():
+            if args[-1] == 'status' and case.get('limit') == 'batch' and (home / 'snapshot').exists():
+                if case.get('wait') == 0:
+                    return answer(dict(guard='clear', markers=[]))
                 return answer(dict(marker(int(time.time())), markers=[marker(int(time.time()), **case.get('marker', {}))]))
             return tool(argv, **options)
 
@@ -381,10 +385,12 @@ class CodexRunTests(unittest.TestCase):
                 self.advance(901)
                 self.invoke('tick', limit='plan', after_limit=after, status=1)
                 self.assertEqual(self.data['summary']['outcome'], 'needs_person')
-        self.setUp()  # Credits that turn up at the limit are the danger, so they stop the run.
-        self.assertIn('credits', self.invoke(*self.new, limit='plan', status=1, after_limit=dict(
-            limits=usage(credits=dict(hasCredits=True, unlimited=False, balance='1'))['limits'])))
-        self.assertEqual(self.tries[-1]['outcome'], 'fail')
+        # Credits that turn up at the limit are the danger, so they stop the run, also where the reviewer hides exceptions.
+        for step in ('plan', 'review'):
+            self.setUp()
+            self.assertIn('credits', self.invoke(*self.new, limit=step, status=1, after_limit=dict(
+                limits=usage(credits=dict(hasCredits=True, unlimited=False, balance='1'))['limits'])))
+            self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome']), (step, 'fail'))
 
     def test_login_model_and_leak_refusals_stop_every_step(self):
         for step in ('plan', 'review', 'fix-plan', 'recheck'):
@@ -430,7 +436,8 @@ class CodexRunTests(unittest.TestCase):
         self.assertIn('usage_limit_exceeded', (self.path.parent / 'wait.1/worker.log').read_text())
         self.assertEqual(self.data['summary']['cost'], {'codex-2': {'week_points': 0, 'five_hour_points': 'unavailable'}})
         for name, case in {
-                'older session': dict(session=dict(started=limits.utc(NOW - 3600), at=limits.utc(NOW - 3600))),
+                'older session': dict(session=dict(started=limits.utc(NOW - 3600), at=limits.utc(NOW - 3600)),
+                                      marker=marker(NOW - 3600)),
                 'another model': dict(session=dict(models=[['gpt-6.2-sol', 'medium']])),
                 'another directory': dict(session=dict(cwd='/tmp')),
                 'another error': dict(session=dict(error='unauthorized')),
@@ -497,6 +504,12 @@ class CodexRunTests(unittest.TestCase):
                 self.assertFalse((self.home / 'login-copy').exists())
                 self.assertTrue(any('org.gascity.codex.pid=' in e for e in self.events))
 
+    def test_a_copy_that_hangs_is_ended_before_its_file_is_removed(self):
+        self.invoke(*self.new, copy='hangs', status=1)
+        self.assertEqual(self.tries[-1]['outcome'], 'no_result')
+        ended = next(i for i, event in enumerate(self.events) if 'org.gascity.codex.pid=' in event)
+        self.assertLess(ended, self.events.index('removing '))
+
     def test_failed_removal_is_reported_and_retried(self):
         self.env['KEEP_COPY'] = '1'
         for resume in (False, True):
@@ -530,7 +543,7 @@ class CodexRunTests(unittest.TestCase):
                    dict(usedPercent=85, windowDurationMins=10080, resetsAt=NOW + 5000)]
         self.root.mkdir(parents=True)
         setting = self.root / 'stop-percent.json'
-        setting.write_text('{"codex-1": 1, "claude": 1}')
+        setting.write_text('{"codex-1": 1, "claude": 1, "codex-2": 86}')
         self.invoke(*self.new, usage=dict(windows=windows))
         self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
         self.setUp()
