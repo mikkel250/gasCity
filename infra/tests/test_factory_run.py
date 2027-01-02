@@ -40,6 +40,7 @@ def fake_command():
                if is_haiku else PROFILE)
     image_id = batch.haiku.IMAGE if is_haiku else batch.IMAGE
     running = home / 'running'
+    city = home / 'city'
     git = subprocess.run
     seed = batch.fix_planner._seed
 
@@ -166,7 +167,12 @@ def fake_command():
         event('quota')
         paid = mode == 'paid' or (mode == 'paid-launch' and running.exists())
         high = mode == 'weekly' or (mode == 'weekly-launch' and running.exists())
-        stdout.write_bytes(claude_stream('OK', paid=paid, used=0.85 if high else 0.849, is_error=mode == 'error'))
+        limits = {'using-overage': dict(isUsingOverage=True), 'rejected': dict(status='rejected'),
+                  'missing-week': dict(unifiedWindows={})}.get(mode)
+        data = claude_stream('OK', paid=paid, used=0.85 if high else 0.849, is_error=mode == 'error', limits=limits)
+        if mode == 'missing-event':
+            data = b'\n'.join(line for line in data.splitlines() if b'rate_limit_event' not in line)
+        stdout.write_bytes(data)
         return 0
 
     def tool(argv, **kwargs):
@@ -181,7 +187,11 @@ def fake_command():
         if args[0] == 'infra/operator/claude-factory-up':
             assert is_haiku and args[2] == image_id and not running.exists()
             event('haiku-up')
-            running.write_text(args[1] + '-city-1')
+            if mode == 'up-failed':
+                return subprocess.CompletedProcess(args, 2, b'starting sk-ant-fake_1-abc\n',
+                                                   b'no address pools sk-ant-fake2\n')
+            city.write_text(args[1] + '-city-1')
+            running.write_text(city.read_text())
             return reply('NOT_FOR_LOGS')
         if args[0] == 'cursor-agent':
             assert not is_haiku
@@ -216,11 +226,23 @@ def fake_command():
         if args[0] == 'image':
             return reply(image_id)
         if args[0] == 'compose':
+            project = args[args.index('-p') + 1]
+            assert project.startswith('gascity-frun-')
+            if 'down' in args:
+                assert '--volumes' not in args and '-v' not in args
+                assert not city.exists() or city.read_text() == project + '-city-1'
+                running.unlink(missing_ok=True)
+                city.unlink(missing_ok=True)
+                event('down', project)
+                return reply()
             assert not is_haiku and not running.exists()
             assert '--wait' in args and '--no-build' in args and 'never' in args
-            running.write_text(args[args.index('-p') + 1] + '-city-1')
+            city.write_text(project + '-city-1')
+            running.write_text(city.read_text())
             return reply()
         if args[0] == 'inspect':
+            if not city.exists():
+                return subprocess.CompletedProcess(args, 1, b'', f'error: no such object: {args[-1]}'.encode())
             if '{{.Image}}' in args:
                 return reply('other' if mode == 'image' else image_id)
             return reply(dict(Running=running.exists(), StartedAt=(home / 'start').read_text()))
@@ -436,6 +458,92 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertEqual(self.tries[-1]['step'], 'launch' if 'launch' in mode else 'plan')
                 self.assertNotIn('check-publish ', self.calls)
                 self.assertFalse(any(call.startswith('launch ') for call in self.calls))
+
+    def test_haiku_paid_overage_is_final_and_missing_quota_never_dispatches(self):
+        for mode, reason in [('using-overage', 'overage'), ('paid', 'overage'), ('missing-week', 'weekly usage'),
+                             ('missing-event', 'no rate_limit_event'), ('rejected', 'provider_error')]:
+            with self.subTest(mode):
+                self.haiku()
+                self.assertIn(reason, self.command(mode, status=1))
+                if reason == 'overage':
+                    self.assertIn(reason, self.command(resume=True, status=1))
+                    self.assertEqual(self.calls.count('quota '), 1)
+                else:
+                    self.assertEqual(self.tries[-1]['outcome'], 'no_result')
+                self.assertNotIn('plan ', self.calls)
+                self.assertNotIn('haiku-up ', self.calls)
+
+    def test_weekly_pauses_do_not_spend_retries(self):
+        for mode in ('weekly', 'weekly-launch'):
+            with self.subTest(mode):
+                self.haiku()
+                for resume in (False, True):
+                    self.assertIn('85%', self.command(mode, status=1, resume=resume))
+                    self.assertEqual(self.tries[-1]['outcome'], 'paused')
+                    self.assertFalse((self.home / 'city').exists())
+                if mode == 'weekly':
+                    self.assertIn('cli_failed', self.command('provider', status=1, resume=True))
+                self.assertIn('ready to publish', self.command(resume=True))
+                self.assertEqual(sum(call.startswith('launch ') for call in self.calls), 1)
+                self.assertEqual(len({t['directory'] for t in self.tries}), len(self.tries))
+
+    def test_failed_haiku_up_logs_both_streams_privately_without_tokens(self):
+        self.haiku()
+        screen = self.command('up-failed', status=1)
+        log = self.directory / 'launch.1/up.log'
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertIn('starting', log.read_text())
+        self.assertIn('no address pools', log.read_text())
+        self.assertNotIn('sk-ant-', log.read_text() + screen)
+        self.assertIn('ready to publish', self.command(resume=True))
+
+    def test_running_since_distinguishes_missing_city_from_daemon_failure(self):
+        from infra.operator import batch_steps as batch
+        for message in (b'error: no such object: city', b'No such container: city', b'No such file or directory'):
+            result = subprocess.CompletedProcess([], 1, b'', message)
+            with self.subTest(message=message), patch.object(batch, 'command', return_value=result):
+                if b'file' in message:
+                    with self.assertRaises(batch.NoResult):
+                        batch.running_since('project')
+                else:
+                    self.assertIsNone(batch.running_since('project'))
+
+    def test_collect_and_fix_collect_remove_their_projects_before_review(self):
+        self.haiku()
+        self.command('fix')
+        for step, next_step in [('collect', 'review'), ('fix-collect', 'recheck')]:
+            project = next(t['project'] for t in self.tries if t['step'] == step)
+            self.assertLess(self.calls.index('down ' + project), self.calls.index(next_step + ' '))
+        self.assertFalse((self.home / 'city').exists())
+
+    def test_final_failure_removes_city_without_causing_another_launch(self):
+        for mode in ('fail', 'mismatch', 'lost-wait'):
+            with self.subTest(mode):
+                self.prepare()
+                self.command(mode, status=1)
+                if mode == 'lost-wait':
+                    self.assertTrue((self.home / 'city').exists())
+                    self.assertIn('needs_person', self.command(mode, status=1, resume=True))
+                self.assertFalse((self.home / 'city').exists())
+                self.command(resume=True, status=1)
+                self.assertEqual(sum(call.startswith('launch ') for call in self.calls), 1)
+
+    def test_retryable_collect_keeps_stopped_city_until_success(self):
+        self.prepare()
+        self.command('bad-bundle', status=1)
+        self.assertEqual(self.tries[-1]['outcome'], 'no_result')
+        self.assertTrue((self.home / 'city').exists())
+        self.command(resume=True)
+        self.assertFalse((self.home / 'city').exists())
+        self.assertEqual(sum(call.startswith('launch ') for call in self.calls), 1)
+
+    def test_interruption_during_project_removal_cannot_invalidate_collection(self):
+        self.prepare()
+        self.command('kill-down', status=-signal.SIGKILL)
+        self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome']), ('collect', 'pass'))
+        self.command(resume=True)
+        self.assertEqual(self.calls.count('collect '), 1)
+        self.assertEqual(sum(call.startswith('launch ') for call in self.calls), 1)
 
     def test_haiku_refuses_shell_credentials_even_when_empty_and_unpinned_image(self):
         self.haiku()

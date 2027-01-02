@@ -29,6 +29,10 @@ class Stop(Exception):
     """A result. Resume must show it, not try again."""
 
 
+class Pause(Exception):
+    """Resume after the weekly quota resets, without spending a try."""
+
+
 class NoResult(Exception):
     """An interrupted tool, provider or Docker operation."""
 
@@ -68,7 +72,7 @@ def docker(*args, **kwargs):
 def running_since(project):
     result = command('docker', 'inspect', '--format', '{{json .State}}', project + '-city-1', check=False)
     if result.returncode:
-        if b'No such' in result.stderr:  # Compose may have died before creating the container.
+        if re.search(rb'\bno such (object|container)\b', result.stderr, re.I):
             return None
         raise NoResult(f'cannot inspect {project}')
     state = parse(result.stdout, 'factory_unhealthy')
@@ -82,6 +86,12 @@ def running_since(project):
 def stop(project):
     if project and running_since(project):
         docker('stop', '-t', '60', project + '-city-1')
+
+
+def down(project):
+    if project:
+        # Remove the city (including its login) and default network, never the volumes.
+        docker('compose', '-p', project, '-f', 'compose.yaml', 'down')
 
 
 def contain(record):
@@ -142,7 +152,7 @@ def claude_quota(image):
     if type(used) not in (float, int) or not 0 <= used <= 1:
         raise NoResult('Claude weekly usage is missing or unreadable')
     if used >= 0.85:
-        raise Stop('Claude weekly usage is at or above 85%')
+        raise Pause('Claude weekly usage is at or above 85%')
 
 
 def subscription(run, city=None):
@@ -214,8 +224,16 @@ def plan(run):
 
 def up(project, run):
     if run.haiku:
-        # Do not log the output of the one Compose call which receives the login.
-        command('infra/operator/claude-factory-up', project, run.image, timeout=300)
+        try:
+            result = command('infra/operator/claude-factory-up', project, run.image, timeout=300, check=False)
+            failure = f'exited {result.returncode}' if result.returncode else None
+        except subprocess.TimeoutExpired as exc:
+            result, failure = exc, 'timed out'
+        if failure:
+            data = (result.stdout or b'') + b'\n' + (result.stderr or b'')
+            with (run.out / 'up.log').open('xb') as log:  # factory-run sets umask 077
+                log.write(re.sub(rb'sk-ant-[A-Za-z0-9_-]+', b'[masked]', data))
+            raise NoResult(f'claude-factory-up {failure}; see up.log')
     else:
         docker('compose', '-p', project, '-f', 'compose.yaml', '-f', 'infra/compose-qualified.yaml', 'up',
                '--no-build', '--no-recreate', '--pull', 'never', '-d', '--wait', '--wait-timeout', '240', 'city',
