@@ -70,12 +70,13 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - sinks: image layers, the `city-home` volume holding the Cursor login, and the environment of a Haiku factory's container, which holds the Claude login (`infra/compose-claude-login.yaml`). A worker can copy that login into its transcript, and so into `city-home` and its snapshots.
 
 ### S4 Host operator scripts
-- paths: `infra/operator/*` (`claude-factory-up` reads the Claude login from the macOS Keychain), `infra/option-c/*.sh`, `infra/option-c/*.py`, `infra/pilot-telemetry/*`
+- paths: `infra/operator/*` (`claude-factory-up` reads the Claude login from the macOS Keychain), `infra/publisher/*` (`factory-run --merge` uses the owner's GitHub login), `infra/option-c/*.sh`, `infra/option-c/*.py`, `infra/pilot-telemetry/*`
 - reached by: P5 directly; P1 indirectly through volume contents these scripts read
 - input: Docker volume contents, container output, event streams, JSON written inside the container
 - invariants:
   - I8 Snapshots are written with `umask 077`, and their archive hashes are recorded in `manifest.json`. Enforced: `infra/operator/volume-snapshot.sh`. Comparing the archives against that manifest before any destructive step is an operator procedure, not enforced by the helper: `docs/OPERATOR_POLICY.md`.
-- sinks: `docker` commands against volumes, archive extraction, host file writes.
+  - I10 The owner's GitHub login merges only into repositories on `stockroom.MERGEABLE`, and only the checked commit on the `main` the run started from. The parents and tree are verified after the merge. Enforced: `infra/publisher/stockroom.py`.
+- sinks: `docker` commands against volumes, archive extraction, host file writes, GitHub merges.
 
 ### S5 Repository merge gates
 - paths: `.github/**`, `infra/tests/security-scan.sh`, `infra/tests/scan-report.py`, `infra/tests/scanners.Dockerfile`, `infra/tests/compose-policy.py`, `.gitleaks.toml`, `.trivyignore.yaml`, `.semgrepignore`, `.coderabbit.yaml`
