@@ -133,6 +133,7 @@ if [[ -n $cli_image ]]; then
         printf '\n\n# Skills Gas City writes for a Claude Code worker\n.claude/\n' >> "$context/factory/pilot/.gitignore"
     else
         added_layers=4
+        install -m 0644 infra/planner/codex_exec.py "$context/codex/codex_exec.py"
         printf '\n\n# Skills Gas City writes for a Codex worker\n.agents/\n' >> "$context/factory/pilot/.gitignore"
         install -m 0644 "$v2/codex/hooks.json" "$context/factory/gc-codex-hooks.json"
         install -m 0644 "$v2/codex/config.toml" "$context/factory/gc-codex-config.toml"

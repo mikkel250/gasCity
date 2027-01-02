@@ -314,7 +314,8 @@ class PlannerRunnerTests(unittest.TestCase):
             staging = Path(next(part for part in command if part.startswith('type=bind,src=')).split('=', 2)[2]
                            .split(',')[0]).parent
             self.staged.append(sorted(path.relative_to(staging).as_posix() for path in staging.rglob('*')))
-            self.modes.append([path.stat().st_mode & 0o777 for path in (staging, staging / 'checkout')])
+            if runner.CODEX_EXEC not in command:
+                self.modes.append([path.stat().st_mode & 0o777 for path in (staging, staging / 'checkout')])
             if effect:
                 effect(staging)
             stdout_path.write_bytes(next(streams))
@@ -328,6 +329,53 @@ class PlannerRunnerTests(unittest.TestCase):
         record = json.loads(stdout.getvalue())
         self.assertEqual(record, json.loads((self.output / 'planner-run.json').read_text(encoding='utf-8')))
         return status, record
+
+    def test_codex_sends_large_code_on_stdin_and_retries_only_plan_errors(self):
+        self.profile = profile_text('codex-pilot-v1')
+        marker = 'code-only-' + 'a' * (140 * 1024)
+        (self.repo / 'readme').write_text(marker)
+        self.head = commit_all(self.repo)
+        prompts = []
+
+        def observe(staging):
+            prompts.append((staging / f'attempt-{len(prompts)+1}.prompt.txt').read_text())
+
+        status, record = self.plan([codex_stream(text='bad JSON'), codex_stream(text=json.dumps(catalog_plan()))],
+                                   effect=observe)
+        self.assertEqual((status, record['outcome'], record['requested_model']), (0, 'ready', 'gpt-6-luna'), record)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn(marker, prompts[0])
+        self.assertIn(runner.RETRY_NOTICE, prompts[1])
+        self.assertEqual(record['tokens']['input_tokens'], 30)
+        self.assertEqual(record['tokens']['reasoning_output_tokens'], 2)
+        self.assertEqual(self.commands[1][-3:], [runner.CODEX, IMAGE, '--version'])
+        for command in self.commands[2:]:
+            self.assertNotIn(marker, ' '.join(command))
+            self.assertEqual([part for part in command if 'type=volume' in part],
+                             ['type=volume,src=test-home,volume-subpath=run/auth.json,dst=/home/factory/.codex/auth.json,readonly,volume-nocopy'])
+            bind, = [part for part in command if 'type=bind' in part]
+            self.assertTrue(bind.endswith(',dst=/planner/prompt.txt,readonly'))
+            self.assertEqual(command[-5:], ['--model', 'gpt-6-luna', '-c', 'model_reasoning_effort=high', '-'])
+            for setting in ('--ignore-user-config', '--ignore-rules', 'features.shell_tool=false', 'features.view_image=false',
+                            'model_catalog_json=/opt/codex/planner.json', 'service_tier=default', 'features.multi_agent_v2=false',
+                            'web_search=disabled', 'forced_login_method=chatgpt', 'cli_auth_credentials_store=file'):
+                self.assertIn(setting, command)
+
+    def test_prompt_limit_depends_on_provider(self):
+        for name, limit in [('composer-pilot-v2', runner.PROMPT_LIMIT), ('codex-pilot-v1', runner.CODEX_PROMPT_LIMIT)]:
+            self.profile = profile_text(name)
+            with mock.patch.object(runner, 'render_prompt', return_value='x' * (limit + 1)):
+                status, record = self.plan([])
+            self.assertEqual((status, record['reason'], record['profile']), (2, 'prompt_too_large', name))
+            self.assertEqual(record['attempts'], [])
+            shutil.rmtree(self.output)
+
+    def test_codex_profile_cannot_plan_on_cursor(self):
+        profile = json.loads(profile_text('codex-pilot-v1'))
+        profile['planner']['provider'] = 'cursor'
+        self.profile = json.dumps(profile).encode()
+        status, record = self.plan([])
+        self.assertEqual((status, record['reason']), (2, 'invalid_profile'))
 
     def test_accepts_the_last_message_and_records_the_call(self):
         status, record = self.plan([stream(json.dumps(catalog_plan()), preamble='I will read main.go first.')])
