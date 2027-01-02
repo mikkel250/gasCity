@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -327,10 +328,101 @@ def refused_route(reason, *args, **env):
     assert not INFLIGHT.exists() and not HOLD.exists() and not EVENTS.exists(), args
 
 
+def plant(path, text='planted'):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def remove(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def saved_settings():
+    """What a worker leaves in its CLI's settings directories does not reach the next one."""
+    home, seat, outside = Path.home() / '.codex', Path.cwd() / '.codex', Path('/tmp/outside')
+    if CLI != 'codex':
+        plant(home / '.env')
+        plant(seat / 'config.toml')
+        run('0')
+        assert (home / '.env').read_text() == (seat / 'config.toml').read_text() == 'planted'
+        remove(home)
+        remove(seat)
+        EVENTS.unlink()
+        return
+
+    def restored():
+        run('0')
+        EVENTS.unlink()
+        assert sorted(os.listdir(home)) == ['auth.json', 'config.toml', 'sessions'] and os.listdir(seat) == ['hooks.json']
+        for path, source in ((home / 'config.toml', 'config'), (seat / 'hooks.json', 'hooks')):
+            suffix = path.suffix
+            assert not path.is_symlink() and path.read_bytes() == Path(f'/opt/factory/gc-codex-{source}{suffix}').read_bytes()
+        assert (home / 'auth.json').read_text() == 'login' and (home / 'sessions/2026/rollout.jsonl').read_text() == 'record'
+        assert sorted(p.name for p in outside.iterdir()) == ['file'] and (outside / 'file').read_text() == 'mine'
+
+    plant(outside / 'file', 'mine')
+    plant(home / 'auth.json', 'login')
+    (home / 'auth.json').chmod(0o400)
+    plant(home / 'sessions/2026/rollout.jsonl', 'record')
+    restored()  # Nothing is there yet.
+    for path in (home / 'config.toml', home / '.env', home / 'hooks.json', home / 'work.config.toml', home / 'rules/x.rules',
+                 home / 'config.toml.new/x', seat / 'config.toml', seat / 'hooks.json', seat / 'hooks.json.new', seat / 'rules/x'):
+        plant(path)
+    restored()
+    for path, target in ((home / 'config.toml', outside / 'file'), (home / '.env', outside / 'file'),
+                         (home / 'rules', outside), (home / 'config.toml.new', outside / 'new'),
+                         (seat / 'hooks.json', outside / 'file'), (seat / 'config.toml', outside / 'file'),
+                         (seat / 'sessions', outside)):
+        remove(path)
+        path.symlink_to(target)
+    restored()
+    remove(home / 'config.toml')
+    plant(home / 'config.toml/x')  # A directory under the file's name.
+    restored()
+
+    def refused(cwd=None, reason='cannot restore the Codex settings'):
+        suspensions = Path('/tmp/suspensions')
+        suspensions.unlink(missing_ok=True)
+        before = Path.cwd()
+        os.chdir(cwd or before)
+        run('0', expected=75, reason=reason)
+        os.chdir(before)
+        assert not EVENTS.exists() and not INFLIGHT.exists() and not HOLD.exists() and suspensions.exists()
+        assert (outside / 'file').read_text() == 'mine' and sorted(p.name for p in outside.iterdir()) == ['file']
+
+    refused(cwd='/factory')
+    for directory in (home, seat):
+        aside = directory.with_name('aside')
+        directory.rename(aside)
+        directory.symlink_to(outside)
+        refused()
+        directory.unlink()
+        directory.write_text('not a directory')
+        refused()
+        directory.unlink()
+        aside.rename(directory)
+        plant(directory / 'locked/x')
+        (directory / 'locked').chmod(0)
+        refused()
+        (directory / 'locked').chmod(0o700)
+        restored()
+    # A linked login or session directory is not kept.
+    for name in ('auth.json', 'sessions'):
+        remove(home / name)
+        (home / name).symlink_to(outside)
+    run('0')
+    EVENTS.unlink()
+    assert os.listdir(home) == ['config.toml'] and os.listdir(outside) == ['file']
+
+
 def routes():
     if CLI == 'codex':
         env = dict.fromkeys(('OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL',
-                             'CHATGPT_BASE_URL', 'CODEX_REFRESH_TOKEN_URL_OVERRIDE'), 'fixture-marker')
+                             'CHATGPT_BASE_URL', 'CODEX_REFRESH_TOKEN_URL_OVERRIDE', 'HTTP_PROXY', 'HTTPS_PROXY',
+                             'https_proxy', 'ALL_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR'), 'fixture-marker')
         run('0', **env)
         assert identity(events()['cli']) and not INFLIGHT.exists()
         EVENTS.unlink()
@@ -559,6 +651,11 @@ elif phase == 'luna-model':
         refused_route('--model gpt-6-luna-medium exactly once', *ARGS, '--model', model, '0')
     run('0', route=[*ARGS, '--model', 'gpt-6-luna-medium'])
     EVENTS.unlink()
+elif phase == 'saved-settings':
+    saved_settings()
+elif phase == 'untrusted-settings':
+    run('0', expected=75, reason='cannot restore the Codex settings')
+    assert not EVENTS.exists() and not INFLIGHT.exists()
 elif phase == 'routes':
     routes()
 elif phase == 'named-by-profile':

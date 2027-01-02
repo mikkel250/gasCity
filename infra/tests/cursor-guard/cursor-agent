@@ -14,7 +14,8 @@ from time import monotonic
 state = Path('/factory/city/.gc/runtime/cursor-guard')
 CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN',
                'OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL', 'CHATGPT_BASE_URL',
-               'CODEX_REFRESH_TOKEN_URL_OVERRIDE')
+               'CODEX_REFRESH_TOKEN_URL_OVERRIDE', 'HTTP_PROXY', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY',
+               'SSL_CERT_FILE', 'SSL_CERT_DIR')
 
 
 def identity():

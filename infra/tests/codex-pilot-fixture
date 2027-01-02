@@ -12,10 +12,11 @@ jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm
     --args '{role: $role, comm: $comm, credentials: ($credentials | split(" ")), effort_variable: null,
       argv: ($ARGS.positional + ["[omitted]"])}' -- "${@:1:$#-1}" >> /tmp/lane-b/codex-launches.jsonl
 
-# installed-login keeps the real binary and redirects only its backend to the loopback stub.
+# installed-login keeps the real binary, its endpoint and every pinned argument. It only trusts the certificate of the
+# loopback stand-in for that endpoint, and leaves the requests readable.
 if [[ -x /opt/real/codex ]]; then
-    exec /opt/real/codex -c features.enable_request_compression=false \
-        -c openai_base_url=http://127.0.0.1:8800 -c chatgpt_base_url=http://127.0.0.1:8800 "$@"
+    export SSL_CERT_FILE=/tmp/chatgpt.pem
+    exec /opt/real/codex -c features.enable_request_compression=false "$@"
 fi
 # Run the project's SessionStart hook instead of the Cursor event in the shared fixture.
 gc() {

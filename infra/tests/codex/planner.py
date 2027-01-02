@@ -18,18 +18,21 @@ def call(image, volume, work, echo=None):
     name = 'codex-planner-test-' + uuid4().hex
     command = runner.container_command(name, image, 'none', runner.cli_arguments(runner.CODEX_MODEL),
                                        login_volume=volume, entrypoint=runner.CODEX, prompt_file=work / 'prompt')
-    # Start the backend in the same network-less container as the real call. The test only adds the
-    # loopback endpoints and turns off compression so the stub can inspect every tool and the prompt.
+    # Start the backend in the same network-less container as the real call, under the CLI's own endpoint name. The
+    # test trusts its certificate and turns off compression so the stub can inspect every tool and the prompt.
     start = '''set -eu
         python3 -I /stub.py planner &
         until test -e /tmp/ready; do sleep .1; done
-        exec /usr/bin/python3 "$@"'''
+        export SSL_CERT_FILE=/tmp/chatgpt.pem
+        status=0; /usr/bin/python3 "$@" || status=$?
+        test ! -e /tmp/redirected || { echo "the planted settings redirected the planner" >&2; exit 99; }
+        exit "$status"'''
     command[command.index('--entrypoint') + 1] = '/bin/sh'
     index = command.index(image)
     command[index:index + 1] = ['--mount', runner.mount('type=bind', f'src={HERE}/stub.py', 'dst=/stub.py', 'readonly'),
                                 image, '-c', start, '_']
-    command[-1:-1] = ['-c', 'features.enable_request_compression=false', '-c', 'openai_base_url=http://127.0.0.1:8800',
-                      '-c', 'chatgpt_base_url=http://127.0.0.1:8800']
+    command[2:2] = ['--add-host', 'chatgpt.com:127.0.0.1']
+    command[-1:-1] = ['-c', 'features.enable_request_compression=false']
     if echo:
         # A non-JWT marker proves the bridge checks the actual login, not just a pattern.
         command[command.index(runner.CODEX):] = ['/bin/sh', '-c', f'jq -r .tokens.id_token ~/.codex/auth.json >&{echo}']
@@ -68,7 +71,7 @@ def main(image):
                     call(image, volume, work, echo)
     finally:
         runner.docker('volume', 'rm', volume)
-    print('PASS real Codex planner, stdin, no tools, checked login and credential echoes on both streams')
+    print('PASS real Codex planner, stdin, no tools, no redirect by planted settings, checked login and credential echoes on both streams')
 
 
 if __name__ == '__main__':

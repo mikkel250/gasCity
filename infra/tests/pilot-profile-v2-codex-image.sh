@@ -35,7 +35,7 @@ inside "$codex" '
     test "$(jq -r "[.name, .provider.name, .provider.command] | join(\" \")" profiles/active.json)" = \
         "codex-pilot-v1 codex /opt/factory/pilot-workflow/codex-guard"
     cmp -s pilot-workflow/codex-guard pilot-workflow/cursor-guard
-    test "$(cat /etc/codex/requirements.toml)" = "[mcp_servers]"
+    test "$(grep -v "^#" /etc/codex/requirements.toml | tr -s "\n" "|")" = "allowed_model_providers = [\"openai\"]|[mcp_servers]|"
     for path in /opt/codex /etc/codex /opt/codex/* /etc/codex/requirements.toml; do
         test "$(stat -c %u "$path")" = 0
         test ! -w "$path"

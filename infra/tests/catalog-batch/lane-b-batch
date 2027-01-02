@@ -2080,7 +2080,8 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         require(not (found := self.leaks()), f'the login was written to {found}')
 
     def codex_login(self, image):
-        # Use the real interactive CLI under GC. The wrapper records launches and points it at loopback.
+        # Use the real interactive CLI under GC, with its own endpoint name on loopback and, at every level a worker can
+        # write, settings that name another endpoint. The wrapper records launches and trusts the stub's certificate.
         self.check_image(image)
         stub = ROOT / 'infra/tests/codex/stub.py'
         login = self.work / 'auth.json'
@@ -2089,7 +2090,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         self.boot()
         self.x('sh', '-ec', 'install -m 0400 /tmp/auth.json ~/.codex/auth.json')
         self.docker('exec', '--user', 'root', self.container, 'sh', '-ec',
-                    'mkdir /opt/real; mv /opt/codex/codex /opt/real/')
+                    'mkdir /opt/real; mv /opt/codex/codex /opt/real/; echo 127.0.0.1 chatgpt.com >> /etc/hosts')
         self.docker('cp', str(SINGLE_WRAPPERS[self.profile]), f'{self.container}:/opt/codex/codex')
         self.x('mkdir', '-p', '/tmp/lane-b')
         self.docker('exec', '-d', self.container, 'python3', '-I', '/stub.py', 'worker')
@@ -2101,6 +2102,11 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         wait('a response to the real interactive CLI, past its first screens',
              lambda: self.x('sh', '-c', "grep -rl '\"last_agent_message\":\"OK\"' ~/.codex/sessions || :"), seconds=180)
         self.x('sh', '-ec', 'test -f /tmp/received; test ! -f /tmp/rejected; test ! -f /tmp/mcp-started; test ! -w ~/.codex/auth.json')
+        self.x('sh', '-ec', '''test ! -e /tmp/redirected; test ! -e ~/.codex/.env
+            cmp /opt/factory/gc-codex-config.toml ~/.codex/config.toml
+            cd /factory/pilot-seats/test-author/.codex; test "$(ls -A)" = hooks.json; cmp /opt/factory/gc-codex-hooks.json hooks.json
+            # The seat that has not started yet still holds the planted settings, so they were there to be refused.
+            grep -q planted ../../implementer/.codex/config.toml''')
         launches = self.lines('/tmp/lane-b/codex-launches.jsonl')
         require([row['role'] for row in launches] == ['pilot-test-author'], f'unexpected launches: {launches}')
 

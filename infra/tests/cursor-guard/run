@@ -6,11 +6,12 @@ cd "$(dirname "$0")/../../.."
 tests=$PWD/infra/tests/cursor-guard
 image=$(bash infra/tests/cursor-guard/image)
 wf=/opt/factory/pilot-workflow
+seat=/factory/pilot-seats/test-author
 cid=
 trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-phase() { docker exec "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$cli" "$1"; }
+phase() { docker exec --workdir "$seat" "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$cli" "$1"; }
 profile() {
     docker exec -u 0 "$cid" bash -euc 'printf "%s\n" "$1" > /opt/factory/profiles/active.json' _ "$1"
 }
@@ -49,6 +50,11 @@ qualify() {
     docker start "$cid" >/dev/null
     # A link to a differently named file: the worker must still run as `claude`.
     docker exec -u 0 "$cid" bash -euc 'mkdir /opt/claude /opt/codex; ln -s /fixtures/cursor-agent /opt/codex/codex; ln -s /fixtures/cursor-agent /opt/claude/claude'
+    docker exec "$cid" mkdir -p "$seat"
+    # Root-owned copies, as in the image.
+    for file in config.toml hooks.json; do
+        docker exec -i -u 0 "$cid" sh -c 'cat > "$1"' _ "/opt/factory/gc-codex-$file" < "infra/pilot-profile/v2/codex/$file"
+    done
     phase missing
     # A valid, read-only-to-others budget is still untrusted if the worker owns it.
     python3 -I "$tests/profile.py" --cli "$cli" --factory-owned | docker cp -a - "$cid:/opt/factory/"
@@ -105,6 +111,14 @@ qualify() {
     done
     docker exec -u 0 "$cid" chmod 0644 /opt/factory/profiles/active.json
     phase routes
+    phase saved-settings
+    if [[ $cli == codex ]]; then
+        for file in config.toml hooks.json; do
+            docker exec -u 0 "$cid" chmod 0666 "/opt/factory/gc-codex-$file"
+            phase untrusted-settings
+            docker exec -u 0 "$cid" chmod 0644 "/opt/factory/gc-codex-$file"
+        done
+    fi
     phase controls
     # One hold for both CLIs: the other provider's profile and entry do not get past it.
     phase hold
