@@ -215,6 +215,33 @@ class ReviewStepsTests(unittest.TestCase):
         versions = [json.loads(line) for line in (self.work / 'calls.jsonl').read_text().splitlines()]
         self.assertEqual(sum(runner.CLAUDE in call and call[-1] == '--version' for call in versions), 2)
 
+    def test_haiku_tool_use_and_model_timeout_are_final_review_refusals(self):
+        self.options.update(model=runner.HAIKU_MODEL, login_volume=None)
+        for case in ('tool_call', 'offered_tool', 'timeout'):
+            def claude(command, name, stdout, stderr, timeout, **kwargs):
+                if case == 'timeout':
+                    raise runner.Refused('timeout', 'model timed out')
+                data = fake.claude_stream(json.dumps(fixture.answer()))
+                if case == 'tool_call':
+                    data = b'{"type":"tool_use"}\n' + data
+                else:
+                    data = data.replace(b'"tools": []', b'"tools": ["Bash"]')
+                stdout.write_bytes(data)
+                stderr.write_bytes(b'')
+                return 0
+
+            self.first = self.work / case
+            with self.subTest(case=case), mock.patch.object(runner, 'run_container', claude):
+                result = self.start()
+                reason = 'timeout' if case == 'timeout' else 'tool_used'
+                self.assertEqual((result['outcome'], result['reason']), ('review_failed', reason))
+                self.assertTrue((self.first / 'whole/call-1.end.json').exists())
+
+    def test_haiku_model_usage_counts_are_not_provider_errors(self):
+        text = json.dumps(fixture.answer())
+        data = fake.claude_stream(text, modelUsage={runner.HAIKU_MODEL: dict(outputTokens=429)})
+        self.assertEqual(review.claude_answer(data, b'', 0, review.is_review_text, {}), text)
+
     def test_haiku_cannot_accept_clean_text_from_a_wrong_model_or_error_result(self):
         self.options.update(model=runner.HAIKU_MODEL, login_volume=None)
         for changes, reason in [(dict(assistant='other'), 'model_mismatch'), (dict(is_error=True), 'provider_error')]:

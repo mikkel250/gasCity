@@ -11,7 +11,7 @@ SERVICE = 'gascity-factory-claude'
 
 
 def check(image):
-    for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', TOKEN):
+    for key in ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', TOKEN, 'DOCKER_HOST'):
         if key in os.environ:
             raise ValueError(f'unset {key} before starting a Haiku run')
     if not IMAGE or not re.fullmatch('sha256:[0-9a-f]{64}', IMAGE):

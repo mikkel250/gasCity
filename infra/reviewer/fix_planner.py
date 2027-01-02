@@ -106,6 +106,8 @@ def _check(text, first, spec, seed, checkout, work):
         for run_mode in (False, True):
             preflight.preflight_schema2(result.plan, checkout, result.spec, plan_sha256=runner.sha256(data),
                                         input_paths=[plan_path] if run_mode else [plan_path, spec_path], run_mode=run_mode)
+        if fault := runner.entry_point_error(result.plan):
+            raise ValueError(fault)
     return result
 
 

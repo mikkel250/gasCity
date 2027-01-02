@@ -191,7 +191,7 @@ def event_complaint(event, result):
         return ''
     # Counts, timings and IDs can read as 429. The final answer is judged on its own.
     return json.dumps({key: value for key, value in event.items()
-                       if key != 'usage' and not key.endswith(('_id', '_ms'))
+                       if key not in ('usage', 'modelUsage') and not key.endswith(('_id', '_ms'))
                        and not (event is result and key == 'result')}, ensure_ascii=False)
 
 
@@ -293,13 +293,15 @@ def check_provider(data, errors, status, answer_like, entry, count_tokens, *, re
 def claude_answer(data, errors, status, answer_like, entry, *, tools=()):
     check_provider(data, errors, status, answer_like, entry, runner.token_counts, record_tools=True, claude=True)
     if entry['tool_calls'] and not tools:
-        raise Failed('tool_used', stop=True)
+        raise Failed('tool_used')
+    if status is None:
+        raise Failed('timeout')
     stream = runner.read_claude_stream(data, tools)
     entry['reported_model'] = next(iter(stream['models']), None)
     try:
         return runner.judge_claude(stream, status)
     except runner.Refused as exc:
-        raise Failed(exc.reason, stop=True) from None
+        raise Failed(exc.reason, stop=exc.reason != 'tool_used') from None
 
 
 def attempt(args, prompt_file, output, number, record, previous):
@@ -309,6 +311,11 @@ def attempt(args, prompt_file, output, number, record, previous):
             try:
                 return runner.run_container(command, name, stream, errors, args.timeout, limits=(STREAM_LIMIT_BYTES,) * 2)
             except runner.Refused as exc:
+                if exc.reason == 'timeout':
+                    # Claude discards partial streams. Record a completed timeout like Cursor for replay.
+                    stream.touch()
+                    errors.touch()
+                    return None
                 raise Failed(exc.reason, stop=True, detail=exc.detail) from None
         with stream.open('xb') as stdout, errors.open('xb') as stderr:
             return run_container(command, name, stdout, stderr, args.timeout)

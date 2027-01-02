@@ -403,6 +403,8 @@ def run_container(command, name, stdout_path, stderr_path, timeout, *, limits=No
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 stdout, stderr = haiku.capture(child, token, timeout, limits)
             except subprocess.TimeoutExpired:
+                if child is None:
+                    raise Refused('docker_failed', 'could not create the Haiku container in time') from None
                 raise Refused('timeout', f'no result within {timeout} seconds') from None
             except OverflowError:
                 raise Refused('output_limit', 'the CLI wrote more output than the runner keeps') from None
@@ -541,11 +543,12 @@ def read_claude_stream(data, tools=()):
     """Claude reports the subscription as 'none' and names models in messages and result.modelUsage too."""
     seen = dict(models=[], api_key_sources=[], text=None, result=None, limits=[], failure=None)
     try:
-        events = [json.loads(line, object_pairs_hook=preflight.unique_json_object)
-                  for line in data.split(b'\n') if line.strip()]
-        if not events or not all(isinstance(event, dict) for event in events):
-            raise ValueError
-        for event in events:
+        for line in data.split(b'\n'):
+            if not line.strip():
+                continue
+            event = json.loads(line, object_pairs_hook=preflight.unique_json_object)
+            if not isinstance(event, dict) or seen['result'] is not None:
+                raise ValueError
             kind = event.get('type')
             if 'model' in event:
                 seen['models'].append(event['model'])
@@ -579,7 +582,7 @@ def read_claude_stream(data, tools=()):
                         or info.get('overageStatus', 'rejected') != 'rejected'):
                     seen['failure'] = 'provider_error'
             elif kind == 'result':
-                if event is not events[-1] or not isinstance(event.get('modelUsage', {}), dict):
+                if not isinstance(event.get('modelUsage', {}), dict):
                     raise ValueError
                 seen['models'].extend(event.get('modelUsage', {}))
                 seen['result'] = event
@@ -588,12 +591,16 @@ def read_claude_stream(data, tools=()):
             if kind == 'error' or event.get('error') or event.get('is_error') or event.get('errors'):
                 seen['failure'] = 'provider_error'
     except (ValueError, TypeError, RecursionError):
-        seen['failure'] = 'no_result'
+        seen['failure'] = seen['failure'] or 'no_result'
     return seen
 
 
 def judge_claude(stream, status):
-    if not stream['models'] or any(name != HAIKU_MODEL for name in stream['models']):
+    if stream['failure'] == 'provider_error':
+        raise Refused('provider_error', 'Claude reported a provider error')
+    if not stream['models']:
+        raise Refused('cli_failed' if status else 'no_result', 'Claude did not report a model')
+    if any(name != HAIKU_MODEL for name in stream['models']):
         raise Refused('model_mismatch', f'Claude must report only {HAIKU_MODEL}')
     if stream['api_key_sources'] != ['none']:
         raise Refused('api_key_route', 'Claude did not use the subscription login')

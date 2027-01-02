@@ -265,6 +265,20 @@ class FixPlannerTests(unittest.TestCase):
         self.assertEqual(self.record['profile'], self.profile)
         self.assertEqual(self.record['attempts'][0]['reported_model'], 'GPT-6 Luna 272K Medium')
 
+    def test_cli_fix_requires_an_entry_point_in_reads(self):
+        (self.repo / 'uncommitted').unlink()
+        fixture.write_tree(self.repo, {'internal/cli/cli.go': 'package cli\n\nfunc Run() {}\n'})
+        self.head = fake.commit_all(self.repo)
+        draft = ready()
+        bead = draft['plan']['beads'][0]
+        bead.update(test_files=['internal/cli/fix_test.go'], reads=[])
+        first = step(draft)
+        bead['reads'] = [dict(path='internal/cli/cli.go', symbols=['Run'])]
+        result = self.plan(first, step(draft))
+        self.assertEqual(result.plan['beads'][0]['reads'], bead['reads'])
+        self.assertIn('the test author cannot find what to call', self.record['attempts'][0]['error'])
+        self.assertIn('internal/cli/cli_test.go and the symbol Run in internal/cli/cli.go', self.commands[0][-1])
+
     def test_finding_id_stays_data_even_in_the_correction(self):
         self.first = rules.reviewed(rules.reported(PLANTED))
         id_ = self.first.findings[0]['id']

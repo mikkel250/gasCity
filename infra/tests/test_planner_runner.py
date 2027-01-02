@@ -175,9 +175,10 @@ def stream(text, *, model='Composer 2.5', source='login', preamble=None, usage=U
 
 
 def claude_stream(text, *, model=runner.HAIKU_MODEL, source='none', assistant=runner.HAIKU_MODEL,
-                  used=0.5, paid=False, **result):
+                  used=0.5, paid=False, limits=None, **result):
     info = dict(status='allowed', isUsingOverage=False, overageStatus='allowed' if paid else 'rejected',
                 unifiedWindows=dict(seven_day=dict(utilization=used)))
+    info.update(limits or {})
     events = [dict(type='system', subtype='init', model=model, apiKeySource=source, tools=[]),
               dict(type='rate_limit_event', rate_limit_info=info),
               dict(type='assistant', message=dict(model=assistant, content=[dict(type='text', text=text)])),
@@ -289,6 +290,45 @@ class PlannerRunnerTests(unittest.TestCase):
             with self.subTest(fields=fields), self.assertRaises(runner.Refused) as exc:
                 runner.judge_claude(runner.read_claude_stream(claude_stream('OK', **fields)), 0)
             self.assertEqual(exc.exception.reason, reason)
+
+    def test_claude_refuses_each_spending_or_quota_error(self):
+        for limits in [dict(overageStatus='allowed'), dict(isUsingOverage=True), dict(status='rejected')]:
+            with self.subTest(limits=limits), self.assertRaises(runner.Refused) as exc:
+                runner.judge_claude(runner.read_claude_stream(claude_stream('OK', limits=limits)), 0)
+            self.assertEqual(exc.exception.reason, 'provider_error')
+
+    def test_claude_missing_or_failed_stream_is_not_a_wrong_model(self):
+        for data, status, reason in [(b'', 0, 'no_result'), (b'', 1, 'cli_failed'),
+                                     (b'{"type":"error"}', 1, 'provider_error'),
+                                     (claude_stream('error', assistant='<synthetic>', is_error=True), 1, 'provider_error'),
+                                     (claude_stream('OK')[:-4], 0, 'no_result'),
+                                     (claude_stream('OK', assistant='other')[:-4], 0, 'model_mismatch')]:
+            with self.subTest(reason=reason, status=status), self.assertRaises(runner.Refused) as exc:
+                runner.judge_claude(runner.read_claude_stream(data), status)
+            self.assertEqual(exc.exception.reason, reason)
+
+    def test_haiku_refuses_docker_host_before_keychain(self):
+        with mock.patch.dict(os.environ, DOCKER_CONTEXT='desktop-linux', DOCKER_HOST='tcp://example.invalid:2376',
+                             clear=True), mock.patch.object(subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'DOCKER_HOST'):
+                haiku.create(['docker', 'create', '--env', haiku.TOKEN, haiku.IMAGE])
+            run.assert_not_called()
+
+    def test_haiku_rejects_remote_context_and_api_key_before_create(self):
+        for host, key, reason in [(b'tcp://example.invalid:2376', b'fake', 'local Unix socket'),
+                                  (b'unix:///fake.sock', b'sk-ant-api03-fake', 'setup token')]:
+            with self.subTest(reason=reason), mock.patch.dict(os.environ, DOCKER_CONTEXT='desktop-linux', clear=True),                     mock.patch.object(subprocess, 'run') as run:
+                run.side_effect = [subprocess.CompletedProcess([], 0, data) for data in (host, key)]
+                with self.assertRaisesRegex(ValueError, reason):
+                    haiku.create(['docker', 'create', '--env', haiku.TOKEN, haiku.IMAGE])
+                self.assertEqual([call.args[0][0] for call in run.call_args_list],
+                                 ['docker'] if host.startswith(b'tcp:') else ['docker', 'security'])
+
+    def test_haiku_setup_timeout_is_not_a_model_timeout(self):
+        with mock.patch.object(haiku, 'create', side_effect=subprocess.TimeoutExpired('setup', 30)),                 mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)),                 self.assertRaises(runner.Refused) as exc:
+            runner.run_container(['docker', 'create', '--env', haiku.TOKEN, haiku.IMAGE], 'fake',
+                                 self.work / 'stdout', self.work / 'stderr', 60)
+        self.assertEqual(exc.exception.reason, 'docker_failed')
 
     def test_claude_planner_may_only_read(self):
         def events(offered, used):
@@ -1175,8 +1215,10 @@ class PlannerRunnerStubDockerTests(unittest.TestCase):
             self.assert_model_container_removed()
             for path in self.output.iterdir():
                 self.assertNotIn(b'FAKE-LOGIN', path.read_bytes())
-            for echo, reason in [('unexpected FAKE-LOGIN', 'cli_failed'), ('usage limit reached', 'provider_error')]:
-                status, record = self.plan(**opts, stderr=echo)
+            for echo, reason in [(dict(stdout='unexpected FAKE-LOGIN'), 'cli_failed'),
+                                 (dict(stderr='unexpected FAKE-LOGIN'), 'cli_failed'),
+                                 (dict(stderr='usage limit reached'), 'provider_error')]:
+                status, record = self.plan(**{**opts, **echo})
                 self.assertEqual((status, record['reason']), (2, reason))
                 self.assert_model_container_removed()
                 for path in self.output.iterdir():
