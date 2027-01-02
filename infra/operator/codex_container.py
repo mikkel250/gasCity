@@ -198,6 +198,7 @@ def accept():
     for path in ('/login/home', '/login/new'):
         sync(open_directory(path))
     publish(login, tokens)
+    forget()
     return dict(account=account(tokens))
 
 
