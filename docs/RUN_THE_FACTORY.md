@@ -1,6 +1,6 @@
 # Run the factory: the short guide
 
-You write a small spec. The factory plans it, builds it, reviews it, fixes what the review finds and opens a PR. You decide whether to merge.
+You write a small spec. The factory plans it, builds it, reviews it, fixes what the review finds, opens a PR and merges it if every check passed. If you don't like the result, one revert undoes it.
 
 You don't need an AI session open. The command runs by itself and stops when it's finished or stuck. The full detail is in [`PILOT_RUNBOOK.md`](../PILOT_RUNBOOK.md#from-a-stockroom-spec-to-an-open-pr).
 
@@ -60,10 +60,10 @@ caffeinate -ims python3 infra/operator/factory-run new \
   --spec "$SPEC" \
   --repo ~/coding/stockroom-pilot \
   --base "$(git -C ~/coding/stockroom-pilot rev-parse main)" \
-  --publish
+  --merge
 ```
 
-For Cursor Auto, delete the `--profile` line. To stop before opening a PR, delete `--publish` and the backslash on the line above it.
+For Cursor Auto, delete the `--profile` line. To look at the PR before it's merged, use `--publish` instead of `--merge`. Always do that for logins, secrets, security, database changes, big dependency upgrades or deployment. To stop before opening a PR, delete that line and the backslash on the line above it.
 
 It prints `Run` and a 16-character ID. **Keep the ID.** Leave the window open and the Mac awake.
 
@@ -76,20 +76,22 @@ jq .summary ~/.local/state/gascity/factory-runs/$ID/run.json
 
 | `outcome` | What it means | What to do |
 |---|---|---|
-| `open_pr` | Done. The link is in `url` | Read the PR, then merge or close it |
-| `ready to publish` | Done, no PR yet | `python3 infra/operator/factory-run resume $ID --publish` |
-| `paused` | Claude reached 85% of the week | After the reset: `python3 infra/operator/factory-run resume $ID` |
-| `no_result` | Something was interrupted: network, Docker, the provider, sleep | Fix the cause, then `resume $ID` as above. You get one retry |
+| `merged` | Done and merged. The link is in `url` | Nothing. To undo it, press **Revert** on the PR and merge the revert |
+| `open_pr` | Done, waiting for you. The link is in `url` | Read the PR. Then `python3 infra/operator/factory-run resume $ID --merge`, or close it |
+| `ready to publish` | Done, no PR yet | `python3 infra/operator/factory-run resume $ID --merge` |
+| `paused` | Claude reached 85% of the week, or GitHub checks are still running (`checks_pending`) | After the reset or when checks finish: `python3 infra/operator/factory-run resume $ID` |
+| `no_result` | Something was interrupted: network, Docker, the provider, sleep | Fix the cause, then `resume $ID` as above. You get one retry. For a merge, only requests to merge count |
 | `fail` | A real refusal, such as a bad plan or a failed build | Don't resume. Read `reason`, improve the spec, and start a new run |
+| `fail` with `merged_unverified` | The PR was merged, but not on top of the code that was checked | Don't start another run. Revert that PR on GitHub, then ask a strong model to look at the run ID |
 | `needs_person` | It ran out of retries | Ask a strong model to look at the run ID |
 
 A new Terminal window needs the `cd`, `export` and `unset` lines again before `resume`.
 
-## 4. After you merge
+## 4. After a merge
 
-A merge changes the practice repository's `main`.
-- Publish any run that is at `ready to publish` **before** you merge something else. Afterwards it's refused as `base_drift`.
-- Before the next run, bring the bot fork's `main` up to date: open [the fork](https://github.com/mikkel250-alt/gascity-stockroom-pilot) signed in as `mikkel250-alt` and press **Sync fork**. Nobody has run the factory after a merge yet, so expect a possible snag the first time.
+Each run builds on the `main` it started from. Once `main` moves, a run that started earlier can't be merged by the factory and stops with `base_drift`. So finish and merge one run before you start the next.
+
+`--merge` also brings the bot fork up to date. If you merge or revert a PR yourself on GitHub, do that by hand before the next run: open [the fork](https://github.com/mikkel250-alt/gascity-stockroom-pilot) signed in as `mikkel250-alt` and press **Sync fork**.
 
 ## Let a small model run it
 
@@ -102,7 +104,7 @@ Model profile: haiku-pilot-v1
 Start the run in the background with its output in a log file. Wait for the process to end; don't poll more than every 5 minutes.
 When it ends, read .summary in run.json and report: outcome, reason, run ID, PR link, minutes taken.
 You may resume once after no_result, and only if the cause is clear and fixed.
-Never edit code, specs, plans, gates or anything in the factory-runs folder. Never start a second run, switch models, change billing settings, delete Docker volumes or merge a PR.
+Never edit code, specs, plans, gates or anything in the factory-runs folder. Never start a second run, switch models, change billing settings, delete Docker volumes, or merge or revert a PR by hand.
 For fail, needs_person or anything this guide doesn't cover: stop and report.
 ```
 

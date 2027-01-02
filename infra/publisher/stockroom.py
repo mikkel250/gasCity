@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
@@ -21,8 +22,22 @@ from publisher.catalog import Refused, git  # noqa: E402
 REPOSITORY = PREVIEW = 'gascity-stockroom-pilot'
 UPSTREAM_ID = 1521062631
 FORK_ID = 1521062715
+MERGEABLE = frozenset({'mikkel250/gascity-stockroom-pilot'})
 RUN_OPTIONS = ('run_id', 'bundle', 'plan', 'chain', 'lineage')
 DIGESTS = {'plan_sha256', 'spec_sha256', 'bundle_sha256'}
+
+
+def target_for(base):
+    return pub.Target(base, REPOSITORY or PREVIEW, UPSTREAM_ID, FORK_ID, frozenset(), True, 'stockroom-')
+
+
+def merge_target(base, upstream):
+    target = target_for(base)
+    if not (REPOSITORY and UPSTREAM_ID and FORK_ID):
+        raise Refused('target_not_configured')
+    if upstream != target.upstream or upstream not in MERGEABLE or target.repo.casefold() == 'gascity':
+        raise Refused('wrong_target')
+    return target
 
 
 def packets_complete(packets, expected, *, clean):
@@ -206,6 +221,140 @@ def check(args, target, root, result):
     return repo
 
 
+def verify_checks(token, repository, sha):
+    """Return False for unfinished checks only; refuse failures and incomplete lists."""
+    path = f'/repos/{repository}/commits/{sha}'
+    checks = pub.api(token, path + '/check-runs?filter=all&per_page=100')
+    status = pub.api(token, path + '/status?per_page=100')
+    try:
+        runs, statuses = checks['check_runs'], status['statuses']
+        if (not isinstance(runs, list) or type(checks['total_count']) is not int or checks['total_count'] != len(runs)
+                or not isinstance(statuses, list) or type(status['total_count']) is not int
+                or status['total_count'] != len(statuses) or status['sha'] != sha
+                or any(s['state'] not in ('success', 'pending') for s in statuses)):
+            raise Refused('checks_not_passed')
+        pending = any(s['state'] == 'pending' for s in statuses)
+        # GitHub reports pending even for a commit with no statuses.
+        if status['state'] != ('pending' if pending or not statuses else 'success'):
+            raise Refused('checks_not_passed')
+        for run in runs:
+            if run['head_sha'] != sha:
+                raise Refused('checks_not_passed')
+            if run['status'] in ('queued', 'in_progress', 'waiting', 'requested', 'pending'):
+                pending = True
+                continue
+            skipped_review = run['conclusion'] == 'skipped' and run['app']['slug'] == 'coderabbitai'
+            if run['status'] != 'completed' or (run['conclusion'] != 'success' and not skipped_review):
+                raise Refused('checks_not_passed')
+        return not pending
+    except (TypeError, KeyError):
+        raise Refused('checks_not_passed') from None
+
+
+class MergedUnverified(Refused):
+    def __init__(self, commit):
+        super().__init__('merged_unverified')
+        self.commit = commit
+
+
+def main_tip(token, upstream, *, containing=None):
+    ref = pub.api(token, f'/repos/{upstream}/git/ref/heads/main')
+    if (not ref or ref['ref'] != 'refs/heads/main' or ref['object']['type'] != 'commit'
+            or not pub.SHA.fullmatch(ref['object']['sha'])):
+        raise Refused('transport_error')
+    tip = ref['object']['sha']
+    if containing is not None and tip != containing:
+        # Compare the exact tip we'll sync, not a moving branch name.
+        comparison = pub.api(token, f'/repos/{upstream}/compare/{containing}...{tip}')
+        if not comparison or comparison['status'] not in ('identical', 'ahead'):
+            raise Refused('transport_error')
+    return tip
+
+
+def matches_merge(token, upstream, commit, receipt):
+    if not pub.SHA.fullmatch(commit or ''):
+        raise Refused('transport_error')
+    actual = pub.api(token, f'/repos/{upstream}/git/commits/{commit}')
+    if not actual:
+        raise Refused('transport_error')
+    return (actual['sha'] == commit and actual['tree']['sha'] == receipt['tree']
+            and [parent['sha'] for parent in actual['parents']] == [receipt['base'], receipt['candidate']])
+
+
+def merge(target, receipt, *, recover=False, before_request=None, clock=time):
+    """Merge the published head once, or verify the result of an interrupted request."""
+    target = merge_target(target.base, target.upstream)
+    upstream, base = target.upstream, target.base
+    number, sha = receipt.get('number'), receipt.get('candidate')
+    if (receipt.get('reason') != 'pass' or receipt.get('state') != 'open_pr'
+            or type(number) is not int or number <= 0 or receipt.get('url') != f'https://github.com/{upstream}/pull/{number}'
+            or receipt.get('upstream') != upstream or receipt.get('fork') != target.fork or receipt.get('base') != base
+            or not pub.SHA.fullmatch(sha or '') or not pub.SHA.fullmatch(receipt.get('tree') or '')
+            or receipt.get('branch') != target.branch_prefix + sha):
+        raise Refused('pr_mismatch')
+    token = pub.publisher_token('mikkel250')
+    if pub.api(token, '/user')['login'] != 'mikkel250':
+        raise Refused('wrong_actor')
+    path = f'/repos/{upstream}/pulls/{number}'
+    deadline = clock.monotonic() + 600
+    while True:
+        pr = pub.api(token, path)
+        if not pr:
+            raise Refused('pr_mismatch')
+        head, dest = pr['head'], pr['base']
+        if (type(pr['number']) is not int or pr['number'] != number or dest['ref'] != 'main'
+                or dest['repo']['id'] != target.upstream_id or dest['repo']['full_name'] != upstream
+                or head['repo']['id'] != target.fork_id or head['repo']['full_name'] != target.fork
+                or head['sha'] != sha or head['ref'] != receipt['branch']):
+            raise Refused('pr_mismatch')
+        if recover and pr['merged'] is True and pr['state'] == 'closed':
+            commit = pr['merge_commit_sha']
+            break
+        if (pr['merged'] is not False or pr['state'] != 'open' or pr['draft'] is not False
+                or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False):
+            raise Refused('pr_mismatch')
+        upstream_ready = verify_checks(token, upstream, sha)
+        fork_ready = verify_checks(token, target.fork, sha)
+        if not upstream_ready or not fork_ready:
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                raise Refused('checks_pending')
+            clock.sleep(min(15, remaining))
+            continue
+        tip = main_tip(token, upstream)
+        if dest['sha'] != base or tip != base:
+            # After an interrupted PUT the ref can be visible before the PR closes.
+            if recover and tip != base and matches_merge(token, upstream, tip, receipt):
+                raise Refused('transport_error')
+            raise Refused('base_drift')
+        if before_request:
+            before_request()
+        result = pub.api(token, path + '/merge', dict(sha=sha, merge_method='merge'), method='PUT')
+        if result['merged'] is not True:
+            raise Refused('merge_refused')
+        commit = result['sha']
+        break
+    if not matches_merge(token, upstream, commit, receipt):
+        raise MergedUnverified(commit)
+    main_tip(token, upstream, containing=commit)
+    return commit
+
+
+def sync_fork(target, commit):
+    target = merge_target(target.base, target.upstream)
+    token = pub.publisher_token()
+    pub.verify_actor(pub.api(token, '/user'))
+    fork = pub.api(token, f'/repos/{target.fork}')
+    if (not fork or fork['id'] != target.fork_id or fork['full_name'] != target.fork
+            or fork['parent']['id'] != target.upstream_id):
+        raise Refused('wrong_repository')
+    tip = main_tip(token, target.upstream, containing=commit)
+    ref = pub.api(token, f'/repos/{target.fork}/git/ref/heads/main')
+    if ref['object']['sha'] != tip:
+        pub.api(token, f'/repos/{target.fork}/git/refs/heads/main', dict(sha=tip, force=False), method='PATCH')
+    pub.verify_ref(token, target.fork, 'main', tip)
+
+
 def run(argv):
     parser = pub.VerdictParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -225,7 +374,7 @@ def run(argv):
         args = parser.parse_args(argv)
         if args.publish and not (REPOSITORY and UPSTREAM_ID and FORK_ID):
             raise Refused('target_not_configured')
-        target = pub.Target(args.base, REPOSITORY or PREVIEW, UPSTREAM_ID, FORK_ID, frozenset(), True, 'stockroom-')
+        target = target_for(args.base)
         if args.target != target.upstream:
             raise Refused('wrong_target')
         if len({getattr(args, 'fix_' + key) is None for key in RUN_OPTIONS}) != 1:

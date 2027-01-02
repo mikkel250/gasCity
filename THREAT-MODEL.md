@@ -23,7 +23,7 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 ## Wanted
 - W1 A worker (P1) or task content (P2) changes, forges or bypasses a gate verdict, the run manifest, `config_sha256`, or the tests it must not edit. Where: S1, S2. Why: gates are authoritative (charter §4.1 items 1, 3, 4).
 - W2 A worker reads hidden oracle content or anything outside its worktree that a later gate or run depends on. Where: S1, S2, S3. Why: oracle secrecy (§4.1 item 9).
-- W3 A worker gains host access, Docker socket access, extra capabilities, or the ability to push to a Git remote. Where: S3. Why: worker isolation and "factory stops at an open PR" (§4.1 item 7).
+- W3 A worker gains host access, Docker socket access, extra capabilities, or the ability to push to a Git remote. Where: S3. Why: worker isolation, and workers never hold publishing or merge credentials (§4.1 item 7).
 - W4 Credentials reach Git, logs, prompts, image layers, CI output or a world-readable file. Where: S3, S4, S5. Why: A3.
 - W5 A host operator script, run on data a worker wrote, executes or follows that data unsafely (shell or jq injection, symlink or path traversal, unquoted expansion) or destroys a volume without a verified snapshot. Where: S4. Why: A4, A5.
 - W6 A change to this repository weakens a merge gate: a scan skipped, a CI step running untrusted PR code with secrets, an unpinned action. Where: S5. Why: P4 changes reach `main` only through these gates.
@@ -70,12 +70,13 @@ This repository builds and operates a single-owner software factory: Gas City 1.
 - sinks: image layers, the `city-home` volume holding the Cursor login, and the environment of a Haiku factory's container, which holds the Claude login (`infra/compose-claude-login.yaml`). A worker can copy that login into its transcript, and so into `city-home` and its snapshots.
 
 ### S4 Host operator scripts
-- paths: `infra/operator/*` (`claude-factory-up` reads the Claude login from the macOS Keychain), `infra/option-c/*.sh`, `infra/option-c/*.py`, `infra/pilot-telemetry/*`
+- paths: `infra/operator/*` (`claude-factory-up` reads the Claude login from the macOS Keychain), `infra/publisher/*` (`factory-run --merge` uses the owner's GitHub login), `infra/option-c/*.sh`, `infra/option-c/*.py`, `infra/pilot-telemetry/*`
 - reached by: P5 directly; P1 indirectly through volume contents these scripts read
 - input: Docker volume contents, container output, event streams, JSON written inside the container
 - invariants:
   - I8 Snapshots are written with `umask 077`, and their archive hashes are recorded in `manifest.json`. Enforced: `infra/operator/volume-snapshot.sh`. Comparing the archives against that manifest before any destructive step is an operator procedure, not enforced by the helper: `docs/OPERATOR_POLICY.md`.
-- sinks: `docker` commands against volumes, archive extraction, host file writes.
+  - I10 The owner's GitHub login merges only into repositories on `stockroom.MERGEABLE`, and only the checked commit on the `main` the run started from. The parents and tree are verified after the merge. Enforced: `infra/publisher/stockroom.py`.
+- sinks: `docker` commands against volumes, archive extraction, host file writes, GitHub merges.
 
 ### S5 Repository merge gates
 - paths: `.github/**`, `infra/tests/security-scan.sh`, `infra/tests/scan-report.py`, `infra/tests/scanners.Dockerfile`, `infra/tests/compose-policy.py`, `.gitleaks.toml`, `.trivyignore.yaml`, `.semgrepignore`, `.coderabbit.yaml`

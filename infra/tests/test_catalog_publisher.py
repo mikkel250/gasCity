@@ -1028,6 +1028,10 @@ class BoundaryTests(unittest.TestCase):
         for method, status, data, expected in (
             ('GET', 200, payload, {'id': 123}),
             ('POST', 201, payload, {'id': 123}),
+            ('PUT', 200, payload, {'id': 123}),
+            ('PATCH', 200, payload, {'id': 123}),
+            ('PUT', 201, payload, 'transport_error'),
+            ('PATCH', 422, payload, 'transport_error'),
             ('GET', 404, b'', None),
             ('POST', 404, b'', 'transport_error'),
             ('GET', 302, b'', 'transport_error'),
@@ -1047,12 +1051,13 @@ class BoundaryTests(unittest.TestCase):
                         mock.patch.object(http.client, 'HTTPSConnection') as connection:
                     connection.return_value.getresponse.return_value = response
                     body = None if method == 'GET' else {'head': 'test'}
+                    options = {'method': method} if method in ('PUT', 'PATCH') else {}
                     if expected == 'transport_error':
                         with self.assertRaises(pub.Refused) as refusal:
-                            pub.api('test_token', '/test', body)
+                            pub.api('test_token', '/test', body, **options)
                         self.assertEqual(refusal.exception.reason, expected)
                     else:
-                        self.assertEqual(pub.api('test_token', '/test', body), expected)
+                        self.assertEqual(pub.api('test_token', '/test', body, **options), expected)
                 self.assertEqual(connection.call_count, 1)
                 self.assertEqual(connection.call_args.args, ('api.github.com',))
                 sent = connection.return_value.request

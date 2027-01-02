@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Take an approved stockroom spec or exported candidate through review to a checked or open PR."""
+"""Take an approved stockroom spec or exported candidate through review to a checked, open or merged PR."""
 import argparse
 from datetime import datetime, timezone
 import fcntl
+import http.client
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,12 @@ class Run:
     def __init__(self, path, data):
         self.path, self.data = path, data
         self.tries = data['tries']
+        self.merge_target = None
+        if data.get('merge'):
+            try:
+                self.merge_target = stockroom.merge_target(data['base'], data['target'])
+            except stockroom.Refused as exc:
+                raise batch.Stop(exc.reason) from None
         self.profile = data.get('profile', batch.PROFILE)
         self.haiku = self.profile == batch.runner.HAIKU_PROFILE
         if not self.haiku and self.profile != batch.PROFILE:
@@ -70,6 +77,8 @@ class Run:
         self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
                             outcome='running', reason=None, hashes={}, profile=self.profile, requested_model=self.model,
                             model_reason='only approved profile with quota')
+        if name == 'merge':
+            self.current['merge_requested'] = False
         self.out = self.path / self.current['directory']
         self.data.pop('summary', None)
         self.tries.append(self.current)
@@ -102,6 +111,10 @@ class Run:
                        review=review.get('result', review.get('outcome')),
                        fix=repair.get('result', repair.get('outcome')),
                        total_seconds=round(elapsed.total_seconds(), 2))
+        if last['step'] in ('merge', 'sync-fork'):
+            summary.update(candidate=latest['publish']['head'], url=latest['publish']['url'])
+            if 'merge_commit' in latest['merge']:
+                summary['merge_commit'] = latest['merge']['merge_commit']
         if outcome == 'ready to publish':
             summary['command'] = f'infra/operator/factory-run resume {self.path.name} --publish'
         self.data['summary'] = summary
@@ -113,6 +126,8 @@ class Run:
     def stopped(self, record, reason):
         print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
         self.summary('needs_person' if reason.startswith('needs_person') else record['outcome'], reason)
+        if record['step'] == 'merge':
+            return 1
         retry = record['outcome'] == 'no_result' and not reason.startswith('needs_person')
         if retry and record.get('waiting_for'):
             print('Leaving the factory running; resume to wait again.', file=sys.stderr)
@@ -126,10 +141,12 @@ class Run:
         last = self.tries[-1]
         if last['outcome'] == 'fail':
             return self.stopped(last, last['reason'])
-        if last['outcome'] == 'paused' or (last['step'] in ('collect', 'fix-collect') and last['outcome'] == 'pass'):
-            batch.down(last.get('project'))  # Cleanup itself may have been interrupted.
         if last['outcome'] == 'running':
             self.finish(last, 'no_result', 'interrupted')
+        if last['step'] == 'merge':
+            return  # Read back a possible merge even after both requests were spent.
+        if last['outcome'] == 'paused' or (last['step'] in ('collect', 'fix-collect') and last['outcome'] == 'pass'):
+            batch.down(last.get('project'))  # Cleanup itself may have been interrupted.
         if last['outcome'] == 'no_result':
             if last['step'] in ('review', 'recheck') and 'outcome.json' in last['hashes']:
                 try:
@@ -141,7 +158,8 @@ class Run:
                 except batch.Stop as exc:
                     self.finish(last, 'fail', str(exc))
                     return self.stopped(last, str(exc))
-            batch.contain(last)
+            if last['step'] != 'sync-fork':
+                batch.contain(last)
             if sum(t['step'] == last['step'] and t['outcome'] != 'paused' for t in self.tries) >= 2:
                 return self.stopped(last, 'needs_person: ' + last['reason'])
             if last['step'] in ('launch', 'fix-launch'):
@@ -173,7 +191,8 @@ class Run:
             prior = [t for t in self.tries if t['step'] == name]
             if prior and prior[-1]['outcome'] == 'pass':
                 continue
-            spent = sum(t['outcome'] != 'paused' for t in prior)
+            # Merge enforces its own budget immediately before each PUT.
+            spent = 0 if name == 'merge' else sum(t['outcome'] != 'paused' for t in prior)
             if spent >= 2:
                 return self.stopped(prior[-1], 'needs_person: ' + prior[-1]['reason'])
             self.attempt(name, len(prior) + 1, work)
@@ -184,7 +203,7 @@ class Run:
                 return self.stopped(self.current, reason)
             if name in ('collect', 'fix-collect'):
                 batch.down(self.current['project'])  # Persist the pass before removing the factory.
-        self.summary('open_pr' if self.data['publish'] else 'ready to publish')
+        self.summary('merged' if self.merge_target else 'open_pr' if self.data['publish'] else 'ready to publish')
         return 0
 
 
@@ -312,6 +331,49 @@ def publish(run):
     run.current.update(head=receipt['candidate'], url=receipt.get('url'))
 
 
+def merge(run):
+    published = run.latest('publish')
+    receipt = batch.parse(run.file('publish', 'publisher.json').read_bytes(), 'pr_mismatch')
+    if (published['outcome'] != 'pass' or receipt.get('candidate') != published['head']
+            or receipt.get('url') != published['url']):
+        raise batch.Stop('pr_mismatch')
+
+    def before_request():
+        # A merge interrupted before request tracking existed may have sent a PUT.
+        if sum(t['step'] == 'merge' and t.get('merge_requested', True) for t in run.tries) >= 2:
+            raise batch.NoResult('needs_person: merge request limit reached')
+        # Save before sending: the process may die without receiving a reply.
+        run.current['merge_requested'] = True
+        run.save()
+
+    try:
+        recover = any(t['step'] == 'merge' and t['outcome'] == 'no_result' for t in run.tries)
+        run.current['merge_commit'] = stockroom.merge(run.merge_target, receipt, recover=recover,
+                                                      before_request=before_request)
+    except stockroom.MergedUnverified as exc:
+        run.current.update(merge_commit=exc.commit, url=published['url'])
+        raise batch.Stop(exc.reason) from None
+    except stockroom.Refused as exc:
+        if exc.reason == 'checks_pending':
+            raise batch.Pause(exc.reason) from None
+        if exc.reason in ('transport_error', 'credential_error'):
+            raise batch.NoResult(exc.reason) from None
+        raise batch.Stop(exc.reason) from None
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,
+            subprocess.SubprocessError, http.client.HTTPException):
+        raise batch.NoResult('transport_error') from None
+
+
+def sync_fork(run):
+    # The verified merge is durable before sync starts. A failed sync never reopens it.
+    try:
+        stockroom.sync_fork(run.merge_target, run.latest('merge')['merge_commit'])
+    except (stockroom.Refused, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,
+            subprocess.SubprocessError, http.client.HTTPException) as exc:
+        reason = exc.reason if isinstance(exc, stockroom.Refused) else 'transport_error'
+        raise batch.NoResult('merged; fork sync pending: ' + reason) from None
+
+
 def workflow(run):
     if run.data.get('candidate'):
         yield 'lineage', import_candidate
@@ -325,12 +387,16 @@ def workflow(run):
         yield from batch.steps('fix-plan', 'fix-plan', prefix='fix-')
         yield 'recheck', review
     yield ('publish' if run.data['publish'] else 'check-publish'), publish
+    if run.merge_target:
+        yield 'merge', merge
+        yield 'sync-fork', sync_fork
 
 
 def new(args):
     path = ROOT / uuid.uuid4().hex[:16]
     run = Run(path, dict(profile=args.profile, repo=str(args.repo.resolve()), base=args.base, target=args.target,
-                         publish=args.publish, candidate=str(args.candidate.resolve()) if args.candidate else None,
+                         publish=args.publish or args.merge, merge=args.merge,
+                         candidate=str(args.candidate.resolve()) if args.candidate else None,
                          tries=[]))
     path.mkdir()
     if args.spec:
@@ -350,11 +416,12 @@ def main():
     inputs.add_argument('--candidate', type=Path)
     start.add_argument('--profile', choices=(batch.PROFILE, batch.runner.HAIKU_PROFILE), default=batch.PROFILE)
     start.add_argument('--target', default='mikkel250/' + stockroom.PREVIEW)
-    start.add_argument('--publish', action='store_true')
     start.add_argument('--repo', type=Path, required=True)
     start.add_argument('--base', required=True, type=batch.runner.pattern(batch.runner.COMMIT, 'a full commit SHA'))
     resume = commands.add_parser('resume', allow_abbrev=False)
-    resume.add_argument('--publish', action='store_true')
+    for command in (start, resume):
+        command.add_argument('--publish', action='store_true')
+        command.add_argument('--merge', action='store_true', help='publish, merge and fast-forward the fork')
     resume.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -371,11 +438,15 @@ def main():
             run = new(args)
         else:
             path = ROOT / args.id
-            run = Run(path, json.loads((path / 'run.json').read_bytes()))
-            if args.publish and not run.data['publish']:
+            data = json.loads((path / 'run.json').read_bytes())
+            if args.merge:
+                data['merge'] = True
+            run = Run(path, data)
+            if (args.publish or run.merge_target) and not data['publish']:
                 if not run.tries or run.tries[-1]['step'] != 'check-publish' or run.tries[-1]['outcome'] != 'pass':
                     parser.exit(1, 'this run is not ready to publish\n')
-                run.data['publish'] = True
+                data['publish'] = True
+            if args.publish or args.merge:
                 run.save()
         print(f'Run {run.path.name}: {run.path}', flush=True)
         return run.run()

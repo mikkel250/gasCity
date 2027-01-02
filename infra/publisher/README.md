@@ -353,6 +353,20 @@ The [receipt states](#receipts) are the same as Catalog's. A repeat looks up
 `stockroom-<grafted head SHA>` and certifies the original PR only if its title
 and whole body still match (CRLF allowed). It never repairs or replaces a PR.
 
+Only `factory-run --merge` continues past publication. It checks the recorded
+PR and head against GitHub, requires a non-draft PR to `main`, and refuses
+if `main` moved. It reads only checks and statuses already present on that
+head in the upstream and fork. It waits up to ten minutes for unfinished ones,
+then pauses. All must succeed except a completed `skipped` check from the
+`coderabbitai` app, which can mean no review took place.
+
+The host uses the `mikkel250` login for a merge commit pinned to that head.
+It verifies both parents, the published tree and that upstream `main` contains
+the merge. Then `mikkel250-alt` fast-forwards fork `main` to the current upstream
+tip and verifies it. After an interruption, `factory-run resume ID` checks
+for that exact merge before trying again. Only the Stockroom pilot is on the
+`MERGEABLE` list; a new target needs the owner's approval.
+
 ### Owner setup
 
 Approved by the owner and done on January 1, 2027. To repeat it for another pair:
@@ -360,7 +374,8 @@ Approved by the owner and done on January 1, 2027. To repeat it for another pair
 1. Create public `mikkel250/gascity-stockroom-pilot` with `main` at
    `d7b47a5d79910278d00c9fbb4055224a335f8d79`, and its same-name fork under
    `mikkel250-alt` (account ID `371598472`). That account must have push access
-   on the fork but **not** upstream. Its `gh` login is the only credential used.
+   on the fork but **not** upstream. Publishing uses only its `gh` login. For
+   `--merge`, also sign in to `gh` as `mikkel250` on the host.
 2. As `mikkel250-alt`, create one active branch ruleset on the fork:
 
    ```sh

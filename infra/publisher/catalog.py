@@ -658,10 +658,10 @@ def check(args, bundle, repo, result):
     return target
 
 
-def publisher_token():
+def publisher_token(actor=ACTOR):
     # Never use an ambient GH_TOKEN, the active account or a Git credential helper.
     token = subprocess.check_output(
-        ['gh', 'auth', 'token', '--hostname', 'github.com', '--user', ACTOR],
+        ['gh', 'auth', 'token', '--hostname', 'github.com', '--user', actor],
         env=dict(PATH=os.environ['PATH'], HOME=os.environ['HOME'], GH_PROMPT_DISABLED='1'),
         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15).decode('ascii').strip()
     if not re.fullmatch(r'[A-Za-z0-9_]+', token):
@@ -674,8 +674,8 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def api(token, path, body=None):
-    request = Request('https://api.github.com' + path,
+def api(token, path, body=None, *, method=None):
+    request = Request('https://api.github.com' + path, method=method,
                       data=None if body is None else json.dumps(body).encode(),
                       headers={'User-Agent': 'gascity-synthetic-publisher', 'Authorization': 'Bearer ' + token,
                                'Content-Type': 'application/json', 'Accept': 'application/vnd.github+json'})
@@ -683,7 +683,7 @@ def api(token, path, body=None):
     limit = 1024 * 1024
     try:
         with opener.open(request, timeout=20) as response:
-            if response.status != (200 if body is None else 201):
+            if response.status != (201 if request.get_method() == 'POST' else 200):
                 raise Refused('transport_error')
             data = response.read(limit + 1)
     except HTTPError as exc:

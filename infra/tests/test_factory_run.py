@@ -138,7 +138,45 @@ def fake_command():
             pr.write_text(json.dumps(argv))
             event('create')
         event('publish')  # Lose the receipt after the PR has been opened.
-        return dict(reason='pass', state='open_pr', candidate='9' * 40, url=URL)
+        return dict(reason='pass', state='open_pr', candidate='9' * 40, url=URL, number=7, base=arg('base'),
+                    tree='a' * 40, branch='stockroom-' + '9' * 40, upstream=arg('target'),
+                    fork='mikkel250-alt/gascity-stockroom-pilot')
+
+    def merge(target, receipt, *, recover, before_request):
+        assert target.base == receipt['base'] == (home / 'base').read_text()
+        assert target.upstream == receipt['upstream'] and receipt['candidate'] == '9' * 40
+        assert receipt['url'] == URL and receipt['reason'] == 'pass'
+        event('read-pr')
+        if recover:
+            event('recover')
+        if mode == 'offline':
+            raise stockroom.Refused('transport_error')
+        if mode == 'checks-pending':
+            raise stockroom.Refused('checks_pending')
+        if mode == 'merge-drift':
+            raise stockroom.Refused('base_drift')
+        if (home / 'merged').exists():
+            assert recover
+        else:
+            before_request()
+            if mode == 'lost-request':
+                event('merge')
+                raise stockroom.Refused('transport_error')
+            (home / 'merged').touch()
+            event('merge')
+            if mode == 'lost-response':
+                raise stockroom.Refused('transport_error')
+            if mode == 'unreadable-response':
+                raise KeyError('sha')
+            if mode == 'wrong-parents':
+                raise stockroom.MergedUnverified('e' * 40)
+        return 'e' * 40
+
+    def sync_fork(target, commit):
+        assert (home / 'merged').exists() and commit == 'e' * 40
+        event('sync-fork')
+        if mode == 'fork-failure':
+            raise stockroom.Refused('transport_error')
 
     def planner(argv):
         assert '--run-mode' in argv and argv[argv.index('--image') + 1] == image_id
@@ -351,7 +389,8 @@ def fake_command():
           patch.object(batch.export_candidate, 'export', export),
           patch.object(batch.lineage, 'run', lineage), patch.object(review_steps, 'review', review),
           patch.object(review_steps, 'plan_fix', fix_plan), patch.object(review_steps, 'recheck', recheck),
-          patch.object(stockroom, 'run', publisher)):
+          patch.object(stockroom, 'run', publisher), patch.object(stockroom, 'merge', merge),
+          patch.object(stockroom, 'sync_fork', sync_fork)):
         runpy.run_path(str(ROOT / 'infra/operator/factory-run'), run_name='__main__')
 
 
@@ -373,10 +412,12 @@ class FactoryRunTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', *args], cwd=self.home, env=self.env, text=True).strip()
 
-    def command(self, mode='', *, resume=False, status=0, publish=False):
+    def command(self, mode='', *, resume=False, status=0, publish=False, merge=False):
         args = ['resume', self.directory.name] if resume else self.new
         if publish:
             args = [*args, '--publish']
+        if merge:
+            args = [*args, '--merge']
         p = subprocess.run([sys.executable, '-IBc', FAKE_COMMAND, *args], env=dict(self.env, SCENARIO=mode), cwd=ROOT,
                            text=True, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, status, p.stdout + p.stderr)
@@ -421,6 +462,157 @@ class FactoryRunTests(unittest.TestCase):
         self.assertGreater(summary['total_seconds'], 0)
         self.assertEqual(self.calls.count('review '), 1)
         self.assertEqual(self.calls.count('create '), 1)
+
+    def test_merge_after_publish_only_and_resume_once(self):
+        for start in ('new', 'ready to publish', 'open_pr'):
+            with self.subTest(start=start):
+                self.prepare()
+                if start != 'new':
+                    self.command(publish=start == 'open_pr')
+                    self.assertEqual(self.data['summary']['outcome'], start)
+                    self.data.pop('merge', None)  # Runs saved before --merge existed.
+                    (self.directory / 'run.json').write_text(json.dumps(self.data))
+                    self.command(resume=True)
+                    self.assertNotIn('read-pr ', self.calls)
+                self.command(merge=True, resume=start != 'new')
+                self.assertTrue(self.data['publish'] and self.data['merge'])
+                self.assertEqual([t['step'] for t in self.tries[-3:]], ['publish', 'merge', 'sync-fork'])
+                self.assertEqual(self.calls[-4:], ['publish ', 'read-pr ', 'merge ', 'sync-fork '])
+                summary = self.data['summary']
+                self.assertEqual((summary['outcome'], summary['url'], summary['merge_commit'], summary['candidate']),
+                                 ('merged', URL, 'e' * 40, '9' * 40))
+                self.command(resume=True, merge=True)
+                for event in ('review', 'publish', 'merge', 'sync-fork'):
+                    self.assertEqual(self.calls.count(event + ' '), 1)
+
+    def test_merge_refuses_other_targets_before_start(self):
+        for target in ('mikkel250/gasCity', 'mikkel250/gascity-catalog-pilot', 'other/gascity-stockroom-pilot'):
+            with self.subTest(target=target):
+                self.prepare()
+                result = subprocess.run([sys.executable, '-IBc', FAKE_COMMAND, *self.new, '--merge', '--target', target],
+                                        env=dict(self.env, SCENARIO=''), cwd=ROOT, text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('wrong_target', result.stderr)
+                self.assertFalse(list(self.root.glob('*/run.json')))
+                self.assertFalse((self.home / 'calls').exists())
+
+    def test_merge_requires_unchanged_passing_publisher_receipt(self):
+        self.prepare()
+        self.command('drift', merge=True, status=1)
+        self.assertEqual(self.tries[-1]['step'], 'publish')
+        self.assertNotIn('read-pr ', self.calls)
+        self.prepare()
+        self.command(publish=True)
+        (self.directory / 'publish.1/publisher.json').write_text('{}')
+        self.assertIn('changed', self.command(resume=True, merge=True, status=1))
+        self.assertNotIn('read-pr ', self.calls)
+
+    def test_merge_requires_receipt_matching_publish_record(self):
+        for field, value in (('head', '5' * 40), ('url', URL + '0')):
+            with self.subTest(field=field):
+                self.prepare()
+                self.command(publish=True)
+                self.tries[-1][field] = value
+                (self.directory / 'run.json').write_text(json.dumps(self.data))
+                self.command(resume=True, merge=True, status=1)
+                self.assertEqual(self.data['summary']['reason'], 'pr_mismatch')
+                self.assertNotIn('read-pr ', self.calls)
+        # A non-passing publish would normally be caught before entering the merge step.
+        factory = runpy.run_path(str(ROOT / 'infra/operator/factory-run'))
+        self.prepare()
+        self.command(publish=True)
+        self.tries[-1]['outcome'] = 'no_result'
+        run = factory['Run'](self.directory, self.data)
+        with patch.object(factory['stockroom'], 'merge') as request:
+            with self.assertRaisesRegex(factory['batch'].Stop, 'pr_mismatch'):
+                factory['merge'](run)
+        request.assert_not_called()
+
+    def test_merge_resumes_after_lost_response_or_interrupted_read(self):
+        for mode in ('lost-response', 'unreadable-response', 'kill-read-pr'):
+            with self.subTest(mode=mode):
+                self.prepare()
+                self.command(mode, merge=True, status=-signal.SIGKILL if mode == 'kill-read-pr' else 1)
+                if mode != 'kill-read-pr':
+                    self.assertEqual(self.data['summary']['outcome'], 'no_result')
+                self.command(resume=True)
+                self.assertEqual(self.data['summary']['outcome'], 'merged')
+                self.assertEqual(self.calls.count('recover '), 1)
+                self.assertEqual(self.calls.count('merge '), 1)
+
+    def test_merge_only_spends_requests_and_recovers_after_second_interruption(self):
+        self.prepare()
+        self.command('offline', merge=True, status=1)
+        self.command('offline', resume=True, status=1)
+        self.assertEqual(self.data['summary']['outcome'], 'no_result')
+        self.command('lost-request', resume=True, status=1)
+        self.assertEqual(self.data['summary']['outcome'], 'no_result')
+        self.command('kill-merge', resume=True, status=-signal.SIGKILL)
+        self.assertTrue(self.tries[-1]['merge_requested'])
+        self.command(resume=True)
+        self.assertEqual(self.data['summary']['outcome'], 'merged')
+        self.assertEqual(self.calls.count('merge '), 2)
+        self.assertEqual(self.calls.count('sync-fork '), 1)
+
+    def test_merge_never_sends_a_third_request(self):
+        self.prepare()
+        self.command('lost-request', merge=True, status=1)
+        self.command('lost-request', resume=True, status=1)
+        self.assertEqual(self.data['summary']['outcome'], 'no_result')
+        self.command(resume=True, status=1)
+        self.assertEqual(self.data['summary']['outcome'], 'needs_person')
+        self.assertEqual(self.calls.count('read-pr '), 3)
+        self.assertEqual(self.calls.count('merge '), 2)
+
+    def test_merge_pauses_without_spending_try_or_repeating_publish_or_cleanup(self):
+        self.prepare()
+        self.command(publish=True)
+        published = self.tries[-1]
+        start = len(self.calls)
+        for _ in range(2):
+            self.command('checks-pending', resume=True, merge=True, status=1)
+            summary = self.data['summary']
+            self.assertEqual((summary['outcome'], summary['reason'], summary['url']), ('paused', 'checks_pending', URL))
+        self.assertEqual(self.calls[start:], ['read-pr ', 'read-pr '])
+        self.command(resume=True)
+        self.assertEqual(self.data['summary']['outcome'], 'merged')
+        self.assertEqual([t for t in self.tries if t['step'] == 'publish'], [published])
+        self.assertEqual(self.calls[start + 2:], ['read-pr ', 'merge ', 'sync-fork '])
+
+    def test_merge_unverified_records_commit_and_stops_before_sync(self):
+        self.prepare()
+        self.command('wrong-parents', merge=True, status=1)
+        self.command(resume=True, status=1)
+        for record in (self.tries[-1], self.data['summary']):
+            self.assertEqual((record['outcome'], record['reason']), ('fail', 'merged_unverified'))
+            self.assertEqual((record['merge_commit'], record['url']), ('e' * 40, URL))
+        self.assertEqual(self.calls.count('merge '), 1)
+        self.assertNotIn('sync-fork ', self.calls)
+
+    def test_merge_drift_is_final_and_keeps_url(self):
+        self.prepare()
+        self.command('merge-drift', merge=True, status=1)
+        self.command(resume=True, status=1)
+        summary = self.data['summary']
+        self.assertEqual((summary['outcome'], summary['reason'], summary['url']), ('fail', 'base_drift', URL))
+        self.assertEqual(self.calls.count('read-pr '), 1)
+        self.assertNotIn('sync-fork ', self.calls)
+
+    def test_interrupted_merge_and_failed_sync_recover_separately(self):
+        self.prepare()
+        self.command('kill-merge', merge=True, status=-signal.SIGKILL)
+        self.command('fork-failure', resume=True, status=1)
+        self.assertEqual(self.tries[-2]['outcome'], 'pass')
+        self.assertEqual(self.tries[-1]['step'], 'sync-fork')
+        summary = self.data['summary']
+        self.assertEqual((summary['outcome'], summary['url'], summary['merge_commit']), ('no_result', URL, 'e' * 40))
+        self.assertIn('fork', summary['reason'])
+        self.command(resume=True)
+        self.assertEqual(self.data['summary']['outcome'], 'merged')
+        self.assertEqual(self.calls.count('publish '), 1)
+        self.assertEqual(self.calls.count('read-pr '), 2)
+        self.assertEqual(self.calls.count('merge '), 1)
+        self.assertEqual(self.calls.count('sync-fork '), 2)
 
     def haiku(self):
         self.prepare()

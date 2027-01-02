@@ -110,8 +110,8 @@ No profile may change these. Only the owner can, by explicit instruction.
 4. **Deterministic gates are mandatory.** The runner's recorded gate artifacts are authoritative, never worker self-report.
 5. **Changed files must stay within the plan's declared `Files`.** *(Phase 1a hardcodes `main_test.go`/`main.go`; Phase 1b generalizes this to plan-declared `Files`.)*
 6. **Only the planner creates work beads.** Workers and reviewers propose; the planner decides and deduplicates.
-7. **The factory stops at an open PR.** No merge or push to `main`, no auto-merge. PR publishing runs outside the worker container so workers never hold push credentials. Low-risk auto-merge is Future and requires explicit owner approval of a documented policy based on measured escape/revert rates.
-8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms. *Temporary exception (owner, December 25, 2026; ended with Phase 1b acceptance on December 30, 2026): until Phase 1b acceptance, the host may merge gate, planner-check, guard, restart-script and factory-profile PRs under the conditions in `AGENTS.md`. Credentials, worker isolation, oracle access, the publisher and security scans are not covered.* *Standing exception (owner, December 28, 2026): the host may merge oracle runner and benchmark admission PRs under the oracle rule in `AGENTS.md`.*
+7. **The factory merges its own PRs only in approved project repositories** (owner, January 2, 2027; before that it stopped at an open PR). The host merges after every gate passes, the review is clean or its one fix is verified, the publisher passes, and `main` is still the commit the run started from. It merges the exact commit that was checked, with a merge commit, so one revert undoes it. Approved now: `mikkel250/gascity-stockroom-pilot`. The owner approves each new repository, and only one whose ordinary work is outside the never-low list (§10). For a spec that does touch that list, use `--publish`, and a person merges. That choice is made with the spec; the code doesn't detect it. The factory never merges into `gasCity`. Publishing and merging run outside the worker container, so workers never hold those credentials, and GitHub's own auto-merge stays off.
+8. **Human review before merge** for the never-low list (§10) and any change to the factory's own verification, permissions, or merge mechanisms. In a repository approved under item 7, a large change across several areas doesn't need it. *Temporary exception (owner, December 25, 2026; ended with Phase 1b acceptance on December 30, 2026): until Phase 1b acceptance, the host may merge gate, planner-check, guard, restart-script and factory-profile PRs under the conditions in `AGENTS.md`. Credentials, worker isolation, oracle access, the publisher and security scans are not covered.* *Standing exception (owner, December 28, 2026): the host may merge oracle runner and benchmark admission PRs under the oracle rule in `AGENTS.md`.*
 9. **Hidden/held-out oracles live outside the worker container.** Workers must never have filesystem access to evaluation holdout tests.
 10. **No unapproved spend, provider, key, or subscription.** No silent model, harness, or skill-pack substitution. No model tier-up or fallback on quota, rate-limit, or unavailable-model errors. No `*-fast` or floating aliases. *Approved second profile (owner, December 25, 2026): `haiku-pilot-v1`, `claude-haiku-5-5` on the Claude subscription. The host may select it for new runs or batches under its [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules). Nothing switches inside a run, and nothing switches without a recorded profile name.*
 11. **Every run must record its profile name and config hash** read from versioned profile configuration (never hardcoded literals), with verification required at both launch and completion. Versioned profiles and completion verification are Phase 1a exit gates (§13).
@@ -181,7 +181,7 @@ Roles describe responsibilities, not necessarily separate agents or models.
 | Adversarial reviewer | Ways a change or verification could pass while wrong | Experiment only |
 | Fixer | Implements validated findings as bounded fix beads | `composer-2.5` |
 | Curator | Reusable learnings | Future (Phase 3+) |
-| Integration queue / Publisher | Rebase/integrate, run integration checks, open/update PR **outside worker container** | Deterministic; never merges |
+| Integration queue / Publisher | Rebase/integrate, run integration checks, open/update PR **outside worker container** | Deterministic; merges only under §4.1 item 7 |
 
 **Comparison candidates (verified in live CLI roster; pool/cost behavior still to verify):** `grok-4.7-{low,medium,high,xhigh}` as inexpensive/effort alternatives; `gpt-5.6-sol-{high,xhigh}`, `claude-sonnet-5-thinking-{high,xhigh}`, `claude-opus-5-5-*` as higher-capability alternatives.
 
@@ -252,7 +252,7 @@ Classify at the higher tier when a bead sits between two.
 
 **First controlled comparison (owner, January 1, 2027).** Review plus one fix round, applied to the same candidates before and after, so no second worker run is needed. The cross-family reviewer comparison on seeded diffs follows it.
 
-**PRs & integration queue (deterministic, outside worker container).** Collect passing bead commits, integrate onto a branch, run integration checks, and push/open/update one PR per plan (preserving bead-to-commit traceability) using host-side or publisher-only credentials—never inside the worker container, never merging to `main`.
+**PRs & integration queue (deterministic, outside worker container).** Collect passing bead commits, integrate onto a branch, run integration checks, and push/open/update one PR per plan (preserving bead-to-commit traceability) using host-side or publisher-only credentials—never inside the worker container, and merging only under §4.1 item 7.
 
 **Secret scan before publishing (Decision).** In Phase 1b the integration queue runs a fail-closed secret scan (for example Gitleaks) over every commit it is about to publish and refuses to publish on a finding. Once publishing credentials exist, secrets in worker output are the main leak path. It uses no model quota and gets canaries like every other gate (§8). **Broader scans (Proposed approach, Phase 2):** add the static-analysis and dependency scanners that apply to the target repository. The host's `infra/tests/security-scan.sh` policy (shell, workflow and Compose checks) is a starting point, not something to copy, since it doesn't fit a dependency-free Go CLI.
 
@@ -339,7 +339,7 @@ Move orchestration into Gas City formulas and deterministic scripts; never nest 
 - Compare Superpowers vs. one defined CE capability variant (e.g., CE review) holding model, tasks, base commits, and gates constant. Add at least one alternate selectable profile without changing core orchestration.
 
 **Phase 4 — Hardening & measured autonomy.**
-- Circuit breaker, daily cap, daily digest, bounded recovery. Per-worker OS sandboxing and a per-bead attempt-budget classifier are out of scope unless untrusted repos or inputs are admitted. Re-evaluate low-risk auto-merge only with explicit owner approval of a documented policy.
+- Circuit breaker, daily cap, daily digest, bounded recovery. Per-worker OS sandboxing and a per-bead attempt-budget classifier are out of scope unless untrusted repos or inputs are admitted. Merging is covered by §4.1 item 7.
 
 ## 14. Open verification checklist
 
