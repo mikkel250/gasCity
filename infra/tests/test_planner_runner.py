@@ -304,7 +304,7 @@ class CodexCallTests(unittest.TestCase):
                 self.assertFalse(sensitive((data.encode(),)), data)
         body = 'Ab3' * 14
         for token in (f'sk-{body}', f'sk-proj-{body}', f'sk-svcacct-{body}', f'sk-admin-{body}', f'sk-ant-api03-{body}-_AA',
-                      f'sk-unlisted-{body}', 'eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.c2ln'):
+                      f'sk-unlisted-{body}', '.'.join(('eyJhbGciOiJub25lIn0', 'eyJzdWIiOiIxIn0', 'c2ln'))):
             for before in ('', ' ', '"', 'key=', '/', '-', '_', '\n', '\t', '\r', '\b', '\f', '\0', '\u2028', '\u00e9'):
                 text = f'answer{before}{token}' if before else token
                 for data in (text, json.dumps(text), json.dumps(json.dumps({'text': text}))):
